@@ -444,32 +444,68 @@ def receipt_source(root, flow):
     return receipt.get('evidence_source', EXECUTED) if isinstance(receipt, dict) else None
 
 
+def _reads_as_executed_failure(receipt):
+    """Whether a receipt that fails validation still reads as an executed failure: it is not labelled
+    agent-reported (or it claims a command anyway), and it says fail, has a nonzero exit code or a failed
+    assertion. Tampering must not turn a failure into nothing."""
+    if not isinstance(receipt, dict):
+        return False
+    executed = receipt.get('evidence_source', EXECUTED) == EXECUTED or 'command' in receipt or 'exit_code' in receipt
+    assertions = receipt.get('assertions')
+    failed = (receipt.get('status') == 'fail'
+              or (type(receipt.get('exit_code')) is int and receipt['exit_code'] != 0)
+              or (isinstance(assertions, list) and any(isinstance(a, dict) and a.get('passed') is False for a in assertions)))
+    return executed and failed
+
+
 def executed_failures(root):
-    """Executed failing receipts on record: live receipts plus the ct-history ledger, so a failure removed by
-    ct-prune.py still counts. Each is {key, flow_id, product_sha256, flow_sha256}; flow_sha256 is None when only
-    the ledger knows the receipt (the ledger does not keep it). Receipts ct-history rejects are not counted.
-    Raises ValueError when the ledger cannot be read."""
+    """Executed failing receipts on record, for the readiness gate and ct.py record: live receipts plus the
+    ct-history ledger, so a failure removed by ct-prune.py still counts. Each is
+    {key, flow_id, product_sha256, problems}; problems is [] for a receipt that validates. The flow definition
+    is not compared: no approval pins it, so editing it must not free a pass.
+
+    Unlike ct-history's own reports, a failure is never dropped because its receipt stopped validating:
+    a ledger record of an executed failure counts whatever the live receipt now says, and a live receipt
+    that fails validation but still reads as an executed failure counts too. Its problems are returned so
+    the caller can report the tampering. Raises ValueError when the ledger cannot be read."""
     import importlib.util
     spec = importlib.util.spec_from_file_location('ct_history', str(Path(__file__).with_name('ct-history.py')))
     history = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(history)
+    root = Path(root)
     try:
-        facts = history.merged_history(Path(root))[0]
+        live, invalid = history.live_facts(root)
+        ledger = history.read_ledger(root)[0]
     except history.Invalid as exc:
         raise ValueError(str(exc))
-    found = []
-    for key, fact in sorted(facts.items()):
+    found = {}
+
+    def add(key, flow_id, product_sha256, problems=()):
+        if not isinstance(flow_id, str) or not isinstance(product_sha256, str):
+            return
+        entry = found.setdefault((key, flow_id, product_sha256), {
+            'key': key, 'flow_id': flow_id, 'product_sha256': product_sha256, 'problems': []})
+        entry['problems'].extend(p for p in problems if p not in entry['problems'])
+
+    for key, fact in live.items():
+        if fact['status'] == 'fail' and fact['evidence_source'] == EXECUTED:
+            add(key, fact['flow_id'], fact['product_sha256'])
+    for bad in invalid:
+        try:
+            receipt = json.loads(local_file(root, bad['path']).read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            receipt = None
+        if _reads_as_executed_failure(receipt):
+            add(bad['path'], receipt.get('flow_id'), receipt.get('product_sha256'), bad['problems'])
+    problems_by_key = {bad['path']: bad['problems'] for bad in invalid}
+    for key, fact in ledger.items():
         if fact['status'] != 'fail' or fact['evidence_source'] != EXECUTED:
             continue
-        flow_sha256 = None
-        if fact['source'] != 'ledger':
-            try:
-                flow_sha256 = json.loads(local_file(root, key).read_text()).get('flow_sha256')
-            except (OSError, ValueError, AttributeError):
-                pass
-        found.append({'key': key, 'flow_id': fact['flow_id'], 'product_sha256': fact['product_sha256'],
-                      'flow_sha256': flow_sha256})
-    return found
+        problems = list(problems_by_key.get(key, []))
+        if key in live and not history.same_facts(live[key], fact):
+            problems.append('the receipt on disk no longer matches its ct-history ledger record')
+        add(key, fact['flow_id'], fact['product_sha256'], problems)
+    return [found[k] for k in sorted(found)]
 
 
 def evidence_errors(root, flow, current):

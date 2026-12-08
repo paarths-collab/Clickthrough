@@ -142,9 +142,15 @@ One policy applies to reports and CI:
 - Confirmed open critical/high bugs block readiness regardless of flow priority.
   `wont_fix` does not waive a critical/high finding. Unconfirmed serious findings
   produce CANNOT TELL, likely NOT READY. A critical/high bug marked `fixed` is
-  invalid data unless it lists at least one flow and `fixed_in.run` names a run
-  on record (a readable `.clickthrough/runs/<run>/run.json`, or a receipt of
-  that run in the `ct-history.py` ledger once the folder is pruned). A bug only
+  invalid data unless it lists at least one flow and `fixed_in.run` holds a
+  valid executed pass of one of those flows (a live receipt `ct-history.py`
+  accepts, or that receipt in its ledger once the folder is pruned). A
+  `run.json` alone, the run that found the bug, or a pass on a product
+  fingerprint where an executed test of the flow failed does not prove the
+  fix, and `ct-history.py bugs` must not read the flow as regressed, unstable
+  or unproven. When the only failure before the fix is agent-reported (no
+  executed test failed before it), the fix counts only with
+  `--accept-agent-reported`, and the gate warns that it did. A bug only
   traced or read is closed by adding the flow that proves the fix and running it.
 - P0 failures mean NOT READY. Every catalogued flow must actually run; blocked
   and traced flows are reported separately, never counted as executed.
@@ -162,14 +168,22 @@ One policy applies to reports and CI:
   turned off is a warning. P0 claims no probe backs are warned about.
 - An agent-reported pass (`ct.py record`) does not count, even with
   `--accept-agent-reported`, when an executed test of the same flow failed on
-  the same product fingerprint and flow definition: `CANNOT TELL
+  the same product fingerprint: `CANNOT TELL
   (agent-reported pass after an executed failure on the same product: ...)`.
-  Live receipts and the `ct-history.py` ledger are both read, so pruning the
-  failed run does not hide it. An executed pass after such a failure is a
-  warning: rerun with ct-repeat.
+  The match is on flow id and product only, not the flow definition, so
+  editing a flow's preconditions or steps after the failure does not free it.
+  Live receipts and the `ct-history.py` ledger are both read. A pruned
+  failure counts only if the ledger has it: `ct-prune.py` refuses to delete
+  a run whose receipts are not in the ledger, but `ct-prune.py --no-history`
+  (or deleting the folder or editing the ledger by hand) removes it from what
+  the gate can see. A failing receipt that no longer validates (a
+  changed artifact, a deleted `run.json`) still counts, as does a ledger record
+  whatever the receipt on disk now says; the gate warns that it was changed.
+  An executed pass after such a failure is a warning: rerun with ct-repeat.
 - Fresh-session review records (`ct-review.py`, see `docs/fresh-review.md`)
   are read from every run folder, not only the current run. An edited or
-  malformed record is invalid data. An open critical/high review finding
+  malformed record, an unreadable `reviews` folder, and a `reviews` folder
+  inside a folder whose name is not a run id are invalid data. An open critical/high review finding
   blocks READY until it is resolved or a person accepts it, whichever run it
   is stored in (pruning that run deletes it); accepted findings
   are reported with who accepted them and why. Without an evidence review of

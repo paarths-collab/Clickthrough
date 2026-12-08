@@ -238,10 +238,15 @@ class CheckTest(unittest.TestCase):
         self.assertNotIn("lists no flow", out)
         self.assertIn("fixed_in.run 'nope' is not a run on record", out)
 
+    # The fixture's receipt sits where ct-history.py finds receipts (runs/<run>/evidence/<attempt>/result.json),
+    # so the run named in fixed_in holds a valid executed pass of the bug's flow.
+    PROVEN = copy.deepcopy(BASE)
+    PROVEN["flows"][0]["last_run"]["result"] = ".clickthrough/runs/r1/evidence/F1/result.json"
+
     def test_serious_fixed_bug_with_a_flow_and_a_run_on_record_is_accepted(self):
         bug = {"id": "B9", "title": "Other tenants' invoices visible", "severity": "critical", "status": "fixed",
                "how_known": "traced", "flows": ["F1"], "fixed_in": {"commit": "x", "run": "r1"}}
-        code, out = self.run_check(BASE, bugs=[bug], extra_args=["--require-ready"])
+        code, out = self.run_check(self.PROVEN, bugs=[bug], extra_args=["--require-ready"])
         self.assertEqual((code, self.verdict(out)), (0, "READY"), out)
         # A pruned run counts when the ct-history ledger kept one of its receipts.
         def ledger(root):
@@ -250,10 +255,106 @@ class CheckTest(unittest.TestCase):
                 "attempt": "a1", "recorded_at": "2026-01-01T00:00:00+00:00", "status": "pass",
                 "product_sha256": "old", "evidence_source": "executed", "test_sha256": "t", "commit": "x"}) + "\n")
         bug["fixed_in"]["run"] = "r0"
-        code, out = self.run_check(BASE, bugs=[bug], extra_args=["--require-ready"])
+        code, out = self.run_check(self.PROVEN, bugs=[bug], extra_args=["--require-ready"])
         self.assertIn("fixed_in.run 'r0' is not a run on record", out)
-        code, out = self.run_check(BASE, bugs=[bug], mutate=ledger, extra_args=["--require-ready"])
+        code, out = self.run_check(self.PROVEN, bugs=[bug], mutate=ledger, extra_args=["--require-ready"])
         self.assertEqual((code, self.verdict(out)), (0, "READY"), out)
+
+    @staticmethod
+    def another_run(run_id, receipt=True, **changes):
+        """A mutate hook: a second run folder whose run.json matches the product, holding a copy of F1's
+        executed pass receipt with the given changes (no receipt when receipt is False)."""
+        def mutate(root):
+            ct = root / ".clickthrough/runs"
+            atomic_json(ct / run_id / "run.json", dict(json.loads((ct / "r1/run.json").read_text()), run_id=run_id))
+            if receipt:
+                copied = json.loads((ct / "r1/evidence/F1/result.json").read_text())
+                atomic_json(ct / run_id / "evidence/a1/result.json", dict(copied, run_id=run_id, **changes))
+        return mutate
+
+    def serious_fix_named(self, run_id, mutate, *extra):
+        bug = {"id": "B9", "title": "Other tenants' invoices visible", "severity": "critical", "status": "fixed",
+               "how_known": "traced", "flows": ["F1"], "fixed_in": {"commit": "x", "run": run_id}}
+        return self.run_check(self.PROVEN, bugs=[bug], mutate=mutate, extra_args=["--require-ready", *extra])
+
+    @staticmethod
+    def walked_failure_before_the_fix(root):
+        """Run r0, on an older product, holds only an agent-reported failure of F1; r1 holds the executed pass."""
+        ct = root / ".clickthrough/runs"
+        atomic_json(ct / "r0/run.json", dict(json.loads((ct / "r1/run.json").read_text()), run_id="r0", product_sha256="old"))
+        receipt = json.loads((ct / "r1/evidence/F1/result.json").read_text())
+        for key in ("command", "exit_code", "test_file", "test_sha256"):
+            receipt.pop(key, None)
+        receipt.update(run_id="r0", product_sha256="old", status="fail", evidence_source="agent_reported",
+                       recorded_at="2025-12-31T00:00:00Z", steps=[{"do": "open home", "saw": "an error"}],
+                       assertions=[{"expected": "home visible", "observed": "error", "passed": False,
+                                    "case_ids": ["S1-C1", "G1-C1"]}])
+        atomic_json(ct / "r0/evidence/a1/result.json", receipt)
+
+    def test_a_fix_proven_only_against_a_walked_failure_needs_accept_agent_reported(self):
+        code, out = self.serious_fix_named("r1", self.walked_failure_before_the_fix)
+        self.assertEqual(code, 1, out)
+        self.assertIn("F1: the only failure before the fix is agent-reported; it counts only with "
+                      "--accept-agent-reported", out)
+
+    def test_a_fix_proven_against_a_walked_failure_counts_with_the_flag_and_says_so(self):
+        code, out = self.serious_fix_named("r1", self.walked_failure_before_the_fix, "--accept-agent-reported")
+        self.assertEqual((code, self.verdict(out)), (0, "READY"), out)
+        self.assertIn("bug B9: fixed_in.run 'r1' proves the fix of F1 only against an agent-reported failure, "
+                      "accepted with --accept-agent-reported", out)
+
+    def test_the_run_that_found_a_serious_bug_does_not_prove_its_fix(self):
+        failing = {"status": "fail", "exit_code": 1, "recorded_at": "2025-12-31T00:00:00Z",
+                   "assertions": [{"expected": "home visible", "observed": "error", "passed": False,
+                                   "case_ids": ["S1-C1", "G1-C1"]}]}
+        code, out = self.serious_fix_named("r0", self.another_run("r0", **failing))
+        self.assertEqual(code, 1, out)
+        self.assertIn("fixed_in.run 'r0' does not prove the fix (F1: the run holds no valid executed pass", out)
+        # A pass on the very product that failed shows nothing was fixed (a rerun, an edited test).
+        code, out = self.serious_fix_named("r1", self.another_run("r0", **failing))
+        self.assertEqual(code, 1, out)
+        self.assertIn("F1: an executed test of this flow also failed on the product that passed", out)
+
+    def test_a_hand_written_run_json_does_not_prove_a_serious_fix(self):
+        def bare(root):
+            atomic_json(root / ".clickthrough/runs/rx/run.json", {"run_id": "rx"})
+        code, out = self.serious_fix_named("rx", bare)
+        self.assertEqual(code, 1, out)
+        self.assertIn("fixed_in.run 'rx' does not prove the fix", out)
+        code, out = self.serious_fix_named("rx", self.another_run("rx", receipt=False))
+        self.assertEqual(code, 1, out)
+        self.assertIn("fixed_in.run 'rx' does not prove the fix", out)
+
+    def test_a_pass_of_a_flow_the_bug_does_not_list_does_not_prove_its_fix(self):
+        code, out = self.serious_fix_named("r2", self.another_run("r2", flow_id="F2"))
+        self.assertEqual(code, 1, out)
+        self.assertIn("fixed_in.run 'r2' does not prove the fix (F1: the run holds no valid executed pass", out)
+        # The same receipt for the bug's own flow proves it; one that fails validation does not.
+        code, out = self.serious_fix_named("r2", self.another_run("r2"))
+        self.assertEqual((code, self.verdict(out)), (0, "READY"), out)
+        code, out = self.serious_fix_named("r2", self.another_run("r2", command=[]))
+        self.assertEqual(code, 1, out)
+        self.assertIn("fixed_in.run 'r2' does not prove the fix (F1: the run holds no valid executed pass", out)
+
+    @unittest.skipIf(hasattr(os, "geteuid") and os.geteuid() == 0, "root reads any folder")
+    def test_an_unreadable_reviews_folder_is_an_error_not_a_traceback(self):
+        def lock(root):
+            reviews = root / ".clickthrough/runs/r1/reviews"
+            reviews.mkdir()
+            reviews.chmod(0)
+        code, out = self.run_check(BASE, mutate=lock, extra_args=["--require-ready"])
+        self.assertEqual(code, 1, out)
+        self.assertNotIn("Traceback", out)
+        self.assertIn("review records of run r1 cannot be read", out)
+        self.assertEqual(self.verdict(out), "CANNOT TELL (fix the errors above first)")
+
+    def test_reviews_in_a_folder_that_is_not_a_run_id_are_an_error(self):
+        def misplaced(root):
+            (root / ".clickthrough/runs/not a run/reviews").mkdir(parents=True)
+            (root / ".clickthrough/runs/not a run/reviews/rev-1.json").write_text("{}")
+        code, out = self.run_check(BASE, mutate=misplaced, extra_args=["--require-ready"])
+        self.assertEqual(code, 1, out)
+        self.assertIn("run folder 'not a run' holds a reviews folder but its name is not a run id", out)
 
     def test_medium_fixed_bug_keeps_its_old_rule(self):
         bug = {"id": "B9", "title": "Typo on the home page", "severity": "medium", "status": "fixed",

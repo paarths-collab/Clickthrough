@@ -21,7 +21,7 @@ and log a tool gap.
 import argparse
 import builtins
 from ct_core import (AGENT_REPORTED, CATEGORIES, EXECUTED, digest, identity, evidence_errors, executed_failures,
-                     flow_digest, item_pattern, load_review, local_file, receipt_source, surface_patterns)
+                     item_pattern, load_review, local_file, receipt_source, surface_patterns)
 import hashlib
 import json
 import os
@@ -152,14 +152,27 @@ def review_runs(root, flows=None):
 
     A finding is closed only by `ct-review.py resolve` or `accept`, so an open one in
     an older run still blocks after a new run starts and every flow is rerun. Only
-    deleting the run folder (ct-prune.py) removes it, and the gate cannot see that."""
+    deleting the run folder (ct-prune.py) removes it, and the gate cannot see that.
+
+    Returns (run ids, problems). A folder whose name is not a run id but that holds a reviews
+    folder is a problem, not skipped: its records would otherwise never be read."""
     folder = os.path.join(root, ".clickthrough", "runs")
+    if not os.path.lexists(folder):
+        return [], []
     try:
         names = os.listdir(folder)
-    except OSError:
-        return []
-    return sorted(r for r in names if re.fullmatch(r"[\w.\-]+", r) and not r.startswith(".")
-                  and os.path.isdir(os.path.join(folder, r)))
+    except OSError as exc:
+        return [], [f"cannot read .clickthrough/runs to find review records: {exc}"]
+    runs, problems = [], []
+    for name in sorted(names):
+        if not os.path.isdir(os.path.join(folder, name)):
+            continue
+        if re.fullmatch(r"[\w.\-]+", name) and not name.startswith("."):
+            runs.append(name)
+        elif os.path.lexists(os.path.join(folder, name, "reviews")):
+            problems.append(f"run folder {name!r} holds a reviews folder but its name is not a run id, so its "
+                            "review records cannot be read; move them into the run they belong to")
+    return runs, problems
 
 
 def read_reviews(root, run_ids, product_sha256, registry_sha256):
@@ -173,7 +186,14 @@ def read_reviews(root, run_ids, product_sha256, registry_sha256):
     problems = []
     for run_id in run_ids:
         folder = os.path.join(root, ".clickthrough", "runs", run_id, "reviews")
-        names = sorted(n for n in os.listdir(folder) if n.endswith(".json")) if os.path.isdir(folder) else []
+        try:
+            names = sorted(n for n in os.listdir(folder) if n.endswith(".json")) if os.path.lexists(folder) else []
+        except OSError as exc:
+            # Unreadable is not "no reviews": an open blocking finding may be in there.
+            block["invalid"].append({"run_id": run_id, "file": None, "problem": str(exc)})
+            problems.append(f"review records of run {run_id} cannot be read ({exc}); an open finding there "
+                            "would block READY. Fix the folder's permissions")
+            continue
         for name in names:
             record, problem = load_review(os.path.join(folder, name))
             if problem:
@@ -248,26 +268,66 @@ def probe_outcome(root, flow):
     return ("probe " + ", ".join(problems)) if problems else None, warnings
 
 
-def run_on_record(root, run_id):
-    """Whether run_id names a run that happened: a readable .clickthrough/runs/<run>/run.json of that run, or
-    a receipt of that run in the ct-history ledger (the folder may have been pruned)."""
+NOT_ON_RECORD = ("is not a run on record (no .clickthrough/runs/<run>/run.json and no ct-history ledger entry); "
+                 "name the run that proved the fix")
+# ct-history.py bugs verdicts under which an executed pass in fixed_in.run closes a serious bug: verified,
+# or nothing failed before the fix (a bug only traced or read). fix_agent_reported_only is accepted only
+# with --accept-agent-reported and when no executed test failed before the fix (only a walk did).
+FIX_ACCEPTED = ("fix_verified", "no_failing_run_before_fix", "fix_agent_reported_only")
+
+
+def fix_proof_problem(root, bug_flows, run_id, accept_agent_reported=False):
+    """(why fixed_in.run does not prove a serious bug's fix or None, a warning or None).
+
+    The run must hold, for one of the bug's flows, a receipt that ct-history.py accepts (live and valid, or in
+    its ledger) of an executed pass; no executed failure of that flow may share that pass's product fingerprint
+    (the run that found the bug, a flaky rerun); and ct-history.py bugs, anchored on that run, must not read the
+    flow as regressed, unstable or unproven. When the only failure before the fix is agent-reported, the fix
+    counts only with accept_agent_reported, and then with a warning. A run.json alone is not proof."""
     if not isinstance(run_id, str) or not run_id or "/" in run_id or "\\" in run_id or run_id in (".", ".."):
-        return False
-    try:
-        meta = json.loads(local_file(root, f".clickthrough/runs/{run_id}/run.json").read_text(encoding="utf-8"))
-        if isinstance(meta, dict) and meta.get("run_id") == run_id:
-            return True
-    except (OSError, ValueError):
-        pass
+        return NOT_ON_RECORD, None
     import importlib.util
     spec = importlib.util.spec_from_file_location("ct_history", os.path.join(os.path.dirname(os.path.abspath(__file__)), "ct-history.py"))
     history = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(history)
     try:
-        ledger = history.read_ledger(Path(root))[0]
-    except history.Invalid:
-        return False
-    return any(fact["run_id"] == run_id for fact in ledger.values())
+        facts = list(history.merged_history(Path(root))[0].values())
+    except history.Invalid as exc:
+        return f"cannot be checked: {exc}", None
+    if not any(f["run_id"] == run_id for f in facts) and not os.path.isfile(
+            os.path.join(root, ".clickthrough", "runs", run_id, "run.json")):
+        return NOT_ON_RECORD, None
+    reasons, warning = ([] if bug_flows else ["the bug lists no flow"]), None
+    for fid in bug_flows:
+        seq = sorted((f for f in facts if f["flow_id"] == fid), key=history.order)
+        passes = [f for f in seq if f["run_id"] == run_id and f["status"] == "pass" and f["evidence_source"] == EXECUTED]
+        failed_on = {f["product_sha256"] for f in seq if f["status"] == "fail" and f["evidence_source"] == EXECUTED}
+        if not passes:
+            reasons.append(f"{fid}: the run holds no valid executed pass of this flow")
+            continue
+        if all(p["product_sha256"] in failed_on for p in passes):
+            reasons.append(f"{fid}: an executed test of this flow also failed on the product that passed")
+            continue
+        verdict = history.assess_flow_fix(seq, run_id, None)["verdict"]
+        if verdict == "fix_agent_reported_only":
+            fix_at = min(history.order(f) for f in seq if f["run_id"] == run_id)
+            if any(f["status"] == "fail" and f["evidence_source"] == EXECUTED and f["run_id"] != run_id
+                   and history.order(f) < fix_at for f in seq):
+                reasons.append(f"{fid}: {history.BUG_TEXT[verdict]}")
+                continue
+            if not accept_agent_reported:
+                reasons.append(f"{fid}: the only failure before the fix is agent-reported; it counts only "
+                               "with --accept-agent-reported")
+                continue
+            warning = (f"fixed_in.run {run_id!r} proves the fix of {fid} only against an agent-reported failure, "
+                       "accepted with --accept-agent-reported")
+            continue
+        if verdict in FIX_ACCEPTED:
+            return None, None
+        reasons.append(f"{fid}: {history.BUG_TEXT[verdict]}")
+    if warning:
+        return None, warning
+    return ("does not prove the fix (" + "; ".join(reasons) + "); run a flow that shows the fix and name that run"), None
 
 
 def main():
@@ -540,8 +600,10 @@ def main():
                 if not f.get("finding"):
                     err(f"{fid}: {status} needs a one-line `finding`")
         # An agent's walk must not paper over an executed failure: a pass recorded with ct.py record
-        # does not count when a test of the same flow definition failed on this same product, even
-        # if that run was since pruned (the ct-history ledger keeps it). Matched by content, not time.
+        # does not count when a test of the same flow failed on this same product, even if that run
+        # was since pruned (the ct-history ledger keeps it). Matched by flow id and product content,
+        # not time and not the flow definition: no approval pins preconditions or steps, so editing
+        # them must not free the pass.
         passing = [f for f in flows if f.get("status") == "pass" and sources.get(f.get("id")) in (EXECUTED, AGENT_REPORTED)]
         if passing:
             try:
@@ -550,11 +612,16 @@ def main():
                 err(f"cannot read the run history to compare passes with executed failures: {exc}")
                 failures = []
             for f in passing:
-                fid, definition = f.get("id"), flow_digest(f)
-                same = [x["key"] for x in failures if x["flow_id"] == fid
-                        and x["product_sha256"] == current["product_sha256"] and x["flow_sha256"] in (None, definition)]
-                if not same:
+                fid = f.get("id")
+                matched = [x for x in failures if x["flow_id"] == fid and x["product_sha256"] == current["product_sha256"]]
+                if not matched:
                     continue
+                same = [x["key"] for x in matched]
+                for x in matched:
+                    # A failing receipt that stopped validating still counts: say so, since it was changed.
+                    if x["problems"]:
+                        warn(f"{fid}: executed failing receipt {x['key']} no longer validates "
+                             f"({'; '.join(x['problems'][:3])}); it still counts as a failure on this product")
                 if sources[fid] == AGENT_REPORTED:
                     overridden[fid] = same
                     warn(f"{fid}: agent-reported pass, but an executed test of this flow failed on the same product "
@@ -609,16 +676,18 @@ def main():
                     if not isinstance(fixed, dict) or not fixed.get("commit") or not fixed.get("run"):
                         err(f"bug {b.get('id')}: fixed needs fixed_in (commit and the run that proved it)")
                     elif b.get("severity") in ("critical", "high"):
-                        # A serious bug is closed by a run that exists, of a flow that shows the fix,
-                        # not by declaration (D2-6). The run may be pruned if the ledger kept it.
+                        # A serious bug is closed by an executed pass of a flow that shows the fix, in the
+                        # named run, not by declaration (D2-6). The run may be pruned if the ledger kept it.
                         if not (b.get("flows") or []):
                             err(f"bug {b.get('id')}: a {b.get('severity')} bug marked fixed lists no flow; add the "
                                 "flow that proves the fix to flows.yaml and to the bug's `flows`, run it, and "
                                 "name that run in fixed_in.run")
-                        if not run_on_record(root, fixed.get("run")):
-                            err(f"bug {b.get('id')}: fixed_in.run {fixed.get('run')!r} is not a run on record (no "
-                                ".clickthrough/runs/<run>/run.json and no ct-history ledger entry); name the run "
-                                "that proved the fix")
+                        problem, note = fix_proof_problem(root, b.get("flows") or [], fixed.get("run"),
+                                                          args.accept_agent_reported)
+                        if note:
+                            warn(f"bug {b.get('id')}: {note}")
+                        if problem:
+                            err(f"bug {b.get('id')}: fixed_in.run {fixed.get('run')!r} {problem}")
                 if b.get("status") == "duplicate" and (b.get("duplicate_of") not in bug_ids or b.get("duplicate_of") == b.get("id")):
                     err(f"bug {b.get('id')}: duplicate needs a different registered duplicate_of")
                 for fid in b.get("flows") or []:
@@ -881,9 +950,10 @@ def main():
     # blocks only with --require-review; otherwise the output says it is missing.
     reviews = None
     if stage >= 3:
-        reviews, problems = read_reviews(root, review_runs(root, flows), current["product_sha256"], digest(args.file))
+        run_ids, run_problems = review_runs(root, flows)
+        reviews, problems = read_reviews(root, run_ids, current["product_sha256"], digest(args.file))
         reviews["required"] = args.require_review
-        errors.extend(problems)
+        errors.extend(run_problems + problems)
         if reviews["status"] != "current":
             reviews["notice"] = (NO_CURRENT_REVIEW + ": " + (
                 "the evidence reviews on record were made for an older product or flows.yaml" if reviews["status"] == "stale"
