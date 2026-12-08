@@ -7,20 +7,38 @@ permissions:
 jobs:
   demo:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      # Actions are pinned to full commit SHAs; the tag each SHA was resolved from is in the comment.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: '3.13'
       - run: pip install -r requirements-browser.txt
       - run: python -m playwright install --with-deps chromium
-      - name: Verify three failures become three passes
+      # Each verify script runs its journeys twice against a synthetic app: the broken variant must fail on
+      # every planted defect (the script exits non-zero if a broken run passes, or fails on a different
+      # flow or for a different reason than expected) and the fixed variant must pass.
+      - name: Quickstart - verify three failures become three passes
         run: python examples/quickstart/verify_demo.py
+      - name: Bad day - verify network faults and accessibility defects are caught, then fixed
+        run: python examples/bad-day/verify_demo.py
+      - name: Multi-user - verify denial, simultaneous-save and session-expiry defects are caught, then fixed
+        run: python examples/multi-user/verify_demo.py
       - name: Build isolated runner
         run: docker build -f sandbox/Dockerfile -t clickthrough-browser:1.58.0 .
-      - name: Verify the same demo without network access
+      - name: Quickstart - verify the same demo without network access
         env:
           CT_DEMO_MODE: docker
         run: python examples/quickstart/verify_demo.py
+      - name: Bad day - verify the same demo without network access
+        env:
+          CT_DEMO_MODE: docker
+        run: python examples/bad-day/verify_demo.py
+      - name: Multi-user - verify the same demo without network access
+        env:
+          CT_DEMO_MODE: docker
+        run: python examples/multi-user/verify_demo.py
       # Raw browser artifacts are private; do not upload them from real projects.
