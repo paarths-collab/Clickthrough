@@ -1,12 +1,14 @@
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
 import textwrap
 import time
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / 'scripts/ct-mutate.py'
@@ -53,6 +55,10 @@ PATCH = ('--- a/app.py\n+++ b/app.py\n@@ -4,5 +4,5 @@ STORE = Path(\'store.txt\'
          ' def save(value):\n-    STORE.write_text(value)\n+    STORE.write_text(\'\')\n \n \n')
 
 
+def mock_env(**values):
+    return mock.patch.dict(os.environ, values)
+
+
 class MutateTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -95,10 +101,6 @@ class MutateTests(unittest.TestCase):
         result = subprocess.run(args + ['--', sys.executable, '{test_file}'], capture_output=True, text=True, timeout=120)
         report = json.loads(result.stdout) if result.stdout.strip() else None
         return result, report
-
-    def assert_original_unchanged(self):
-        self.assertEqual(identity(self.project), self.before)
-        self.assertEqual((self.project / 'app.py').read_bytes(), self.app_before)
 
     def results(self, report, fault_id):
         fault = next(f for f in report['faults'] if f['id'] == fault_id)
@@ -159,9 +161,172 @@ class MutateTests(unittest.TestCase):
             self.assertFalse((copy / 'ignored.log').exists())
             self.assertFalse((copy / '.git').exists())
             self.assertFalse((copy / '.clickthrough/runs').exists())
-            self.assertTrue((copy / 'node_modules').is_symlink())  # linked for dependencies, not copied
+            self.assertFalse((copy / 'node_modules').exists())  # dependency folders are not shared by default
+            self.assertTrue((kept / 'M001.repeat-F001' / 'project').is_dir())  # caught once, then again
         finally:
             subprocess.run(['rm', '-rf', str(kept)])
+        self.assertEqual(report['linked_dependencies'], [])
+        self.assertEqual(report['warnings'], [])
+        self.assert_original_unchanged()
+
+    def test_link_deps_is_opt_in_and_warns(self):
+        faults = self.faults([{'id': 'M001', 'description': 'saving stops persisting', 'expect_caught_by': ['F001'],
+                               'file': 'app.py', 'find': '    STORE.write_text(value)', 'replace': '    pass'}])
+        result, report = self.run_tool(faults, ['F001'], '--keep', '--link-deps')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        kept = Path(report['kept_copies'])
+        try:
+            self.assertTrue((kept / 'M001-F001' / 'project' / 'node_modules').is_symlink())
+        finally:
+            subprocess.run(['rm', '-rf', str(kept)])
+        self.assertEqual(report['linked_dependencies'], ['node_modules'])
+        self.assertIn('changes the original', report['warnings'][0])
+        self.assertIn('WARNING: Dependency folders were linked', result.stderr)
+
+    def test_write_into_linked_folder_is_reported(self):
+        (self.project / 'clickthrough-tests/F001.py').write_text(GOOD_TEST + 'open("node_modules/pkg/cache.txt", "a").write("x")\n')
+        self.before = identity(self.project)
+        faults = self.faults([{'id': 'M001', 'description': 'saving stops persisting', 'expect_caught_by': ['F001'],
+                               'file': 'app.py', 'find': '    STORE.write_text(value)', 'replace': '    pass'}])
+        result, report = self.run_tool(faults, ['F001'], '--link-deps')
+        self.assertTrue(any('wrote into a shared dependency folder' in w for w in report['warnings']), report['warnings'])
+
+    def write_editable_install(self, folder):
+        """A dependency folder whose .pth file puts the ORIGINAL project on the import path."""
+        site = self.project / folder / 'site'
+        site.mkdir(parents=True)
+        (self.project / folder / 'pyvenv.cfg').write_text('home = /usr/bin\n')
+        (site / 'product.pth').write_text(str(self.project / 'src') + '\n')
+        (self.project / 'src').mkdir()
+        (self.project / 'src' / 'app.py').write_text(APP)
+        (self.project / 'app.py').unlink()
+        (self.project / 'clickthrough-tests/F001.py').write_text(
+            f'import os, site\nsite.addsitedir(os.path.join(os.getcwd(), {folder!r}, "site"))\n' + GOOD_TEST)
+        self.before = identity(self.project)
+        self.app_before = (self.project / 'src/app.py').read_bytes()
+        return self.faults([{'id': 'M001', 'description': 'saving stops persisting', 'expect_caught_by': ['F001'],
+                             'file': 'src/app.py', 'find': '    STORE.write_text(value)', 'replace': '    pass'}])
+
+    def assert_original_unchanged(self):
+        self.assertEqual(identity(self.project), self.before)
+        name = 'src/app.py' if (self.project / 'src/app.py').exists() else 'app.py'
+        self.assertEqual((self.project / name).read_bytes(), self.app_before)
+
+    def test_editable_install_into_the_original_is_refused_not_reported_missed(self):
+        faults = self.write_editable_install('.venv')
+        result, report = self.run_tool(faults, ['F001'], '--link-deps')
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIsNone(report)
+        self.assertIn('cannot check faults honestly', result.stderr)
+        self.assertIn('.venv/site/product.pth -> src', result.stderr)
+        # Without linking, the copy cannot reach the original: the control fails and says why.
+        result, report = self.run_tool(faults, ['F001'])
+        self.assertEqual(report['status'], 'control_failed')
+        self.assertIn('--link-deps', report['error'])
+        # An activated virtualenv inside the project is on PATH: it is checked too.
+        with mock_env(PATH=str(self.project / '.venv' / 'bin') + os.pathsep + os.environ['PATH']):
+            result, report = self.run_tool(faults, ['F001'])
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn('loads code from the original project', result.stderr)
+        self.assert_original_unchanged()
+
+    def test_workspace_link_and_project_path_entries_are_refused(self):
+        (self.project / 'packages/ui').mkdir(parents=True)
+        (self.project / 'packages/ui/index.js').write_text('module.exports = 2\n')
+        os.symlink('../packages/ui', self.project / 'node_modules/ui')   # how workspace managers link packages
+        self.before = identity(self.project)
+        faults = self.faults([{'id': 'M001', 'description': 'x', 'expect_caught_by': ['F001'],
+                               'file': 'app.py', 'find': '    STORE.write_text(value)', 'replace': '    pass'}])
+        result, _ = self.run_tool(faults, ['F001'], '--link-deps')
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn('node_modules/ui -> packages/ui', result.stderr)
+        with mock_env(PATH=str(self.project / 'bin') + os.pathsep + os.environ['PATH']):
+            result, _ = self.run_tool(faults, ['F001'])
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn('run the original files', result.stderr)
+
+    def test_caught_once_then_passing_is_unrepeatable(self):
+        counter = Path(self.tmp.name) / 'runs.txt'
+        (self.project / 'flag.py').write_text('FLAG = False\n')
+        (self.project / 'clickthrough-tests/F001.py').write_text(textwrap.dedent(f'''\
+            import os, sys
+            sys.path.insert(0, os.getcwd())
+            import flag
+            path = {str(counter)!r}
+            runs = int(open(path).read()) if os.path.exists(path) else 0
+            open(path, 'w').write(str(runs + 1))
+            if flag.FLAG and runs == 1:
+                raise SystemExit('flaky failure')
+            '''))
+        self.before = identity(self.project)
+        faults = self.faults([{'id': 'M001', 'description': 'x', 'expect_caught_by': ['F001'],
+                               'file': 'flag.py', 'find': 'False', 'replace': 'True'}])
+        result, report = self.run_tool(faults, ['F001'])
+        self.assertEqual(result.returncode, 1, result.stderr)
+        row = self.results(report, 'M001')['F001']
+        self.assertEqual((row['result'], row['exit_code'], row['repeat_exit_code']), ('unrepeatable', 1, 0))
+        self.assertIn('loading or building', report['caught_means'])
+
+    def write_registry(self, **changes):
+        registry = json.loads(json.dumps(REGISTRY))
+        registry.update(changes.get('top', {}))
+        registry['targets'][0].update(changes.get('target', {}))
+        (self.project / '.clickthrough/flows.yaml').write_text(json.dumps(registry))
+        self.before = identity(self.project)
+
+    def test_reset_accepts_an_array_and_needs_writable_test_data(self):
+        (self.project / 'clickthrough-tests/F001.py').write_text(
+            'import os\nassert os.path.exists("reset-ran.txt"), "reset did not run in the copy"\n')
+        self.write_registry(top={'run': {'reset': [sys.executable, '-c', 'open("reset-ran.txt", "w")']}})
+        faults = self.faults([{'id': 'M001', 'description': 'x', 'expect_caught_by': ['F001'],
+                               'file': 'app.py', 'find': '    STORE.write_text(value)', 'replace': '    pass'}])
+        result, report = self.run_tool(faults, ['F001'])
+        self.assertEqual(report['controls'][0]['result'], 'passed', result.stderr)
+        self.assertFalse((self.project / 'reset-ran.txt').exists())
+        self.write_registry(top={'run': {'reset': 'touch reset-ran.txt'}})
+        result, report = self.run_tool(faults, ['F001'])
+        self.assertEqual(report['controls'][0]['result'], 'passed', result.stderr)
+        for bad in ({'run': {'reset': [1]}}, {'run': {'reset': {'cmd': 'x'}}}):
+            self.write_registry(top=bad)
+            result, report = self.run_tool(faults, ['F001'])
+            self.assertEqual(result.returncode, 2, result.stderr)
+            self.assertIn('run.reset must be', result.stderr)
+        self.write_registry(top={'run': {'reset': 'touch reset-ran.txt'}}, target={'data': 'read-only'})
+        result, report = self.run_tool(faults, ['F001'])
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIsNone(report)
+        self.assertIn('data: writable-test', result.stderr)
+        self.assert_original_unchanged()
+
+    def test_ctrl_c_stops_the_running_test_group(self):
+        pidfile = Path(self.tmp.name) / 'pids.txt'
+        hang = ('import os, subprocess, time\n'
+                '    child = subprocess.Popen(["sleep", "60"])\n'
+                f'    open({str(pidfile)!r}, "w").write(f"{{os.getpgrp()}} {{child.pid}}")\n'
+                '    time.sleep(60)')
+        faults = self.faults([{'id': 'M009', 'description': 'saving hangs', 'expect_caught_by': ['F001'],
+                               'file': 'app.py', 'find': 'STORE.write_text(value)', 'replace': hang}])
+        tool = subprocess.Popen([sys.executable, str(SCRIPT), '--project', str(self.project), '--faults', str(faults),
+                                 '--flow', 'F001', '--', sys.executable, '{test_file}'],
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        deadline = time.monotonic() + 60
+        while not (pidfile.exists() and pidfile.read_text()):
+            self.assertLess(time.monotonic(), deadline, 'test never started')
+            time.sleep(.1)
+        group, child = (int(x) for x in pidfile.read_text().split())
+        tool.send_signal(signal.SIGINT)
+        _, err = tool.communicate(timeout=30)
+        self.assertEqual(tool.returncode, 130, err)
+        self.assertIn('interrupted', err)
+        for check in (lambda: os.killpg(group, 0), lambda: os.kill(child, 0)):
+            deadline = time.monotonic() + 5
+            while True:
+                try:
+                    check()
+                except ProcessLookupError:
+                    break
+                self.assertLess(time.monotonic(), deadline, 'test process still running after Ctrl-C')
+                time.sleep(.1)
         self.assert_original_unchanged()
 
     def test_hanging_test_times_out_and_process_group_is_gone(self):

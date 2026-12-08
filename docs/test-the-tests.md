@@ -67,13 +67,19 @@ meaningless. Then, for each fault and each selected flow, it:
 1. copies the project into a fresh temporary directory: in a Git repository the
    files `git ls-files --cached --others --exclude-standard` lists, otherwise all
    files. `.git`, `node_modules`, virtualenvs, `__pycache__` and
-   `.clickthrough/runs` are never copied. A top-level `node_modules`, `.venv` or
-   `venv` is linked into the copy so tests can find their dependencies;
+   `.clickthrough/runs` are never copied. With `--link-deps`, a top-level
+   `node_modules`, `.venv` or `venv` is linked (not copied) into the copy so tests
+   can find their dependencies; see "Linked dependency folders" below;
 2. applies the fault there;
 3. runs `run.reset` from `flows.yaml` in the copy, if set (a failing reset stops
-   the run);
+   the run). Like `ct-env.py`, it accepts an argument array (run directly) or a
+   string (run with `bash -c`), and it runs only when the `local` target says
+   `data: writable-test`;
 4. runs the test command in the copy, in its own process group, with
-   `--timeout` seconds. The whole process group is stopped afterwards.
+   `--timeout` seconds. The whole process group is stopped afterwards, also when
+   you press Ctrl-C (the tool then exits 130 without a report).
+5. if the test failed, plants the fault in another fresh copy and runs it again,
+   so a single flaky failure is not reported as `caught`.
 
 The child gets a minimal environment: `PATH`, `TMPDIR`, a fresh `HOME`, and
 `CT_FLOW_ID`, `CT_TEST_FILE`, `CT_ASSERTIONS_FILE`, `CT_EVIDENCE_DIR`,
@@ -81,22 +87,58 @@ The child gets a minimal environment: `PATH`, `TMPDIR`, a fresh `HOME`, and
 settings are not passed on. The test cannot tell a control run from a fault run.
 
 Only flows with `target: local` run, and `flows.yaml` must declare a reviewed
-`local` target (`data`, `confirmed_by`).
+`local` target (`data`, `confirmed_by`; `data: writable-test` when `run.reset`
+is set).
 
 Results per fault and flow:
 
 | result | meaning |
 | --- | --- |
-| `caught` | the test command exited non-zero with the fault planted |
+| `caught` | the test command exited non-zero with the fault planted, in two fresh runs |
+| `unrepeatable` | it failed once, then passed or timed out on the repeat; neither caught nor missed |
 | `missed` | the test command exited 0 with the fault planted |
 | `not_applied` | the fault could not be planted; the test was not run |
 | `timed_out` | the test did not finish in time; neither caught nor missed |
 
+`caught` says only that the command exited non-zero. The reason is not checked:
+a fault that breaks an import or the build, or an unrelated failure that
+happens twice, counts too. Read `output.txt` (with `--keep`) when it matters.
+The JSON repeats this in `caught_means`.
+
 JSON goes to stdout and a short summary to stderr. Every result lists the
-control result, the exit code and whether the flow was expected to catch the
-fault. Exit codes: 0 when every expected flow caught every fault; 1 when an
-expected flow missed, timed out or a fault did not apply; 2 when there are no
-usable results (invalid input, a failed control, or the original changed).
+control result, the exit code (and `repeat_exit_code` when the test was run
+again) and whether the flow was expected to catch the fault. `warnings` lists
+anything that weakens the results, such as linked dependency folders. Exit
+codes: 0 when every expected flow caught every fault; 1 when an expected flow
+missed, was unrepeatable, timed out or a fault did not apply; 2 when there are
+no usable results (invalid input, a failed control, the original changed, or the
+test would load code from the original project).
+
+## Linked dependency folders
+
+By default the copies contain no `node_modules` or virtualenv. If the test needs
+them, the control fails and the error points at `--link-deps`, which links the
+top-level `node_modules`, `.venv` and `venv` of the original into every copy.
+Linked folders are shared, not isolated: anything the test or `run.reset`
+writes inside them changes the original. The report lists them under
+`linked_dependencies`, adds a warning, and warns again if any file in them
+changed during the run.
+
+A linked folder can also make the test load the original product instead of the
+copy, and then a planted fault would be reported as `missed` although the test
+never ran against it. Before running anything, the tool looks in every
+dependency folder the test can reach (linked ones, and any project virtualenv or
+`node_modules/.bin` on `PATH` or in the test command) for:
+
+- `.pth` and `.egg-link` files and `__editable__` finders of editable installs
+  (`pip install -e`) that point into the project outside that folder;
+- links, such as pnpm, Yarn and npm workspace packages, that resolve into the
+  project outside that folder.
+
+It also refuses a `PATH` entry or an absolute test command inside the project
+that is not a dependency folder. Any of these stops the run with exit 2 and
+names the file. Install the product non-editably, use an environment outside the
+project, or have the test import the product from its working directory.
 
 The original project's fingerprint (`ct_core.identity`) and `flows.yaml` are
 compared before and after; if either changed, the run is reported as an error.
@@ -107,15 +149,20 @@ names the folder, and each run's `output.txt` is kept there.
 
 - Results cover only the listed faults. They are not a general test-quality
   score: a test that catches every listed fault can still miss others.
-- Caught means "exited non-zero". A test that fails for an unrelated reason
-  (for example a crash caused by the fault breaking imports) still counts.
+- Caught means "exited non-zero twice". A test that fails for an unrelated
+  reason (for example a crash caused by the fault breaking imports) still counts.
 - The fault only exists in the copy. If the test talks to a server started from
   the original project, a shared database or a remote service, it does not see
   the fault and will report `missed`. The test command must start the product
-  from its working directory, or `run.reset`/the test must boot it there.
-- Linked dependency folders are shared with the original. A test that installs
-  or writes into `node_modules` or a virtualenv changes the original's copy of
-  it. Nested dependency folders (for example in a monorepo) are not linked.
+  from its working directory, or `run.reset`/the test must boot it there. The
+  check for code loaded from the original covers only the cases listed above:
+  a test that changes directory, a `PYTHONPATH` or `NODE_PATH` set inside the
+  test, a loader configured elsewhere, or a dependency folder that is not at the
+  top level is not detected.
+- With `--link-deps`, writes into linked folders reach the original. They are
+  reported as a warning (by size and modification time), not undone and not
+  treated as an error. Nested dependency folders (for example in a monorepo)
+  are not linked.
 - Git submodules and files outside the project are not copied.
 - Each fault and flow pair costs a full project copy and test run; select the
   flows a fault concerns.

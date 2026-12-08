@@ -39,13 +39,13 @@ in a README or in your head: put it in the registry, then prove it with the tool
 | `run.install`, `run.boot` | Install once; start everything in the foreground (`docker compose up`, not `up -d`). `ct-env.py up` runs it as a managed background process group, waits for each check in `run.services`, and records pid and log under `.clickthrough/runs/env/`. |
 | `run.seed` | Load the test data: at least one account per role, two tenants if the product has tenants, an empty account for first-visit flows. |
 | `run.reset` | Back to the seeded state in seconds, between flows. Required: `ct-env.py reset` fails if it is missing. |
-| `run.stop`, `run.services`, `run.base_url` | A stop command only if `boot` leaves daemons behind (the tool already stops the process group it started); one `{name, check: "GET /health"}` or `{name, check: "TCP localhost:PORT"}` per part; the local URL. |
+| `run.stop`, `run.services`, `run.base_url` | A stop command only if `boot` leaves daemons behind (the tool already stops the process group it started), written as an argument array such as `[docker, compose, down]`: a string is treated as a description and never run; one `{name, check: "GET /health"}` or `{name, check: "TCP localhost:PORT"}` per part; the local URL. |
 | `run.env` | The NAMES of the shell variables the product needs, for example `[DATABASE_URL, CT_OWNER_PASSWORD]`. Only these reach the product, plus a minimal base. Local values go in your shell or a git-ignored file, never in the registry. |
 | `personas` | Each kind of user, with an `auth` hint that names the variables holding the credentials, never the credentials. `ct-env.py personas` lists them. |
 | `targets` | A `local` entry with `data: writable-test` and `confirmed_by`. The tool refuses anything else and any non-loopback `base_url`. |
 
 Commands are argument arrays (preferred) or strings; a string runs through
-`bash -c`. Put the real work in scripts under `clickthrough-tests/stack/`
+`bash -c`, except `run.stop`, which runs only as an array. Put the real work in scripts under `clickthrough-tests/stack/`
 (`seed`, `reset`, optional `up`/`down` wrappers for CI) and point `run:` at them.
 Keep beside them: `env.test` (variable names and local-only values for people
 to export), `accounts.md` (each test account: role, tenant, how to sign in) and

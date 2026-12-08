@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Test the tests: plant listed faults in disposable copies and see which flow tests notice.
 
-Usage: ct-mutate.py --faults FILE --flow F001 [--flow F002] -- <test command>
+Usage: ct-mutate.py --faults FILE --flow F001 [--flow F002] [--link-deps] -- <test command>
 
 `{test_file}` in the command is replaced by the flow's test_file. Each run uses a
 fresh copy of the project; the original is never modified. Results cover only the
@@ -24,8 +24,13 @@ from ct_core import digest, identity
 
 SCOPE = ('Results cover only the listed faults in this file. They are not a general '
          'test-quality score and do not show that other breakages would be noticed.')
+CAUGHT_MEANS = ('caught means the test command exited non-zero in two fresh runs with the fault planted. '
+                'The reason is not checked: a fault that stops the code loading or building, or an unrelated '
+                'failure, also counts. A fault that failed once and passed on the repeat is unrepeatable.')
+LINK_WARNING = ('Dependency folders were linked from the original project, not copied. Anything the test or '
+                "run.reset writes inside them changes the original, and code loaded from them is the original's.")
 SKIP = {'.git', 'node_modules', '.venv', 'venv', '__pycache__'}
-LINKED = ('node_modules', '.venv', 'venv')   # top-level dependency folders: linked, never copied
+LINKED = ('node_modules', '.venv', 'venv')   # top-level dependency folders: linked only with --link-deps
 SAFE_ID = re.compile(r'[A-Za-z0-9_-]+')
 
 
@@ -91,7 +96,7 @@ def project_files(root):
         yield name
 
 
-def copy_project(root, dest):
+def copy_project(root, dest, link):
     for name in project_files(root):
         source, target = root / name, dest / name
         if not (source.is_symlink() or source.is_file()):
@@ -101,9 +106,91 @@ def copy_project(root, dest):
             os.symlink(os.readlink(source), target)
         else:
             shutil.copy2(source, target)
-    for name in LINKED:
-        if (root / name).is_dir() and not (dest / name).exists():
+    for name in link:
+        if not (dest / name).exists():
             os.symlink(root / name, dest / name)
+
+
+def inside(path, folder):
+    try:
+        path.relative_to(folder)
+        return True
+    except ValueError:
+        return False
+
+
+def walk(top):
+    """Every entry under top, without following links into other folders."""
+    stack = [str(top)]
+    while stack:
+        try:
+            with os.scandir(stack.pop()) as entries:
+                for entry in entries:
+                    if entry.is_dir(follow_symlinks=False):
+                        stack.append(entry.path)
+                    yield entry
+        except OSError:
+            continue
+
+
+def dependency_leaks(root, folder):
+    """Links, .pth files and editable-install finders in a dependency folder that load code
+    from the original project, where a planted fault does not exist."""
+    real, top = root.resolve(), (root / folder).resolve()
+    prefixes = '|'.join(re.escape(str(r)) for r in {root, real})
+    found = []
+    for entry in walk(top):
+        path, candidates = Path(entry.path), []
+        if entry.is_symlink():
+            candidates = [entry.path]
+        elif entry.name.endswith(('.pth', '.egg-link')) or (entry.name.startswith('__editable__') and entry.name.endswith('.py')):
+            try:
+                text = path.read_text(errors='replace')
+            except OSError:
+                continue
+            candidates = re.findall(f'(?:{prefixes})' + r'[^\'"\s,;)\]]*', text)
+            if not entry.name.endswith('.py'):
+                candidates += [str(path.parent / line.strip()) for line in text.splitlines()
+                               if line.strip() and not line.lstrip().startswith(('#', 'import'))]
+        for candidate in candidates:
+            target = Path(candidate).resolve()
+            if inside(target, real) and not inside(target, top):
+                found.append(f'{folder}/{path.relative_to(top)} -> {target.relative_to(real)}')
+                break
+    return found
+
+
+def dependency_folders(root, command, link):
+    """(top-level dependency folders the test can load code from, PATH or command entries that would run
+    the original project's own files)."""
+    real = root.resolve()
+    folders = {name for name in LINKED if link and (root / name).is_dir()}
+    original = []
+    entries = os.environ.get('PATH', '').split(os.pathsep)
+    if os.path.isabs(command[0]):
+        entries.append(os.path.dirname(command[0]))
+    for entry in entries:
+        if not entry or not os.path.isabs(entry) or not inside(Path(entry).resolve(), real):
+            continue
+        top = Path(entry).resolve().relative_to(real).parts[:1]
+        if top and (top[0] in LINKED or (real / top[0] / 'pyvenv.cfg').is_file()):
+            folders.add(top[0])
+        else:
+            original.append(entry)
+    return sorted(folders), original
+
+
+def snapshot(root, folders):
+    seen = {}
+    for folder in folders:
+        for entry in walk(root / folder):
+            if not entry.is_dir(follow_symlinks=False):
+                try:
+                    info = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                seen[entry.path] = (info.st_size, info.st_mtime_ns)
+    return seen
 
 
 def apply_fault(fault, copy, faults_dir):
@@ -162,28 +249,29 @@ def execute(command, cwd, env, log, timeout):
         except OSError as exc:
             stream.write(f'Clickthrough: command could not start: {exc}\n')
             return 127, False
-        timed_out = False
+        timed_out, code = False, None
         try:
             code = process.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
-            timed_out, code = True, None
-        # Stop the whole group: a hung test or a server it left behind must not
-        # keep running against a copy that is about to be deleted.
-        try:
-            os.killpg(process.pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
-            pass
-        process.wait()
+            timed_out = True
+        finally:
+            # Stop the whole group, also on Ctrl-C: a hung test or a server it left
+            # behind must not keep running against a copy that is about to be deleted.
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+            process.wait()
         if timed_out:
             stream.write('\nClickthrough: command exceeded timeout; process group stopped.\n')
     return code, timed_out
 
 
-def run_once(root, base, label, flow, command, reset, timeout, fault=None, faults_dir=None):
+def run_once(root, base, label, flow, command, reset, timeout, link, fault=None, faults_dir=None):
     work = base / f'{label}-{flow["id"]}'
     copy = work / 'project'
     copy.mkdir(parents=True)
-    copy_project(root, copy)
+    copy_project(root, copy, link)
     if fault is not None:
         before = identity(copy)['product_sha256']
         reason = apply_fault(fault, copy, faults_dir)
@@ -194,7 +282,7 @@ def run_once(root, base, label, flow, command, reset, timeout, fault=None, fault
     env = child_env(work, flow)
     log = work / 'output.txt'
     if reset:
-        code, timed_out = execute(['/bin/sh', '-c', reset], copy, env, log, timeout)
+        code, timed_out = execute(reset, copy, env, log, timeout)
         if code != 0:
             raise RuntimeError(f'run.reset {"timed out" if timed_out else "failed"} in {label} copy for {flow["id"]}; '
                                'results would not be comparable')
@@ -209,10 +297,27 @@ def run_once(root, base, label, flow, command, reset, timeout, fault=None, fault
     return {'result': result, 'exit_code': code}
 
 
+def reset_command(registry):
+    """run.reset as an argument vector, in the same forms ct-env accepts: an array, or a string run by bash -c."""
+    run = registry.get('run') if isinstance(registry.get('run'), dict) else {}
+    value = run.get('reset')
+    if value in (None, '', []) or (isinstance(value, str) and not value.strip()):
+        return None
+    if isinstance(value, str):
+        if not shutil.which('bash'):
+            raise InputError('run.reset is a string and needs bash on PATH; use an argument array instead')
+        return ['bash', '-c', value]
+    if isinstance(value, list) and all(isinstance(x, str) and x for x in value):
+        return list(value)
+    raise InputError('run.reset must be a string or an array of strings')
+
+
 def summary_text(report):
     lines = ['Clickthrough fault check: ' + SCOPE]
     if report.get('error'):
         lines.append('ERROR: ' + report['error'])
+    for warning in report.get('warnings', []):
+        lines.append('WARNING: ' + warning)
     lines.append('Control (no fault): ' + ', '.join(f'{c["flow"]} {c["result"]} (exit {c["exit_code"]})'
                                                      for c in report['controls']))
     for fault in report['faults']:
@@ -237,6 +342,9 @@ def main(argv=None):
     parser.add_argument('--flow', action='append', required=True, help='flow id from flows.yaml; repeatable')
     parser.add_argument('--timeout', type=float, default=300, help='seconds per test run')
     parser.add_argument('--keep', action='store_true', help='keep the temporary copies and their output')
+    parser.add_argument('--link-deps', action='store_true',
+                        help='link top-level node_modules, .venv and venv from the original into each copy '
+                             '(shared, not isolated: writes inside them change the original)')
     parser.add_argument('command', nargs=argparse.REMAINDER)
     args = parser.parse_args(argv)
     root = Path(args.project).resolve()
@@ -251,6 +359,10 @@ def main(argv=None):
     local = next((t for t in registry.get('targets') or [] if isinstance(t, dict) and t.get('name') == 'local'), None)
     if not local or not local.get('confirmed_by') or not local.get('data'):
         raise InputError('flows.yaml needs a reviewed local target (name: local, data, confirmed_by)')
+    reset = reset_command(registry)
+    if reset and local.get('data') != 'writable-test':
+        raise InputError('run.reset is declared but the local target does not say data: writable-test; '
+                         'ct-mutate runs reset only against confirmed writable test data, as ct-env does')
     flows = []
     for fid in dict.fromkeys(args.flow):
         flow = by_id.get(fid)
@@ -263,7 +375,19 @@ def main(argv=None):
         flows.append(flow)
     faults_path = Path(args.faults).resolve()
     faults = load_faults(faults_path, set(by_id))
-    reset = ((registry.get('run') or {}).get('reset') or '').strip()
+    folders, original = dependency_folders(root, command, args.link_deps)
+    problems = [f'{entry} is inside the project, so the test would run the original files there, not the copy'
+                for entry in original]
+    for folder in folders:
+        problems += [f'{leak} loads code from the original project' for leak in dependency_leaks(root, folder)]
+    if problems:
+        raise InputError('cannot check faults honestly: the test would load product code from the original project, '
+                         'where the planted fault does not exist, so a missed result would be false. '
+                         + '; '.join(problems[:5]) + ('; and more' if len(problems) > 5 else '')
+                         + '. Use a non-editable install or an environment outside the project, '
+                         'or have the test import the product from its working directory')
+    link = [name for name in LINKED if args.link_deps and (root / name).is_dir()]
+    before_deps = snapshot(root, folders)
 
     before = identity(root)['product_sha256']
     registry_hash = digest(registry_path)
@@ -271,15 +395,22 @@ def main(argv=None):
     selected = [f['id'] for f in flows]
     report = {'version': 1, 'scope': SCOPE, 'status': 'running', 'command': command,
               'timeout_seconds': args.timeout, 'product_sha256': before, 'flows': selected,
+              'caught_means': CAUGHT_MEANS, 'linked_dependencies': link, 'warnings': [],
               'controls': [], 'faults': []}
+    if link:
+        report['warnings'].append(LINK_WARNING)
     try:
         for flow in flows:
-            control = run_once(root, base, 'control', flow, command, reset, args.timeout)
+            control = run_once(root, base, 'control', flow, command, reset, args.timeout, link)
             report['controls'].append({'flow': flow['id'], **control})
         if any(c['result'] != 'passed' for c in report['controls']):
             report['status'] = 'control_failed'
             report['error'] = ('a flow test did not pass on the unmodified copy; '
                                'fault results would be meaningless, so no faults were run')
+            unlinked = [name for name in LINKED if (root / name).is_dir() and name not in link]
+            if unlinked:
+                report['error'] += ('. The copies do not contain ' + ', '.join(unlinked)
+                                    + '; if the test needs them, see --link-deps')
         else:
             for fault in faults:
                 entry = {'id': fault['id'], 'description': fault['description'],
@@ -287,8 +418,15 @@ def main(argv=None):
                          'unchecked_expectations': [f for f in fault['expect_caught_by'] if f not in selected],
                          'results': []}
                 for flow in flows:
-                    outcome = run_once(root, base, fault['id'], flow, command, reset, args.timeout,
+                    outcome = run_once(root, base, fault['id'], flow, command, reset, args.timeout, link,
                                        fault, faults_path.parent)
+                    if outcome['result'] == 'caught':
+                        # One failure can be flaky: plant the fault in a fresh copy and run again.
+                        again = run_once(root, base, fault['id'] + '.repeat', flow, command, reset,
+                                         args.timeout, link, fault, faults_path.parent)
+                        outcome['repeat_exit_code'] = again['exit_code']
+                        if again['result'] != 'caught':
+                            outcome['result'] = 'unrepeatable'
                     if outcome.get('reason'):
                         entry['reason'] = outcome.pop('reason')
                     entry['results'].append({'flow': flow['id'], 'control': 'passed', **outcome,
@@ -303,6 +441,12 @@ def main(argv=None):
         else:
             shutil.rmtree(base, ignore_errors=True)
     report['original_unchanged'] = identity(root)['product_sha256'] == before and digest(registry_path) == registry_hash
+    after_deps = snapshot(root, folders)
+    changed = sorted(k for k in set(before_deps) | set(after_deps) if before_deps.get(k) != after_deps.get(k))
+    if changed:
+        report['warnings'].append(f'{len(changed)} file(s) in the original {", ".join(folders)} changed during the '
+                                  f'run (for example {os.path.relpath(changed[0], root)}): the test or run.reset '
+                                  'wrote into a shared dependency folder')
     if not report['original_unchanged']:
         report.update(status='error', error='the original project changed during the run; results are not trusted')
     print(json.dumps(report, indent=2))
@@ -316,6 +460,9 @@ def main(argv=None):
 if __name__ == '__main__':
     try:
         sys.exit(main())
+    except KeyboardInterrupt:
+        print('Clickthrough: interrupted; the running test was stopped and no report was written', file=sys.stderr)
+        sys.exit(130)
     except (ValueError, OSError, KeyError, TypeError, yaml.YAMLError) as exc:
         print('Clickthrough: ' + str(exc), file=sys.stderr)
         sys.exit(2)
