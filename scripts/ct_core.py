@@ -111,7 +111,10 @@ def redact(value, extra_keys=(), patterns=()):
 def flow_digest(flow):
     fields = ('id', 'goal', 'route', 'persona', 'surfaces', 'start', 'preconditions',
               'steps', 'persisted', 'side_effects', 'target', 'read_only', 'test_file')
-    return hashlib.sha256(json.dumps({k: flow.get(k) for k in fields}, sort_keys=True).encode()).hexdigest()
+    pinned = {k: flow.get(k) for k in fields}
+    if flow.get('probes'):  # only when declared, so receipts of flows without probes stay valid
+        pinned['probes'] = flow['probes']
+    return hashlib.sha256(json.dumps(pinned, sort_keys=True).encode()).hexdigest()
 
 
 def read_registry(root):

@@ -144,6 +144,8 @@ Each is a separate script installed into `.clickthrough/bin/`.
 | Check what an AI agent inside the product did, from a recorded trace | `ct-trace.py` | [AI checks](docs/ai-checks.md) |
 | Run several flows at once without losing results | `ct-parallel.py` | [parallel runs](docs/parallel.md) |
 | Verdict on the pull request: summary, annotations, JUnit | `ct-summary.py` | [pull requests](docs/pull-requests.md) |
+| The runner itself checks saved data and side effects | `probes` in a flow | [outcome checks](docs/outcome-checks.md) |
+| Several users in one journey, denial checks, browser clock | quick-check steps | [multi-user and time](docs/multi-user.md) |
 | Remove old run folders that nothing references | `ct-prune.py` | [retention](docs/retention.md) |
 
 The `ct-repro` skill turns a user complaint into a reproduction, and `ct-env` and

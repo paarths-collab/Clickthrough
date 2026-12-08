@@ -58,6 +58,12 @@ flows at once), `ct-history.py` (per-flow history and fix verification) and
 now edits `flows.yaml` in place, keeping comments, and concurrent updates no
 longer overwrite each other. The CI template executes the flows before the gate.
 
+A flow can declare `probes`: HTTP, command or file checks that the runner runs
+before and after the test, so saved data and side effects are observed by the
+runner and not only reported by the test. Quick checks gain several actors per
+journey, a `denied` step, a best-effort simultaneous step and browser-clock
+steps; results after a clock change are marked "browser clock only".
+
 The installer recovers from a stale lock, follows a symlinked rules file inside
 the project, rewrites old test paths during migration, and stops when both old
 and new audit folders exist.
