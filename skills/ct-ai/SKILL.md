@@ -17,7 +17,9 @@ the screen. Full reference: `docs/ai-checks.md`.
    dispatches tools, not from the model's text. If the product keeps
    Anthropic-style message history, convert it:
    `ct-trace.py convert --from anthropic messages.json --out trace.jsonl`,
-   then add memory and handoff events from the product's own log.
+   then add memory and handoff events from the product's own log. Only that
+   shape converts, and the tool will not overwrite `trace.jsonl`; map other
+   formats by hand.
 2. **Write rules per flow** (`clickthrough-tests/F012.trace.yaml`), from
    the flow's expectations and the access map in ct-security: what must be
    called with which arguments, what must never be called, limits, order,
@@ -28,7 +30,9 @@ the screen. Full reference: `docs/ai-checks.md`.
 3. **Run it at the end of the flow test:**
    `python3 .clickthrough/bin/ct-trace.py check --trace "$CT_EVIDENCE_DIR/agent-trace.jsonl" --rules clickthrough-tests/F012.trace.yaml`.
    Results are appended to `CT_ASSERTIONS_FILE`. Exit 4 means a rule failed
-   or was not exercised; 1 means bad input.
+   or was not exercised; 1 means bad input (an invalid trace or rules file is
+   recorded as a failing assertion too). Let the test exit non-zero when
+   `ct-trace.py` does, so the cause shows.
 
 ## Rules for you
 

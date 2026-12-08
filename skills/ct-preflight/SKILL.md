@@ -27,9 +27,12 @@ Do them in order. Record the exact command and result for each.
    this does and does not tell you: these tests were written by the builder
    and may pass while the product is unusable.
 5. **Boot the whole stack with seed data.** Every part: frontend, backend,
-   database, workers, MCP servers. If `clickthrough-tests/stack/` exists, use
-   its `up` and `seed`. If the product will not start and nothing like it
-   exists, load `ct-env` and build one before giving up. If there is no
+   database, workers, MCP servers. If the registry has a `run:` block, use
+   `python3 .clickthrough/bin/ct-env.py up` then `ct-env.py seed` (local,
+   confirmed test data only); `ct-env.py status` says whether it is healthy.
+   Else if `clickthrough-tests/stack/` exists, use its `up` and `seed`. If the
+   product will not start and nothing like it exists, load `ct-env` and build
+   one before giving up. If there is no
    single command that does it, write down the sequence that works and put
    it in the registry.
 6. **Check each part really responds** through the door a user uses (see
@@ -52,8 +55,9 @@ Do them in order. Record the exact command and result for each.
    Flows change data, and a flow run on another
    flow's leftovers fails for the wrong reason. Find the command that puts
    data back to a known state (re-seed, test database, transaction
-   rollback). If there is none, say so, log a tool gap, and plan for each
-   test to create its own fresh user and data.
+   rollback); declared as `run.reset`, it runs as `ct-env.py reset`, which
+   fails when none is declared. If there is none, say so, log a tool gap, and
+   plan for each test to create its own fresh user and data.
 8. **Check your own tools.** You need a way to act through the user's door,
    to see what the user sees (screen, output, response), to read saved data
    without writing, and to read logs. Pick tools that fit this product and

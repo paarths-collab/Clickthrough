@@ -20,7 +20,10 @@ updated registry. Read `.clickthrough/guide.md` first.
 
 ## For each finding, in order
 
-1. **Reproduce.** Run the flow's test (or walk it) and watch it fail. For a
+1. **Reproduce.** Run the flow's test (or walk it) and watch it fail. Run it
+   through `ct.py run` so a failing receipt is on record: `ct-history.py bugs` cannot verify a fix it
+   never saw fail. A report from a user, not an audit, goes through `ct-repro`
+   first. For a
    `likely_broken` flow with no test, write the test first from the flow's
    steps. If it does not fail, the finding may be wrong: mark it
    `pass` with evidence, or note why it cannot be reproduced, and move on.
@@ -30,15 +33,22 @@ updated registry. Read `.clickthrough/guide.md` first.
    symptom downstream. Match the project's conventions. Do not weaken a
    check, skip a test, catch-and-ignore an error, or widen permissions to
    make a flow pass.
-4. **Prove it.** Rerun the flow's test: it must now pass for real, and
-   check the result, not the message (saved data, other user's view,
-   email, audit row). Then run the other routes to the same goal and the
-   flows that share the files you changed.
+4. **Prove it.** Rerun the flow's test through `ct.py run`: it must now pass
+   for real, and check the result, not the message (saved data, other user's
+   view, email, audit row). Then run the other routes to the same goal and the
+   flows that share the files you changed (`ct-affected.py --base <commit
+   before the fix>` lists them; `CANNOT NARROW` means run every flow). A test
+   that passes only sometimes is not a fix: `ct-repeat.py` (see `ct-parallel`).
 5. **Keep the test.** The flow test stays in `clickthrough-tests/` so the bug
    cannot come back silently. Add a unit test too if the project has the
    pattern.
 6. **Record it.** In the registry: `status: pass`, new `last_run` evidence,
-   and `fixed_in: {commit: "<sha>", run: "<run-id>"}`. In `decisions.md`: what was wrong, what you
+   and in the bug register `fixed_in: {commit: "<sha>", run: "<run-id>"}`, with
+   the run that holds the passing receipt. Then
+   `python3 .clickthrough/bin/ct-history.py bugs` says whether the fix was seen:
+   `fix_verified` needs an executed failing receipt before it and an executed
+   passing one after, on a changed product; an agent-reported pass never
+   verifies (`docs/history.md`). In `decisions.md`: what was wrong, what you
    changed, how you proved it.
 7. **Commit one fix per finding**, with the flow id in the message.
 

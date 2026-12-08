@@ -89,7 +89,8 @@ marking its own homework. For every **P0** flow with `persisted` or
   saved item. Assert `status`, `body_contains`, `json` pointer values.
 - `command`: an argument array (never a shell string) that runs a small project
   script, for example one that queries the test database or counts files in the
-  captured-mail folder. Assert `exit_code`, `stdout_contains`.
+  captured-mail folder. Assert `exit_code`, `stdout_contains`. The `local`
+  target must say `data: writable-test` and `confirmed_by`.
 - `file`: a Git-ignored file or folder inside the project, such as a local
   outbox or upload folder. Assert `exists`, `contains`.
 
@@ -99,11 +100,40 @@ title, a new email address) and probe for that value, so the before-check finds
 it absent. A probe that holds before and after "proved nothing" and fails the
 flow. Entries no probe backs are reported as "claimed by the test only".
 
-What probes cannot prove: a command probe trusts the project's script, so keep
+A probe that fails, errors or holds before the test fails the flow even when
+the test exited 0. What probes cannot prove: a command probe trusts the project's script, so keep
 it small and readable; the test process could have made the change itself, so a
 probe does not replace reviewing the test; probes run only on a local target.
 Do not loosen a probe to get a pass, and do not write `"source": "runner"` in
 test assertions (the run is refused as a failure).
+
+### Bad days, accessibility, several people, time
+
+The pack's configured browser journeys (`ct.py init`, `ct.py check --mode local`,
+`ct.py verify`; Playwright, Python 3.10+) have steps for these; you can also
+write the same scenario in your own test tool.
+
+| To check | Step | Know this |
+|---|---|---|
+| a failed request, a lost answer, a slow save, no network | `fail_request`, `drop_response`, `delay_request`, `offline`/`online`, then `clear_faults` | Then assert what was saved (exactly one record, not two). A fault that never matched a request fails the flow. These act in the browser: they do not test server-side timeouts or a crash mid-write. |
+| accessibility of a state (dialog open, error shown) | `accessibility` (axe-core, fails at `serious` unless `impact` says otherwise) | Covers only part of accessibility; keyboard use, focus order and screen readers still need a person. |
+| several people in one journey | `actors: [alice, bob]`, each step names its `actor` | Own browser context each; each still signs in through the product. |
+| a person must be refused | `denied` with `status`, `redirect_to` or `selector` + `value`, and `absent_text` taken from the protected item | `count` of 0 only shows an element is missing. A 403 from CSRF protection is not an ownership check. |
+| two people act at once | `together` (2 to 5 clicks, one per actor) | Best-effort ordering, not a guaranteed race: repeat it before trusting a result (`ct-repeat.py` runs a registered flow several times). |
+| expiry, countdowns, "expires in N days" | `clock_install`, `clock_advance` | **Browser clock only.** The server's clock does not move, so server-side expiry and server-rendered dates are not tested. Assertions after a request made once the clock moved are flagged "browser clock only". Declare `server_time` only if you really moved server time another way; it is recorded, not verified. |
+
+Details: `docs/quickstart.md`, `docs/multi-user.md`. These journeys write their
+own output folder and no receipt, and never touch `flows.yaml`: a pass there
+does not make a flow `pass` or count toward READY, and passes no coverage check.
+A flow that must count still needs a test run through `ct.py run`; cite the
+journey's report as supporting evidence.
+
+### A flow through an AI agent in the product
+
+If the flow goes through an LLM agent, chatbot or the product's own MCP tools,
+the page can look right while the agent did the wrong thing. Load `ct-ai`: the
+test ends with `ct-trace.py check`, which appends one assertion per rule to
+`CT_ASSERTIONS_FILE`.
 
 What to check at the end of each flow comes from `ct-patterns`: the
 result after a refresh, the other user's view, the email and its links,
@@ -139,9 +169,29 @@ Have each test save a screenshot of the final state, and of the page at the
 moment of failure, to the folder in the `CT_EVIDENCE_DIR` environment
 variable when it is set: `<CT_EVIDENCE_DIR>/<flow-id>/final.png` and
 `failure.png`. Print the values it observed, so the output alone shows what
-happened. When `CT_RECORD=1` is set (the verifier sets it), also record a
+happened. When `CT_RECORD=1` is set (`ct.py run` sets it), also record a
 video and a step trace for screen flows, or a full request and response
 transcript for API, CLI and job flows, into the same folder.
+
+## Would the test notice? `ct-mutate.py`
+
+For a P0 flow, check that its test fails when the product breaks. Write a
+small `.clickthrough/faults.yaml` (each fault: `id`, a user-terms `description`,
+`expect_caught_by` flow ids, and a `file` with a `find` that occurs exactly once
+and a `replace`, or a `patch`), then:
+
+```bash
+python3 .clickthrough/bin/ct-mutate.py --faults .clickthrough/faults.yaml \
+  --flow F001 --timeout 120 -- python3 {test_file}
+```
+
+It plants each fault in a throwaway copy of the project and runs the test
+there. `caught` means the command exited non-zero twice, not that it failed for
+the right reason; `missed` means the test exited 0 with the product broken,
+so that test is not evidence for the flow: fix the test. `not_applied` is not
+a catch. It covers only the faults you listed, runs only `local` flows, and
+changes no status or receipt. If the test talks to a server started from the
+original project, it cannot see the fault (`docs/test-the-tests.md`).
 
 ## Order of work
 
@@ -163,9 +213,12 @@ When every flow has a test file or is `blocked` with a reason, run
 ## Capture results through the runner
 
 Use `python3 .clickthrough/bin/ct.py run --flow <id> --run-id <run> --target local
---environment <non-secret stack description> -- <test command>` (one shell line).
-Tests write actual `{expected, observed, passed, case_ids, check_ids}` assertion
+--environment <non-secret stack description> -- <test command>`. The command
+after `--` runs as an argument vector, without a shell (`bash -c` for a
+pipeline). Tests write actual `{expected, observed, passed, case_ids, check_ids}` assertion
 records to `CT_ASSERTIONS_FILE`, and evidence to `CT_EVIDENCE_DIR`. Do not copy a
 prewritten passing array. The runner hashes test, product and artifacts and prints
-the registry patch. The evaluation phase independently reviews and accepts it.
+the registry patch; leave `--update`, which writes the flow's `status`,
+`last_run` and `finding`, to `ct-evaluate`. The evaluation phase
+independently reviews and accepts it.
 A command exiting zero without recorded assertions is not a verified flow.

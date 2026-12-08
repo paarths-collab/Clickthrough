@@ -73,7 +73,7 @@ to the result they can see and that is still there when they come back.
 | `.clickthrough/flows.yaml` | The registry: product, how to run it, personas, surfaces, goals, flows, status. Single source of truth. May be committed when authorized. |
 | `.clickthrough/guide.md` | This file. |
 | `.clickthrough/tool-gaps.md` | Things you wanted to do and could not. May be committed when authorized. |
-| `.clickthrough/bin/` | Helper scripts: `new-run.sh`, `collect-run.sh`, `ct-check.py`, `ct-inventory.py` (code dissection), `ct-double.py` (stand-in for outside services that records what the product sends). |
+| `.clickthrough/bin/` | The helper scripts, listed under "Tools" below. |
 | `.clickthrough/runs/<run-id>/` | One folder per run: `run.json`, `decisions.md`, `report.md`, `evidence/`, `raw/`. Never committed. |
 | `.clickthrough/bugs.yaml` | The bug register: every bug found, once, across all runs, with the flows it breaks and its status. May be committed when authorized. |
 | `.clickthrough/proof/<bug-id>/` | Private, Git-ignored bug recordings. Share only reviewed, sanitized derivatives. |
@@ -81,6 +81,39 @@ to the result they can see and that is still there when they come back.
 | `.clickthrough/batches.md`, `.clickthrough/next.md` | Batch plan and "continue here" note for long audits (`ct-parallel`). May be committed when authorized. |
 | `.clickthrough/cases/<surface-id>.yaml` | Component card and every case for one component (`ct-cases`). May be committed when authorized. |
 | `clickthrough-tests/` | One test file per flow, plus `<surface-id>.cases.*` table tests. May be committed when authorized. |
+
+## Tools
+
+Run as `python3 .clickthrough/bin/<name>` from the project root (`new-run.sh`
+and `collect-run.sh` with `bash`). Each skill names the one it needs; this is the
+whole list. The guides are in the Clickthrough repository's `docs/` folder; only
+`runner.md` and `service-doubles.md` are copied into `.clickthrough/templates/`.
+
+| Tool | Use | Guide |
+|---|---|---|
+| `new-run.sh`, `collect-run.sh` | start a run folder; copy the session log into it | this file |
+| `ct-inventory.py` | map entry points in the code | `ct-discover` |
+| `ct-intent.py` | gaps, questions and conflicts between registry and intent; `--record` | `docs/requirements-check.md` |
+| `ct-pairs.py CARD [--all]` | combinations to test from a case card | `docs/pairwise.md` |
+| `ct-approve.py cases\|plan --by WHO` | a person's approval of expectations or the plan | `docs/approved-rules.md` |
+| `ct-env.py up\|seed\|reset\|status\|personas\|down` | the local test stack from `run:` | `docs/environments.md` |
+| `ct-double.py` | stand-in for outside services that records what the product sends | `docs/service-doubles.md` |
+| `ct-trace.py check\|convert` | rules over a recorded AI-agent trace | `docs/ai-checks.md` |
+| `ct.py run` / `ct.py record` | execute a flow's test / keep a walk made with your own tools (agent-reported) | `docs/runner.md`, `docs/native-evidence.md` |
+| `ct-parallel.py`, `ct-repeat.py` | many flows at once; one flow many times (flaky?) | `docs/parallel.md`, `docs/flaky.md` |
+| `ct-affected.py --base REF` | flows a change could affect, or `CANNOT NARROW` (run everything) | `docs/change-aware.md` |
+| `ct-mutate.py` | does a flow's test notice a planted fault? | `docs/test-the-tests.md` |
+| `ct-review.py` | packets, findings and their resolution for a fresh-session review | `docs/fresh-review.md` |
+| `ct-check.py` | validate the registry; `--require-ready` is the release gate | `docs/runner.md` |
+| `ct-history.py flows\|bugs\|snapshot` | stability over time; were fixes seen to work | `docs/history.md` |
+| `ct-prune.py` | list or delete old runs (run `ct-history.py snapshot` first) | `docs/retention.md` |
+| `ct-dashboard.py`, `ct-summary.py` | one-page view; pull-request summary | `docs/dashboard.md`, `docs/pull-requests.md` |
+| `ct.py init\|check\|verify` | configured browser journeys: faults, accessibility, several people, clock | `docs/quickstart.md`, `docs/multi-user.md` |
+| `ct-guard.py` | flag edits to reviewed test paths against a trusted base | `docs/quickstart.md` |
+| `ct-hook.py`, `ct-mcp.py` | opt-in Claude Code Stop hook; read-only MCP server | `docs/hooks.md`, `docs/mcp.md` |
+
+A tool reports; it does not decide. Say "not verified" for anything a tool
+could not check, and name the tool's stated limit.
 
 ## Targets: code, local copy, staging, production
 
@@ -237,7 +270,10 @@ evidence for one flow is: the test's output, a screenshot of the final state
 (`final.png`) and of the failure, if any (`failure.png`), any failed network
 calls or console errors, and the result of checking what was saved.
 
-Later passes get their own folders so nothing is overwritten:
+Runs through `ct.py run` write each attempt to its own
+`evidence/<attempt-id>/` folder (`output.txt`, `assertions.json`, `result.json`
+as the receipt, plus what the test saved). Later passes by hand get their own
+folders so nothing is overwritten:
 `evidence/rerun/<flow-id>/` for the solo rerun of a failure and
 `evidence/walk/<flow-id>/` for the hand walk. In the registry, write
 evidence paths relative to the project root; `ct-check.py` validates execution receipts, product/test identity, and artifact hashes. A filename alone is insufficient.
@@ -267,6 +303,17 @@ Use `ct.py run` for executions and `ct-check.py --require-ready --json` for the
 release gate. Every pass/fail needs `last_run.result`: a receipt tied to the run,
 current product content, test hash, observed assertions and hashed artifacts.
 Independent review still decides whether those assertions actually test the claim.
+`ct-check.py` exits 0 when the data is valid, 1 when it is invalid, and with
+`--require-ready` 2 when it is valid but not READY.
+
+`ct.py record` keeps a walk made with your own browser or computer tools. It is
+labelled agent-reported, needs a screenshot or video saved inside the run
+folder, and does not count toward READY unless the gate is run with
+`--accept-agent-reported` (`docs/native-evidence.md`). A critical or high
+finding from a fresh-session review (`ct-review.py`) blocks READY until it is
+resolved or a named person accepts it; without a current evidence review the
+gate prints "no current independent review on record", and `--require-review`
+makes that block READY. Say so next to any READY.
 
 Critical/high open or wont-fix confirmed bugs block READY regardless of priority;
 unconfirmed serious findings mean CANNOT TELL, likely NOT READY. Every catalogued

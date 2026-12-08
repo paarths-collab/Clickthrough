@@ -24,8 +24,13 @@ Follow `.clickthrough/guide.md`. Log each step in `decisions.md`.
   --packet <dir>` and `ct-review.py record` (see `docs/fresh-review.md`).
   `ct-check.py` blocks READY while a critical or high review finding is open,
   and says "no current independent review on record" when there is none for
-  this product and `flows.yaml`. Report the reviewer as self-reported; never
-  write "independently verified".
+  this product and `flows.yaml` (`--require-review` makes that block READY).
+  `ct-review.py status` lists every finding. You close one with
+  `ct-review.py resolve --finding <review>:<id> --change "<what changed>"`,
+  or with `ct-review.py accept --finding <review>:<id> --by "<who>" --reason "<why>"`
+  when a person decides to leave it; never close one yourself without saying
+  which. Report the reviewer as self-reported; never write "independently
+  verified".
 - Expect the product to be broken. Your job is to find out how, not to
   confirm that it is fine.
 
@@ -35,14 +40,20 @@ Follow `.clickthrough/guide.md`. Log each step in `decisions.md`.
    the commands in the registry. If there is no stop command, stop the
    process that `run.boot` started. Note the commit. If it will not start,
    the verdict is CANNOT TELL; stop and report.
-2. **Run every flow test**, with `CT_EVIDENCE_DIR` set to
-   `.clickthrough/runs/<run-id>/evidence`. Save the full output to
-   `evidence/test-output.txt`. Reset data between flows if the tests do not
-   do it themselves.
-3. **Rerun each failure once, on its own**, after a reset, with
-   `CT_EVIDENCE_DIR` set to `evidence/rerun` so the first run's evidence is
-   kept. Same result: real failure. Different result: record it as flaky,
-   and treat flaky as a failure, because users hit it too.
+2. **Run every flow test through the runner**: `python3 .clickthrough/bin/ct.py run
+   --flow <id> --run-id <run-id> --target local --environment '<stack>' --update
+   -- <test command>`, or many at once with `ct-parallel.py` (see `ct-parallel`).
+   The runner sets `CT_EVIDENCE_DIR` and `CT_ASSERTIONS_FILE`, keeps the test's
+   output, and gives each attempt its own folder under
+   `.clickthrough/runs/<run-id>/evidence/`. Reset data between flows
+   (`ct-env.py reset`) if the tests do not do it themselves.
+3. **Rerun each failure once, on its own**, after a reset, through
+   `ct.py run` again: the new attempt keeps the first one's evidence. Same
+   result: real failure. Different result: record it as flaky, and treat flaky
+   as a failure, because users hit it too. To be sure which, use
+   `python3 .clickthrough/bin/ct-repeat.py --times 5 --flow <id> ...`
+   (`ct-parallel` shows the full command); `flaky` exits 3 and is never
+   recorded as a pass (`docs/flaky.md`).
 4. **Walk every P0 flow by hand**, and every failed flow, through the
    user's door, in a way that lets you see what they see (a browser or
    screenshots for a UI; the real output for a CLI, API or library).
@@ -53,9 +64,12 @@ Follow `.clickthrough/guide.md`. Log each step in `decisions.md`.
    If you have no way to see the screen, log a tool gap and say the walk
    was not done.
    A flow you can only walk with your own browser or computer tools, not
-   with a test, can be kept with `ct.py record` (see
-   `docs/native-evidence.md`): it needs the steps, the observations and a
-   capture that shows the product. Prefer a test when you can write one: a
+   with a test, can be kept with `ct.py record --flow <id> --run-id <run-id>
+   --target local --environment '<stack>' --observations <file>.json
+   --artifact <capture>` (see `docs/native-evidence.md`): it needs the steps,
+   the observations and a screenshot or video of the product saved inside
+   `.clickthrough/runs/<run-id>/`. A text note, HAR or trace does not count as
+   the capture. Prefer a test when you can write one: a
    test is reusable and anyone can rerun it; a recorded walk is one
    observation. Recorded passes are labelled agent-reported and do not count
    toward READY unless the gate is run with `--accept-agent-reported`; say
@@ -130,7 +144,11 @@ After the builder has fixed things:
 3. Rerun every flow that passed before. Fixes break other things, and that
    is exactly what a builder does not check.
 4. For a large product where a full rerun is too slow, rerun all P0 flows
-   plus every flow sharing a surface with a changed file, and say so.
+   plus the flows `python3 .clickthrough/bin/ct-affected.py --base <ref>` lists
+   (every flow sharing a surface with a changed file), and say so. If it
+   prints `CANNOT NARROW` (exit 3), run everything. The flows it does not
+   select were not re-verified, and the gate still wants a current receipt for
+   every flow.
 5. Report what is now fixed, what is still broken, and what newly broke.
 
 ## What you must not do
@@ -146,3 +164,6 @@ Compare the last summary with `ct.py status --compare <previous-summary.json>` t
 show new failures, recoveries, removed flows and remaining work. Raw evidence is
 private; use `ct.py export` for reviewed sanitized derivatives. Do not commit raw
 recordings. Save summaries under the current run with `ct.py status --save`.
+`ct-history.py flows` shows each flow's stability over time (`flaky`,
+`stable_pass`, ...) from the receipts, and `ct-dashboard.py` writes the
+one-page view for the human (`docs/history.md`, `docs/dashboard.md`).

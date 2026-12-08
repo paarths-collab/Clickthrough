@@ -57,3 +57,9 @@ Tell the human the three ways to use it:
 - quick bug hunt: "Find what is broken for users. Use ct-patterns.";
 - the building session runs `ct-ready-check` before it says "done" (the
   rules now say so).
+
+Optional, Claude Code only, and not enabled by the installer: a Stop hook
+(`.clickthrough/bin/ct-hook.py`) that sends the agent back when evidence is
+stale or failing. It is turned on by adding an entry to the project's
+`.claude/settings.json`; show the human `docs/hooks.md` and change settings
+only if they agree.

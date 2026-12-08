@@ -25,7 +25,14 @@ the human told you. Write one paragraph in `product.purpose` and list where
 it came from in `product.intent_sources`.
 
 From the intent, list who uses the product (personas) and everything it
-says they can do. If there is no written intent at all, ask the human for a
+says they can do. Once the registry is filled in, run
+`python3 .clickthrough/bin/ct-intent.py`: it lists promised surfaces no flow
+covers, built surfaces no requirement names, listed intent files that are
+missing or changed, and conflicting expectations. It reads files only and
+never edits `flows.yaml`; a person answers its questions. After you have
+reconciled the registry with it, `ct-intent.py --record` stores the intent
+files' hashes so the next run can tell which ones changed. URLs and prose
+sources are listed, not checked (`docs/requirements-check.md`). If there is no written intent at all, ask the human for a
 short description. If you are in auto mode and cannot ask, write the
 purpose from the product's own UI text, and say in the report that intent
 was inferred and missing features cannot be detected.
@@ -115,6 +122,13 @@ When the registry already exists and the product has changed: compare the
 current commit with `last_run.commit` on the flows, read what changed,
 re-walk the navigation, and add, change or retire surfaces. Mark flows that
 touch changed surfaces `untested`. Do not rebuild the registry from zero.
+
+Let the tools narrow the work, never the verdict. `ct-intent.py` reports intent
+files that changed since their hashes were recorded.
+`python3 .clickthrough/bin/ct-affected.py --base <ref>` lists the flows a code
+change could touch (exit 0), or says `CANNOT NARROW` (exit 3): then treat every
+flow as touched and run them all (`docs/change-aware.md`). Flows it does not
+select were not re-verified.
 
 ## Check your work
 

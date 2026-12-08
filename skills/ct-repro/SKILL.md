@@ -30,8 +30,9 @@ watch the product fail or not, and keep a test that shows which. Read
    in order. Look in seed data, flag config, `flows.yaml` and the code first.
    Then ask the human once, in one message, only for what you could not find.
 
-4. **Rebuild that state locally.** Use `ct-env` to seed the role, data and
-   settings. Record each step so the next run can repeat it. Never reproduce
+4. **Rebuild that state locally.** Use `ct-env` (`ct-env.py up`, `seed`,
+   `reset`; `ct-env.py personas` lists the roles you can sign in as) to seed
+   the role, data and settings. Record each step so the next run can repeat it. Never reproduce
    against production, a shared staging tenant or real customer data. If the
    state cannot be built locally, the outcome is `cannot_tell`.
 
@@ -39,7 +40,9 @@ watch the product fail or not, and keep a test that shows which. Read
    the page, form, endpoint or command. Follow the observed steps in order,
    then try the nearest variations the assumed prerequisites suggest. Record
    each attempt: state, steps, what you saw, outcome. Judge by the result:
-   what was saved, sent or shown to the other party.
+   what was saved, sent or shown to the other party. If the report says
+   "sometimes" or "once", repeat the attempt with `ct-repeat.py` (`ct-parallel`
+   shows the command) before choosing an outcome: one pass does not clear it.
 
 6. **Choose one outcome.**
    - `reproduced`: a run showed the failure. Attach evidence from that run
@@ -54,9 +57,10 @@ watch the product fail or not, and keep a test that shows which. Read
 7. **If reproduced, make it durable.**
    - Add the flow to `.clickthrough/flows.yaml`, or link the existing one,
      with the variant that failed.
-   - Write the test in `clickthrough-tests/` and run it. It must fail for the
-     reason the user hit, with the observed symptom. A failure from a setup
-     error is not a reproduction.
+   - Write the test in `clickthrough-tests/` and run it through `ct.py run`,
+     so the failing receipt is on record. It must fail for the reason the user
+     hit, with the observed symptom. A failure from a setup error is not a
+     reproduction.
    - Add the bug to `.clickthrough/bugs.yaml` with `how_known: ran`, its flow
      ids and the proof paths. Set `links.flow` and `links.bug` in the complaint.
    - Hand the bug to `ct-fix`. Do not fix it here. The test stays after the
