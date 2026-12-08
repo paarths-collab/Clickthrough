@@ -188,8 +188,8 @@ class BadDayConfigTests(unittest.TestCase):
             {'action': 'delay_request', 'method': 'POST', 'path': '/items', 'ms': 2500},
             {'action': 'clear_faults'}, {'action': 'accessibility', 'impact': 'critical'}])
         self.assertEqual(len(data['flows'][0]['steps']), 8)
-        self.assertEqual(len(quick.read_config(ROOT / 'examples/bad-day/broken.json')['flows']), 7)
-        self.assertEqual(len(quick.read_config(ROOT / 'examples/bad-day/fixed.json')['flows']), 7)
+        self.assertEqual(len(quick.read_config(ROOT / 'examples/bad-day/broken.json')['flows']), 8)
+        self.assertEqual(len(quick.read_config(ROOT / 'examples/bad-day/fixed.json')['flows']), 8)
 
     def test_invalid_fault_and_accessibility_steps_are_rejected(self):
         bad = [

@@ -290,6 +290,55 @@
           "value": 1
         }
       ]
+    },
+    {
+      "id": "F008",
+      "title": "Control: a double-clicked Place order is refused once with 409 and places one order; one named cookie is removed and the other kept; the help iframe is reported as not checked",
+      "steps": [
+        {
+          "action": "goto",
+          "path": "/order?user=f8"
+        },
+        {
+          "action": "text",
+          "selector": "#cookies",
+          "value": "Cart: 1 item \u00b7 Theme: dark"
+        },
+        {
+          "action": "accessibility",
+          "impact": "serious"
+        },
+        {
+          "action": "submit_twice",
+          "selector": "#place",
+          "expect_status": 409
+        },
+        {
+          "action": "text",
+          "selector": "#order-status",
+          "value": "Order placed"
+        },
+        {
+          "action": "reload"
+        },
+        {
+          "action": "count",
+          "selector": "#orders li",
+          "value": 1
+        },
+        {
+          "action": "clear_cookies",
+          "name": "cart"
+        },
+        {
+          "action": "reload"
+        },
+        {
+          "action": "text",
+          "selector": "#cookies",
+          "value": "Cart: empty \u00b7 Theme: dark"
+        }
+      ]
     }
   ],
   "sandbox_files": [
