@@ -12,12 +12,15 @@
 <Five lines at most, for someone who will not read the rest: can people
 use it; the worst things they will hit; how much was checked ("tested X
 of Y flows"); what you need from the human to check the rest. No jargon,
-no file names.>
+no file names. Give the agent-reported count next to the flows tested, for
+example "tested 32 of 42 flows; 10 are agent-reported, not executed by a test".>
 
 ## Verdict: <READY | NOT READY | CANNOT TELL>
 
 <Two or three sentences in plain words: can a real user use this, and what
-is the worst thing they will hit.>
+is the worst thing they will hit. Say how many passes are agent-reported
+(`ct.py record`, not executed by a test). If the gate reports "no current
+independent review on record", repeat that next to READY.>
 
 Use the verdict from `ct-check.py --require-ready --json`. Fresh receipts, all
 flows executed, reconciled inventory, required cases and coverage, and no blocking
@@ -37,13 +40,17 @@ critical/high bugs are required. Blocked/traced flows are not counted as execute
 ## Goals
 
 One row per goal, one line per route. A goal works only if every route works.
+Evidence is one of `executed` (a test ran it), `agent-reported` (recorded with
+`ct.py record`, not run by a test), `traced` (read in code, not run) or `blocked`.
 
-| Goal | Route | Flow | Priority | Status |
-|---|---|---|---|---|
-| | | | | |
+| Goal | Route | Flow | Priority | Status | Evidence |
+|---|---|---|---|---|---|
+| | | | | | |
 
 Totals: P0 <pass>/<total>, P1 <pass>/<total>, P2 <pass>/<total>,
-unverified <n>, blocked <n>.
+unverified <n>, blocked <n>, executed <n>, agent-reported <n>.
+Take the executed and agent-reported counts from `ct-check.py --json`
+(`coverage.executed`, `coverage.agent_reported`); do not count them by hand.
 
 ## All bugs
 
