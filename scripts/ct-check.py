@@ -20,7 +20,7 @@ and log a tool gap.
 """
 import argparse
 import builtins
-from ct_core import (AGENT_REPORTED, BROWSER_CLOCK_ONLY, CATEGORIES, EXECUTED, digest, identity, evidence_errors,
+from ct_core import (AGENT_REPORTED, BROWSER_CLOCK_ONLY, CATEGORIES, EXECUTED, command_runs_test_file, digest, redact, identity, evidence_errors,
                      executed_failures, item_pattern, load_review, local_file, match_pattern, not_checked_reasons,
                      observation, product_files, read_receipt, receipt_source, support_digest, surface_patterns)
 import hashlib
@@ -603,6 +603,8 @@ def main():
     stated_revisions = {}  # flow id -> environment.deployed_revision, as the caller of ct.py stated it; never verified
     unbound = []  # flows whose executed receipt does not record the test helpers it ran with (an error, from evidence_errors)
     flaky = []  # executed passes of a flow that also failed on the same product and test (docs/flaky.md)
+    command_unbound = {}  # flow id -> the command of its executed pass, which does not name the flow's test file
+    suite_commands = []  # executed passes run with --suite-command: the command names no test file, by declaration
     if stage >= 3:
         current = identity(root)
         support = support_digest(root, data)
@@ -645,6 +647,16 @@ def main():
                 sources[fid] = receipt_source(root, f)
                 if sources[fid] == EXECUTED and (receipt or {}).get("test_support_sha256") is None:
                     unbound.append(fid)
+                if status == "pass" and sources[fid] == EXECUTED and receipt \
+                        and not command_runs_test_file(root, receipt.get("command"), receipt.get("test_file")):
+                    # Computed from the recorded command, so receipts written before the runner checked it
+                    # are judged the same way. Only ct.py run --suite-command records the exception.
+                    if receipt.get("suite_command") is True:
+                        suite_commands.append(fid)
+                    else:
+                        command_unbound[fid] = redact(receipt.get("command"))
+                        warn(f"{fid}: pass ran {command_unbound[fid]!r}, which does not name the flow's test file "
+                             f"{receipt.get('test_file')}; it does not show that test passed")
             if status == "pass" and isinstance(f.get("probes"), list) and f["probes"]:
                 reason, notes = probe_outcome(root, f)
                 warnings.extend(notes)
@@ -1348,6 +1360,17 @@ def main():
                            "was not checked against this checkout: "
                            + ", ".join(f"{fid} ({targets[fid]})" for fid in deployed[:10]) + (" ..." if len(deployed) > 10 else "")
                            + "; rerun them with --target local, or accept them with --accept-deployed-target)")
+        if ready and command_unbound:
+            ready = False
+            listing = sorted(str(k) for k in command_unbound)
+            verdict = ("CANNOT TELL (passes from a command that does not run the flow's test file: "
+                       + ", ".join(listing[:10]) + (" ..." if len(listing) > 10 else "")
+                       + "; rerun them with the test file in the command)")
+        elif ready and suite_commands:
+            passes = sum(1 for f in flows if f.get("status") == "pass")
+            qualifiers.append(f"{len(suite_commands)} of {passes} passes ran a suite command that does not name the flow's "
+                              "test file (ct.py run --suite-command), so the gate did not check that the test ran: "
+                              + ", ".join(suite_commands[:10]) + (" ..." if len(suite_commands) > 10 else ""))
         if ready and qualifiers:
             verdict = "READY (" + "; ".join(qualifiers) + ")"
         print(f"Verdict from the registry: {verdict}")
@@ -1369,6 +1392,8 @@ def main():
             "flaky": flaky,
             "test_support_sha256": support if stage >= 3 else None,
             "test_support_unbound": unbound,
+            "command_not_running_test_file": command_unbound,
+            "suite_command_passes": suite_commands,
             "evidence_targets": {t: [fid for fid, ran_on in targets.items() if ran_on == t] for t in sorted(set(targets.values()))},
             "deployed_revisions_stated_by_caller": stated_revisions,
             "browser_clock_only": clock_only,

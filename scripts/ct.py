@@ -21,7 +21,8 @@ except ImportError:  # doctor and --help must still run, to say that PyYAML is m
 try:
     from ct_core import (atomic_json, digest, identity, flow_digest, local_file, redact, SECRET_TEXT, ARTIFACT_TYPES,
                          EXECUTED, evidence_errors, read_registry, run_guard, assertion_problem, hash_artifacts, run_inputs, result_fields,
-                         registry_lock, interrupts_held, unblock_interrupts, save_result_in_place, support_digest, NOT_CHECKED)
+                         registry_lock, interrupts_held, unblock_interrupts, save_result_in_place, support_digest, NOT_CHECKED,
+                         command_runs_test_file)
     CORE_ERROR = None
 except (ImportError, SyntaxError) as exc:  # a damaged install: doctor reports it instead of a traceback
     CORE_ERROR = exc
@@ -252,6 +253,9 @@ def main():
     run.add_argument('--update', action='store_true', help='update the flow; failures still require triage and a bug')
     run.add_argument('--expect-flow-sha256', help='refuse unless the flow still has this definition digest '
                      '(ct-parallel passes the digest of the flow it built the command from)')
+    run.add_argument('--suite-command', action='store_true',
+                     help='the command runs the flow\'s test without naming its test_file (one suite command for all '
+                     'flows); recorded in the receipt and stated in the READY verdict')
     run.add_argument('command', nargs=argparse.REMAINDER)
     record = subs.add_parser('record', help='receipt for a walk an agent did with its own browser or computer tools')
     record.add_argument('--flow', required=True)
@@ -378,6 +382,16 @@ def main():
     if other:
         raise ValueError(f'the command runs {other}, the test file of another flow, but flow {args.flow} has test_file '
                          f'{flow.get("test_file")}; nothing was run, so no result can be recorded for the wrong file')
+    # The receipt binds the flow's test file and its hash, so the command must run that file. A command that
+    # does not name it (a different, trivial file) would record its outcome as the flow's.
+    # It still runs (and a failure still counts), but the receipt records that it is not bound, and the gate
+    # does not count such a pass unless --suite-command declared it.
+    names_test = command_runs_test_file(root, command, flow.get('test_file'))
+    if not names_test and not args.suite_command:
+        print(f'Clickthrough: warning: the command does not name flow {args.flow}\'s test_file {flow.get("test_file")}, '
+              'so a pass will not count toward READY (it does not show that test ran). Put the test file in the command '
+              '(a pytest node such as FILE::test_name counts), or, if one suite command runs every flow\'s test, pass '
+              '--suite-command: the receipt and the READY verdict then say so', file=sys.stderr)
     started_with = run_inputs(registry, flow, args.target)
     # Registry probes are validated before anything runs; unsafe ones refuse the whole run.
     if ct_probe is None and flow.get('probes'):
@@ -468,7 +482,8 @@ def main():
     artifacts = hash_artifacts(root, paths)
     receipt = {'version': 1, 'evidence_source': EXECUTED, 'flow_id': args.flow, 'run_id': args.run_id, **source,
                'flow_sha256': flow_digest(flow), 'test_file': flow['test_file'], 'test_sha256': test_hash,
-               'test_support_sha256': support_hash, 'command': command,
+               'test_support_sha256': support_hash, 'command': command, 'test_file_in_command': names_test,
+               **({'suite_command': True} if args.suite_command and not names_test else {}),
                'exit_code': code, 'status': status, 'recorded_at': datetime.now(timezone.utc).isoformat(),
                'environment': {'target': args.target, 'description': args.environment, 'stubs': registry.get('run', {}).get('stubs', [])},
                'assertions': assertions, 'artifacts': artifacts}

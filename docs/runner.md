@@ -123,6 +123,21 @@ target runs on whichever declared target `--target` names. `ct-parallel.py`
 starts each flow through `ct.py run`, so it reports such a flow as refused and
 runs the others.
 
+The command must run the flow's `test_file`: one of its arguments (or a word
+of one, or the part after `=`, or a pytest node `FILE::test`) must be that
+file, or the command is `ct.py check` whose configuration (`--config`,
+default `clickthrough.json`) is that file. Otherwise `run` still runs it and
+records the result, warns, and records `test_file_in_command: false`: such a
+pass does not count, since it would be another file's outcome under this
+flow's test. If one suite command runs every flow's test without naming the
+file, pass `--suite-command`: the receipt records `suite_command: true` and a
+READY verdict names those passes. The gate reads the recorded command
+itself, so a pass whose command names no test file and is not a declared
+suite command gives
+`CANNOT TELL (passes from a command that does not run the flow's test file:
+...)`; `--json` lists them in `command_not_running_test_file`, and declared
+suite-command passes in `suite_command_passes`.
+
 The runner sets `CT_FLOW_ID` to the `--flow` value for the command, replacing
 any inherited value, so a test that covers several journeys can check that it
 is recording the one the receipt names.

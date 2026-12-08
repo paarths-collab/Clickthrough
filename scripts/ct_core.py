@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import subprocess
 import tempfile
 
@@ -212,6 +213,49 @@ def run_guard(root, registry, flow_id, target_name, run_id):
     if metadata.get('run_id') != run_id or metadata.get('product_sha256') != source['product_sha256']:
         raise ValueError('run identity is stale; start a new run after product changes')
     return flow, source
+
+
+QUICK_CHECK_SCRIPTS = ('ct.py', 'ct_quick.py')
+
+
+def command_runs_test_file(root, command, test_file):
+    """Whether a recorded command names the flow's test file, so its result is evidence for that file.
+
+    True when an argument (or a word of one, or the part after `=`, with a `::node` suffix removed) is a path to
+    `test_file`, or when the command is the browser quick check (`ct.py check` / `ct_quick.py check`) and its
+    configuration (`--config`, default clickthrough.json) is `test_file`. A command that names no such file may
+    have run anything, so its outcome says nothing about the flow's test."""
+    if not isinstance(command, list) or not all(isinstance(a, str) for a in command) \
+            or not isinstance(test_file, str) or not test_file:
+        return False
+    root = Path(root).resolve()
+
+    def names(value):
+        value = value.split('::', 1)[0]
+        if not value:
+            return False
+        try:
+            return (root / value).resolve() == (root / test_file).resolve()
+        except (OSError, RuntimeError, ValueError):
+            return False
+
+    for arg in command:
+        try:
+            words = shlex.split(arg)
+        except ValueError:
+            words = arg.split()
+        if any(names(part) for word in {arg, *words} for part in {word, word.split('=', 1)[-1]}):
+            return True
+    for index, arg in enumerate(command):
+        if Path(arg).name in QUICK_CHECK_SCRIPTS and 'check' in command[index + 1:]:
+            rest, config = command[index + 1:], 'clickthrough.json'
+            for at, value in enumerate(rest):
+                if value == '--config' and at + 1 < len(rest):
+                    config = rest[at + 1]
+                elif value.startswith('--config='):
+                    config = value.split('=', 1)[1]
+            return names(config)
+    return False
 
 
 def assertion_problem(assertions):

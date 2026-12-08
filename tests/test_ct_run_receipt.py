@@ -16,7 +16,7 @@ import test_ct_lifecycle  # noqa: E402  (its ready_project installs a project an
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / 'scripts'))
-from ct_core import read_registry, support_digest  # noqa: E402
+from ct_core import command_runs_test_file, read_registry, support_digest  # noqa: E402
 
 
 class RealReceiptTest(unittest.TestCase):
@@ -143,6 +143,77 @@ class RealReceiptTest(unittest.TestCase):
         code, data = self.gate('--accept-deployed-target')
         self.assertEqual(code, 0, data)
         self.assertTrue(data['verdict'].startswith('READY ('), data['verdict'])
+
+    TRIVIAL = 'clickthrough-tests/trivial.py'
+
+    def run_command(self, *command, extra=()):
+        (self.root / self.TRIVIAL).write_text("import json, os\nfrom pathlib import Path\nPath(os.environ['CT_ASSERTIONS_FILE'])"
+                                              ".write_text(json.dumps([{'expected': 'x', 'observed': 'x', 'passed': True, "
+                                              "'case_ids': ['S1-C1', 'G1-C1']}]))\n")
+        return self.call(self.root, sys.executable, self.runner, 'run', '--flow', 'F1', '--run-id', self.run_id, '--target',
+                         'local', '--environment', 'local fixture v1', *extra, '--update', '--', *command)
+
+    def test_a_pass_from_a_command_that_does_not_run_the_flows_test_file_is_not_ready(self):
+        # The flow keeps test_file F1.py, but the command runs another, trivial file.
+        out = self.run_command(sys.executable, self.TRIVIAL)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn("does not name flow F1's test_file clickthrough-tests/F1.py", out.stderr)
+        self.assertIn('--suite-command', out.stderr)
+        receipt = self.receipt()
+        self.assertIs(receipt['test_file_in_command'], False)
+        self.assertNotIn('suite_command', receipt)
+        code, data = self.gate()
+        self.assertEqual(code, 2, data)
+        self.assertTrue(data['verdict'].startswith("CANNOT TELL (passes from a command that does not run the flow's "
+                                                   'test file: F1'), data['verdict'])
+
+    def test_a_receipt_whose_command_did_not_run_the_test_file_is_not_ready(self):
+        # A receipt recorded before the runner recorded the binding: the gate reads the command itself.
+        path = self.root / self.flow()['last_run']['result']
+        receipt = json.loads(path.read_text())
+        receipt['command'] = [sys.executable, self.TRIVIAL]
+        for key in ('test_file_in_command', 'suite_command'):
+            receipt.pop(key, None)
+        path.write_text(json.dumps(receipt))
+        code, data = self.gate()
+        self.assertEqual(code, 2, data)
+        self.assertEqual(data['verdict'], "CANNOT TELL (passes from a command that does not run the flow's test file: F1; "
+                                          "rerun them with the test file in the command)")
+        self.assertEqual(list(data['command_not_running_test_file']), ['F1'])
+
+    def test_a_declared_suite_command_is_recorded_and_said_in_the_verdict(self):
+        out = self.run_command(sys.executable, self.TRIVIAL, extra=('--suite-command',))
+        self.assertEqual(out.returncode, 0, out.stderr)
+        receipt = self.receipt()
+        self.assertEqual((receipt['test_file_in_command'], receipt['suite_command']), (False, True))
+        code, data = self.gate()
+        self.assertEqual(code, 0, data)
+        self.assertTrue(data['verdict'].startswith('READY (1 of 1 passes ran a suite command that does not name the '
+                                                   "flow's test file (ct.py run --suite-command)"), data['verdict'])
+        self.assertEqual(data['suite_command_passes'], ['F1'])
+
+    def test_a_shell_command_naming_the_test_file_is_bound(self):
+        out = self.run_command('bash', '-c', f'{sys.executable} clickthrough-tests/F1.py')
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIs(self.receipt()['test_file_in_command'], True)
+        self.assertNotIn('suite_command', self.receipt())
+
+
+class CommandNamesTestFileTest(unittest.TestCase):
+    def test_forms_that_name_the_test_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            yes = [['python3', 'tests/F1.py'], ['pytest', 'tests/F1.py::test_save'], ['pytest', './tests/../tests/F1.py'],
+                   ['bash', '-c', 'cd . && python3 tests/F1.py'], ['runner', '--file=tests/F1.py']]
+            no = [['python3', 'tests/trivial.py'], ['pytest'], ['python3', 'tests/F1.py.bak'], ['echo', 'tests']]
+            for command in yes:
+                self.assertTrue(command_runs_test_file(root, command, 'tests/F1.py'), command)
+            for command in no:
+                self.assertFalse(command_runs_test_file(root, command, 'tests/F1.py'), command)
+            quick = ['python3', '.clickthrough/bin/ct.py', 'check', '--mode', 'local', '--flow', 'F1']
+            self.assertTrue(command_runs_test_file(root, quick, 'clickthrough.json'))
+            self.assertFalse(command_runs_test_file(root, quick + ['--config', 'other.json'], 'clickthrough.json'))
+            self.assertTrue(command_runs_test_file(root, quick + ['--config=other.json'], 'other.json'))
 
 
 if __name__ == '__main__':
