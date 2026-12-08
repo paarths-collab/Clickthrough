@@ -1,5 +1,8 @@
 # Check before "done": the Claude Code Stop hook
 
+(The same script also has an optional SessionStart mode; see
+[Optional: tell a new or compacted session that an audit is open](#optional-tell-a-new-or-compacted-session-that-an-audit-is-open).)
+
 The `ct-ready-check` skill and the rules block ask the agent to verify its work
 before it says "done". That is an instruction, and agents skip instructions.
 `ct-hook.py` makes the reminder automatic in Claude Code: when the agent is
@@ -176,6 +179,63 @@ Guarantees:
 
 Deleting `.clickthrough/runs/hook-state.json` is safe; the next turn simply
 evaluates again.
+
+## Optional: tell a new or compacted session that an audit is open
+
+Long audits span sessions, and compaction drops working instructions. The same
+script also answers the `SessionStart` event, so a session that starts, resumes
+or is compacted in the middle of an audit learns how far it got. It is a
+separate opt-in: `--with-hook` installs only the `Stop` hook. To turn it on,
+merge `hooks/claude-code-session-start-hook.example.json` into
+`.claude/settings.json` or `.claude/settings.local.json` by hand:
+
+```json
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "startup|resume|compact",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3",
+            "args": ["${CLAUDE_PROJECT_DIR}/.clickthrough/bin/ct-hook.py"],
+            "timeout": 60
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+From the hooks reference (<https://code.claude.com/docs/en/hooks>, `SessionStart`;
+checked on 2026-12-08): the matcher values are `startup`, `resume`, `clear`,
+`compact` and `fork`, and `|` separates alternatives; `additionalContext` is a
+"String added to Claude's context at the start of the conversation, before the
+first prompt", returned as
+`{"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": ...}}`;
+a hook's `additionalContext` is capped at 10,000 characters; and a SessionStart
+hook cannot block the session.
+
+What it does:
+
+- It finds the project the same way as the Stop hook ("Which project it
+  checks") and runs the same `ct-check.py --json`, with the same timeout
+  (`CT_HOOK_TIMEOUT`, 30 s by default).
+- When there are untested, stale or failing flows it adds at most 1,500
+  characters of context: the three counts, up to five flow IDs (failing first,
+  then stale, then untested; each cut to 40 characters), the command
+  `python3 .clickthrough/bin/ct.py resume`, and, when `.clickthrough/next.md`
+  exists, that it holds notes from the last session. Flow IDs come from project
+  files, and the context says so.
+- It prints `{}` (adds nothing) when there is no registry, when nothing is
+  untested, stale or failing, and on any error: a checker that crashes, times
+  out or prints something other than JSON. It always exits 0.
+- It never writes anything (not even the Stop hook's state file), never blocks,
+  makes no model calls and runs no project code; the checker only reads.
+
+Cost: one `ct-check.py --json` run per session start or compaction.
 
 ## Other agents
 
