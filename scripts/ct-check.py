@@ -697,7 +697,8 @@ def main():
                     continue
                 # Same product and same test, two outcomes: flaky. A failing receipt that only says a step
                 # could not run observed nothing, so it is not one of the outcomes; one whose test hash is
-                # unknown is treated as the same test.
+                # unknown is treated as the same test. Once the ledger holds the failure, its record decides
+                # whether steps could not run, so editing the receipt afterwards does not remove it.
                 test_hash = (read_receipt(root, f) or {}).get("test_sha256")
                 failed_in = []
                 for x in matched:
@@ -707,7 +708,11 @@ def main():
                         live = json.loads(local_file(root, x["key"]).read_text(encoding="utf-8"))
                     except (OSError, ValueError):
                         live = None
-                    if not x["problems"] and not_checked_reasons(live) is not None:
+                    if x["ledger_not_checked"] is not None:
+                        unchecked = x["ledger_not_checked"]
+                    else:
+                        unchecked = not x["problems"] and not_checked_reasons(live) is not None
+                    if unchecked:
                         continue
                     failed_in.append(x["key"])
                 if failed_in:

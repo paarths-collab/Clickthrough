@@ -298,7 +298,11 @@ One policy applies to reports and CI:
   recorded later brings the finding back. READY then names the person and the
   reason. The gate cannot prove a person wrote it. A failing receipt whose
   unpassed assertions are all `outcome: not_checked` observed nothing and is
-  not counted; a failing receipt with no known test hash is counted.
+  not counted; a failing receipt with no known test hash is counted. Once
+  `ct-history.py snapshot` has put a failure in the ledger, the ledger's
+  `not_checked` value decides this, so marking an old failure not checked
+  afterwards does not remove it; a ledger record written before that field
+  existed counts as an observed failure.
 - When an approval pin records the document its case cites (`source_path`
   and `source_sha256` in `.clickthrough/approvals.yaml`), a document that
   changed or is gone since the approval is a warning and is listed in

@@ -597,7 +597,8 @@ class LedgerTest(HistoryTestCase):
         self.assertNotIn('output.txt', text)
         record = self.ledger()[0]
         self.assertEqual(set(record), {'v', 'key', 'flow_id', 'run_id', 'attempt', 'recorded_at', 'status', 'product_sha256',
-                                       'test_sha256', 'evidence_source', 'commit', 'snapshot_at'})
+                                       'test_sha256', 'evidence_source', 'commit', 'not_checked', 'snapshot_at'})
+        self.assertIs(record['not_checked'], False)
 
     def test_snapshot_never_records_invalid_receipts(self):
         bad = self.fx.receipt('r0', 'F1', 'pass')

@@ -1353,6 +1353,26 @@ class FlakyGateTest(unittest.TestCase):
         code, data = self.check(history_registry(), earlier_failure(assertions=unchecked))
         self.assertEqual((code, data["verdict"], data["flaky"]), (0, "READY", []), data)
 
+    def test_relabelling_a_ledgered_failure_as_not_checked_does_not_clear_it(self):
+        def snapshot(root):
+            out = subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "ct-history.py"), "snapshot", "--json"],
+                                 cwd=root, capture_output=True, text=True)
+            self.assertEqual(out.returncode, 0, out.stderr)
+
+        def relabel(root):
+            receipt = json.loads((root / FAILED_IN).read_text())
+            for a in receipt["assertions"]:
+                if not a["passed"]:
+                    a["outcome"] = "not_checked"
+            atomic_json(root / FAILED_IN, receipt)
+        code, data = self.check(history_registry(), both(earlier_failure(), snapshot, relabel))
+        self.assertEqual(code, 2, data)
+        self.assertEqual([i["failed_in"] for i in data["flaky"]], [[FAILED_IN]])
+        # A run whose steps really could not run is recorded so in the ledger, and stays out of the rule.
+        unchecked = [{"expected": "home visible", "observed": "not run", "passed": False, "outcome": "not_checked"}]
+        code, data = self.check(history_registry(), both(earlier_failure(assertions=unchecked), snapshot))
+        self.assertEqual((code, data["verdict"], data["flaky"]), (0, "READY", []), data)
+
     def test_a_pruned_failure_kept_by_the_ledger_still_counts(self):
         def ledger(root):
             receipt = json.loads((root / ".clickthrough/runs/r1/evidence/F1/result.json").read_text())

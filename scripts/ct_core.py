@@ -554,7 +554,9 @@ def _reads_as_executed_failure(receipt):
 def executed_failures(root):
     """Executed failing receipts on record, for the readiness gate and ct.py record: live receipts plus the
     ct-history ledger, so a failure removed by ct-prune.py still counts. Each is
-    {key, flow_id, product_sha256, test_sha256s, problems}; problems is [] for a receipt that validates.
+    {key, flow_id, product_sha256, test_sha256s, problems, ledger_not_checked}; problems is [] for a receipt that
+    validates. ledger_not_checked is None when the ledger has no record of the receipt, else whether the ledger
+    recorded it as a run whose steps could not run (a record written before that was recorded reads as False).
     test_sha256s lists every test hash on record for it (the receipt's and the ledger's), with None when
     one is unknown, so a caller matching on the test can treat an unknown hash as a match. The flow definition
     is not compared: no approval pins it, so editing it must not free a pass.
@@ -575,11 +577,14 @@ def executed_failures(root):
         raise ValueError(str(exc))
     found = {}
 
-    def add(key, flow_id, product_sha256, test_sha256, problems=()):
+    def add(key, flow_id, product_sha256, test_sha256, problems=(), ledger_not_checked=None):
         if not isinstance(flow_id, str) or not isinstance(product_sha256, str):
             return
         entry = found.setdefault((key, flow_id, product_sha256), {
-            'key': key, 'flow_id': flow_id, 'product_sha256': product_sha256, 'test_sha256s': [], 'problems': []})
+            'key': key, 'flow_id': flow_id, 'product_sha256': product_sha256, 'test_sha256s': [], 'problems': [],
+            'ledger_not_checked': None})
+        if ledger_not_checked is not None:
+            entry['ledger_not_checked'] = ledger_not_checked
         test_sha256 = test_sha256 if isinstance(test_sha256, str) and test_sha256 else None
         if test_sha256 not in entry['test_sha256s']:
             entry['test_sha256s'].append(test_sha256)
@@ -602,7 +607,8 @@ def executed_failures(root):
         problems = list(problems_by_key.get(key, []))
         if key in live and not history.same_facts(live[key], fact):
             problems.append('the receipt on disk no longer matches its ct-history ledger record')
-        add(key, fact['flow_id'], fact['product_sha256'], fact.get('test_sha256'), problems)
+        add(key, fact['flow_id'], fact['product_sha256'], fact.get('test_sha256'), problems,
+            ledger_not_checked=fact.get('not_checked') is True)
     return [found[k] for k in sorted(found)]
 
 
