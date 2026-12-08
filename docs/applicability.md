@@ -59,10 +59,11 @@ element is a page, and a string with a SQL statement is never read as a
 regular expression.
 
 Folders left out without blocking: version control (`.git`), installed
-dependencies (`node_modules`, `.venv`, `venv`, `site-packages`), build output
-(`dist`, `build`, `.next`), caches, editor settings, and this tool's own
-`.clickthrough` and `clickthrough-tests`. `bin/` is read like any other
-folder.
+dependencies (`node_modules`, `.venv`, `venv`, `site-packages`), caches,
+editor settings, and this tool's own `.clickthrough` and `clickthrough-tests`.
+Build output (`dist`, `build`, `.next`, `out`, `target`, `coverage`, ...) is
+not read but is named under `blocked_by`: a committed build can hold the whole
+UI, bundled scripts and forms included. `bin/` is read like any other folder.
 
 | Positive reason | Holds when (every file is one of these) | Evidence listed |
 |---|---|---|
@@ -131,7 +132,7 @@ uploads in its pattern tables.
 Not read for signals (and, apart from the silent folders above, named under
 `blocked_by` as not inert): test code (same rule as `ct-inventory.py`; read
 only to check it shows no interface or server), minified files, the rest of
-`ct-inventory.py`'s skip list (`out`, `target`, `env`, `obj`, `vendor`,
+`ct-inventory.py`'s skip list (`dist`, `build`, `out`, `target`, `env`, `obj`, `vendor`,
 `generated`, `third_party`, hidden folders other than `.github`), generated
 API documentation pages (pdoc, Sphinx, Javadoc, TypeDoc, Doxygen, rustdoc,
 ...), generic templates that hold no element (configuration and code
@@ -253,9 +254,9 @@ mean what it seems; the person approving the plan sees both.
   know, and each of those leaves `cannot_tell`. Only a plain static site or a
   small, fully read command-line tool gets `does_not_apply`; a person closes
   the rest.
-- **Build output is not read.** `dist/` and `build/` are skipped without
-  blocking, on the assumption that they are built from source elsewhere in the
-  repository. A site whose only copy of its scripts is in `dist/` is not seen.
+- **Build output is not read.** `dist/`, `build/` and similar folders give no
+  signals, so a project whose only copy of its scripts is there gets
+  `cannot_tell` rather than `applies`. They also mean no `does_not_apply`.
 - **It cannot understand intent.** It does not know what the product is for,
   which roles matter or which failures would hurt. A signal says code is
   present, not that it is reachable or important; a missing signal says

@@ -141,9 +141,22 @@ class TestStaticSite(Fixture):
         decided = self.decisions(data)
         for category in ("browser_journeys", "accessibility", "devices"):
             self.assertEqual(decided[category], "applies", category)
-        for category in ("api_calls", "cli_commands", "network_faults", "concurrency", "background", "upgrades",
-                         "external_services", "multi_user", "time_clock", "outcome_probes", "ai_agent",
-                         "pairwise_config", "security"):
+        server_side = ("api_calls", "cli_commands", "network_faults", "concurrency", "background", "upgrades",
+                       "external_services", "multi_user", "time_clock", "outcome_probes", "ai_agent",
+                       "pairwise_config", "security")
+        # A committed dist/ or build/ can hold the whole UI and was not read: no "does not apply" rests on it.
+        for category in server_side:
+            self.assertEqual(decided[category], "cannot_tell", category)
+        self.assertFalse(data["facts"]["static_only"]["holds"])
+        blocked = " ".join(data["facts"]["static_only"]["blocked_by"])
+        self.assertIn("build/", blocked)
+        self.assertIn("dist/", blocked)
+        # The same site without them is static only.
+        with tempfile.TemporaryDirectory() as root:
+            write(root, {k: v for k, v in STATIC_SITE.items() if not k.startswith(("dist/", "build/"))})
+            data = json.loads(run(root, "--json", "--dry-run").stdout)
+        decided = self.decisions(data)
+        for category in server_side:
             self.assertEqual(decided[category], "does_not_apply", category)
         # No positive reason either way: left for a person.
         self.assertEqual(decided["performance"], "cannot_tell")
@@ -169,8 +182,8 @@ class TestStaticSite(Fixture):
         with open(os.path.join(self.root, ".clickthrough", "applicability.yaml"), encoding="utf-8") as handle:
             proposal = yaml.safe_load(handle)
         by_category = {e["category"]: e for e in proposal["coverage_proposal"]}
-        self.assertEqual(by_category["upgrades"]["status"], "not_applicable")
-        self.assertIn("no server or script code", by_category["upgrades"]["reason"])
+        self.assertEqual(by_category["upgrades"]["status"], "untested")   # dist/ and build/ were not read
+        self.assertIn("dist/", by_category["upgrades"]["why"])
         self.assertEqual(by_category["accessibility"]["status"], "untested")
         self.assertEqual(by_category["performance"]["status"], "untested")  # cannot tell -> applies
         self.assertEqual(by_category["performance"]["proposed"], "cannot_tell")
@@ -538,7 +551,9 @@ class TestNoReasonMeansCannotTell(unittest.TestCase):
         self.assertIn("forms.example.com", data["signals"]["outbound"]["evidence"][0]["match"])
 
     def test_static_and_cli_not_applicable_answers_list_their_evidence(self):
-        for files in (STATIC_SITE, CLI_LIBRARY):
+        # STATIC_SITE without its unread dist/ and build/ folders, which leave "cannot tell".
+        static = {k: v for k, v in STATIC_SITE.items() if not k.startswith(("dist/", "build/"))}
+        for files in (static, CLI_LIBRARY):
             decided, _ = self.decide(files)
             self.assertIn("does_not_apply", decided.values())
 
@@ -1020,6 +1035,14 @@ class TestDoesNotApplyIsAnAllowList(unittest.TestCase):
                                         '<script src="/static/board.js"></script>{{end}}\n')})
         self.assertTrue(data["signals"]["web_ui"]["found"])
         self.assertNotEqual(decided["browser_journeys"], "does_not_apply")
+
+    def test_build_output_folders_are_named_not_silent(self):
+        self.assert_open(dict(PLAIN_PAGE, **{"dist/index.html": "<html><body><script>fetch('/api')</script>"
+                                                                "</body></html>\n"}),
+                         "static_only", named="dist/")
+        self.assert_open(dict(CLI_TOOL, **{"build/server.py": ("from http.server import HTTPServer\n"
+                                                               "HTTPServer(('', 80), None).serve_forever()\n")}),
+                         "no_ui", named="build/")
 
     def test_a_dependency_the_scan_does_not_know_keeps_ui_open(self):
         self.assert_open({"Gemfile": 'source "https://rubygems.org"\ngem "thor"\ngem "glimmer-dsl-libui"\n',

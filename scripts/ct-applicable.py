@@ -115,12 +115,12 @@ KNOWN_NON_UI = {"python", "pyyaml", "yaml", "numpy", "pandas", "scipy", "rich", 
                 "uuid", "semver", "glob", "fs-extra", "serde", "serde-json", "serde_json", "tokio", "anyhow",
                 "thiserror", "log", "env-logger", "env_logger", "rand", "chrono", "testify", "rake", "rspec",
                 "minitest", "rubocop", "junit", "junit-jupiter", "slf4j-api", "go"}
-# Folders left out without blocking: version control, installed dependencies, build output, caches, and this
-# tool's own files. Every other skipped folder (bin, out, target, env, vendor, generated, hidden folders) is named.
+# Folders left out without blocking: version control, installed dependencies, caches, editor settings, and this
+# tool's own files. Every other skipped folder is named in blocked_by, build output included (dist, build, .next,
+# out, target, coverage, ...): a committed build can hold the whole UI. bin/ is read like any other folder.
 SILENT_DIRS = {".git", ".hg", ".svn", "node_modules", "bower_components", "jspm_packages", ".venv", "venv",
                "site-packages", "__pycache__", ".tox", ".nox", ".mypy_cache", ".pytest_cache", ".ruff_cache", ".cache",
-               ".turbo", ".next", ".nuxt", ".svelte-kit", ".parcel-cache", "dist", "build", "_build", ".gradle",
-               ".idea", ".vscode", "Pods", "DerivedData", "coverage", ".clickthrough", "clickthrough-tests",
+               ".turbo", ".parcel-cache", ".gradle", ".idea", ".vscode", "Pods", ".clickthrough", "clickthrough-tests",
                ".claude", ".agents"}
 # Any element: a template holding one is treated as a page (when unsure, the signal counts as present).
 ANY_TAG = re.compile(r"<(?:!doctype\b|/?[a-zA-Z][\w-]*(?:\s[^<>]*)?/?>)", re.I)
