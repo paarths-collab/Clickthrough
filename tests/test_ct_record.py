@@ -437,6 +437,31 @@ class RecordTest(unittest.TestCase):
             self.assertEqual(list(result['agent_reported_over_executed_failure']), ['F1'])
             self.assertIn('failed in an executed test on the same product', out.stderr)
 
+    def test_a_walk_after_a_run_whose_steps_could_not_run_counts(self):
+        # The executed run observed nothing, so the agent's walk is the evidence there is, like any other walk.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            run_id = self.project(root, test_file=True)
+            (root / 'clickthrough-tests/F1.py').write_text(
+                "import json, os, sys\nfrom pathlib import Path\nevidence = Path(os.environ['CT_EVIDENCE_DIR'])\n"
+                "Path(os.environ['CT_ASSERTIONS_FILE']).write_text(json.dumps([{'expected': 'saved value is correct', "
+                "'observed': 'not run', 'passed': False, 'outcome': 'not_checked', 'case_ids': ['S1-C1', 'G1-C1']}]))\n"
+                "(evidence / 'browser').mkdir()\n(evidence / 'browser/summary.json').write_text(json.dumps("
+                "{'status': 'not_checked'}))\nsys.exit(2)\n")
+            out = self.call(root, sys.executable, RUNNER, '--project', str(root), 'run', '--flow', 'F1', '--run-id', run_id,
+                            '--target', 'local', '--environment', 'local fixture v1', '--update', '--',
+                            sys.executable, 'clickthrough-tests/F1.py')
+            self.assertEqual(out.returncode, 2, out.stdout + out.stderr)
+            code, result = self.gate(root, '--require-ready', '--accept-agent-reported')
+            self.assertEqual(list(result['not_checked']), ['F1'], result)
+            out = self.record(root, run_id, *self.walk(root, run_id))
+            self.assertEqual(out.returncode, 0, out.stderr)
+            self.assertNotIn('failed in an executed test', out.stderr)
+            code, result = self.gate(root, '--require-ready', '--accept-agent-reported')
+            self.assertEqual(code, 0, result)
+            self.assertTrue(result['verdict'].startswith('READY (1 of 1 passes agent-reported'), result['verdict'])
+            self.assertEqual(result['agent_reported_over_executed_failure'], {})
+
     def test_walked_pass_counts_once_the_product_changed_after_the_failure(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

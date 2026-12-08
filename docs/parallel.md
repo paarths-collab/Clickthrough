@@ -61,8 +61,8 @@ python3 .clickthrough/bin/ct-parallel.py --run-id RUN_ID --target local \
   two. All flows record under it; each gets its own attempt folder and receipt.
 - Flows without a `test_file` are not run and are reported as `not_run`.
 - A flow whose `target:` in flows.yaml is not `--target` (`ct.py run` refuses
-  it) is not run either: `not_run` with reason `declared for target 'staging',
-  not local`. Picked up by `--all`, `--affected-since` or `--needs-run`, it does not
+  it) is not run either: `not_run` with reason `declared for target staging, not
+  local`. Picked up by `--all`, `--affected-since` or `--needs-run`, it does not
   change the exit code; named by id (or on stdin), it gives exit 2 like any flow
   that was asked for and not run.
 

@@ -195,6 +195,41 @@ class BrowserRunExportTest(unittest.TestCase):
                 self.assertIn(kept, text)
             self.assertNotIn('<local path>', text)
 
+    def test_long_spaced_names_spaced_file_names_and_paths_after_an_option_are_not_shared(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data = summary(tmp)
+            data['flows'][0]['error'] = ('copied to /Volumes/My Very Big Backup Disk/proj/x.txt done; copied to '
+                                         '/Volumes/Jane Doe Backup/My Notes.txt done; cc -I/opt/acme-internal/include '
+                                         'failed; wrote /home/ci/out/Final Report.pdf; retry at http://127.0.0.1:4318/login')
+            folder = self.project(tmp, data)
+            out = export(tmp, '--from-browser-run', folder, '--out', 'a.md')
+            self.assertEqual(out.returncode, 0, out.stderr)
+            text = (Path(tmp) / 'a.md').read_text()
+            for private in ('Big Backup', 'Disk', 'x.txt', 'Jane', 'Notes.txt', 'acme-internal', 'Final', 'Report.pdf'):
+                self.assertNotIn(private, text)
+            for kept in ('copied to <local path> done', 'cc -I<local path> failed', 'http://127.0.0.1:4318/login'):
+                self.assertIn(kept, text)
+
+    def test_a_journeys_own_route_stays_in_its_title_and_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data = summary(tmp)
+            data['flows'] = [{'id': 'F001', 'title': 'A signed-out visitor cannot read /private/messages/1', 'status': 'fail',
+                              'steps': [{'action': 'goto', 'path': '/home/dashboard'},
+                                        {'action': 'denied', 'method': 'GET', 'path': '/private/messages/1',
+                                         'status': [403, 404]}],
+                              'error': 'Step 2: denied: GET /private/messages/1 answered 200, expected 403 or 404; '
+                                       'log in /private/var/ci/log.txt',
+                              'warnings': ['navigation to /home/dashboard was slow']}]
+            folder = self.project(tmp, data)
+            out = export(tmp, '--from-browser-run', folder, '--out', 'a.md')
+            self.assertEqual(out.returncode, 0, out.stderr)
+            text = (Path(tmp) / 'a.md').read_text()
+            self.assertIn('## F001 · A signed-out visitor cannot read /private/messages/1: fail', text)
+            self.assertIn('Error: Step 2: denied: GET /private/messages/1 answered 200, expected 403 or 404; log in '
+                          '<local path>', text)
+            self.assertIn('- navigation to /home/dashboard was slow', text)
+            self.assertNotIn('/private/var', text)
+
     def test_plain_json_export_is_unchanged(self):
         with tempfile.TemporaryDirectory() as tmp:
             original = {'password': 'fake-password', 'note': 'kept', 'list': [{'api_key': 'fake-key'}]}

@@ -169,7 +169,7 @@ class DeclaredTargetTest(unittest.TestCase):
                 with self.subTest(flow=flow):
                     out = run_flow(tmp, run_id, flow, target=target)
                     self.assertEqual(out.returncode, 1, out.stderr)
-                    self.assertIn(f"declared for target '{declared}'", out.stderr)
+                    self.assertIn(f"declared for target {declared} ", out.stderr)
                     self.assertIn('nothing was run', out.stderr)
                     self.assertEqual(out.stdout, '')
             self.assertEqual(receipts(tmp), [])
@@ -181,7 +181,7 @@ class DeclaredTargetTest(unittest.TestCase):
             run_id = self.project(tmp)
             out = self.record(tmp, run_id, 'STAGING', 'local')
             self.assertEqual(out.returncode, 1, out.stderr)
-            self.assertIn("declared for target 'staging'", out.stderr)
+            self.assertIn("declared for target staging ", out.stderr)
             self.assertEqual(receipts(tmp), [])
             self.assertEqual({f['status'] for f in registry(tmp)['flows']}, {'untested'})
 
@@ -208,7 +208,8 @@ class DeclaredTargetTest(unittest.TestCase):
             statuses = {f['id']: f['status'] for f in registry(tmp)['flows']}
             self.assertEqual((statuses['LOCAL'], statuses['STAGING']), ('pass', 'untested'))
             self.assertEqual(len(receipts(tmp)), 1)
-            self.assertIn("declared for target 'staging'", out.stdout + out.stderr)
+            staging = [f for f in json.loads(out.stdout)['flows'] if f['id'] == 'STAGING'][0]
+            self.assertEqual((staging['outcome'], staging['reason']), ('not_run', 'declared for target staging, not local'))
 
 
 def alive(pid):

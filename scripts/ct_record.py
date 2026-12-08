@@ -39,7 +39,8 @@ def warn_executed_failure(root, flow, product_sha256):
     except ValueError as exc:
         print(f'Clickthrough: warning: could not read the run history ({exc}); the gate will check it', file=sys.stderr)
         return
-    same = [x['key'] for x in failures if x['flow_id'] == flow.get('id') and x['product_sha256'] == product_sha256]
+    same = [x['key'] for x in failures if x['flow_id'] == flow.get('id') and x['product_sha256'] == product_sha256
+            and not x['unchecked']]
     if same:
         print(f"Clickthrough: warning: {flow.get('id')} failed in an executed test on the same product "
               f"({', '.join(same[:3])}); this agent-reported pass will not count toward READY, even with "
@@ -85,7 +86,7 @@ def record(root, args):
     receipt = {'version': 1, 'evidence_source': AGENT_REPORTED, 'walk_binding': WALK_BINDING, 'flow_id': args.flow, 'run_id': args.run_id, **source,
                'flow_sha256': flow_digest(flow), 'tool': observations.get('tool', ''), 'steps': observations['steps'],
                'status': status, 'recorded_at': datetime.now(timezone.utc).isoformat(),
-               'environment': {'target': args.target, 'description': environment, 'stubs': registry.get('run', {}).get('stubs', []),
+               'environment': {'target': args.target, 'description': environment, 'stubs': (registry.get('run') or {}).get('stubs', []),
                                # As the caller stated it; the gate repeats it and never verifies it.
                                **({'deployed_revision': redact(revision)} if revision else {})},
                'assertions': assertions, 'artifacts': artifacts}

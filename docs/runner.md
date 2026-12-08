@@ -109,9 +109,13 @@ The test is told where it runs: `ct.py run` sets `CT_TARGET` to `--target`
 and `CT_BASE_URL` to the target's `url` (else `run.base_url` for `local`),
 with `$NAME` expanded from the environment, replacing any inherited values;
 with no URL declared, an inherited `CT_BASE_URL` is removed. A URL that names
-an unset variable, or expands to nothing, is refused. Outcome probes read the
-same expanded URL. A `local` URL must be on this machine however it is
-written (`HTTPS://`, leading space, `//host`). The receipt records the URL as declared
+an unset or empty variable (also inside a longer URL, such as
+`https://$HOST/app`), or expands to nothing, is refused. Outcome probes read
+the same expanded URL, by the same rule (no `run.base_url` for a target other
+than `local`). A `local` URL must be on this machine however it is written
+(`HTTPS://`, leading space, `//host`); one with a backslash or a control
+character is refused, since a browser would read another host there
+(`https://a.example\@127.0.0.1/` goes to a.example). The receipt records the URL as declared
 (unexpanded) in `environment.base_url`. For a staging or production run,
 `run` and `record` accept `--deployed-revision REV`, the revision the
 deployed target is said to run; it is recorded as
@@ -143,26 +147,74 @@ target runs on whichever declared target `--target` names. `ct-parallel.py`
 starts each flow through `ct.py run`, so it reports such a flow as refused and
 runs the others.
 
-The command must run the flow's `test_file`, and the check is conservative:
-naming the file is not running it. Bound forms, run from the project root
-without a shell (a leading `env NAME=VALUE`, and `npx`, `uv run`, `poetry run`
-and similar wrappers without options of their own, are allowed): the test file
-as the program; Python, node, bash or another script runner whose script is the
-test file; `python -m pytest`, pytest, jest, vitest, mocha, `playwright test`,
-`node --test` or `deno test` with the test file as a positional argument (a
-`FILE::test` node or `FILE:line` is fine) and no option that ignores, deselects
-or only lists tests or moves the root (`--ignore`, `--deselect`,
-`--collect-only`, `--rootdir`, `-c` ...); and the installed `ct.py check` whose
-configuration (`--config`, default `clickthrough.json`) is that file, with no
-`--project` or abbreviated option. A shell (`bash -c '...'`), `cd`, `make` or a
-script that dispatches by flow id is never bound. Otherwise `run` still runs it and
-records the result, warns, and records `test_file_in_command: false`: such a
-pass does not count, since it would be another file's outcome under this
-flow's test. If one suite command runs every flow's test without naming the
-file, pass `--suite-command`: the receipt records `suite_command: true` and a
-READY verdict names those passes. The gate reads the recorded command
-itself, so a pass whose command names no test file and is not a declared
-suite command gives
+### Commands that count for a flow's test file
+
+The command must run the flow's `test_file`, and the check is an allow-list:
+naming the file is not running it. A command is bound only when it has one of
+the shapes below and every word in it is accounted for. No shell is parsed, so
+`bash -c '...'`, `cd`, `make` or a script that dispatches by flow id is never
+bound.
+
+| Runner | Shape | Accepted options |
+| --- | --- | --- |
+| The test file itself | `FILE [args]` | anything after the file goes to the test |
+| Python | `python FILE [args]` | `-B -u -E -I -O -OO -q -b -bb` before the file |
+| pytest | `pytest FILE`, `python -m pytest FILE` | `-q -v -x -l` (also clustered, `-qx`), `--quiet --verbose --exitfirst --showlocals --no-header --strict-markers`, `--tb STYLE`, `--color yes/no/auto`, `--durations N`, `--timeout N`, `-n N`, `--numprocesses N`, `--maxfail N`, `--junitxml PATH`, and exactly `-p no:cacheprovider` |
+| unittest | `python -m unittest FILE` or its dotted module name | `-v -q -f -b --locals` and their long forms |
+| node | `node FILE [args]`, `node --test FILE` | `--no-warnings --enable-source-maps --trace-uncaught --trace-warnings`; with `--test`: `--test-reporter` (built-in), `--test-reporter-destination PATH`, `--test-timeout N`, `--test-concurrency N` |
+| Playwright | `playwright test FILE` | `--headed --quiet -x`, `--browser NAME`, `--project NAME`, `--workers N`/`-j N`, `--reporter` (built-in), `--timeout N`, `--max-failures N`, `--trace MODE`, `--output DIR`, `--config PATH` |
+| Jest | `jest FILE` | `--ci --verbose --silent --colors --runInBand -i --detectOpenHandles --forceExit --no-cache --json`, `--maxWorkers N`/`-w N`, `--testTimeout N`, `--reporters` (built-in), `--outputFile PATH`, `--config PATH` |
+| Vitest | `vitest run FILE` | `--silent`, `--reporter` (built-in), `--testTimeout N`, `--maxWorkers N`, `--outputFile PATH`, `--config PATH` |
+| Mocha | `mocha FILE` | `--exit --colors --no-colors --bail -b --full-trace`, `--reporter`/`-R` (built-in), `--timeout N`, `--config PATH` |
+| Cypress | `cypress run --spec FILE` | `--headed --headless --quiet`, `--browser NAME`, `--reporter` (built-in), `--config-file PATH` |
+| Bun | `bun FILE`, `bun test FILE` | `bun test`: `--timeout N` |
+| Deno | `deno run FILE`, `deno test FILE` | `-A --allow-all -q --quiet` |
+| RSpec | `rspec FILE`, `bundle exec rspec FILE` | `--color --no-color --force-color -b --backtrace --fail-fast`, `--format`/`-f` (built-in), `--out PATH` |
+| Go | `go test ./DIR` (the test file's folder) or `go test FILE`, for a `*_test.go` file | `-v -race -failfast`, `-count N`, `-timeout D` |
+| Shell and others | `bash`/`sh`/`zsh FILE [args]`; `ruby`, `perl`, `tsx`, `ts-node FILE [args]` | `-e -u -x` (also `-eux`) for the shells; none for the others |
+| Quick check | the installed `ct.py check` whose configuration (`--config`, default `clickthrough.json`) is the test file | its own options, spelled out; no `--project` |
+
+Wrappers: `npx`, `pnpm`, `pnpm exec`, `yarn` and `bunx` in front of
+Playwright, Jest, Vitest, Mocha or Cypress; `uv run`, `poetry run` and
+`pipenv run` in front of pytest or Python; `bundle exec` in front of RSpec.
+A wrapper takes no options of its own. A leading `env NAME=VALUE ...` may set
+only `CI`, `FORCE_COLOR`, `NO_COLOR`, `TZ`, `LANG` and `LC_*`. It may not set
+the `CT_*` variables: they would override what the runner tells the test, such
+as its target, its URL or where its assertions go.
+
+A runner's `--config PATH` (Cypress: `--config-file`) must be a file of the
+project whose content a receipt binds: product content (in the product
+fingerprint) or a shared test helper under `clickthrough-tests/` (in
+`test_support_sha256`). A configuration outside the project, or ignored by
+Git, does not bind.
+
+Everything else leaves the command unbound, including:
+
+- an option not in the table, or a cluster of short options not all in it;
+- `-`, `-s` or `-c` (a program from standard input or from the command line);
+- `-r`, `--require`, `--import` or `-p PLUGIN` (code loaded before the test);
+- name, tag or line filters and collection changes: `-k`, `-m`, `-t`,
+  `--grep`, `--lf`, `--sw`, `--collectonly`, `-o`, `FILE::test`, `FILE:12`;
+- an `@argsfile`, a second test path, or the test file given as the value of
+  an option;
+- a reporter given as a path, which is code the runner loads.
+
+`ct.py run` also does not bind a run when its own environment sets a variable
+that loads other code before the test: `BASH_ENV`, `ENV`, `NODE_OPTIONS`,
+`NODE_PATH`, `PYTHONPATH`, `PYTHONSTARTUP`, `PYTHONHOME`, `PYTHONINSPECT`,
+`PYTEST_ADDOPTS`, `PYTEST_PLUGINS`, `RUBYOPT`, `RUBYLIB`, `PERL5OPT`,
+`PERL5LIB`, `LD_PRELOAD`, `DYLD_INSERT_LIBRARIES` or `DYLD_LIBRARY_PATH`. The
+receipt records why as `binding_problem`. The test is started with no standard
+input.
+
+An unbound command is not an error. `run` still runs it and records the
+result, and a failure still counts. It warns, naming the word that kept the
+command from binding, and records `test_file_in_command: false`. Such a pass
+does not count, since it would be another file's outcome under this flow's
+test. If one suite command runs every flow's test without naming the file,
+pass `--suite-command`: the receipt records `suite_command: true` and a READY
+verdict names those passes. The gate reads the recorded command itself, so a
+pass whose command is not bound and is not a declared suite command gives
 `CANNOT TELL (passes from a command that does not run the flow's test file:
 ...)`; `--json` lists them in `command_not_running_test_file`, and declared
 suite-command passes in `suite_command_passes`.
@@ -185,7 +237,12 @@ reference; committing unchanged files does not invalidate a receipt. In a Git
 repository every tracked or un-ignored file outside the audit folders is product
 content, except `.mcp.json` at the project root (agent configuration written
 when an MCP server is registered for the project; one deeper in the tree,
-including at the root of a nested repository or submodule, counts). Git-ignored runtime data is not part of the product fingerprint;
+including at the root of a nested repository or submodule, counts). Tool
+caches a test run writes are not product either, unless Git tracks them:
+`.pytest_cache`, `__pycache__`, `.ruff_cache` and `.mypy_cache` anywhere,
+`node_modules/.cache`, and Playwright's `test-results/` and
+`playwright-report/` at the project root only (a folder of that name deeper in
+the product counts). Without Git they are skipped the same way. Git-ignored runtime data is not part of the product fingerprint;
 describe the dataset, services and stubs in the environment. A run that times
 out, crashes or writes no valid assertions is recorded as a failure, and with
 `--update` it replaces any earlier pass.
@@ -282,7 +339,10 @@ One policy applies to reports and CI:
   not checked, not as a failure: it needs no bug, failure class or finding,
   a P0 one gives `CANNOT TELL (P0 flows not checked: ...)` and any other
   counts as not tested. One observed failure in the same receipt keeps the
-  flow a failure. `--json` lists them in `not_checked`. `ct.py run` keeps
+  flow a failure, and so does an earlier executed failure of the same flow on
+  the same product and test that observed something: a later run whose steps
+  could not run does not take its place, so its bug and failure class stay
+  required. `--json` lists them in `not_checked`. `ct.py run` keeps
   `outcome: not_checked` only from the browser quick check's own result
   (exit 2 and status `not_checked` in `CT_EVIDENCE_DIR/browser/summary.json`);
   from any other test it removes the label, warns, and records a failure.
@@ -343,7 +403,9 @@ One policy applies to reports and CI:
   changed artifact, a deleted `run.json`) still counts, as does a ledger record
   whatever the receipt on disk now says; the gate warns that it was changed.
   An executed pass after such a failure, once the test file changed, is a
-  warning: rerun with ct-repeat.
+  warning: rerun with ct-repeat. A failing run whose steps could not run
+  observed nothing, so it does not block a walk (the same rule as for flaky
+  flows below).
 - A flow whose registry entry is an executed pass, but for which an executed
   failure with the same product fingerprint and the same test hash is on
   record (live receipts and the `ct-history.py` ledger), is flaky. For a P0
@@ -372,7 +434,10 @@ One policy applies to reports and CI:
   `ct-history.py snapshot` has put a failure in the ledger, the ledger's
   `not_checked` value decides this, so marking an old failure not checked
   afterwards does not remove it; a ledger record written before that field
-  existed counts as an observed failure.
+  existed counts as an observed failure. The ledger record is found however
+  `last_run.result` spells the path (`./`, `//`). A ledger line that cannot
+  be read gives `CANNOT TELL (.clickthrough/history.jsonl has lines that
+  cannot be read: ...)`: what it recorded is unknown, never clean.
 - When an approval pin records the document its case cites (`source_path`
   and `source_sha256` in `.clickthrough/approvals.yaml`), a document that
   changed or is gone since the approval is a warning and is listed in
@@ -452,8 +517,10 @@ into the page is shown as `<entered text>`, the project and home folders as
 `<project>` and `<home>`, a `file:` URL and any other absolute path in error
 and warning text (one starting with a folder named exactly so at this machine's
 root, or with a usual one such as `/tmp`, `/var` or `/work`, also after a colon
-and across spaces in a folder name) as `<local path>`; the routes a journey's
-steps open, such as `/home/dashboard`, are kept, and credential patterns are masked as in any export. Review the derivative for personal data
+or a one-letter option such as `-I`, across spaces in folder names, and with a
+spaced file name of up to three words) as `<local path>`; the routes a journey's
+steps open, such as `/home/dashboard`, are kept, in its steps and in its title,
+error and warnings, and credential patterns are masked as in any export. Review the derivative for personal data
 and unknown secrets before sharing. No pattern-based scanner can guarantee all
 sensitive content is removed. Never commit raw traces or session logs.
 

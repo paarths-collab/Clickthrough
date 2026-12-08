@@ -24,7 +24,7 @@ try:
     from ct_core import (atomic_json, digest, identity, flow_digest, local_file, redact, SECRET_TEXT, ARTIFACT_TYPES,
                          EXECUTED, evidence_errors, read_registry, run_guard, assertion_problem, hash_artifacts, run_inputs, result_fields,
                          registry_lock, interrupts_held, unblock_interrupts, save_result_in_place, support_digest, NOT_CHECKED,
-                         command_runs_test_file, target_url, TRACE_RULES, trace_rules_problem, run_trace_rules)
+                         command_binding, CODE_LOADING_ENV, registry_shape_problem, BINDING_DOC, target_url, TRACE_RULES, trace_rules_problem, run_trace_rules)
     CORE_ERROR = None
 except (ImportError, SyntaxError) as exc:  # a damaged install: doctor reports it instead of a traceback
     CORE_ERROR = exc
@@ -231,7 +231,7 @@ def preflight(root, registry, args):
         # The receipt would say the flow passed somewhere it was never meant to be judged.
         where = ('it is checked by reading code, so it gets no receipt' if declared == 'code'
                  else f'run it with --target {declared}')
-        raise ValueError(f'flow {args.flow} is declared for target {declared!r} in .clickthrough/flows.yaml, not {args.target}; '
+        raise ValueError(f'flow {args.flow} is declared for target {declared} in .clickthrough/flows.yaml, not {args.target}; '
                          f'nothing was run and no receipt was written. Either {where}, or, if it is meant to be '
                          f'tested on {args.target}, change its target: there first')
     if not (root / '.clickthrough/runs' / args.run_id / 'run.json').is_file():
@@ -306,6 +306,8 @@ def main():
     if args.action in ('status', 'resume', 'recheck'):
         summary = check(root)
         registry = read_registry(root)
+        if registry_shape_problem(registry):
+            raise ValueError(registry_shape_problem(registry))
         # A pass is only as good as its receipt. Use the gate's own validity test, and
         # its probe verdict, so a stale, missing, altered or unprobed pass is listed to rerun.
         current, support = identity(root), support_digest(root, registry)
@@ -348,7 +350,10 @@ def main():
         return 0
     if args.action == 'record':
         from ct_record import record
-        preflight(root, read_registry(root), args)
+        registry = read_registry(root)
+        if registry_shape_problem(registry):
+            raise ValueError(registry_shape_problem(registry))
+        preflight(root, registry, args)
         return record(root, args)
     if args.action == 'export':
         if bool(args.source) == bool(args.from_browser_run):
@@ -381,6 +386,8 @@ def main():
                           'review_required': 'Inspect for personal data and unrecognized secrets before sharing. Binary originals remain private.'}))
         return 0
     registry = read_registry(root)
+    if registry_shape_problem(registry):
+        raise ValueError(registry_shape_problem(registry))
     command = args.command[1:] if args.command[:1] == ['--'] else args.command
     if not command:
         raise ValueError('no test command: give it after --, for example '
@@ -405,12 +412,18 @@ def main():
     # does not name it (a different, trivial file) would record its outcome as the flow's.
     # It still runs (and a failure still counts), but the receipt records that it is not bound, and the gate
     # does not count such a pass unless --suite-command declared it.
-    names_test = command_runs_test_file(root, command, flow.get('test_file'))
+    binding_problem = command_binding(root, command, flow.get('test_file'))
+    inherited = [name for name in CODE_LOADING_ENV if os.environ.get(name)]
+    if binding_problem is None and inherited:
+        # Set in the runner's own environment, these load other code before or instead of the test.
+        binding_problem = (f'the environment ct.py run was started in sets {", ".join(inherited)}, which can load '
+                           'other code before the test')
+    names_test = binding_problem is None
     if not names_test and not args.suite_command:
-        print(f'Clickthrough: warning: the command does not name flow {args.flow}\'s test_file {flow.get("test_file")}, '
-              'so a pass will not count toward READY (it does not show that test ran). Put the test file in the command '
-              '(a pytest node such as FILE::test_name counts), or, if one suite command runs every flow\'s test, pass '
-              '--suite-command: the receipt and the READY verdict then say so', file=sys.stderr)
+        print(f'Clickthrough: warning: the command does not name flow {args.flow}\'s test_file {flow.get("test_file")} '
+              f'in a form the gate binds ({binding_problem}), so a pass will not count toward READY (it does not show '
+              f'that test ran). The accepted command shapes are in {BINDING_DOC}; if one suite command runs every '
+              'flow\'s test, pass --suite-command: the receipt and the READY verdict then say so', file=sys.stderr)
     started_with = run_inputs(registry, flow, args.target)
     # Registry probes are validated before anything runs; unsafe ones refuse the whole run.
     if ct_probe is None and flow.get('probes'):
@@ -448,7 +461,8 @@ def main():
             # Held while starting, so a stop cannot land after the test started but
             # before `process` names it; the test itself starts with signals unblocked.
             with interrupts_held():
-                process = subprocess.Popen(command, cwd=root, env=env, stdout=stream, stderr=subprocess.STDOUT,
+                process = subprocess.Popen(command, cwd=root, env=env, stdin=subprocess.DEVNULL, stdout=stream,
+                                           stderr=subprocess.STDOUT,
                                            start_new_session=True, preexec_fn=unblock_interrupts)
             code = process.wait(timeout=args.timeout)
         except BaseException as exc:
@@ -516,9 +530,10 @@ def main():
     receipt = {'version': 1, 'evidence_source': EXECUTED, 'flow_id': args.flow, 'run_id': args.run_id, **source,
                'flow_sha256': flow_digest(flow), 'test_file': flow['test_file'], 'test_sha256': test_hash,
                'test_support_sha256': support_hash, 'command': command, 'test_file_in_command': names_test,
+               **({'binding_problem': binding_problem} if binding_problem else {}),
                **({'suite_command': True} if args.suite_command and not names_test else {}),
                'exit_code': code, 'status': status, 'recorded_at': datetime.now(timezone.utc).isoformat(),
-               'environment': {'target': args.target, 'description': args.environment, 'stubs': registry.get('run', {}).get('stubs', []),
+               'environment': {'target': args.target, 'description': args.environment, 'stubs': (registry.get('run') or {}).get('stubs', []),
                                **({'base_url': declared_url} if declared_url else {}),
                                **({'deployed_revision': args.deployed_revision} if args.deployed_revision else {})},
                'assertions': assertions, 'artifacts': artifacts}
@@ -603,12 +618,16 @@ def other_test_file(root, registry, flow, command):
     return None
 
 
-# An absolute path that does not continue a word or URL host (it may follow a colon, as in `log:/srv/x`):
-# /first/more..., up to a quote or bracket, and on across up to three spaced words while a later word goes on
-# with a / (a folder name with spaces, /Volumes/Backup Disk/proj/x). A URL (with ://) is never swallowed.
+# An absolute path that does not continue a word or URL host (it may follow a colon, as in `log:/srv/x`, or a
+# one-letter option, as in `-I/opt/x`): /first/more..., up to a quote or bracket, on across spaced words while
+# a later word goes on with a / (a folder name with spaces, /Volumes/My Big Backup Disk/proj/x), and a
+# trailing spaced file name of up to three words that ends in an extension (/home/ci/Final Report.pdf).
+# A URL (with ://) is never swallowed.
 _PATH_CHARS = r'''[^\s'"`<>()\[\],;]'''
 _PATH_WORD = r'''[^\s/:'"`<>()\[\],;]+'''
-ABSOLUTE_PATH = re.compile(rf'''(?<![\w.~/-])/([^\s/'"`<>()\[\],;:]+)/{_PATH_CHARS}*(?:(?:\s+{_PATH_WORD}){{1,3}}/{_PATH_CHARS}*)*''')
+ABSOLUTE_PATH = re.compile(rf'''(?:(?<![\w.~/-])|(?<=\s-[A-Za-z])|(?<=^-[A-Za-z]))/([^\s/'"`<>()\[\],;:]+)/'''
+                           rf'''{_PATH_CHARS}*(?:(?:\s+{_PATH_WORD})+/{_PATH_CHARS}*)*'''
+                           rf'''(?:(?:\s+{_PATH_WORD}){{0,2}}\s+[^\s/:'"`<>()\[\],;.]+\.[A-Za-z0-9]{{1,5}}\b)?''')
 # A file URL always names a path on some machine.
 FILE_URL = re.compile(r'''(?i)\bfile:/{1,3}[^\s'"`<>()\[\],;]*''')
 # Top folders of machine paths on Linux, macOS and CI runners, scrubbed even when they do not exist here
@@ -644,10 +663,28 @@ def export_browser_run(root, args):
 
     root_entries = set(os.listdir('/')) if os.path.isdir('/') else set()
 
-    def clean(value, paths=True):
+    def routes(steps):
+        """The /routes a journey's configured steps open or expect: pages of the product, not files."""
+        found = set()
+        for step in steps if isinstance(steps, list) else []:
+            if isinstance(step, dict):
+                for key in ('path', 'redirect_to'):
+                    if isinstance(step.get(key), str) and step[key].startswith('/') and not step[key].startswith('//'):
+                        found.add(step[key])
+                found |= routes(step.get('steps'))
+        return found
+
+    def clean(value, paths=True, keep=()):
         """Shareable text. paths=False is for a configured step, whose /route is a page of the product
-        (/home/dashboard, /users/42), not a file: captures, the project and home are still replaced."""
+        (/home/dashboard, /users/42), not a file: captures, the project and home are still replaced. keep lists
+        the journey's own routes, which stay in its title, error and warnings while other paths there go."""
         text = ' '.join(str(value).split())
+        kept = {}
+        for number, route in enumerate(sorted(keep, key=len, reverse=True)):
+            token = f'\x00route{number}\x00'
+            replaced = re.sub(rf'(?<![\w.~/-]){re.escape(route)}(?![\w/.-])', token, text)
+            if replaced != text:
+                kept[token], text = route, replaced
         for name in captures:
             text = text.replace(name, '<private capture>').replace(Path(name).name, '<private capture>')
         for place, label in places:
@@ -661,6 +698,8 @@ def export_browser_run(root, args):
             # disk would also match /users), so a URL path such as /login is kept.
             text = ABSOLUTE_PATH.sub(lambda m: '<local path>' if m.group(1) in MACHINE_ROOTS or m.group(1) in root_entries
                                      else m.group(0), text)
+        for token, route in kept.items():
+            text = text.replace(token, route)
         return redact(text, keys, args.redact_pattern)
 
     def masked(step):
@@ -688,11 +727,13 @@ def export_browser_run(root, args):
         lines.append(f'- Run error: {clean(report["error"])}')
     withheld = 0
     for flow in flows:
-        lines += ['', f'## {clean(flow.get("id", "?"))} · {clean(flow.get("title", ""))}: {clean(label(flow.get("status")))}', '']
-        lines.append(f'Error: {clean(flow["error"])}' if flow.get('error') else
+        own = routes(flow.get('steps'))
+        lines += ['', f'## {clean(flow.get("id", "?"))} · {clean(flow.get("title", ""), keep=own)}: '
+                      f'{clean(label(flow.get("status")))}', '']
+        lines.append(f'Error: {clean(flow["error"], keep=own)}' if flow.get('error') else
                      ('All configured assertions passed.' if flow.get('status') == 'pass' else 'No error text was recorded.'))
         if flow.get('warnings'):
-            lines += ['', 'Warnings:'] + [f'- {clean(w)}' for w in flow['warnings']]
+            lines += ['', 'Warnings:'] + [f'- {clean(w, keep=own)}' for w in flow['warnings']]
         steps = [masked(s) for s in flow.get('steps') or []]
         log = flow.get('step_log') if isinstance(flow.get('step_log'), list) and len(flow.get('step_log')) == len(steps) else []
         if steps:

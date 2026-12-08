@@ -115,6 +115,22 @@ class TargetContractTest(unittest.TestCase):
         self.project([self.local(url='${CT_FIXTURE_LOCAL_URL}')])
         self.assert_refused(self.run_flow(env={'CT_FIXTURE_LOCAL_URL': ' '}), 'empty')
 
+    def test_a_variable_set_but_empty_inside_a_longer_url_is_refused(self):
+        staging = {'name': 'staging', 'url': 'https://$CT_FIXTURE_STAGING_HOST/app', 'data': 'writable-test',
+                   'confirmed_by': 'fixture'}
+        self.project([self.local(), staging])
+        self.assert_refused(self.run_flow('staging', env={'CT_FIXTURE_STAGING_HOST': ''}), 'empty')
+        out = self.run_flow('staging', env={'CT_FIXTURE_STAGING_HOST': 's.example.test'})
+        self.assertEqual(out.returncode, 0, out.stderr)
+
+    def test_a_local_url_a_browser_reads_as_another_host_is_refused(self):
+        # Python reads the host after the last @ (127.0.0.1); a browser reads \ as / and goes to prod.example.com.
+        for url in ('https://prod.example.com\\@127.0.0.1:8443/', 'http://prod.example.com\\@localhost',
+                    'http://127.0.0.1\t.prod.example.com/'):
+            with self.subTest(url=url):
+                self.project([self.local(url=url)])
+                self.assert_refused(self.run_flow(), 'not this machine')
+
     def test_the_test_is_told_the_target_and_its_declared_url_not_the_shells(self):
         self.project([self.local(url='$CT_FIXTURE_LOCAL_URL')])
         # An unset variable leaves nothing to check or to tell the test: refused.
@@ -167,7 +183,7 @@ class TargetContractTest(unittest.TestCase):
     def test_a_direct_caller_of_run_guard_cannot_skip_the_declared_target(self):
         self.project([self.local(), {'name': 'staging', 'data': 'writable-test', 'confirmed_by': 'fixture'}],
                      flow_extra={'target': 'staging'})
-        with self.assertRaisesRegex(ValueError, "declared for target 'staging', not local"):
+        with self.assertRaisesRegex(ValueError, "declared for target staging, not local"):
             run_guard(self.root, read_registry(self.root), 'F1', 'local', 'R1')
 
 

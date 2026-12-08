@@ -31,7 +31,7 @@ import time
 import urllib.error
 import urllib.request
 from urllib.parse import urljoin, urlparse
-from ct_core import redact
+from ct_core import redact, target_url
 
 HERE = Path(__file__).resolve().parent
 RUNNER = 'runner'           # `source` of every assertion this module writes
@@ -167,18 +167,17 @@ def validate(root, flow):
 def target_place(target, run):
     """(loopback base URL or None, why the target is not on this machine or None).
 
-    Decided from the target's properties, never its name: its `url` (else
-    `run.base_url`) must be an http(s) URL on this machine. A target with no http(s)
+    Decided from the target's properties: its `url` (else `run.base_url`, for the
+    target named local only, as the runner reads it) must be an http(s) URL on this machine. A target with no http(s)
     URL at all is a local process (a CLI, a job): file and command probes may run,
     http probes have nothing to reach."""
-    value = target.get('url') or run.get('base_url')
-    if not isinstance(value, str):
+    # Read the URL as the runner does (ct_core.target_url): the target's url, else run.base_url only for the
+    # target named local, $NAME expanded; then the scheme case-insensitive, space ignored, //host a web URL.
+    declared, value = target_url({'run': run}, target)
+    if not isinstance(declared, str):
         return None, None
-    # Read the URL as the runner does: $NAME expanded (the test is told the expanded one), the scheme
-    # case-insensitive, space ignored, //host a web URL. A name that stays unexpanded is not this machine.
-    value = os.path.expandvars(value).strip()
-    if re.search(r'\$\{?[A-Za-z_]', value):
-        return None, f'base URL {value} names a variable that is not set'
+    if value is None:
+        return None, f'base URL {declared} names a variable that is not set or is empty'
     if value.startswith('//'):
         value = 'http:' + value
     scheme = value.split(':', 1)[0].lower() if ':' in value else ''

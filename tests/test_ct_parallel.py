@@ -681,14 +681,14 @@ class DeclaredTargetTest(unittest.TestCase):
             for fid, declared in (('F3', 'staging'), ('F4', 'code')):
                 self.assertEqual((outcomes[fid]['outcome'], outcomes[fid]['exit_code'], outcomes[fid]['log']),
                                  ('not_run', None, None))
-                self.assertEqual(outcomes[fid]['reason'], f'declared for target {declared!r}, not local')
+                self.assertEqual(outcomes[fid]['reason'], f'declared for target {declared}, not local')
             self.assertEqual({f['id']: f['status'] for f in registry(tmp)['flows']},
                              {'F1': 'pass', 'F2': 'pass', 'F3': 'untested', 'F4': 'untested'})
             # Asked for by id, it is still not run, and the batch says it could not do what was asked.
             out = call(tmp, *base, 'F1', 'F3', *command)
             self.assertEqual(out.returncode, 2, out.stdout + out.stderr)
             item = next(f for f in json.loads(out.stdout)['flows'] if f['id'] == 'F3')
-            self.assertEqual((item['outcome'], item['reason']), ('not_run', "declared for target 'staging', not local"))
+            self.assertEqual((item['outcome'], item['reason']), ('not_run', 'declared for target staging, not local'))
 
 
 class StackLockTest(unittest.TestCase):

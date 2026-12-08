@@ -2320,3 +2320,91 @@ class ApproveTestShapeTest(unittest.TestCase):
                 else:
                     self.assertNotEqual(seen["code"], 0, seen["out"])
                     self.assertIn("is not a mapping", seen["out"])
+
+
+class NotCheckedRecordTest(unittest.TestCase):
+    """A run that observed nothing adds no fact and removes none; a ledger line that cannot be read is unknown."""
+    run_check = CheckTest.run_check
+    CURRENT = ".clickthrough/runs/r1/evidence/F1/result.json"
+
+    def check(self, reg, mutate, **kwargs):
+        code, out = self.run_check(reg, mutate=mutate, extra_args=("--json", "--require-ready"), **kwargs)
+        return code, json.loads(out)
+
+    def relabel(self, root):
+        receipt = json.loads((root / self.CURRENT).read_text())
+        for a in receipt["assertions"]:
+            if not a["passed"]:
+                a["outcome"] = "not_checked"
+        atomic_json(root / self.CURRENT, receipt)
+
+    @staticmethod
+    def failing_registry(result=None):
+        reg = history_registry()
+        reg["flows"][0].update(status="fail", failure_class="FLOW_BROKEN", finding="home is missing")
+        if result:
+            reg["flows"][0]["last_run"]["result"] = result
+        return reg
+
+    def test_a_rerun_that_could_not_run_a_step_does_not_erase_an_observed_failure(self):
+        code, data = self.check(self.failing_registry(), both(earlier_failure(), self.relabel), bugs=[])
+        self.assertNotIn("F1", data["not_checked"])
+        self.assertTrue(any("F1: fail but names no bug" in e for e in data["errors"]), data["errors"])
+        self.assertTrue(any("the same test observed a failure on the same product (" + FAILED_IN in w
+                            for w in data["warnings"]), data["warnings"])
+        # Without an earlier observed failure, the same rerun is reported as not checked.
+        code, data = self.check(self.failing_registry(), self.relabel, bugs=[])
+        self.assertEqual(list(data["not_checked"]), ["F1"], data)
+
+    def test_the_ledger_record_is_found_however_the_result_path_is_spelled(self):
+        for spelling in ("./" + self.CURRENT, self.CURRENT.replace("runs/r1", "runs//r1")):
+            with self.subTest(spelling=spelling):
+                code, data = self.check(self.failing_registry(spelling), both(snapshot, self.relabel), bugs=[])
+                self.assertNotIn("F1", data["not_checked"], data)
+                self.assertTrue(any("F1: fail but names no bug" in e for e in data["errors"]), data["errors"])
+
+    def test_a_ledger_line_that_cannot_be_read_is_cannot_tell_not_clean(self):
+        def damage(root):
+            path = root / ".clickthrough/history.jsonl"
+            path.write_text(path.read_text()[:-2] + "\n")
+        code, data = self.check(history_registry(), snapshot)
+        self.assertEqual((code, data["verdict"]), (0, "READY"), data)
+        code, data = self.check(history_registry(), both(snapshot, damage))
+        self.assertEqual(code, 2, data)
+        self.assertTrue(data["verdict"].startswith("CANNOT TELL (.clickthrough/history.jsonl has lines that cannot be "
+                                                   "read: line 1: not valid JSON"), data["verdict"])
+        # The relabelled failure whose record was damaged is not reported clean either.
+        code, data = self.check(self.failing_registry(), both(snapshot, damage, self.relabel), bugs=[])
+        self.assertNotEqual(data["verdict"].split(" (")[0], "READY")
+        self.assertTrue(any(".clickthrough/history.jsonl line 1" in w for w in data["warnings"]), data["warnings"])
+
+
+class WrongTypeTest(unittest.TestCase):
+    """A list or mapping where text belongs is an error line, never a traceback."""
+    run_check, verdict = CheckTest.run_check, CheckTest.verdict
+
+    def assert_clean(self, code, out, error):
+        self.assertNotIn("Traceback", out)
+        self.assertEqual(code, 1, out)
+        self.assertTrue(self.verdict(out).startswith("CANNOT TELL"), out)
+        self.assertIn(error, out)
+
+    def test_a_listed_failure_class(self):
+        reg = copy.deepcopy(BASE)
+        reg["flows"][0].update(status="fail", failure_class=["SOFTWARE_BUG"], finding="home is missing")
+        code, out = self.run_check(reg, extra_args=("--require-ready",))
+        self.assert_clean(code, out, "F1: fail needs a failure_class")
+
+    def test_a_listed_bug_severity(self):
+        reg = copy.deepcopy(BASE)
+        reg["flows"][0].update(status="fail", failure_class="FLOW_BROKEN", finding="home is missing", bug="B1")
+        bug = {"id": "B1", "title": "broken", "severity": ["high"], "status": "open", "how_known": "ran",
+               "where": "app.py:1", "confidence": "high", "proof": ["README.md"], "flows": ["F1"]}
+        code, out = self.run_check(reg, bugs=[bug], extra_args=("--require-ready",))
+        self.assertNotIn("Traceback", out)
+        self.assertIsNotNone(self.verdict(out), out)
+
+    def test_a_listed_inventory_kind(self):
+        code, out = self.run_check(BASE, inventory=[{"kind": ["cli"], "what": "x", "where": "app.py:1"}],
+                                   extra_args=("--require-ready",))
+        self.assert_clean(code, out, "an item's kind is not text")

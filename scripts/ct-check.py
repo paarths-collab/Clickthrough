@@ -21,7 +21,7 @@ and log a tool gap.
 import argparse
 import builtins
 from ct_core import (AGENT_REPORTED, BROWSER_CLOCK_ONLY, CAPTURE_TYPES, CATEGORIES, TRACE_RULES, trace_rules_outcome,
-                     trace_rules_problem, EXECUTED, command_runs_test_file, digest, redact, identity, evidence_errors,
+                     trace_rules_problem, EXECUTED, command_binding, BINDING_DOC, digest, redact, identity, evidence_errors,
                      executed_failures, item_pattern, load_review, local_file, match_pattern, not_checked_reasons,
                      observation, product_files, read_receipt, receipt_source, support_digest, surface_patterns)
 import hashlib
@@ -424,6 +424,23 @@ def read_json_object(root, relative):
     return value if isinstance(value, dict) else None
 
 
+def canonical_key(root, value):
+    """A receipt path as the history keys it (project-relative, POSIX), however it is spelled."""
+    try:
+        return (Path(root) / str(value)).resolve().relative_to(Path(root).resolve()).as_posix()
+    except (OSError, RuntimeError, ValueError):
+        return str(value)
+
+
+def ledger_damage(root):
+    """Lines of the history ledger that cannot be read: what they recorded is unknown, never clean."""
+    history = load_history()
+    try:
+        return [f"line {p['line']}: {p['problem']}" for p in history.read_ledger(Path(root))[1]]
+    except history.Invalid as exc:
+        return [str(exc)]
+
+
 def history_facts(history, root):
     """Every observed fact on record (ct-history.py observed_facts), or None when the history cannot be read."""
     try:
@@ -551,7 +568,7 @@ def ledger_rewritten(root):
             "ct-history.py snapshot")
 
 
-def protected_verdict(verdict, came_back, changed, missing=()):
+def protected_verdict(verdict, came_back, changed, missing=(), damaged=()):
     """The verdict once a fixed bug that came back, an unapproved changed test of a flow that failed, or a
     receipt gone from a run that listed it, is counted."""
     if came_back:
@@ -569,6 +586,10 @@ def protected_verdict(verdict, came_back, changed, missing=()):
         return ("CANNOT TELL (receipts that run.json lists are gone and not in the ledger: " + ", ".join(missing[:5])
                 + (" ..." if len(missing) > 5 else "") + "; restore them, or run ct-history.py snapshot before "
                 "pruning so the ledger keeps them)")
+    if damaged:
+        return (f"CANNOT TELL ({LEDGER} has lines that cannot be read: " + "; ".join(damaged[:3])
+                + (" ..." if len(damaged) > 3 else "") + f"; restore them (git checkout HEAD -- {LEDGER}), since "
+                "a failure they recorded would be lost)")
     return verdict
 
 
@@ -849,15 +870,29 @@ def main():
     walk_captures = {}  # sha256 of a capture -> agent-reported passes that list it (one picture, two walks: warned)
     ledger_cache = []
 
-    def ledgered_failure(flow):
-        """The executed-failure record (live receipt plus ct-history ledger) of a flow's current receipt, or {}.
-        A receipt relabelled not checked after the ledger recorded an observed failure stays a failure."""
+    def ledgered_failures():
+        """Executed failures on record (live receipts plus the ct-history ledger), by project-relative path."""
         if not ledger_cache:
             try:
-                ledger_cache.append({x["key"]: x for x in executed_failures(root)})
+                ledger_cache.append({canonical_key(root, x["key"]): x for x in executed_failures(root)})
             except ValueError:
                 ledger_cache.append({})  # reported where the history is compared with passes
-        return ledger_cache[0].get(str((flow.get("last_run") or {}).get("result"))) or {}
+        return ledger_cache[0]
+
+    def ledgered_failure(flow):
+        """The executed-failure record of a flow's current receipt, or {}, however last_run.result spells the
+        path. A receipt relabelled not checked after the ledger recorded an observed failure stays a failure."""
+        return ledgered_failures().get(canonical_key(root, (flow.get("last_run") or {}).get("result"))) or {}
+
+    def observed_before(flow, receipt):
+        """Other executed failures of the same flow, product and test that observed something: a later run
+        whose steps could not run does not take their place."""
+        own = canonical_key(root, (flow.get("last_run") or {}).get("result"))
+        test_hash = receipt.get("test_sha256") if isinstance(receipt, dict) else None
+        return sorted(key for key, x in ledgered_failures().items()
+                      if key != own and x["flow_id"] == flow.get("id") and not x["unchecked"]
+                      and x["product_sha256"] == receipt.get("product_sha256")
+                      and (test_hash in x["test_sha256s"] or None in x["test_sha256s"]))
 
     if stage >= 3:
         current = identity(root)
@@ -867,11 +902,17 @@ def main():
             receipt = read_receipt(root, f) if status in ("pass", "fail") else None
             if status == "fail" and not_checked_reasons(receipt) is not None \
                     and ledgered_failure(f).get("ledger_not_checked") is not False:
-                # A step that could not run is not an observed failure (docs/quickstart.md): the flow is
-                # reported as not checked, needs no bug, and can never count as a pass.
-                not_checked[fid] = not_checked_reasons(receipt)
-                warn(f"{fid}: not checked, not failed: {'; '.join(not_checked[fid][:3])}. Nothing about the product "
-                     "was observed; rerun it once the step can run")
+                earlier = observed_before(f, receipt)
+                if earlier:
+                    # A rerun that observed nothing does not erase a failure it did not contradict.
+                    warn(f"{fid}: the latest run could not run a step, but the same test observed a failure on the "
+                         f"same product ({', '.join(earlier[:3])}); the flow stays failed until a run observes it")
+                else:
+                    # A step that could not run is not an observed failure (docs/quickstart.md): the flow is
+                    # reported as not checked, needs no bug, and can never count as a pass.
+                    not_checked[fid] = not_checked_reasons(receipt)
+                    warn(f"{fid}: not checked, not failed: {'; '.join(not_checked[fid][:3])}. Nothing about the "
+                         "product was observed; rerun it once the step can run")
             environment = receipt.get("environment") if receipt else None
             if isinstance(environment, dict) and environment.get("target"):
                 # The receipt is bound to the fingerprint of this checkout, but only a local run is known to
@@ -902,16 +943,23 @@ def main():
                 sources[fid] = receipt_source(root, f)
                 if sources[fid] == EXECUTED and (receipt or {}).get("test_support_sha256") is None:
                     unbound.append(fid)
-                if status == "pass" and sources[fid] == EXECUTED and receipt \
-                        and not command_runs_test_file(root, receipt.get("command"), receipt.get("test_file")):
-                    # Computed from the recorded command, so receipts written before the runner checked it
-                    # are judged the same way. Only ct.py run --suite-command records the exception.
+                binding = None
+                if status == "pass" and sources[fid] == EXECUTED and receipt:
+                    # Computed from the recorded command, so receipts written before the runner checked it are
+                    # judged the same way; a runner-recorded problem (such as an inherited variable that loads
+                    # code) is kept. Only ct.py run --suite-command records the exception.
+                    binding = command_binding(root, receipt.get("command"), receipt.get("test_file"))
+                    if binding is None and receipt.get("test_file_in_command") is False:
+                        binding = receipt.get("binding_problem") if isinstance(receipt.get("binding_problem"), str) \
+                            else "the runner recorded that the command does not run the test file"
+                if binding is not None:
                     if receipt.get("suite_command") is True:
                         suite_commands.append(fid)
                     else:
                         command_unbound[fid] = redact(receipt.get("command"))
                         warn(f"{fid}: pass ran {command_unbound[fid]!r}, which does not name the flow's test file "
-                             f"{receipt.get('test_file')}; it does not show that test passed")
+                             f"{receipt.get('test_file')} in a form the gate binds ({redact(binding)}); it does not "
+                             f"show that test passed. The accepted command shapes are in {BINDING_DOC}")
             if status == "pass" and sources.get(fid) == AGENT_REPORTED and receipt:
                 if receipt.get("walk_binding") is None:
                     warn(f"{fid}: walk not bound to the flow's steps: it was recorded before ct.py record asked for "
@@ -952,7 +1000,7 @@ def main():
             if status == "likely_broken" and f.get("confidence") not in CONFIDENCE:
                 err(f"{fid}: likely_broken needs `confidence: high | medium | low`")
             if status in ("fail", "blocked", "likely_broken") and fid not in not_checked:
-                if f.get("failure_class") not in CLASSES:
+                if not isinstance(f.get("failure_class"), str) or f["failure_class"] not in CLASSES:
                     err(f"{fid}: {status} needs a failure_class from {sorted(CLASSES)}")
                 if not f.get("finding"):
                     err(f"{fid}: {status} needs a one-line `finding`")
@@ -984,9 +1032,13 @@ def main():
                         warn(f"{fid}: executed failing receipt {x['key']} no longer validates "
                              f"({'; '.join(x['problems'][:3])}); it still counts as a failure on this product")
                 if sources[fid] == AGENT_REPORTED:
-                    overridden[fid] = same
-                    warn(f"{fid}: agent-reported pass, but an executed test of this flow failed on the same product "
-                         f"({', '.join(same[:3])}); the pass does not count. Fix the product or the test and rerun it")
+                    # A run whose steps could not run observed nothing, so it does not outweigh a walk.
+                    seen = [x["key"] for x in matched if not x["unchecked"]]
+                    if seen:
+                        overridden[fid] = seen
+                        warn(f"{fid}: agent-reported pass, but an executed test of this flow failed on the same "
+                             f"product ({', '.join(seen[:3])}); the pass does not count. Fix the product or the test "
+                             "and rerun it")
                     continue
                 # Same product and same test, two outcomes: flaky. A failing receipt that only says a step
                 # could not run observed nothing, so it is not one of the outcomes; one whose test hash is
@@ -995,15 +1047,9 @@ def main():
                 test_hash = (read_receipt(root, f) or {}).get("test_sha256")
                 failed_in, observed = [], []
                 for x in matched:
-                    # Not checked only when nothing on record says an observed failure: the ledger (once it
-                    # recorded the field) and the receipt still on disk must both say steps could not run
-                    # (ct-history.py unchecked, the rule every history reader of the gate uses).
-                    if os.path.lexists(os.path.join(root, x["key"])):
-                        live = read_json_object(root, x["key"])
-                        state = "invalid" if x["problems"] or live is None else not_checked_reasons(live) is not None
-                    else:
-                        state = None
-                    if load_history().unchecked(x["ledger_not_checked"], state):
+                    # executed_failures decides "observed nothing" by ct-history.py unchecked, the rule every
+                    # history reader of the gate uses.
+                    if x["unchecked"]:
                         continue
                     observed.append(x["key"])
                     if test_hash in x["test_sha256s"] or None in x["test_sha256s"]:
@@ -1172,12 +1218,15 @@ def main():
             err(f"{len(failing)} failing flows but no .clickthrough/bugs.yaml: list every bug once there")
 
     # ---- protected gate: a fixed bug back, a changed regression test, a rewritten ledger ----
-    tests_changed, gone = [], []
+    tests_changed, gone, damaged = [], [], []
     if stage >= 3:
         for line in ([came_back[k] for k in sorted(came_back)] + [way_out[k] for k in sorted(way_out)]
                      + reverted_notes(root, flaky, bug_list)):
             warn(line)
         gone = missing_attempts(root, load_history())
+        damaged = ledger_damage(root)
+        for line in damaged:
+            warn(f"{LEDGER} {line}: what it recorded cannot be read, so a failure it held may be hidden")
         for key in gone:
             warn(f"{key} is listed in its run.json but is gone, and the ledger has no record of it: a receipt "
                  "deleted before ct-history.py snapshot leaves no trace of what it showed")
@@ -1251,7 +1300,9 @@ def main():
 
         kinds = {"page", "route", "cli", "mcp_tool", "job", "webhook"}
         for item in inventory:
-            if item.get("kind") in kinds and not item.get("test") and not item_pattern(item, patterns):
+            if not isinstance(item.get("kind"), str):
+                err(f"inventory.json: an item's kind is not text ({item.get('kind')!r}); regenerate the code map")
+            elif item["kind"] in kinds and not item.get("test") and not item_pattern(item, patterns):
                 uncovered.append(item)
         if uncovered:
             by_kind = Counter(i["kind"] for i in uncovered)
@@ -1538,7 +1589,7 @@ def main():
                                                    for f in open_routes[:6]))
     if bug_list:
         open_bugs = [b for b in bug_list if isinstance(b, dict) and b.get("status") == "open"]
-        sev = Counter(b.get("severity") for b in open_bugs)
+        sev = Counter(b.get("severity") if isinstance(b.get("severity"), str) else "invalid" for b in open_bugs)
         order = ["critical", "high", "medium", "low"]
         print(f"  Bugs: {len(open_bugs)} open ("
               + ", ".join(f"{k} {sev[k]}" for k in order if sev[k]) + "), "
@@ -1642,7 +1693,7 @@ def main():
                 verdict = "READY"
         else:
             verdict = "CANNOT TELL (P0 flows not verified)"
-        verdict = protected_verdict(verdict, came_back, tests_changed, gone)
+        verdict = protected_verdict(verdict, came_back, tests_changed, gone, damaged)
         ready = verdict == "READY"
         reported = [f["id"] for f in flows if f.get("status") == "pass" and sources.get(f["id"]) == AGENT_REPORTED]
         qualifiers = []  # what a READY rests on that the gate did not check itself

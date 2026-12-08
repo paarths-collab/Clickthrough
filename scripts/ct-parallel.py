@@ -262,7 +262,7 @@ def not_runnable(flow, target):
     declared = flow.get('target')
     if declared is not None and declared != target:
         # `ct.py run` refuses it; saying so here keeps it from reading as a failed run.
-        return f'declared for target {declared!r}, not {target}'
+        return f'declared for target {declared}, not {target}'
     return None
 
 

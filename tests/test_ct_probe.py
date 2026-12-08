@@ -335,6 +335,23 @@ class ProbeRunTest(unittest.TestCase):
         self.assertEqual(self.verdicts(), {'item-api': 'skipped', 'db-row': 'skipped', 'mail': 'skipped'})
         self.assertIn('staging.example.test', self.receipt()['outcome_checks']['skipped'])
 
+    def test_a_non_local_target_without_a_url_does_not_borrow_run_base_url(self):
+        # The runner tells such a test no base URL; the http probe must not query this machine's app instead.
+        bare = {'name': 'staging', 'data': 'writable-test', 'confirmed_by': 'fixture'}
+        self.project(self.probes(), staging=bare)
+        out = self.run_ct(target='staging')
+        self.assertEqual(self.verdicts()['item-api'], 'skipped', out.stderr)
+        self.assertEqual(self.state['hits'], 0)
+        self.assertEqual(ct_probe.target_place(bare, {'base_url': self.base}), (None, None))
+        self.assertEqual(ct_probe.target_place({'name': 'local'}, {'base_url': self.base})[1], None)
+
+    def test_a_url_a_browser_reads_as_another_host_is_not_this_machine(self):
+        for url in ('https://prod.example.com\\@127.0.0.1:8443/', 'http://prod.example.com\\@localhost'):
+            with self.subTest(url=url):
+                base, why = ct_probe.target_place({'name': 'staging', 'url': url}, {})
+                self.assertIsNone(base)
+                self.assertIn('not this machine', why)
+
     def test_a_target_url_is_placed_however_it_is_written(self):
         for url in ('HTTPS://app.example.com', ' https://app.example.com', '//app.example.com'):
             with self.subTest(url=url):
