@@ -48,7 +48,7 @@ _spec.loader.exec_module(inventory)
 
 # Vendored, dependency and generated folders, on top of ct-inventory's list.
 SKIP_DIRS = set(inventory.SKIP_DIRS) | {"site-packages", "bower_components", "jspm_packages", "_build",
-                                        "generated", "__generated__", "third_party", "third-party"}
+                                        "generated", "__generated__", "_generated", "third_party", "third-party"}
 WEB_UI_EXT = {".html", ".htm", ".xhtml", ".jsx", ".tsx", ".vue", ".svelte", ".astro", ".marko",
               # server-side templates: Rails, Handlebars/Mustache/EJS/Pug, Jinja/Django, Twig, Razor, Blade,
               # Go html/template, JSP, Phoenix, Mako, Velocity, FreeMarker, ASP.NET, Tera
@@ -56,8 +56,18 @@ WEB_UI_EXT = {".html", ".htm", ".xhtml", ".jsx", ".tsx", ".vue", ".svelte", ".as
               ".jinja", ".jinja2", ".j2", ".djhtml", ".njk", ".twig", ".liquid", ".cshtml", ".vbhtml", ".razor",
               ".blade.php", ".phtml", ".gohtml", ".tmpl", ".gotmpl", ".tpl", ".jsp", ".jspx", ".jspf", ".heex",
               ".eex", ".leex", ".sface", ".mako", ".vm", ".ftlh", ".aspx", ".ascx", ".master", ".cfm", ".tera"}
-NATIVE_UI_EXT = {".swift", ".dart", ".xib", ".storyboard", ".xaml", ".axaml", ".qml", ".ui", ".fxml", ".glade",
-                 ".kv"}
+# Swift and Dart are general-purpose languages: their UI shows in imports (SwiftUI, UIKit, Flutter), not the extension.
+NATIVE_UI_EXT = {".xib", ".storyboard", ".xaml", ".axaml", ".qml", ".ui", ".fxml", ".glade", ".kv"}
+# Template engines that also render configuration and code (Ansible, Helm, code generators): a page only when the
+# name says so (page.html.j2) or the file holds HTML markup.
+GENERIC_TEMPLATE_EXT = {".j2", ".jinja", ".jinja2", ".tpl", ".tmpl", ".tera", ".vm", ".mustache", ".njk", ".liquid",
+                        ".gotmpl"}
+# Generated files describe an interface, they are not one: API documentation pages and generated code.
+DOC_GENERATOR = re.compile(r"(generated\s+(?:by|with|using)|<meta[^>]+name=[\"']generator[\"'][^>]*content=[\"'])\s*"
+                           r"(pdoc|sphinx|javadoc|typedoc|doxygen|jsdoc|rustdoc|yard|rdoc|pydoc|dokka|godoc)", re.I)
+GENERATED_CODE = re.compile(r"(@generated\b|\bcode generated\b|\bdo not edit\b|\bauto-?generated\b)", re.I)
+# Requirements files for development only: their dependencies are tools, not the product.
+DEV_REQUIREMENTS = re.compile(r"requirements[-_.]?(dev|develop|test|tests|testing|lint|docs?|ci|build)\b", re.I)
 STYLE_EXT = {".css", ".scss", ".sass", ".less"}
 SCRIPT_EXT = {".py", ".js", ".mjs", ".cjs", ".ts", ".jsx", ".tsx", ".go", ".rb", ".rs", ".java", ".kt", ".kts",
               ".scala", ".cs", ".php", ".ex", ".exs", ".swift", ".dart", ".c", ".cc", ".cpp", ".h", ".hpp",
@@ -167,7 +177,7 @@ CODE_PATTERNS = {
                        r"\{%\s*trans\b|\b_\(\s*['\"]|\bt\(\s*['\"][\w-]+\.[\w.-]+['\"]\s*\))"),
     "cli": re.compile(r"(\bargparse\.ArgumentParser\(|\btyper\.Typer\(|\bclick\.(?:command|group)\b)"),
     "native_ui": re.compile(r"(\bandroidx\.compose\b|@Composable\b|^\s*import\s+(?:SwiftUI|UIKit|AppKit)\b|"
-                            r"\bjavafx\.|\bandroid\.widget\.)"),
+                            r"\bjavafx\.|\bandroid\.widget\.|^\s*import\s+['\"]package:flutter/)"),
     # Servers written without a framework: the standard library, Go net/http, an edge worker's fetch handler.
     "http_api": re.compile(r"(\bBaseHTTPRequestHandler\b|\b(?:Threading)?HTTPServer\(|\bhttp\.server\b|"
                            r"\bhttp\.HandleFunc\(|\bhttp\.ListenAndServe\(|\bhttp\.createServer\(|"
@@ -411,6 +421,25 @@ def import_names(ext, line):
     return []
 
 
+def read_lines(path):
+    """The file's lines, or None when it is too big or cannot be read."""
+    try:
+        if os.path.getsize(path) > MAX_BYTES:
+            return None
+        with open(path, encoding="utf-8", errors="replace") as handle:
+            return handle.readlines()
+    except OSError:
+        return None
+
+
+def template_is_page(name, ext, path):
+    """A generic template is a page when its inner extension is HTML, or, without one, when it holds markup."""
+    inner = os.path.splitext(name[:-len(ext)])[1].lower()
+    if inner:
+        return inner in (".html", ".htm", ".xhtml")
+    return any(PHP_HTML.search(line) for line in (read_lines(path) or [])[:200])
+
+
 def gather(root):
     """Walk the repository once. Returns (signals, facts, counts)."""
     signals = {s: [] for s in SIGNALS}
@@ -424,6 +453,7 @@ def gather(root):
 
     counts = {"files": 0, "web_ui": 0, "native_ui": 0, "script": 0, "style": 0, "manifests": [],
               "unrecognised": 0, "unrecognised_examples": [], "page_scripts": 0, "ui_files": []}
+    ignored = set()   # generated files and non-page templates: the code map's findings in them do not count either
     for dirpath, dirnames, filenames in os.walk(root):
         rel_dir = os.path.relpath(dirpath, root)
         dirnames[:] = sorted(d for d in dirnames if not skipped(os.path.normpath(os.path.join(rel_dir, d, "x"))))
@@ -448,7 +478,14 @@ def gather(root):
                 add("responsive", rel, 1, "Tailwind config (mobile-first breakpoints)")
             if SITE_CONFIG.match(name):
                 add("ui_hint", rel, 1, "site generator configuration (%s): the repository builds a website" % name)
-            if not (manifest or ext in WEB_UI_EXT or ext in STYLE_EXT or ext in SCRIPT_EXT or ext in NATIVE_UI_EXT):
+            ui_ext = ext in WEB_UI_EXT
+            if ext in GENERIC_TEMPLATE_EXT and not template_is_page(name, ext, path):
+                ignored.add(rel)
+                continue   # a configuration or code template: recognised, and not a page
+            if ext in (".html", ".htm") and any(DOC_GENERATOR.search(line) for line in (read_lines(path) or [])[:40]):
+                ignored.add(rel)
+                continue   # generated API documentation: recognised, and not the product's interface
+            if not (manifest or ui_ext or ext in STYLE_EXT or ext in SCRIPT_EXT or ext in NATIVE_UI_EXT):
                 if not (ext in NEUTRAL_EXT or name in NEUTRAL_NAMES or name.startswith(".") or shebang(path)):
                     counts["unrecognised"] += 1
                     if len(counts["unrecognised_examples"]) < MAX_EVIDENCE:
@@ -469,13 +506,14 @@ def gather(root):
             if ext == ".sql" or ext == ".prisma" or re.search(r"(^|/)(migrations|migrate|alembic)/", rel):
                 if ext in SCRIPT_EXT:
                     add("persistence", rel, 1, "schema or migration file")
-            try:
-                if os.path.getsize(path) > MAX_BYTES:
-                    continue
-                with open(path, encoding="utf-8", errors="replace") as handle:
-                    lines = handle.readlines()
-            except OSError:
+            lines = read_lines(path)
+            if lines is None:
                 continue
+            if name.endswith(".d.ts") or any(GENERATED_CODE.search(line) for line in lines[:5]):
+                ignored.add(rel)
+                continue   # type declarations and generated code: parameter names, not behaviour
+            if manifest and DEV_REQUIREMENTS.match(name):
+                continue   # development tools, not the product
             declared = json_dependencies(path) if name in ("package.json", "composer.json") else ()
             page = ext in (".html", ".htm", ".xhtml")
             for number, line in enumerate(lines, 1):
@@ -523,7 +561,7 @@ def gather(root):
     diagnostics = []
     for item in sorted(inventory.scan(root, diagnostics), key=lambda i: i["where"]):
         path, _, line = item["where"].rpartition(":")
-        if item.get("test") or skipped(path):
+        if item.get("test") or skipped(path) or path in ignored:
             continue
         signal = INVENTORY_KINDS.get(item["kind"])
         if signal:
