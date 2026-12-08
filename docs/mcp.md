@@ -118,7 +118,7 @@ capped in size (see [Notes](#notes-on-results)).
 | Tool | Arguments | Returns |
 | - | - | - |
 | `ct_status` | none | `ct.py status`: verdict, errors, warnings, per-flow status with `evidence_source`, `approvals`, `reviews`, `next_flows`. |
-| `ct_resume` | none | `ct.py resume`: flows that have not passed, the next action, and errors that make earlier passes untrustworthy. |
+| `ct_resume` | none | `ct.py resume`: `next_flows` lists every flow that has not passed, plus every flow marked `pass` whose receipt is stale, missing or unverified (altered, or its declared probes did not pass). Those passes are named with their reasons under the `untrusted_passes` key. Also the next action and any validation errors. |
 | `ct_doctor` | none | `ct.py doctor`: the first-run `checks` (Python, PyYAML, the install, `.gitignore`, the registry, browser prerequisites), each with the `fix` for a failing one, and `next_action`. A failing check is a result, not a tool error. |
 | `ct_check` | `require_ready` (boolean, optional) | `ct-check.py --json`: `verdict`, `errors`, `warnings`, `blocking_reasons`, coverage, per-flow `status` and `evidence_source` (`executed` or `agent_reported`), `approvals` (unapproved cases, plan state), `reviews` (open findings), bug summaries, plus `exit_code` and `ready`. |
 | `ct_flow` | `flow_id` (string, required) | One flow's registry entry, a summary of its last receipt, and `checker_view`: the status and evidence source the checker reports now. |
