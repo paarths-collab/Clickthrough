@@ -202,8 +202,10 @@ reported as a change.
 
 `ct-approve.py list` writes nothing. It prints each approved case with its
 expectation, source, approver and date and whether the approval is still
-current, then the cases not approved yet, the plan approval and the inventory
-review (`--json` for the same as data).
+current, then the cases not approved yet, the plan approval, the inventory
+review, each test approval (current, or what changed since) and the changed
+tests still waiting for a person's approval (`--json` for the same as data:
+`tests` and `tests_waiting`).
 
 `ct-approve.py inventory --by WHO --notes WHAT` records that a person
 reconciled `.clickthrough/inventory.json` (its scan limits, the runtime and the
