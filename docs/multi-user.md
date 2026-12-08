@@ -59,7 +59,7 @@ requires a positive sign of refusal:
 | `status` | Expected status or list of up to 5, 400-599 for every method |
 | `redirect_to` | Instead of `status`: the path the actor must be sent to, such as `/login` (path only, no query). `GET`: the path the page ends on. Other methods: the `Location` of a 3xx answer, on the same origin |
 | `selector`, `value` | `GET` only: the denial message the page must show, such as `h1` = `Not found` |
-| `absent_text` | Text (4+ characters) from the protected item that must not appear anywhere in the response, including hidden HTML |
+| `absent_text` | Text (4+ characters) from the protected item that must not appear anywhere in the response, including hidden HTML. For `GET` it is checked in the page as the server sent it (before scripts ran), in each redirect hop, in every same-origin fetch/XHR response with a text or JSON type that the page received during the step, and in the rendered page |
 | `body` | JSON object to send with a non-GET request |
 
 At least one of `status`, `redirect_to` or `selector` + `value` is required.
@@ -69,6 +69,39 @@ embeds the data fails. A `GET` with no response ends the flow as **not checked**
 The expected status of the denied page, and the browser's own "Failed to load
 resource" console message for it, are marked `expected_by` in `events.json`;
 other errors still fail the flow.
+
+**What a `GET` denial reads.** With `absent_text`, the step waits for the page to
+stop using the network (it gives up waiting after the step timeout, for a page
+that keeps polling, and checks what arrived), then looks for the text in every
+raw response it saw, and the error names the URL that leaked it:
+
+- the page as the server sent it, so data that a script removes after loading
+  still fails;
+- each redirect hop: a `302` whose body still contains the record fails, even
+  when the browser ends on `/login`. The browser does not keep a redirect's body,
+  so Clickthrough requests that URL once more with the actor's cookies, without
+  following redirects;
+- each same-origin `fetch` or XHR response with a text or JSON type (up to 2 MB
+  of each) that the page received during the step: the usual single-page-app
+  leak, where the page shows "Not found" but its API already sent the record.
+
+The URLs read are listed in `events.json` as `denial_bodies_checked` (with
+`refetched`, `truncated` and `unread` where they apply). A body that could not be
+read leaves the step **not checked**: the text may have been sent.
+
+**A single-page app's denial.** An app that serves the same page for every URL
+and asks its API for the data answers `200` for the page and refuses the API
+call. Use the message the page shows as the signal:
+
+```json
+{"actor": "bob", "action": "denied", "path": "/notes/1",
+ "selector": "h1", "value": "Not found", "absent_text": "salary review"}
+```
+
+Same-origin `fetch` and XHR responses with status 401, 403 or 404 during a `GET`
+denial, and the browser's "Failed to load resource" message for each, are marked
+`expected_by` the denied step. A 5xx or any other error in the same step is still
+unexpected and fails the flow.
 
 Non-GET requests are sent with Playwright's `browser_context.request`, which
 shares the actor's cookie jar. They are built only from `base_url` + `path`, do

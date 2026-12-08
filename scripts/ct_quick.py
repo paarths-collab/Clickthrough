@@ -49,6 +49,10 @@ UNITS_MS = {'ms': 1, 's': 1000, 'm': 60000, 'h': 3600000, 'd': 86400000}
 AXE_VERSION = '4.10.3'
 AXE_SHA256 = '880970c081707360e64f34cea25ff91892f5bc95675b0776925b9709dd8a68bb'
 AXE_NOTE = 'Automated checks cover only part of accessibility. A clean result does not mean the page is accessible.'
+# A GET denial checks absent_text in every same-origin response body it saw, up to this many bytes each.
+MAX_DENIAL_BODY = 2 * 1024 * 1024
+# Statuses of a page's own fetch/XHR calls that are part of a correct denial (a single-page app asking its API).
+API_DENIAL_STATUSES = (401, 403, 404)
 
 
 class NotChecked(AssertionError):
@@ -296,6 +300,7 @@ class Faults:
         self.step = 0
         self._requests = {}
         self._result = None
+        self.responses = None   # a list while a GET denial collects same-origin responses: [(actor, response)]
 
     def record(self, event, request=None):
         event['step'] = self.step
@@ -482,6 +487,64 @@ def judge_denial(step, status, path, content):
                              'the protected content was exposed')
 
 
+def checkable(response):
+    """A response whose body is text the protected content could appear in (or of unknown type)."""
+    kind = ((getattr(response, 'headers', None) or {}).get('content-type') or '').lower()
+    return not kind or kind.startswith('text/') or any(t in kind for t in ('json', 'xml', 'javascript'))
+
+
+def check_denial_bodies(step, index, actor, context, page, response, calls, faults, clocks):
+    """absent_text must not appear in any raw response of a GET denial: the document as sent (before scripts ran),
+    each redirect hop, every fetch/XHR the page made during the step, and the rendered page. The body of a redirect
+    hop is not available from the browser, so that URL is requested once more with the actor's cookies and without
+    following redirects. A body that cannot be read leaves the denial not checked."""
+    bodies, unread, refetched, truncated = [], [], [], []
+    if response is not None:
+        hops, request = [], response.request.redirected_from
+        while request is not None:
+            hops.append(request)
+            request = request.redirected_from
+        for request in reversed(hops):
+            hop = request.response()
+            try:
+                data = hop.body()
+            except Exception:
+                clocks.request(actor, index)
+                try:
+                    data = context.request.fetch(request.url, method='GET', max_redirects=0, fail_on_status_code=False).body()
+                    refetched.append(request.url)
+                except Exception:
+                    unread.append(request.url)
+                    continue
+            bodies.append(('redirect hop', request.url, data))
+        sources = [('page as sent', response)] + [('response fetched by the page', c) for c in calls if checkable(c)]
+        for label, item in sources:
+            try:
+                bodies.append((label, item.url, item.body()))
+            except Exception:
+                unread.append(item.url)
+    checked = []
+    for label, url, data in bodies:
+        checked.append(url)
+        if len(data) > MAX_DENIAL_BODY:
+            truncated.append(url)
+        if step['absent_text'] in data[:MAX_DENIAL_BODY].decode('utf-8', 'replace'):
+            faults.events.append({'kind': 'denial_bodies_checked', 'step': index, 'actor': actor, 'urls': checked})
+            raise AssertionError(f'denied: {step["absent_text"]!r} appears in the {label} {url}: the protected content '
+                                 'was exposed')
+    rendered = page.content() if response is not None else ''
+    checked.append('rendered page')
+    event = {'kind': 'denial_bodies_checked', 'step': index, 'actor': actor, 'urls': checked}
+    event.update({k: v for k, v in (('refetched', refetched), ('truncated', truncated), ('unread', unread)) if v})
+    faults.events.append(event)
+    if step['absent_text'] in rendered:
+        raise AssertionError(f'denied: {step["absent_text"]!r} appears in the rendered page after {step["path"]}: '
+                             'the protected content was exposed')
+    if unread:
+        raise NotChecked(f'denied: not checked: the response body of {unread[0]} could not be read, so '
+                         f'{step["absent_text"]!r} may have been sent')
+
+
 def redirect_path(origin, response):
     """Path a non-GET denial request was redirected to (it is sent with max_redirects=0), or its own path.
     A Location on another origin never matches a declared redirect_to."""
@@ -512,11 +575,12 @@ def write_denial_warnings(flow):
     return warnings
 
 
-def expect_status_events(events, step, status, limit=1, later=False, label=None):
+def expect_status_events(events, step, status, limit=1, later=False, label=None, url=None):
     """Mark HTTP errors with an expected status, and the browser's console message for each, as expected.
 
     At most limit of each are marked, in order. Only events of that step count, or with later=True of that step and
-    after (responses to released clicks can arrive while the next step runs). Everything else stays unexpected.
+    after (responses to released clicks can arrive while the next step runs). With url, only an HTTP error for that
+    URL is marked. Everything else stays unexpected.
     """
     label = label or f'step {step}'
     counts = {'http': 0, 'console': 0}
@@ -525,7 +589,7 @@ def expect_status_events(events, step, status, limit=1, later=False, label=None)
         if 'expected_by' in event or (event.get('step') != step and not (later and event.get('step', 0) >= step)):
             continue
         kind = event['kind']
-        if kind == 'http' and event.get('status') == status and counts['http'] < limit:
+        if kind == 'http' and event.get('status') == status and counts['http'] < limit and url in (None, event.get('url')):
             event['expected_by'] = label
             counts['http'] += 1
         elif kind == 'console' and str(event.get('message', '')).startswith(console) and counts['console'] < limit:
@@ -744,7 +808,13 @@ def open_actor(browser, flow, folder, name, faults, clocks, origin):
     page.on('pageerror', lambda err: faults.record({'kind': 'pageerror', 'message': str(err), **tag}))
     page.on('console', lambda msg: faults.record({'kind': 'console', 'message': msg.text, 'url': msg.location.get('url', ''), **tag}) if msg.type == 'error' else None)
     page.on('requestfailed', lambda req: faults.record({'kind': 'network', 'url': req.url, 'message': req.failure, **tag}, req))
-    page.on('response', lambda res: faults.record({'kind': 'http', 'url': res.url, 'status': res.status, **tag}) if res.status >= 400 else None)
+
+    def on_response(res):
+        if res.status >= 400:
+            faults.record({'kind': 'http', 'url': res.url, 'status': res.status, **tag})
+        if faults.responses is not None and res.url.startswith(origin + '/'):
+            faults.responses.append((name, res))
+    page.on('response', on_response)
     return context, page
 
 
@@ -806,13 +876,28 @@ def run_step(step, index, flow, actors, origin, expect, faults, clocks, folder, 
     elif action == 'denied':
         method = step.get('method', 'GET')
         if method == 'GET':
-            response = page.goto(origin + step['path'])
-            status = response.status if response else None
-            if status and status >= 400:
-                expected.append((index, status, 1, False, f'denied step {index}'))
-            judge_denial(step, status, urlparse(page.url).path, page.content() if response else '')
-            if 'selector' in step:
-                expect(page.locator(step['selector'])).to_have_text(step['value'])
+            faults.responses = []
+            try:
+                response = page.goto(origin + step['path'])
+                status = response.status if response else None
+                if status and status >= 400:
+                    expected.append((index, status, 1, False, f'denied step {index}'))
+                judge_denial(step, status, urlparse(page.url).path, page.content() if response else '')
+                if 'selector' in step:
+                    expect(page.locator(step['selector'])).to_have_text(step['value'])
+                if step.get('absent_text'):
+                    try:
+                        page.wait_for_load_state('networkidle')   # let the page finish asking its API
+                    except Exception:
+                        pass   # a page that keeps polling never goes idle; the responses seen so far are checked
+                calls = [r for a, r in faults.responses if a == actor and r.request.resource_type in ('fetch', 'xhr')]
+            finally:
+                faults.responses = None
+            for call in calls:
+                if call.status in API_DENIAL_STATUSES:
+                    expected.append((index, call.status, 1, False, f'denied step {index}', call.url))
+            if step.get('absent_text'):
+                check_denial_bodies(step, index, actor, context, page, response, calls, faults, clocks)
         else:
             # Sent with this actor's cookies; not routed, so it is built only from the configured origin and
             # never follows a redirect.
@@ -854,8 +939,8 @@ def run_flow(browser, expect, flow, origin, out, report, axe_source):
             for name in step_actors(flow, step):
                 actors[name][1].screenshot(path=str(folder / (f'step-{index}-{name}.png' if multi else f'step-{index}.png')), full_page=True)
             done = index
-        for step_number, status, limit, later, label in expected:
-            expect_status_events(faults.events, step_number, status, limit, later, label)
+        for entry in expected:
+            expect_status_events(faults.events, *entry)
         unexpected, unused = faults.resolve()
         if unexpected:
             raise AssertionError(f'Browser errors were observed ({len(unexpected)} not caused by an injected fault); inspect events.json')
@@ -865,8 +950,8 @@ def run_flow(browser, expect, flow, origin, out, report, axe_source):
         result['status'] = 'fail'
         if isinstance(exc, NotChecked):
             # Errors seen before the step that could not run are still real findings.
-            for step_number, status, limit, later, label in expected:
-                expect_status_events(faults.events, step_number, status, limit, later, label)
+            for entry in expected:
+                expect_status_events(faults.events, *entry)
             if not faults.resolve()[0]:
                 result['status'] = 'not_checked'
         failed_at = index if index > done else None

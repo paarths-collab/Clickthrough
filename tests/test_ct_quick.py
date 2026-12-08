@@ -612,12 +612,28 @@ class FakeClock:
         self.calls.append(('fast_forward', ticks))
 
 
+class FakeRequest:
+    def __init__(self, url, resource_type='document', redirected_from=None, response=None):
+        self.url, self.resource_type, self.redirected_from, self._response = url, resource_type, redirected_from, response
+
+    def response(self):
+        return self._response
+
+
 class FakeResponse:
-    def __init__(self, url, status, body=''):
+    """body None: the body cannot be read (as for a redirect response in the browser)."""
+    def __init__(self, url, status, body='', content_type='text/html', request=None):
         self.url, self.status, self._body = url, status, body
+        self.headers = {'content-type': content_type} if content_type else {}
+        self.request = request or FakeRequest(url)
 
     def text(self):
         return self._body
+
+    def body(self):
+        if self._body is None:
+            raise RuntimeError('Response body is unavailable for redirect responses')
+        return self._body.encode()
 
 
 class FakeRoute:
@@ -668,11 +684,29 @@ class FakePage:
         route = FakeRoute(url)
         self.context.route_handler(route)
         self.app.requests.append((self.context.index, url, route.outcome))
-        status, final, dom = self.app.pages.get(urlparse(url).path, (200, urlparse(url).path, {}))
+        status, final, dom, *raw = self.app.pages.get(urlparse(url).path, (200, urlparse(url).path, {}))
+        previous = None
+        for hop_path, hop_status in self.app.hops.get(urlparse(url).path, []):   # redirect hops, body unreadable
+            request = FakeRequest(self.app.origin + hop_path, redirected_from=previous)
+            request._response = FakeResponse(request.url, hop_status, None, request=request)
+            self.handlers['response'](request._response)
+            previous = request
         self.url, self.dom = self.app.origin + final, dict(dom)
-        if status >= 400:
-            self.handlers['response'](FakeResponse(url, status))
-        return FakeResponse(url, status)
+        response = FakeResponse(self.app.origin + final, status, raw[0] if raw else ' '.join(dom.values()),
+                                request=FakeRequest(self.app.origin + final, redirected_from=previous))
+        self.handlers['response'](response)
+        for api_path, api_status, body, kind in self.app.xhr.get(urlparse(url).path, []):   # the page asks its API
+            api = FakeResponse(self.app.origin + api_path, api_status, body, kind,
+                               FakeRequest(self.app.origin + api_path, 'fetch'))
+            self.handlers['response'](api)
+            if api_status >= 400:
+                self.handlers['console'](type('Message', (), {
+                    'type': 'error', 'location': {'url': api.url},
+                    'text': f'Failed to load resource: the server responded with a status of {api_status} ()'})())
+        return response
+
+    def wait_for_load_state(self, state):
+        self.app.waited.append(state)
 
     def reload(self):
         return self.goto(self.url)
@@ -725,11 +759,12 @@ class FakeApp:
 
     def __init__(self, pages=None, fetch_status=404):
         self.pages, self.fetch_status = pages or {}, fetch_status
-        self.requests, self.clicks, self.fetches = [], [], []
+        self.requests, self.clicks, self.fetches, self.waited = [], [], [], []
+        self.hops, self.xhr, self.fetch_bodies = {}, {}, {}
 
     def fetch(self, context, url, **kw):
         self.fetches.append((context.index, url, kw))
-        return FakeResponse(url, self.fetch_status)
+        return FakeResponse(url, self.fetch_status, self.fetch_bodies.get(urlparse(url).path, ''))
 
 
 def fake_expect(locator):
@@ -878,6 +913,100 @@ class MultiUserRunTests(unittest.TestCase):
         names = {Path(p).name for p in flow['artifacts']}
         self.assertTrue({'failure-alice.png', 'failure-bob.png'} <= names)
         self.assertIn('failed', (out / 'report.html').read_text())
+
+    # ---- GET denials check every raw response, and accept a single-page app's API refusal ----
+
+    def denial_flow(self, **denied):
+        return multi_flow([{'actor': 'alice', 'action': 'goto', 'path': '/notes/1'},
+                           {'actor': 'alice', 'action': 'text', 'selector': '#body', 'value': 'Alice secret'},
+                           dict({'actor': 'bob', 'action': 'denied', 'path': '/notes/1', 'absent_text': 'Alice secret'}, **denied)])
+
+    def bob_sees(self, app, page):
+        """Bob (context 1) gets page for /notes/1; alice keeps her note."""
+        alice = (200, '/notes/1', {'#body': 'Alice secret'})
+        app.pages['/notes/1'] = alice
+        original = FakePage.goto
+
+        def goto(fake, url):
+            mine = fake.context.index == 1 and urlparse(url).path == '/notes/1'
+            app.pages['/notes/1'] = page if mine else alice
+            hops, xhr = dict(app.hops), dict(app.xhr)
+            if not mine:
+                app.hops, app.xhr = {}, {}
+            try:
+                return original(fake, url)
+            finally:
+                app.pages['/notes/1'], app.hops, app.xhr = alice, hops, xhr
+        self.addCleanup(setattr, FakePage, 'goto', original)
+        FakePage.goto = goto
+        return app
+
+    def run_denial(self, app, **denied):
+        flow, out, _, tmp = run_fake(self.denial_flow(**denied), app)
+        self.addCleanup(tmp.cleanup)
+        events = json.loads((out / 'M001/events.json').read_text())
+        return flow, [e for e in events if e['kind'] == 'denial_bodies_checked'], events
+
+    def test_absent_text_in_raw_body_removed_by_script_fails(self):
+        sent = '<h1>Not found</h1><div id="note">Alice secret</div><script>document.getElementById("note").remove()</script>'
+        app = self.bob_sees(FakeApp(), (404, '/notes/1', {'h1': 'Not found'}, sent))
+        flow, checked, _ = self.run_denial(app, status=404)
+        self.assertEqual(flow['status'], 'fail')
+        self.assertIn("'Alice secret' appears in the page as sent http://127.0.0.1:4319/notes/1", flow['error'])
+        self.assertEqual(checked[0]['urls'], [FakeApp.origin + '/notes/1'])
+
+    def test_absent_text_in_redirect_hop_body_fails(self):
+        app = FakeApp()
+        app.hops['/notes/1'] = [('/notes/1', 302)]
+        app.fetch_bodies['/notes/1'] = '<p>Redirecting... Alice secret</p>'   # the 302 still renders the record
+        app.fetch_status = 302
+        app = self.bob_sees(app, (200, '/login', {'h1': 'Sign in'}))
+        flow, checked, _ = self.run_denial(app, redirect_to='/login')
+        self.assertEqual(flow['status'], 'fail')
+        self.assertIn("appears in the redirect hop http://127.0.0.1:4319/notes/1", flow['error'])
+        fetch = app.fetches[0]
+        self.assertEqual((fetch[0], fetch[1], fetch[2]['method'], fetch[2]['max_redirects']), (1, FakeApp.origin + '/notes/1', 'GET', 0))
+        # The same redirect without the record in its body is a real denial.
+        app.fetch_bodies['/notes/1'] = '<p>Redirecting to sign in</p>'
+        flow, checked, _ = self.run_denial(app, redirect_to='/login')
+        self.assertEqual(flow['status'], 'pass', flow.get('error'))
+        self.assertEqual(checked[0]['urls'], [FakeApp.origin + '/notes/1', FakeApp.origin + '/login', 'rendered page'])
+        self.assertEqual(checked[0]['refetched'], [FakeApp.origin + '/notes/1'])
+
+    def test_absent_text_in_fetched_api_response_fails(self):
+        app = FakeApp()
+        app.xhr['/notes/1'] = [('/api/notes/1', 200, '{"body": "Alice secret"}', 'application/json'),
+                               ('/static/logo.png', 200, 'Alice secret', 'image/png')]   # not text: not read
+        app = self.bob_sees(app, (200, '/notes/1', {'h1': 'Not found'}))
+        flow, checked, _ = self.run_denial(app, selector='h1', value='Not found')
+        self.assertEqual(flow['status'], 'fail')
+        self.assertIn("appears in the response fetched by the page http://127.0.0.1:4319/api/notes/1", flow['error'])
+        self.assertIn('networkidle', app.waited)
+
+    def test_spa_denial_with_403_api_and_message_passes(self):
+        app = FakeApp()
+        app.xhr['/notes/1'] = [('/api/notes/1', 403, '{"error": "forbidden"}', 'application/json')]
+        app = self.bob_sees(app, (200, '/notes/1', {'h1': 'Not found'}))
+        flow, checked, events = self.run_denial(app, selector='h1', value='Not found')
+        self.assertEqual(flow['status'], 'pass', flow.get('error'))
+        self.assertEqual(checked[0]['urls'], [FakeApp.origin + '/notes/1', FakeApp.origin + '/api/notes/1', 'rendered page'])
+        marked = [(e['kind'], e.get('expected_by')) for e in events if e['kind'] in ('http', 'console')]
+        self.assertEqual(marked, [('http', 'denied step 3'), ('console', 'denied step 3')])
+        # A 500 from the API in the same step is not a denial: it still fails the flow.
+        app.xhr['/notes/1'].append(('/api/notes/1/comments', 500, '{}', 'application/json'))
+        flow, _, events = self.run_denial(app, selector='h1', value='Not found')
+        self.assertEqual(flow['status'], 'fail')
+        self.assertIn('Browser errors were observed (2 not caused', flow['error'])
+        self.assertEqual([e['status'] for e in events if e['kind'] == 'http' and 'expected_by' not in e], [500])
+
+    def test_an_api_response_that_cannot_be_read_leaves_the_denial_not_checked(self):
+        app = FakeApp()
+        app.xhr['/notes/1'] = [('/api/notes/1', 200, None, 'application/json')]
+        app = self.bob_sees(app, (200, '/notes/1', {'h1': 'Not found'}))
+        flow, checked, _ = self.run_denial(app, selector='h1', value='Not found')
+        self.assertEqual(flow['status'], 'not_checked')
+        self.assertIn('could not be read', flow['error'])
+        self.assertEqual(checked[0]['unread'], [FakeApp.origin + '/api/notes/1'])
 
     def test_every_actor_context_blocks_other_origins(self):
         flow, _, browser, tmp = run_fake(multi_flow([{'actor': 'bob', 'action': 'goto', 'path': '/'}, ALICE_TEXT]), FakeApp())
