@@ -126,31 +126,49 @@ fills it), a CANNOT TELL verdict until the plan is approved. No new errors.
 
 ## Regression test changes
 
-The flows of a fixed critical or high bug are its regression check, and the
-run named in `fixed_in.run` proved the fix with a particular test file and
-content. When that flow's test file now has different content, or `flows.yaml`
-names a different file, the gate cannot tell whether the new test still checks
-the fix: an assertion replaced by `True` passes as well as a sound rewrite.
-The gate compares hashes; it cannot judge whether the new assertions are
-sound. So a person reads the change and approves it:
+The flows of a bug marked fixed, of any severity, are its regression check.
+Every executed pass of such a flow since it first failed (every executed pass,
+when no failure is on record, as for a bug found by reading the code) ran with
+a particular test file, test content and set of shared test helpers. None of
+that depends on `bugs.yaml`: pointing `fixed_in.run` at a later run, lowering
+the severity or appending a record to the history ledger does not move it.
+When the flow's test file now has different content than any of those passes,
+`flows.yaml` names a different file, or the shared helpers a receipt recorded
+(`test_support_sha256`) have changed, the gate cannot tell whether the test
+still checks the fix: an assertion replaced by `True`, directly or in a
+helper, passes as well as a sound rewrite. The gate compares hashes; it cannot
+judge whether the new assertions are sound. So a person reads the change and
+approves it:
 
 ```bash
 python3 .clickthrough/bin/ct-approve.py test F002 --by "product owner, after reading the diff"
 ```
 
-This pins the test file and its SHA-256, with approver and date, in
-`.clickthrough/approvals.yaml` under `tests`. A pin of other content does not
-count, so editing the test again needs a new approval.
+This pins the test file, its SHA-256 and the hash of the shared helpers, with
+approver and date, in `.clickthrough/approvals.yaml` under `tests`. A pin of
+other content does not count, so editing the test or a helper again needs a
+new approval.
 
 | Situation | What ct-check.py reports |
 |-----------|--------------------------|
-| Regression test changed or moved since the proving run, no matching approval | Warning naming the bug, flow and file, and the verdict cannot be READY: `CANNOT TELL (regression test changed since the fix was proven, not approved by a person: B001 F002 clickthrough-tests/F002.py)`. |
+| Regression test changed, moved or its helpers changed since a pass on record, no matching approval | Warning naming the bug, flow and file, and the verdict cannot be READY: `CANNOT TELL (regression test changed since the fix was proven, not approved by a person: B001 F002 clickthrough-tests/F002.py)`. |
 | Same, with an approval of the current content | Warning naming who approved it and when; READY is possible. |
 
 `--json` lists them in `regression_tests_changed` (bug, flow, test file, the
-file that proved the fix, the proving run, `changed` or `moved`, and
+file that proved the fix, the proving run, `changed`, `moved` or
+`helpers_changed`, and
 `approved_by`/`approved_on` or null). `ct-history.py bugs --fail-on
-test_changed` reports the same comparison for every fixed bug.
+test_changed` reports a narrower comparison for every fixed bug: only against
+the pass that proved the fix from the run `fixed_in` names.
+
+The history these rules read is the live receipts plus the ledger
+(`.clickthrough/history.jsonl`). A ledger record stays when the receipt at its
+key is emptied, replaced or loses its `run.json`. A failing receipt in which no
+step could run observed nothing and does not count as a bug coming back. When
+the last commit holds the ledger, the ledger on disk must be that file plus new
+lines, whatever the Git index says; a rewrite that was itself committed is
+caught only by `ct-guard.py` against a trusted base, so add the ledger to
+its protected paths (`--path .clickthrough/history.jsonl`).
 
 ## What this does not protect against
 
