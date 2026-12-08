@@ -31,8 +31,9 @@ Read `.clickthrough/guide.md` now. Its rules apply to everything below.
      flows were not human-checked; the report says "plan not human-approved"
      and lists the unapproved not-applicable and excluded entries.
    - `recheck`: fixes were made after an earlier report. Go straight to
-     `ct-evaluate` in recheck mode. `ct.py recheck` lists every flow; a
-     changed product invalidates the old receipts.
+     `ct-evaluate` in recheck mode. `ct.py recheck` lists the flows that need
+     running: every flow that has not passed, and every pass whose receipt is
+     stale, missing or unverified. A changed product invalidates the old receipts.
    - `fix`: the request says "fix", "resolve" or "repair". Run the audit
      first if there is no report for this commit, then follow `ct-fix`.
      Fixing is builder work: say that a fresh session should run
