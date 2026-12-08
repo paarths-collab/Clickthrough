@@ -7,7 +7,6 @@ import struct
 import subprocess
 import sys
 import tempfile
-import time
 import unittest
 import zlib
 from pathlib import Path
@@ -211,6 +210,32 @@ class CompareTests(Project):
         self.assertEqual((code, report["steps"][0]["verdict"]), (0, "same"))
         code, report, _ = self.compare("--tolerance", "2")
         self.assertEqual((code, report["steps"][0]["verdict"], report["steps"][0]["changed_pixels"]), (4, "changed", 1))
+
+    def test_one_changed_pixel_in_a_large_image_is_changed(self):
+        # 1280x3000 has 3.84 million pixels: one changed pixel is a fraction that rounds to 0.0 at
+        # six decimals, which must not turn the verdict into "same".
+        width, height = 1280, 3000
+        self.approve(1, self.write("shots/base.png", encode(width, height, page(width, height))))
+        self.shot(1, page(width, height, change=(7, 2500, (0, 0, 0, 255))), width=width, height=height)
+        code, report, _ = self.compare()
+        step = report["steps"][0]
+        self.assertEqual((step["changed_pixels"], step["changed_fraction"]), (1, 0.0))
+        self.assertEqual((code, step["verdict"]), (4, "changed"))
+        self.assertFalse(report["assertions"][0]["passed"])
+        # the threshold is still honoured on the exact counts
+        code, report, _ = self.compare("--max-changed", str(1 / (width * height)))
+        self.assertEqual((code, report["steps"][0]["verdict"]), (0, "same"))
+
+    def test_files_over_the_size_limit_are_refused_before_reading(self):
+        path = self.write("shots/big.png", encode(64, 48, page(64, 48)))
+        saved = visual.MAX_FILE_BYTES
+        visual.MAX_FILE_BYTES = os.path.getsize(path) - 1
+        try:
+            with self.assertRaisesRegex(visual.CannotCompare, "byte limit"):
+                visual.read_capped(path)
+        finally:
+            visual.MAX_FILE_BYTES = saved
+        self.assertEqual(visual.read_capped(path), Path(path).read_bytes())
 
     def test_moved_block_is_changed_with_regions_and_diff(self):
         self.approve(1, self.write("shots/base.png", encode(64, 48, page(64, 48, block=(4, 4, 10, 6)))))
@@ -446,8 +471,9 @@ class AssertionFileTests(Project):
         self.assertEqual((data[0]["passed"], data[0]["outcome"]), (False, "invalid_input"))
 
 
-class TimingTests(unittest.TestCase):
-    def test_1280x720_rgba_compare_is_fast(self):
+class LargePageTests(unittest.TestCase):
+    def test_1280x720_compare_only_scans_rows_that_differ(self):
+        """Work is bounded by what changed, checked by counting row scans rather than timing the machine."""
         width, height = 1280, 720
         rng = random.Random(7)
         text = [bytes(rng.choice((0, 255)) for _ in range(width * 4)) for _ in range(24)]   # edges on every byte
@@ -457,15 +483,22 @@ class TimingTests(unittest.TestCase):
             return rows[:400] + text + rows[424:]
         a = encode(width, height, screen(0), filters=(4, 1, 2, 3, 0))
         b = encode(width, height, screen(30), filters=(4,))
-        started = time.monotonic()
         one, two = visual.read_png(a), visual.read_png(b)
-        result, diff = visual.compare_images(one, two, 16, [], 20)
-        visual.png_bytes(width, height, diff)
-        elapsed = time.monotonic() - started
+        scanned = []
+        original = visual.changed_runs
+
+        def counting(x, y, tolerance):
+            scanned.append(1)
+            return original(x, y, tolerance)
+        visual.changed_runs = counting
+        try:
+            result, diff = visual.compare_images(one, two, 16, [], 20)
+        finally:
+            visual.changed_runs = original
+        self.assertEqual(visual.read_png(visual.png_bytes(width, height, diff)).width, width)
         self.assertEqual(result["changed_pixels"], 2 * 30 * 200)
         self.assertEqual(one.rows[410], text[10])
-        self.assertLess(elapsed, 30, f"1280x720 compare took {elapsed:.1f}s")
-
+        self.assertEqual(len(scanned), 200)   # only the rows the block covers, not all 720
 
 if __name__ == "__main__":
     unittest.main()

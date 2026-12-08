@@ -121,12 +121,13 @@ Options and defaults:
 |---|---|---|
 | `--viewport` | `1280x800` | Which baselines to use. |
 | `--tolerance` | `16` | Per-channel difference (0-255) treated as anti-aliasing noise. |
-| `--max-changed` | `0` | Fraction of compared pixels allowed to change and still be `same`. |
+| `--max-changed` | `0` | Fraction of compared pixels allowed to change and still be `same`. The verdict is decided on the exact pixel counts (`changed_pixels > max_changed x compared_pixels`), so with the default one changed pixel in any size of image is `changed`. |
 | `--max-ignored` | `0.25` | Above this ignored fraction the step cannot be compared. |
 | `--max-regions` | `20` | Changed regions listed per step; the total is always reported. |
 
 For each compared step the JSON output reports the changed pixel count and
-fraction, how much of the image was ignored (`ignored_fraction`, so an ignore
+fraction (rounded to six decimals for display only; a single changed pixel in a
+large image can show as `0.0` and still be `changed`), how much of the image was ignored (`ignored_fraction`, so an ignore
 region covering half the page is visible), and the bounding boxes of changed
 regions: changed pixels are grouped on a 16-pixel grid and touching cells are
 merged, largest region first.
@@ -164,10 +165,13 @@ Refused as `cannot compare`, never passed: 16-bit or 1/2/4-bit images,
 interlaced images, colour-key transparency on non-palette images, unknown
 critical chunks, CRC errors, truncated or wrongly sized image data, and images
 larger than 16384 pixels per side or 16,777,216 pixels in total (about
-1280 x 13100; a very long full-page screenshot).
+1280 x 13100; a very long full-page screenshot). A file larger than 128 MiB is
+refused from its size before it is read into memory.
 
 Speed: two 1280x720 RGBA screenshots of an ordinary page (flat backgrounds,
-some text) decode and compare in a few seconds at most in pure Python. Rows are
+some text) usually decode and compare in a few seconds in pure Python; this is
+not measured by the tests, which check instead that only rows that differ are
+scanned pixel by pixel. Rows are
 compared as whole byte strings and as big integers, not pixel by pixel, and
 Paeth-filtered rows take the per-byte path only at edges. An image that is
 detailed everywhere, such as a full-screen photograph, can take several seconds
