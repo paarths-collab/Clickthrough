@@ -239,15 +239,18 @@ One policy applies to reports and CI:
   excluded) that matches no code-map item and no product file is a warning,
   listed in `--json` as `unmatched_covers`: the code moved or was deleted, so
   update `covers` or retire the surface. It does not make any receipt wrong.
-- A receipt is stale when the shared test support changed: an executed
-  receipt that records `test_support_sha256` must match the hash of every
-  file under `clickthrough-tests/` and `userflow-tests/` that Git does not
-  ignore, leaving out generated output (`.results/`, `node_modules/`, ...) and
-  every flow's own `test_file` (bound separately, so editing one flow's test
-  does not stale the others): `F: test helpers changed since execution`. An
-  executed receipt that does not record the field is listed in a warning and
-  in `--json` as `test_support_unbound`; it does not block READY yet, because
-  a helper change cannot be detected for it. A receipt whose
+- A receipt is stale when the shared test support changed: `ct.py run`
+  records `test_support_sha256`, the hash of every file under
+  `clickthrough-tests/` and `userflow-tests/` that Git does not ignore,
+  leaving out generated output (`.results/`, `node_modules/`, ...) and every
+  flow's own `test_file` (bound separately, so editing one flow's test does
+  not stale the others). It must match those files now: `F: test helpers
+  changed since execution`. A test that writes under those folders changes
+  them, so its own receipt reads as stale (the runner warns): write test
+  output to `CT_EVIDENCE_DIR`. An executed receipt that does not record the field is invalid
+  (rerun the flow); `--json` also lists those flows in
+  `test_support_unbound`. Agent-reported receipts have no test and do not
+  record it. A receipt whose
   `environment.stubs` differs from `run.stubs` is stale too: `F: stubs
   changed since execution`.
 - A passing flow that declares `probes` counts toward READY only when its

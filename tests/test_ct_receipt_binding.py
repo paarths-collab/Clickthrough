@@ -1,7 +1,8 @@
 """A receipt goes stale when a shared test helper or run.stubs changes (scripts/ct_core.py, scripts/ct-check.py).
 
 The receipts here are written by the test_ct_check fixture, which records `test_support_sha256` and
-`environment.stubs` the way a receipt carries them."""
+`environment.stubs` the way a receipt carries them; tests/test_ct_run_receipt.py checks the same
+rules against receipts written by a real `ct.py run`."""
 import copy
 import json
 import os
@@ -89,13 +90,14 @@ class ReceiptBindingTest(unittest.TestCase):
         code, data = self.check(reg, mutate=lambda root: edit_receipt(root, "F1", lambda r: r["environment"].pop("stubs")))
         self.assertIn("F1: stubs changed since execution", data["errors"])
 
-    def test_a_receipt_that_does_not_record_its_helpers_is_named(self):
-        # Reported as a warning, not an error, until the runner writes the field (see the commit message).
+    def test_a_receipt_that_does_not_record_its_helpers_is_invalid(self):
+        # ct.py run records the field, so an executed receipt without it is refused and names the rerun.
         code, data = self.check(mutate=lambda root: edit_receipt(root, "F1", lambda r: r.pop("test_support_sha256")))
+        self.assertEqual(code, 1, data)
         self.assertEqual(data["test_support_unbound"], ["F1"])
-        self.assertTrue(any("1 executed result(s) do not record the test helpers they ran with" in w and "rerun" in w
-                            for w in data["warnings"]), data["warnings"])
-        self.assertNotIn("F1: test helpers changed since execution", data["errors"])
+        self.assertEqual(data["errors"], ["F1: result does not record the test helpers it ran with (test_support_sha256); "
+                                          "rerun the flow with ct.py run"])
+        self.assertNotEqual(data["verdict"], "READY")
 
     def test_the_support_digest_ignores_flow_test_files_and_sees_helpers(self):
         with tempfile.TemporaryDirectory() as tmp:

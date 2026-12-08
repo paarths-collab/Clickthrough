@@ -597,7 +597,7 @@ def main():
     clock_only = {}  # case or coverage check id -> the flow that observed it with the browser clock only
     targets = {}  # flow id -> environment.target of its receipt, for flows with a result
     stated_revisions = {}  # flow id -> environment.deployed_revision, as the caller of ct.py stated it; never verified
-    unbound = []  # flows whose executed receipt does not record the test helpers it ran with
+    unbound = []  # flows whose executed receipt does not record the test helpers it ran with (an error, from evidence_errors)
     flaky = []  # executed passes of a flow that also failed on the same product and test (docs/flaky.md)
     if stage >= 3:
         current = identity(root)
@@ -667,10 +667,6 @@ def main():
                     err(f"{fid}: {status} needs a failure_class from {sorted(CLASSES)}")
                 if not f.get("finding"):
                     err(f"{fid}: {status} needs a one-line `finding`")
-        if unbound:
-            warn(f"{len(unbound)} executed result(s) do not record the test helpers they ran with (test_support_sha256), "
-                 "so a helper changed since then cannot be detected: " + ", ".join(str(x) for x in unbound[:10])
-                 + (" ..." if len(unbound) > 10 else "") + "; rerun them with a runner that records it")
         # An agent's walk must not paper over an executed failure: a pass recorded with ct.py record
         # does not count when a test of the same flow failed on this same product, even if that run
         # was since pruned (the ct-history ledger keeps it). Matched by flow id and product content,

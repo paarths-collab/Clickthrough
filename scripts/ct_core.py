@@ -654,9 +654,12 @@ def evidence_errors(root, flow, current, registry=None, support=None):
                 errors.append(f'{fid}: result needs command and recorded_at')
             if receipt.get('test_sha256') != digest(local_file(root, flow.get('test_file'))):
                 errors.append(f'{fid}: test changed since execution')
-            # A receipt written before the runner recorded this field cannot be compared: ct-check.py
-            # reports those. One that records it must match the helpers as they are now.
-            if support is not None and receipt.get('test_support_sha256') not in (None, support):
+            # ct.py run records the helpers next to the tests; a receipt without them cannot show
+            # that a changed helper did not change the result, so it does not count.
+            if not receipt.get('test_support_sha256'):
+                errors.append(f'{fid}: result does not record the test helpers it ran with (test_support_sha256); '
+                              'rerun the flow with ct.py run')
+            elif support is not None and receipt['test_support_sha256'] != support:
                 errors.append(f'{fid}: test helpers changed since execution')
         else:
             if 'command' in receipt or 'exit_code' in receipt:

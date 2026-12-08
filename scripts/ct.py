@@ -21,7 +21,7 @@ except ImportError:  # doctor and --help must still run, to say that PyYAML is m
 try:
     from ct_core import (atomic_json, digest, identity, flow_digest, local_file, redact, SECRET_TEXT, ARTIFACT_TYPES,
                          EXECUTED, evidence_errors, read_registry, run_guard, assertion_problem, hash_artifacts, run_inputs, result_fields,
-                         registry_lock, interrupts_held, unblock_interrupts, save_result_in_place)
+                         registry_lock, interrupts_held, unblock_interrupts, save_result_in_place, support_digest)
     CORE_ERROR = None
 except (ImportError, SyntaxError) as exc:  # a damaged install: doctor reports it instead of a traceback
     CORE_ERROR = exc
@@ -290,11 +290,11 @@ def main():
         registry = read_registry(root)
         # A pass is only as good as its receipt. Use the gate's own validity test, and
         # its probe verdict, so a stale, missing, altered or unprobed pass is listed to rerun.
-        current = identity(root)
+        current, support = identity(root), support_digest(root, registry)
         problems, untrusted = {}, {}
         for f in registry['flows']:
             if f.get('status') in ('pass', 'fail'):
-                found = evidence_errors(root, f, current)
+                found = evidence_errors(root, f, current, registry, support)
                 if found:
                     problems[f['id']] = found
                     if f.get('status') == 'pass':
@@ -385,6 +385,8 @@ def main():
     probes = ct_probe.plan(root, registry, flow, args.target) if ct_probe else None
     test = local_file(root, flow.get('test_file'))
     test_hash = digest(test)
+    # Shared helpers, fixtures and configuration next to the tests: the receipt goes stale when they change.
+    support_hash = support_digest(root, registry)
     attempt = root / '.clickthrough/runs' / args.run_id / 'evidence' / uuid.uuid4().hex
     attempt.mkdir(mode=0o700)
     assertion_path = attempt / 'assertions.json'
@@ -427,6 +429,10 @@ def main():
     after = ct_probe.run_phase(root, probes, 'after') if probes else {}
     if identity(root)['product_sha256'] != source['product_sha256'] or digest(test) != test_hash:
         raise ValueError('product or test changed during execution; evidence retained, result not accepted')
+    if support_digest(root, registry) != support_hash:
+        # The receipt keeps the hash from before the test, so the gate will read it as stale.
+        print('Clickthrough: warning: files under clickthrough-tests/ changed while the test ran, so this result will '
+              'read as "test helpers changed since execution"; write test output to CT_EVIDENCE_DIR instead', file=sys.stderr)
     # A run that produced no usable assertions (hang, crash, bad file) is a recorded
     # failure. Raising here would leave an earlier pass standing in the registry.
     problem = None
@@ -454,7 +460,8 @@ def main():
     paths.update(str(p.relative_to(root)) for p in attempt.rglob('*') if p.is_file() and p.suffix.lower() in ARTIFACT_TYPES)
     artifacts = hash_artifacts(root, paths)
     receipt = {'version': 1, 'evidence_source': EXECUTED, 'flow_id': args.flow, 'run_id': args.run_id, **source,
-               'flow_sha256': flow_digest(flow), 'test_file': flow['test_file'], 'test_sha256': test_hash, 'command': command,
+               'flow_sha256': flow_digest(flow), 'test_file': flow['test_file'], 'test_sha256': test_hash,
+               'test_support_sha256': support_hash, 'command': command,
                'exit_code': code, 'status': status, 'recorded_at': datetime.now(timezone.utc).isoformat(),
                'environment': {'target': args.target, 'description': args.environment, 'stubs': registry.get('run', {}).get('stubs', [])},
                'assertions': assertions, 'artifacts': artifacts}
