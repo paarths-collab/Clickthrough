@@ -5,12 +5,16 @@ test output is not. `ct.py run` runs each probe itself, before the test (the
 expected state must be absent) and after it (the state must be present), and
 records the results as runner observations. Three kinds, kept small:
 
-  http     GET a path on the local target's own base URL; assert status, body text, JSON pointer values
+  http     GET a path on the local target's own base URL; assert status (2xx unless declared), body text,
+           JSON pointer values (type-strict)
   command  an argument array run with ct-env's minimal environment; assert exit code and stdout text
   file     a file or folder inside the project exists / contains text
 
-Nothing here reaches a non-local target. Commands run only against a local target
-with `data: writable-test`. A command probe trusts the project's own script.
+Nothing here reaches a target that is not on this machine: whether a probe runs is
+decided from the target's URL and data rules, never its name. Commands run only on
+a target with `data: writable-test`. A probe that cannot run is recorded as
+`skipped`, which the release gate does not count as verified. A command probe
+trusts the project's own script.
 """
 import hashlib
 import importlib.util
@@ -22,6 +26,8 @@ import signal
 import ssl
 import subprocess
 import tempfile
+import threading
+import time
 import urllib.error
 import urllib.request
 from urllib.parse import urljoin, urlparse
@@ -73,13 +79,37 @@ def _text(value):
     return value if isinstance(value, str) else json.dumps(value, sort_keys=True)
 
 
+def probes_sha256(probes):
+    """Hash of the declared probes, as recorded in `outcome_checks.probes_sha256`."""
+    return hashlib.sha256(json.dumps(probes, sort_keys=True, default=str).encode()).hexdigest()
+
+
+def declared_ids(probes):
+    """The id of each declared probe, with the same default `plan` uses."""
+    return [p.get('id', f'probe-{n}') if isinstance(p, dict) else f'probe-{n}' for n, p in enumerate(probes or [], 1)]
+
+
 # ---- validation: everything is refused before anything runs ---------------------
 
-def plan(root, registry, flow, target_name):
-    """Validate a flow's probes. Returns the plan; raises ProbeError for unsafe or malformed config.
+POINTER_INDEX = re.compile(r'0|[1-9][0-9]*')   # RFC 6901 array index: ASCII digits, no leading zero
 
-    The plan's `skipped` says why probes will not run (a non-local target); they are
-    still validated, so a hostile entry is refused wherever it would run."""
+
+def _pointer_problem(path):
+    """Why a JSON pointer is malformed, or None."""
+    if not isinstance(path, str) or (path and not path.startswith('/')):
+        return 'must be empty or start with /'
+    for part in path[1:].split('/') if path else []:
+        if re.search(r'~(?![01])', part):
+            return f'{part!r}: "~" must be written ~0 and "/" ~1'
+        if part.isdigit() and not POINTER_INDEX.fullmatch(part):
+            return f'{part!r}: an array index is ASCII digits without a leading zero'
+    return None
+
+
+def validate(root, flow):
+    """Shape checks that do not depend on the target. Returns the probe items; raises ProbeError.
+
+    ct-check.py calls this at its flows stage so the gate and the runner agree on what is valid."""
     root = Path(root).resolve()
     probes = flow.get('probes')
     if probes is None:
@@ -87,8 +117,6 @@ def plan(root, registry, flow, target_name):
     if not isinstance(probes, list):
         raise ProbeError('probes must be a list')
     claimed = claims(flow)
-    target = next((t for t in registry.get('targets') or [] if isinstance(t, dict) and t.get('name') == target_name), {})
-    run = registry.get('run') if isinstance(registry.get('run'), dict) else {}
     out, seen = [], set()
     for n, probe in enumerate(probes, 1):
         if not isinstance(probe, dict):
@@ -122,9 +150,9 @@ def plan(root, registry, flow, target_name):
             if key in probe and (isinstance(probe[key], bool) or not isinstance(probe[key], int)):
                 raise ProbeError(f'{where}: {key} must be a whole number')
         if kind == 'http':
-            item.update(_http_plan(where, probe, target, run, target_name == 'local'))
+            item.update(_http_shape(where, probe))
         elif kind == 'command':
-            item.update(_command_plan(where, probe, target))
+            item.update(_command_shape(where, probe))
         else:
             item.update(_file_plan(where, probe, root))
         item.update({k: probe[k] for k in ASSERTS[kind] if k in probe})
@@ -133,27 +161,64 @@ def plan(root, registry, flow, target_name):
         if kind == 'file':
             item.setdefault('exists', True)
         out.append(item)
-    skipped = None
-    if out and target_name != 'local':
-        skipped = f'target {target_name} is not local; registry probes only run against a local target'
-    env = None
-    if any(p['kind'] == 'command' for p in out) and not skipped:
-        base = _base_url(target, run, required=False) or str(run.get('base_url') or '')
-        env, _, _ = _ct_env().child_env(run, base)
-    declared = hashlib.sha256(json.dumps(probes, sort_keys=True, default=str).encode()).hexdigest()
-    return {'probes': out, 'claims': claimed, 'skipped': skipped, 'env': env, 'probes_sha256': declared}
+    return out
 
 
-def _base_url(target, run, required=True):
-    """The local target's own base URL (its `url`, else run.base_url), loopback only."""
+def target_place(target, run):
+    """(loopback base URL or None, why the target is not on this machine or None).
+
+    Decided from the target's properties, never its name: its `url` (else
+    `run.base_url`) must be an http(s) URL on this machine. A target with no http(s)
+    URL at all is a local process (a CLI, a job): file and command probes may run,
+    http probes have nothing to reach."""
     value = target.get('url') or run.get('base_url')
-    if not required and (not isinstance(value, str) or not value.startswith(('http://', 'https://'))):
-        return None
+    if not isinstance(value, str) or not value.startswith(('http://', 'https://')):
+        return None, None
     try:
-        url, port = _ct_env().loopback_url(value, 'the target base URL')
-    except ValueError as exc:
-        raise ProbeError(f'http probes need a local base URL: {exc}') from None
-    return f'{url.scheme}://{url.netloc}'
+        url, _ = _ct_env().loopback_url(value, 'the target base URL')
+    except ValueError:
+        return None, f'base URL host {urlparse(value).hostname or value} is not this machine'
+    return f'{url.scheme}://{url.netloc}', None
+
+
+def plan(root, registry, flow, target_name):
+    """Validate a flow's probes and decide which of them can run against this target.
+
+    Raises ProbeError for unsafe or malformed config, before anything runs. A probe
+    that cannot run here (target not on this machine, no base URL, a command on a
+    target without `data: writable-test`) is kept with a `skip` reason: it is
+    recorded as `skipped`, and the release gate treats the flow as not verified."""
+    probes = flow.get('probes')
+    out = validate(root, flow)
+    target = next((t for t in registry.get('targets') or [] if isinstance(t, dict) and t.get('name') == target_name), {})
+    run = registry.get('run') if isinstance(registry.get('run'), dict) else {}
+    base, remote = target_place(target, run)
+    writable = target.get('data') == 'writable-test' and bool(target.get('confirmed_by'))
+    for item in out:
+        skip = None
+        if remote:
+            skip = f'target {target_name} is not local: {remote}; probes only run against a target on this machine'
+        elif item['kind'] == 'http':
+            if base is None:
+                skip = f'target {target_name} has no http(s) base URL on this machine to probe'
+            else:
+                url = base + item['path']
+                if _origin(url) != _origin(base):
+                    raise ProbeError(f'probe {item["id"]}: path leaves the target origin')
+                item.update(url=url, origin=_origin(base))
+        elif item['kind'] == 'command' and not writable:
+            skip = (f'target {target_name} does not have data: writable-test and confirmed_by; '
+                    'command probes only run against a writable test target')
+        item['skip'] = skip
+    skipped = [p for p in out if p['skip']]
+    summary = None
+    if skipped:
+        summary = f'{len(skipped)} of {len(out)} probes not run: ' + '; '.join(sorted({p["skip"] for p in skipped}))
+    env = None
+    if any(p['kind'] == 'command' and not p['skip'] for p in out):
+        env, _, _ = _ct_env().child_env(run, base or str(run.get('base_url') or ''))
+    return {'probes': out, 'claims': claims(flow), 'skipped': summary, 'env': env,
+            'probes_sha256': probes_sha256(probes if probes is not None else [])}
 
 
 def _origin(url):
@@ -161,34 +226,29 @@ def _origin(url):
     return parsed.scheme, (parsed.hostname or '').lower(), parsed.port or (443 if parsed.scheme == 'https' else 80)
 
 
-def _http_plan(where, probe, target, run, local):
+def _http_shape(where, probe):
     path = probe.get('path')
     if not isinstance(path, str) or not path.startswith('/') or path.startswith('//') or '\\' in path \
             or any(ord(c) < 33 for c in path):
         raise ProbeError(f'{where}: path must be a path on the target such as /api/items/1, not a URL')
     if 'json' in probe:
         pointers = probe['json']
-        if not isinstance(pointers, dict) or not pointers or any(not isinstance(k, str) or (k and not k.startswith('/'))
-                                                              for k in pointers):
+        if not isinstance(pointers, dict) or not pointers or any(not isinstance(k, str) for k in pointers):
             raise ProbeError(f'{where}: json must map JSON pointers (such as /items/0/title) to expected values')
-    if not local:
-        return {'path': path}  # never run: no base URL is resolved for a target probes do not reach
-    base = _base_url(target, run)
-    url = base + path
-    if _origin(url) != _origin(base):
-        raise ProbeError(f'{where}: path leaves the target origin')
-    return {'path': path, 'url': url, 'origin': _origin(base)}
+        for key in pointers:
+            problem = _pointer_problem(key)
+            if problem:
+                raise ProbeError(f'{where}: json pointer {key!r} is not valid: {problem}')
+    return {'path': path}
 
 
-def _command_plan(where, probe, target):
+def _command_shape(where, probe):
     argv = probe.get('run')
     if isinstance(argv, str):
         raise ProbeError(f'{where}: run must be an argument array such as [python3, scripts/count-rows.py]; '
                          'a shell string is refused')
     if not isinstance(argv, list) or not argv or not all(isinstance(a, str) and a for a in argv):
         raise ProbeError(f'{where}: run must be a nonempty array of strings')
-    if target.get('data') != 'writable-test' or not target.get('confirmed_by'):
-        raise ProbeError(f'{where}: command probes need a target with data: writable-test and confirmed_by')
     return {'run': list(argv)}
 
 
@@ -209,18 +269,22 @@ def _file_plan(where, probe, root):
 # ---- execution -------------------------------------------------------------------------
 
 def run_phase(root, plan_, phase):
-    """Run every probe once. Returns {probe id: observation}. Never raises for a probe's own failure."""
-    if plan_['skipped']:
-        return {}
+    """Run every probe that can run here once. Returns {probe id: observation}.
+
+    Never raises for a probe's own failure: whatever goes wrong while one probe runs
+    (a timeout, a refused redirect, a bug in a check) is recorded as its error."""
     results = {}
     for probe in plan_['probes']:
-        if phase == 'before' and not probe['before']:
+        if probe.get('skip') or (phase == 'before' and not probe['before']):
             continue
         try:
             held, observed, detail = RUN[probe['kind']](Path(root).resolve(), probe, plan_)
             results[probe['id']] = {'held': held, 'observed': observed, 'detail': detail, 'error': None}
         except ProbeFailure as exc:
             results[probe['id']] = {'held': None, 'observed': str(exc), 'detail': {}, 'error': str(exc)}
+        except Exception as exc:  # noqa: BLE001 - a probe must never abort the run after the test ran
+            message = f'probe could not be evaluated: {type(exc).__name__}: {exc}'
+            results[probe['id']] = {'held': None, 'observed': message, 'detail': {}, 'error': message}
     return results
 
 
@@ -252,14 +316,17 @@ class _SameOrigin(urllib.request.HTTPRedirectHandler):
 
 
 def pointer(document, path):
-    """RFC 6901 JSON pointer lookup. Raises KeyError when the path is absent."""
+    """RFC 6901 JSON pointer lookup. Raises KeyError when the path is absent.
+
+    An array index must be ASCII digits without a leading zero ("-" and anything
+    else is absent)."""
     value = document
     if path == '':
         return value
     for part in path[1:].split('/'):
         part = part.replace('~1', '/').replace('~0', '~')
         if isinstance(value, list):
-            if not part.isdigit() or int(part) >= len(value):
+            if not POINTER_INDEX.fullmatch(part) or int(part) >= len(value):
                 raise KeyError(path)
             value = value[int(part)]
         elif isinstance(value, dict) and part in value:
@@ -269,7 +336,47 @@ def pointer(document, path):
     return value
 
 
-def _http(root, probe, plan_):
+def same_json(got, expected):
+    """Type-strict JSON equality. true/false match only booleans; null only null; strings only
+    strings. Numbers compare by value, so 1 equals 1.0 (JSON has one number type), but a
+    boolean is never a number. Lists compare in order, objects by their keys and values."""
+    if isinstance(got, bool) or isinstance(expected, bool):
+        return type(got) is bool and type(expected) is bool and got == expected
+    if isinstance(got, (int, float)) or isinstance(expected, (int, float)):
+        return isinstance(got, (int, float)) and isinstance(expected, (int, float)) and got == expected
+    if isinstance(got, list) or isinstance(expected, list):
+        return isinstance(got, list) and isinstance(expected, list) and len(got) == len(expected) \
+            and all(same_json(a, b) for a, b in zip(got, expected))
+    if isinstance(got, dict) or isinstance(expected, dict):
+        return isinstance(got, dict) and isinstance(expected, dict) and set(got) == set(expected) \
+            and all(same_json(got[k], expected[k]) for k in got)
+    return type(got) is type(expected) and got == expected
+
+
+def _deadline(work, seconds, label):
+    """Run work() in a helper thread and give up after `seconds` overall.
+
+    A socket timeout applies to each read separately, so a server that sends a byte
+    at a time could otherwise hold a probe far past its timeout. On timeout the
+    helper is abandoned (it is a daemon thread; its own socket timeout ends it)."""
+    box = {}
+
+    def target():
+        try:
+            box['value'] = work()
+        except BaseException as exc:  # noqa: BLE001 - re-raised in the caller's thread
+            box['error'] = exc
+    thread = threading.Thread(target=target, daemon=True)
+    thread.start()
+    thread.join(seconds)
+    if thread.is_alive():
+        raise ProbeFailure(f'{label} exceeded {seconds:g}s overall')
+    if 'error' in box:
+        raise box['error']
+    return box['value']
+
+
+def _fetch(probe):
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _SameOrigin(probe['origin']),
                                          urllib.request.HTTPSHandler(context=ssl._create_unverified_context()))
     request = urllib.request.Request(probe['url'], method='GET', headers={'Accept': 'application/json, */*'})
@@ -288,10 +395,18 @@ def _http(root, probe, plan_):
         raise ProbeFailure(f'GET {probe["path"]} failed while reading: {exc}')
     finally:
         response.close()
+    return status, raw
+
+
+def _http(root, probe, plan_):
+    status, raw = _deadline(lambda: _fetch(probe), probe['timeout'], f'GET {probe["path"]}')
     body = raw[:MAX_BODY].decode('utf-8', errors='replace')
     pairs = []
     if 'status' in probe:
         pairs.append(('status', status == probe['status'], f'HTTP {status}'))
+    else:
+        # An error page is not the saved state: without a declared status, only a 2xx counts.
+        pairs.append(('status 2xx', 200 <= status < 300, f'HTTP {status}'))
     if 'body_contains' in probe:
         pairs.append(('body_contains', probe['body_contains'] in body, f'{probe["body_contains"]!r} {"found" if probe["body_contains"] in body else "not found"}'))
     if 'body_excludes' in probe:
@@ -306,7 +421,7 @@ def _http(root, probe, plan_):
             for path, expected in probe['json'].items():
                 try:
                     got = pointer(document, path)
-                    pairs.append((f'json {path}', got == expected, _text(got)[:OBSERVED]))
+                    pairs.append((f'json {path}', same_json(got, expected), _text(got)[:OBSERVED]))
                 except KeyError:
                     pairs.append((f'json {path}', False, 'absent'))
     held, observed = _checks(pairs)
@@ -356,14 +471,48 @@ def _command(root, probe, plan_):
                                             'stderr_excerpt': _clip(stderr, EXCERPT), 'truncated': cut}
 
 
+def _walk(root, folder, deadline, label):
+    """Files under folder, depth first in name order, at most MAX_FILES. Symbolic links to
+    folders are not followed; a linked file counts only if it resolves inside the project.
+    Stops as soon as MAX_FILES are found, and fails the probe past the deadline."""
+    files, stack = [], [folder]
+    while stack:
+        current = stack.pop()
+        try:
+            with os.scandir(current) as entries:
+                entries = sorted(entries, key=lambda e: e.name)
+        except OSError:
+            continue
+        subfolders = []
+        for entry in entries:
+            if time.monotonic() > deadline:
+                raise ProbeFailure(f'{label}: exceeded its timeout while listing files')
+            try:
+                if entry.is_dir(follow_symlinks=False):
+                    subfolders.append(entry.path)
+                elif entry.is_file():
+                    path = Path(entry.path)
+                    resolved = path.resolve()
+                    if resolved.is_relative_to(root) and not set(resolved.relative_to(root).parts) & OFF_LIMITS:
+                        files.append(path)
+                        if len(files) >= MAX_FILES:
+                            return files, True
+            except OSError:
+                continue
+        stack.extend(reversed(subfolders))
+    return files, False
+
+
 def _file(root, probe, plan_):
+    deadline = time.monotonic() + probe['timeout']
     path = Path(probe['resolved'])
     # Re-resolve: a link created since validation must not lead outside the project.
     real = path.resolve()
     if not real.is_relative_to(root) or set(real.relative_to(root).parts) & OFF_LIMITS:
         raise ProbeFailure(f'{probe["path"]} now resolves outside the allowed project folders')
+    capped = False
     if real.is_dir():
-        files = sorted(p for p in real.rglob('*') if p.is_file() and p.resolve().is_relative_to(root))[:MAX_FILES]
+        files, capped = _walk(root, real, deadline, probe['path'])
     else:
         files = [real] if real.is_file() else []
     exists = bool(files)
@@ -371,14 +520,17 @@ def _file(root, probe, plan_):
     if 'contains' in probe:
         hit = None
         for f in files:
+            if time.monotonic() > deadline:
+                raise ProbeFailure(f'{probe["path"]}: exceeded its timeout while reading files')
             with open(f, 'rb') as stream:
                 if probe['contains'] in stream.read(MAX_BODY).decode('utf-8', errors='replace'):
                     hit = f
                     break
         pairs.append(('contains', hit is not None,
-                      f'{probe["contains"]!r} ' + (f'found in {hit.relative_to(root)}' if hit else 'not found')))
+                      f'{probe["contains"]!r} ' + (f'found in {hit.relative_to(root)}' if hit else 'not found')
+                      + (f' (only the first {MAX_FILES} files were read)' if capped and not hit else '')))
     held, observed = _checks(pairs)
-    return held, _clip(f'{probe["path"]}: {observed}', OBSERVED), {'files_seen': len(files)}
+    return held, _clip(f'{probe["path"]}: {observed}', OBSERVED), {'files_seen': len(files), 'capped': capped}
 
 
 RUN = {'http': _http, 'command': _command, 'file': _file}
@@ -391,14 +543,22 @@ def conclude(plan_, before, after):
 
     pass           absent before (or before-check turned off), present after
     proved_nothing present before AND after: stale data would pass it, so it is a failure
-    fail / error   not present after, or the probe could not run"""
+    fail / error   not present after, or the probe could not run
+    skipped        not run against this target (`reason` says why). It adds no assertion,
+                   so the test's own result stands, and the release gate does not count
+                   the flow as verified."""
     results, assertions = [], []
-    for probe in plan_['probes'] if not plan_['skipped'] else []:
+    for probe in plan_['probes']:
+        if probe.get('skip'):
+            results.append({'id': probe['id'], 'kind': probe['kind'], 'backs': probe['backs'], 'verdict': 'skipped',
+                            'reason': probe['skip'], 'before': None, 'after': None})
+            continue
         b, a = before.get(probe['id']), after.get(probe['id'])
         if a is None or a['error']:
             verdict, why = 'error', 'after the test the probe could not run: ' + (a['observed'] if a else 'not run')
-        elif probe['before'] and b and b['error']:
-            verdict, why = 'error', 'before the test the probe could not run, so stale data is not ruled out: ' + b['observed']
+        elif probe['before'] and (b is None or b['error']):
+            verdict, why = 'error', ('before the test the probe could not run, so stale data is not ruled out: '
+                                     + (b['observed'] if b else 'not run'))
         elif not a['held']:
             verdict, why = 'fail', 'after the test: ' + a['observed']
         elif probe['before'] and b['held']:
@@ -411,7 +571,7 @@ def conclude(plan_, before, after):
         assertions.append({'expected': f'runner probe {probe["id"]} ({probe["kind"]}) backs: {_text(probe["backs"])}',
                            'observed': f'{verdict}: {why}', 'passed': verdict == 'pass',
                            'source': RUNNER, 'probe_id': probe['id']})
-    backed = [p['backs'] for p in plan_['probes']] if not plan_['skipped'] else []
+    backed = [p['backs'] for p in plan_['probes'] if not p.get('skip')]
     test_only = [c for c in plan_['claims'] if not any(c == b for b in backed)]
     record = {'checked_by': RUNNER, 'probes_sha256': plan_['probes_sha256'], 'probes': results,
               'claimed_by_test_only': test_only}
@@ -431,7 +591,7 @@ def summary_lines(record):
     """Human-readable lines for the run output."""
     lines = []
     if record.get('skipped'):
-        lines.append('probes not run: ' + record['skipped'])
+        lines.append('probes not run: ' + record['skipped'] + ' (the release gate will not count this flow as verified)')
     for r in record['probes']:
         lines.append(f'runner probe {r["id"]} ({r["kind"]}): {r["verdict"]} - backs {_text(r["backs"])}')
     for claim in record['claimed_by_test_only']:

@@ -146,8 +146,10 @@ detect a deleted review file.
 ## In the readiness gate
 
 `ct-check.py` (stage `evaluate`, so also `--require-ready`) reads the review
-records of every run named by a flow's `last_run.run_id`, plus the run in
-`.clickthrough/runs/CURRENT`:
+records of **every run folder** under `.clickthrough/runs/`, not only the
+current run or the runs named by a flow's `last_run.run_id`. Starting a new
+run and rerunning every flow does not close a finding recorded in an older
+run:
 
 - **Integrity.** It recomputes each record's `record_sha256` with the same
   code `ct-review` uses (`ct_core.load_review`). A record that is unreadable,
@@ -157,9 +159,10 @@ records of every run named by a flow's `last_run.run_id`, plus the run in
 - **Open findings.** Any `open` finding with severity `critical` or `high`
   (or a missing or unknown severity), in any of those records, blocks READY:
   `CANNOT TELL (independent review findings open: <review>:<id>, ...)`. This
-  holds for a review of an older product too: a finding is closed with
-  `resolve` or `accept`, not by changing the product. Open `medium` and `low`
-  findings are listed but do not block.
+  holds for a review of an older product and for a review stored in an older
+  run too: a finding is closed with `resolve` or `accept`, not by changing the
+  product or starting a new run. Open `medium` and `low` findings are listed
+  but do not block.
 - **Accepted findings** are reported as warnings with who accepted them and
   why, and listed in `--json` under `reviews.accepted`.
 - **A current review.** An `evidence` review is current when its packet's
@@ -188,3 +191,12 @@ can rewrite a record can recompute its hash, and deleting a review file
 leaves no trace the gate can see. So READY with a current review means "a
 review packet for this product and `flows.yaml` was recorded and none of its
 serious findings is open", never "independently verified".
+
+**Pruning removes review records.** Review records live inside their run
+folder. `ct-prune.py --delete` removes old run folders that `flows.yaml` and
+`bugs.yaml` no longer name, and it does not look at review records, so it can
+delete a run whose review still holds an open critical or high finding. The
+finding then stops blocking READY, and the gate cannot tell it ever existed.
+Before pruning, list the open findings (`ct-check.py --json` gives each one's
+run under `reviews.open_blocking` and `reviews.open_other`), then close them
+with `ct-review.py resolve` or `accept --run-id <run>`, or keep those runs.

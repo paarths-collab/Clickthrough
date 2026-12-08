@@ -85,6 +85,20 @@ def server(state, other=None):
             if self.path == '/slow':
                 time.sleep(3)
                 return self.reply(200, {})
+            if self.path == '/boom':
+                return self.reply(500, {'error': 'internal'})
+            if self.path == '/drip':  # each byte well inside a 1 s socket timeout, the whole body far past it
+                self.send_response(200)
+                self.send_header('Content-Length', '10')
+                self.end_headers()
+                for _ in range(10):
+                    try:
+                        self.wfile.write(b'x')
+                        self.wfile.flush()
+                    except OSError:
+                        return
+                    time.sleep(0.4)
+                return
             if self.path == '/redirect-off':
                 return self.reply(302, {}, [('Location', other + '/items/milk')])
             if self.path == '/redirect-same':
@@ -119,7 +133,7 @@ class ProbeRunTest(unittest.TestCase):
         ]
 
     def project(self, probes=None, target=None, flow_extra=None, persisted=('item saved', 'db row for the item'),
-                side_effects=('welcome mail',)):
+                side_effects=('welcome mail',), staging=None):
         root = self.root
         subprocess.run(['git', 'init', '-q'], cwd=root, check=True, env=GIT_ENV)
         (root / '.gitignore').write_text('outbox/\ndata/\n')
@@ -135,8 +149,10 @@ class ProbeRunTest(unittest.TestCase):
         flow.update(flow_extra or {})
         registry = {'version': 2, 'run': {'base_url': self.base},
                     'targets': [target or {'name': 'local', 'url': self.base, 'data': 'writable-test', 'confirmed_by': 'fixture'},
-                                {'name': 'staging', 'url': 'https://staging.example.test', 'data': 'writable-test',
-                                 'confirmed_by': 'fixture'}],
+                                # Shared staging is read-only, as it usually is: probes there are skipped,
+                                # never a reason to refuse the run.
+                                staging or {'name': 'staging', 'url': 'https://staging.example.test', 'data': 'read-only',
+                                            'confirmed_by': 'fixture'}],
                     'flows': [flow]}
         (root / '.clickthrough/runs/R1/evidence').mkdir(parents=True)
         (root / '.clickthrough/flows.yaml').write_text(yaml.safe_dump(registry, sort_keys=False))
@@ -265,14 +281,67 @@ class ProbeRunTest(unittest.TestCase):
         self.assertIn('may not claim source', json.dumps(self.receipt()['assertions']))
 
     def test_probes_do_not_run_on_a_non_local_target(self):
+        # staging is read-only and holds a command probe: the run goes ahead, every probe is skipped.
         self.project(self.probes())
         out = self.run_ct(target='staging')
         self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertTrue((self.root / 'data/ran.marker').exists(), 'the test did not run')
         checks = self.receipt()['outcome_checks']
-        self.assertIn('not local', checks['skipped'])
-        self.assertEqual(checks['probes'], [])
+        self.assertIn('3 of 3 probes not run', checks['skipped'])
+        self.assertIn('target staging is not local', checks['skipped'])
+        self.assertEqual(self.verdicts(), {'item-api': 'skipped', 'db-row': 'skipped', 'mail': 'skipped'})
+        self.assertTrue(all('not local' in p['reason'] for p in checks['probes']))
         self.assertEqual(len(checks['claimed_by_test_only']), 3)
         self.assertEqual(self.state['hits'], 0)
+        self.assertIn('the release gate will not count this flow as verified', out.stderr)
+        self.assert_valid_receipt()
+
+    def test_runnability_comes_from_the_target_not_its_name(self):
+        # A writable-test target on this machine runs every probe, whatever it is called.
+        nearby = {'name': 'staging', 'url': self.base, 'data': 'writable-test', 'confirmed_by': 'fixture'}
+        self.project(self.probes(), staging=nearby)
+        out = self.run_ct(target='staging')
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(self.verdicts(), {'item-api': 'pass', 'db-row': 'pass', 'mail': 'pass'})
+        self.assertNotIn('skipped', self.receipt()['outcome_checks'])
+        # A target named local whose URL is elsewhere is not local: nothing is probed or refused.
+        self.tearDown_project()
+        self.state.update(items=set(), hits=0)
+        remote = {'name': 'local', 'url': 'http://example.test:8080', 'data': 'writable-test', 'confirmed_by': 'fixture'}
+        self.project(self.probes(), target=remote)
+        out = self.run_ct()
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(set(self.verdicts().values()), {'skipped'})
+        self.assertIn('example.test is not this machine', self.receipt()['outcome_checks']['skipped'])
+        self.assertEqual(self.state['hits'] + self.other_state['hits'], 0)
+
+    def test_command_probe_on_a_read_only_local_target_is_skipped_not_refused(self):
+        read_only = {'name': 'local', 'url': self.base, 'data': 'read-only', 'confirmed_by': 'fixture'}
+        self.project(self.probes(), target=read_only)
+        out = self.run_ct()
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(self.verdicts(), {'item-api': 'pass', 'db-row': 'skipped', 'mail': 'pass'})
+        checks = self.receipt()['outcome_checks']
+        self.assertIn('1 of 3 probes not run', checks['skipped'])
+        self.assertIn('writable-test', checks['skipped'])
+        self.assertEqual(checks['claimed_by_test_only'], ['db row for the item'])
+        self.assert_valid_receipt()
+
+    def test_without_a_declared_status_an_error_page_is_not_the_saved_state(self):
+        self.project([{'id': 'gone', 'kind': 'http', 'path': '/boom', 'body_excludes': 'milk', 'before': False,
+                       'backs': 'item saved'}])
+        out = self.run_ct()
+        self.assertEqual(out.returncode, 1, out.stderr)
+        self.assertEqual(self.verdicts(), {'gone': 'fail'})
+        self.assertIn('status 2xx no: HTTP 500', json.dumps(self.receipt()['outcome_checks']))
+
+    def test_json_values_are_compared_by_type(self):
+        probes = self.probes()[:1]
+        probes[0]['json'] = {'/item/saved': 1}   # the API says true
+        self.project(probes)
+        out = self.run_ct()
+        self.assertEqual(out.returncode, 1, out.stderr)
+        self.assertEqual(self.verdicts(), {'item-api': 'fail'})
 
     def test_probes_edited_during_the_run_are_not_saved_to_the_registry(self):
         edit = ("from pathlib import Path; p = Path('.clickthrough/flows.yaml'); "
@@ -327,12 +396,12 @@ class ProbeRunTest(unittest.TestCase):
         os.symlink(outside.name, self.root / 'link')
         self.assert_refused(self.hostile(kind='file', status=None, path='link', exists=True), 'escapes the project')
 
-    def test_non_local_base_url_and_read_only_commands_are_refused(self):
-        remote = {'name': 'local', 'url': 'http://example.test:8080', 'data': 'writable-test', 'confirmed_by': 'fixture'}
-        self.assert_refused(self.hostile(), 'local base URL', target=remote)
-        self.tearDown_project()
-        read_only = {'name': 'local', 'url': self.base, 'data': 'read-only', 'confirmed_by': 'fixture'}
-        self.assert_refused(self.probes()[1:2], 'writable-test', target=read_only)
+    def test_malformed_json_pointers_are_refused_before_anything_runs(self):
+        for key, message in (('/item/²', 'ASCII digits'), ('/items/01', 'leading zero'), ('/a~2b', '~0'),
+                             ('item', 'start with /')):
+            with self.subTest(key=key):
+                self.tearDown_project()
+                self.assert_refused(self.hostile(json={key: 1}), message)
 
     def tearDown_project(self):
         for child in self.root.iterdir():
@@ -397,13 +466,82 @@ class PointerTest(unittest.TestCase):
         self.assertEqual(ct_probe.pointer(doc, '/a/0/m~0n'), 2)
         self.assertEqual(ct_probe.pointer(doc, '/'), 3)
         self.assertEqual(ct_probe.pointer(doc, ''), doc)
-        for missing in ('/a/1', '/a/x', '/z', '/a/0/b'):
-            with self.assertRaises(KeyError):
+        for missing in ('/a/1', '/a/x', '/z', '/a/0/b', '/a/00', '/a/²', '/a/-', '/a/+0'):
+            with self.subTest(missing=missing), self.assertRaises(KeyError):
                 ct_probe.pointer(doc, missing)
+
+    def test_json_comparison_is_type_strict(self):
+        same = ct_probe.same_json
+        for got, expected in ((True, True), (1, 1), (1.0, 1), (None, None), ('1', '1'), ([1, {'a': False}], [1, {'a': False}])):
+            with self.subTest(got=got, expected=expected):
+                self.assertTrue(same(got, expected))
+        for got, expected in ((True, 1), (1, True), (False, 0), (0, False), (None, 0), (None, False), ('1', 1),
+                              ([True], [1]), ({'a': 1}, {'a': True}), ({'a': 1}, {'a': 1, 'b': 2}), ([1], [1, 1])):
+            with self.subTest(got=got, expected=expected):
+                self.assertFalse(same(got, expected))
+
+
+class ProbeEvaluationTest(unittest.TestCase):
+    """Every probe error is a recorded verdict, and every kind keeps an overall deadline."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+
+    def file_probe(self, **extra):
+        probe = {'id': 'f', 'kind': 'file', 'path': 'outbox', 'resolved': str(self.root / 'outbox'), 'exists': True,
+                 'timeout': 10.0, 'before': True, 'backs': 'mail'}
+        probe.update(extra)
+        return probe
+
+    def test_an_unexpected_exception_is_an_error_verdict_not_an_abort(self):
+        plan_ = {'probes': [self.file_probe()], 'skipped': None, 'env': None}
+        original = ct_probe.RUN['file']
+        self.addCleanup(ct_probe.RUN.__setitem__, 'file', original)
+        ct_probe.RUN['file'] = lambda *a: int('²')
+        results = ct_probe.run_phase(self.root, plan_, 'after')
+        self.assertIsNone(results['f']['held'])
+        self.assertIn('ValueError', results['f']['error'])
+        plan_.update(claims=['mail'], probes_sha256='x')
+        assertions, record = ct_probe.conclude(plan_, results, results)
+        self.assertEqual(record['probes'][0]['verdict'], 'error')
+        self.assertFalse(assertions[0]['passed'])
+
+    def test_folder_walk_stops_at_the_file_cap(self):
+        outbox = self.root / 'outbox'
+        for n in range(ct_probe.MAX_FILES + 20):
+            (outbox / f'd{n % 3}').mkdir(parents=True, exist_ok=True)
+            (outbox / f'd{n % 3}' / f'mail-{n:04}.txt').write_text('hello')
+        held, observed, detail = ct_probe._file(self.root, self.file_probe(contains='nowhere'), {})
+        self.assertEqual((detail['files_seen'], detail['capped']), (ct_probe.MAX_FILES, True))
+        self.assertIn(f'only the first {ct_probe.MAX_FILES} files were read', observed)
+        self.assertFalse(held)
+
+    def test_file_probe_keeps_its_timeout(self):
+        outbox = self.root / 'outbox'
+        outbox.mkdir()
+        for n in range(50):
+            (outbox / f'mail-{n}.txt').write_text('hello')
+        with self.assertRaises(ct_probe.ProbeFailure) as caught:
+            ct_probe._file(self.root, self.file_probe(timeout=1e-9), {})
+        self.assertIn('exceeded its timeout', str(caught.exception))
+
+    def test_http_timeout_is_an_overall_deadline(self):
+        httpd, base = server({'items': set(), 'hits': 0})
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        probe = {'id': 'drip', 'kind': 'http', 'path': '/drip', 'url': base + '/drip', 'origin': ct_probe._origin(base),
+                 'timeout': 1.0, 'before': False, 'backs': 'x'}
+        started = time.monotonic()
+        with self.assertRaises(ct_probe.ProbeFailure) as caught:
+            ct_probe._http(self.root, probe, {})
+        self.assertLess(time.monotonic() - started, 2.5)
+        self.assertIn('exceeded 1s overall', str(caught.exception))
 
 
 class GateTest(unittest.TestCase):
-    """An installed project with a probe-backed flow still reaches READY under the current gate."""
+    """An installed project with a probe-backed flow reaches READY only when its probes ran and passed."""
     call = lifecycle.LifecycleTest.call
     install = lifecycle.LifecycleTest.install
     git = lifecycle.LifecycleTest.git
@@ -413,7 +551,7 @@ class GateTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             ct, runner, _ = self.ready_project(root, git=True, files={'.gitignore': 'out/\n'})
-            shutil.copy2(ROOT / 'scripts/ct_probe.py', ct / 'bin/ct_probe.py')  # until install.sh copies it
+            self.assertTrue((ct / 'bin/ct_probe.py').is_file(), 'install.sh copies the probe module')
             (root / 'clickthrough-tests/F1.py').write_text(
                 (root / 'clickthrough-tests/F1.py').read_text()
                 + "Path('out').mkdir(exist_ok=True)\nPath('out/saved.txt').write_text(value)\n")
@@ -431,6 +569,17 @@ class GateTest(unittest.TestCase):
             out = self.call(root, sys.executable, str(ct / 'bin/ct-check.py'), '--json', '--require-ready')
             self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
             self.assertEqual(json.loads(out.stdout)['verdict'], 'READY')
+            # The same passing test on a target where the probe cannot run is not verified for release.
+            registry = yaml.safe_load((ct / 'flows.yaml').read_text())
+            registry['targets'].append({'name': 'staging', 'url': 'https://staging.example.test', 'data': 'read-only',
+                                        'confirmed_by': 'fixture'})
+            (ct / 'flows.yaml').write_text(yaml.safe_dump(registry))
+            out = self.call(root, sys.executable, runner, 'run', '--flow', 'F1', '--run-id', run_id, '--target', 'staging',
+                            '--environment', 'staging fixture', '--update', '--', sys.executable, 'clickthrough-tests/F1.py')
+            self.assertEqual(out.returncode, 0, out.stderr)
+            out = self.call(root, sys.executable, str(ct / 'bin/ct-check.py'), '--json', '--require-ready')
+            self.assertEqual(out.returncode, 2, out.stdout + out.stderr)
+            self.assertIn('runner probes did not run or did not pass: F1', json.loads(out.stdout)['verdict'])
             # A failing probe makes the same flow fail and keeps the gate from READY.
             shutil.rmtree(root / 'out')
             registry = yaml.safe_load((ct / 'flows.yaml').read_text())

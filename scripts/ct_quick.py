@@ -13,7 +13,7 @@ import subprocess
 import sys
 import time
 import urllib.request
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 import uuid
 import tempfile
 import shutil
@@ -84,15 +84,15 @@ def validate_denied(step):
         raise ValueError(f'denied: method must be one of {", ".join(METHODS)}')
     status = step.get('status')
     if status is not None:
+        # A redirect is not a refusal by itself: an app may redirect after a write it accepted.
         codes = status if isinstance(status, list) else [status]
-        low = 400 if method == 'GET' else 300
-        if not codes or len(codes) > 5 or not all(isinstance(c, int) and not isinstance(c, bool) and low <= c <= 599 for c in codes):
-            raise ValueError(f'denied: status must be a {low}-599 status code or a list of up to 5'
-                             + ('; for a redirect after GET use redirect_to' if method == 'GET' else ''))
-    if 'redirect_to' in step and (method != 'GET' or not local_path(step['redirect_to']) or status is not None
+        if not codes or len(codes) > 5 or not all(isinstance(c, int) and not isinstance(c, bool) and 400 <= c <= 599 for c in codes):
+            raise ValueError('denied: status must be a 400-599 status code or a list of up to 5; '
+                             'for a redirect use redirect_to')
+    if 'redirect_to' in step and (not local_path(step['redirect_to']) or status is not None
                                   or step['redirect_to'] == step['path'] or re.search(r'[?#]', step['redirect_to'])):
-        raise ValueError('denied: redirect_to must be a local path without a query (compared with the final URL path), '
-                         'differ from path, only applies to GET, and replaces status '
+        raise ValueError('denied: redirect_to must be a local path without a query (compared with the final URL path '
+                         'for GET, the Location header otherwise), differ from path, and replaces status '
                          '(the final page after a redirect is usually 200)')
     if ('selector' in step) != ('value' in step) or ('selector' in step and (method != 'GET' or not isinstance(step['value'], str) or not step['value'])):
         raise ValueError('denied: selector and value (the denial message) go together and only apply to GET')
@@ -444,21 +444,57 @@ def release_together(prepared, now=time.perf_counter):
 
 def judge_denial(step, status, path, content):
     """Raise AssertionError unless the response really was a denial. status: final response status (None if no
-    response was seen); path: final URL path; content: response body or page HTML."""
+    response was seen); path: final URL path for GET, the path a write was redirected to (its Location header) for
+    other methods; content: response body or page HTML.
+
+    For a write (POST, PUT, PATCH, DELETE) only a 4xx/5xx status, or a 3xx to the declared redirect_to, counts:
+    a redirect alone is what many apps answer after a write they ACCEPTED."""
     method = step.get('method', 'GET')
     if status is None:
         raise AssertionError(f'denied: not checked: no response was received for {method} {step["path"]}')
     if 'status' in step:
         codes = step['status'] if isinstance(step['status'], list) else [step['status']]
-        if status not in codes:
+        if status not in codes or status < 400:
             raise AssertionError(f'denied: {method} {step["path"]} answered {status}, expected {" or ".join(map(str, codes))}')
-    if 'redirect_to' in step and (path != step['redirect_to'] or status >= 400):
-        raise AssertionError(f'denied: {method} {step["path"]} ended at {path} with {status}, '
-                             f'expected a redirect to {step["redirect_to"]}')
+    if 'redirect_to' in step:
+        redirected = status < 400 if method == 'GET' else 300 <= status < 400
+        if path != step['redirect_to'] or not redirected:
+            raise AssertionError(f'denied: {method} {step["path"]} ended at {path} with {status}, '
+                                 f'expected a redirect to {step["redirect_to"]}')
     # With only selector and value, the declared denial message is the signal; the caller asserts it on the page.
     if step.get('absent_text') and step['absent_text'] in (content or ''):
         raise AssertionError(f'denied: {step["absent_text"]!r} appears in the response to {method} {step["path"]}: '
                              'the protected content was exposed')
+
+
+def redirect_path(origin, response):
+    """Path a non-GET denial request was redirected to (it is sent with max_redirects=0), or its own path.
+    A Location on another origin never matches a declared redirect_to."""
+    location = (getattr(response, 'headers', None) or {}).get('location')
+    if not (300 <= response.status < 400 and location):
+        return urlparse(response.url).path
+    target = urljoin(response.url, location)
+    same = urlparse(target)[:2] == urlparse(origin)[:2]
+    return urlparse(target).path if same else target
+
+
+def write_denial_warnings(flow):
+    """A denied write passes on the status alone, which cannot show the data was left unchanged. Warn for each
+    denied POST/PUT/PATCH/DELETE with no later text or count check (by another actor, in a multi-user flow).
+    Returns {step number: warning}."""
+    warnings = {}
+    steps = flow.get('steps') or []
+    for number, step in enumerate(steps, 1):
+        if step.get('action') != 'denied' or step.get('method', 'GET') == 'GET':
+            continue
+        actor = step_actors(flow, step)[0]
+        later = [s for s in steps[number:] if s.get('action') in ('text', 'count')
+                 and ('actors' not in flow or step_actors(flow, s)[0] != actor)]
+        if not later:
+            warnings[number] = (f'step {number}: denied {step["method"]} {step["path"]} has no later text or count check '
+                                + ('by another actor ' if 'actors' in flow else '')
+                                + 'that the data is unchanged; a refusal status does not prove the write was not applied')
+    return warnings
 
 
 def expect_status_events(events, step, status, limit=1, later=False, label=None):
@@ -483,9 +519,10 @@ def expect_status_events(events, step, status, limit=1, later=False, label=None)
     return counts['http']
 
 
-def step_log(flow, done, failed_at=None, flags=()):
-    """One entry per configured step, labelled with the actor(s) who performed it."""
+def step_log(flow, done, failed_at=None, flags=(), warnings=None):
+    """One entry per configured step, labelled with the actor(s) who performed it. warnings: {step number: text}."""
     flagged = {f['step']: f['flag'] for f in flags}
+    warnings = warnings or {}
     log = []
     for number, step in enumerate(flow['steps'], 1):
         status = 'done' if number <= done else ('failed' if number == failed_at else 'not run')
@@ -493,6 +530,8 @@ def step_log(flow, done, failed_at=None, flags=()):
                  'description': describe_step(step), 'status': status}
         if number in flagged:
             entry['flag'] = flagged[number]
+        if number in warnings:
+            entry['warning'] = warnings[number]
         log.append(entry)
     return log
 
@@ -756,7 +795,7 @@ def run_step(step, index, flow, actors, origin, expect, faults, clocks, folder, 
                                              max_redirects=0, fail_on_status_code=False)
             faults.events.append({'kind': 'denial_request', 'step': index, 'actor': actor, 'method': method,
                                   'url': origin + step['path'], 'status': response.status})
-            judge_denial(step, response.status, urlparse(response.url).path, response.text())
+            judge_denial(step, response.status, redirect_path(origin, response), response.text())
     if action in ASSERTIONS:
         clocks.assertion(actor, index)
 
@@ -815,12 +854,13 @@ def run_flow(browser, expect, flow, origin, out, report, axe_source):
                 Path(video.path()).rename(folder / f'video-{name}.webm')
         faults.resolve()
         result['faults'] = faults.summary()
-        warnings = faults.warnings() + clocks.warnings()
+        unchecked = write_denial_warnings(flow)
+        warnings = faults.warnings() + clocks.warnings() + list(unchecked.values())
         if warnings:
             result['warnings'] = warnings
         if any(s['action'] in ('clock_install', 'clock_advance') for s in flow['steps']):
             result['clock'] = clocks.summary()
-        result['step_log'] = step_log(flow, done, failed_at, clocks.flags)
+        result['step_log'] = step_log(flow, done, failed_at, clocks.flags, unchecked)
         (folder / 'events.json').write_text(json.dumps(faults.events, indent=2))
         (folder / 'steps.json').write_text(json.dumps(result['step_log'], indent=2))
         result['artifacts'] = {str(p.relative_to(out)): hashlib.sha256(p.read_bytes()).hexdigest() for p in folder.iterdir() if p.is_file()}

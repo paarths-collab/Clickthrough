@@ -413,7 +413,10 @@ class MultiUserConfigTests(unittest.TestCase):
             'A missing element alone is not proof': multi_flow([{'actor': 'bob', 'action': 'denied', 'path': '/notes/1'}]),
             'denied: path must be': multi_flow([{'actor': 'bob', 'action': 'denied', 'path': '//evil.test/x', 'status': 403}]),
             'denied: status must be a 400-599': multi_flow([{'actor': 'bob', 'action': 'denied', 'path': '/n', 'status': 200}]),
-            'denied: status must be a 300-599': multi_flow([{'actor': 'bob', 'action': 'denied', 'method': 'DELETE', 'path': '/n', 'status': 204}]),
+            'denied: status must be a 400-599 ': multi_flow([{'actor': 'bob', 'action': 'denied', 'method': 'DELETE', 'path': '/n', 'status': 204}]),
+            # A redirect after a write is what many apps answer when the write SUCCEEDED.
+            'denied: status must be a 400-599  ': multi_flow([{'actor': 'bob', 'action': 'denied', 'method': 'POST', 'path': '/n', 'status': 303}]),
+            'denied: status must be a 400-599   ': multi_flow([{'actor': 'bob', 'action': 'denied', 'method': 'PUT', 'path': '/n', 'status': [403, 302]}]),
             'replaces status': multi_flow([{'actor': 'bob', 'action': 'denied', 'path': '/n', 'status': 403, 'redirect_to': '/login'}]),
             'differ from path': multi_flow([{'actor': 'bob', 'action': 'denied', 'path': '/login', 'redirect_to': '/login'}]),
             'only apply to GET': multi_flow([{'actor': 'bob', 'action': 'denied', 'method': 'POST', 'path': '/n', 'status': 403, 'selector': 'h1', 'value': 'No'}]),
@@ -544,6 +547,39 @@ class ConcurrencyAndDenialTests(unittest.TestCase):
         write = {'action': 'denied', 'method': 'PUT', 'path': '/api/notes/1', 'status': 403}
         with self.assertRaises(AssertionError):
             quick.judge_denial(write, 200, '/api/notes/1', '{}')
+        # Even a declared 3xx (refused by validation) is never a write refusal on its own.
+        with self.assertRaises(AssertionError):
+            quick.judge_denial(dict(write, status=[303, 403]), 303, '/notes/1', '')
+        sent_away = {'action': 'denied', 'method': 'POST', 'path': '/notes/1/edit', 'redirect_to': '/login'}
+        quick.validate_denied(sent_away)
+        quick.judge_denial(sent_away, 303, '/login', '')
+        for status, path in ((303, '/notes/1'), (200, '/login'), (403, '/login'), (303, 'http://evil.test/login')):
+            with self.subTest(status=status, path=path), self.assertRaises(AssertionError):
+                quick.judge_denial(sent_away, status, path, '')
+
+    def test_redirect_path_of_a_write_is_its_location_on_the_same_origin(self):
+        origin = 'http://127.0.0.1:4319'
+        def response(status, location=None):
+            r = FakeResponse(origin + '/notes/1/edit', status)
+            r.headers = {'location': location} if location else {}
+            return r
+        self.assertEqual(quick.redirect_path(origin, response(303, '/login?next=x')), '/login')
+        self.assertEqual(quick.redirect_path(origin, response(302, origin + '/login')), '/login')
+        self.assertEqual(quick.redirect_path(origin, response(303, 'http://evil.test/login')), 'http://evil.test/login')
+        self.assertEqual(quick.redirect_path(origin, response(403)), '/notes/1/edit')
+
+    def test_a_denied_write_without_an_owner_check_is_warned_about(self):
+        put = {'actor': 'bob', 'action': 'denied', 'method': 'PUT', 'path': '/api/notes/1', 'status': 403}
+        unchecked = multi_flow([ALICE_TEXT, put])
+        self.assertEqual(list(quick.write_denial_warnings(unchecked)), [2])
+        self.assertIn('does not prove the write was not applied', quick.write_denial_warnings(unchecked)[2])
+        self.assertEqual(quick.write_denial_warnings(multi_flow([put, ALICE_TEXT])), {})
+        bob_text = dict(ALICE_TEXT, actor='bob')
+        self.assertEqual(list(quick.write_denial_warnings(multi_flow([put, bob_text]))), [1])  # bob checking is not the owner
+        single = {'id': 'S', 'steps': [{'action': 'denied', 'method': 'DELETE', 'path': '/n', 'status': 403},
+                                       {'action': 'count', 'selector': 'li', 'value': 1}]}
+        self.assertEqual(quick.write_denial_warnings(single), {})
+        self.assertEqual(quick.write_denial_warnings({'id': 'G', 'steps': [{'action': 'denied', 'path': '/n', 'status': 403}]}), {})
 
     def test_expected_status_marks_one_http_error_and_its_browser_message_only(self):
         events = [{'kind': 'http', 'step': 5, 'status': 404, 'url': 'u'},
@@ -767,6 +803,24 @@ class MultiUserRunTests(unittest.TestCase):
         self.assertEqual((fetch[0], fetch[1], fetch[2]['method'], fetch[2]['max_redirects']), (1, FakeApp.origin + '/api/notes/1', 'PUT', 0))
         self.assertEqual(browser.app.clicks, [(0, '#save'), (1, '#save')])   # each actor's own page
         self.assertEqual(flow['together'][0]['order'], ['alice', 'bob'])
+
+    def test_a_redirect_after_a_write_is_not_a_denial_and_unchecked_writes_are_flagged(self):
+        put = {'actor': 'bob', 'action': 'denied', 'method': 'POST', 'path': '/notes/1/edit', 'redirect_to': '/login'}
+        app = FakeApp(fetch_status=303)    # the app saved bob's edit, then redirected him to the note
+        app.fetch = lambda context, url, **kw: setattr(app, 'last', kw) or type(
+            'R', (), {'url': url, 'status': 303, 'headers': {'location': '/notes/1'}, 'text': lambda self: ''})()
+        flow, out, _, tmp = run_fake(multi_flow([put]), app)
+        self.addCleanup(tmp.cleanup)
+        self.assertEqual(flow['status'], 'fail')
+        self.assertIn('ended at /notes/1 with 303, expected a redirect to /login', flow['error'])
+        self.assertIn('no later text or count check by another actor', flow['warnings'][0])
+        self.assertIn('does not prove the write was not applied', flow['step_log'][0]['warning'])
+        app.fetch = lambda context, url, **kw: type(
+            'R', (), {'url': url, 'status': 303, 'headers': {'location': '/login'}, 'text': lambda self: ''})()
+        flow, out, _, tmp = run_fake(multi_flow([put]), app)
+        self.addCleanup(tmp.cleanup)
+        self.assertEqual(flow['status'], 'pass', flow.get('error'))
+        self.assertEqual(len(flow['warnings']), 1)   # a pass, still flagged: nothing checked the note is unchanged
 
     def test_a_visible_note_is_not_a_denial(self):
         flow, out, _, tmp = run_fake(self.ISOLATION, self.isolation_app(bob_sees_note=True))
