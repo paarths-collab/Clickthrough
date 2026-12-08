@@ -88,6 +88,22 @@ python3 .clickthrough/bin/ct-parallel.py --affected-since main --new-run --gate 
 - `--gate` does not change the exit code. Add `--require-ready` to exit at least
   2 when the gate verdict is not READY.
 
+## One stack, shared data
+
+Parallel flows do not get their own stack. They all use the one stack of
+`--target`: the same port, the same database, the same seeded accounts, and the
+same service doubles (a `ct-double.py` inbox is shared by every flow reading it).
+So:
+
+- For the whole batch ct-parallel holds a shared lock on
+  `.clickthrough/runs/env/<target>.lock`. `ct-env.py up`, `seed`, `reset` and
+  `down` take that lock exclusively, so they refuse to run while a batch runs
+  ("a ct-parallel batch or another ct-env command is using this target"), and
+  ct-parallel refuses to start while one of them runs. Two batches on one target
+  may run together. Seed or reset before the batch, not during it.
+- A flow that needs data no other flow touches creates its own (a fresh account,
+  tenant or record); flows that change the same data get one `serial_group`.
+
 ## Flows that share data: `serial_group`
 
 Flows that change the same data, account, tenant or outside service must not

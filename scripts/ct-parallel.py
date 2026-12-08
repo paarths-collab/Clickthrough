@@ -32,6 +32,11 @@ SIGTERM (`error`, reason "deadline"). Either way the summary says
 `deadline_reached: true` and the exit code is 2. Set it below the tool-call
 limit of the agent that runs this, or run the tool in the background.
 
+Every flow uses the one stack of --target. For the whole batch ct-parallel holds
+a shared lock on it, so `ct-env reset`, `seed`, `up` and `down` refuse to run
+until the batch ends, and ct-parallel refuses to start while one of them runs.
+Two batches on one target may run together.
+
 Flows with the same `serial_group` in flows.yaml never run at the same time
 (use it for flows that change the same data, account or service). Flows without
 a test_file are not run, nor are flows whose `target:` is not --target (`ct.py
@@ -56,6 +61,7 @@ Needs PyYAML.
 """
 import argparse
 from datetime import datetime, timezone
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -181,6 +187,22 @@ def selected_ids(args, registry, root):
     if unknown:
         raise Usage('not in flows.yaml: ' + ', '.join(map(str, unknown)))
     return list(dict.fromkeys(ids)), selection
+
+
+def hold_stack(root, target):
+    """A shared lock on the target's stack for the whole batch. Every flow uses the one stack,
+    so `ct-env up`, `seed`, `reset` and `down` (which lock it exclusively) wait until the
+    batch ends, and the batch does not start while one of them runs. Batches share it."""
+    folder = root / '.clickthrough/runs/env'
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    handle = open(folder / (target + '.lock'), 'a')
+    try:
+        fcntl.flock(handle, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except BlockingIOError:
+        handle.close()
+        raise Usage(f'a ct-env command (up, seed, reset or down) is changing the {target} stack; '
+                    'run this again when it has finished') from None
+    return handle
 
 
 def new_run(root):
@@ -393,6 +415,7 @@ def main():
             test_file = flows[fid].get('test_file')
             if test_file is not None and not isinstance(test_file, str):
                 raise Usage(f'{fid}: test_file must be a project-relative path string')
+        stack_lock = hold_stack(root, args.target)   # held until this process exits
         if args.new_run:
             args.run_id = new_run(root)     # only now: a refused selection leaves nothing behind
     except (Usage, ValueError, OSError) as exc:
@@ -488,6 +511,7 @@ def main():
                           'log': job['log'] and str(job['log'].relative_to(root)), 'reason': job['reason']}
                          for job in jobs], **extra}
     print(json.dumps(summary, indent=2))
+    stack_lock.close()
     return code
 
 

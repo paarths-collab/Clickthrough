@@ -690,6 +690,81 @@ class DeclaredTargetTest(unittest.TestCase):
             self.assertEqual((item['outcome'], item['reason']), ('not_run', 'declared for target staging, not local'))
 
 
+class StackLockTest(unittest.TestCase):
+    """Every flow of a batch uses the one stack: nothing may reset it while a batch runs."""
+
+    def project(self, tmp, flows):
+        run_id = make_project(tmp, [(f, {}) for f in flows])
+        path = Path(tmp) / '.clickthrough/flows.yaml'
+        data = yaml.safe_load(path.read_text())
+        data['run'] = {'base_url': 'http://127.0.0.1:1',
+                       'reset': [sys.executable, '-c', 'open("reset-ran", "a").write("x")']}
+        path.write_text(yaml.safe_dump(data, sort_keys=False))
+        return run_id
+
+    def start(self, tmp, run_id, flow, gate):
+        process = subprocess.Popen([sys.executable, PARALLEL, '--project', tmp, '--run-id', run_id, '--target', 'local',
+                                    '--environment', 'local fixture', flow, '--update', '--',
+                                    sys.executable, 'clickthrough-tests/F.py', '{flow_id}'],
+                                   cwd=tmp, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                   env={**os.environ, 'CT_FIXTURE_GATE': str(gate)})
+        self.addCleanup(stop_tool, process)
+        return process
+
+    def reset(self, tmp):
+        return call(tmp, sys.executable, str(ROOT / 'scripts/ct-env.py'), '--project', tmp, 'reset')
+
+    def test_reset_is_refused_while_a_batch_runs_and_allowed_after(self):
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as gates:
+            run_id = self.project(tmp, ['F1'])
+            gate = Path(gates) / 'gate'
+            gate.touch()
+            process = self.start(tmp, run_id, 'F1', gate)
+            wait_for(lambda: (Path(tmp) / 'clickthrough-tests/state/F1.pid').exists(), 'F1 to start its test', 30)
+            out = self.reset(tmp)
+            self.assertNotEqual(out.returncode, 0, out.stdout)
+            self.assertIn('a ct-parallel batch or another ct-env command is using this target', out.stderr)
+            self.assertFalse((Path(tmp) / 'reset-ran').exists())
+            gate.unlink()
+            stdout, stderr = process.communicate(timeout=scaled(120))
+            self.assertEqual(process.returncode, 0, stdout + stderr)
+            out = self.reset(tmp)
+            self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+            self.assertTrue((Path(tmp) / 'reset-ran').exists())
+
+    def test_two_batches_on_one_target_run_together(self):
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as gates:
+            run_id = self.project(tmp, ['F1', 'F2'])
+            gate = Path(gates) / 'gate'
+            gate.touch()
+            first, second = self.start(tmp, run_id, 'F1', gate), self.start(tmp, run_id, 'F2', gate)
+            state = Path(tmp) / 'clickthrough-tests/state'
+            wait_for(lambda: (state / 'F1.pid').exists() and (state / 'F2.pid').exists(), 'both batches to start', 30)
+            gate.unlink()
+            for process in (first, second):
+                stdout, stderr = process.communicate(timeout=scaled(120))
+                self.assertEqual(process.returncode, 0, stdout + stderr)
+
+    def test_batch_refuses_to_start_while_ct_env_holds_the_stack(self):
+        import fcntl
+        with tempfile.TemporaryDirectory() as tmp:
+            run_id = self.project(tmp, ['F1'])
+            folder = Path(tmp) / '.clickthrough/runs/env'
+            folder.mkdir()
+            # The lock ct-env up, seed, reset and down take, held as they hold it.
+            with open(folder / 'local.lock', 'a') as handle:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                out = call(tmp, sys.executable, PARALLEL, '--project', tmp, '--run-id', run_id, '--target', 'local',
+                           '--environment', 'local fixture', 'F1', '--', sys.executable, '{test_file}', '{flow_id}')
+            self.assertEqual(out.returncode, 2, out.stdout + out.stderr)
+            self.assertIn('a ct-env command (up, seed, reset or down) is changing the local stack', out.stderr)
+            self.assertFalse((Path(tmp) / 'clickthrough-tests/state').exists())
+            self.assertFalse((Path(tmp) / '.clickthrough/runs' / run_id / 'parallel').exists())
+            out = call(tmp, sys.executable, PARALLEL, '--project', tmp, '--run-id', run_id, '--target', 'local',
+                       '--environment', 'local fixture', 'F1', '--', sys.executable, '{test_file}', '{flow_id}')
+            self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+
+
 class DeadlineTest(unittest.TestCase):
     """--deadline limits the whole batch. (SIGHUP: ParallelTest.test_sigterm_and_sighup_stop_every_running_flow.)"""
 

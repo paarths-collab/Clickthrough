@@ -410,7 +410,8 @@ class Stack:
         try:
             fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            raise EnvError('another ct-env command is running for this target')
+            raise EnvError('a ct-parallel batch or another ct-env command is using this target; '
+                           'run this again when it has finished')
         return handle
 
     def services(self):

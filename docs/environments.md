@@ -110,6 +110,11 @@ reads it when present, so adding it to the template is the only change needed.
   port still answers afterwards. When a foreground `boot` has exited, `status`
   reports `healthy: false` even if something now answers on the port, and `up`
   refuses instead of printing "already up".
+- **No reset under a running batch.** `up`, `seed`, `reset` and `down` lock
+  `.clickthrough/runs/env/<target>.lock` exclusively and do not wait for it:
+  while a `ct-parallel.py` batch (which holds it shared) or another of these
+  commands runs, they exit non-zero with "a ct-parallel batch or another ct-env
+  command is using this target". Run them again when the batch has finished.
 - **No unbounded waits.** Defaults: install 600 s, seed 120 s, reset 120 s,
   stop 30 s, health wait 60 s. A step that overruns, or is interrupted with
   Ctrl-C, has its process group killed. Processes a step leaves running in its
