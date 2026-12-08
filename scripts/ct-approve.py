@@ -6,6 +6,7 @@ Usage:
     python3 ct-approve.py cases --by "<who approved>" --all
     python3 ct-approve.py plan --by "<who approved>"
     python3 ct-approve.py inventory --by "<who reviewed>" --notes "<what was reconciled>"
+    python3 ct-approve.py list [--json]
 
 Run it only after the person named in --by approved the expectations as
 printed. It writes `approved_by` and `approved_on` into each case card and
@@ -30,6 +31,12 @@ check id and category, the not_applicable checks with their reasons, and the
 excluded surfaces and areas. It prints that scope;
 run it only after the person saw it and agreed. The approval goes stale when
 the scope changes, not when flows are run.
+
+`list` writes nothing. It prints what was agreed: each approved case with its
+expectation, source, approver and date, and whether the approval is still
+current (the expectation, source or flow changed, or the cited document
+changed or is gone), then the cases not approved yet, the plan approval and
+the inventory review, each with the same current / not current answer.
 
 `inventory` records the reconciliation of .clickthrough/inventory.json as
 `inventory_review` in flows.yaml: reviewer, date, notes, and the inventory's
@@ -302,24 +309,144 @@ def approve_inventory(root, path, by, on, notes):
     return new
 
 
+CASE_STATUS = {
+    "current": "current",
+    "expectation_changed": "NOT CURRENT: the expectation, source or flow changed since it was approved",
+    "source_changed": "NOT CURRENT: {path} changed since it was approved",
+    "source_missing": "NOT CURRENT: {path} is gone",
+    "not_in_any_card": "NOT CURRENT: the case is in no case card any more",
+}
+
+
+def load_inventory_module():
+    spec = importlib.util.spec_from_file_location("ct_inventory", str(Path(__file__).with_name("ct-inventory.py")))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def list_approvals(root, registry, approvals):
+    """What was agreed and whether each approval still holds. Reads only; writes nothing."""
+    pins = approvals.get("cases") or {}
+    cards, problems = check.load_cards(root, registry)
+    cases, not_approved, listed = [], [], set()
+    for path, card in cards:
+        for case in card["cases"]:
+            cid = case.get("id") if isinstance(case, dict) else None
+            if not isinstance(cid, str) or cid in listed:
+                continue
+            listed.add(cid)
+            pin = pins.get(cid)
+            if not isinstance(pin, dict):
+                not_approved.append(cid)
+                continue
+            status = "current" if pin.get("sha256") == check.case_pin(case) else "expectation_changed"
+            if status == "current" and pin.get("source_sha256"):
+                try:
+                    same = check.digest(check.local_file(root, pin.get("source_path"), nonempty=False)) == pin["source_sha256"]
+                    status = "current" if same else "source_changed"
+                except (OSError, ValueError):
+                    status = "source_missing"
+            cases.append({"id": cid, "expectation": case.get("expectation"), "source": case.get("source"),
+                          "approved_by": pin.get("approved_by"), "approved_on": str(pin.get("approved_on")),
+                          "card": path, "flow": case.get("flow"), "status": status,
+                          "source_pinned": bool(pin.get("source_sha256"))})
+    for cid, pin in pins.items():
+        if cid not in listed and isinstance(pin, dict):
+            cases.append({"id": cid, "expectation": None, "source": None, "approved_by": pin.get("approved_by"),
+                          "approved_on": str(pin.get("approved_on")), "card": None, "flow": None,
+                          "status": "not_in_any_card", "source_pinned": bool(pin.get("source_sha256"))})
+    plan = approvals.get("plan") or {}
+    if plan.get("sha256"):
+        scope = check.plan_scope(registry, check.read_coverage_checks(root))
+        plan = {"approved_by": plan.get("approved_by"), "approved_on": str(plan.get("approved_on")),
+                "status": "current" if check.fingerprint(scope) == plan["sha256"] else "changed",
+                "flows": len(scope["flows"]), "checks": len(scope["checks"])}
+    else:
+        plan = {"status": "not_approved"}
+    return {"cases": cases, "not_approved": not_approved, "unreadable_cards": [p for p, _, _ in problems],
+            "plan": plan, "inventory_review": inventory_review_status(root, registry)}
+
+
+def inventory_review_status(root, registry):
+    review = registry.get("inventory_review")
+    if not isinstance(review, dict) or not review.get("reviewer"):
+        return {"status": "none"}
+    out = {"reviewer": review.get("reviewer"), "reviewed_on": str(review.get("reviewed_on") or ""),
+           "notes": review.get("notes"), "items_count": review.get("items_count")}
+    try:
+        with open(os.path.join(root, ".clickthrough", "inventory.json"), encoding="utf-8") as handle:
+            doc = json.load(handle)
+        if doc.get("product_sha256") != identity(root)["product_sha256"]:
+            return {**out, "status": "inventory_out_of_date"}
+        if review.get("items_sha256"):
+            digest, count = load_inventory_module().items_digest(doc["items"], doc.get("diagnostics") or [])
+            return {**out, "items_now": count, "status": "current" if digest == review["items_sha256"] else "changed"}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return {**out, "status": "inventory_unreadable"}
+    return {**out, "status": "current" if review.get("product_sha256") == doc.get("product_sha256") else "changed"}
+
+
+def print_list(data):
+    cases = data["cases"]
+    print("Approved requirements (case expectations a person approved; .clickthrough/approvals.yaml)")
+    if not cases:
+        print("  No case is approved yet.")
+    for c in cases:
+        path = (c["source"] or "").split("#", 1)[0].strip()
+        print(f"\n{c['id']}  {c['expectation'] if c['expectation'] is not None else '(no longer in a case card)'}")
+        if c["card"]:
+            print(f"  source {c['source']}; approved by {c['approved_by']} on {c['approved_on']}")
+            print(f"  card {c['card']}, checked by flow {c['flow']}"
+                  + ("" if c["source_pinned"] else "; the source document is not pinned, so changes to it are not seen"))
+        else:
+            print(f"  approved by {c['approved_by']} on {c['approved_on']}")
+        print("  " + CASE_STATUS[c["status"]].format(path=path))
+    current = sum(c["status"] == "current" for c in cases)
+    if cases:
+        print(f"\n{len(cases)} approved: {current} current, {len(cases) - current} not current"
+              + (" (re-read them with the person, then re-approve: ct-approve.py cases ...)" if current < len(cases) else ""))
+    if data["not_approved"]:
+        print("Not approved yet: " + ", ".join(data["not_approved"]))
+    if data["unreadable_cards"]:
+        print("Case cards that cannot be read: " + ", ".join(data["unreadable_cards"]))
+    plan = data["plan"]
+    if plan["status"] == "not_approved":
+        print("\nPlan: not approved")
+    else:
+        print(f"\nPlan: approved by {plan['approved_by']} on {plan['approved_on']}; "
+              + ("current" if plan["status"] == "current" else "NOT CURRENT: the flows, priorities or coverage scope changed")
+              + f" ({plan['flows']} flows, {plan['checks']} coverage checks)")
+    review = data["inventory_review"]
+    if review["status"] == "none":
+        print("Inventory review: none recorded")
+    else:
+        state = {"current": "current", "changed": "NOT CURRENT: the entry points changed since the review",
+                 "inventory_out_of_date": "cannot tell: .clickthrough/inventory.json is out of date; regenerate it",
+                 "inventory_unreadable": "cannot tell: .clickthrough/inventory.json cannot be read"}[review["status"]]
+        print(f"Inventory review: by {review['reviewer']} on {review['reviewed_on'] or 'an unrecorded date'}, "
+              f"{review['items_count'] if review['items_count'] is not None else 'an unrecorded number of'} entries; {state}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("what", choices=["cases", "plan", "inventory"])
+    parser.add_argument("what", choices=["cases", "plan", "inventory", "list"])
     parser.add_argument("ids", nargs="*", help="case ids to approve")
-    parser.add_argument("--by", required=True, help="who approved, e.g. 'product owner, in chat'")
+    parser.add_argument("--by", help="who approved, e.g. 'product owner, in chat' (not for list)")
+    parser.add_argument("--json", action="store_true", help="list: print JSON")
     parser.add_argument("--on", default=datetime.date.today().isoformat(), help="approval date, YYYY-MM-DD")
     parser.add_argument("--all", action="store_true", help="every case not yet approved or changed since approval")
     parser.add_argument("--notes", help="inventory: what the reviewer reconciled (scan limits, runtime, docs)")
     parser.add_argument("--file", default=".clickthrough/flows.yaml")
     args = parser.parse_args()
-    by = args.by.strip()
-    if not by:
+    by = (args.by or "").strip()
+    if not by and args.what != "list":
         parser.error("--by must name who approved")
     try:
         datetime.date.fromisoformat(args.on)
     except ValueError:
         parser.error("--on must be a date, YYYY-MM-DD")
-    if args.what in ("plan", "inventory") and (args.ids or args.all):
+    if args.what in ("plan", "inventory", "list") and (args.ids or args.all):
         parser.error(f"{args.what} takes no case ids")
     if args.what == "inventory" and not (args.notes or "").strip():
         parser.error("inventory needs --notes: what the reviewer reconciled")
@@ -348,6 +475,13 @@ def main():
         print(f"ERROR {check.APPROVALS} cannot be read: {exc}. Restore it from version control; "
               "nothing was approved", file=sys.stderr)
         return 1
+    if args.what == "list":
+        data = list_approvals(root, registry, approvals)
+        if args.json:
+            print(json.dumps(data, indent=2, ensure_ascii=False))
+        else:
+            print_list(data)
+        return 0
     approvals.setdefault("version", 1)
     refused, writes = [], {}
     if args.what == "plan":
