@@ -192,11 +192,25 @@ class RealReceiptTest(unittest.TestCase):
                                                    "flow's test file (ct.py run --suite-command)"), data['verdict'])
         self.assertEqual(data['suite_command_passes'], ['F1'])
 
-    def test_a_shell_command_naming_the_test_file_is_bound(self):
-        out = self.run_command('bash', '-c', f'{sys.executable} clickthrough-tests/F1.py')
-        self.assertEqual(out.returncode, 0, out.stderr)
-        self.assertIs(self.receipt()['test_file_in_command'], True)
-        self.assertNotIn('suite_command', self.receipt())
+    def test_a_command_that_only_mentions_the_test_file_is_not_bound(self):
+        # The trivial file passes; the flow's own test never runs. Mentioning its path (in an option that
+        # skips it, in a shell comment, after a cd into another folder) does not bind the pass to it.
+        fake = self.root / 'fake/clickthrough-tests'
+        fake.mkdir(parents=True)
+        (fake / 'F1.py').write_text("import json, os\nfrom pathlib import Path\nPath(os.environ['CT_ASSERTIONS_FILE'])"
+                                    ".write_text(json.dumps([{'expected': 'x', 'observed': 'x', 'passed': True, "
+                                    "'case_ids': ['S1-C1', 'G1-C1']}]))\n")
+        for command in ((sys.executable, self.TRIVIAL, '--ignore=clickthrough-tests/F1.py'),
+                        ('bash', '-c', f'{sys.executable} {self.TRIVIAL} # clickthrough-tests/F1.py'),
+                        ('bash', '-c', f'cd fake && {sys.executable} clickthrough-tests/F1.py')):
+            with self.subTest(command=command):
+                out = self.run_command(*command)
+                self.assertEqual(out.returncode, 0, out.stderr)
+                self.assertIs(self.receipt()['test_file_in_command'], False)
+                self.assertIn("does not name flow F1's test_file", out.stderr)
+                code, data = self.gate()
+                self.assertEqual(code, 2, data)
+                self.assertEqual(list(data['command_not_running_test_file']), ['F1'])
 
 
 class AgentConfigurationTest(unittest.TestCase):
@@ -227,17 +241,30 @@ class CommandNamesTestFileTest(unittest.TestCase):
     def test_forms_that_name_the_test_file(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            yes = [['python3', 'tests/F1.py'], ['pytest', 'tests/F1.py::test_save'], ['pytest', './tests/../tests/F1.py'],
-                   ['bash', '-c', 'cd . && python3 tests/F1.py'], ['runner', '--file=tests/F1.py']]
-            no = [['python3', 'tests/trivial.py'], ['pytest'], ['python3', 'tests/F1.py.bak'], ['echo', 'tests']]
+            T = 'tests/F1.py'
+            yes = [['python3', T], ['/usr/bin/python3.11', '-u', T, '--fast'], ['pytest', 'tests/F1.py::test_save'],
+                   ['pytest', './tests/../tests/F1.py'], ['pytest', '-x', '-k', 'save', T], ['python3', '-m', 'pytest', T],
+                   ['npx', 'playwright', 'test', 'tests/F1.py:12'], ['env', 'A=1', 'node', T], [T], ['uv', 'run', 'pytest', T]]
+            # Naming the file is not running it: a shell, an option that skips it, or another script.
+            no = [['python3', 'tests/trivial.py'], ['pytest'], ['python3', 'tests/F1.py.bak'], ['echo', 'tests'],
+                  ['bash', '-c', 'cd . && python3 tests/F1.py'], ['runner', '--file=tests/F1.py'], ['echo', T], ['true', T],
+                  ['cat', T], ['sh', '-c', 'exit 0 # ' + T], ['python3', '-c', 'pass', T], ['python3', 'tests/trivial.py', T],
+                  ['pytest', 'tests/other_test.py', '--ignore=' + T], ['pytest', 'tests', '--deselect', T],
+                  ['pytest', '--collect-only', T], ['env', 'NOTE=' + T, 'python3', 'tests/trivial.py'],
+                  ['bash', '-c', 'cd fake && python tests/F1.py'], ['pytest', '--rootdir', 'fake', T],
+                  ['uv', 'run', '--directory', 'fake', 'pytest', T], ['make', '-C', 'sub', T]]
             for command in yes:
-                self.assertTrue(command_runs_test_file(root, command, 'tests/F1.py'), command)
+                self.assertTrue(command_runs_test_file(root, command, T), command)
             for command in no:
-                self.assertFalse(command_runs_test_file(root, command, 'tests/F1.py'), command)
+                self.assertFalse(command_runs_test_file(root, command, T), command)
             quick = ['python3', '.clickthrough/bin/ct.py', 'check', '--mode', 'local', '--flow', 'F1']
             self.assertTrue(command_runs_test_file(root, quick, 'clickthrough.json'))
             self.assertFalse(command_runs_test_file(root, quick + ['--config', 'other.json'], 'clickthrough.json'))
             self.assertTrue(command_runs_test_file(root, quick + ['--config=other.json'], 'other.json'))
+            # Another ct.py, an abbreviated option or --project changes what the quick check runs.
+            for other in (['python3', 'fake/ct.py', 'check'], ['echo', 'ct.py', 'check'], quick + ['--conf', 'other.json'],
+                          quick + ['--project', 'sub'], ['python3', '.clickthrough/bin/ct.py', '--project', 'sub', 'check']):
+                self.assertFalse(command_runs_test_file(root, other, 'clickthrough.json'), other)
 
 
 if __name__ == '__main__':

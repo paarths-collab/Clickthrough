@@ -6,7 +6,6 @@ import json
 import os
 from pathlib import Path
 import re
-import shlex
 import subprocess
 import tempfile
 
@@ -334,44 +333,165 @@ def run_guard(root, registry, flow_id, target_name, run_id):
 QUICK_CHECK_SCRIPTS = ('ct.py', 'ct_quick.py')
 
 
-def command_runs_test_file(root, command, test_file):
-    """Whether a recorded command names the flow's test file, so its result is evidence for that file.
+# Binding a recorded command to a flow's test file is conservative: when the gate cannot tell from the
+# command alone that the test file is what ran, the command is not bound. No shell is parsed: `sh -c`,
+# `cd`, comments, `&&` and redirections are never bound (ct.py run --suite-command states such a command).
+PYTHON_NAME = re.compile(r'(python|pypy)(\d+(\.\d+)*)?(\.exe)?')
+# Programs that run the script given as their first argument.
+SCRIPT_RUNNERS = {'node', 'deno', 'bash', 'sh', 'zsh', 'ts-node', 'tsx', 'bun', 'ruby', 'perl'}
+# Test runners that run the test files given anywhere among their positional arguments.
+TEST_RUNNERS = {'pytest', 'py.test', 'jest', 'vitest', 'mocha', 'ava', 'tap'}
+# Wrappers that run the rest of the command unchanged (only without options of their own).
+WRAPPERS = (('npx',), ('pnpm', 'exec'), ('yarn',), ('uv', 'run'), ('poetry', 'run'), ('pipenv', 'run'), ('bunx',))
+# Options that keep a named file from running or only list tests: such a command is never bound.
+UNBINDING_OPTIONS = {'--ignore', '--ignore-glob', '--deselect', '--exclude', '--collect-only', '--co', '--list',
+                     '--listTests', '--testPathIgnorePatterns', '--help', '-h', '--version', '--dry-run', '--setup-only',
+                     '--setup-plan', '--fixtures', '--markers', '--grep-invert', '--rootdir', '-c', '--config',
+                     '--confcutdir', '--pyargs'}
+# Options whose value is the next word, so that word is not a file to run.
+VALUE_OPTIONS = {'--junitxml', '--junit-xml', '--basetemp', '-p', '-o', '--log-file', '--output', '--reporter',
+                 '-k', '-m', '--grep', '-g', '--project', '-r', '--require', '--import', '--loader',
+                 '--reporter-options', '--timeout', '-W', '-X', '--workers', '-j', '-n'}
+QUICK_CHECK_OPTIONS = ('--config', '--mode', '--image', '--output', '--compare', '--flow')
 
-    True when an argument (or a word of one, or the part after `=`, with a `::node` suffix removed) is a path to
-    `test_file`, or when the command is the browser quick check (`ct.py check` / `ct_quick.py check`) and its
-    configuration (`--config`, default clickthrough.json) is `test_file`. A command that names no such file may
-    have run anything, so its outcome says nothing about the flow's test."""
-    if not isinstance(command, list) or not all(isinstance(a, str) for a in command) \
+
+def command_runs_test_file(root, command, test_file):
+    """Whether a recorded command runs the flow's test file, so its result is evidence for that file.
+
+    Bound forms, run from the project root without a shell (a leading `env NAME=VALUE`, and npx, uv run,
+    poetry run and similar wrappers without options of their own, are allowed): the test file itself as
+    the program; a Python interpreter or a script runner (node, bash, ...) whose script is the test file;
+    `python -m pytest` / `-m unittest` or a test runner (pytest, jest, vitest, mocha, `playwright test`,
+    `node --test`, `deno test`) with the test file as a positional argument (a `::node` or `:line` suffix
+    is allowed) and no option that ignores, deselects or only lists tests, or moves the root; and the
+    installed browser quick check (`ct.py check`) whose configuration (`--config`, default
+    clickthrough.json) is the test file. Anything else, a shell (`sh -c`) included, is not bound:
+    naming the file is not running it."""
+    if not isinstance(command, list) or not command or not all(isinstance(a, str) for a in command) \
             or not isinstance(test_file, str) or not test_file:
         return False
     root = Path(root).resolve()
 
-    def names(value):
-        value = value.split('::', 1)[0]
-        if not value:
+    def same(value, suffix=True):
+        if suffix:
+            value = value.split('::', 1)[0]
+            head, colon, tail = value.rpartition(':')
+            if colon and tail.isdigit():
+                value = head
+        if not value or value.startswith('-'):
             return False
         try:
             return (root / value).resolve() == (root / test_file).resolve()
         except (OSError, RuntimeError, ValueError):
             return False
 
-    for arg in command:
-        try:
-            words = shlex.split(arg)
-        except ValueError:
-            words = arg.split()
-        if any(names(part) for word in {arg, *words} for part in {word, word.split('=', 1)[-1]}):
-            return True
-    for index, arg in enumerate(command):
-        if Path(arg).name in QUICK_CHECK_SCRIPTS and 'check' in command[index + 1:]:
-            rest, config = command[index + 1:], 'clickthrough.json'
-            for at, value in enumerate(rest):
-                if value == '--config' and at + 1 < len(rest):
-                    config = rest[at + 1]
-                elif value.startswith('--config='):
-                    config = value.split('=', 1)[1]
-            return names(config)
+    words = list(command)
+    if Path(words[0]).name == 'env':
+        words = words[1:]
+        while words and (words[0].startswith('-') or '=' in words[0]):
+            if words[0].startswith('-'):
+                return False  # env options (-C DIR, -S ...) change what runs
+            words = words[1:]
+    unwrapped = True
+    while unwrapped and words:
+        unwrapped = False
+        for wrapper in WRAPPERS:
+            if [Path(words[0]).name, *words[1:len(wrapper)]] == list(wrapper):
+                words = words[len(wrapper):]
+                if words and words[0].startswith('-'):
+                    return False  # wrapper options (--with, --directory, ...) are not judged
+                unwrapped = True
+                break
+    if not words:
+        return False
+    program, rest = Path(words[0]).name, words[1:]
+
+    def runner_binds(args):
+        found, skip = [], False
+        for arg in args:
+            if skip:
+                skip = False
+            elif arg == '--':
+                continue
+            elif arg.startswith('-'):
+                name = arg.split('=', 1)[0]
+                if name in UNBINDING_OPTIONS:
+                    return False
+                skip = name in VALUE_OPTIONS and '=' not in arg
+            else:
+                found.append(arg)
+        return any(same(a) for a in found)
+
+    def first_script(args, value_options=()):
+        index = 0
+        while index < len(args) and args[index].startswith('-'):
+            if args[index] in ('-c', '-e', '--eval', '-p', '--print', '-m') or args[index].startswith(('-c', '-e')):
+                return None
+            index += 2 if args[index] in value_options else 1
+        return args[index] if index < len(args) else None
+
+    if same(words[0], suffix=False):
+        return True  # the test file itself is the program
+    if PYTHON_NAME.fullmatch(program):
+        for index, arg in enumerate(rest):
+            if arg == '-m':
+                module = rest[index + 1] if index + 1 < len(rest) else None
+                return module in ('pytest', 'unittest') and \
+                    all(a.startswith('-') and a not in ('-c', '-W', '-X') for a in rest[:index]) and runner_binds(rest[index + 2:])
+            if not arg.startswith('-'):
+                break
+        script = first_script(rest, ('-W', '-X'))
+        if script is None:
+            return False
+        if Path(script).name in QUICK_CHECK_SCRIPTS:
+            return quick_check_binds(root, script, rest[rest.index(script) + 1:], same)
+        return same(script, suffix=False)
+    if program in TEST_RUNNERS:
+        return runner_binds(rest)
+    if program == 'playwright' and rest[:1] == ['test']:
+        return runner_binds(rest[1:])
+    if program == 'node' and '--test' in rest:
+        return runner_binds([a for a in rest if a != '--test'])
+    if program == 'deno':
+        if rest[:1] == ['test']:
+            return runner_binds(rest[1:])
+        if rest[:1] != ['run']:
+            return False
+        rest = rest[1:]
+    if program in SCRIPT_RUNNERS:
+        script = first_script(rest, ('-r', '--require', '--import', '--loader'))
+        return script is not None and same(script, suffix=False)
+    if program in QUICK_CHECK_SCRIPTS:
+        return quick_check_binds(root, words[0], rest, same)
     return False
+
+
+def quick_check_binds(root, script, args, same):
+    """The installed browser quick check (`ct.py check` or `ct_quick.py check`) runs its configuration.
+    Only its own options are allowed, spelled out: `--project` or an abbreviation changes what runs."""
+    try:
+        place = (root / script).resolve()
+    except (OSError, RuntimeError, ValueError):
+        return False
+    here = Path(__file__).resolve().parent
+    installed = {here / name for name in QUICK_CHECK_SCRIPTS} | {(root / '.clickthrough/bin' / name).resolve()
+                                                                 for name in QUICK_CHECK_SCRIPTS}
+    if place not in installed or args[:1] != ['check']:
+        return False
+    config, index, args = 'clickthrough.json', 0, args[1:]
+    while index < len(args):
+        name, eq, value = args[index].partition('=')
+        if name not in QUICK_CHECK_OPTIONS:
+            return False
+        if not eq:
+            if index + 1 >= len(args):
+                return False
+            index += 1
+            value = args[index]
+        if name == '--config':
+            config = value
+        index += 1
+    return same(config, suffix=False)
 
 
 def assertion_problem(assertions):

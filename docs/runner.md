@@ -141,10 +141,19 @@ target runs on whichever declared target `--target` names. `ct-parallel.py`
 starts each flow through `ct.py run`, so it reports such a flow as refused and
 runs the others.
 
-The command must run the flow's `test_file`: one of its arguments (or a word
-of one, or the part after `=`, or a pytest node `FILE::test`) must be that
-file, or the command is `ct.py check` whose configuration (`--config`,
-default `clickthrough.json`) is that file. Otherwise `run` still runs it and
+The command must run the flow's `test_file`, and the check is conservative:
+naming the file is not running it. Bound forms, run from the project root
+without a shell (a leading `env NAME=VALUE`, and `npx`, `uv run`, `poetry run`
+and similar wrappers without options of their own, are allowed): the test file
+as the program; Python, node, bash or another script runner whose script is the
+test file; `python -m pytest`, pytest, jest, vitest, mocha, `playwright test`,
+`node --test` or `deno test` with the test file as a positional argument (a
+`FILE::test` node or `FILE:line` is fine) and no option that ignores, deselects
+or only lists tests or moves the root (`--ignore`, `--deselect`,
+`--collect-only`, `--rootdir`, `-c` ...); and the installed `ct.py check` whose
+configuration (`--config`, default `clickthrough.json`) is that file, with no
+`--project` or abbreviated option. A shell (`bash -c '...'`), `cd`, `make` or a
+script that dispatches by flow id is never bound. Otherwise `run` still runs it and
 records the result, warns, and records `test_file_in_command: false`: such a
 pass does not count, since it would be another file's outcome under this
 flow's test. If one suite command runs every flow's test without naming the
