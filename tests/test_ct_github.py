@@ -1,0 +1,487 @@
+"""Tests for scripts/ct-github.py: publishing the verdict as a commit status, check run or
+pull-request comment. Nothing here touches the network: the send path talks to a local
+stdlib HTTP server standing in for the GitHub API."""
+import contextlib
+import importlib.util
+import io
+import json
+import os
+import subprocess
+import tempfile
+import threading
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from unittest import mock
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_spec = importlib.util.spec_from_file_location("ct_github", os.path.join(ROOT, "scripts", "ct-github.py"))
+GH = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(GH)
+CS = GH.CS
+
+TOKEN_VARS = ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN", "GH_HOST", GH.APP_TOKEN_ENV)
+USER_TOKEN = "ghp_" + "u" * 36
+APP_TOKEN = "ghs_" + "a" * 36
+HOSTILE = "Pay | now\n::error::forged <b>x</b> @octocat‮​ " + "z" * 400
+
+
+def checker_json(verdict, status="pass", **extra):
+    data = {"version": 1, "verdict": verdict, "errors": [], "warnings": [],
+            "coverage": {"total": 1, "executed": 1, "agent_reported": 0, status: 1},
+            "flows": [{"id": "F001", "status": status, "finding": "", "evidence_source": "executed"}],
+            "approvals": {"plan": "approved"}, "bugs": []}
+    data.update(extra)
+    return data
+
+
+def result_for(verdict, code, **extra):
+    return CS.interpret(json.dumps(checker_json(verdict, **extra)), code)
+
+
+def git(cwd, *args):
+    env = dict(os.environ, GIT_AUTHOR_NAME="Test Fixture", GIT_AUTHOR_EMAIL="fixture@example.com",
+               GIT_COMMITTER_NAME="Test Fixture", GIT_COMMITTER_EMAIL="fixture@example.com")
+    return subprocess.run(["git", "-C", cwd, "-c", "commit.gpgsign=false"] + list(args), env=env,
+                          capture_output=True, text=True, check=True).stdout.strip()
+
+
+class FakeAPI:
+    """Records every request; answers from `routes` keyed by (method, path)."""
+
+    def __init__(self):
+        self.requests, self.routes = [], {}
+        api = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def handle_one(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                body = self.rfile.read(length) if length else b""
+                api.requests.append({"method": self.command, "path": self.path,
+                                     "headers": {k.lower(): v for k, v in self.headers.items()},
+                                     "body": json.loads(body) if body else None})
+                code, payload, extra = api.routes.get((self.command, self.path), (404, {"message": "Not Found"}, {}))
+                raw = json.dumps(payload).encode()
+                self.send_response(code)
+                for k, v in extra.items():
+                    self.send_header(k, v)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            do_GET = do_POST = do_PATCH = handle_one
+
+            def log_message(self, *args):
+                pass
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.base = "http://127.0.0.1:%d" % self.server.server_address[1]
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+class Fixture(unittest.TestCase):
+    """A committed project with an origin remote on github.com, and a checker output outside it."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.project = os.path.join(self.tmp.name, "app")
+        os.makedirs(os.path.join(self.project, ".clickthrough"))
+        git(self.project, "init", "-q")
+        with open(os.path.join(self.project, "app.txt"), "w") as handle:
+            handle.write("hello\n")
+        with open(os.path.join(self.project, ".clickthrough", "flows.yaml"), "w") as handle:
+            handle.write("flows: []\n")
+        git(self.project, "add", "-A")
+        git(self.project, "commit", "-q", "-m", "initial")
+        git(self.project, "remote", "add", "origin", "https://github.com/example-org/example-app.git")
+        self.sha = git(self.project, "rev-parse", "HEAD")
+        self.env = mock.patch.dict(os.environ, {})
+        self.env.start()
+        self.addCleanup(self.env.stop)
+        for name in TOKEN_VARS:
+            os.environ.pop(name, None)
+        self.api = FakeAPI()
+        self.addCleanup(self.api.close)
+
+    def checker_file(self, verdict="READY", **extra):
+        path = os.path.join(self.tmp.name, "check.json")
+        with open(path, "w") as handle:
+            json.dump(checker_json(verdict, **extra), handle)
+        return path
+
+    def run_main(self, *args, verdict="READY", code=0, extra=None):
+        argv = list(args) + ["--project", self.project]
+        if "--input" not in argv and "--run-checker" not in argv:
+            argv += ["--input", self.checker_file(verdict, **(extra or {})), "--exit-code", str(code)]
+        argv = [a for a in argv if a != "--run-checker"]
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            status = GH.main(argv, _api_base=self.api.base)
+        return status, out.getvalue(), err.getvalue()
+
+
+# ---- pure functions -------------------------------------------------------------------
+
+class StateMappingTests(unittest.TestCase):
+    def test_each_verdict_maps_honestly(self):
+        self.assertEqual(GH.status_state(result_for("READY", 0), [], "failure"), "success")
+        self.assertEqual(GH.status_state(result_for("NOT READY (F001 fails)", 2, status="fail"), [], "failure"), "failure")
+        cannot = result_for("CANNOT TELL (P0 flows not verified)", 2, status="untested")
+        self.assertEqual(GH.status_state(cannot, [], "failure"), "failure")
+        self.assertEqual(GH.status_state(cannot, [], "pending"), "pending")
+        self.assertEqual(GH.status_state(cannot, [], "error"), "error")
+        self.assertEqual(GH.status_state(CS.interpret("not json", 1), [], "failure"), "error")
+
+    def test_cannot_tell_state_can_never_be_success(self):
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            GH.parse(["status", "--cannot-tell-state", "success"])
+
+    def test_ready_that_disagrees_with_exit_code_is_error(self):
+        self.assertEqual(GH.status_state(result_for("READY", 2), [], "failure"), "error")
+
+    def test_mismatch_never_posts_success(self):
+        self.assertEqual(GH.status_state(result_for("READY", 0), ["uncommitted changes"], "failure"), "failure")
+        body = GH.check_request("o/r", "a" * 40, "clickthrough", result_for("READY", 0), ["x"], "text")["body"]
+        self.assertEqual(body["conclusion"], "failure")
+        self.assertIn("not for this commit", body["output"]["title"])
+
+    def test_check_conclusions_never_neutral_or_skipped(self):
+        self.assertTrue(set(GH.CHECK_CONCLUSION.values()) <= {"success", "failure"})
+        self.assertEqual(GH.CHECK_CONCLUSION[CS.READY], "success")
+
+
+class DescriptionTests(unittest.TestCase):
+    def test_cannot_tell_says_so_and_fits(self):
+        desc = GH.description(result_for("CANNOT TELL (" + "x" * 300 + ")", 2, status="untested"), [])
+        self.assertTrue(desc.startswith("CANNOT TELL"))
+        self.assertLessEqual(len(desc), GH.MAX_DESCRIPTION)
+
+    def test_hostile_text_is_one_bounded_plain_line(self):
+        desc = GH.description(result_for("NOT READY " + HOSTILE, 2, status="fail"), ["uncommitted changes"])
+        self.assertLessEqual(len(desc), GH.MAX_DESCRIPTION)
+        self.assertNotIn("\n", desc)
+        self.assertNotIn("‮", desc)
+        self.assertNotIn("​", desc)
+        self.assertTrue(desc.startswith("Not for this commit"))
+
+    def test_ready_keeps_the_review_caveat(self):
+        result = result_for("READY", 0, reviews={"status": "missing", "notice": "", "open_blocking": [], "open_other": []})
+        self.assertIn(CS.NO_CURRENT_REVIEW, GH.description(result, []))
+
+    def test_error_names_the_problem(self):
+        self.assertTrue(GH.description(CS.interpret("", 1), []).startswith("ERROR: "))
+
+
+class RequestTests(unittest.TestCase):
+    def test_status_request(self):
+        req = GH.status_request("o/r", "b" * 40, "clickthrough", "failure", "NOT READY")
+        self.assertEqual((req["method"], req["path"]), ("POST", "/repos/o/r/statuses/" + "b" * 40))
+        self.assertEqual(req["body"], {"state": "failure", "context": "clickthrough", "description": "NOT READY"})
+
+    def test_check_request_carries_escaped_summary_within_limit(self):
+        result = result_for("NOT READY", 2, status="fail")
+        result["flows"][0]["finding"] = HOSTILE
+        text = GH.report_markdown(result, "c" * 40, [])
+        body = GH.check_request("o/r", "c" * 40, "clickthrough", result, [], text * 400)["body"]
+        self.assertEqual((body["status"], body["head_sha"], body["name"]), ("completed", "c" * 40, "clickthrough"))
+        self.assertLessEqual(len(body["output"]["summary"]), GH.MAX_OUTPUT)
+        self.assertIn("truncated", body["output"]["summary"])
+        self.assertNotIn("<b>", text)
+        self.assertNotIn("@octocat", text)
+
+    def test_comment_body_starts_with_marker(self):
+        self.assertTrue(GH.comment_body("hello").startswith(GH.MARKER))
+        self.assertLessEqual(len(GH.comment_body("x\n" * 50000)), GH.MAX_COMMENT)
+
+    def test_dry_run_display_redacts_token(self):
+        shown = GH.show(GH.status_request("o/r", "d" * 40, "c", "success", "READY"), "https://api.github.com")
+        self.assertIn("POST https://api.github.com/repos/o/r/statuses/", shown)
+        self.assertIn("Authorization: Bearer <redacted>", shown)
+        self.assertIn('"state": "success"', shown)
+
+
+class ValidationTests(unittest.TestCase):
+    def test_repo_pattern(self):
+        self.assertEqual(GH.valid_repo("example-org/example.app_1"), "example-org/example.app_1")
+        for bad in ("../x", "a/b/c", "a/..", "-a/b", "a/b?x=1", "a", "a/b c", "a/b#c"):
+            with self.assertRaises(GH.Refusal, msg=bad):
+                GH.valid_repo(bad)
+
+    def test_sha_pattern(self):
+        for bad in ("abc123", "A" * 40, "g" * 40, "a" * 41):
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit, msg=bad):
+                GH.parse(["status", "--sha", bad])
+
+    def test_host_and_base_url(self):
+        self.assertEqual(GH.api_base("github.com"), "https://api.github.com")
+        self.assertEqual(GH.api_base("GHE.Example.com"), "https://ghe.example.com/api/v3")
+        for bad in ("https://ghe.example.com", "ghe.example.com/path", "a b", "evil.com@x", ""):
+            with self.assertRaises(GH.Refusal, msg=bad):
+                GH.api_base(bad)
+
+    def test_token_cannot_be_given_as_an_argument(self):
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            GH.parse(["status", "--token", USER_TOKEN])
+
+    def test_input_needs_exit_code(self):
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            GH.parse(["status", "--input", "check.json"])
+
+
+class TokenTests(unittest.TestCase):
+    def setUp(self):
+        patcher = mock.patch.dict(os.environ, {})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        for name in TOKEN_VARS:
+            os.environ.pop(name, None)
+        self.empty = tempfile.TemporaryDirectory()
+        self.addCleanup(self.empty.cleanup)
+        os.environ["PATH"] = self.empty.name  # no `gh` to fall back to
+
+    def test_env_precedence_and_enterprise_names(self):
+        os.environ["GITHUB_TOKEN"] = "ghp_second"
+        os.environ["GH_TOKEN"] = "ghp_first"
+        self.assertEqual(GH.user_token("github.com"), ("ghp_first", "GH_TOKEN"))
+        with self.assertRaises(GH.Refusal):  # a github.com token is not sent to an enterprise host
+            GH.user_token("ghe.example.com")
+        os.environ["GH_ENTERPRISE_TOKEN"] = "ghp_enterprise"
+        self.assertEqual(GH.user_token("ghe.example.com")[1], "GH_ENTERPRISE_TOKEN")
+
+    def test_gh_cli_fallback(self):
+        script = os.path.join(self.empty.name, "gh")
+        with open(script, "w") as handle:
+            handle.write("#!/bin/sh\n[ \"$1 $2 $3 $4\" = \"auth token --hostname github.com\" ] && echo ghp_fromcli\n")
+        os.chmod(script, 0o755)
+        self.assertEqual(GH.user_token("github.com"), ("ghp_fromcli", "gh auth token"))
+
+    def test_no_token_is_a_refusal(self):
+        with self.assertRaises(GH.Refusal):
+            GH.user_token("github.com")
+
+    def test_token_with_header_injection_is_rejected(self):
+        os.environ["GH_TOKEN"] = "ghp_x\r\nX-Evil: 1"
+        with self.assertRaises(GH.Refusal):
+            GH.user_token("github.com")
+
+    def test_app_token_must_be_an_installation_token(self):
+        for value in (None, USER_TOKEN, "github_pat_x", "gho_x", "ghu_x"):
+            os.environ.pop(GH.APP_TOKEN_ENV, None)
+            if value:
+                os.environ[GH.APP_TOKEN_ENV] = value
+            with self.assertRaises(GH.Refusal, msg=value) as caught:
+                GH.app_token()
+            self.assertIn("docs.github.com/en/rest/checks/runs", str(caught.exception))
+        os.environ[GH.APP_TOKEN_ENV] = APP_TOKEN
+        self.assertEqual(GH.app_token(), APP_TOKEN)
+
+
+class RemoteTests(Fixture):
+    def test_remote_forms(self):
+        for url in ("https://github.com/example-org/example-app.git", "git@github.com:example-org/example-app.git",
+                    "ssh://git@github.com/example-org/example-app", "https://user@github.com/example-org/example-app/"):
+            git(self.project, "remote", "set-url", "origin", url)
+            self.assertEqual(GH.repo_from_remote(self.project, "github.com"), "example-org/example-app", url)
+
+    def test_remote_on_another_host_is_refused(self):
+        git(self.project, "remote", "set-url", "origin", "https://gitlab.example.com/example-org/example-app.git")
+        with self.assertRaises(GH.Refusal):
+            GH.repo_from_remote(self.project, "github.com")
+        git(self.project, "remote", "set-url", "origin", "git@ghe.example.com:example-org/example-app.git")
+        self.assertEqual(GH.repo_from_remote(self.project, "ghe.example.com"), "example-org/example-app")
+
+
+# ---- the command, end to end against the fake API ----------------------------------------
+
+class DryRunTests(Fixture):
+    def test_default_is_dry_run_and_sends_nothing(self):
+        os.environ["GH_TOKEN"] = USER_TOKEN
+        code, out, err = self.run_main("status")
+        self.assertEqual(code, 0, err)
+        self.assertIn("DRY RUN: nothing was sent", out)
+        self.assertIn("POST %s/repos/example-org/example-app/statuses/%s" % (self.api.base, self.sha), out)
+        self.assertIn('"state": "success"', out)
+        self.assertIn("<redacted>", out)
+        self.assertNotIn(USER_TOKEN, out + err)
+        self.assertEqual(self.api.requests, [])
+
+    def test_check_dry_run_explains_missing_app_token(self):
+        os.environ["GH_TOKEN"] = USER_TOKEN
+        code, out, _ = self.run_main("check")
+        self.assertEqual(code, 0)
+        self.assertIn("would not be attempted", out)
+        self.assertEqual(self.api.requests, [])
+
+    def test_comment_dry_run_shows_both_writes(self):
+        code, out, _ = self.run_main("comment", "--pr", "7")
+        self.assertEqual(code, 0)
+        self.assertIn("PATCH ", out)
+        self.assertIn("POST %s/repos/example-org/example-app/issues/7/comments" % self.api.base, out)
+        self.assertEqual(self.api.requests, [])
+
+    def test_runs_the_checker_itself_by_default(self):
+        code, out, err = self.run_main("status", "--run-checker")
+        self.assertEqual(code, 0, err)
+        self.assertNotIn('"state": "success"', out)
+        self.assertRegex(err, r"Clickthrough: (CANNOT TELL|NOT READY|ERROR)")
+
+
+class TreeBindingTests(Fixture):
+    def test_uncommitted_change_refuses(self):
+        with open(os.path.join(self.project, "app.txt"), "a") as handle:
+            handle.write("changed\n")
+        code, out, err = self.run_main("status")
+        self.assertEqual(code, 1)
+        self.assertIn("uncommitted changes", err)
+        self.assertEqual(out, "")
+
+    def test_untracked_product_file_refuses_but_clickthrough_files_do_not(self):
+        os.makedirs(os.path.join(self.project, ".clickthrough", "runs"))
+        with open(os.path.join(self.project, ".clickthrough", "runs", "note.txt"), "w") as handle:
+            handle.write("receipt area\n")
+        self.assertEqual(self.run_main("status")[0], 0)
+        with open(os.path.join(self.project, "new.txt"), "w") as handle:
+            handle.write("new\n")
+        self.assertEqual(self.run_main("status")[0], 1)
+
+    def test_allow_mismatch_posts_a_non_pass_that_says_so(self):
+        with open(os.path.join(self.project, "app.txt"), "a") as handle:
+            handle.write("changed\n")
+        code, out, _ = self.run_main("status", "--allow-mismatch")
+        self.assertEqual(code, 0)
+        self.assertIn('"state": "failure"', out)
+        self.assertIn("Not for this commit: uncommitted changes", out)
+
+    def test_receipt_for_another_tree_refuses(self):
+        runs = os.path.join(self.project, ".clickthrough", "runs", "r1")
+        os.makedirs(runs)
+        with open(os.path.join(runs, "result.json"), "w") as handle:
+            json.dump({"version": 1, "product_sha256": "0" * 64}, handle)
+        with open(os.path.join(self.project, ".clickthrough", "flows.yaml"), "w") as handle:
+            handle.write("flows:\n- id: F001\n  last_run:\n    result: .clickthrough/runs/r1/result.json\n")
+        code, _, err = self.run_main("status")
+        self.assertEqual(code, 1)
+        self.assertIn("receipt fingerprint", err)
+
+    def test_receipt_for_this_tree_is_accepted(self):
+        current = GH.identity(self.project)["product_sha256"]
+        runs = os.path.join(self.project, ".clickthrough", "runs", "r1")
+        os.makedirs(runs)
+        with open(os.path.join(runs, "result.json"), "w") as handle:
+            json.dump({"version": 1, "product_sha256": current}, handle)
+        with open(os.path.join(self.project, ".clickthrough", "flows.yaml"), "w") as handle:
+            handle.write("flows:\n- id: F001\n  last_run:\n    result: .clickthrough/runs/r1/result.json\n")
+        self.assertEqual(self.run_main("status")[0], 0)
+
+    def test_sha_override_must_have_the_same_tree(self):
+        git(self.project, "commit", "-q", "--allow-empty", "-m", "same tree")
+        self.assertEqual(self.run_main("status", "--sha", self.sha)[0], 0)  # parent, identical tree
+        with open(os.path.join(self.project, "app.txt"), "w") as handle:
+            handle.write("different\n")
+        git(self.project, "commit", "-q", "-am", "different tree")
+        code, _, err = self.run_main("status", "--sha", self.sha)
+        self.assertEqual(code, 1)
+        self.assertIn("tree differs", err)
+        self.assertEqual(self.run_main("status", "--sha", "e" * 40)[0], 1)  # not in this clone
+
+
+class SendTests(Fixture):
+    def test_status_is_sent_with_token_and_body(self):
+        os.environ["GH_TOKEN"] = USER_TOKEN
+        path = "/repos/example-org/example-app/statuses/" + self.sha
+        self.api.routes[("POST", path)] = (201, {"url": "https://api.github.com/x"}, {})
+        code, out, err = self.run_main("status", "--send", verdict="NOT READY (F001 fails)", code=2,
+                                       extra={"flows": [{"id": "F001", "status": "fail", "finding": HOSTILE}]})
+        self.assertEqual(code, 0, err)
+        [req] = self.api.requests
+        self.assertEqual((req["method"], req["path"]), ("POST", path))
+        self.assertEqual(req["headers"]["authorization"], "Bearer " + USER_TOKEN)
+        self.assertEqual(req["headers"]["x-github-api-version"], GH.API_VERSION)
+        self.assertEqual(req["body"]["state"], "failure")
+        self.assertEqual(req["body"]["context"], "clickthrough")
+        self.assertLessEqual(len(req["body"]["description"]), GH.MAX_DESCRIPTION)
+        self.assertIn("token from GH_TOKEN", out)
+        self.assertNotIn(USER_TOKEN, out + err)
+
+    def test_api_error_is_reported_without_the_token(self):
+        os.environ["GH_TOKEN"] = USER_TOKEN
+        path = "/repos/example-org/example-app/statuses/" + self.sha
+        self.api.routes[("POST", path)] = (422, {"message": "bad " + USER_TOKEN}, {})
+        code, out, err = self.run_main("status", "--send")
+        self.assertEqual(code, 1)
+        self.assertIn("422", err)
+        self.assertNotIn(USER_TOKEN, out + err)
+
+    def test_redirect_is_not_followed(self):
+        os.environ["GH_TOKEN"] = USER_TOKEN
+        path = "/repos/example-org/example-app/statuses/" + self.sha
+        self.api.routes[("POST", path)] = (307, {}, {"Location": self.api.base + "/elsewhere"})
+        code, _, _ = self.run_main("status", "--send")
+        self.assertEqual(code, 1)
+        self.assertEqual([r["path"] for r in self.api.requests], [path])
+
+    def test_check_with_user_token_only_is_not_attempted(self):
+        os.environ["GH_TOKEN"] = USER_TOKEN
+        os.environ[GH.APP_TOKEN_ENV] = USER_TOKEN
+        code, _, err = self.run_main("check", "--send")
+        self.assertEqual(code, 1)
+        self.assertIn("only by a GitHub App", err)
+        self.assertEqual(self.api.requests, [])
+
+    def test_check_with_installation_token(self):
+        os.environ[GH.APP_TOKEN_ENV] = APP_TOKEN
+        self.api.routes[("POST", "/repos/example-org/example-app/check-runs")] = (201, {"html_url": "https://github.com/c"}, {})
+        code, out, err = self.run_main("check", "--send", verdict="CANNOT TELL (P0 flows not verified)", code=2,
+                                       extra={"flows": [{"id": "F001", "status": "untested"}]})
+        self.assertEqual(code, 0, err)
+        [req] = self.api.requests
+        self.assertEqual(req["headers"]["authorization"], "Bearer " + APP_TOKEN)
+        body = req["body"]
+        self.assertEqual((body["head_sha"], body["conclusion"], body["status"]), (self.sha, "failure", "completed"))
+        self.assertTrue(body["output"]["summary"].startswith("## Clickthrough: CANNOT TELL"))
+        self.assertIn(self.sha, body["output"]["summary"])
+        self.assertNotIn(APP_TOKEN, out + err)
+
+
+class CommentTests(Fixture):
+    def routes(self, head, comments):
+        repo = "/repos/example-org/example-app"
+        self.api.routes[("GET", repo + "/pulls/7")] = (200, {"head": {"sha": head}}, {})
+        self.api.routes[("GET", "/user")] = (200, {"login": "ct-bot"}, {})
+        self.api.routes[("GET", repo + "/issues/7/comments?per_page=100&page=1")] = (200, comments, {})
+        self.api.routes[("PATCH", repo + "/issues/comments/41")] = (200, {"html_url": "https://github.com/c41"}, {})
+        self.api.routes[("POST", repo + "/issues/7/comments")] = (201, {"html_url": "https://github.com/new"}, {})
+        os.environ["GH_TOKEN"] = USER_TOKEN
+
+    def writes(self):
+        return [(r["method"], r["path"]) for r in self.api.requests if r["method"] != "GET"]
+
+    def test_updates_our_marked_comment(self):
+        self.routes(self.sha, [{"id": 40, "body": "unrelated", "user": {"login": "ct-bot"}},
+                               {"id": 41, "body": GH.MARKER + "\nold", "user": {"login": "ct-bot"}}])
+        code, _, err = self.run_main("comment", "--pr", "7", "--send")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.writes(), [("PATCH", "/repos/example-org/example-app/issues/comments/41")])
+        self.assertTrue(self.api.requests[-1]["body"]["body"].startswith(GH.MARKER))
+
+    def test_someone_elses_marked_comment_is_left_alone(self):
+        self.routes(self.sha, [{"id": 41, "body": GH.MARKER + "\nforged", "user": {"login": "someone"}}])
+        self.assertEqual(self.run_main("comment", "--pr", "7", "--send")[0], 0)
+        self.assertEqual(self.writes(), [("POST", "/repos/example-org/example-app/issues/7/comments")])
+
+    def test_pull_request_at_another_commit_is_refused(self):
+        self.routes("f" * 40, [])
+        code, _, err = self.run_main("comment", "--pr", "7", "--send")
+        self.assertEqual(code, 1)
+        self.assertIn("not at the commit", err)
+        self.assertEqual(self.writes(), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

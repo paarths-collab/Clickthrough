@@ -1,0 +1,178 @@
+# Publishing the verdict to GitHub without Actions
+
+`scripts/ct-github.py` posts Clickthrough's verdict on a commit or pull request
+from a developer machine or a self-hosted box. It is the sending half of
+[`ct-summary.py`](pull-requests.md): it uses that script's verdict rules (READY,
+NOT READY, CANNOT TELL, ERROR), its Markdown and its escaping, and adds only the
+GitHub request.
+
+```bash
+python3 .clickthrough/bin/ct-github.py status                  # print the request; send nothing
+python3 .clickthrough/bin/ct-github.py status --send           # commit status on HEAD
+python3 .clickthrough/bin/ct-github.py check --send            # check run (GitHub App token only)
+python3 .clickthrough/bin/ct-github.py comment --pr 42 --send  # one comment, updated in place
+```
+
+**Nothing is sent without `--send`.** The default prints the exact request: the
+method, the URL and the JSON body, with the token shown as `<redacted>`.
+
+## Which one to use
+
+| | Commit status | Check run | PR comment |
+| --- | --- | --- | --- |
+| Endpoint | `POST /repos/{owner}/{repo}/statuses/{sha}` | `POST /repos/{owner}/{repo}/check-runs` | `POST /repos/{owner}/{repo}/issues/{n}/comments`, `PATCH /repos/{owner}/{repo}/issues/comments/{id}` |
+| Token | `GH_TOKEN`/`GITHUB_TOKEN`, or `gh auth token` | `CT_GITHUB_APP_TOKEN`: a GitHub App installation token (`ghs_`) | same as status |
+| Fine-grained PAT | Commit statuses: write | not possible | Pull requests (or Issues): write; read to find the old comment |
+| Classic PAT / OAuth (`gh`) | `repo:status` (private), `public_repo` (public), or `repo` | not possible | `repo` or `public_repo` |
+| GitHub App | Commit statuses: write | Checks: write | Pull requests or Issues: write |
+| Shows | one line with state and description | the full summary on the Checks tab | the full summary in the conversation |
+| Can be a required check | yes | yes | no |
+
+Use **`status`** unless you run a GitHub App. It works with the token you
+already have and is enough for branch protection.
+
+**`check`** refuses up front, without calling GitHub, when `CT_GITHUB_APP_TOKEN`
+is unset or does not start with `ghs_`: GitHub only lets GitHub Apps create check
+runs, so a personal access token or the `gh` CLI's token would just be refused.
+Creating the app, installing it and minting the installation token (it lasts one
+hour) is up to you; this script does not hold the app's private key.
+
+**`comment`** is off unless you ask for it. It first checks that the pull
+request's head is the commit the verdict is for, then looks for a comment by the
+same account that starts with `<!-- clickthrough:verdict -->` and edits it; if
+there is none it adds one. A marked comment by anyone else is never edited.
+
+## How the verdict maps
+
+| Verdict | Commit status `state` | Check run `conclusion` |
+| --- | --- | --- |
+| READY | `success` | `success` |
+| NOT READY | `failure` | `failure` |
+| CANNOT TELL | `failure` (default), or `pending` / `error` with `--cannot-tell-state` | `failure` |
+| ERROR (checker crashed, output missing, invalid or contradictory) | `error` | `failure` |
+
+The description is the checker's verdict line, cut to 140 characters, with the
+caveats kept whole: "Not for this commit: ..." in front, and "no current
+independent review on record" after a READY that has none. A CANNOT TELL
+description starts with "CANNOT TELL".
+
+CANNOT TELL is never `success`, and a check run never uses `neutral` or
+`skipped`, because branch protection lets a required check with either of those
+through. The CANNOT TELL choice for statuses:
+
+- **`failure`** (default): blocks merging and is plainly red. It reads like a
+  confirmed failure to someone who skims; the description says "CANNOT TELL".
+- **`pending`**: blocks merging and looks like work in progress, which is honest
+  about "not known yet" but stays yellow forever if nobody reruns it.
+- **`error`**: blocks merging and reads as "the check could not run", which fits
+  missing evidence less well than a real crash.
+
+## Branch protection
+
+Required status checks "can be checks or commit statuses", and a required check
+must be `successful`, `skipped` or `neutral` before the branch can be merged into.
+To make Clickthrough block merges, add the context (`clickthrough` by default,
+`--context` to change it) as a required status check. When you add it you can pin
+the expected source to an app; statuses from anyone else then block merging. With
+"require branches to be up to date", a verdict on the pull request's head is
+needed again after the base moves.
+
+A commit status lives on the commit, not on the pull request: a new push needs a
+new run.
+
+## The verdict must belong to the commit
+
+A verdict describes one tree. It is posted only when it is about the commit it is
+posted on. The script refuses (exit 1, nothing sent) when:
+
+- product files differ from HEAD: staged, unstaged, or untracked and not ignored.
+  Clickthrough's own directories (`.clickthrough/` and the others the product
+  fingerprint leaves out) do not count;
+- any receipt in `.clickthrough/flows.yaml` was recorded for a different product
+  fingerprint;
+- product files changed while the checker ran;
+- `--sha` names a commit whose tree is not HEAD's tree (or is not in this clone).
+
+`--allow-mismatch` posts anyway, but the status is never `success`, its
+description starts with "Not for this commit: " and the reason, and a check run
+or comment says the same at the top.
+
+The verdict comes from running `ct-check.py --json --require-ready` here. With
+`--input FILE` you can supply that output instead, but then `--exit-code` is
+required and checked against it the way `ct-summary.py` does (a READY with a
+non-zero exit is an ERROR). Keep that file outside the repository, or in
+`.clickthrough/`, so it does not count as an uncommitted change.
+
+## Where it posts
+
+The repository comes from the `origin` remote, and must be on the same host;
+`--repo owner/name` overrides it. The commit is HEAD; `--sha` overrides it. Both
+are checked against strict patterns (a full 40- or 64-character lowercase SHA).
+
+Requests go over HTTPS to `api.github.com`. For GitHub Enterprise Server, set
+`--host ghe.example.com` (or `GH_HOST`, as the `gh` CLI does); the base URL is
+then `https://ghe.example.com/api/v3` and the token is read from
+`GH_ENTERPRISE_TOKEN` or `GITHUB_ENTERPRISE_TOKEN`, never from `GH_TOKEN`.
+GitHub Enterprise Cloud with data residency (`*.ghe.com`) is not handled.
+
+Redirects are not followed, so the token is never forwarded to another address.
+Each request has a 30-second timeout.
+
+## The token
+
+Read only from the environment (`GH_TOKEN`, then `GITHUB_TOKEN`; for checks
+`CT_GITHUB_APP_TOKEN`), or from `gh auth token --hostname HOST`. There is no
+command-line option for it, so it never appears in shell history or the process
+list. It is never printed; GitHub's error messages are shown with it removed. A
+dry run does not read it at all, except to say whether a check run would be
+attempted.
+
+## What leaves the machine
+
+Only the request body shown by the dry run:
+
+- **status**: the state, the context and the one-line description.
+- **check** and **comment**: the same Markdown `ct-summary.py` writes for a job
+  summary: the verdict, flow ids, statuses, evidence kinds and findings, open
+  critical and high bug ids, coverage counts, approvals outstanding, the
+  checker's errors and warnings (these can name files under `.clickthrough/`),
+  and the commit SHA.
+
+No receipts, traces, screenshots, recordings, logs, test files or environment
+values are sent. Every registry string is escaped by `ct-summary.py` first. On a
+public repository the summary is public: read the dry run before the first
+`--send`.
+
+## Exit status
+
+0: the request was printed (dry run) or sent. 1: refused or failed, with the
+reason on standard error. The verdict itself is printed on standard error as
+`Clickthrough: <verdict>`.
+
+## Sources checked
+
+- Commit statuses: states, `context`, 1000 statuses per SHA and context, push
+  access required. No description length is documented; 140 characters is the
+  limit other tools observe, so it is used here:
+  https://docs.github.com/en/rest/commits/statuses
+- Check runs: "To create a check run, you must use a GitHub App"; `output.summary`
+  and `output.text` up to 65535 characters; 50 annotations per request; conclusions:
+  https://docs.github.com/en/rest/checks/runs
+- Fine-grained token permissions (statuses: "Commit statuses" write; no entry for
+  creating check runs; comments: Issues or Pull requests):
+  https://docs.github.com/en/rest/authentication/permissions-required-for-fine-grained-personal-access-tokens
+- GitHub App permissions (Checks write; Commit statuses write):
+  https://docs.github.com/en/rest/authentication/permissions-required-for-github-apps
+- OAuth scopes `repo:status`, `public_repo`, `repo`:
+  https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/scopes-for-oauth-apps
+- Token prefixes (`ghp_`, `github_pat_`, `gho_`, `ghu_`, `ghs_`):
+  https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/about-authentication-to-github
+- Required status checks, expected source, strict mode:
+  https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-protected-branches/about-protected-branches
+- Checks versus commit statuses:
+  https://docs.github.com/en/pull-requests/collaborating-with-pull-requests/collaborating-on-repositories-with-code-quality-features/about-status-checks
+- Issue comments (every pull request is an issue; `per_page` up to 100):
+  https://docs.github.com/en/rest/issues/comments
+- Enterprise Server base URL `https://HOSTNAME/api/v3`:
+  https://docs.github.com/en/enterprise-server@latest/rest/quickstart
+- `GH_HOST`, `GH_TOKEN`, `GH_ENTERPRISE_TOKEN`: https://cli.github.com/manual/gh_help_environment

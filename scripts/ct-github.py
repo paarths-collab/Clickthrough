@@ -1,0 +1,469 @@
+#!/usr/bin/env python3
+"""Publish Clickthrough's verdict on a commit or pull request, without GitHub Actions.
+
+  ct-github.py status            a commit status on HEAD (any token with commit-status write access)
+  ct-github.py check             a check run on HEAD (GitHub App installation token only)
+  ct-github.py comment --pr N    one marked pull-request comment, updated in place
+
+Nothing is sent unless --send is given; without it the exact requests are printed with
+the token redacted. The verdict comes from running ct-check.py here (or from a supplied
+`--json` output whose exit status is given and checked), is read by ct-summary.py's
+rules, and is attached only to the commit whose tree it describes: uncommitted product
+changes, receipts made for another tree, or a --sha with a different tree stop the post
+unless --allow-mismatch is given, and then the posted status says so and is never a pass.
+
+The token is read only from the environment (or `gh auth token`), never from an argument,
+and never printed. Requests go over HTTPS to api.github.com, or to the GitHub Enterprise
+Server named by --host / GH_HOST. See docs/github-checks.md for what is sent.
+
+Exit status: 0 printed (dry run) or sent, 1 refused or failed.
+"""
+import argparse
+import importlib.util
+import json
+import os
+import re
+import subprocess
+import sys
+import urllib.error
+import urllib.request
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+from ct_core import OWN, identity, local_file, read_registry  # noqa: E402
+
+_spec = importlib.util.spec_from_file_location("ct_summary", os.path.join(HERE, "ct-summary.py"))
+CS = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(CS)
+
+API_VERSION = "2022-11-28"
+TIMEOUT = 30
+MARKER = "<!-- clickthrough:verdict -->"
+MAX_DESCRIPTION = 140   # not documented for commit statuses; the commonly observed safe limit
+MAX_OUTPUT = 65535      # check run output.summary, documented
+MAX_COMMENT = 65000     # not documented; kept below the check-run figure
+MAX_COMMENT_PAGES = 30  # 3000 comments at 100 per page
+APP_TOKEN_ENV = "CT_GITHUB_APP_TOKEN"
+
+STATUS_STATE = {CS.READY: "success", CS.NOT_READY: "failure", CS.CANNOT_TELL: "failure", CS.ERROR: "error"}
+# Check runs have no "error" conclusion. `neutral` and `skipped` are never used: branch
+# protection lets a required check with either conclusion through.
+CHECK_CONCLUSION = {CS.READY: "success", CS.NOT_READY: "failure", CS.CANNOT_TELL: "failure", CS.ERROR: "failure"}
+
+OWNER_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$")
+REPO_RE = re.compile(r"^[A-Za-z0-9._-]{1,100}$")
+SHA_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
+HOST_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?(?::[0-9]{1,5})?$")
+CONTEXT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._/:()-]{0,99}$")
+REMOTE_RE = re.compile(r"^(?:https://(?:[^@/]+@)?|ssh://(?:[^@/]+@)?|[^@/:]+@)([^/:]+)(?::[0-9]+)?[/:]"
+                       r"([^/]+)/([^/]+?)(?:\.git)?/?$")
+
+
+class Refusal(Exception):
+    """A reason not to post. Always shown to the user; never contains the token."""
+
+
+# ---- where to post -----------------------------------------------------------------
+
+def api_base(host):
+    host = host.lower()
+    if not HOST_RE.match(host):
+        raise Refusal("--host must be a bare host name such as github.example.com (no scheme, no path).")
+    if host in ("github.com", "api.github.com"):
+        return "https://api.github.com"
+    return "https://%s/api/v3" % host
+
+
+def valid_repo(value):
+    owner, _, name = value.partition("/")
+    if not (OWNER_RE.match(owner) and REPO_RE.match(name) and name not in (".", "..")):
+        raise Refusal("--repo must look like owner/name (letters, digits, '-', '.', '_').")
+    return owner + "/" + name
+
+
+def git(project, *args):
+    done = subprocess.run(["git", "-C", project] + list(args), stdin=subprocess.DEVNULL,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    return done.returncode, done.stdout.decode("utf-8", "replace")
+
+
+def repo_from_remote(project, host):
+    code, url = git(project, "remote", "get-url", "origin")
+    match = REMOTE_RE.match(url.strip()) if code == 0 else None
+    if not match:
+        raise Refusal("Cannot read owner/name from the `origin` remote; pass --repo owner/name.")
+    remote_host = match.group(1).lower()
+    expected = "github.com" if host.lower() in ("github.com", "api.github.com") else host.lower().split(":")[0]
+    if remote_host != expected:
+        raise Refusal("The `origin` remote is on %s, not %s; pass --repo, or --host for GitHub Enterprise Server."
+                      % (CS.clean(remote_host, 100), expected))
+    return valid_repo(match.group(2) + "/" + match.group(3))
+
+
+def head_sha(project):
+    code, out = git(project, "rev-parse", "--verify", "HEAD^{commit}")
+    if code != 0 or not SHA_RE.match(out.strip()):
+        raise Refusal("This directory has no commit to attach a verdict to (not a Git repository, or no HEAD).")
+    return out.strip()
+
+
+def tree_of(project, sha):
+    code, out = git(project, "rev-parse", "--verify", "--quiet", sha + "^{tree}")
+    return out.strip() if code == 0 else None
+
+
+# ---- does the verdict belong to this commit? -----------------------------------------
+
+def uncommitted_product_changes(project):
+    """Paths that differ from HEAD (staged, unstaged or untracked, not ignored), leaving out
+    Clickthrough's own directories, which the product fingerprint also leaves out."""
+    code, out = git(project, "status", "--porcelain=v1", "-z", "--untracked-files=all")
+    if code != 0:
+        raise Refusal("`git status` failed, so it is unknown whether the tree matches HEAD.")
+    entries, paths = out.split("\0"), []
+    i = 0
+    while i < len(entries):
+        entry = entries[i]
+        i += 1
+        if len(entry) < 4:
+            continue
+        if entry[0] in "RC":
+            i += 1  # the original path follows a rename or copy
+        path = entry[3:]
+        if not set(path.split("/")) & OWN:
+            paths.append(path)
+    return paths
+
+
+def receipt_fingerprints(project):
+    """Product fingerprints the registry's receipts were recorded against."""
+    try:
+        flows = read_registry(project).get("flows") or []
+    except Exception:  # the checker reports an unreadable registry itself
+        return set()
+    found = set()
+    for flow in flows:
+        result = (flow.get("last_run") or {}).get("result") if isinstance(flow, dict) else None
+        if not result:
+            continue
+        try:
+            receipt = json.loads(local_file(project, result).read_text())
+            found.add(receipt.get("product_sha256"))
+        except (OSError, ValueError, TypeError, AttributeError):
+            continue
+    return found
+
+
+def mismatches(project, sha, before, after):
+    reasons = []
+    changed = uncommitted_product_changes(project)
+    if changed:
+        reasons.append("uncommitted changes (%d path%s, e.g. %s)"
+                       % (len(changed), "" if len(changed) == 1 else "s", CS.clean(changed[0], 80)))
+    if before != after:
+        reasons.append("product files changed while the checker ran")
+    stale = {f for f in receipt_fingerprints(project) if f != after}
+    if stale:
+        reasons.append("%d receipt fingerprint%s for a different tree" % (len(stale), "" if len(stale) == 1 else "s"))
+    head = head_sha(project)
+    if sha != head and tree_of(project, sha) != tree_of(project, head):
+        reasons.append("--sha names a commit whose tree differs from HEAD (or is not in this clone)")
+    return reasons
+
+
+# ---- what to say ---------------------------------------------------------------------------
+
+def verdict_line(result):
+    if result["kind"] == CS.ERROR:
+        return "ERROR: " + (result["problems"][0] if result["problems"] else "no trustworthy result")
+    return result["verdict"].strip() or result["kind"]
+
+
+def description(result, mismatch):
+    """The verdict line in at most MAX_DESCRIPTION characters, with the caveats kept whole."""
+    head = ["Not for this commit: " + "; ".join(mismatch)] if mismatch else []
+    tail = []
+    reviews = result.get("reviews")
+    if result["kind"] == CS.READY and reviews and reviews.get("status") != "current":
+        tail.append(CS.NO_CURRENT_REVIEW)
+    head = [CS.clean(x, 90) for x in head]
+    used = sum(len(x) + 3 for x in head + tail)
+    line = CS.clean(verdict_line(result), max(20, MAX_DESCRIPTION - used))
+    return CS.clean(" | ".join(head + [line] + tail), MAX_DESCRIPTION)
+
+
+def status_state(result, mismatch, cannot_tell_state):
+    state = STATUS_STATE[result["kind"]]
+    if result["kind"] == CS.CANNOT_TELL:
+        state = cannot_tell_state
+    if mismatch and state == "success":
+        state = "failure"
+    return state
+
+
+def bounded(text, limit, note):
+    if len(text) <= limit:
+        return text
+    cut = text[:limit - len(note) - 2].rsplit("\n", 1)[0]
+    return cut + "\n\n" + note
+
+
+def report_markdown(result, sha, mismatch):
+    lines = []
+    if mismatch:
+        lines += ["**This verdict was not made for commit `%s`:** %s." % (sha[:12], CS.md("; ".join(mismatch), 400)), ""]
+    lines.append(CS.render_markdown(result).rstrip("\n"))
+    lines += ["", "Commit: `%s`" % sha]
+    return "\n".join(lines) + "\n"
+
+
+# ---- requests ------------------------------------------------------------------------------------
+
+def request(method, path, body=None):
+    return {"method": method, "path": path, "body": body}
+
+
+def status_request(repo, sha, context, state, desc):
+    return request("POST", "/repos/%s/statuses/%s" % (repo, sha),
+                   {"state": state, "context": context, "description": desc})
+
+
+def check_request(repo, sha, name, result, mismatch, text):
+    title = "Clickthrough: " + result["kind"] + (" (not for this commit)" if mismatch else "")
+    return request("POST", "/repos/%s/check-runs" % repo,
+                   {"name": name, "head_sha": sha, "status": "completed",
+                    "conclusion": "failure" if mismatch else CHECK_CONCLUSION[result["kind"]],
+                    "output": {"title": title,
+                               "summary": bounded(text, MAX_OUTPUT, "(Summary truncated to fit GitHub's limit.)")}})
+
+
+def comment_body(text):
+    return bounded(MARKER + "\n" + text, MAX_COMMENT, "(Summary truncated to fit.)")
+
+
+def headers(token):
+    return {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": API_VERSION,
+            "User-Agent": "clickthrough-ct-github", "Content-Type": "application/json",
+            "Authorization": "Bearer " + token}
+
+
+def show(req, base):
+    lines = ["%s %s%s" % (req["method"], base, req["path"])]
+    for key, value in headers("<redacted>").items():
+        lines.append("%s: %s" % (key, value))
+    if req["body"] is not None:
+        lines += ["", json.dumps(req["body"], indent=2, ensure_ascii=False)]
+    return "\n".join(lines)
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A redirect would carry the token to wherever it points; treat it as a failure."""
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+def send(req, base, token):
+    data = None if req["body"] is None else json.dumps(req["body"]).encode("utf-8")
+    http = urllib.request.Request(base + req["path"], data=data, method=req["method"], headers=headers(token))
+    opener = urllib.request.build_opener(NoRedirect)
+    try:
+        with opener.open(http, timeout=TIMEOUT) as response:
+            raw = response.read()
+            return response.status, json.loads(raw.decode("utf-8")) if raw.strip() else None
+    except urllib.error.HTTPError as exc:
+        try:
+            message = json.loads(exc.read().decode("utf-8", "replace")).get("message")
+        except (ValueError, AttributeError, OSError):
+            message = None
+        detail = CS.clean(message or exc.reason, 300).replace(token, "<redacted>")
+        raise Refusal("GitHub answered %s %s: %s" % (exc.code, req["method"], detail))
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        reason = getattr(exc, "reason", exc)
+        raise Refusal("The request to %s failed: %s" % (base, CS.clean(str(reason), 200).replace(token, "<redacted>")))
+
+
+# ---- tokens ------------------------------------------------------------------------------------------
+
+def clean_token(value):
+    value = (value or "").strip()
+    if not value:
+        return None
+    if any(ch.isspace() or ord(ch) < 33 or ord(ch) > 126 for ch in value):
+        raise Refusal("The token contains characters a token never has; it was not used.")
+    return value
+
+
+def user_token(host):
+    names = ("GH_TOKEN", "GITHUB_TOKEN") if api_base(host) == "https://api.github.com" \
+        else ("GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN")
+    for name in names:
+        token = clean_token(os.environ.get(name))
+        if token:
+            return token, name
+    try:
+        done = subprocess.run(["gh", "auth", "token", "--hostname", host], stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=15)
+    except (OSError, subprocess.TimeoutExpired):
+        done = None
+    token = clean_token(done.stdout.decode("utf-8", "replace")) if done and done.returncode == 0 else None
+    if token:
+        return token, "gh auth token"
+    raise Refusal("No token: set %s, or sign in with `gh auth login`." % " or ".join(names))
+
+
+CHECK_EXPLANATION = (
+    "Check runs can be created only by a GitHub App (https://docs.github.com/en/rest/checks/runs). "
+    "Personal access tokens, OAuth tokens and the `gh` CLI's token are refused by GitHub for this call, "
+    "so it was not attempted. Either set %s to a GitHub App installation token (it starts with ghs_), "
+    "or publish a commit status instead: `ct-github.py status --send`." % APP_TOKEN_ENV)
+
+
+def app_token():
+    token = clean_token(os.environ.get(APP_TOKEN_ENV))
+    if not token:
+        raise Refusal("%s is not set. %s" % (APP_TOKEN_ENV, CHECK_EXPLANATION))
+    if not token.startswith("ghs_"):
+        raise Refusal("%s does not hold a GitHub App installation token (those start with ghs_). %s"
+                      % (APP_TOKEN_ENV, CHECK_EXPLANATION))
+    return token
+
+
+# ---- the pull-request comment ------------------------------------------------------------------------
+
+def comment_requests(repo, pr, body, base, token, sha, project):
+    """Look up the pull request and our earlier comment; return the one write to make."""
+    _, pull = send(request("GET", "/repos/%s/pulls/%d" % (repo, pr)), base, token)
+    pr_head = ((pull or {}).get("head") or {}).get("sha")
+    if not isinstance(pr_head, str) or (pr_head != sha and tree_of(project, pr_head) != tree_of(project, sha)):
+        raise Refusal("Pull request #%d is at %s, not at the commit this verdict is for (%s); fetch it and "
+                      "run the check on that commit." % (pr, CS.clean(pr_head, 64)[:12], sha[:12]))
+    _, me = send(request("GET", "/user"), base, token)
+    login = (me or {}).get("login") if isinstance(me, dict) else None
+    if not isinstance(login, str):
+        raise Refusal("Cannot tell which account the token belongs to, so an earlier comment cannot be found safely.")
+    for page in range(1, MAX_COMMENT_PAGES + 1):
+        _, comments = send(request("GET", "/repos/%s/issues/%d/comments?per_page=100&page=%d" % (repo, pr, page)),
+                           base, token)
+        if not isinstance(comments, list):
+            break
+        for c in comments:
+            if (isinstance(c, dict) and isinstance(c.get("body"), str) and c["body"].startswith(MARKER)
+                    and ((c.get("user") or {}).get("login") == login) and isinstance(c.get("id"), int)):
+                return request("PATCH", "/repos/%s/issues/comments/%d" % (repo, c["id"]), {"body": body})
+        if len(comments) < 100:
+            break
+    return request("POST", "/repos/%s/issues/%d/comments" % (repo, pr), {"body": body})
+
+
+# ---- command line ------------------------------------------------------------------------------------------
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        sys.stderr.write("ct-github: %s\n" % message)
+        sys.exit(1)
+
+
+def parse(argv):
+    parser = Parser(description="Publish Clickthrough's verdict as a commit status, check run or PR comment.")
+    parser.add_argument("action", choices=("status", "check", "comment"))
+    parser.add_argument("--send", action="store_true", help="send the request (default: print it, send nothing)")
+    parser.add_argument("--project", default=".", help="project root (default: current directory)")
+    parser.add_argument("--input", metavar="FILE", help="ct-check.py --json output instead of running the checker")
+    parser.add_argument("--exit-code", type=int, help="the checker's exit status; required with --input")
+    parser.add_argument("--accept-agent-reported", action="store_true", help="passed on to the checker")
+    parser.add_argument("--repo", help="owner/name (default: from the origin remote)")
+    parser.add_argument("--sha", help="commit to post on (default: HEAD); its tree must equal HEAD's")
+    parser.add_argument("--host", default=os.environ.get("GH_HOST") or "github.com",
+                        help="GitHub Enterprise Server host name (default: $GH_HOST, else github.com)")
+    parser.add_argument("--context", default="clickthrough", help="status context / check name (default: clickthrough)")
+    parser.add_argument("--cannot-tell-state", choices=("failure", "pending", "error"), default="failure",
+                        help="status state for CANNOT TELL (default: failure; never success)")
+    parser.add_argument("--pr", type=int, help="pull request number (comment only)")
+    parser.add_argument("--allow-mismatch", action="store_true",
+                        help="post even when the verdict is not for this commit; the post says so and is never a pass")
+    args = parser.parse_args(argv)
+    if args.input and args.exit_code is None:
+        parser.error("--input needs --exit-code, the status ct-check.py exited with")
+    if args.exit_code is not None and not args.input:
+        parser.error("--exit-code goes with --input")
+    if args.action == "comment" and (args.pr is None or args.pr < 1):
+        parser.error("comment needs --pr N")
+    if args.action != "comment" and args.pr is not None:
+        parser.error("--pr goes with comment")
+    if not CONTEXT_RE.match(args.context):
+        parser.error("--context must be 1-100 letters, digits, spaces or ._/:()-")
+    if args.sha is not None and not SHA_RE.match(args.sha):
+        parser.error("--sha must be a full 40- or 64-character lowercase hexadecimal commit id")
+    return args
+
+
+def main(argv=None, _api_base=None):
+    """`_api_base` lets the tests point the send path at a local fake API; the command line
+    always uses HTTPS to the host from --host."""
+    args = parse(argv)
+    project = os.path.abspath(args.project)
+    out = sys.stdout
+    try:
+        base = _api_base or api_base(args.host)
+        repo = valid_repo(args.repo) if args.repo else repo_from_remote(project, args.host)
+        sha = args.sha or head_sha(project)
+        before = identity(project)["product_sha256"]
+        if args.input:
+            result = CS.load_file(args.input, args.exit_code)
+        else:
+            result = CS.run_checker(project, args.accept_agent_reported)
+        after = identity(project)["product_sha256"]
+        mismatch = mismatches(project, sha, before, after)
+        sys.stderr.write("Clickthrough: %s\n" % result["kind"])
+        if mismatch and not args.allow_mismatch:
+            raise Refusal("Not posting: the verdict is not for commit %s: %s. Commit or discard the changes and "
+                          "run again, or pass --allow-mismatch to post a non-passing status that says so."
+                          % (sha[:12], "; ".join(mismatch)))
+        text = report_markdown(result, sha, mismatch)
+
+        if args.action == "status":
+            req = status_request(repo, sha, args.context, status_state(result, mismatch, args.cannot_tell_state),
+                                 description(result, mismatch))
+        elif args.action == "check":
+            req = check_request(repo, sha, args.context, result, mismatch, text)
+        else:
+            req = None
+
+        if not args.send:
+            out.write("DRY RUN: nothing was sent. Add --send to send.\n\n")
+            if args.action == "comment":
+                body = {"body": comment_body(text)}
+                out.write("The pull request's head must be %s, checked with GET %s/repos/%s/pulls/%d.\n"
+                          "Then, if this account already has a comment starting with %s on it:\n\n"
+                          % (sha, base, repo, args.pr, MARKER))
+                out.write(show(request("PATCH", "/repos/%s/issues/comments/{comment_id}" % repo, body), base))
+                out.write("\n\nOtherwise:\n\n")
+                out.write(show(request("POST", "/repos/%s/issues/%d/comments" % (repo, args.pr), body), base) + "\n")
+            else:
+                out.write(show(req, base) + "\n")
+            if args.action == "check":
+                try:
+                    app_token()
+                except Refusal as exc:
+                    out.write("\nWith --send this would not be attempted: %s\n" % exc)
+            return 0
+
+        if args.action == "check":
+            token, source = app_token(), APP_TOKEN_ENV
+        else:
+            token, source = user_token(args.host)
+        if args.action == "comment":
+            req = comment_requests(repo, args.pr, comment_body(text), base, token, sha, project)
+        code, answer = send(req, base, token)
+        link = (answer or {}).get("html_url") or (answer or {}).get("url") if isinstance(answer, dict) else None
+        out.write("Sent %s %s (HTTP %s, token from %s).%s\n"
+                  % (req["method"], req["path"].split("?")[0], code, source,
+                     (" " + CS.clean(link, 300)) if isinstance(link, str) else ""))
+        return 0
+    except Refusal as exc:
+        sys.stderr.write("ct-github: %s\n" % exc)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
