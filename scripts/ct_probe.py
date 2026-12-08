@@ -172,8 +172,19 @@ def target_place(target, run):
     URL at all is a local process (a CLI, a job): file and command probes may run,
     http probes have nothing to reach."""
     value = target.get('url') or run.get('base_url')
-    if not isinstance(value, str) or not value.startswith(('http://', 'https://')):
+    if not isinstance(value, str):
         return None, None
+    # Read the URL as the runner does: $NAME expanded (the test is told the expanded one), the scheme
+    # case-insensitive, space ignored, //host a web URL. A name that stays unexpanded is not this machine.
+    value = os.path.expandvars(value).strip()
+    if re.search(r'\$\{?[A-Za-z_]', value):
+        return None, f'base URL {value} names a variable that is not set'
+    if value.startswith('//'):
+        value = 'http:' + value
+    scheme = value.split(':', 1)[0].lower() if ':' in value else ''
+    if scheme not in ('http', 'https'):
+        return None, None
+    value = scheme + value[len(scheme):]
     try:
         url, _ = _ct_env().loopback_url(value, 'the target base URL')
     except ValueError:

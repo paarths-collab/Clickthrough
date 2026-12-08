@@ -395,7 +395,7 @@ def main():
     target = next(t for t in registry.get('targets') or [] if isinstance(t, dict) and t.get('name') == args.target)
     declared_url, base_url = target_url(registry, target)
     if declared_url and base_url is None:
-        raise ValueError(f'target {args.target} has url {declared_url!r}, but a variable it names is not set; set it '
+        raise ValueError(f'target {args.target} has url {declared_url!r}, but a variable it names is not set or is empty; set it '
                          'before running, so the test is told where it runs (CT_BASE_URL)')
     other = other_test_file(root, registry, flow, command)
     if other:
@@ -585,8 +585,14 @@ def other_test_file(root, registry, flow, command):
     return None
 
 
-# An absolute path that does not continue a word or URL: /first/more..., up to whitespace or a quote.
-ABSOLUTE_PATH = re.compile(r'''(?<![\w.:/~-])/([^\s/'"`<>()\[\],;]+)/[^\s'"`<>()\[\],;]*''')
+# An absolute path that does not continue a word or URL host (it may follow a colon, as in `log:/srv/x`):
+# /first/more..., up to a quote or bracket, and on across up to three spaced words while a later word goes on
+# with a / (a folder name with spaces, /Volumes/Backup Disk/proj/x). A URL (with ://) is never swallowed.
+_PATH_CHARS = r'''[^\s'"`<>()\[\],;]'''
+_PATH_WORD = r'''[^\s/:'"`<>()\[\],;]+'''
+ABSOLUTE_PATH = re.compile(rf'''(?<![\w.~/-])/([^\s/'"`<>()\[\],;:]+)/{_PATH_CHARS}*(?:(?:\s+{_PATH_WORD}){{1,3}}/{_PATH_CHARS}*)*''')
+# A file URL always names a path on some machine.
+FILE_URL = re.compile(r'''(?i)\bfile:/{1,3}[^\s'"`<>()\[\],;]*''')
 # Top folders of machine paths on Linux, macOS and CI runners, scrubbed even when they do not exist here
 # (a container's paths). URL paths rarely start with one of these.
 MACHINE_ROOTS = {'Users', 'home', 'tmp', 'private', 'var', 'opt', 'srv', 'mnt', 'root', 'usr', 'etc', 'Volumes',
@@ -618,7 +624,11 @@ def export_browser_run(root, args):
     places = sorted({(str(p), label) for base, label in ((root, '<project>'), (Path.home(), '<home>'))
                      for p in (base, base.resolve(), Path(os.path.abspath(base)))}, key=lambda item: len(item[0]), reverse=True)
 
-    def clean(value):
+    root_entries = set(os.listdir('/')) if os.path.isdir('/') else set()
+
+    def clean(value, paths=True):
+        """Shareable text. paths=False is for a configured step, whose /route is a page of the product
+        (/home/dashboard, /users/42), not a file: captures, the project and home are still replaced."""
         text = ' '.join(str(value).split())
         for name in captures:
             text = text.replace(name, '<private capture>').replace(Path(name).name, '<private capture>')
@@ -626,10 +636,13 @@ def export_browser_run(root, args):
             text = text.replace(place, label)
             if place.startswith('/private/'):
                 text = text.replace(place[len('/private'):], label)
-        # Any other absolute path (a temporary --output folder, a CI or container work folder): one whose first
-        # folder is a usual machine root or exists at this file system's root, so a URL path such as /login is kept.
-        text = ABSOLUTE_PATH.sub(lambda m: '<local path>' if m.group(1) in MACHINE_ROOTS or os.path.isdir('/' + m.group(1))
-                                 else m.group(0), text)
+        text = FILE_URL.sub('<local path>', text)
+        if paths:
+            # Any other absolute path (a temporary --output folder, a CI or container work folder): one whose first
+            # folder is a usual machine root or is named exactly so at this file system's root (a case-insensitive
+            # disk would also match /users), so a URL path such as /login is kept.
+            text = ABSOLUTE_PATH.sub(lambda m: '<local path>' if m.group(1) in MACHINE_ROOTS or m.group(1) in root_entries
+                                     else m.group(0), text)
         return redact(text, keys, args.redact_pattern)
 
     def masked(step):
@@ -670,7 +683,7 @@ def export_browser_run(root, args):
             entry = log[number - 1] if log and isinstance(log[number - 1], dict) else {}
             who = f'[{clean(entry["actor"])}] ' if entry.get('actor') else ''
             tail = (f' ({clean(entry["status"])})' if entry.get('status') else '') + (f' **{clean(entry["flag"])}**' if entry.get('flag') else '')
-            lines.append(f'{number}. {who}{clean(describe_step(step))}{tail}')
+            lines.append(f'{number}. {who}{clean(describe_step(step), paths=False)}{tail}')
         checks = [a for a in flow.get('accessibility') or [] if isinstance(a, dict)]
         if checks:
             lines += ['', 'Accessibility (axe-core covers only part of accessibility):']

@@ -165,6 +165,36 @@ class BrowserRunExportTest(unittest.TestCase):
             for kept in ('h1 not found', 'Open /login', 'http://127.0.0.1:4318/login', '<local path>'):
                 self.assertIn(kept, text)
 
+    def test_paths_after_a_colon_in_a_file_url_or_with_spaces_are_not_shared(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data = summary(tmp)
+            data['flows'][0]['error'] = ('page.goto: net::ERR_FILE_NOT_FOUND at file:///opt/acme-internal/site/index.html; '
+                                         'log written to:/srv/ci-agent-7/build/log.txt; trace in /Volumes/Jane Doe Backup/proj/'
+                                         'run.log; retry at http://127.0.0.1:4318/login')
+            folder = self.project(tmp, data)
+            out = export(tmp, '--from-browser-run', folder, '--out', 'a.md')
+            self.assertEqual(out.returncode, 0, out.stderr)
+            text = (Path(tmp) / 'a.md').read_text()
+            for private in ('acme-internal', 'ci-agent-7', '/srv', 'Jane', 'Doe', 'Backup', 'run.log'):
+                self.assertNotIn(private, text)
+            for kept in ('net::ERR_FILE_NOT_FOUND', 'log written to:', 'http://127.0.0.1:4318/login'):
+                self.assertIn(kept, text)
+
+    def test_the_routes_a_journey_opened_are_kept(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data = summary(tmp)
+            data['flows'] = [{'id': 'F001', 'title': 't', 'status': 'pass',
+                              'steps': [{'action': 'goto', 'path': '/home/dashboard'},
+                                        {'action': 'goto', 'path': '/users/42/orders'},
+                                        {'action': 'goto', 'path': '/private/messages/1'}]}]
+            folder = self.project(tmp, data)
+            out = export(tmp, '--from-browser-run', folder, '--out', 'a.md')
+            self.assertEqual(out.returncode, 0, out.stderr)
+            text = (Path(tmp) / 'a.md').read_text()
+            for kept in ('/home/dashboard', '/users/42/orders', '/private/messages/1'):
+                self.assertIn(kept, text)
+            self.assertNotIn('<local path>', text)
+
     def test_plain_json_export_is_unchanged(self):
         with tempfile.TemporaryDirectory() as tmp:
             original = {'password': 'fake-password', 'note': 'kept', 'list': [{'api_key': 'fake-key'}]}

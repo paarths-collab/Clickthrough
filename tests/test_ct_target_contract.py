@@ -96,6 +96,25 @@ class TargetContractTest(unittest.TestCase):
                 self.assert_refused(self.run_flow(), 'app.example.com', 'not this machine')
                 self.assert_refused(self.record_flow(), 'not this machine')
 
+    def test_local_means_this_machine_however_the_url_is_written(self):
+        # A client reads the scheme case-insensitively, ignores surrounding space and takes //host as a host.
+        for url in ('HTTPS://app.example.com', 'Http://app.example.com:8080/', ' https://app.example.com',
+                    '//app.example.com'):
+            with self.subTest(url=url):
+                self.project([self.local(url=url)])
+                self.assert_refused(self.run_flow(), 'app.example.com', 'not this machine')
+                with self.assertRaisesRegex(ValueError, 'not this machine'):
+                    run_guard(self.root, read_registry(self.root), 'F1', 'local', 'R1')
+
+    def test_a_url_variable_that_is_set_but_empty_is_refused(self):
+        # What a missing CI secret expands to: there is no URL, so the test must not run against a default.
+        staging = {'name': 'staging', 'url': '$CT_FIXTURE_STAGING_URL', 'data': 'writable-test', 'confirmed_by': 'fixture'}
+        self.project([self.local(), staging])
+        self.assert_refused(self.run_flow('staging', env={'CT_FIXTURE_STAGING_URL': '',
+                                                          'CT_BASE_URL': 'https://staging.example.test'}), 'empty')
+        self.project([self.local(url='${CT_FIXTURE_LOCAL_URL}')])
+        self.assert_refused(self.run_flow(env={'CT_FIXTURE_LOCAL_URL': ' '}), 'empty')
+
     def test_the_test_is_told_the_target_and_its_declared_url_not_the_shells(self):
         self.project([self.local(url='$CT_FIXTURE_LOCAL_URL')])
         # An unset variable leaves nothing to check or to tell the test: refused.

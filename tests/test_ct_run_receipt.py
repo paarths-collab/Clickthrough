@@ -236,6 +236,27 @@ class AgentConfigurationTest(unittest.TestCase):
                 self.assertEqual(code, 1, data)
                 self.assertTrue(any('stale' in e for e in data['errors']), data['errors'])
 
+    def test_the_mcp_json_of_a_nested_repository_is_product(self):
+        # Only the project's own root file is configuration: a nested repository or submodule's is its code.
+        import subprocess
+        from ct_core import identity
+        env = {**os.environ, 'GIT_AUTHOR_NAME': 't', 'GIT_AUTHOR_EMAIL': 't@example.test',
+               'GIT_COMMITTER_NAME': 't', 'GIT_COMMITTER_EMAIL': 't@example.test'}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            nested = root / 'services/api'
+            nested.mkdir(parents=True)
+            (root / 'app.txt').write_text('product\n')
+            (nested / 'server.py').write_text('print(1)\n')
+            (nested / '.mcp.json').write_text('{}\n')
+            for where in (nested, root):
+                subprocess.run(['git', 'init', '-q'], cwd=where, check=True, env=env)
+            subprocess.run(['git', 'add', '-A'], cwd=nested, check=True, env=env)
+            subprocess.run(['git', '-c', 'commit.gpgsign=false', 'commit', '-qm', 'x'], cwd=nested, check=True, env=env)
+            before = identity(root)['product_sha256']
+            (nested / '.mcp.json').write_text('{"mcpServers": {}}\n')
+            self.assertNotEqual(identity(root)['product_sha256'], before)
+
 
 class CommandNamesTestFileTest(unittest.TestCase):
     def test_forms_that_name_the_test_file(self):

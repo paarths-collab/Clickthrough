@@ -109,7 +109,9 @@ The test is told where it runs: `ct.py run` sets `CT_TARGET` to `--target`
 and `CT_BASE_URL` to the target's `url` (else `run.base_url` for `local`),
 with `$NAME` expanded from the environment, replacing any inherited values;
 with no URL declared, an inherited `CT_BASE_URL` is removed. A URL that names
-an unset variable is refused. The receipt records the URL as declared
+an unset variable, or expands to nothing, is refused. Outcome probes read the
+same expanded URL. A `local` URL must be on this machine however it is
+written (`HTTPS://`, leading space, `//host`). The receipt records the URL as declared
 (unexpanded) in `environment.base_url`. For a staging or production run,
 `run` and `record` accept `--deployed-revision REV`, the revision the
 deployed target is said to run; it is recorded as
@@ -182,8 +184,8 @@ or altered artifacts invalidate the receipt. The Git revision is recorded for
 reference; committing unchanged files does not invalidate a receipt. In a Git
 repository every tracked or un-ignored file outside the audit folders is product
 content, except `.mcp.json` at the project root (agent configuration written
-when an MCP server is registered for the project; one deeper in the tree
-counts). Git-ignored runtime data is not part of the product fingerprint;
+when an MCP server is registered for the project; one deeper in the tree,
+including at the root of a nested repository or submodule, counts). Git-ignored runtime data is not part of the product fingerprint;
 describe the dataset, services and stubs in the environment. A run that times
 out, crashes or writes no valid assertions is recorded as a failure, and with
 `--update` it replaces any earlier pass.
@@ -447,9 +449,11 @@ note that only configured checks ran, and for each journey its status, error,
 warnings, steps and accessibility counts, plus the comparison when there is
 one. Captures are counted as withheld and never named or linked. Text typed
 into the page is shown as `<entered text>`, the project and home folders as
-`<project>` and `<home>`, any other absolute path (one starting with a folder
-that exists at this machine's root, or with a usual one such as `/tmp`,
-`/var` or `/work`) as `<local path>`, and credential patterns are masked as in any export. Review the derivative for personal data
+`<project>` and `<home>`, a `file:` URL and any other absolute path in error
+and warning text (one starting with a folder named exactly so at this machine's
+root, or with a usual one such as `/tmp`, `/var` or `/work`, also after a colon
+and across spaces in a folder name) as `<local path>`; the routes a journey's
+steps open, such as `/home/dashboard`, are kept, and credential patterns are masked as in any export. Review the derivative for personal data
 and unknown secrets before sharing. No pattern-based scanner can guarantee all
 sensitive content is removed. Never commit raw traces or session logs.
 

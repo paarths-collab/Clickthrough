@@ -76,7 +76,7 @@ def directory_value(path, name, git):
     """Value for a listed path that is a directory: a submodule or a nested repository."""
     top = subprocess.run(['git', '-C', str(path), 'rev-parse', '--show-toplevel'], capture_output=True)
     if top.returncode == 0 and Path(os.fsdecode(top.stdout).strip()).resolve() == path.resolve():
-        nested = identity(path)
+        nested = identity(path, project_root=False)
         return 'repo:' + nested['commit'] + ':' + nested['product_sha256']
     linked = git('ls-files', '-s', '-z', '--', name).stdout.decode(errors='replace')
     for entry in linked.split('\0'):
@@ -93,9 +93,10 @@ def directory_value(path, name, git):
     return 'dir:' + h.hexdigest()
 
 
-def product_files(root):
+def product_files(root, project_root=True):
     """Project-relative paths of the files the product fingerprint covers, sorted: what Git tracks or
-    does not ignore (a plain walk outside Git), without the audit's own folders."""
+    does not ignore (a plain walk outside Git), without the audit's own folders. OWN_ROOT_FILES are left
+    out only at the project root, not at the root of a nested repository or submodule."""
     root = Path(root).resolve()
     result = subprocess.run(['git', '-C', str(root), 'ls-files', '-z', '--cached', '--others', '--exclude-standard'],
                             capture_output=True)
@@ -108,16 +109,18 @@ def product_files(root):
         for directory, dirs, files in os.walk(root):
             dirs[:] = [d for d in dirs if d not in IGNORED]
             names.update(str((Path(directory) / f).relative_to(root)) for f in files)
-    return [name for name in sorted(names) if not set(Path(name).parts) & skipped and name not in OWN_ROOT_FILES]
+    own_files = OWN_ROOT_FILES if project_root else set()
+    return [name for name in sorted(names) if not set(Path(name).parts) & skipped and name not in own_files]
 
 
-def identity(root):
-    """Hash product files separately from audit artifacts; never expose contents."""
+def identity(root, project_root=True):
+    """Hash product files separately from audit artifacts; never expose contents. project_root is False
+    for a nested repository, which is hashed as part of the product around it."""
     root = Path(root).resolve()
     def git(*args):
         return subprocess.run(['git', '-C', str(root), *args], capture_output=True)
     h = hashlib.sha256()
-    for name in product_files(root):
+    for name in product_files(root, project_root):
         path = root / name
         if path.is_dir() and not path.is_symlink():
             value = directory_value(path, name, git)
@@ -276,14 +279,30 @@ def target_url(registry, target):
     """(declared, expanded) base URL of a target: its `url`, else `run.base_url` for the target named local.
 
     declared is the value as written (None when there is none); expanded replaces $NAME and ${NAME} from the
-    environment, and is None when a variable it names is not set."""
+    environment, and is None when a variable it names is not set or the result is empty."""
     declared = target.get('url') if isinstance(target, dict) else None
     if not declared and isinstance(target, dict) and target.get('name') == 'local':
         declared = (registry.get('run') or {}).get('base_url')
     if not isinstance(declared, str) or not declared:
         return None, None
-    expanded = os.path.expandvars(declared)
-    return declared, (None if re.search(r'\$\{?[A-Za-z_]', expanded) else expanded)
+    expanded = os.path.expandvars(declared).strip()
+    # A variable that is set but empty (a missing CI secret) is as good as unset: there is no URL to run against.
+    return declared, (None if not expanded or re.search(r'\$\{?[A-Za-z_]', expanded) else expanded)
+
+
+def web_url_host(url):
+    """(is a web URL, lower-case host or None) of a base URL as a client would read it: the scheme is
+    case-insensitive, surrounding space is ignored, and a scheme-less //host is a web URL too."""
+    from urllib.parse import urlparse
+    text = url.strip() if isinstance(url, str) else ''
+    if text.startswith('//'):
+        text = 'http:' + text
+    try:
+        parsed = urlparse(text)
+        host = parsed.hostname
+    except ValueError:
+        return text.lower().startswith(('http:', 'https:')), None
+    return parsed.scheme.lower() in ('http', 'https'), host
 
 
 def run_guard(root, registry, flow_id, target_name, run_id):
@@ -309,14 +328,10 @@ def run_guard(root, registry, flow_id, target_name, run_id):
     if target_name == 'local':
         declared_url, url = target_url(registry, target)
         if declared_url and url is None:
-            raise ValueError(f'target local has url {declared_url!r}, but a variable it names is not set; '
+            raise ValueError(f'target local has url {declared_url!r}, but a variable it names is not set or is empty; '
                              'set it, so the URL can be checked to be on this machine')
-        if url and url.startswith(('http://', 'https://')):
-            from urllib.parse import urlparse
-            try:
-                host = urlparse(url).hostname
-            except ValueError:
-                host = None
+        is_web, host = web_url_host(url)
+        if url and is_web:
             if host not in LOOPBACK_HOSTS:
                 raise ValueError(f'target local has base URL host {host or url}, which is not this machine '
                                  f'({", ".join(LOOPBACK_HOSTS)}); local means this machine: give it a loopback URL, '
