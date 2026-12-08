@@ -346,7 +346,8 @@ class ProbeRunTest(unittest.TestCase):
         self.assertEqual(ct_probe.target_place({'name': 'local'}, {'base_url': self.base})[1], None)
 
     def test_a_url_a_browser_reads_as_another_host_is_not_this_machine(self):
-        for url in ('https://prod.example.com\\@127.0.0.1:8443/', 'http://prod.example.com\\@localhost'):
+        for url in ('https://prod.example.com\\@127.0.0.1:8443/', 'http://prod.example.com\\@localhost',
+                    '\x01https://prod.example.com', 'ht\ttps://prod.example.com', 'https\n://prod.example.com'):
             with self.subTest(url=url):
                 base, why = ct_probe.target_place({'name': 'staging', 'url': url}, {})
                 self.assertIsNone(base)

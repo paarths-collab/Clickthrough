@@ -2262,6 +2262,8 @@ class GateAndHistoryAgreeTest(unittest.TestCase):
         self.assertEqual((gate, verdict), (2, "NOT READY (a bug marked fixed has come back: B001)"))
         self.assertEqual(code, 3, out)
         self.assertIn("--fail-on regressed: B001", out)
+        # The first line says what the gate says; the receipts' own reading follows as such.
+        self.assertTrue(out.startswith("B001: came back (readiness gate); the receipts alone read: "), out)
 
     def test_a_changed_test_the_gate_blocks_is_test_changed_in_both(self):
         def weaken_helper(root):
@@ -2275,6 +2277,9 @@ class GateAndHistoryAgreeTest(unittest.TestCase):
                 self.assertEqual((gate, verdict), (2, REGRESSION_BLOCK))
                 self.assertEqual(code, 3, out)
                 self.assertIn("--fail-on test_changed: B001", out)
+                self.assertTrue(out.startswith("B001: regression test changed and not approved by a person (readiness "
+                                               "gate); the receipts alone read: "), out)
+                self.assertNotIn("regression test unchanged since the proving run", out)
 
     def test_an_approved_test_change_is_not_test_changed_in_either(self):
         gate, verdict, code, out = self.history(failed_before_fix, later_run(content="assert total == 90\n"),
@@ -2408,3 +2413,82 @@ class WrongTypeTest(unittest.TestCase):
         code, out = self.run_check(BASE, inventory=[{"kind": ["cli"], "what": "x", "where": "app.py:1"}],
                                    extra_args=("--require-ready",))
         self.assert_clean(code, out, "an item's kind is not text")
+
+
+    def test_a_listed_or_mapping_id_of_a_fixed_high_bug(self):
+        for ident in (["B"], {"a": 1}):
+            for args in (("--require-ready",), ("--json", "--require-ready")):
+                with self.subTest(ident=ident, args=args):
+                    code, out = self.run_check(proven_registry(), bugs=[fixed_bug(id=ident)], mutate=failed_before_fix,
+                                               files=("README.md", TEST), extra_args=args)
+                    self.assertNotIn("Traceback", out)
+                    self.assertEqual(code, 1, out)
+                    if "--json" in args:
+                        data = json.loads(out[out.index("{"):])
+                        self.assertIn("bug ids must be unique strings", data["errors"])
+                    else:
+                        self.assert_clean(code, out, "bug ids must be unique strings")
+
+
+class ProofInACloneTest(unittest.TestCase):
+    """.clickthrough/proof/ is not committed: in a clone, the ledger's record of the failing run stands in."""
+    run_check, verdict = CheckTest.run_check, CheckTest.verdict
+    PROOF = ".clickthrough/proof/B001/F1.txt"
+
+    def check(self, *hooks):
+        return self.run_check(proven_registry(), bugs=[fixed_bug(proof=[self.PROOF])],
+                              mutate=both(failed_before_fix, *hooks), files=("README.md", TEST),
+                              extra_args=("--require-ready",))
+
+    def test_without_the_ledger_the_error_names_what_to_commit(self):
+        code, out = self.check()
+        self.assertEqual(code, 1, out)
+        self.assertIn("has no proof file", out)
+        self.assertIn("ct-history.py snapshot and commit .clickthrough/history.jsonl", out)
+
+    def test_the_ledger_record_of_the_failure_stands_in_for_the_proof(self):
+        code, out = self.check(snapshot)
+        self.assertEqual((code, self.verdict(out)), (0, "READY"), out)
+        self.assertIn(f"its proof files are not in this checkout ({self.PROOF})", out)
+
+
+class ApproveSeveralTestsTest(unittest.TestCase):
+    """One person approves a shared change in one command: several flow ids, or every changed test."""
+    run_check, verdict = CheckTest.run_check, CheckTest.verdict
+
+    def approve(self, *args, seen):
+        def mutate(root):
+            out = subprocess.run([sys.executable, APPROVE, "test", *args, "--by", "Dana Lee", "--on", "2026-01-03"],
+                                 cwd=root, capture_output=True, text=True)
+            seen.update(code=out.returncode, out=out.stdout + out.stderr,
+                        tests=(yaml.safe_load((root / CT.APPROVALS).read_text()) or {}).get("tests"))
+        return mutate
+
+    def check(self, *hooks):
+        return self.run_check(proven_registry(), bugs=[fixed_bug()], files=("README.md", TEST),
+                              mutate=both(failed_before_fix, later_run(content="assert total == 90  # rewritten\n"), *hooks),
+                              extra_args=("--require-ready",))
+
+    def test_all_changed_approves_every_changed_test_and_names_it(self):
+        seen = {}
+        code, out = self.check(self.approve("--all-changed", seen=seen))
+        self.assertEqual(seen["code"], 0, seen["out"])
+        self.assertIn(f"test of F1 approved by Dana Lee on 2026-01-03: {TEST}", seen["out"])
+        self.assertEqual((code, self.verdict(out)), (0, "READY"), out)
+
+    def test_several_ids_are_approved_together_or_not_at_all(self):
+        seen = {}
+        code, out = self.check(self.approve("F1", "F9", seen=seen))
+        self.assertEqual(seen["code"], 1, seen["out"])
+        self.assertIn("flow F9 is not in flows.yaml", seen["out"])
+        self.assertFalse(seen["tests"])
+        self.assertEqual(code, 2, out)
+        seen = {}
+        code, out = self.check(self.approve("F1", "F1", seen=seen))
+        self.assertEqual((seen["code"], list(seen["tests"])), (0, ["F1"]), seen["out"])
+        self.assertEqual((code, self.verdict(out)), (0, "READY"), out)
+
+    def test_ids_and_all_changed_are_not_given_together(self):
+        seen = {}
+        self.check(self.approve("F1", "--all-changed", seen=seen))
+        self.assertEqual(seen["code"], 2, seen["out"])

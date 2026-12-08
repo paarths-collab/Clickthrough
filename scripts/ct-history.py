@@ -25,7 +25,8 @@ import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from ct_core import (AGENT_REPORTED, ARTIFACT_TYPES, EXECUTED, assertion_problem, capture_problem,  # noqa: E402
-                     digest, identity, local_file, not_checked_reasons, support_digest)
+                     content_digest, content_digests, digest, identity, local_file, not_checked_reasons, support_digest_at,
+                     support_digests, support_files)
 
 LEDGER = '.clickthrough/history.jsonl'
 STABLE_MIN = 3  # consecutive executed receipts of one outcome before a flow reads as stable
@@ -343,6 +344,11 @@ def group_key(fact):
     return (fact['product_sha256'], fact['test_sha256'], fact['evidence_source'])
 
 
+def same_helpers(a, b):
+    """Whether two facts ran with the same shared test helpers; unknown on either side counts as the same."""
+    return a.get(SUPPORT_FIELD) is None or b.get(SUPPORT_FIELD) is None or a[SUPPORT_FIELD] == b[SUPPORT_FIELD]
+
+
 def describe(fact):
     return {k: fact.get(k) for k in ('run_id', 'attempt', 'recorded_at', 'status', 'product_sha256',
                                      'test_sha256', 'evidence_source', 'source')}
@@ -356,6 +362,7 @@ def analyse_flow(flow_id, facts):
             continue
         changed = [name for name, same in (('product', a['product_sha256'] == b['product_sha256']),
                                            ('test', a['test_sha256'] == b['test_sha256']),
+                                           ('helpers', same_helpers(a, b)),
                                            ('evidence_source', a['evidence_source'] == b['evidence_source'])) if not same]
         transitions.append({'kind': f"{a['status']}_to_{b['status']}", 'from': describe(a), 'to': describe(b),
                             'same_product_and_test': not changed,
@@ -365,7 +372,8 @@ def analyse_flow(flow_id, facts):
         groups.setdefault(group_key(fact), []).append(fact)
     mixed = [{'product_sha256': k[0], 'test_sha256': k[1], 'evidence_source': k[2],
               'passes': sum(f['status'] == 'pass' for f in g), 'fails': sum(f['status'] == 'fail' for f in g)}
-             for k, g in groups.items() if len({f['status'] for f in g}) == 2]
+             for k, g in groups.items()
+             if any(same_helpers(p, x) for p in g if p['status'] == 'pass' for x in g if x['status'] == 'fail')]
     passes = sum(f['status'] == 'pass' for f in seq)
     result = {'flow_id': flow_id, 'receipts': [describe(f) for f in seq], 'valid_receipts': len(seq),
               'passes': passes, 'fails': len(seq) - passes, 'transitions': transitions,
@@ -531,11 +539,13 @@ def regression_test(root, registry_test_file, proving):
         result['proving_test_sha256'] = proving.get('test_sha256')
     try:
         # An emptied test file is still a file (nonempty=False): it reports as changed, not missing.
-        result['current_test_sha256'] = digest(local_file(root, registry_test_file, nonempty=False))
+        path = local_file(root, registry_test_file, nonempty=False)
     except (OSError, ValueError):
         result['status'] = 'missing'
         return result
     old_file, old_hash = result['proving_test_file'], result['proving_test_sha256']
+    # Line endings normalised; a hash recorded byte for byte (before that) still matches.
+    result['current_test_sha256'] = old_hash if old_hash and old_hash in content_digests(path) else content_digest(path)
     if not old_hash:
         return result  # nothing recorded the proving test's hash: agent-reported, or no passing run to compare
     if old_file and os.path.normpath(old_file) != os.path.normpath(registry_test_file):
@@ -592,6 +602,9 @@ def bugs_report(root):
             + [c['flow'] for c in mine if not c['approved_by']]))
         for fid, r in entry['flows'].items():
             r['gate_regression_test'] = next((c for c in mine if c['flow'] == fid), None)
+        # What the readiness gate concludes for this bug, which outranks `verdict` (receipts alone).
+        entry['gate_verdict'] = ('came_back' if entry['came_back'] else
+                                 'test_changed' if entry['regression_test_changed'] else 'clear')
     return {'bugs': out, 'gate': gate, 'not_assessable': skipped, 'unattributed_invalid_receipts': [i for i in invalid if not i['flow_id']],
             'invalid_receipts': len(invalid), 'ledger_problems': ledger_problems, 'ledger_conflicts': conflicts}
 
@@ -759,8 +772,16 @@ def regression_changes(root, facts, flows, approvals, support, bugs=()):
     content, and the shared helpers the same where a fact recorded them, as in all of them; otherwise a person
     must have approved the current content (ct-approve.py test). Returns entries
     {bug, flow, test_file, proving_test_file, run, status, approved_by, approved_on, restorable, versions_in}.
-    The flows of a bug marked fixed are covered too, failure on record or not."""
+    The flows of a bug marked fixed are covered too, failure on record or not.
+
+    support is support_digests() (or one hash). Test and helper hashes are line endings normalised; one recorded
+    byte for byte (before that) still matches. A fact recorded before receipts kept the helper hash is compared
+    with the helpers Git holds at its commit; when Git cannot show them, the helpers count as changed if there
+    are any, so a person approves them once (ct-approve.py test)."""
     pins = approvals.get('tests') if isinstance(approvals.get('tests'), dict) else {}
+    supports = {support} if isinstance(support, str) else set(support)
+    at_commit = {}
+    registry = {'flows': flows}
     out = []
     for flow in flows:
         fid, test_file = flow.get('id'), flow.get('test_file')
@@ -772,12 +793,25 @@ def regression_changes(root, facts, flows, approvals, support, bugs=()):
         if not any(f['status'] == 'fail' for f in seq) and not any(fid in b['flows'] for b in fixed_bug_entries(bugs)):
             continue
         try:
-            current = digest(local_file(root, test_file, nonempty=False))
+            currents = content_digests(local_file(root, test_file, nonempty=False))
         except (OSError, ValueError):
             continue  # a missing test file is reported where the registry is checked
         moved = [f for f in seq if f.get('test_file') and os.path.normpath(f['test_file']) != os.path.normpath(test_file)]
-        edited = [f for f in seq if SHA256.fullmatch(str(f.get('test_sha256') or '')) and f['test_sha256'] != current]
-        helpers = [f for f in seq if SHA256.fullmatch(str(f.get(SUPPORT_FIELD) or '')) and f[SUPPORT_FIELD] != support]
+        edited = [f for f in seq if SHA256.fullmatch(str(f.get('test_sha256') or '')) and f['test_sha256'] not in currents]
+        helpers = [f for f in seq if SHA256.fullmatch(str(f.get(SUPPORT_FIELD) or '')) and f[SUPPORT_FIELD] not in supports]
+        if not helpers:
+            # Recorded before receipts kept the helper hash: compare with what Git holds at that commit.
+            for f in seq:
+                if SHA256.fullmatch(str(f.get(SUPPORT_FIELD) or '')):
+                    continue
+                commit = f.get('commit')
+                if commit not in at_commit:
+                    at_commit[commit] = support_digest_at(root, registry, commit)
+                if at_commit[commit] is None:
+                    if support_files(root, registry):
+                        helpers.append(f)
+                elif at_commit[commit] not in supports:
+                    helpers.append(f)
         status, group = next(((name, g) for name, g in (('moved', moved), ('changed', edited), ('helpers_changed', helpers)) if g),
                              (None, None))
         if status is None:
@@ -785,8 +819,8 @@ def regression_changes(root, facts, flows, approvals, support, bugs=()):
         base = next((f for f in reversed(group) if f['status'] == 'pass'), group[0])
         pin = pins.get(fid)
         approved = bool(isinstance(pin, dict) and isinstance(pin.get('approved_by'), str) and pin['approved_by'].strip()
-                        and pin.get('test_file') == test_file and pin.get('test_sha256') == current
-                        and (not helpers or pin.get(SUPPORT_FIELD) == support))
+                        and pin.get('test_file') == test_file and pin.get('test_sha256') in currents
+                        and (not helpers or pin.get(SUPPORT_FIELD) in supports))
         versions = {}
         for f in seq:
             if SHA256.fullmatch(str(f.get('test_sha256') or '')):
@@ -817,8 +851,10 @@ def regression_note(entry):
     if entry['approved_by']:
         return (f"{lead}; {entry['approved_by']} approved this test content on {entry['approved_on']}. The gate "
                 "cannot judge whether the new assertions are sound")
+    every = (" or, for a helper change that touches several flows, ct-approve.py test --all-changed --by WHO"
+             if entry['status'] == 'helpers_changed' else "")
     return (f"{lead}. The gate cannot judge whether the new assertions are sound: have a person review the change "
-            f"and approve it (ct-approve.py test {fid} --by WHO)"
+            f"and approve it (ct-approve.py test {fid} --by WHO{every})"
             + (f", or restore the test that ran in run {run}" if entry['restorable'] else
                "; restoring an older version does not clear it, because runs on record passed or failed with different "
                "versions (last in " + ('runs ' if len(entry['versions_in']) > 1 else 'run ')
@@ -833,7 +869,7 @@ def gate_findings(root, bugs, flows_data):
     flows = flows_data.get('flows') if isinstance(flows_data, dict) and isinstance(flows_data.get('flows'), list) else []
     flows = [f for f in flows if isinstance(f, dict)]
     back, way_out, again = came_back(facts, bugs, identity(root)['product_sha256'], excused_receipts(approvals))
-    changes = regression_changes(root, facts, flows, approvals, support_digest(root, flows_data), bugs)
+    changes = regression_changes(root, facts, flows, approvals, support_digests(root, flows_data), bugs)
     return {'came_back': back, 'way_out': way_out, 'fixed_again': sorted(again), 'regression_tests_changed': changes,
             'notes': [regression_note(c) for c in changes]}
 
@@ -879,14 +915,22 @@ def notes(report):
         print(f'ledger disagrees with the receipt on disk (the receipt is used): {key}')
 
 
+GATE_HEADLINE = {'came_back': 'came back (readiness gate)',
+                 'test_changed': 'regression test changed and not approved by a person (readiness gate)'}
+
+
 def print_bugs(report):
+    """Text output. Where the readiness gate has a finding for a bug, the headline says it first, and the
+    receipts' own reading follows as such, so the first line never says less than the exit code."""
     for bug in report['bugs']:
         fixed = bug['fixed_in']
-        print(f"{bug['id']}: {bug['text']}  [status {bug['status']}, fixed_in run={fixed['run'] or '-'} commit={short(fixed['commit'])}]")
+        gate = GATE_HEADLINE.get(bug.get('gate_verdict'))
+        text = f"{gate}; the receipts alone read: {bug['text']}" if gate else bug['text']
+        print(f"{bug['id']}: {text}  [status {bug['status']}, fixed_in run={fixed['run'] or '-'} commit={short(fixed['commit'])}]")
         if bug.get('note'):
             print(f"  {bug['note']}")
         for flow_id, r in bug['flows'].items():
-            print(f"  {flow_id}: {BUG_TEXT[r['verdict']]}")
+            print(f"  {flow_id}: {'receipts alone: ' if gate else ''}{BUG_TEXT[r['verdict']]}")
             for label, key in (('failing before fix', 'failing_before_fix'), ('passing after fix', 'passing_after_fix'),
                                ('failing after that pass', 'failing_after_pass'),
                                ('also failing on the fixed product', 'failing_on_fixed_product')):
@@ -897,7 +941,9 @@ def print_bugs(report):
             if r.get('uses_ledger_only_facts'):
                 print(f'    some of these facts come from {LEDGER} only')
             rt, gated = r['regression_test'], r.get('gate_regression_test')
-            print(f"    {REGRESSION_TEXT[rt['status']]}" + (f" ({rt['test_file']})" if rt['test_file'] else ''))
+            # The gate's finding replaces a receipts' test line that would contradict it (docs/history.md).
+            if not gated or gated['approved_by'] or rt['status'] in TEST_CHANGED:
+                print(f"    {REGRESSION_TEXT[rt['status']]}" + (f" ({rt['test_file']})" if rt['test_file'] else ''))
             if gated:
                 print(f"    readiness gate: {regression_note(gated)}")
         if bug.get('came_back'):

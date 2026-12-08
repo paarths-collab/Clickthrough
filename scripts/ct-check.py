@@ -21,9 +21,9 @@ and log a tool gap.
 import argparse
 import builtins
 from ct_core import (AGENT_REPORTED, BROWSER_CLOCK_ONLY, CAPTURE_TYPES, CATEGORIES, TRACE_RULES, trace_rules_outcome,
-                     trace_rules_problem, EXECUTED, command_binding, BINDING_DOC, digest, redact, identity, evidence_errors,
+                     trace_rules_problem, EXECUTED, command_binding, BINDING_DOC, content_digests, digest, redact, identity, evidence_errors,
                      executed_failures, item_pattern, load_review, local_file, match_pattern, not_checked_reasons,
-                     observation, product_files, read_receipt, receipt_source, support_digest, surface_patterns)
+                     observation, product_files, read_receipt, receipt_source, support_digests, surface_patterns)
 import hashlib
 import json
 import os
@@ -513,13 +513,34 @@ def regression_tests_changed(root, bug_list, flows, approvals, support):
                                "approved_on")} for c in changes], notes
 
 
+def ledger_failures(root, history):
+    """{flow id: key of the first executed failure the ledger file records}, or {} when it cannot be read."""
+    try:
+        ledger = history.read_ledger(Path(root))[0]
+    except history.Invalid:
+        return {}
+    out = {}
+    for key, fact in sorted(ledger.items(), key=lambda kv: kv[1]["recorded_at"]):
+        if fact["status"] == "fail" and fact["evidence_source"] == EXECUTED:
+            out.setdefault(fact["flow_id"], key)
+    return out
+
+
 def missing_attempts(root, history):
-    """Receipts a run.json lists in `attempts` (ct.py run records each one it writes) that are gone from disk
-    and not in the ledger: a deleted failing attempt would otherwise leave no trace."""
+    """Receipts a run.json lists in `attempts` (ct.py run records each one it writes) that are not in the
+    ledger and are gone from disk, no longer read as a receipt (emptied, broken), or now name another flow
+    than the one run.json lists them for (`attempt_flows`): a deleted or spoiled failing attempt would
+    otherwise leave no trace. Each entry is the receipt's path, followed by what is wrong when it is there."""
     try:
         ledger = history.read_ledger(Path(root))[0]
     except history.Invalid:
         ledger = {}
+    live = history.live_facts(Path(root))[0]
+    try:
+        # A spoiled receipt that still reads as an executed failure is counted as one: nothing is lost.
+        counted = {x["key"] for x in executed_failures(root)}
+    except ValueError:
+        counted = set()
     runs = Path(root) / ".clickthrough" / "runs"
     missing = []
     for run in sorted(runs.iterdir()) if runs.is_dir() and not runs.is_symlink() else []:
@@ -528,12 +549,19 @@ def missing_attempts(root, history):
         except (OSError, ValueError):
             continue
         attempts = meta.get("attempts") if isinstance(meta, dict) else None
+        flows = meta.get("attempt_flows") if isinstance(meta, dict) and isinstance(meta.get("attempt_flows"), dict) else {}
         for attempt in attempts if isinstance(attempts, list) else []:
             if not isinstance(attempt, str) or not attempt or "/" in attempt or attempt in (".", ".."):
                 continue
             key = f".clickthrough/runs/{run.name}/evidence/{attempt}/result.json"
-            if not (Path(root) / key).is_file() and key not in ledger:
+            if key in ledger:
+                continue
+            if not (Path(root) / key).is_file():
                 missing.append(key)
+            elif key not in live and key not in counted:
+                missing.append(f"{key} (no longer a valid receipt)")
+            elif key in live and isinstance(flows.get(attempt), str) and live[key]["flow_id"] != flows[attempt]:
+                missing.append(f"{key} (names flow {live[key]['flow_id']}, run.json lists it for {flows[attempt]})")
     return missing
 
 
@@ -869,6 +897,7 @@ def main():
     suite_commands = []  # executed passes run with --suite-command: the command names no test file, by declaration
     walk_captures = {}  # sha256 of a capture -> agent-reported passes that list it (one picture, two walks: warned)
     ledger_cache = []
+    support_now = support_digests(root, data) if stage >= 3 else ()
 
     def ledgered_failures():
         """Executed failures on record (live receipts plus the ct-history ledger), by project-relative path."""
@@ -884,19 +913,33 @@ def main():
         path. A receipt relabelled not checked after the ledger recorded an observed failure stays a failure."""
         return ledgered_failures().get(canonical_key(root, (flow.get("last_run") or {}).get("result"))) or {}
 
+    def same_test(receipt, failure):
+        """Whether a failure on record ran the same test as a receipt: the same test file and the same shared
+        helpers. A hash that is unknown on either side counts as the same, and so do two hashes of the content
+        on disk (line endings normalised, and byte for byte as receipts recorded it before)."""
+        receipt = receipt if isinstance(receipt, dict) else {}
+        test_hash, support = receipt.get("test_sha256"), receipt.get("test_support_sha256")
+        try:
+            on_disk = content_digests(local_file(root, receipt.get("test_file"), nonempty=False))
+        except (OSError, ValueError):
+            on_disk = set()
+        tests = {test_hash} | (on_disk if test_hash in on_disk else set())
+        supports = {support} | (set(support_now) if support in support_now else set())
+        return ((tests & set(failure["test_sha256s"]) or None in failure["test_sha256s"])
+                and (not isinstance(support, str) or supports & set(failure["support_sha256s"])
+                     or None in failure["support_sha256s"]))
+
     def observed_before(flow, receipt):
         """Other executed failures of the same flow, product and test that observed something: a later run
         whose steps could not run does not take their place."""
         own = canonical_key(root, (flow.get("last_run") or {}).get("result"))
-        test_hash = receipt.get("test_sha256") if isinstance(receipt, dict) else None
         return sorted(key for key, x in ledgered_failures().items()
                       if key != own and x["flow_id"] == flow.get("id") and not x["unchecked"]
-                      and x["product_sha256"] == receipt.get("product_sha256")
-                      and (test_hash in x["test_sha256s"] or None in x["test_sha256s"]))
+                      and x["product_sha256"] == receipt.get("product_sha256") and same_test(receipt, x))
 
     if stage >= 3:
         current = identity(root)
-        support = support_digest(root, data)
+        support = support_digests(root, data)  # normalised, then byte for byte (older receipts)
         for f in flows:
             fid, status = f.get("id"), f.get("status")
             receipt = read_receipt(root, f) if status in ("pass", "fail") else None
@@ -948,7 +991,8 @@ def main():
                     # Computed from the recorded command, so receipts written before the runner checked it are
                     # judged the same way; a runner-recorded problem (such as an inherited variable that loads
                     # code) is kept. Only ct.py run --suite-command records the exception.
-                    binding = command_binding(root, receipt.get("command"), receipt.get("test_file"))
+                    binding = command_binding(root, receipt.get("command"), receipt.get("test_file"),
+                                              (receipt.get("ct_interpreter"),))
                     if binding is None and receipt.get("test_file_in_command") is False:
                         binding = receipt.get("binding_problem") if isinstance(receipt.get("binding_problem"), str) \
                             else "the runner recorded that the command does not run the test file"
@@ -1040,11 +1084,13 @@ def main():
                              f"product ({', '.join(seen[:3])}); the pass does not count. Fix the product or the test "
                              "and rerun it")
                     continue
-                # Same product and same test, two outcomes: flaky. A failing receipt that only says a step
-                # could not run observed nothing, so it is not one of the outcomes; one whose test hash is
-                # unknown is treated as the same test. Once the ledger holds the failure, its record decides
-                # whether steps could not run, so editing the receipt afterwards does not remove it.
-                test_hash = (read_receipt(root, f) or {}).get("test_sha256")
+                # Same product and same test, two outcomes: flaky. The same test is the same test file and
+                # the same shared helpers: a test bug fixed in a helper is a changed test, which a person
+                # approves (ct-approve.py test), not a flaky one. A failing receipt that only says a step
+                # could not run observed nothing, so it is not one of the outcomes; one whose test or helper
+                # hash is unknown is treated as the same test. Once the ledger holds the failure, its record
+                # decides whether steps could not run, so editing the receipt afterwards does not remove it.
+                passing = read_receipt(root, f) or {}
                 failed_in, observed = [], []
                 for x in matched:
                     # executed_failures decides "observed nothing" by ct-history.py unchecked, the rule every
@@ -1052,7 +1098,7 @@ def main():
                     if x["unchecked"]:
                         continue
                     observed.append(x["key"])
-                    if test_hash in x["test_sha256s"] or None in x["test_sha256s"]:
+                    if same_test(passing, x):
                         failed_in.append(x["key"])
                 if failed_in:
                     flaky.append({"flow": fid, "priority": f.get("priority"), "failed_in": failed_in,
@@ -1093,8 +1139,14 @@ def main():
                     b["proof"] = []
                 if not isinstance(b.get("id"), str) or b["id"] in bug_ids:
                     err("bug ids must be unique strings")
+                    if not isinstance(b.get("id"), str):
+                        b["id"] = repr(b.get("id"))  # reported above; a list or mapping is no key for the checks below
                 else:
                     bug_ids.add(b["id"])
+            ledger_fails = ledger_failures(root, load_history())
+
+            def ledger_failure_of(bug):
+                return next((ledger_fails[f] for f in bug.get("flows") or [] if f in ledger_fails), None)
             approvals_now = load_history().read_approvals(root)
             excused = load_history().excused_receipts(approvals_now)
             came_back, way_out, fixed_again = fixed_bugs_back(root, bug_list, approvals_now)
@@ -1194,9 +1246,17 @@ def main():
                             present.append(x)
                         except ValueError:
                             pass
-                    if not present:
+                    # .clickthrough/proof/ is Git-ignored (it may hold personal data), so a clone has none of it.
+                    # The committed ledger's record of an executed failure of the bug's flow stands in for it.
+                    ledgered = proof and len(present) < len(proof) and ledger_failure_of(b)
+                    if ledgered:
+                        warn(f"bug {b.get('id')}: its proof files are not in this checkout ({', '.join(x for x in proof if x not in present)}); "
+                             f"the failing run recorded in {LEDGER} ({ledgered}) stands in for them")
+                    elif not present:
                         err(f"bug {b.get('id')}: found by running but has no proof file; the verifier records "
-                            "a video and trace (screens) or a transcript (API, CLI) in .clickthrough/proof/")
+                            "a video and trace (screens) or a transcript (API, CLI) in .clickthrough/proof/. That folder "
+                            "is not committed, so a clone needs the ledger instead: run ct-history.py snapshot and "
+                            f"commit {LEDGER}, whose record of the failing run then stands in for the proof")
                     elif len(present) < len(proof):
                         err(f"bug {b.get('id')}: proof file missing: "
                             + ", ".join(x for x in proof if x not in present))
@@ -1228,8 +1288,8 @@ def main():
         for line in damaged:
             warn(f"{LEDGER} {line}: what it recorded cannot be read, so a failure it held may be hidden")
         for key in gone:
-            warn(f"{key} is listed in its run.json but is gone, and the ledger has no record of it: a receipt "
-                 "deleted before ct-history.py snapshot leaves no trace of what it showed")
+            warn(f"{key} is listed in its run.json but is gone or spoiled, and the ledger has no record of it: a "
+                 "receipt deleted or changed before ct-history.py snapshot leaves no trace of what it showed")
         try:
             pinned = load_approvals(root)
         except (OSError, ValueError, yaml.YAMLError):
@@ -1779,7 +1839,7 @@ def main():
             "not_checked": not_checked,
             "unmatched_covers": stale_covers,
             "flaky": flaky,
-            "test_support_sha256": support if stage >= 3 else None,
+            "test_support_sha256": support[0] if stage >= 3 else None,
             "test_support_unbound": unbound,
             "command_not_running_test_file": command_unbound,
             "suite_command_passes": suite_commands,

@@ -5,7 +5,8 @@ Usage:
     python3 ct-approve.py cases --by "<who approved>" CASE_ID [CASE_ID ...]
     python3 ct-approve.py cases --by "<who approved>" --all
     python3 ct-approve.py plan --by "<who approved>"
-    python3 ct-approve.py test FLOW_ID --by "<who approved>"
+    python3 ct-approve.py test FLOW_ID [FLOW_ID ...] --by "<who approved>"
+    python3 ct-approve.py test --all-changed --by "<who approved>"
 
 Run it only after the person named in --by approved the expectations as
 printed. It writes `approved_by` and `approved_on` into each case card and
@@ -32,7 +33,10 @@ the scope changes, not when flows are run.
 it when the regression test of a fixed critical or high bug changed (or the
 flow names another file) since the run that proved the fix. Run it only after
 the person read the change to the test; the gate compares hashes and cannot
-judge whether the new assertions are sound.
+judge whether the new assertions are sound. Several flow ids may be named (a
+shared helper change touches every flow that uses it), and `--all-changed`
+approves every test the gate lists as changed and not approved, printing each
+one; if any flow cannot be approved, nothing is.
 
 Exit 1 if any case was refused (the others are still recorded), or if the
 registry, approvals file or a case card cannot be read (nothing is recorded).
@@ -52,7 +56,7 @@ _spec.loader.exec_module(check)
 yaml = check.yaml
 # The comment-keeping, parse-verified text edit of flows.yaml (ct_core.save_result_in_place)
 # only edits flows, so the case edit below reuses its helpers rather than copying them.
-from ct_core import UnsafeEdit, _inline, _node_end  # noqa: E402  (ct-check already put scripts/ on sys.path)
+from ct_core import UnsafeEdit, _inline, _node_end, content_digest, support_digest  # noqa: E402  (ct-check already put scripts/ on sys.path)
 
 
 def write_atomic(path, text):
@@ -234,8 +238,8 @@ def approve_test(root, registry, approvals, flow_id, by, on):
     except ValueError as exc:
         return f"flow {flow_id} has no test file to approve: {exc}"
     # The shared helpers too: a regression test can be weakened through a helper it calls.
-    pin = {"test_file": test_file, "test_sha256": check.digest(path),
-           "test_support_sha256": check.support_digest(root, registry), "approved_by": by, "approved_on": on}
+    pin = {"test_file": test_file, "test_sha256": content_digest(path),
+           "test_support_sha256": support_digest(root, registry), "approved_by": by, "approved_on": on}
     tests = approvals.get("tests")
     if tests is None:
         tests = approvals["tests"] = {}
@@ -247,6 +251,24 @@ def approve_test(root, registry, approvals, flow_id, by, on):
     return None
 
 
+def changed_tests(root, registry, approvals):
+    """Flow ids whose test or shared helpers changed since they ran with a failure on record (or as a fixed
+    bug's regression test) and that no person approved: what the gate blocks on (ct-history.py rules)."""
+    history = check.load_history()
+    try:
+        bugs = (yaml.safe_load(open(os.path.join(root, ".clickthrough", "bugs.yaml"), encoding="utf-8")) or {}).get("bugs")
+    except FileNotFoundError:
+        bugs = []
+    bugs = [b for b in bugs if isinstance(b, dict)] if isinstance(bugs, list) else []
+    flows = [f for f in registry.get("flows") or [] if isinstance(f, dict)]
+    try:
+        facts = history.observed_facts(Path(root))
+    except history.Invalid as exc:
+        raise ValueError(str(exc))
+    changes = history.regression_changes(root, facts, flows, approvals, check.support_digests(root, registry), bugs)
+    return sorted({c["flow"] for c in changes if not c["approved_by"]})
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("what", choices=["cases", "plan", "test"])
@@ -254,6 +276,8 @@ def main():
     parser.add_argument("--by", required=True, help="who approved, e.g. 'product owner, in chat'")
     parser.add_argument("--on", default=datetime.date.today().isoformat(), help="approval date, YYYY-MM-DD")
     parser.add_argument("--all", action="store_true", help="every case not yet approved or changed since approval")
+    parser.add_argument("--all-changed", action="store_true",
+                        help="test: every flow whose test or shared helpers changed and are not approved")
     parser.add_argument("--file", default=".clickthrough/flows.yaml")
     args = parser.parse_args()
     by = args.by.strip()
@@ -265,6 +289,8 @@ def main():
         parser.error("--on must be a date, YYYY-MM-DD")
     if args.what == "plan" and (args.ids or args.all):
         parser.error("plan takes no case ids")
+    if args.all_changed and args.what != "test":
+        parser.error("--all-changed is for test only")
     if args.what == "cases" and bool(args.ids) == args.all:
         parser.error("name case ids, or pass --all")
     root = os.path.dirname(os.path.dirname(os.path.abspath(args.file)))
@@ -287,12 +313,23 @@ def main():
     if args.what == "plan":
         approve_plan(root, registry, approvals, by, args.on)
     elif args.what == "test":
-        if len(args.ids) != 1 or args.all:
-            parser.error("test takes one flow id")
-        problem = approve_test(root, registry, approvals, args.ids[0], by, args.on)
-        if problem:
-            print(f"ERROR {problem}; nothing was approved", file=sys.stderr)
-            return 1
+        if args.all or bool(args.ids) == args.all_changed:
+            parser.error("test takes flow ids, or --all-changed")
+        ids = list(dict.fromkeys(args.ids))
+        if args.all_changed:
+            try:
+                ids = changed_tests(root, registry, approvals)
+            except (OSError, ValueError, yaml.YAMLError) as exc:
+                print(f"ERROR the history cannot be read: {exc}; nothing was approved", file=sys.stderr)
+                return 1
+            if not ids:
+                print("no changed test needs approval")
+                return 0
+        for flow_id in ids:
+            problem = approve_test(root, registry, approvals, flow_id, by, args.on)
+            if problem:
+                print(f"ERROR {problem}; nothing was approved", file=sys.stderr)
+                return 1
     else:
         cards, problems = check.load_cards(root, registry)
         for path, _, reason in problems:

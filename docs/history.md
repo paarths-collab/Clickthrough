@@ -173,7 +173,11 @@ exit 1.
   person approved is not listed.
 
 The per-flow `regression_test` above still compares with the proving pass
-only; the text output prints the gate's finding instead where the gate has one.
+only; the text output prints the gate's finding instead where the two would
+disagree. Each bug also has `gate_verdict`: `came_back`, `test_changed` or
+`clear`, what the readiness gate concludes for it, which outranks `verdict`
+(the receipts alone). Where the gate has a finding, the text output's first
+line for the bug says it, followed by "the receipts alone read: ...".
 Bugs whose `status` is not `fixed` are ignored by `unverified_fix`.
 
 ## The ledger

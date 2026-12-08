@@ -9,7 +9,7 @@ import sys
 import uuid
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from ct_core import MODES, OWN, atomic_json, digest, identity  # noqa: E402
+from ct_core import MODES, atomic_json, digest, identity, own_path  # noqa: E402
 
 
 def file_state(path):
@@ -39,7 +39,7 @@ def dirty_files(root):
         return None
     names = set(os.fsdecode(changed.stdout + b'\0' + untracked.stdout).split('\0')) - {''}
     return {name: file_state(Path(root) / name) for name in sorted(names)
-            if not set(Path(name).parts) & OWN}
+            if not own_path(name)}
 
 
 def find_project(start):

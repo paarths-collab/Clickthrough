@@ -148,7 +148,11 @@ python3 .clickthrough/bin/ct-approve.py test F002 --by "product owner, after rea
 This pins the test file, its SHA-256 and the hash of the shared helpers, with
 approver and date, in `.clickthrough/approvals.yaml` under `tests`. A pin of
 other content does not count, so editing the test or a helper again needs a
-new approval.
+new approval. A shared helper change touches every flow that uses it: one
+person approves them in one command, naming each flow
+(`ct-approve.py test F002 F003 --by ...`) or with `--all-changed`, which
+approves every flow the gate lists as changed and not approved and prints each
+one. If any named flow cannot be approved, nothing is.
 
 | Situation | What ct-check.py reports |
 |-----------|--------------------------|
@@ -173,8 +177,17 @@ coming back or the fix proof, before and after pruning. A bug that came back is
 fixed again once the flow passes on the current product, which is not the one
 that failed, with an unchanged or approved test; a failure a person excused
 under `flaky` does not count. `ct.py run` lists each attempt in its run's
-`run.json`; a listed receipt that is gone and not in the ledger makes the
-verdict CANNOT TELL (snapshot before pruning). When
+`run.json`, with the flow it ran for (`attempt_flows`); a listed receipt that is
+not in the ledger and is gone, no longer reads as a valid receipt (emptied,
+broken) or names another flow makes the verdict CANNOT TELL (snapshot before
+pruning).
+
+A bug found by running needs its proof files under `.clickthrough/proof/`,
+which the installer keeps out of Git (it may hold personal data). A clone or a
+CI checkout does not have them, so commit the ledger: run `ct-history.py
+snapshot` and commit `.clickthrough/history.jsonl`. When the proof files are
+missing and the ledger file records an executed failure of one of the bug's
+flows, that record stands in for them and the gate only warns. When
 the last commit holds the ledger, the ledger on disk must be that file plus new
 lines, compared line by line (so a CRLF checkout reads the same), whatever the
 Git index says; a rewrite that was itself committed is

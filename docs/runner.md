@@ -114,8 +114,9 @@ an unset or empty variable (also inside a longer URL, such as
 the same expanded URL, by the same rule (no `run.base_url` for a target other
 than `local`). A `local` URL must be on this machine however it is written
 (`HTTPS://`, leading space, `//host`); one with a backslash or a control
-character is refused, since a browser would read another host there
-(`https://a.example\@127.0.0.1/` goes to a.example). The receipt records the URL as declared
+character anywhere, the scheme included, is refused, since a browser would read
+another host there (`https://a.example\@127.0.0.1/` goes to a.example, and a
+browser drops the tab in `ht<TAB>tps://a.example`). The receipt records the URL as declared
 (unexpanded) in `environment.base_url`. For a staging or production run,
 `run` and `record` accept `--deployed-revision REV`, the revision the
 deployed target is said to run; it is recorded as
@@ -158,9 +159,9 @@ bound.
 | Runner | Shape | Accepted options |
 | --- | --- | --- |
 | The test file itself | `FILE [args]` | anything after the file goes to the test |
-| Python | `python FILE [args]` | `-B -u -E -I -O -OO -q -b -bb` before the file |
+| Python | `python FILE [args]` | `-B -u -E -I -q -b -bb` before the file (not `-O` or `-OO`, which strip `assert` statements) |
 | pytest | `pytest FILE`, `python -m pytest FILE` | `-q -v -x -l` (also clustered, `-qx`), `--quiet --verbose --exitfirst --showlocals --no-header --strict-markers`, `--tb STYLE`, `--color yes/no/auto`, `--durations N`, `--timeout N`, `-n N`, `--numprocesses N`, `--maxfail N`, `--junitxml PATH`, and exactly `-p no:cacheprovider` |
-| unittest | `python -m unittest FILE` or its dotted module name | `-v -q -f -b --locals` and their long forms |
+| unittest | `python -m unittest FILE` or its dotted module name (not when a package folder of that name exists) | `-v -q -f -b --locals` and their long forms |
 | node | `node FILE [args]`, `node --test FILE` | `--no-warnings --enable-source-maps --trace-uncaught --trace-warnings`; with `--test`: `--test-reporter` (built-in), `--test-reporter-destination PATH`, `--test-timeout N`, `--test-concurrency N` |
 | Playwright | `playwright test FILE` | `--headed --quiet -x`, `--browser NAME`, `--project NAME`, `--workers N`/`-j N`, `--reporter` (built-in), `--timeout N`, `--max-failures N`, `--trace MODE`, `--output DIR`, `--config PATH` |
 | Jest | `jest FILE` | `--ci --verbose --silent --colors --runInBand -i --detectOpenHandles --forceExit --no-cache --json`, `--maxWorkers N`/`-w N`, `--testTimeout N`, `--reporters` (built-in), `--outputFile PATH`, `--config PATH` |
@@ -173,6 +174,15 @@ bound.
 | Go | `go test ./DIR` (the test file's folder) or `go test FILE`, for a `*_test.go` file | `-v -race -failfast`, `-count N`, `-timeout D` |
 | Shell and others | `bash`/`sh`/`zsh FILE [args]`; `ruby`, `perl`, `tsx`, `ts-node FILE [args]` | `-e -u -x` (also `-eux`) for the shells; none for the others |
 | Quick check | the installed `ct.py check` whose configuration (`--config`, default `clickthrough.json`) is the test file | its own options, spelled out; no `--project` |
+
+Programs are named without a path (`python3`, `pytest`, `npx`, `env`): a
+program given with a path (`./python3`, `bin/pytest`, `/usr/bin/env`, any word
+with a `/`) is whatever that file does, so it does not bind. The one exception
+is the interpreter running `ct.py` itself, which the receipt names as
+`ct_interpreter`. `python -m pytest` and `python -m unittest` do not bind when
+the project root holds a `pytest.py`, `unittest.py` or a folder of that name:
+Python puts the working folder first on its path, so that file would run
+instead of the runner. Run `pytest FILE` then, or rename the file.
 
 Wrappers: `npx`, `pnpm`, `pnpm exec`, `yarn` and `bunx` in front of
 Playwright, Jest, Vitest, Mocha or Cypress; `uv run`, `poetry run` and
@@ -200,12 +210,35 @@ Everything else leaves the command unbound, including:
 - a reporter given as a path, which is code the runner loads.
 
 `ct.py run` also does not bind a run when its own environment sets a variable
-that loads other code before the test: `BASH_ENV`, `ENV`, `NODE_OPTIONS`,
-`NODE_PATH`, `PYTHONPATH`, `PYTHONSTARTUP`, `PYTHONHOME`, `PYTHONINSPECT`,
-`PYTEST_ADDOPTS`, `PYTEST_PLUGINS`, `RUBYOPT`, `RUBYLIB`, `PERL5OPT`,
-`PERL5LIB`, `LD_PRELOAD`, `DYLD_INSERT_LIBRARIES` or `DYLD_LIBRARY_PATH`. The
-receipt records why as `binding_problem`. The test is started with no standard
-input.
+that loads other code before the test, or changes what it checks: `BASH_ENV`,
+`ENV`, `ZDOTDIR`, `NODE_OPTIONS`, `NODE_PATH`, `PYTHONPATH`, `PYTHONSTARTUP`,
+`PYTHONHOME`, `PYTHONUSERBASE`, `PYTHONOPTIMIZE` (it strips `assert`
+statements), `PYTHONINSPECT`, `PYTEST_ADDOPTS`, `PYTEST_PLUGINS`, `RUBYOPT`,
+`RUBYLIB`, `PERL5OPT`, `PERL5LIB`, `PERLLIB`, `JAVA_TOOL_OPTIONS`, `GOFLAGS`,
+`LD_PRELOAD`, `DYLD_INSERT_LIBRARIES` or `DYLD_LIBRARY_PATH`. The receipt
+records why as `binding_problem`. The test is started with no standard input.
+
+### What binding does not prove
+
+Binding is an aid to honesty, not a security boundary: it keeps a pass from
+standing for a file that did not run by mistake or by an easy shortcut. It
+does not prove any of the following, and the gate accepts them as limits:
+
+- a fully consistent forged receipt: one written by hand so that every field,
+  hash and file agrees;
+- which executable a program name resolves to: a `python3` or `pytest` earlier
+  on `PATH`, in the project, in `node_modules/.bin` or in `.venv/bin` is
+  trusted by name and is not hashed (`npx` may also download a runner);
+- files a runner loads on its own that Git ignores, such as a `conftest.py`
+  or `sitecustomize.py`: they are in no receipt hash, so they can change what
+  ran and change again afterwards;
+- a runner configuration that is hashed but narrows which tests run, and
+  variables a test sets for itself.
+
+The enforcement for all of these is review: the CI guard (`ct-guard.py`
+against a trusted base, the `protected-paths` job of `templates/ci-github.yml`)
+plus required reviewers on the pull request, as described in
+[approved rules](approved-rules.md#what-this-does-not-protect-against).
 
 An unbound command is not an error. `run` still runs it and records the
 result, and a failure still counts. It warns, naming the word that kept the
@@ -235,14 +268,23 @@ environment, command, observations and artifact hashes. Product/test changes
 or altered artifacts invalidate the receipt. The Git revision is recorded for
 reference; committing unchanged files does not invalidate a receipt. In a Git
 repository every tracked or un-ignored file outside the audit folders is product
-content, except `.mcp.json` at the project root (agent configuration written
-when an MCP server is registered for the project; one deeper in the tree,
-including at the root of a nested repository or submodule, counts). Tool
-caches a test run writes are not product either, unless Git tracks them:
-`.pytest_cache`, `__pycache__`, `.ruff_cache` and `.mypy_cache` anywhere,
-`node_modules/.cache`, and Playwright's `test-results/` and
-`playwright-report/` at the project root only (a folder of that name deeper in
-the product counts). Without Git they are skipped the same way. Git-ignored runtime data is not part of the product fingerprint;
+content. The audit folders (`.clickthrough/`, `clickthrough-tests/`, `.agents/`,
+`.claude/` and the older `.userflow/`, `userflow-tests/`) are left out only at
+the project root: a folder of the same name deeper in the tree, such as
+`src/.agents/`, is product. So is `.mcp.json` anywhere but the project root
+(agent configuration written when an MCP server is registered for the project;
+one deeper in the tree, including at the root of a nested repository or
+submodule, counts). Tool caches a test run writes are not product either,
+unless Git tracks them: `.pytest_cache`, `__pycache__`, `.ruff_cache` and
+`.mypy_cache` anywhere, `node_modules/.cache`, and Playwright's `test-results/`
+and `playwright-report/` at the project root only (a folder of that name deeper
+in the product counts). Once Git tracks a file in such a folder, the folder is
+product, and a new untracked file in it counts too. Without Git they are
+skipped the same way. Text files are hashed with CRLF line endings read as LF
+(test files, shared helpers and the product alike; a file with a NUL byte is
+binary and hashed as it is), so a checkout with `core.autocrlf` reads the same
+as one without; a test or helper hash recorded byte for byte before this still
+matches. Git-ignored runtime data is not part of the product fingerprint;
 describe the dataset, services and stubs in the environment. A run that times
 out, crashes or writes no valid assertions is recorded as a failure, and with
 `--update` it replaces any earlier pass.
@@ -548,3 +590,13 @@ Convert case cards to YAML, fill the coverage matrix, regenerate/reconcile inven
 and rerun flows through the runner. Do not manufacture receipts for historical runs.
 Existing tracked proof files are not automatically untracked or removed: review
 and relocate them yourself; adding an ignore rule cannot erase published history.
+
+Receipts written before the runner recorded `test_support_sha256` carry no
+hash of the shared helpers under `clickthrough-tests/`. After upgrading, rerun
+the flows once (the gate says so for each receipt). For a flow with a failure
+on record, its older runs are then compared with the helpers Git holds at the
+commit each one names: when the helpers on disk differ from that commit, or
+Git cannot show them (no repository, a run made before the first commit), a
+person approves the current test and helpers once (`ct-approve.py test`).
+In a CRLF checkout, the product fingerprint of older receipts and of the
+inventory may differ once: rerun the flows and regenerate the inventory.

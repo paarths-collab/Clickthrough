@@ -29,6 +29,26 @@ TOOL_CACHES = {'.pytest_cache', '__pycache__', '.ruff_cache', '.mypy_cache'}
 ROOT_TOOL_OUTPUT = {'test-results', 'playwright-report'}
 
 
+def own_path(name):
+    """Whether a project-relative path is the audit's own: under one of the OWN folders at the project root,
+    or anywhere in a .git folder. A folder of the same name deeper in the tree (src/.agents/) is product."""
+    parts = Path(name).parts
+    return bool(parts) and (parts[0] in OWN or '.git' in parts)
+
+
+def tool_output_folder(name):
+    """The tool output folder a path is in (see tool_output), or None."""
+    parts = Path(name).parts
+    if parts[:1] and parts[0] in ROOT_TOOL_OUTPUT:
+        return parts[0]
+    for i, part in enumerate(parts):
+        if part in TOOL_CACHES:
+            return '/'.join(parts[:i + 1])
+        if parts[i:i + 2] == ('node_modules', '.cache'):
+            return '/'.join(parts[:i + 2])
+    return None
+
+
 def tool_output(name):
     """Whether a project-relative path is tool output a test run writes: a tool cache anywhere, a
     node_modules/.cache folder, or Playwright's report folders at the project root."""
@@ -85,6 +105,31 @@ def digest(path):
     return h.hexdigest()
 
 
+def text_bytes(data):
+    """Content with CRLF line endings read as LF, for a text file (no NUL byte); a binary file unchanged. A
+    checkout that converts line endings (core.autocrlf) then hashes the same as one that does not."""
+    return data if b'\0' in data else data.replace(b'\r\n', b'\n')
+
+
+def content_digest(path):
+    """sha256 of a file's content with line endings normalised (text_bytes): what a receipt records for the
+    test file, the shared helpers and the product. Artifacts and captures are hashed byte for byte (digest)."""
+    with open(path, 'rb') as stream:
+        head = stream.read(8192)
+        if b'\0' in head:
+            h = hashlib.sha256(head)
+            for chunk in iter(lambda: stream.read(1024 * 1024), b''):
+                h.update(chunk)
+            return h.hexdigest()
+        return hashlib.sha256(text_bytes(head + stream.read())).hexdigest()
+
+
+def content_digests(path):
+    """The hashes a recorded test hash may have for this file: line endings normalised (written since) and
+    byte for byte (written before, read for compatibility)."""
+    return {content_digest(path), digest(path)}
+
+
 def directory_value(path, name, git):
     """Value for a listed path that is a directory: a submodule or a nested repository."""
     top = subprocess.run(['git', '-C', str(path), 'rev-parse', '--show-toplevel'], capture_output=True)
@@ -101,7 +146,7 @@ def directory_value(path, name, git):
         dirs[:] = sorted(d for d in dirs if d not in IGNORED)
         for f in sorted(files):
             file = Path(directory) / f
-            value = ('symlink:' + os.readlink(file)) if file.is_symlink() else digest(file)
+            value = ('symlink:' + os.readlink(file)) if file.is_symlink() else content_digest(file)
             h.update(str(file.relative_to(path)).encode() + b'\0' + value.encode() + b'\0')
     return 'dir:' + h.hexdigest()
 
@@ -113,21 +158,24 @@ def product_files(root, project_root=True):
     root = Path(root).resolve()
     result = subprocess.run(['git', '-C', str(root), 'ls-files', '-z', '--cached', '--others', '--exclude-standard'],
                             capture_output=True)
-    skipped = OWN
     if result.returncode == 0:
         names = set(os.fsdecode(result.stdout).split('\0')) - {''}
         tracked = subprocess.run(['git', '-C', str(root), 'ls-files', '-z', '--cached'], capture_output=True)
         tracked = set(os.fsdecode(tracked.stdout).split('\0')) if tracked.returncode == 0 else names
-        names = {name for name in names if name in tracked or not tool_output(name)}
+        # An untracked cache is left out; a folder named like one that Git tracks files in is product, so a
+        # new file in it counts.
+        product_folders = {tool_output_folder(name) for name in tracked} - {None}
+        names = {name for name in names if name in tracked or tool_output_folder(name) in product_folders
+                 or not tool_output(name)}
     else:
-        skipped = IGNORED
         names = set()
         for directory, dirs, files in os.walk(root):
-            dirs[:] = [d for d in dirs if d not in IGNORED]
+            dirs[:] = [d for d in dirs if d not in GENERATED and d != '.git'
+                       and not (Path(directory) == root and d in OWN)]
             names.update(str((Path(directory) / f).relative_to(root)) for f in files)
         names = {name for name in names if not tool_output(name)}
     own_files = OWN_ROOT_FILES if project_root else set()
-    return [name for name in sorted(names) if not set(Path(name).parts) & skipped and name not in own_files]
+    return [name for name in sorted(names) if not own_path(name) and name not in own_files]
 
 
 def identity(root, project_root=True):
@@ -142,7 +190,7 @@ def identity(root, project_root=True):
         if path.is_dir() and not path.is_symlink():
             value = directory_value(path, name, git)
         else:
-            value = ('symlink:' + os.readlink(path)) if path.is_symlink() else (digest(path) if path.is_file() else 'deleted')
+            value = ('symlink:' + os.readlink(path)) if path.is_symlink() else (content_digest(path) if path.is_file() else 'deleted')
         h.update(name.encode() + b'\0' + value.encode() + b'\0')
     head = git('rev-parse', 'HEAD')
     return {'commit': head.stdout.decode().strip() if head.returncode == 0 else 'none',
@@ -177,15 +225,61 @@ def support_files(root, registry=None):
             and os.path.normpath(name) not in own and not (root / name).is_dir()]
 
 
-def support_digest(root, registry):
-    """Hash of the test support files (support_files). A receipt records it as `test_support_sha256`, so a
-    changed shared helper stales every receipt it could have affected. A flow's own test file is bound
-    separately (`test_sha256`), so editing one flow's test does not stale the others."""
+def support_digest(root, registry, raw=False):
+    """Hash of the test support files (support_files), line endings normalised (raw: byte for byte, as
+    receipts written before recorded it). A receipt records it as `test_support_sha256`, so a changed shared
+    helper stales every receipt it could have affected. A flow's own test file is bound separately
+    (`test_sha256`), so editing one flow's test does not stale the others."""
     root = Path(root).resolve()
     h = hashlib.sha256()
     for name in support_files(root, registry):
         path = root / name
-        value = ('symlink:' + os.readlink(path)) if path.is_symlink() else (digest(path) if path.is_file() else 'deleted')
+        value = ('symlink:' + os.readlink(path)) if path.is_symlink() else \
+            ((digest if raw else content_digest)(path) if path.is_file() else 'deleted')
+        h.update(name.encode() + b'\0' + value.encode() + b'\0')
+    return h.hexdigest()
+
+
+def support_digests(root, registry):
+    """The values a recorded `test_support_sha256` may have for the helpers on disk: normalised, and byte for
+    byte for receipts and pins written before line endings were normalised."""
+    return (support_digest(root, registry), support_digest(root, registry, raw=True))
+
+
+def support_digest_at(root, registry, commit):
+    """support_digest of the shared helpers Git holds at `commit` (normalised), or None when Git cannot show
+    them (no repository, an unknown commit). Used for history recorded before receipts kept the helper hash."""
+    root = Path(root).resolve()
+    if not isinstance(commit, str) or not re.fullmatch(r'[0-9a-f]{7,64}', commit):
+        return None
+    top = subprocess.run(['git', '-C', str(root), 'rev-parse', '--show-prefix'], capture_output=True)
+    listing = subprocess.run(['git', '-C', str(root), 'ls-tree', '-r', '-z', '--full-tree', commit],
+                             capture_output=True)
+    if top.returncode != 0 or listing.returncode != 0:
+        return None
+    prefix = os.fsdecode(top.stdout).strip()
+    flows = registry.get('flows') if isinstance(registry, dict) else None
+    own = {os.path.normpath(f['test_file']) for f in flows or []
+           if isinstance(f, dict) and isinstance(f.get('test_file'), str) and f['test_file']}
+    entries = {}
+    for entry in os.fsdecode(listing.stdout).split('\0'):
+        meta, _, name = entry.partition('\t')
+        if not name.startswith(prefix):
+            continue
+        name = name[len(prefix):]
+        parts = Path(name).parts
+        if not parts or parts[0] not in SUPPORT_DIRS or set(parts) & SUPPORT_SKIPPED or os.path.normpath(name) in own:
+            continue
+        mode, kind, sha = (meta.split(' ') + ['', '', ''])[:3]
+        if kind == 'blob':
+            entries[name] = (mode, sha)
+    h = hashlib.sha256()
+    for name in sorted(entries):
+        mode, sha = entries[name]
+        blob = subprocess.run(['git', '-C', str(root), 'cat-file', 'blob', sha], capture_output=True)
+        if blob.returncode != 0:
+            return None
+        value = 'symlink:' + os.fsdecode(blob.stdout) if mode == '120000' else hashlib.sha256(text_bytes(blob.stdout)).hexdigest()
         h.update(name.encode() + b'\0' + value.encode() + b'\0')
     return h.hexdigest()
 
@@ -321,14 +415,15 @@ def target_url(registry, target):
 def web_url_host(url):
     """(is a web URL, lower-case host or None) of a base URL as a client would read it: the scheme is
     case-insensitive, surrounding space is ignored, and a scheme-less //host is a web URL too. A backslash
-    or a control character gives no host: browsers read `\\` as `/` (so `https://a.example\\@127.0.0.1/` goes to
-    a.example) and drop tabs and newlines, where Python's parser does neither, so the two would disagree."""
+    or a control character anywhere, the scheme included, makes a web URL with no host: browsers read `\\` as
+    `/` (so `https://a.example\\@127.0.0.1/` goes to a.example) and drop tabs and newlines (`ht\\ttps://a.example`
+    is https://a.example), where Python's parser does neither, so the two would disagree."""
     from urllib.parse import urlparse
     text = url.strip() if isinstance(url, str) else ''
     if text.startswith('//'):
         text = 'http:' + text
     if re.search(r'[\\\x00-\x1f\x7f]', text):
-        return text.lower().startswith(('http:', 'https:')), None
+        return True, None
     try:
         parsed = urlparse(text)
         host = parsed.hostname
@@ -412,9 +507,11 @@ BINDING_ENV = {'CI', 'FORCE_COLOR', 'NO_COLOR', 'TZ', 'LANG'}
 BINDING_ENV_PREFIXES = ('LC_',)
 # Inherited by ct.py run from its own environment, these load other code before (or instead of) the test,
 # so a run made with any of them set is not bound either.
-CODE_LOADING_ENV = ('BASH_ENV', 'ENV', 'NODE_OPTIONS', 'NODE_PATH', 'PYTHONPATH', 'PYTHONSTARTUP', 'PYTHONHOME',
-                    'PYTHONINSPECT', 'PYTEST_ADDOPTS', 'PYTEST_PLUGINS', 'RUBYOPT', 'RUBYLIB', 'PERL5OPT', 'PERL5LIB',
-                    'LD_PRELOAD', 'DYLD_INSERT_LIBRARIES', 'DYLD_LIBRARY_PATH')
+# PYTHONOPTIMIZE belongs here too: it strips assert statements, so a test that checks with assert cannot fail.
+CODE_LOADING_ENV = ('BASH_ENV', 'ENV', 'ZDOTDIR', 'NODE_OPTIONS', 'NODE_PATH', 'PYTHONPATH', 'PYTHONSTARTUP',
+                    'PYTHONHOME', 'PYTHONUSERBASE', 'PYTHONOPTIMIZE', 'PYTHONINSPECT', 'PYTEST_ADDOPTS',
+                    'PYTEST_PLUGINS', 'RUBYOPT', 'RUBYLIB', 'PERL5OPT', 'PERL5LIB', 'PERLLIB', 'JAVA_TOOL_OPTIONS',
+                    'GOFLAGS', 'LD_PRELOAD', 'DYLD_INSERT_LIBRARIES', 'DYLD_LIBRARY_PATH')
 # Wrappers that run the rest of the command unchanged, never with options of their own, and only in
 # front of the runners of their own ecosystem.
 NODE_RUNNERS = ('playwright', 'jest', 'vitest', 'mocha', 'cypress')
@@ -448,7 +545,8 @@ RUNNER_SPECS = {
                      '--maxfail': NUMBER, '--junitxml': 'output', '--junit-xml': 'output'},
                     (('-p', 'no:cacheprovider'),)),
     'unittest': _spec(('-v', '--verbose', '-q', '--quiet', '-f', '--failfast', '-b', '--buffer', '--locals'), 'vqfb'),
-    'python': _spec(('-B', '-u', '-E', '-I', '-O', '-OO', '-q', '-b', '-bb'), 'BuEIOqb'),
+    # Not -O or -OO: they strip assert statements, so a test that checks with assert cannot fail.
+    'python': _spec(('-B', '-u', '-E', '-I', '-q', '-b', '-bb'), 'BuEIqb'),
     'node': _spec(('--no-warnings', '--enable-source-maps', '--trace-uncaught', '--trace-warnings')),
     'node --test': _spec(('--no-warnings', '--enable-source-maps'), '',
                          {'--test-reporter': {'spec', 'tap', 'dot', 'junit', 'lcov'},
@@ -489,14 +587,45 @@ def command_runs_test_file(root, command, test_file):
     return command_binding(root, command, test_file) is None
 
 
-def command_binding(root, command, test_file):
+def interpreter_word(root, word, interpreters=()):
+    """Whether a program word given with a path is the Python interpreter running these scripts (or one of
+    `interpreters`, the interpreter a receipt says ran ct.py). Any other program given with a path is not
+    bound: a file named python3 or pytest in a folder is whatever that file does."""
+    import sys
+    for known in (sys.executable, *interpreters):
+        if not isinstance(known, str) or not known:
+            continue
+        try:
+            if os.path.abspath(os.path.join(root, word)) == os.path.abspath(known) \
+                    or (Path(root) / word).resolve() == Path(known).resolve():
+                return True
+        except (OSError, RuntimeError, ValueError):
+            continue
+    return False
+
+
+# Module names `python -m` runs, which a file or package of that name in the working folder would shadow.
+SHADOWED_MODULES = ('pytest', 'unittest')
+
+
+def command_binding(root, command, test_file, interpreters=()):
     """None when the recorded command is bound to the flow's test file, else the reason it is not, naming
-    the word that kept it from binding. The accepted shapes are listed in docs/runner.md."""
+    the word that kept it from binding. The accepted shapes are listed in docs/runner.md. interpreters are
+    paths that count as the interpreter running ct.py, besides this process's own (sys.executable)."""
     if not isinstance(command, list) or not command or not all(isinstance(a, str) for a in command):
         return 'the command is not a list of words'
     if not isinstance(test_file, str) or not test_file:
         return 'the flow names no test_file'
     root = Path(root).resolve()
+
+    def path_problem(word):
+        """A program given with a path is not bound, unless it is the interpreter running ct.py."""
+        if '/' in word or os.sep in word:
+            if interpreter_word(root, word, interpreters):
+                return None
+            return (f'{word!r} is a program given with a path, which is whatever that file does; name the runner '
+                    'without a path (python3, pytest, npx ...), or use the interpreter running ct.py')
+        return None
 
     def same(value):
         if not value or value.startswith('-'):
@@ -508,6 +637,8 @@ def command_binding(root, command, test_file):
 
     words = list(command)
     if Path(words[0]).name == 'env':
+        if path_problem(words[0]):
+            return path_problem(words[0])
         words = words[1:]
         while words and ('=' in words[0] or words[0].startswith('-')):
             name = words[0].split('=', 1)[0]
@@ -521,6 +652,8 @@ def command_binding(root, command, test_file):
         unwrapped = False
         for wrapper, programs in WRAPPERS:
             if [Path(words[0]).name, *words[1:len(wrapper)]] == list(wrapper):
+                if path_problem(words[0]):
+                    return path_problem(words[0])
                 words = words[len(wrapper):]
                 if not words or words[0].startswith('-'):
                     return f'{" ".join(wrapper)} options ({words[0] if words else "nothing to run"}) are not accepted'
@@ -603,18 +736,31 @@ def command_binding(root, command, test_file):
 
     if allowed_programs is None and same(words[0]):
         return None  # the test file itself is the program; its arguments are its own
+    if program in QUICK_CHECK_SCRIPTS and allowed_programs is None:
+        return None if quick_check_binds(root, words[0], rest, same) else \
+            'the quick check is not the installed ct.py check with its configuration as the test file'
+    if path_problem(words[0]):
+        return path_problem(words[0])
     if PYTHON_NAME.fullmatch(program):
         index, reason = script('python', rest, program, ('-m',))
         if reason:
             return reason
         if rest[index] == '-m' and index + 1 < len(rest):
             module, args = rest[index + 1], rest[index + 2:]
+            # The working folder comes first on sys.path: a pytest.py there runs instead of pytest.
+            shadow = next((f'{module}{end}' for end in ('.py', '') if module in SHADOWED_MODULES
+                           and (root / f'{module}{end}').exists()), None)
+            if shadow:
+                return (f'the project holds {shadow}, which python -m {module} would run instead of {module}; '
+                        f'run `{module} FILE` or rename it')
             if module == 'pytest':
                 return runner('pytest', args, 'python -m pytest')
             if module == 'unittest':
                 def module_match(value):
+                    # A package folder of the same dotted name is imported instead of the module file.
                     return same(value) or (re.fullmatch(r'[A-Za-z_][\w.]*', value) is not None
-                                           and same(value.replace('.', '/') + '.py'))
+                                           and same(value.replace('.', '/') + '.py')
+                                           and not (root / value.replace('.', '/')).is_dir())
                 return runner('unittest', args, 'python -m unittest', module_match)
             return f'python -m {module} is not an accepted test runner (pytest, unittest)'
         if Path(rest[index]).name in QUICK_CHECK_SCRIPTS:
@@ -679,9 +825,6 @@ def command_binding(root, command, test_file):
     if program in ('ruby', 'perl', 'tsx', 'ts-node'):
         index, reason = script('plain', rest, program)
         return reason or (None if same(rest[index]) else f'{rest[index]!r} is what {program} runs, not {test_file}')
-    if program in QUICK_CHECK_SCRIPTS:
-        return None if quick_check_binds(root, words[0], rest, same) else \
-            'the quick check is not the installed ct.py check with its configuration as the test file'
     return f'{words[0]!r} is not one of the accepted test runners'
 
 
@@ -1144,7 +1287,8 @@ def _reads_as_executed_failure(receipt):
 def executed_failures(root):
     """Executed failing receipts on record, for the readiness gate and ct.py record: live receipts plus the
     ct-history ledger, so a failure removed by ct-prune.py still counts. Each is
-    {key, flow_id, product_sha256, test_sha256s, problems, ledger_not_checked, unchecked}; problems is [] for a
+    {key, flow_id, product_sha256, test_sha256s, support_sha256s, problems, ledger_not_checked, unchecked};
+    support_sha256s lists the shared-helper hashes on record like test_sha256s; problems is [] for a
     receipt that validates. ledger_not_checked is None when the ledger has no record of the receipt or its record
     predates the field, else whether the ledger recorded it as a run whose steps could not run. unchecked says
     whether the run observed nothing (only steps that could not run), as every reader must treat it.
@@ -1168,29 +1312,32 @@ def executed_failures(root):
         raise ValueError(str(exc))
     found = {}
 
-    def add(key, flow_id, product_sha256, test_sha256, problems=(), ledger_not_checked=None):
+    def add(key, flow_id, product_sha256, test_sha256, problems=(), ledger_not_checked=None, support_sha256=None):
         if not isinstance(flow_id, str) or not isinstance(product_sha256, str):
             return
         entry = found.setdefault((key, flow_id, product_sha256), {
-            'key': key, 'flow_id': flow_id, 'product_sha256': product_sha256, 'test_sha256s': [], 'problems': [],
-            'ledger_not_checked': None})
+            'key': key, 'flow_id': flow_id, 'product_sha256': product_sha256, 'test_sha256s': [],
+            'support_sha256s': [], 'problems': [], 'ledger_not_checked': None})
         if ledger_not_checked is not None:
             entry['ledger_not_checked'] = ledger_not_checked
-        test_sha256 = test_sha256 if isinstance(test_sha256, str) and test_sha256 else None
-        if test_sha256 not in entry['test_sha256s']:
-            entry['test_sha256s'].append(test_sha256)
+        for field, value in (('test_sha256s', test_sha256), ('support_sha256s', support_sha256)):
+            value = value if isinstance(value, str) and value else None
+            if value not in entry[field]:
+                entry[field].append(value)
         entry['problems'].extend(p for p in problems if p not in entry['problems'])
 
+    support_field = 'test_support_sha256'
     for key, fact in live.items():
         if fact['status'] == 'fail' and fact['evidence_source'] == EXECUTED:
-            add(key, fact['flow_id'], fact['product_sha256'], fact.get('test_sha256'))
+            add(key, fact['flow_id'], fact['product_sha256'], fact.get('test_sha256'), support_sha256=fact.get(support_field))
     for bad in invalid:
         try:
             receipt = json.loads(local_file(root, bad['path']).read_text(encoding='utf-8'))
         except (OSError, ValueError):
             receipt = None
         if _reads_as_executed_failure(receipt):
-            add(bad['path'], receipt.get('flow_id'), receipt.get('product_sha256'), receipt.get('test_sha256'), bad['problems'])
+            add(bad['path'], receipt.get('flow_id'), receipt.get('product_sha256'), receipt.get('test_sha256'), bad['problems'],
+                support_sha256=receipt.get(support_field))
     problems_by_key = {bad['path']: bad['problems'] for bad in invalid}
     for key, fact in ledger.items():
         if fact['status'] != 'fail' or fact['evidence_source'] != EXECUTED:
@@ -1200,7 +1347,8 @@ def executed_failures(root):
             problems.append('the receipt on disk no longer matches its ct-history ledger record')
         # A record written before the ledger kept not_checked has None: the live receipt decides then.
         add(key, fact['flow_id'], fact['product_sha256'], fact.get('test_sha256'), problems,
-            ledger_not_checked=fact.get('not_checked') if isinstance(fact.get('not_checked'), bool) else None)
+            ledger_not_checked=fact.get('not_checked') if isinstance(fact.get('not_checked'), bool) else None,
+            support_sha256=fact.get(support_field))
     for entry in found.values():
         # Not checked only when nothing on record says an observed failure: the ledger (once it recorded the
         # field) and the receipt still on disk must both say steps could not run (ct-history.py unchecked).
@@ -1221,7 +1369,8 @@ def evidence_errors(root, flow, current, registry=None, support=None):
     """Verify a receipt. Detects drift, not dishonest assertions.
 
     `registry` (read from the project when not given) supplies run.stubs; `support` is
-    support_digest(root, registry), computed here when not given. Pass both when checking many flows."""
+    support_digests(root, registry) (or one support_digest), computed here when not given. Pass both when
+    checking many flows."""
     errors = []
     if registry is None:
         try:
@@ -1229,7 +1378,7 @@ def evidence_errors(root, flow, current, registry=None, support=None):
         except Exception:  # the caller reports an unreadable registry; without it stubs and helpers are not compared
             registry = None
     if support is None and registry is not None:
-        support = support_digest(root, registry)
+        support = support_digests(root, registry)
     fid = flow.get('id')
     last = flow.get('last_run') or {}
     try:
@@ -1265,14 +1414,15 @@ def evidence_errors(root, flow, current, registry=None, support=None):
         if executed:
             if not receipt.get('command') or not receipt.get('recorded_at'):
                 errors.append(f'{fid}: result needs command and recorded_at')
-            if receipt.get('test_sha256') != digest(local_file(root, flow.get('test_file'))):
+            if receipt.get('test_sha256') not in content_digests(local_file(root, flow.get('test_file'))):
                 errors.append(f'{fid}: test changed since execution')
             # ct.py run records the helpers next to the tests; a receipt without them cannot show
             # that a changed helper did not change the result, so it does not count.
             if not receipt.get('test_support_sha256'):
                 errors.append(f'{fid}: result does not record the test helpers it ran with (test_support_sha256); '
                               'rerun the flow with ct.py run')
-            elif support is not None and receipt['test_support_sha256'] != support:
+            elif support is not None and receipt['test_support_sha256'] not in \
+                    ((support,) if isinstance(support, str) else tuple(support)):
                 errors.append(f'{fid}: test helpers changed since execution')
         else:
             if 'command' in receipt or 'exit_code' in receipt:

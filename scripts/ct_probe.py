@@ -178,6 +178,9 @@ def target_place(target, run):
         return None, None
     if value is None:
         return None, f'base URL {declared} names a variable that is not set or is empty'
+    if re.search(r'[\\\x00-\x1f\x7f]', value):
+        # A browser drops tabs and newlines, even inside the scheme, and reads \\ as /: never this machine.
+        return None, f'base URL {value!r} has a backslash or control character, so it is not this machine'
     if value.startswith('//'):
         value = 'http:' + value
     scheme = value.split(':', 1)[0].lower() if ':' in value else ''

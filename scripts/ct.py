@@ -24,7 +24,7 @@ try:
     from ct_core import (atomic_json, digest, identity, flow_digest, local_file, redact, SECRET_TEXT, ARTIFACT_TYPES,
                          EXECUTED, evidence_errors, read_registry, run_guard, assertion_problem, hash_artifacts, run_inputs, result_fields,
                          registry_lock, interrupts_held, unblock_interrupts, save_result_in_place, support_digest, NOT_CHECKED,
-                         command_binding, CODE_LOADING_ENV, registry_shape_problem, BINDING_DOC, target_url, TRACE_RULES, trace_rules_problem, run_trace_rules)
+                         command_binding, interpreter_word, content_digest, CODE_LOADING_ENV, registry_shape_problem, BINDING_DOC, target_url, TRACE_RULES, trace_rules_problem, run_trace_rules)
     CORE_ERROR = None
 except (ImportError, SyntaxError) as exc:  # a damaged install: doctor reports it instead of a traceback
     CORE_ERROR = exc
@@ -436,7 +436,7 @@ def main():
             raise ValueError(trace_rules_problem(flow))
         rules_hash = digest(local_file(root, trace_spec['rules']))
     test = local_file(root, flow.get('test_file'))
-    test_hash = digest(test)
+    test_hash = content_digest(test)
     # Shared helpers, fixtures and configuration next to the tests: the receipt goes stale when they change.
     support_hash = support_digest(root, registry)
     attempt = root / '.clickthrough/runs' / args.run_id / 'evidence' / uuid.uuid4().hex
@@ -484,7 +484,7 @@ def main():
             else:
                 raise
     after = ct_probe.run_phase(root, probes, 'after') if probes else {}
-    if identity(root)['product_sha256'] != source['product_sha256'] or digest(test) != test_hash:
+    if identity(root)['product_sha256'] != source['product_sha256'] or content_digest(test) != test_hash:
         raise ValueError('product or test changed during execution; evidence retained, result not accepted')
     if support_digest(root, registry) != support_hash:
         # The receipt keeps the hash from before the test, so the gate will read it as stale.
@@ -530,6 +530,10 @@ def main():
     receipt = {'version': 1, 'evidence_source': EXECUTED, 'flow_id': args.flow, 'run_id': args.run_id, **source,
                'flow_sha256': flow_digest(flow), 'test_file': flow['test_file'], 'test_sha256': test_hash,
                'test_support_sha256': support_hash, 'command': command, 'test_file_in_command': names_test,
+               # A program given with a path binds only as the interpreter that ran ct.py: say which one that was,
+               # so the gate (perhaps started by another interpreter) can tell.
+               **({'ct_interpreter': sys.executable} if any(('/' in w or os.sep in w) and interpreter_word(root, w)
+                                                              for w in command) else {}),
                **({'binding_problem': binding_problem} if binding_problem else {}),
                **({'suite_command': True} if args.suite_command and not names_test else {}),
                'exit_code': code, 'status': status, 'recorded_at': datetime.now(timezone.utc).isoformat(),
@@ -553,7 +557,7 @@ def main():
         # one always reports it (and its registry update) instead of claiming none.
         stack.enter_context(interrupts_held(drop=True))
         atomic_json(receipt_path, receipt)
-        record_attempt(root / '.clickthrough/runs' / args.run_id, attempt.name)
+        record_attempt(root / '.clickthrough/runs' / args.run_id, attempt.name, args.flow)
         if outcome is not None:
             # stderr: stdout is the registry patch that callers parse and merge.
             for line in ct_probe.summary_lines(outcome):
@@ -566,9 +570,10 @@ def main():
     return code if code else (0 if status == 'pass' else 1)
 
 
-def record_attempt(run_dir, attempt):
-    """List the attempt in run.json `attempts`, so the gate notices a receipt deleted before ct-history.py
-    snapshot kept it (a run folder is not in Git). Locked: parallel flows of one run write here together."""
+def record_attempt(run_dir, attempt, flow_id):
+    """List the attempt in run.json `attempts`, and its flow in `attempt_flows`, so the gate notices a receipt
+    deleted, emptied or moved to another flow before ct-history.py snapshot kept it (a run folder is not in
+    Git). Locked: parallel flows of one run write here together."""
     import fcntl
     with open(run_dir / '.run.lock', 'a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -579,8 +584,10 @@ def record_attempt(run_dir, attempt):
         if not isinstance(meta, dict):
             return
         attempts = meta.get('attempts') if isinstance(meta.get('attempts'), list) else []
-        if attempt not in attempts:
-            atomic_json(run_dir / 'run.json', {**meta, 'attempts': attempts + [attempt]})
+        flows = meta.get('attempt_flows') if isinstance(meta.get('attempt_flows'), dict) else {}
+        if attempt not in attempts or flows.get(attempt) != flow_id:
+            atomic_json(run_dir / 'run.json', {**meta, 'attempts': attempts + [a for a in [attempt] if a not in attempts],
+                                               'attempt_flows': {**flows, attempt: flow_id}})
 
 
 def quick_check_not_checked(attempt, code):
@@ -634,6 +641,14 @@ FILE_URL = re.compile(r'''(?i)\bfile:/{1,3}[^\s'"`<>()\[\],;]*''')
 # (a container's paths). URL paths rarely start with one of these.
 MACHINE_ROOTS = {'Users', 'home', 'tmp', 'private', 'var', 'opt', 'srv', 'mnt', 'root', 'usr', 'etc', 'Volumes',
                  'workspace', 'work', 'builds', 'runner'}
+# A machine path that is not at the start of a word: behind Vite's /@fs, a hostless file-ish URL (webpack:///opt),
+# a doubled slash (//opt), a word or a dash (-isystem/opt, path-/opt). Kept inside a URL with a host, whose path
+# is a page of the product.
+EMBEDDED_PATH = re.compile(rf"""/(?:{'|'.join(sorted(MACHINE_ROOTS))})/{_PATH_CHARS}*""")
+URL_WITH_HOST = re.compile(r'[A-Za-z][\w+.-]*://[^/\s]+')
+# What follows a scrubbed path and still belongs to it: an attached remainder after a bracket or comma
+# (<local path>[tenant]/page.tsx), or spaced words that go on with a / ((acme-merger)/client/app.js).
+PATH_TAIL = re.compile(r'<local path>(\S*/\S*)?((?:\s+(?!\S*://)[^\s/]\S*/\S*)*)')
 CAPTURE_KINDS = (('screenshot', ('.png', '.jpg', '.jpeg')), ('recording', ('.webm', '.mp4')), ('trace', ('.zip', '.har')))
 
 
@@ -691,6 +706,10 @@ def export_browser_run(root, args):
             text = text.replace(place, label)
             if place.startswith('/private/'):
                 text = text.replace(place[len('/private'):], label)
+        for place, label in places:
+            # A case-insensitive disk lets a tool report the home or project in another letter case.
+            if len(place) > 1:
+                text = re.sub(re.escape(place) + r'(?![\w.-])', label, text, flags=re.I)
         text = FILE_URL.sub('<local path>', text)
         if paths:
             # Any other absolute path (a temporary --output folder, a CI or container work folder): one whose first
@@ -698,6 +717,14 @@ def export_browser_run(root, args):
             # disk would also match /users), so a URL path such as /login is kept.
             text = ABSOLUTE_PATH.sub(lambda m: '<local path>' if m.group(1) in MACHINE_ROOTS or m.group(1) in root_entries
                                      else m.group(0), text)
+
+            def embedded(m):
+                before = text[:m.start()]
+                token = before.split()[-1] if before.split() and not before[-1].isspace() else ''
+                url = URL_WITH_HOST.search(token)
+                return m.group(0) if url and not token.endswith('/@fs') else '<local path>'
+            text = EMBEDDED_PATH.sub(embedded, text)
+            text = PATH_TAIL.sub('<local path>', text)
         for token, route in kept.items():
             text = text.replace(token, route)
         return redact(text, keys, args.redact_pattern)

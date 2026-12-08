@@ -210,6 +210,27 @@ class BrowserRunExportTest(unittest.TestCase):
             for kept in ('copied to <local path> done', 'cc -I<local path> failed', 'http://127.0.0.1:4318/login'):
                 self.assertIn(kept, text)
 
+    def test_paths_behind_a_prefix_in_another_case_or_with_a_bracketed_tail_are_not_shared(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data = summary(tmp)
+            home = str(Path.home())
+            data['flows'][0]['error'] = (
+                f'ENOENT {home.swapcase()}/secret/key.txt; Failed to load http://localhost:5173/@fs/opt/acme-internal/a.ts; '
+                'webpack:///opt/acme-internal/src/a.js and //opt/acme-internal/x.js; cc -isystem/opt/acme-internal/include; '
+                'path-/opt/acme-internal/s.js; /opt/work/Projects (acme-merger)/client/app.js; '
+                '/opt/work/app/[tenant-acme]/page.tsx; /opt/work/a,b/secret-client/x.js; '
+                'retry at http://127.0.0.1:4318/home/dashboard done')
+            folder = self.project(tmp, data)
+            out = export(tmp, '--from-browser-run', folder, '--out', 'a.md')
+            self.assertEqual(out.returncode, 0, out.stderr)
+            text = (Path(tmp) / 'a.md').read_text()
+            for private in ('acme-internal', 'acme-merger', 'client/app.js', 'tenant-acme', 'page.tsx',
+                            Path(home).name.swapcase()):
+                self.assertNotIn(private, text)
+            for kept in ('ENOENT <home>/secret/key.txt', 'http://localhost:5173/@fs<local path>', 'cc -isystem<local path>',
+                         'http://127.0.0.1:4318/home/dashboard done'):
+                self.assertIn(kept, text)
+
     def test_a_journeys_own_route_stays_in_its_title_and_error(self):
         with tempfile.TemporaryDirectory() as tmp:
             data = summary(tmp)

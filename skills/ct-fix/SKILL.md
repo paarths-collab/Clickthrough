@@ -50,7 +50,8 @@ updated registry. Read `.clickthrough/guide.md` first.
    their tests are the regression check, and `ct-check.py` reports a fixed bug
    without them. Then run
    `python3 .clickthrough/bin/ct-history.py bugs --fail-on unverified_fix,test_changed`
-   and report its verdict. `fix_verified` needs an executed failing receipt
+   and report its verdict: the bug's `gate_verdict` (`--json`) or the first line
+   of the text output, which outranks what the receipts alone read. `fix_verified` needs an executed failing receipt
    before the fix and an executed passing one after, on a changed product; an
    agent-reported pass never verifies. Exit 3 means a fixed bug is not
    verified or its regression test changed since the fix (`docs/history.md`). In `decisions.md`: what was wrong, what you

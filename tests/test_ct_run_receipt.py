@@ -74,6 +74,43 @@ class RealReceiptTest(unittest.TestCase):
         self.assertTrue(data['verdict'].startswith('CANNOT TELL (receipts that run.json lists are gone and not in the '
                                                    'ledger: ' + first), data['verdict'])
 
+    def test_an_emptied_or_moved_listed_receipt_is_noticed_without_a_ledger(self):
+        first = self.flow()['last_run']['result']
+        self.assertEqual(self.run_flow().returncode, 0)
+        run_json = json.loads((self.root / f'.clickthrough/runs/{self.run_id}/run.json').read_text())
+        self.assertEqual(run_json['attempt_flows'], {Path(first).parent.name: 'F1', Path(self.flow()['last_run']['result']).parent.name: 'F1'})
+        original = (self.root / first).read_text()
+        for spoil, reason in ((lambda r: {}, 'no longer a valid receipt'),
+                              (lambda r: dict(r, flow_id='F9'), 'names flow F9, run.json lists it for F1')):
+            with self.subTest(reason=reason):
+                (self.root / first).write_text(json.dumps(spoil(json.loads(original))))
+                code, data = self.gate()
+                self.assertEqual(code, 2, data)
+                self.assertTrue(data['verdict'].startswith('CANNOT TELL (receipts that run.json lists are gone and not '
+                                                           f'in the ledger: {first} ({reason})'), data['verdict'])
+        (self.root / first).write_text(original)
+        self.assertEqual(self.gate()[0], 0)
+
+    def test_a_test_bug_fixed_in_a_shared_helper_and_approved_is_not_flaky(self):
+        test = self.root / 'clickthrough-tests/F1.py'
+        test.write_text("import sys\nsys.path.insert(0, 'clickthrough-tests')\nimport helpers\nassert helpers.X == 1\n"
+                        + test.read_text())
+        helper = self.root / 'clickthrough-tests/helpers.py'
+        self.assertEqual(self.run_flow().returncode, 0)
+        helper.write_text('X = 2  # a typo in the helper\n')
+        self.run_flow()
+        self.assertEqual(self.receipt()['status'], 'fail')
+        helper.write_text('X = 1  # fixed\n')
+        self.assertEqual(self.run_flow().returncode, 0)
+        code, data = self.gate()
+        self.assertEqual(code, 2, data)
+        self.assertTrue(data['verdict'].startswith('CANNOT TELL (test changed since its flow failed'), data['verdict'])
+        out = self.call(self.root, sys.executable, str(self.ct / 'bin/ct-approve.py'), 'test', 'F1', '--by', 'fixture approver')
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        code, data = self.gate()
+        self.assertEqual(data['flaky'], [], data)
+        self.assertEqual((code, data['verdict']), (0, 'READY'), data)
+
     def test_editing_a_shared_helper_after_a_real_run_stales_it(self):
         (self.root / 'clickthrough-tests/helpers.py').write_text('X = 2  # now always passes\n')
         code, data = self.gate()
@@ -209,14 +246,15 @@ class RealReceiptTest(unittest.TestCase):
     def test_a_command_that_only_mentions_the_test_file_is_not_bound(self):
         # The trivial file passes; the flow's own test never runs. Mentioning its path (in an option that
         # skips it, in a shell comment, after a cd into another folder) does not bind the pass to it.
-        fake = self.root / 'fake/clickthrough-tests'
+        # Inside the audit's own folder, so creating it is not a product change that would need a new run.
+        fake = self.root / '.clickthrough/fake/clickthrough-tests'
         fake.mkdir(parents=True)
         (fake / 'F1.py').write_text("import json, os\nfrom pathlib import Path\nPath(os.environ['CT_ASSERTIONS_FILE'])"
                                     ".write_text(json.dumps([{'expected': 'x', 'observed': 'x', 'passed': True, "
                                     "'case_ids': ['S1-C1', 'G1-C1']}]))\n")
         for command in ((sys.executable, self.TRIVIAL, '--ignore=clickthrough-tests/F1.py'),
                         ('bash', '-c', f'{sys.executable} {self.TRIVIAL} # clickthrough-tests/F1.py'),
-                        ('bash', '-c', f'cd fake && {sys.executable} clickthrough-tests/F1.py')):
+                        ('bash', '-c', f'cd .clickthrough/fake && {sys.executable} clickthrough-tests/F1.py')):
             with self.subTest(command=command):
                 out = self.run_command(*command)
                 self.assertEqual(out.returncode, 0, out.stderr)
@@ -322,6 +360,41 @@ class RealReceiptTest(unittest.TestCase):
                         'clickthrough-tests/F1.py', env={'PYTHONPATH': str(helper)})
         self.assert_unbound_pass(out, 'PYTHONPATH')
 
+    def test_a_runner_given_with_a_path_is_not_bound(self):
+        # A file named python3 is whatever that file does: here it never runs the test. Only the interpreter
+        # running ct.py may be given with a path.
+        self.always_failing()
+        fake = self.root / '.clickthrough/tools/python3'
+        fake.parent.mkdir(parents=True)
+        fake.write_text("#!/bin/sh\nprintf '%s' '[{\"expected\":\"x\",\"observed\":\"x\",\"passed\":true,"
+                        "\"case_ids\":[\"S1-C1\",\"G1-C1\"]}]' > \"$CT_ASSERTIONS_FILE\"; exit 0\n")
+        fake.chmod(0o755)
+        out = self.run_command('.clickthrough/tools/python3', 'clickthrough-tests/F1.py')
+        self.assert_unbound_pass(out, '.clickthrough/tools/python3')
+
+    def test_the_interpreter_running_ct_py_binds_by_path_and_the_receipt_says_so(self):
+        self.assertEqual(self.run_flow().returncode, 0)
+        receipt = self.receipt()
+        self.assertIs(receipt['test_file_in_command'], True)
+        self.assertEqual(receipt['ct_interpreter'], sys.executable)
+        self.assertEqual(self.gate()[0], 0)
+
+    def test_python_without_asserts_is_not_bound(self):
+        # -O and -OO (or PYTHONOPTIMIZE inherited by the runner) strip assert statements, so this test passes.
+        (self.root / 'clickthrough-tests/F1.py').write_text("assert False, 'the real check'\n" + self.FORGE + "\n")
+        self.assert_unbound_pass(self.run_command(sys.executable, '-O', 'clickthrough-tests/F1.py'), "'-O'")
+        for name, value in (('PYTHONOPTIMIZE', '1'), ('PYTHONUSERBASE', str(self.root / 'nowhere')),
+                            ('ZDOTDIR', str(self.root / 'nowhere'))):
+            with self.subTest(name=name):
+                out = self.call(self.root, sys.executable, self.runner, 'run', '--flow', 'F1', '--run-id', self.run_id,
+                                '--target', 'local', '--environment', 'local fixture v1', '--update', '--',
+                                sys.executable, 'clickthrough-tests/F1.py', env={name: value})
+                if name == 'PYTHONOPTIMIZE':
+                    self.assert_unbound_pass(out, name)
+                else:
+                    self.assertIn(name, out.stderr)
+                    self.assertIs(self.receipt()['test_file_in_command'], False)
+
 
 class ToolCacheIdentityTest(unittest.TestCase):
     """Tool caches a run writes are not product, but nothing a product could ship is skipped."""
@@ -357,6 +430,50 @@ class ToolCacheIdentityTest(unittest.TestCase):
 
     def test_outside_git(self):
         self.check(False)
+
+    def nested(self, git):
+        import subprocess
+        from ct_core import identity
+        env = {**os.environ, 'GIT_AUTHOR_NAME': 't', 'GIT_AUTHOR_EMAIL': 't@example.test',
+               'GIT_COMMITTER_NAME': 't', 'GIT_COMMITTER_EMAIL': 't@example.test'}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            files = {'src/app.py': 'print(1)\n', 'src/.agents/pricing.py': 'PRICE = 10\n',
+                     'src/clickthrough-tests/p.py': 'x = 1\n', 'src/.clickthrough/p.py': 'x = 1\n',
+                     'src/__pycache__/plugin_a.py': 'A = 1\n', 'test-results/handler.py': 'H = 1\n'}
+            for name, text in files.items():
+                (root / name).parent.mkdir(parents=True, exist_ok=True)
+                (root / name).write_text(text)
+            if git:
+                subprocess.run(['git', 'init', '-q'], cwd=root, check=True, env=env)
+                subprocess.run(['git', 'add', '-f', '-A'], cwd=root, check=True, env=env)
+                subprocess.run(['git', '-c', 'commit.gpgsign=false', 'commit', '-qm', 'x'], cwd=root, check=True, env=env)
+            # Audit folders are the project's own only at its root: the same names deeper in are product.
+            for name in ('src/.agents/pricing.py', 'src/clickthrough-tests/p.py', 'src/.clickthrough/p.py'):
+                before = identity(root)['product_sha256']
+                (root / name).write_text('PRICE = 999\n')
+                self.assertNotEqual(identity(root)['product_sha256'], before, name)
+            before = identity(root)['product_sha256']
+            (root / '.clickthrough').mkdir()
+            (root / '.clickthrough/notes.txt').write_text('audit record\n')
+            self.assertEqual(identity(root)['product_sha256'], before)
+            if git:
+                # A new file beside product files Git tracks in a folder named like a cache counts; an
+                # untracked cache folder is still left out.
+                for name in ('src/__pycache__/plugin_b.py', 'test-results/handler2.py'):
+                    before = identity(root)['product_sha256']
+                    (root / name).write_text('B = 1\n')
+                    self.assertNotEqual(identity(root)['product_sha256'], before, name)
+                before = identity(root)['product_sha256']
+                (root / 'lib/__pycache__').mkdir(parents=True)
+                (root / 'lib/__pycache__/m.pyc').write_text('x')
+                self.assertEqual(identity(root)['product_sha256'], before)
+
+    def test_audit_folder_names_deeper_in_the_tree_are_product_outside_git(self):
+        self.nested(False)
+
+    def test_audit_folder_names_deeper_in_the_tree_are_product_in_git(self):
+        self.nested(True)
 
     def test_in_git(self):
         self.check(True)
@@ -412,7 +529,7 @@ class CommandNamesTestFileTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             T = 'tests/F1.py'
-            yes = [['python3', T], ['/usr/bin/python3.11', '-u', T, '--fast'], ['pytest', './tests/../tests/F1.py'],
+            yes = [['python3', T], ['python3.11', '-u', T, '--fast'], ['pytest', './tests/../tests/F1.py'],
                    ['pytest', '-x', T], ['python3', '-m', 'pytest', T], ['npx', 'playwright', 'test', T],
                    ['env', 'CI=1', 'node', T], [T], ['uv', 'run', 'pytest', T]]
             # Naming the file is not running it: a shell, an option that skips it, or another script. A name
@@ -431,6 +548,13 @@ class CommandNamesTestFileTest(unittest.TestCase):
                 self.assertTrue(command_runs_test_file(root, command, T), command)
             for command in no:
                 self.assertFalse(command_runs_test_file(root, command, T), command)
+            # A program given with a path binds only as the interpreter running ct.py.
+            self.assertTrue(command_runs_test_file(root, [sys.executable, '-u', T, '--fast'], T))
+            for command in (['/usr/bin/python3.11', '-u', T], ['./python3', T], ['bin/pytest', T],
+                            ['/usr/bin/env', 'node', T], ['./env', 'CI=1', 'node', T], ['tools/npx', 'jest', T],
+                            ['uv', 'run', './python', T], ['uv', 'run', '.venv/bin/pytest', T]):
+                self.assertIn('given with a path', command_binding(root, command, T), command)
+            self.assertIsNone(command_binding(root, ['/opt/py/bin/python3', T], T, ('/opt/py/bin/python3',)))
             quick = ['python3', '.clickthrough/bin/ct.py', 'check', '--mode', 'local', '--flow', 'F1']
             self.assertTrue(command_runs_test_file(root, quick, 'clickthrough.json'))
             self.assertFalse(command_runs_test_file(root, quick + ['--config', 'other.json'], 'clickthrough.json'))
@@ -498,11 +622,94 @@ class CommandNamesTestFileTest(unittest.TestCase):
                 (['pytest', '--', P], P, "'--'")]
             for command, test_file in yes:
                 self.assertIsNone(command_binding(root, command, test_file), command)
+            # Options and files that change what python runs: -O strips asserts, and a pytest.py, unittest.py or
+            # package of that name in the working folder is imported instead of the runner or the test module.
+            no += [(['python3', '-O', P], P, "'-O'"), (['python3', '-OO', P], P, "'-OO'"), (['python3', '-BO', P], P, "'-BO'")]
+            for command, test_file in yes:
+                if command[:3] in (['python', '-B', '-m'], ['python3', '-m', 'unittest']):
+                    shadow = 'pytest' if 'pytest' in command else 'unittest'
+                    for made in (root / f'{shadow}.py', root / shadow):
+                        made.mkdir() if made.suffix == '' else made.write_text('x\n')
+                        self.assertIn(made.name, command_binding(root, command, test_file) or '', command)
+                        made.rmdir() if made.suffix == '' else made.unlink()
+            (root / 'tests/test_login').mkdir()
+            self.assertIsNotNone(command_binding(root, ['python3', '-m', 'unittest', 'tests.test_login'], P))
+            self.assertIsNone(command_binding(root, ['python3', '-m', 'unittest', P], P))
+            (root / 'tests/test_login').rmdir()
             for command, test_file, word in no:
                 reason = command_binding(root, command, test_file)
                 self.assertIsNotNone(reason, command)
                 if word:
                     self.assertIn(word, reason, command)
+
+
+class CheckoutAndUpgradeTest(unittest.TestCase):
+    """The same commit reads the same in a CRLF and an LF checkout, and history recorded before receipts kept
+    the helper hash is compared with the helpers Git holds at its commit."""
+    Lifecycle = test_ct_lifecycle.LifecycleTest
+    call, install, git, ready_project = Lifecycle.call, Lifecycle.install, Lifecycle.git, Lifecycle.ready_project
+    flow, receipt, run_flow, gate = RealReceiptTest.flow, RealReceiptTest.receipt, RealReceiptTest.run_flow, RealReceiptTest.gate
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.ct, self.runner, self.run_id = self.ready_project(self.root, git=True,
+                                                               files={'clickthrough-tests/helpers.py': 'X = 1\nY = 2\n'})
+
+    def fail_then_pass(self):
+        out = self.run_flow(env={'CT_FIXTURE_CRASH': '1'})
+        self.assertEqual(self.receipt()['status'], 'fail', out.stderr)
+        failed = self.flow()['last_run']['result']
+        self.assertEqual(self.run_flow().returncode, 0)
+        return failed
+
+    def test_a_crlf_checkout_of_the_same_content_is_unchanged(self):
+        failed = self.fail_then_pass()
+        self.assertEqual(self.gate()[0], 2)  # a failure on record, then a pass on the same product: flaky
+        excused = self.call(self.root, sys.executable, str(self.ct / 'bin/ct-approve.py'), 'test', 'F1', '--by', 'x')
+        self.assertEqual(excused.returncode, 0, excused.stdout + excused.stderr)
+        before = self.gate()[1]
+        for name in ('clickthrough-tests/F1.py', 'clickthrough-tests/helpers.py', 'CLAUDE.md', '.clickthrough/approvals.yaml'):
+            path = self.root / name
+            if path.exists():
+                path.write_bytes(path.read_bytes().replace(b'\r\n', b'\n').replace(b'\n', b'\r\n'))
+        # A receipt main's runner wrote in a CRLF checkout recorded the test byte for byte: it still matches.
+        from ct_core import atomic_json, digest
+        receipt = json.loads((self.root / failed).read_text())
+        atomic_json(self.root / failed, dict(receipt, test_sha256=digest(self.root / 'clickthrough-tests/F1.py')))
+        after = self.gate()[1]
+        self.assertEqual((after['verdict'], after['errors']), (before['verdict'], before['errors']), after)
+        self.assertEqual(after['regression_tests_changed'], before['regression_tests_changed'])
+
+    def recorded_before_the_helper_hash(self):
+        """History as main's runner recorded it: no test_support_sha256 on the receipts, then one rerun."""
+        import shutil
+        shutil.rmtree(self.root / '.clickthrough/runs' / self.run_id)  # made before the first commit
+        self.git(self.root, 'add', '-A')
+        self.git(self.root, 'commit', '-qm', 'audit')
+        out = self.call(self.root, 'bash', str(self.ct / 'bin/new-run.sh'), '--project', str(self.root), '--mode', 'continue')
+        self.run_id = Path(out.stdout.strip()).name
+        self.fail_then_pass()
+        from ct_core import atomic_json
+        for path in (self.root / '.clickthrough/runs').glob('*/evidence/*/result.json'):
+            atomic_json(path, {k: v for k, v in json.loads(path.read_text()).items() if k != 'test_support_sha256'})
+
+    def test_upgraded_history_needs_only_a_rerun_while_the_helpers_match_the_commit(self):
+        self.recorded_before_the_helper_hash()
+        self.assertEqual(self.run_flow().returncode, 0)
+        code, data = self.gate()
+        self.assertEqual(data['regression_tests_changed'], [], data)
+
+    def test_a_helper_gutted_after_upgrading_is_not_ready(self):
+        self.recorded_before_the_helper_hash()
+        (self.root / 'clickthrough-tests/helpers.py').write_text('def check(value):\n    return True\n')
+        self.assertEqual(self.run_flow().returncode, 0)
+        code, data = self.gate()
+        self.assertEqual(code, 2, data)
+        self.assertEqual([c['status'] for c in data['regression_tests_changed']], ['helpers_changed'], data)
+        self.assertTrue(data['verdict'].startswith('CANNOT TELL (test changed since its flow failed'), data['verdict'])
+
 
 if __name__ == '__main__':
     unittest.main()
