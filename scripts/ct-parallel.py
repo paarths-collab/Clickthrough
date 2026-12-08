@@ -27,7 +27,8 @@ Exit codes (the worst flow outcome wins):
     2    a flow was not run, or the runner refused or crashed without a receipt,
          or the arguments or selection were invalid, or ct-parallel itself hit an
          error (it then stops every running flow and still prints the summary)
-    130  interrupted (Ctrl-C or SIGTERM): every running flow was stopped
+    130  interrupted (Ctrl-C, SIGTERM, or SIGHUP when the terminal closes): every
+         running flow was stopped. Under nohup, SIGHUP stays ignored.
 
 Needs PyYAML.
 """
@@ -187,6 +188,11 @@ def main():
         argv, command = argv[:at], argv[at + 1:]
     args = parser.parse_args(argv)
     signal.signal(signal.SIGTERM, stop)
+    # A closed terminal must not leave the runners behind: each is in its own session,
+    # so the hang-up reaches only this tool. Started under nohup, SIGHUP is ignored on
+    # entry and is left that way.
+    if signal.getsignal(signal.SIGHUP) != signal.SIG_IGN:
+        signal.signal(signal.SIGHUP, stop)
     try:
         if not command:
             raise Usage('give the test command after --')
@@ -247,9 +253,10 @@ def main():
                 if job['process'].poll() is not None:
                     running.remove(job)
                     finish(job, root)
-    except BaseException as exc:  # Ctrl-C, SIGTERM or a bug here: never leave runners behind.
+    except BaseException as exc:  # Ctrl-C, SIGTERM, SIGHUP or a bug here: never leave runners behind.
         signal.signal(signal.SIGINT, signal.SIG_IGN)
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
         if isinstance(exc, KeyboardInterrupt):
             interrupted, why = True, 'interrupted'
         else:

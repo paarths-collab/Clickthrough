@@ -319,27 +319,58 @@ class ParallelTest(unittest.TestCase):
             self.assertEqual(outcomes['F1']['outcome'], 'pass', outcomes['F1'])
             self.assertEqual(out.returncode, 1)
 
+    def start_hanging_flows(self, tmp, preexec_fn=None):
+        """ct-parallel with three flows that hang, two at a time. Returns (process, pids of the two started tests)."""
+        run_id = make_project(tmp, [('HANG1', {}), ('HANG2', {}), ('HANG3', {})])
+        command = [sys.executable, PARALLEL, '--project', tmp, '--run-id', run_id, '--target', 'local',
+                   '--environment', 'local fixture', '--all', '--jobs', '2', '--update', '--',
+                   sys.executable, 'clickthrough-tests/F.py', '{flow_id}']
+        process = subprocess.Popen(command, cwd=tmp, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                   preexec_fn=preexec_fn)
+        self.addCleanup(stop_tool, process)
+        state = Path(tmp) / 'clickthrough-tests/state'
+        wait_for(lambda: len(list(state.glob('*.pid'))) >= 2, 'two flows to start their tests', 30)
+        pids = [int(p.read_text()) for p in state.glob('*.pid')]
+        self.assertEqual(len(pids), 2)
+        for pid in pids:
+            self.addCleanup(kill_group, pid)
+        return process, pids
+
+    def assert_stopped_everything(self, tmp, process, pids, what):
+        stdout, stderr = process.communicate(timeout=scaled(30))
+        self.assertEqual(process.returncode, 130, stderr)
+        summary = json.loads(stdout)
+        self.assertTrue(summary['interrupted'])
+        self.assertEqual(sorted(f['outcome'] for f in summary['flows']), ['error', 'error', 'not_run'])
+        for pid in pids:
+            wait_for(lambda: not pid_alive(pid), f'test process {pid} to be gone after {what}', 10)
+        self.assertTrue(all(f['status'] == 'untested' for f in registry(tmp)['flows']))
+
     def test_interrupt_kills_every_child_process_group(self):
         with tempfile.TemporaryDirectory() as tmp:
-            run_id = make_project(tmp, [('HANG1', {}), ('HANG2', {}), ('HANG3', {})])
-            command = [sys.executable, PARALLEL, '--project', tmp, '--run-id', run_id, '--target', 'local',
-                       '--environment', 'local fixture', '--all', '--jobs', '2', '--update', '--',
-                       sys.executable, 'clickthrough-tests/F.py', '{flow_id}']
-            process = subprocess.Popen(command, cwd=tmp, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                                       preexec_fn=default_sigint)
-            self.addCleanup(stop_tool, process)
-            state = Path(tmp) / 'clickthrough-tests/state'
-            wait_for(lambda: len(list(state.glob('*.pid'))) >= 2, 'two flows to start their tests', 30)
-            pids = [int(p.read_text()) for p in state.glob('*.pid')]
-            self.assertEqual(len(pids), 2)
+            process, pids = self.start_hanging_flows(tmp, preexec_fn=default_sigint)
             process.send_signal(signal.SIGINT)
-            stdout, stderr = process.communicate(timeout=scaled(30))
-            self.assertEqual(process.returncode, 130, stderr)
-            summary = json.loads(stdout)
-            self.assertEqual(sorted(f['outcome'] for f in summary['flows']), ['error', 'error', 'not_run'])
-            for pid in pids:
-                wait_for(lambda: not pid_alive(pid), f'test process {pid} to be gone after Ctrl-C', 10)
-            self.assertTrue(all(f['status'] == 'untested' for f in registry(tmp)['flows']))
+            self.assert_stopped_everything(tmp, process, pids, 'Ctrl-C')
+
+    def test_sigterm_and_sighup_stop_every_running_flow(self):
+        for name in ('SIGTERM', 'SIGHUP'):
+            with self.subTest(name), tempfile.TemporaryDirectory() as tmp:
+                # SIGHUP at its default, as in a terminal: this suite may itself run under nohup.
+                process, pids = self.start_hanging_flows(
+                    tmp, preexec_fn=lambda: signal.signal(signal.SIGHUP, signal.SIG_DFL))
+                process.send_signal(getattr(signal, name))
+                self.assert_stopped_everything(tmp, process, pids, name)
+
+    def test_sighup_stays_ignored_under_nohup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            process, pids = self.start_hanging_flows(tmp, preexec_fn=lambda: signal.signal(signal.SIGHUP, signal.SIG_IGN))
+            process.send_signal(signal.SIGHUP)
+            # Still running after the hang-up; there is nothing to wait for but time.
+            with self.assertRaises(subprocess.TimeoutExpired):
+                process.wait(timeout=1.5)
+            self.assertTrue(all(pid_alive(pid) for pid in pids))
+            process.send_signal(signal.SIGTERM)
+            self.assert_stopped_everything(tmp, process, pids, 'SIGTERM')
 
 
 def driver(tmp, body):
