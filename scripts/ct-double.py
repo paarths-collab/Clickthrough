@@ -33,7 +33,14 @@ Config file (YAML or JSON) for any other service and for scripted replies:
 Inspect from tests (JSON):
     GET    /_uf/requests[?path=<glob>]   everything received, newest last
     GET    /_uf/inbox[?to=<address>]     emails, with subject, text, html, links
-    DELETE /_uf/requests                 clear requests and inbox
+    DELETE /_uf/requests                 clear requests, inbox and sequence counters
+    DELETE /_uf/requests?to=<address>    clear only that recipient's messages and requests
+    DELETE /_uf/requests?path=<glob>     clear only requests whose path matches
+
+The /_uf/ endpoints answer no browser cross-origin request: a request that
+carries an Origin header gets 403 and no CORS headers, so a web page open in
+a browser cannot read captured links or clear them. Test code does not send
+an Origin header and is unaffected. Stub routes still answer CORS.
 
 Unmatched requests get 404 {"error": "no ct-double route"} and are still
 recorded, so you can see what the product tried to call. Authorization
@@ -47,7 +54,9 @@ Streaming is supported for the OpenAI shape only (one chunk, then [DONE]).
 import argparse
 from ct_core import redact
 import fnmatch
+import ipaddress
 import json
+import os
 import re
 import ssl
 import sys
@@ -201,16 +210,17 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):  # quiet; everything is in /_uf/requests
         pass
 
-    def _send(self, status, payload, content_type="application/json", headers=None):
+    def _send(self, status, payload, content_type="application/json", headers=None, cors=True):
         data = payload if isinstance(payload, (bytes, str)) else json.dumps(payload)
         if isinstance(data, str):
             data = data.encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(data)))
-        self.send_header("Access-Control-Allow-Origin", self.headers.get("Origin") or "*")
-        self.send_header("Access-Control-Allow-Headers", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET,POST,PUT,PATCH,DELETE,OPTIONS")
+        if cors:  # stub routes only; the /_uf/ control endpoints never send these
+            self.send_header("Access-Control-Allow-Origin", self.headers.get("Origin") or "*")
+            self.send_header("Access-Control-Allow-Headers", "*")
+            self.send_header("Access-Control-Allow-Methods", "GET,POST,PUT,PATCH,DELETE,OPTIONS")
         for key, value in (headers or {}).items():
             self.send_header(key, str(value))
         self.end_headers()
@@ -286,27 +296,53 @@ class Handler(BaseHTTPRequestHandler):
         self._send(*answer)
 
     def _introspect(self, path, query):
+        def send(status, payload):
+            return self._send(status, payload, cors=False)
+
+        if self.headers.get("Origin"):  # a browser page, not test code
+            return send(403, {"error": "/_uf/ endpoints do not answer requests that carry an Origin header"})
+        if self.command == "OPTIONS":
+            return send(204, b"")
         if path == "/_uf/requests" and self.command == "DELETE":
+            to = (query.get("to") or [None])[0]
+            pattern = (query.get("path") or [None])[0]
             with LOCK:
-                REQUESTS.clear()
-                INBOX.clear()
-                COUNTERS.clear()
-            return self._send(200, {"cleared": True})
+                if to is None and pattern is None:
+                    REQUESTS.clear()
+                    INBOX.clear()
+                    COUNTERS.clear()
+                else:
+                    needle = (to or "").lower()
+                    REQUESTS[:] = [r for r in REQUESTS if not (
+                        (pattern is None or fnmatch.fnmatchcase(r["path"], pattern))
+                        and (to is None or needle in json.dumps(r).lower()))]
+                    if to is not None and pattern is None:
+                        INBOX[:] = [m for m in INBOX if not any(needle == t.lower() for t in m["to"])]
+            return send(200, {"cleared": True, "scoped": not (to is None and pattern is None)})
         if path == "/_uf/requests":
             pattern = (query.get("path") or ["*"])[0]
             with LOCK:
                 items = [r for r in REQUESTS if fnmatch.fnmatchcase(r["path"], pattern)]
-            return self._send(200, items)
+            return send(200, items)
         if path == "/_uf/inbox":
             to = (query.get("to") or [None])[0]
             with LOCK:
                 items = [m for m in INBOX if not to or any(to.lower() == t.lower() for t in m["to"])]
-            return self._send(200, items)
+            return send(200, items)
         if path == "/_uf/health":
-            return self._send(200, {"ok": True, "presets": sorted(PRESETS), "routes": len(CONFIG["routes"])})
-        return self._send(404, {"error": "unknown /_uf endpoint"})
+            return send(200, {"ok": True, "presets": sorted(PRESETS), "routes": len(CONFIG["routes"])})
+        return send(404, {"error": "unknown /_uf endpoint"})
 
     do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = do_OPTIONS = do_HEAD = _handle
+
+
+def is_loopback(host):
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
 
 
 def main():
@@ -322,6 +358,12 @@ def main():
     args = parser.parse_args()
     PRESETS.update(args.preset)
     RECORD = args.record
+    if RECORD:  # recordings hold request bodies: owner-only, also when the file already exists
+        os.close(os.open(RECORD, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600))
+        os.chmod(RECORD, 0o600)
+    if not is_loopback(args.host):
+        print(f"warning: ct-double is listening on {args.host}, not loopback. Anyone who can reach this "
+              "address can read captured emails and request bodies and clear them.", file=sys.stderr, flush=True)
     if args.config:
         with open(args.config, encoding="utf-8") as handle:
             text = handle.read()
