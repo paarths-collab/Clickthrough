@@ -125,6 +125,21 @@ class ExecutionTests(unittest.TestCase):
         self.assertNotIn('::warning', log)
         self.assertIn('Protected paths match the base revision.', summary)
 
+    def test_hostile_file_names_never_start_a_log_line_with_a_workflow_command(self):
+        # The runner trims leading whitespace before it looks for "::", so the indentation is
+        # not what keeps these out; every guard line starts with fixed text or a status letter.
+        self.install_guard_and_commit_base()
+        self.write('clickthrough-tests/::error title=forged::committed.py', 'x\n')
+        self.commit()
+        self.write('clickthrough-tests/::error title=forged::untracked.py', 'x\n')
+        code, log, summary = self.run_job('warn')
+        self.assertEqual(code, 0, log)
+        self.assertIn('forged', log)                                  # the names were printed
+        commands = [line.lstrip() for line in log.splitlines() if line.lstrip().startswith('::')]
+        self.assertEqual(commands, ['::warning title=Protected tests or policy changed::Independent review is '
+                                    'required. The job summary lists the changed paths.'])
+        self.assertFalse([line for line in summary.splitlines() if line.lstrip().startswith('::')])
+
     def test_edited_approvals_warn_and_name_the_file(self):
         self.install_guard_and_commit_base()
         self.write('.clickthrough/approvals.yaml', 'approved: rewritten\n')
