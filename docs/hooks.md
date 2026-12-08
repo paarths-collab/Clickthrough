@@ -6,20 +6,57 @@ before it says "done". That is an instruction, and agents skip instructions.
 about to finish its turn, the hook looks at the evidence and, if it no longer
 supports "done", sends the agent back with the exact next command.
 
-It is opt-in. Installing Clickthrough does not enable it.
+It is opt-in. Installing Clickthrough does not enable it: without
+`--with-hook` the installer never creates or changes a Claude Code settings file.
 
 Based on the Claude Code hooks reference, <https://code.claude.com/docs/en/hooks>
 (the `Stop` event, its `stop_hook_active` input field and its `decision`/`reason`
-output).
+output; checked on 2026-12-08).
 
 ## Enable it
 
-1. The hook script must be in the project: `.clickthrough/bin/ct-hook.py`.
-   `install.sh` copies it there with the other scripts; for a project installed
-   before that, copy `scripts/ct-hook.py` from this pack next to `ct-check.py`.
-2. Merge the contents of `hooks/claude-code-stop-hook.example.json` into
-   `.claude/settings.json` (shared with the team) or `.claude/settings.local.json`
-   (just you). If you already have a `hooks` object, add the `Stop` entry to it:
+With the installer (claude, both or plugin mode):
+
+```bash
+./install.sh claude /path/to/product --with-hook
+```
+
+`install.sh` copies `ct-hook.py` into `.clickthrough/bin/` in every mode. With
+`--with-hook` it also adds the `Stop` entry from
+`hooks/claude-code-stop-hook.example.json` (the one source for it) to the
+project's `.claude/settings.json`:
+
+- It writes only the project file `.claude/settings.json`, the one the
+  settings page says to commit for the team
+  (<https://code.claude.com/docs/en/settings>, "Settings files and who they
+  affect"). It never writes `~/.claude/settings.json` or
+  `.claude/settings.local.json`.
+- Every other key and every other hook in the file is kept. The file is
+  rewritten as two-space-indented JSON, so its formatting can change; its content
+  does not.
+- When a `Stop` hook whose `command` or `args` names `ct-hook.py` is already
+  there, nothing is written, so running the install again leaves the file
+  byte-identical.
+- The file is backed up with the other managed paths before the change, written
+  in one step (a temporary file renamed over it), and restored if a later
+  install step fails.
+- A file that is not valid JSON, is not a JSON object, has a `hooks` that is not
+  an object, or a `hooks.Stop` that is not a list is refused before anything is
+  changed ("No files changed"). Fix it and rerun.
+- `--with-hook` with `codex` or `cursor` mode is refused: the hook is for
+  Claude Code only.
+
+A project `.claude/settings.json` hook also runs in a cloud session with one
+repository, once the file is committed
+(<https://code.claude.com/docs/en/cloud-environments>, "What carries over from
+your setup"), so the check reaches those sessions too. Hooks from several
+settings files add up rather than replace each other (hooks reference, hook
+locations), so an entry you keep in `.claude/settings.local.json` and the
+installer's entry would both run; keep one.
+
+By hand: merge the contents of `hooks/claude-code-stop-hook.example.json` into
+`.claude/settings.json` (shared with the team) or `.claude/settings.local.json`
+(just you). If you already have a `hooks` object, add the `Stop` entry to it:
 
 ```json
 {
@@ -105,8 +142,9 @@ hooks reference documents for `Stop`.
 Guarantees:
 
 - It never blocks twice for the same state, and never blocks when
-  `stop_hook_active` is true. Claude Code also caps consecutive stop-hook
-  continuations on its own.
+  `stop_hook_active` is true. Claude Code also limits stop hooks on its own:
+  the hooks reference (`Stop` input) says "Claude Code applies an
+  8-consecutive-continuation cap" and then ends the turn.
 - "Could not check" is reported as unverified, never as a pass, and never
   blocks. The unverified message is returned as `systemMessage`, which Claude
   Code shows to the user only; the agent does not see it. Only a block
@@ -130,7 +168,8 @@ Guarantees:
 
 ## Turn it off
 
-- Delete the `Stop` entry from your settings file, or
+- Delete the `Stop` entry from your settings file (running the installer again
+  without `--with-hook` does not remove it), or
 - set `"disableAllHooks": true` in a settings file (this turns off every hook,
   not only this one), or
 - for one run: `claude --settings '{"disableAllHooks": true}'`.
@@ -148,11 +187,14 @@ pre-commit step is the enforcement.
 
 ## Shipping it as an option (maintainers)
 
-- `install.sh` already copies `ct-hook.py` into `.clickthrough/bin/` and keeps
-  installation away from `.claude/settings.json`: enabling stays a manual step
-  (or a separate explicit flag such as `--with-hook` that merges the snippet while
-  preserving existing settings, as `enable_plugin` does).
-- Plugin install: a plugin may ship `hooks/hooks.json`, but that enables the hook
-  for everyone who enables the plugin, so do not put this hook there. The plugin
+- `install.sh` copies `ct-hook.py` into `.clickthrough/bin/` in every mode and
+  touches `.claude/settings.json` only with `--with-hook` (or in plugin mode, to
+  enable the plugin). The merge lives in `scripts/ct-install.py`
+  (`plan_stop_hook`), which reads the entry from
+  `hooks/claude-code-stop-hook.example.json`; change the entry there.
+- Plugin install: a plugin may ship `hooks/hooks.json`, but "When a plugin is
+  enabled, its hooks merge with your user and project hooks" (hooks reference),
+  so it would be on for everyone who enables the plugin and could not be opt-in
+  per project. Do not put this hook there. The plugin
   manifest needs no change for the opt-in example. If a plugin-level opt-in is
   wanted later, the command would use `${CLAUDE_PLUGIN_ROOT}/scripts/ct-hook.py`.

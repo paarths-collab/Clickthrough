@@ -8,6 +8,10 @@
 #   ./install.sh plugin <project-path>    no skills copied; .claude/settings.json enables
 #                                         the clickthrough plugin (see the note below)
 #
+# Options, after the project path (claude, both and plugin modes only):
+#   --with-hook   add the Clickthrough Stop hook to the project's .claude/settings.json
+#                 (docs/hooks.md); without it no Claude Code settings are touched
+#
 # Safe to run again: it updates the skills, guide and scripts, and leaves
 # your registry (flows.yaml), tool-gaps.md and run folders alone. It never
 # deletes anything.
@@ -23,9 +27,9 @@
 # so use claude mode when cloud sessions need the skills.
 set -euo pipefail
 
-usage() { sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+usage() { sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 
-if [ $# -eq 2 ]; then
+if [ $# -ge 2 ] && [ "${!#}" != "--transaction" ]; then
   exec python3 "$(dirname "${BASH_SOURCE[0]}")/scripts/ct-install.py" "$@"
 fi
 [ $# -eq 3 ] && [ "$3" = "--transaction" ] || usage
@@ -160,16 +164,18 @@ JSON
     echo "plugin   -> created .claude/settings.json (marketplace + plugin enabled)"
   elif command -v python3 >/dev/null 2>&1; then
     python3 - "$settings" <<'PY'
-import json, sys
+import json, os, sys
 path = sys.argv[1]
 with open(path, encoding="utf-8") as f:
     data = json.load(f)
 data.setdefault("extraKnownMarketplaces", {})["clickthrough"] = {
     "source": {"source": "github", "repo": "paarths-collab/Clickthrough"}}
 data.setdefault("enabledPlugins", {})["clickthrough@clickthrough"] = True
-with open(path, "w", encoding="utf-8") as f:
-    json.dump(data, f, indent=2)
-    f.write("\n")
+tmp = path + ".ct-tmp"
+with open(tmp, "w", encoding="utf-8") as f:
+    f.write(json.dumps(data, indent=2) + "\n")
+os.chmod(tmp, os.stat(path).st_mode & 0o7777)
+os.replace(tmp, path)  # one step: a reader never sees half a settings file
 PY
     echo "plugin   -> added the marketplace and plugin to .claude/settings.json"
   else
