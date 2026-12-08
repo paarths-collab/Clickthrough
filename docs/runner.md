@@ -387,6 +387,29 @@ One policy applies to reports and CI:
 - Exit 1: invalid audit data. Exit 2 with `--require-ready`: valid data but not
   READY. Exit 0 without the flag means validation succeeded, not release approval.
 
+### Exit codes
+
+Across the tools, 0 is success and 130 is an interrupt. The other codes are not
+one scale: 2 means "not READY" from the gate but "could not run" from the
+runners, so read each tool's row.
+
+| Tool | 0 | 1 | 2 | Other |
+| --- | --- | --- | --- | --- |
+| `ct-check.py` | data valid (with `--require-ready`: READY) | invalid audit data | valid data, not READY (only with `--require-ready`) | |
+| `ct.py run` | the flow passed | the flow failed, or the run was refused before anything ran (the message says which) | no `flows.yaml` or PyYAML (also the test's own exit 2, which it passes through) | the test's own nonzero exit code; 130 interrupted, no result |
+| `ct.py record` | the walk passed | the walk failed, or it was refused | no `flows.yaml` or PyYAML | 130 interrupted |
+| `ct.py status`, `resume`, `recheck` | done | bad input | no `flows.yaml` or PyYAML | |
+| `ct.py export` | done | bad input or refused | PyYAML missing | |
+| `ct.py doctor` | every required check passed | a required check failed | | |
+| `ct.py check` (quick check) | every journey passed | a journey failed (observed) | a step could not run (not checked), or a setup error | |
+| `ct-review.py` | done | refused (bad packet, findings or arguments) | | |
+| `ct-summary.py` | READY | error | NOT READY or CANNOT TELL | |
+| `ct-parallel.py` | every selected flow passed | a flow failed | a flow was not run, or a refusal or error | 130 interrupted |
+| `ct-repeat.py` | stable pass | error | | 3 flaky, 4 stable fail |
+| `ct-run-all.py` | as `ct-parallel.py` | error | flows not run (for example credentials missing) | |
+| `ct-trace.py check` | every rule passed | invalid trace or rules | | 4 a rule failed |
+| `ct-guard.py` | protected paths unchanged | changed | could not verify | |
+
 ## Compare reports and share evidence
 
 ```bash
