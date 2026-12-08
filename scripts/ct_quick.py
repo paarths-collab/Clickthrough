@@ -1235,8 +1235,9 @@ def run_step(step, index, flow, actors, origin, expect, faults, clocks, folder, 
     elif action in ('back', 'forward'):
         before = page.url
         response = page.go_back() if action == 'back' else page.go_forward()
-        if response is None and page.url == before:
-            raise NotChecked(f'{action}: not checked: there is no page to go {action} to in this actor\'s history')
+        # A new tab starts on about:blank, so going back from the first page "succeeds" and leaves the app.
+        if response is None and (page.url == before or not page.url.startswith(origin + '/')):
+            raise NotChecked(f'{action}: not checked: there is no page of the app to go {action} to in this actor\'s history')
     elif action in ('clear_cookies', 'save_cookies', 'restore_cookies'):
         label = step.get('label', COOKIE_LABEL)
         event = {'kind': 'cookies', 'step': index, 'actor': actor, 'action': action}

@@ -994,12 +994,13 @@ class FakePage:
         return self.travel(1)
 
     def travel(self, by):
-        history = self.app.history.setdefault(self.actor, [])
+        """As in Chromium: the tab's history starts with about:blank, and going back to it gives no response."""
+        history = ['about:blank'] + self.app.history.setdefault(self.actor, [])
         at = history.index(self.url) if self.url in history else len(history) - 1
         if not 0 <= at + by < len(history):
             return None
         self.url = history[at + by]
-        return FakeResponse(self.url, 200)
+        return None if self.url == 'about:blank' else FakeResponse(self.url, 200)
 
     def content(self):
         return ' '.join(self.dom.values())
@@ -1938,7 +1939,7 @@ class HistoryAndCookieTests(unittest.TestCase):
             with self.subTest(action=action):
                 flow, _, _ = self.run_steps([GOTO, {'action': action}, TITLE])
                 self.assertEqual(flow['status'], 'not_checked')
-                self.assertIn(f'{action}: not checked: there is no page to go {action} to', flow['error'])
+                self.assertIn(f'{action}: not checked: there is no page of the app to go {action} to', flow['error'])
                 self.assertEqual([e['status'] for e in flow['step_log']], ['done', 'not checked', 'not run'])
 
 
