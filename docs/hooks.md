@@ -53,8 +53,14 @@ once Claude enters a worktree and follows later `cd` commands
 input fields). So the root is resolved in this order:
 
 1. the nearest directory at or above the event `cwd` that has
-   `.clickthrough/flows.yaml`;
-2. otherwise the same search from `${CLAUDE_PROJECT_DIR}`;
+   `.clickthrough/flows.yaml`. When `cwd` is inside a git work tree the search
+   stops at that work tree's top level, so a worktree nested inside the main
+   checkout (as under `.claude/worktrees/`) never resolves to the main
+   checkout's registry. If that work tree has no registry the result is "no
+   project", and steps 2 and 3 are skipped (falling back to
+   `${CLAUDE_PROJECT_DIR}` would check the original checkout again);
+2. outside any git work tree, or when `cwd` is missing: the same search from
+   `${CLAUDE_PROJECT_DIR}`;
 3. otherwise the same search from the hook process's own working directory.
 
 If none has a registry, the hook allows. It fingerprints that project, writes

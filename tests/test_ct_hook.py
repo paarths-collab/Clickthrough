@@ -240,6 +240,26 @@ class HookWorktreeTest(unittest.TestCase):
         self.assertEqual(result.get('decision'), 'block', result)
         self.assertIn('failing: FX', result['reason'])
 
+    def git(self, cwd, *args):
+        env = {**os.environ, 'GIT_AUTHOR_NAME': 'Test Fixture', 'GIT_AUTHOR_EMAIL': 'fixture@example.com',
+               'GIT_COMMITTER_NAME': 'Test Fixture', 'GIT_COMMITTER_EMAIL': 'fixture@example.com'}
+        out = subprocess.run(['git', '-c', 'commit.gpgsign=false', *args], cwd=cwd, text=True, capture_output=True, env=env)
+        self.assertEqual(out.returncode, 0, out.stderr)
+
+    def test_nested_worktree_without_a_registry_does_not_resolve_to_the_main_checkout(self):
+        a = self.project('A', stub_checker(errors=['FA: stale result; product content changed']))
+        self.git(a, 'init', '-q')
+        self.git(a, 'add', 'app.py')
+        self.git(a, 'commit', '-q', '-m', 'init')  # the registry stays untracked, so a worktree lacks it
+        worktree = a / '.claude/worktrees/w1'
+        self.git(a, 'worktree', 'add', '-q', str(worktree))
+        self.assertFalse((worktree / '.clickthrough/flows.yaml').exists())
+        self.assertEqual(self.hook(a, cwd=worktree, project_dir=a), {})  # not the main checkout's stale FA
+        self.assertEqual(self.hook(a, cwd=worktree / 'sub-that-does-not-exist', project_dir=a), {})
+        self.assertFalse((a / '.clickthrough/runs').exists())
+        self.assertFalse((worktree / '.clickthrough/runs').exists())
+        self.assertEqual(self.hook(a, cwd=a, project_dir=a).get('decision'), 'block')  # the main checkout itself is checked
+
 
 FAKE_CHECKER = '''import json, os
 from pathlib import Path
