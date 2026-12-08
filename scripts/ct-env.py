@@ -349,9 +349,18 @@ class Stack:
                     'note': 'up has not started anything' + ('; port is in use by a process this tool did not start' if port_open(self.port) else '')}
         owner = group_state(state)
         checks = self.checks()
-        return {**base, 'up': True, 'pid': state['pid'], 'process': 'running' if owner == 'ours' else 'exited',
-                'log': state['log'], 'started_at': state['started_at'], 'services': checks,
-                'healthy': all(c['ok'] for c in checks)}
+        result = {**base, 'up': True, 'pid': state['pid'], 'log': state['log'], 'started_at': state['started_at'],
+                  'services': checks, 'healthy': all(c['ok'] for c in checks)}
+        if state.get('boot_detached'):
+            result['process'] = 'detached (ownership cannot be proven)'
+        elif owner == 'ours':
+            result['process'] = 'running'
+        else:
+            # A foreground boot that is gone means the stack is gone, whatever answers on the port now.
+            # A record without boot_detached (older ct-env) is treated the same way.
+            result.update(process='exited', healthy=False, note='the process up started has exited' + (
+                '; the port is answered by something ct-env did not start' if port_open(self.port) else ''))
+        return result
 
 
 # ---- subcommands -------------------------------------------------------------------
@@ -361,8 +370,12 @@ def cmd_up(stack, args):
     if state:
         current = stack.status()
         if current['healthy']:
-            say(f'already up (started by ct-env, pid {state["pid"]}); nothing to do')
+            how = 'boot detached, so ownership cannot be proven' if state.get('boot_detached') else 'started by ct-env'
+            say(f'already up ({how}, pid {state["pid"]}); nothing to do')
             return 0
+        if current['process'] == 'exited' and port_open(stack.port):
+            raise EnvError(f'the process up started has exited and port {stack.port} is answered by something ct-env '
+                           'did not start; it will not adopt or stop it. Stop it yourself, then run down and up')
         raise EnvError('an earlier up left a record but the stack is not healthy; run down first')
     boot = command_of(stack.run, 'boot')
     if boot is None:
@@ -401,6 +414,11 @@ def cmd_up(stack, args):
         stop_group(state, 10, proc)
         stack.state_path.unlink()
         raise
+    # boot exited 0 before the checks passed: daemons serve, and a later answer on the port cannot be tied to boot.
+    state['boot_detached'] = proc.poll() is not None
+    atomic_json(stack.state_path, state)
+    if state['boot_detached']:
+        say('note: run.boot exited and left daemons serving; status cannot prove later answers come from them')
     say(f'up: healthy at {stack.base_url} (pid {proc.pid}, log {state["log"]})')
     return 0
 
@@ -480,9 +498,11 @@ def names_in(text):
     return list(dict.fromkeys(found))
 
 
-def cmd_personas(root, name):
+def cmd_personas(root, name, check=False):
     registry = read_registry(root)
     run = registry.get('run') if isinstance(registry.get('run'), dict) else {}
+    passed = [n for n in run.get('env') or [] if isinstance(n, str)] if isinstance(run.get('env'), list) else []
+    problems = []
     target = next((t for t in registry.get('targets') or [] if isinstance(t, dict) and t.get('name') == name), {})
     accounts = target.get('accounts') if isinstance(target.get('accounts'), dict) else {}
     personas = registry.get('personas') or []
@@ -501,9 +521,19 @@ def cmd_personas(root, name):
                 names.append(accounts[role])
         names = [n for n in dict.fromkeys(names) if isinstance(n, str) and VAR.fullmatch(n)]
         say(f'{p.get("id")}  {p.get("name", "")}  goal: {p.get("goal", "")}')
-        say('    auth: ' + hint_text(hint, names + [str(n) for n in run.get('env') or [] if isinstance(n, str)]))
+        say('    auth: ' + hint_text(hint, names + passed))
         if names:
             say('    env:  ' + ', '.join(f'{n} ({"set" if n in os.environ else "unset"})' for n in names))
+        outside = [n for n in names if n not in passed]
+        if outside:
+            say('    not passed to seed/boot: add it to run.env: ' + ', '.join(outside))
+        if not names:
+            problems.append(f'{p.get("id")} names no environment variable')
+        problems += [f'{p.get("id")}: {n} is not set' for n in names if n not in os.environ]
+        problems += [f'{p.get("id")}: {n} is not in run.env' for n in outside]
+    if check and problems:
+        say('personas --check failed: ' + '; '.join(problems))
+        return 1
     return 0
 
 
@@ -534,14 +564,17 @@ def main():
     up = subs.add_parser('up')
     up.add_argument('--wait', type=float, default=60, help='seconds to wait for every service check (default 60)')
     up.add_argument('--reinstall', action='store_true', help='run run.install even if it already ran')
-    for name in ('seed', 'reset', 'down', 'status', 'personas'):
+    for name in ('seed', 'reset', 'down', 'status'):
         subs.add_parser(name)
+    personas = subs.add_parser('personas')
+    personas.add_argument('--check', action='store_true',
+                          help='exit 1 if a persona names no variable, or a named variable is unset or not in run.env')
     args = parser.parse_args()
     if (args.timeout is not None and args.timeout <= 0) or (args.action == 'up' and args.wait <= 0):
         raise EnvError('timeouts must be positive')
     root = Path(args.project).resolve()
     if args.action == 'personas':
-        return cmd_personas(root, args.target)
+        return cmd_personas(root, args.target, args.check)
     stack = Stack(root, args.target)
     if args.action == 'status':
         return cmd_status(stack, args)

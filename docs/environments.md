@@ -45,7 +45,10 @@ personas:
 - **`boot`** runs as a background process group (`up` returns once it is healthy).
   Use the foreground form of the command (`docker compose up`, not `up -d`). If
   `boot` starts detached daemons and exits 0, `up` keeps waiting for the
-  checks, and `run.stop` must be a real command that stops them.
+  checks, and `run.stop` must be a real command that stops them. `up` records
+  `boot_detached: true` in that case, and `status` then reports `process:
+  detached (ownership cannot be proven)`: ct-env cannot tell its daemons from
+  anything else answering on the port.
 - **`services`** are checked until all pass or `--wait` expires. `GET /path` is
   relative to `base_url` and must answer 200 to 399; `TCP localhost:PORT` must
   accept a connection. Hosts are loopback only. With no `services`, `GET /` on
@@ -67,6 +70,11 @@ personas:
   and `CT_BASE_URL`. `up` prints which allow-listed names were passed and which
   were not set, never values. Put local test values in your shell or a git-ignored
   file you export from; do not put them in the registry.
+- **`personas`** lists the variable names each persona's `auth` hint, `env` list
+  or the target's `accounts` refer to, and marks a name that is not in `run.env`
+  as "not passed to seed/boot": seed would create that account without it.
+  `personas --check` exits 1 when a persona names no variable, or a named
+  variable is unset in this shell or missing from `run.env`.
 
 `env` is not part of the current `templates/flows.yaml` `run:` block. The tool
 reads it when present, so adding it to the template is the only change needed.
@@ -83,7 +91,9 @@ reads it when present, so adding it to the template is the only change needed.
   beside it, in a private folder that the installer git-ignores. `down` signals the
   group only after checking that the pid still has the recorded start time; a
   reused pid is left alone. It sends SIGTERM, then SIGKILL, and reports if the
-  port still answers afterwards.
+  port still answers afterwards. When a foreground `boot` has exited, `status`
+  reports `healthy: false` even if something now answers on the port, and `up`
+  refuses instead of printing "already up".
 - **No unbounded waits.** Defaults: install 600 s, seed 120 s, reset 120 s,
   stop 30 s, health wait 60 s. A step that overruns, or is interrupted with
   Ctrl-C, has its process group killed. Processes a step leaves running in its

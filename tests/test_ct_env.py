@@ -341,6 +341,84 @@ class EnvTest(unittest.TestCase):
         for pid in ('P1', 'P2', 'P3', 'P4'):
             self.assertIn(pid, out)
 
+    def wait_until(self, condition, what, limit=60):
+        deadline = time.time() + limit
+        while not condition():
+            if time.time() > deadline:
+                self.fail('timed out waiting until ' + what)
+            time.sleep(0.2)
+
+    def answers(self):
+        try:
+            return self.get('/health') == 'ok'
+        except OSError:
+            return False
+
+    def test_foreign_listener_after_boot_exits_is_not_reported_healthy(self):
+        self.write()
+        self.assertEqual(self.ct('up').returncode, 0)
+        pgid = self.state()['pgid']
+        self.assertFalse(self.state().get('boot_detached'))
+        os.killpg(pgid, signal.SIGKILL)
+        self.wait_until(lambda: not self.alive(pgid), 'the boot group is gone')
+        self.wait_until(lambda: not self.answers(), 'the port is free')
+        other = self.root / 'other'
+        other.mkdir()
+        (other / 'app.py').write_text(APP)
+        stranger = subprocess.Popen([sys.executable, 'app.py', str(self.port)], cwd=other, start_new_session=True)
+        self.extra.append(stranger)
+        self.wait_until(self.answers, 'the unrelated listener answers')
+
+        status = self.ct('status')
+        self.assertEqual(status.returncode, 1, status.stdout)
+        report = json.loads(status.stdout)
+        self.assertFalse(report['healthy'])
+        self.assertEqual(report['process'], 'exited')
+        self.assertIn('did not start', report['note'])
+        up = self.ct('up')
+        self.assertNotEqual(up.returncode, 0)
+        self.assertNotIn('already up', up.stdout)
+        self.assertIn('did not start', up.stderr)
+        self.assertIsNone(stranger.poll())
+        self.assertTrue(self.answers())
+
+    def test_detached_boot_is_reported_as_detached(self):
+        pidfile = self.root / 'daemon.pid'
+        boot = ('import subprocess, sys; d = subprocess.Popen([sys.executable, "app.py", sys.argv[1]], '
+                f'start_new_session=True); open({str(pidfile)!r}, "w").write(str(d.pid))')
+        stop = f'import os, signal; os.kill(int(open({str(pidfile)!r}).read()), signal.SIGKILL)'
+        self.write(run={'boot': [sys.executable, '-c', boot, str(self.port)], 'stop': [sys.executable, '-c', stop]})
+        self.addCleanup(lambda: pidfile.exists() and subprocess.run(['kill', '-9', pidfile.read_text()], capture_output=True))
+        up = self.ct('up')
+        self.assertEqual(up.returncode, 0, up.stderr + up.stdout)
+        self.assertIs(self.state().get('boot_detached'), True)
+        report = json.loads(self.ct('status').stdout)
+        self.assertIn('detached', report['process'])
+        self.assertTrue(report['healthy'])
+        again = self.ct('up')
+        self.assertEqual(again.returncode, 0, again.stderr)
+        self.assertIn('ownership cannot be proven', again.stdout)
+
+    def test_personas_flags_names_seed_never_sees(self):
+        personas = [{'id': 'P1', 'name': 'Owner', 'auth': 'password in CT_OWNER_PASSWORD'}]
+        self.write(run={'env': []}, personas=personas)
+        secret = 'owner-secret-value'
+        listed = self.ct('personas', env={'CT_OWNER_PASSWORD': secret})
+        self.assertEqual(listed.returncode, 0, listed.stderr)
+        self.assertIn('not passed to seed/boot', listed.stdout)
+        check = self.ct('personas', '--check', env={'CT_OWNER_PASSWORD': secret})
+        self.assertEqual(check.returncode, 1, check.stdout)
+        self.assertIn('CT_OWNER_PASSWORD is not in run.env', check.stdout)
+        self.write(run={'env': ['CT_OWNER_PASSWORD']}, personas=personas)
+        self.assertEqual(self.ct('personas', '--check').returncode, 1, 'an unset variable fails the check')
+        ok = self.ct('personas', '--check', env={'CT_OWNER_PASSWORD': secret})
+        self.assertEqual(ok.returncode, 0, ok.stdout)
+        self.assertNotIn('not passed', ok.stdout)
+        self.write(personas=[{'id': 'P2', 'name': 'Guest', 'auth': 'seeded'}])
+        self.assertEqual(self.ct('personas', '--check').returncode, 1, 'a persona with no variable fails the check')
+        for result in (listed, check, ok):
+            self.assertNotIn(secret, result.stdout + result.stderr)
+
     def test_personas_does_not_need_a_runnable_target(self):
         self.write(target={'confirmed_by': ''}, personas=[{'id': 'P1', 'name': 'Owner', 'auth': 'seeded'}])
         result = self.ct('personas')
