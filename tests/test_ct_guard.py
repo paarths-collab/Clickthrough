@@ -151,12 +151,28 @@ class DefaultSetTests(GuardTestCase):
                 self.assertIn(name, result.stdout)
                 git(self.root, 'checkout', '--', name)
 
+    def test_flow_list_and_quick_check_journeys_are_protected(self):
+        # Deleting a flow from flows.yaml means it is never run; weakening a journey's
+        # assertion in clickthrough.json means it passes on a broken page.
+        self.installed_project()
+        write(self.root, '.clickthrough/flows.yaml', 'flows:\n  - id: F1\n  - id: F2\n')
+        write(self.root, 'clickthrough.json', '{"flows": [{"steps": [{"action": "text", "value": "Saved"}]}]}\n')
+        self.commit()
+        self.assertEqual(self.guard('--base', 'HEAD').returncode, 0)
+        write(self.root, '.clickthrough/flows.yaml', 'flows:\n  - id: F1\n')
+        write(self.root, 'clickthrough.json', '{"flows": [{"steps": [{"action": "count", "value": 1}]}]}\n')
+        result = self.guard('--base', 'HEAD')
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn('M\t.clickthrough/flows.yaml', result.stdout)
+        self.assertIn('M\tclickthrough.json', result.stdout)
+
     def test_missing_defaults_are_listed_as_not_present(self):
         self.installed_project()
         result = self.guard('--base', 'HEAD')
         self.assertEqual(result.returncode, 0)
         self.assertIn('userflow-tests (not present)', result.stdout)
         self.assertIn('.github/workflows (not present)', result.stdout)
+        self.assertIn('clickthrough.json (not present)', result.stdout)
         self.assertIn('  clickthrough-tests\n', result.stdout)
 
     def test_path_adds_to_defaults_and_only_replaces_them(self):

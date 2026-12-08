@@ -262,6 +262,19 @@ class MissingCredentialTests(RunAllTestCase):
         self.assertTrue(gate.stdout.startswith('## Clickthrough: CANNOT TELL'), gate.stdout)
         self.assertNotIn('NOT READY', gate.stdout)
 
+    def test_an_empty_key_counts_as_missing(self):
+        # GitHub Actions sets `${{ secrets.NAME }}` to an empty string in a fork's pull request.
+        root = self.keyed_project()
+        done = self.run_all(root, env=self.clean_env(GITHUB_ACTIONS='true', CT_FIXTURE_KEY=''))
+        self.assertEqual(done.returncode, 2, done.stderr)
+        schedule = json.loads(done.stdout)
+        self.assertEqual(schedule['missing_env'], ['CT_FIXTURE_KEY'])
+        self.assertEqual(schedule['flows'], [])
+        self.assertFalse((root / '.clickthrough/runs').exists())
+        self.assertEqual(self.registry(root)['flows'][0]['status'], 'untested')
+        gate = self.summary(root)
+        self.assertTrue(gate.stdout.startswith('## Clickthrough: CANNOT TELL'), gate.stdout)
+
     def test_running_anyway_records_the_failure_the_old_loop_blamed_on_the_product(self):
         root = self.keyed_project()
         done = self.run_all(root, '--allow-missing-env')

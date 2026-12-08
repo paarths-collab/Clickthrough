@@ -240,11 +240,13 @@ def interpret(text, exit_code=None, stderr="", require_review=False):
     return result
 
 
-def run_checker(project, accept_agent_reported, require_review=False):
+def run_checker(project, accept_agent_reported, require_review=False, accept_deployed_target=False):
     checker = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ct-check.py")
     command = [sys.executable, checker, "--json", "--require-ready"]
     if accept_agent_reported:
         command.append("--accept-agent-reported")
+    if accept_deployed_target:
+        command.append("--accept-deployed-target")
     if require_review:
         command.append("--require-review")
     try:
@@ -516,6 +518,9 @@ def main(argv=None):
     parser.add_argument("--project", default=".", help="project root for --run (default: current directory)")
     parser.add_argument("--exit-code", type=int, help="the checker's exit status, when you used --input")
     parser.add_argument("--accept-agent-reported", action="store_true", help="--run only: passed on to the checker")
+    parser.add_argument("--accept-deployed-target", action="store_true",
+                        help="--run only: passed on to the checker, so passes against staging or production can count "
+                             "toward a qualified READY (the checker does not check which build answered there)")
     parser.add_argument("--require-review", action="store_true",
                         help="a READY needs a current independent review: passed on to the checker with --run; with "
                              "--input, a READY without one is an ERROR. Review records live in the Git-ignored runs "
@@ -529,7 +534,7 @@ def main(argv=None):
         parser.error("--exit-code goes with --input")
 
     if args.run:
-        result = run_checker(args.project, args.accept_agent_reported, args.require_review)
+        result = run_checker(args.project, args.accept_agent_reported, args.require_review, args.accept_deployed_target)
     else:
         result = load_file(args.input, args.exit_code, args.require_review)
     code = EXIT[result["kind"]]

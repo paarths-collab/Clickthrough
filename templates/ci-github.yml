@@ -193,7 +193,10 @@ jobs:
           EXTRA
           status=0
           python3 "$guard" --base "$BASE_SHA" "$@" >"$RUNNER_TEMP/guard.out" 2>"$RUNNER_TEMP/guard.err" || status=$?
-          # Indented, so no line of file names can start a workflow command or close a code block.
+          # Indented for reading only: the runner trims leading whitespace before it looks for "::"
+          # (TryParseV2 in https://github.com/actions/runner/blob/main/src/Runner.Common/ActionCommand.cs).
+          # No guard line starts with "::": each begins with fixed text, a Git status letter, or a path
+          # from the guard's defaults or CT_GUARD_PATHS.
           sed 's/^/    /' "$RUNNER_TEMP/guard.out" "$RUNNER_TEMP/guard.err"
           if [ "$status" -eq 0 ]; then
             echo "Protected paths match the base revision." >>"$summary"

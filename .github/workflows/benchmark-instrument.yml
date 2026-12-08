@@ -1,0 +1,57 @@
+name: benchmark answer keys
+# Proves that the hidden answer keys still match sample-app-hard and the change
+# sets: every planted problem still shows, every "works" item still works, and
+# each change set changes exactly the probes its key names. A change to the app
+# or a patch that silently invalidates a key fails here.
+#
+# It spends nothing: no model, no API key, no secret. Node runs the app and the
+# probes; Playwright drives a local Chromium.
+#
+# Runs only when the app, the experiment folder or this file changes. A workflow
+# skipped by a paths filter leaves its checks "Pending", so do not make this job a
+# required check:
+# https://docs.github.com/en/actions/using-workflows/triggering-a-workflow#example-including-paths
+# workflow_dispatch runs it by hand once this file is on the default branch:
+# https://docs.github.com/en/actions/writing-workflows/choosing-when-your-workflow-runs/events-that-trigger-workflows#workflow_dispatch
+on:
+  pull_request:
+    paths:
+      - 'sample-app-hard/**'
+      - 'experiment/**'
+      - '.github/workflows/benchmark-instrument.yml'
+  push:
+    paths:
+      - 'sample-app-hard/**'
+      - 'experiment/**'
+      - '.github/workflows/benchmark-instrument.yml'
+  workflow_dispatch:
+
+# Every permission not named here is none:
+# https://docs.github.com/en/actions/writing-workflows/workflow-syntax-for-github-actions#permissions
+permissions:
+  contents: read
+
+jobs:
+  answer-keys:
+    runs-on: ubuntu-24.04  # Playwright 1.58 has no Chromium build for newer images
+    timeout-minutes: 30
+    steps:
+      # Actions are pinned to full commit SHAs; the tag each SHA was resolved from is in the comment.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # node:sqlite without a flag needs Node 22.13 or later (sample-app-hard/package.json engines).
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+      - name: Change sets - each changes exactly the probes its key names (about 10 minutes)
+        run: node experiment/answer-key/verify-change-sets.js
+      - name: Install Playwright for Node and Chromium
+        # The same Playwright version as templates/browser-requirements.txt, outside the checkout.
+        run: |
+          npm install --prefix "$RUNNER_TEMP/pw" --no-audit --no-fund playwright@1.58.0
+          "$RUNNER_TEMP/pw/node_modules/.bin/playwright" install --with-deps chromium
+      - name: sample-app-hard - every planted problem shows, every working item works
+        env:
+          VERIFY_CHANNEL: chromium  # Playwright's own Chromium, not a Google Chrome on the runner
+        run: NODE_PATH="$RUNNER_TEMP/pw/node_modules" node experiment/answer-key/verify-sample-app-hard.js

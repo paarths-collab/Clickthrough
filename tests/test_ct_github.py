@@ -392,6 +392,39 @@ class RequireReviewTests(Fixture):
         self.assertEqual(self.api.requests, [])
 
 
+class AcceptDeployedTargetTests(Fixture):
+    def test_checker_run_gets_the_flag(self):
+        import sys
+        from pathlib import Path
+        sys.path.insert(0, os.path.join(ROOT, "tests"))
+        from ci_fixture import make_project, record_deployed_pass
+        root = Path(self.tmp.name).resolve() / "deployed"
+        root.mkdir()
+        make_project(root, "correct")
+        record_deployed_pass(root)
+        project = str(root)
+        git(project, "init", "-q")
+        git(project, "add", "-A")
+        git(project, "commit", "-q", "-m", "fixture")
+        git(project, "remote", "add", "origin", "https://github.com/example-org/example-app.git")
+
+        def status(*flags):
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = GH.main(["status", "--project", project, *flags], _api_base=self.api.base)
+            return code, out.getvalue(), err.getvalue()
+
+        code, out, err = status()
+        self.assertEqual(code, 0, err)
+        self.assertIn('"state": "failure"', out)
+        self.assertIn("Clickthrough: CANNOT TELL", err)
+        code, out, err = status("--accept-deployed-target")
+        self.assertEqual(code, 0, err)
+        self.assertIn('"state": "success"', out)
+        self.assertIn("Clickthrough: READY", err)
+        self.assertEqual(self.api.requests, [])
+
+
 class TreeBindingTests(Fixture):
     def test_uncommitted_change_refuses(self):
         with open(os.path.join(self.project, "app.txt"), "a") as handle:

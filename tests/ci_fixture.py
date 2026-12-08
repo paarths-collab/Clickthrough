@@ -35,11 +35,8 @@ def make_project(root, value, known_bug=False, registry_edit=None):
     done = call(root, 'bash', str(ROOT / 'install.sh'), 'both', str(root))
     assert done.returncode == 0, done.stdout + done.stderr
     ct = root / '.clickthrough'
-    run_all = ct / 'bin/ct-run-all.py'
-    if not run_all.exists():
-        # install.sh gets its copy line for ct-run-all.py in a separate change. Until then the
-        # fixture places the script where the installer will, so the template can be executed.
-        shutil.copy(ROOT / 'scripts/ct-run-all.py', run_all)
+    # The template runs the installed copy; the installer must have placed it.
+    assert (ct / 'bin/ct-run-all.py').is_file(), 'install.sh did not install ct-run-all.py'
     (root / 'clickthrough-tests').mkdir(exist_ok=True)
     (root / 'clickthrough-tests/F1.py').write_text(
         "import json, os\nfrom pathlib import Path\nvalue = Path('value.txt').read_text()\n"
@@ -91,3 +88,20 @@ def make_project(root, value, known_bug=False, registry_edit=None):
     # A fresh checkout has no receipts and no runs folder: it is Git-ignored, and
     # Git never stores an empty folder. The installer and the approvals create it here.
     shutil.rmtree(ct / 'runs')
+
+
+def record_deployed_pass(root, target='staging'):
+    """Declare `target` and record a passing receipt for F1 against it with ct.py run.
+
+    The checker then says CANNOT TELL, or a qualified READY with --accept-deployed-target."""
+    registry = yaml.safe_load((root / '.clickthrough/flows.yaml').read_text())
+    registry['targets'].append({'name': target, 'data': 'writable-test', 'confirmed_by': 'fixture'})
+    (root / '.clickthrough/flows.yaml').write_text(yaml.safe_dump(registry))
+    out = call(root, sys.executable, str(ROOT / 'scripts/ct-new-run.py'), '--project', str(root), '--mode', 'recheck',
+               '--harness', 'fixture')
+    assert out.returncode == 0, out.stdout + out.stderr
+    run_id = Path(out.stdout.strip().splitlines()[-1]).name
+    out = call(root, sys.executable, str(ROOT / 'scripts/ct.py'), '--project', str(root), 'run', '--flow', 'F1',
+               '--run-id', run_id, '--target', target, '--environment', 'fixture ' + target, '--update', '--',
+               sys.executable, 'clickthrough-tests/F1.py')
+    assert out.returncode == 0, out.stdout + out.stderr
