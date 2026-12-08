@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Say which user flows a code change could affect, or that it cannot say.
+"""List the user flows to run first after a code change, or say it cannot narrow it.
 
 Usage:
     python3 ct-affected.py --base REF [--project .] [--file PATH] [--json]
@@ -14,13 +14,14 @@ untracked files that Git does not ignore), maps each changed file to surfaces
 through their `location` and `covers` entries, and to flows through each
 flow's `surfaces`.
 
-This is a selection for a change-focused check. Flows it does not select are
-NOT re-verified, and a release verdict still needs every flow run
-(`ct-check.py --require-ready` rejects receipts recorded before the product
-changed).
+The list orders the work; it is a best-effort reading of the code, not a
+proof. Flows it does not list had no link found to the change and are NOT
+re-verified. The readiness gate is the guarantee: `ct-check.py
+--require-ready` rejects receipts recorded before the product changed, so every
+flow must be rerun on the changed product.
 
 Exit codes:
-    0  every changed file is explained; run the selected flows (may be none)
+    0  every changed file is explained; run the listed flows first (may be none)
     3  CANNOT NARROW: some change cannot be attributed; run every flow
     2  error (bad base ref, not a Git repository, unreadable registry): no
        selection was made; JSON has verdict ERROR, run_all and flows_to_run null
@@ -28,6 +29,7 @@ Exit codes:
 Needs PyYAML.
 """
 import argparse
+import bisect
 import fnmatch
 import importlib.util
 import ast
@@ -92,11 +94,20 @@ MIGRATION_DIRS = {"migrations", "migration", "migrate", "alembic"}
 # Import following. A file that would be narrowed to its own surfaces is
 # followed to every file that imports it, transitively; each importer counts
 # as if it had changed. Whatever cannot be resolved widens the selection.
+#
+# This is a best-effort static reading that orders the work; it is not a proof.
+# The readiness gate (`ct-check.py --require-ready`) is the guarantee: it rejects
+# every receipt recorded before the product changed. A load construct that is
+# recognised but not understood (a computed path) makes its file opaque: it may
+# load anything. An opaque product file stops every narrowing in its language
+# (CANNOT NARROW); an opaque test file counts as importing every file, so its flow
+# is selected. A specifier that more than one file could answer counts for all of them.
 JS_CODE = (".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts", ".cts")
 JS_HOSTS = JS_CODE + (".vue", ".svelte", ".astro", ".mdx")  # files read for JS-style imports
-JS_PROBE = (".d.ts",) + JS_CODE + (".vue", ".svelte", ".astro", ".json")  # tried after an extensionless path
+JS_PROBE = JS_CODE + (".d.ts", ".vue", ".svelte", ".astro", ".json")  # tried after an extensionless path
+STYLES = (".css", ".scss", ".sass", ".less")  # read for @import, @use, @forward and url()
 # Files a JS-style import can name, and so an alias could name too.
-JS_IMPORTABLE = JS_HOSTS + (".json", ".css", ".scss", ".sass", ".less")
+JS_IMPORTABLE = JS_HOSTS + (".json",) + STYLES
 MAX_IMPORTERS = 500  # more importers than this is shared code
 NODE_BUILTINS = {
     "assert", "async_hooks", "buffer", "child_process", "cluster", "console", "constants", "crypto", "dgram",
@@ -105,13 +116,61 @@ NODE_BUILTINS = {
     "string_decoder", "sys", "timers", "tls", "trace_events", "tty", "url", "util", "v8", "vm", "wasi",
     "worker_threads", "zlib",
 }
-JS_FROM = re.compile(r"""(?<![\w$.])(?:import|export)\b[^'"`;]*?\bfrom\s*(['"])([^'"\n]+)\1""")
-JS_SIDE_EFFECT = re.compile(r"""(?<![\w$.])import\s*(['"])([^'"\n]+)\1""")
-# require(...) / import(...): a whole literal, or a literal or template that a computed part follows.
-JS_CALL = re.compile(r"""(?<![\w$.])(?:require|import)\s*\(\s*"""
-                     r"""(?:(['"])([^'"\n]*)\1(\s*[),])?|`([^`]*)`(\s*[),])?|(?=[^\s)]))""")
-PY_DYNAMIC = re.compile(r"""\b(?:import_module|__import__)\s*\(\s*(?:(['"])([\w.]+)\1)?""")
-PY_IMPORT_LINE = re.compile(r"^\s*(?:from\s+(\.*)([\w.]*)\s+import\s+([\w\s,*()]+)|import\s+([\w.\s,]+))", re.M)
+# Words that can start a load in JS-family code, read outside comments, strings and
+# regular expressions.
+JS_HINT = re.compile(r"import|export|require|URL|Worker|webpack|System|jest|vi\.|src\s*=|href\s*=")
+JS_TOKEN = re.compile(
+    r"(?<![\w$])(?:import|export|require|createRequire|importScripts|requirejs|__non_webpack_require__"
+    r"|__webpack_require__)(?![\w$])"
+    r"|(?<![\w$.])new\s+(?:URL|Worker|SharedWorker)\s*\("
+    r"|(?<![\w$.])System\s*\.\s*import(?![\w$])"
+    r"|(?<![\w$.])(?:jest|vi)\s*\.\s*(?:mock|doMock|unmock|requireActual|importActual|requireMock|importMock)"
+    r"(?=\s*\()")
+IMPORT_FROM = re.compile(r"""import\s*(?:type\s+)?[^'"`;]{0,3000}?\bfrom\s*(['"])([^'"\n]*)\1""")
+IMPORT_BARE = re.compile(r"""import\s*(['"])([^'"\n]*)\1""")
+IMPORT_EQUALS = re.compile(r"""import\s+(?:type\s+)?[\w$]+\s*=(?!=)""")  # TS `import x = require('y')`
+EXPORT_FROM = re.compile(r"""export\s*(?:type\s+)?(?:\*(?:\s*as\s+[\w$]+)?|\{[^}]*\})\s*from\s*(['"])([^'"\n]*)\1""")
+# Babel's export-default-from: `export x from "./y"`, `export x, { y } from "./z"`.
+EXPORT_NAMED_FROM = re.compile(r"""export\s+(?!(?:default|const|let|var|function|class|async|type|interface|enum|declare|"""
+                               r"""abstract|namespace|module|import)\b)[\w$]+\s*(?:,\s*(?:\{[^}]{0,3000}\}|\*\s*as\s+[\w$]+)\s*)?"""
+                               r"""\s+from\s*(['"])([^'"\n]*)\1""")
+EXPORT_LOCAL = re.compile(r"""export\s*(?:type\s+)?\{[^}]*\}(?!\s*from\b)""")
+EXPORT_LISTS = re.compile(r"""export\s*(?:type\s*)?[{*]""")
+STRING_ARG = re.compile(r"""\s*(['"])([^'"\n]*)\1\s*([),+]?)""")
+TEMPLATE_ARG = re.compile(r"""\s*`([^`]*)`\s*([),]?)""")
+LIST_ARG = re.compile(r"""\s*\[((?:\s*(['"])[^'"\n]*\2\s*,?)*)\s*\]\s*[),]""")
+META = re.compile(r"""\.\s*meta(?![\w$])(?:\s*\.\s*([\w$]+))?""")
+META_URL = re.compile(r"""import\s*\.\s*meta\s*\.\s*url""")
+MEMBER = re.compile(r"""\.([\w$]+)""")
+# import.meta properties that never load code.
+META_HARMLESS = {"env", "hot", "url", "dirname", "filename", "main", "vitest", "webpackHot"}
+CODE_STOP = re.compile(r"""//|/\*|['"`/{}]""")
+TEMPLATE_STOP = re.compile(r"\\[\s\S]|`|\$\{")
+QUOTE_END = {q: re.compile(r"\\[\s\S]|" + q + r"|\n") for q in "'\""}
+# A `/` starts a regular expression only after these; anywhere else it is read as division, so
+# the text after it stays code (`<X a={b} />`, `{/if}`, `i++ / 2`).
+REGEX_BEFORE = set("(,=:[!&|?;")
+MAX_REGEX = 500  # a regular expression literal longer than this is taken to be division
+REGEX_BODY = re.compile(r"(?:\\.|\[(?:\\.|[^\]\\\n])*\]|[^/\\\[\n])*/")
+REGEX_WORDS = {"return", "typeof", "case", "do", "else", "in", "of", "new", "delete", "void", "throw",
+               "yield", "await", "instanceof"}
+CSS_COMMENT = re.compile(r"/\*[\s\S]*?\*/")
+CSS_LINE_COMMENT = re.compile(r"(?m)(^|[\s;{}])//.*$")
+CSS_AT = re.compile(r"""@(?:import|use|forward)\b((?:'[^'\n]*'|"[^"\n]*"|[^;{}'"@]){0,2000})""")
+CSS_URL = re.compile(r"""\burl\(\s*(?:(['"])([^'"\n]*)\1|([^'")\s]*))\s*\)""")
+CSS_QUOTED = re.compile(r"""(['"])([^'"\n]*)\1""")
+CSS_COMPOSES = re.compile(r"""composes\s*:[^;:]{0,500}?\bfrom\s+(['"])([^'"\n]*)\1""")
+STYLE_BLOCK = re.compile(r"""<style\b([^>]{0,500})>([\s\S]*?)</style\s*>""", re.I)
+SRC_ATTR = re.compile(r"""<(?:script|style|template|link)\b[^>]{0,500}?\b(?:src|href)\s*=\s*(['"])([^'"]+)\1""", re.I)
+MAX_SOURCE = 4_000_000  # a source file larger than this is not read: it is opaque
+MAX_UNREADABLE = 20     # more import-like lines that do not parse than this make a file opaque
+# Python modules whose functions load code by name or path. Using any of them, other than the
+# calls below with a literal module name or the parts that never load code, makes a file opaque.
+PY_LOADERS = {"importlib", "runpy", "imp", "pkgutil", "zipimport", "builtins"}
+PY_LOADER_WORD = re.compile(r"\b(?:importlib|runpy|imp|pkgutil|zipimport|builtins|__import__)\b")
+PY_BY_NAME = {"importlib.import_module", "__import__", "builtins.__import__"}
+PY_HARMLESS = ("importlib.metadata", "importlib.resources", "importlib.reload", "importlib.invalidate_caches",
+               "importlib.util.find_spec", "importlib.abc", "pkgutil.extend_path", "pkgutil.get_data")
 ALIAS_KEYS = re.compile(r'"(?:paths|baseUrl)"\s*:')
 ALIAS_WORD = re.compile(r"\balias\b")
 
@@ -175,7 +234,11 @@ def load_inventory_items(project, module):
     The fresh scan sees routes added by this change; the saved inventory still
     names files this change deleted.
     """
-    fresh = [i for i in module.scan(str(project)) if not i.get("test") and i.get("kind") in INVENTORY_KINDS]
+    try:
+        scanned, problem = module.scan(str(project)), None
+    except (RecursionError, MemoryError, SyntaxError, ValueError, OSError) as exc:
+        scanned, problem = [], f"{type(exc).__name__}: {exc}"[:200]
+    fresh = [i for i in scanned if not i.get("test") and i.get("kind") in INVENTORY_KINDS]
     saved_items = []
     saved = Path(project) / ".clickthrough" / "inventory.json"
     if saved.is_file():
@@ -185,7 +248,7 @@ def load_inventory_items(project, module):
                            and i.get("kind") in INVENTORY_KINDS]
         except (OSError, ValueError, AttributeError):
             pass  # a broken saved map only means fewer explanations, never more
-    return fresh, saved_items
+    return fresh, saved_items, problem
 
 
 def stem_of(path):
@@ -209,71 +272,629 @@ def python_dotted_suffixes(path):
     return {".".join(parts[i:]) for i in range(len(parts))}
 
 
-def python_imports(text):
-    """[(level, module, names)] for static imports, and whether a computed module name is loaded."""
-    found, dynamic = [], False
+def regex_allowed(text, s, comments):
+    """Whether a `/` at `s` starts a regular expression rather than dividing."""
+    j, k = s - 1, len(comments) - 1
+    while True:
+        while j >= 0 and text[j].isspace():
+            j -= 1
+        while k >= 0 and comments[k][1] > j + 1:
+            k -= 1
+        if k >= 0 and comments[k][1] == j + 1:
+            j, k = comments[k][0] - 1, k - 1
+            continue
+        break
+    if j < 0 or text[j] in REGEX_BEFORE:
+        return True
+    if text[j].isalnum() or text[j] in "_$":
+        w = j
+        while w >= 0 and j - w < 12 and (text[w].isalnum() or text[w] in "_$"):
+            w -= 1
+        # `return /x/`, but not a property named like a keyword (`a.return / 2`)
+        return text[w + 1:j + 1] in REGEX_WORDS and (w < 0 or text[w] != ".")
+    return False
+
+
+def regex_end(text, s):
+    """Index of the `/` closing a regular expression that starts at `s`, or -1 if its line ends
+    first or it would be longer than MAX_REGEX."""
+    m = REGEX_BODY.match(text, s + 1, min(len(text), s + 1 + MAX_REGEX))
+    return m.end() - 1 if m else -1
+
+
+def js_lex(text):
+    """(code, spans, problem) for JS-family source.
+
+    code is `text` with comments blanked (same length, newlines kept); spans are
+    (start, end, kind) for the text of strings ("string"), template literals ("template")
+    and regular expressions ("regex"), where a load word is not code; problem says why the
+    file cannot be read reliably, or is None.
+
+    It is a heuristic, not a parser, and it can be wrong both ways: a quote that its line does
+    not close is taken for an apostrophe in markup, a `/*` that is never closed comments out
+    only the rest of its line, and a `/` is a regular expression only where one is certain."""
+    comments, spans, depth = [], [], []  # depth: brace depth inside each open `${`
+    i, n, problem, in_template = 0, len(text), None, False
+    block_closes = True  # False once a `/*` was found with no `*/` after it
+    while i < n:
+        if in_template:
+            m, j = None, i
+            while True:
+                m = TEMPLATE_STOP.search(text, j)
+                if m is None or m.group() in ("`", "${"):
+                    break
+                j = m.end()
+            if m is None:
+                spans.append((i, n, "template"))
+                problem = "has a template literal that never ends, so it cannot be read reliably"
+                break
+            spans.append((i, m.start(), "template"))
+            if m.group() == "${":
+                depth.append(0)
+            in_template, i = False, m.end()
+            continue
+        m = CODE_STOP.search(text, i)
+        if m is None:
+            break
+        s, tok = m.start(), m.group()
+        i = s + 1
+        if tok == "//":
+            if s and text[s - 1] == ":":  # a URL such as http://x in markup text
+                i = s + 2
+                continue
+            e = text.find("\n", s)
+            i = n if e < 0 else e
+            comments.append((s, i))
+        elif tok == "/*":
+            e = text.find("*/", s + 2) if block_closes else -1
+            block_closes = e >= 0
+            if e < 0:
+                e = text.find("\n", s)
+                i = n if e < 0 else e
+            else:
+                i = e + 2
+            comments.append((s, i))
+        elif tok in "'\"":
+            j = s + 1
+            while True:
+                q = QUOTE_END[tok].search(text, j)
+                if q is None or q.group() in (tok, "\n"):
+                    break
+                j = q.end()
+            if q is not None and q.group() == tok:
+                spans.append((s + 1, q.start(), "string"))
+                i = q.end()
+        elif tok == "`":
+            in_template = True
+        elif tok == "{":
+            if depth:
+                depth[-1] += 1
+        elif tok == "}":
+            if depth:
+                if depth[-1] == 0:
+                    depth.pop()
+                    in_template = True
+                else:
+                    depth[-1] -= 1
+        elif regex_allowed(text, s, comments):
+            e = regex_end(text, s)
+            if e > 0:
+                spans.append((s + 1, e, "regex"))
+                i = e + 1
+    parts, last = [], 0
+    for s, e in comments:
+        parts += [text[last:s], re.sub(r"[^\n]", " ", text[s:e])]
+        last = e
+    parts.append(text[last:])
+    return "".join(parts), spans, problem
+
+
+def skip_space(text, i):
+    while i < len(text) and text[i].isspace():
+        i += 1
+    return i
+
+
+def paren_end(text, at, limit=2000):
+    """Index just past the `)` closing a call whose arguments start at `at` (approximate)."""
+    level, j, stop = 0, at, min(len(text), at + limit)
+    while j < stop:
+        c = text[j]
+        if c in "([{":
+            level += 1
+        elif c in ")]}":
+            if level == 0:
+                return j
+            level -= 1
+        j += 1
+    return stop
+
+
+def js_loads(text, path):
+    """(specifiers, folders, problem) for a JS-family file.
+
+    specifiers are the literal module paths it loads; folders are project folders anything
+    in which it may load (`import(`./pages/${p}`)`, `import.meta.glob('./x/*.js')`); problem
+    names the first load-like construct that is recognised but not understood, or is None.
+    Reading stops at the first problem: an opaque file may load anything anyway."""
+    specs, folders = [], []
+    if not JS_HINT.search(text):
+        return specs, folders, None
+    code, spans, problem = js_lex(text)
+    markup = not path.endswith(JS_CODE)
+    here = posixpath.dirname(path)
+    starts = [s for s, _, _ in spans]
+    if markup:
+        # <script src>, <style src> and <link href>. <style> blocks are read by style_block_loads.
+        specs += [m.group(2) for m in SRC_ATTR.finditer(text)]
+    unreadable = 0
+
+    def inert(pos):
+        k = bisect.bisect_right(starts, pos) - 1
+        if k < 0:
+            return False
+        s, e, kind = spans[k]
+        if not s <= pos < e:
+            return False
+        if kind != "string":
+            return True
+        # In markup a quoted attribute can hold code (`@click="import('./x')"`), and in JSX text an
+        # apostrophe can pair with another around `{code}`: such quotes do not hide a load word.
+        return not markup and "{" not in code[s:e] and "}" not in code[s:e]
+
+    def folder_of(prefix, root_ok=False):
+        if prefix.startswith(("./", "../")) or prefix in (".", ".."):
+            return posixpath.normpath(posixpath.join(here, prefix))
+        if root_ok and prefix.startswith("/"):
+            return posixpath.normpath(prefix.lstrip("/") or ".")
+        return None
+
+    def call(at):
+        """None if the argument at `at` (just after `(`) is understood, else why not."""
+        m = STRING_ARG.match(code, at)
+        if m:
+            if m.group(3) in (")", ","):
+                specs.append(m.group(2))
+                return None
+            prefix = m.group(2) if m.group(3) == "+" else None
+        else:
+            m = TEMPLATE_ARG.match(code, at)
+            if m and "${" not in m.group(1) and m.group(2):
+                specs.append(m.group(1))
+                return None
+            prefix = m.group(1).split("${", 1)[0] if m else None
+        if prefix is not None:
+            folder = folder_of(prefix.rsplit("/", 1)[0] if "/" in prefix else ".")
+            if folder is not None and prefix.startswith(("./", "../")):
+                folders.append(folder)
+                return None
+        return "loads a computed import() or require() path"
+
+    def glob(at):
+        m = STRING_ARG.match(code, at)
+        if m and m.group(3) in (")", ","):
+            patterns = [m.group(2)]
+        else:
+            m = LIST_ARG.match(code, at)
+            if not m:
+                return "uses import.meta.glob with a computed pattern"
+            patterns = [q.group(2) for q in CSS_QUOTED.finditer(m.group(1))]
+        for pattern in patterns:
+            if pattern.startswith("!"):
+                continue
+            fixed = re.split(r"[*?[{]", pattern, maxsplit=1)[0]
+            folder = folder_of(fixed.rsplit("/", 1)[0] if "/" in fixed else ".", root_ok=True)
+            if folder is None or not fixed.startswith(("./", "../", "/")):
+                return f"uses import.meta.glob('{pattern}'), which this cannot resolve"
+            folders.append(folder)
+        return None
+
+    def method(j):
+        """Whether `name(` at `j` declares a method (`import(file) {`, `import(f: File): R;`)."""
+        close = paren_end(code, j + 1)
+        after = skip_space(code, close + 1)
+        return close < len(code) and code[close:close + 1] == ")" and code[after:after + 1] in ("{", ":")
+
+    for m in JS_TOKEN.finditer(code):
+        if problem:
+            break
+        pos, word = m.start(), m.group()
+        if inert(pos):
+            continue
+        j = skip_space(code, m.end())
+        c = code[j] if j < len(code) else ""
+        window = code[max(0, pos - 200):pos]  # bounded: minified files have very long lines
+        before = window[window.rfind("\n") + 1:].rstrip()
+        dotted = before.endswith(".") and not before.endswith("...")
+        statement = (not before or before[-1] in ";{}" or (markup and before[-1] == ">")
+                     or re.search(r"(?<![\w$])export$", before) is not None)
+        member_start = (not before or before[-1] in "{;,}"
+                        or re.search(r"(?<![\w$])(?:async|static|get|set|public|private|protected|override)$",
+                                     before) is not None)
+        reason = None
+        if word in ("import", "require") and c == "(" and member_start and method(j):
+            continue  # a method or interface member named `import` or `require`
+        if word == "import":
+            if dotted:
+                continue  # a method or property called `import`
+            if c == "(":
+                reason = call(j + 1)
+            elif c == ".":
+                meta = META.match(code, j)
+                prop = meta.group(1) if meta else "?"
+                if meta and (prop is None or prop in META_HARMLESS):
+                    continue
+                k = skip_space(code, meta.end()) if meta else j
+                if prop in ("glob", "globEager") and code[k:k + 1] == "(":
+                    reason = glob(k + 1)
+                elif prop == "resolve" and code[k:k + 1] == "(":
+                    reason = call(k + 1)
+                else:
+                    reason = f"uses import.{'meta.' if meta else ''}{prop}"
+            elif statement and c and (c.isalpha() or c in "_${*'\""):
+                st = IMPORT_FROM.match(code, pos) or IMPORT_BARE.match(code, pos)
+                if st:
+                    specs.append(st.group(2))
+                    continue
+                if IMPORT_EQUALS.match(code, pos):
+                    continue  # TS `import x = require('y')`: the require is read on its own
+                # Most often a line of JSX or template text ("import your contacts"); too many
+                # such lines is not text.
+                unreadable += 1
+                if unreadable <= MAX_UNREADABLE:
+                    continue
+                reason = "has import statements that cannot be read"
+            else:
+                continue  # the word in prose or as an object key
+        elif word == "export":
+            if dotted or not statement:
+                continue
+            st = EXPORT_FROM.match(code, pos) or EXPORT_NAMED_FROM.match(code, pos)
+            if st:
+                specs.append(st.group(st.lastindex))
+                continue
+            if not EXPORT_LISTS.match(code, pos) or EXPORT_LOCAL.match(code, pos):
+                continue  # `export const`, `export default`, `export { a, b }`
+            unreadable += 1
+            if unreadable <= MAX_UNREADABLE:
+                continue  # a line of text such as "export * of your data"
+            reason = "has export ... from statements that cannot be read"
+        elif word == "require":
+            if c == "(":
+                reason = call(j + 1)  # also `module.require(x)` and `...require(x)`
+            elif dotted:
+                continue  # a property called `require` that is not called
+            elif c == ".":
+                member = MEMBER.match(code, j)
+                if not member:
+                    continue  # prose: "the fields they require."
+                name = member.group(1)
+                if name in ("main", "cache", "extensions"):
+                    continue
+                k = skip_space(code, member.end())
+                called = code[k:k + 1] == "("
+                if name == "resolve" and called:
+                    reason = call(k + 1)
+                elif name == "context" and called:
+                    arg = STRING_ARG.match(code, k + 1)
+                    folder = folder_of(arg.group(2)) if arg and arg.group(3) in (")", ",") else None
+                    if folder is None:
+                        reason = "uses require.context with a computed folder"
+                    else:
+                        folders.append(folder)
+                else:
+                    reason = f"uses require.{name}"
+            elif c and (c.isalnum() or c in "_$'\"`<{"):
+                continue  # a word in prose or markup: "fields require attention"
+            elif re.search(r"(?<![\w$])typeof$", before) or c == ":" or code[j:j + 2] == "?:":
+                continue  # `typeof require`, an object key or a type member
+            elif (re.search(r"(?<![\w$])(?:const|let|var)$", before)
+                  and re.match(r"=\s*(?:[\w$]+\s*\.\s*)?createRequire\s*\(", code[j:j + 80])):
+                continue  # `const require = createRequire(...)`: its calls are read like any require
+            else:
+                reason = "uses `require` as a value, so what it loads cannot be followed"
+        elif word == "createRequire":
+            if c != "(" or re.search(r"(?:const|let|var)\s+require\s*=\s*(?:[\w$]+\s*\.\s*)?$", before):
+                continue  # the import of it, or `const require = createRequire(...)`, whose calls are read
+            reason = "uses createRequire, so what it loads cannot be followed"
+        elif word.startswith("new"):
+            at = m.end()
+            if word.endswith("URL("):
+                if not META_URL.search(code, at, paren_end(code, at)):
+                    continue  # a URL that is not resolved against this module
+                own = META_URL.match(code, skip_space(code, at))
+                k = skip_space(code, own.end()) if own else 0
+                if own and code[k:k + 1] == ")":
+                    continue  # `new URL(import.meta.url)`: this module's own address
+                arg = STRING_ARG.match(code, at)
+                if arg and arg.group(3) == ",":
+                    specs.append(arg.group(2))
+                    continue
+                reason = "uses new URL(..., import.meta.url) with a computed path"
+            else:
+                arg = STRING_ARG.match(code, at)
+                if arg and arg.group(3) in (")", ","):
+                    specs.append(arg.group(2))
+                    continue
+                if re.match(r"\s*new\s+URL\s*\(", code[at:at + 40]):
+                    continue  # read as a URL above
+                reason = "starts a worker from a computed path"
+        elif c == "(":  # importScripts, requirejs, System.import, webpack's own loaders, test mocks
+            reason = call(j + 1)
+        elif dotted:
+            continue
+        else:
+            reason = f"uses {word}, so what it loads cannot be followed"
+        if reason and problem is None:
+            problem = reason
+    return specs, folders, problem
+
+
+def style_block_loads(text):
+    """(specifiers, problem) for the style sheets in the <style> blocks of a .vue, .svelte or
+    .astro file, each read in the language its `lang` attribute names."""
+    specs, problem = [], None
+    if "<style" not in text:
+        return specs, problem
+    for m in STYLE_BLOCK.finditer(text):
+        lang = re.search(r"""\blang\s*=\s*['"]?(\w+)""", m.group(1))
+        found, trouble = css_loads(m.group(2), "block." + (lang.group(1).lower() if lang else "css"))
+        specs += found
+        problem = problem or trouble
+    return specs, problem
+
+
+def css_loads(text, path):
+    """(specifiers, problem) for a style sheet: @import, @use, @forward, url() and CSS-module composes."""
+    text = CSS_COMMENT.sub(" ", text)
+    if not path.endswith(".css"):
+        text = CSS_LINE_COMMENT.sub(r"\1", text)
+    specs, problem = [], None
+    for m in CSS_AT.finditer(text):
+        quoted = [q.group(2) for q in CSS_QUOTED.finditer(m.group(1))]
+        if not quoted and not CSS_URL.search(m.group(1)):
+            problem = problem or "has an @import, @use or @forward that cannot be read"
+        specs += quoted
+    for m in CSS_URL.finditer(text):
+        value = m.group(2) if m.group(1) else m.group(3)
+        if re.match(r"[a-zA-Z][\w+.-]*:|//", value):
+            continue  # remote and data: URLs are never project files
+        if any(x in value for x in ("$", "#{", "var(", "@{")):
+            problem = problem or "uses url() with a computed path"
+        else:
+            specs.append(value)
+    specs += [m.group(2) for m in CSS_COMPOSES.finditer(text)]
+    return specs, problem
+
+
+def statements(tree):
+    """Every statement in a module, at any depth. An import is always a statement, so
+    expressions (most of a module's nodes) need not be visited."""
+    stack = [tree]
+    while stack:
+        node = stack.pop()
+        yield node
+        for field in ("body", "orelse", "finalbody", "handlers", "cases"):
+            stack.extend(child for child in getattr(node, field, None) or () if isinstance(child, ast.AST))
+
+
+def dotted_name(node):
+    parts = []
+    while isinstance(node, ast.Attribute):
+        parts.append(node.attr)
+        node = node.value
+    if not isinstance(node, ast.Name):
+        return None
+    return ".".join([node.id] + parts[::-1])
+
+
+def python_call_load(call, full):
+    """(level, module, names) for import_module / __import__ called with literal arguments, else None.
+
+    import_module('.x', package='a.b') loads a.b.x; __import__('a.b', fromlist=['x']) loads a.b.x
+    too, and a `level` above 0 is relative to the importing file."""
+    if call is None:
+        return None
+
+    def argument(position, keyword):
+        if len(call.args) > position:
+            return call.args[position]
+        return next((k.value for k in call.keywords if k.arg == keyword), None)
+
+    def literal(node, kind):
+        return isinstance(node, ast.Constant) and isinstance(node.value, kind)
+
+    if any(k.arg is None for k in call.keywords) or any(isinstance(a, ast.Starred) for a in call.args):
+        return None  # **kwargs or *args: the arguments cannot be read
+    name = argument(0, "name")
+    if not literal(name, str) or not name.value.strip("."):
+        return None
+    name = name.value
+    if full == "importlib.import_module":
+        package = argument(1, "package")
+        if not name.startswith("."):
+            return 0, name, []
+        if not literal(package, str):
+            return None
+        level = len(name) - len(name.lstrip("."))
+        parts = package.value.split(".")
+        if level - 1 >= len(parts):
+            return None
+        base = parts[:len(parts) - (level - 1)]
+        return 0, ".".join(base + [name.lstrip(".")]), []
+    fromlist, level = argument(3, "fromlist"), argument(4, "level")
+    if level is not None and not literal(level, int):
+        return None
+    names = []
+    if fromlist is not None and not (isinstance(fromlist, ast.Constant) and fromlist.value is None):
+        if not isinstance(fromlist, (ast.List, ast.Tuple)) or not all(literal(e, str) for e in fromlist.elts):
+            return None
+        names = [e.value for e in fromlist.elts]
+    return (level.value if level is not None else 0), name, names
+
+
+def python_loads(text):
+    """([(level, module, names)], problem) for a Python file.
+
+    Static imports at any depth are read with `ast`. A file this Python cannot parse, or that
+    loads code through importlib, runpy, imp, pkgutil, zipimport or __import__ in any way other
+    than import_module / __import__ with a literal name, is opaque: problem says why."""
     try:
         tree = ast.parse(text)
-    except (SyntaxError, ValueError):
-        tree = None
-    if tree is None:  # not parseable by this Python: read the import lines instead
-        for m in PY_IMPORT_LINE.finditer(text):
-            if m.group(4) is not None:
-                found += [(0, n.split()[0], []) for n in m.group(4).split(",") if n.strip()]
-            else:
-                names = [n.split()[0] for n in m.group(3).replace("(", " ").replace(")", " ").split(",") if n.strip()]
-                found.append((len(m.group(1)), m.group(2), names))
-    else:
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                found += [(0, alias.name, []) for alias in node.names]
-            elif isinstance(node, ast.ImportFrom):
-                found.append((node.level or 0, node.module or "", [a.name for a in node.names]))
-    for m in PY_DYNAMIC.finditer(text):
-        if m.group(2):
-            name = m.group(2)
-            level = len(name) - len(name.lstrip("."))
-            found.append((level, name.lstrip("."), []))
-        else:
-            dynamic = True
-    return found, dynamic
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return [], "cannot be parsed by this Python, so what it imports cannot be read"
+    found, bound = [], {"__import__": "__import__"}
+    for node in statements(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                found.append((0, alias.name, []))
+                root = alias.name.split(".")[0]
+                if root in PY_LOADERS:
+                    bound[alias.asname or root] = alias.name if alias.asname else root
+        elif isinstance(node, ast.ImportFrom):
+            found.append((node.level or 0, node.module or "", [a.name for a in node.names]))
+            if not node.level and (node.module or "").split(".")[0] in PY_LOADERS:
+                for alias in node.names:
+                    bound[alias.asname or alias.name] = f"{node.module}.{alias.name}"
+    if not PY_LOADER_WORD.search(text):
+        return found, None
+    inner, calls = set(), {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute):
+            inner.add(id(node.value))
+        elif isinstance(node, ast.Call):
+            calls[id(node.func)] = node
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.Name, ast.Attribute)) or id(node) in inner:
+            continue
+        name = dotted_name(node)
+        root, _, rest = (name or "").partition(".")
+        if root not in bound:
+            continue
+        full = bound[root] + ("." + rest if rest else "")
+        if full in PY_BY_NAME:
+            entry = python_call_load(calls.get(id(node)), full)
+            if entry is None:
+                return found, f"loads a module by a computed name ({full})"
+            found.append(entry)
+            continue
+        if full.startswith("builtins.") or full.startswith(PY_HARMLESS):
+            continue
+        return found, f"uses {full}, which can load code this cannot follow"
+    return found, None
+
+
+def listed_files(project):
+    """Project-relative files Git tracks or does not ignore, outside node_modules."""
+    result = subprocess.run(["git", "-C", str(project), "ls-files", "-z", "--cached", "--others",
+                             "--exclude-standard"], capture_output=True)
+    names = set(os.fsdecode(result.stdout).split("\0")) if result.returncode == 0 else set()
+    return {norm(n) for n in names if n and "node_modules" not in PurePosixPath(n).parts}
+
+
+def test_scopes(test_files):
+    """(folder, recursive) for each folder of the pack's own that holds a flow test file.
+
+    Files beside a flow test (helpers, fixtures) are test code too. A test file directly in a
+    top-level folder of the pack (`.clickthrough/F001.test.js`) brings in only the code files
+    beside it, not the pack's records and tooling below."""
+    scopes = set()
+    for test in test_files:
+        folder = posixpath.dirname(test)
+        parts = PurePosixPath(folder).parts
+        if parts and set(parts) & OWN:
+            scopes.add((folder, len(parts) > 1 or parts[0] not in OWN))
+    return scopes
+
+
+def in_scope(path, scopes):
+    for folder, recursive in scopes:
+        if path.startswith(folder + "/") and (recursive or ("/" not in path[len(folder) + 1:]
+                                                            and path.endswith(JS_HOSTS + (".py",)))):
+            return True
+    return False
 
 
 class ImportGraph:
-    """Who imports whom, from static imports read with a regex (JS family) or `ast` (Python).
+    """Who imports whom, from static reading: a small lexer and patterns for the JS family and
+    style sheets, `ast` for Python.
 
-    Nothing is executed and no dependency is needed. What cannot be resolved is
+    Nothing is executed and no dependency is needed. What cannot be resolved or understood is
     recorded so that the caller widens instead of narrowing.
     """
 
-    def __init__(self, project, changed, is_test_path):
+    def __init__(self, project, changed, is_test_path, test_files=(), names=None):
         self.project = project
-        result = subprocess.run(["git", "-C", str(project), "ls-files", "-z", "--cached", "--others",
-                                 "--exclude-standard"], capture_output=True)
-        names = set(os.fsdecode(result.stdout).split("\0")) if result.returncode == 0 else set()
-        names = {norm(n) for n in names if n and "node_modules" not in PurePosixPath(n).parts}
-        self.files = names | {p for p in changed if not p.startswith("../")}
+        self.files = (listed_files(project) if names is None else names) | {
+            p for p in changed if not p.startswith("../")}
+        self.dirs = set()
+        for path in self.files:
+            folder = posixpath.dirname(path)
+            while folder and folder not in self.dirs:
+                self.dirs.add(folder)
+                folder = posixpath.dirname(folder)
+        self.test_files = set(test_files)
+        self.scopes = test_scopes(self.test_files)
         self.is_test_path = is_test_path
         self.by_path, self.by_stem, self.by_name, self.by_dir = {}, {}, {}, {}
         self.bare = []          # [(importer, specifier)] for non-relative JS specifiers
-        self.dynamic_js = None  # a product file that loads a computed JS path
-        self.dynamic_py = None  # a product file that loads a computed Python module name
+        self.opaque = {}        # file -> why what it loads cannot be worked out
+        self.dynamic_js = []    # opaque product files of the JS family and style sheets
+        self.dynamic_py = []    # opaque product Python files
+        self.wild_js, self.wild_py = set(), set()  # opaque test files: they may load any file
+        self.read = set()
         self.packages, self.dependencies, self.alias_files = {}, set(), []
         self.read_config()
         for path in sorted(self.files):
-            if path.endswith(JS_HOSTS):
-                self.read_js(path)
-            elif path.endswith(".py"):
-                self.read_py(path)
+            if set(PurePosixPath(path).parts) & (OWN - TEST_DIRS) and path not in self.test_files \
+                    and not in_scope(path, self.scopes):
+                continue  # the pack's own tooling and records never import product code; flow tests do
+            self.read_file(path)
+        # A file of the pack's own that test code imports is test code too: read it as well.
+        while True:
+            more = sorted(p for p in self.by_path if p in self.files and p not in self.read)
+            if not more:
+                break
+            for path in more:
+                self.read_file(path)
 
     def text(self, path):
+        """The file's text, or "" for anything that is not a regular file of a readable size (a
+        symlink to a fifo would block forever). A byte order mark is dropped."""
+        full = self.project / path
         try:
-            return (self.project / path).read_text(encoding="utf-8", errors="replace")
+            if not full.is_file() or full.stat().st_size > MAX_SOURCE:
+                return ""
+            text = full.read_text(encoding="utf-8", errors="replace")
         except OSError:
             return ""
+        return text[1:] if text.startswith("\ufeff") else text
 
     def product(self, path):
         return not (set(PurePosixPath(path).parts) & OWN or self.is_test_path(path))
+
+    def read_file(self, path):
+        self.read.add(path)
+        try:
+            large = (self.project / path).is_file() and (self.project / path).stat().st_size > MAX_SOURCE
+        except OSError:
+            large = False
+        if large and path.endswith(JS_HOSTS + STYLES + (".py",)):
+            self.mark_opaque(path, f"is larger than {MAX_SOURCE // 1_000_000} MB, so it is not read",
+                             python=path.endswith(".py"))
+        elif path.endswith(JS_HOSTS):
+            self.read_js(path)
+        elif path.endswith(STYLES):
+            self.read_css(path)
+        elif path.endswith(".py"):
+            self.read_py(path)
+
+    def mark_opaque(self, path, reason, python=False):
+        self.opaque[path] = reason
+        if self.product(path):
+            (self.dynamic_py if python else self.dynamic_js).append(path)
+        else:
+            (self.wild_py if python else self.wild_js).add(path)
 
     def read_config(self):
         for path in sorted(self.files):
@@ -304,48 +925,75 @@ class ImportGraph:
 
     def read_js(self, path):
         text = self.text(path)
-        specs = [m.group(2) for m in JS_FROM.finditer(text)] + [m.group(2) for m in JS_SIDE_EFFECT.finditer(text)]
-        for m in JS_CALL.finditer(text):
-            literal = m.group(2) if m.group(1) else m.group(4)
-            if literal and (m.group(3) or m.group(5)) and "${" not in literal:
-                specs.append(literal)
-            else:
-                prefix = (literal or "").split("${", 1)[0]
-                if prefix.startswith(("./", "../")):
-                    # import(`./pages/${name}`): anything in that folder may be loaded
-                    folder = posixpath.normpath(posixpath.join(posixpath.dirname(path), prefix.rsplit("/", 1)[0]))
-                    self.add(self.by_dir, folder, path)
-                elif self.product(path) and self.dynamic_js is None:
-                    self.dynamic_js = path
+        specs, folders, problem = js_loads(text, path)
+        if problem:
+            self.mark_opaque(path, problem)
+        if not path.endswith(JS_CODE):
+            self.style_specs(path, *style_block_loads(text))
+        for folder in folders:
+            self.add(self.by_dir, folder, path)
         for spec in specs:
             spec = spec.split("?", 1)[0]
             if spec.startswith(("./", "../", "/")) or spec in (".", ".."):
-                self.resolve_js(path, spec)
+                self.resolve(path, spec)
             elif ":" not in spec:  # `node:fs`, `virtual:x` and URLs are never project files
                 self.bare.append((path, spec))
                 package = package_name(spec)
                 if package in self.packages:
                     self.add(self.by_dir, self.packages[package], path)
 
-    def resolve_js(self, importer, spec):
+    def read_css(self, path):
+        self.style_specs(path, *css_loads(self.text(path), path))
+
+    def style_specs(self, path, specs, problem):
+        if problem and path not in self.opaque:
+            self.mark_opaque(path, problem)
+        for spec in specs:
+            spec = spec.split("?", 1)[0].split("#", 1)[0]
+            if not spec or ":" in spec or spec.startswith("//"):
+                continue  # data: and remote URLs, `sass:math`, fragments
+            if spec.startswith("~"):
+                self.bare.append((path, spec[1:]))
+                continue
+            if spec.startswith("/"):
+                self.resolve(path, "/public" + spec, style=True, record_missing=False)
+                self.resolve(path, spec, style=True)
+                continue
+            found = self.resolve(path, spec if spec.startswith(".") else "./" + spec, style=True)
+            if not found and not spec.startswith("."):
+                self.bare.append((path, spec))  # a load path or package, as Sass allows
+
+    def resolve(self, importer, spec, style=False, record_missing=True):
+        """Record `importer` against every file `spec` could name; True if any exists."""
         base = spec.lstrip("/") if spec.startswith("/") else posixpath.join(posixpath.dirname(importer), spec)
         base = posixpath.normpath(base)
         root, ext = posixpath.splitext(base)
-        candidates = [base] + [base + e for e in JS_PROBE] + [base + "/index" + e for e in JS_PROBE]
-        if ext in (".js", ".jsx", ".mjs", ".cjs"):
-            candidates += [root + e for e in (".ts", ".tsx", ".mts", ".cts", ".d.ts")]
-        for candidate in candidates:
-            if candidate in self.files:
-                self.add(self.by_path, candidate, importer)
-                return
-        # Unresolved: anything with the same path apart from its extension may be it.
-        self.add(self.by_stem, stem_of(base), importer)
-        self.add(self.by_stem, base, importer)
+        if style:
+            head, name = posixpath.split(base)
+            candidates = ([base] + [base + e for e in STYLES]
+                          + [posixpath.join(head, "_" + name + e) for e in ("",) + STYLES]
+                          + [posixpath.join(base, i + e) for i in ("_index", "index") for e in STYLES])
+        else:
+            candidates = [base] + [base + e for e in JS_PROBE] + [base + "/index" + e for e in JS_PROBE]
+            if ext in (".js", ".jsx", ".mjs", ".cjs"):
+                candidates += [root + e for e in (".ts", ".tsx", ".mts", ".cts", ".d.ts")]
+        hits = [c for c in candidates if c in self.files]
+        for candidate in hits:
+            self.add(self.by_path, candidate, importer)
+        # A folder may be loaded through its package.json (`main`, `exports`) or a bundler's own rules.
+        if base in self.dirs and (base + "/package.json" in self.files or not hits):
+            self.add(self.by_dir, base, importer)
+            return True
+        if not hits and record_missing:
+            # Unresolved: anything with the same path apart from its extension may be it.
+            self.add(self.by_stem, stem_of(base), importer)
+            self.add(self.by_stem, base, importer)
+        return bool(hits)
 
     def read_py(self, path):
-        found, dynamic = python_imports(self.text(path))
-        if dynamic and self.product(path) and self.dynamic_py is None:
-            self.dynamic_py = path
+        found, problem = python_loads(self.text(path))
+        if problem:
+            self.mark_opaque(path, problem, python=True)
         for level, module, names in found:
             parts = [p for p in module.split(".") if p]
             if level:
@@ -376,6 +1024,9 @@ class ImportGraph:
         if node.endswith(".py"):
             for name in python_dotted_suffixes(node):
                 found |= self.by_name.get(name, set())
+            found |= self.wild_py
+        else:
+            found |= self.wild_js
         for folder, importers in self.by_dir.items():
             if folder in ("", ".") or node.startswith(folder + "/"):
                 found |= importers
@@ -387,8 +1038,10 @@ class ImportGraph:
         return (package in self.dependencies or package in self.packages
                 or package in NODE_BUILTINS or package.split("/")[0] in NODE_BUILTINS)
 
-    def hazard(self, node):
-        """Why `node` may have importers this graph cannot see, or None."""
+    def hazard(self, node, seen=()):
+        """Why `node` may have importers this graph cannot see, or None.
+
+        `seen` are files already counted as affected: whatever they may load adds nothing."""
         if node.endswith(JS_IMPORTABLE) and self.alias_files:
             stem = PurePosixPath(stem_of(node)).name
             folder = PurePosixPath(node).parent.name
@@ -399,17 +1052,21 @@ class ImportGraph:
                 if "/" not in spec.lstrip("@") or last == stem or (stem == "index" and last == folder):
                     return (f"may be imported through a path alias: {self.alias_files[0]} declares aliases "
                             f"and {importer} imports `{spec}`")
-        if node.endswith(JS_HOSTS) and self.dynamic_js:
-            return f"may be loaded by a computed import() or require() path in {self.dynamic_js}"
-        if node.endswith(".py") and self.dynamic_py:
-            return f"may be loaded by a computed module name in {self.dynamic_py}"
+        loaders = [p for p in (self.dynamic_py if node.endswith(".py") else self.dynamic_js)
+                   if p != node and p not in seen]
+        if loaders:
+            return f"may be loaded by {loaders[0]}, which {self.opaque[loaders[0]]}"
         return None
 
 
-def imported_by(chain):
-    """[f, a, b] -> "imported by b through a": b imports a, which imports f."""
+def imported_by(chain, opaque=None):
+    """[f, a, b] -> "imported by b through a": b imports a, which imports f.
+
+    A file in `opaque` (file -> reason) may load anything, so it is named with its reason."""
     text = f"imported by {chain[-1]}"
-    return text + (f" through {' and '.join(reversed(chain[1:-1]))}" if len(chain) > 2 else "")
+    text += f" through {' and '.join(reversed(chain[1:-1]))}" if len(chain) > 2 else ""
+    loose = [p for p in chain[1:] if p in (opaque or {})]
+    return text + (f" ({loose[0]} {opaque[loose[0]]}, so it may load any file)" if loose else "")
 
 
 def where_file(item):
@@ -439,7 +1096,7 @@ def whole_product_reason(path):
 def load_registry(path):
     try:
         data = yaml.safe_load(Path(path).read_text(encoding="utf-8")) or {}
-    except (OSError, yaml.YAMLError) as exc:
+    except (OSError, yaml.YAMLError, UnicodeDecodeError, RecursionError) as exc:
         raise Failure(f"cannot read {path}: {exc}")
     if not isinstance(data, dict):
         raise Failure(f"{path} must be a YAML object")
@@ -447,6 +1104,28 @@ def load_registry(path):
         values = data.get(key) or []
         if not isinstance(values, list) or any(not isinstance(v, dict) or not isinstance(v.get("id"), str) for v in values):
             raise Failure(f"{path}: `{key}` must be a list of objects with string ids (run ct-check.py)")
+        ids = [v["id"] for v in values]
+        if len(ids) != len(set(ids)):
+            raise Failure(f"{path}: `{key}` has the same id twice (run ct-check.py)")
+
+    def check(entry, field, kind):
+        value = entry.get(field)
+        ok = (value is None or (isinstance(value, str) if kind == "text"
+                                else isinstance(value, list) and all(isinstance(v, str) for v in value)))
+        if not ok:
+            what = "a string" if kind == "text" else "a list of strings"
+            raise Failure(f"{path}: `{field}` of {entry['id']} must be {what} (run ct-check.py)")
+
+    for surface in data.get("surfaces") or []:
+        check(surface, "location", "text")
+        check(surface, "cases", "text")
+        check(surface, "covers", "list")
+    for flow in data.get("flows") or []:
+        check(flow, "surfaces", "list")
+        check(flow, "test_file", "text")
+        check(flow, "goal", "text")
+    for goal in data.get("goals") or []:
+        check(goal, "cases", "text")
     return data
 
 
@@ -482,9 +1161,14 @@ def registry_changes(before, after):
     return keys, changed
 
 
-def analyse(project, base, registry_path=None, changed=None):
+def analyse(project, base, registry_path=None, changed=None, cache=None):
     """The selection for the changes between `base` and the working tree, or for
-    `changed` = (git top, [project-relative paths]) when the caller worked them out."""
+    `changed` = (git top, [project-relative paths]) when the caller worked them out.
+
+    `cache` (a dict) lets several calls on one working tree share the code-map scan and
+    the import graph. A graph is shared only by calls whose changed paths that Git no longer
+    lists (deleted files) are the same, so every call resolves imports against its own files."""
+    cache = {} if cache is None else cache
     project = Path(project).resolve()
     registry_path = Path(registry_path) if registry_path else project / ".clickthrough" / "flows.yaml"
     data = load_registry(registry_path)
@@ -518,8 +1202,13 @@ def analyse(project, base, registry_path=None, changed=None):
         else:
             product_files.append(path)
 
-    module = inventory_module() if product_files else None
-    fresh, saved = load_inventory_items(project, module) if product_files else ([], [])
+    if product_files and "inventory" not in cache:
+        module = inventory_module()
+        cache["inventory"] = (module, *load_inventory_items(project, module))
+    module, fresh, saved, scan_problem = cache["inventory"] if product_files else (None, [], [], None)
+    if scan_problem:
+        whole.append({"file": product_files[0], "reason": f"the code map scan failed ({scan_problem}), "
+                      "so routes this change adds cannot be checked"})
     fresh_by_file, by_file = {}, {}
     for item in fresh:
         fresh_by_file.setdefault(where_file(item), []).append(item)
@@ -561,6 +1250,29 @@ def analyse(project, base, registry_path=None, changed=None):
 
     graph = None
 
+    def get_graph():
+        nonlocal graph
+        if graph is None:
+            # The graph depends on the files on record plus this call's changed paths that are
+            # not on record (deleted ones). Calls share a graph only when those extra paths are
+            # exactly the same: an earlier run's deleted file must never resolve a later run's
+            # import (`./util` to a deleted util.js instead of the changed util.ts).
+            if "inventory" not in cache:
+                inventory = inventory_module()
+                cache["inventory"] = (inventory, *load_inventory_items(project, inventory))
+            if "names" not in cache:
+                cache["names"] = listed_files(project)
+            extra = frozenset(p for p in files if not p.startswith("../")) - cache["names"]
+            graphs = cache.setdefault("graphs", {})
+            if extra not in graphs:
+                graphs[extra] = ImportGraph(project, files, cache["inventory"][0].is_test_path, tests_of,
+                                            cache["names"])
+            graph = graphs[extra]
+        return graph
+
+    def test_by_name(path):
+        return bool(cache["inventory"][0].TEST_FILE.search(PurePosixPath(path).name))
+
     def follow(start):
         """Walk the files that import `start`, transitively.
 
@@ -572,9 +1284,10 @@ def analyse(project, base, registry_path=None, changed=None):
         queue, entries, tests = [start], [], []
         while queue:
             node = queue.pop(0)
-            hazard = graph.hazard(node)
+            hazard = graph.hazard(node, chains)
             if hazard:
-                return ("whole", hazard if node == start else f"{imported_by(chains[node])}, which {hazard}"), [], []
+                return ("whole", hazard if node == start
+                        else f"{imported_by(chains[node], graph.opaque)}, which {hazard}"), [], []
             for importer in sorted(graph.importers(node)):
                 if importer in chains:
                     continue
@@ -582,11 +1295,20 @@ def analyse(project, base, registry_path=None, changed=None):
                 if len(chains) - 1 > MAX_IMPORTERS:
                     return ("whole", f"shared: imported by more than {MAX_IMPORTERS} files"), [], []
                 queue.append(importer)
-                label = imported_by(chains[importer])
+                label = imported_by(chains[importer], graph.opaque)
                 if importer in tests_of:
                     tests += [(chains[importer], fid) for fid in tests_of[importer]]
-                if importer in tests_of or not graph.product(importer):
-                    continue  # tests and tooling: followed further, never attributed
+                    continue  # tests: followed further, never attributed
+                if not graph.product(importer):
+                    # Tooling and test files are followed further, never attributed, except a file
+                    # that is test-like only by its folder (`fixtures/`) and that a surface covers:
+                    # it may be product code.
+                    own = set(PurePosixPath(importer).parts) & OWN
+                    if not own and not test_by_name(importer):
+                        kind, *rest = attribute(importer)
+                        if kind == "hits":
+                            entries += [(chains[importer], sid, why) for sid, why in sorted(rest[1].items())]
+                    continue
                 kind, *rest = attribute(importer)
                 if kind == "whole":
                     return ("whole", f"{label} ({rest[0]})"), [], []
@@ -607,8 +1329,7 @@ def analyse(project, base, registry_path=None, changed=None):
                           f"({', '.join(sorted(live))}), more than {SHARED_SURFACES}"})
             continue
         # About to narrow: first find every file that imports this one.
-        if graph is None:
-            graph = ImportGraph(project, files, module.is_test_path)
+        get_graph()
         problem, entries, tests = follow(path)
         if problem:
             (whole if problem[0] == "whole" else unmatched).append({"file": path, "reason": problem[1]})
@@ -631,10 +1352,11 @@ def analyse(project, base, registry_path=None, changed=None):
                 select(fid, {"file": path, "surface": sid, "via": why})
         for chain, sid, why in entries:
             for fid in flows_of[sid]:
-                select(fid, {"file": path, "surface": sid, "via": f"{imported_by(chain)} ({why})",
+                select(fid, {"file": path, "surface": sid, "via": f"{imported_by(chain, graph.opaque)} ({why})",
                              "import_chain": chain})
         for chain, fid in tests:
-            select(fid, {"file": path, "surface": None, "via": f"{imported_by(chain)} (the flow's test file)",
+            select(fid, {"file": path, "surface": None,
+                         "via": f"{imported_by(chain, graph.opaque)} (the flow's test file)",
                          "import_chain": chain})
     for path in product_files:
         for fid in unmapped:
@@ -674,7 +1396,12 @@ def analyse(project, base, registry_path=None, changed=None):
                 continue
             note = "flow definitions changed"
         if note is None:
-            if set(parts) & TEST_DIRS:
+            # Test code no flow names: a test folder, files beside a flow test, or a file of the
+            # pack's own that test code imports. It may be shared by every test.
+            helper = set(parts) & TEST_DIRS or in_scope(path, test_scopes(test_files))
+            if not helper and path.endswith(JS_HOSTS + STYLES + (".py",)) and parts[0] in OWN:
+                helper = path in get_graph().read
+            if helper:
                 whole.append({"file": path, "reason": "test helper or test file no flow names; it may be shared by every test"})
                 continue
             if parts[0] in AUDIT_DIRS or parts[0] == ".userflow":
@@ -710,6 +1437,7 @@ def analyse(project, base, registry_path=None, changed=None):
         "explained_without_flows": explained,
         "audit_files": audit_report,
         "unmapped_flows": unmapped,
+        "guarantee": GUARANTEE,
         "notice": notice(run_all),
     }
 
@@ -783,6 +1511,7 @@ def analyse_receipts(project, registry_path=None):
     combined = {key: [] for key in keys}
     run_problems, per_run, changed_all, unmapped = [], [], set(), []
     states = new_run_module().file_state if groups else None
+    cache = {}  # one code-map scan and import graph for every run
     for run_id, members in groups.items():
         run = read_json(project / ".clickthrough" / "runs" / run_id / "run.json")
         problem = run_problem(project, run_id, run, members, flows_by_id)
@@ -799,7 +1528,7 @@ def analyse_receipts(project, registry_path=None):
                 files.discard(path)
             else:
                 files.add(path)
-        report = analyse(project, run["commit"], registry_path, changed=(top, sorted(files)))
+        report = analyse(project, run["commit"], registry_path, changed=(top, sorted(files)), cache=cache)
         changed_all.update(files)
         for key in keys:
             combined[key] += [dict(entry, run=run_id) for entry in report[key]]
@@ -831,17 +1560,24 @@ def analyse_receipts(project, registry_path=None):
         "unmapped_flows": unmapped,
         "run_problems": run_problems,
         "per_run": per_run,
+        "guarantee": GUARANTEE,
         "notice": notice(run_all),
     }
+
+
+# What the selection promises, in the JSON report. The reading of imports is a best-effort
+# heuristic, so the selection only orders the work; the readiness gate is the guarantee.
+GUARANTEE = "ordering only; the readiness gate requires every flow to be rerun on the changed product"
 
 
 def notice(run_all):
     if run_all:
         return ("Cannot narrow: some changed files are not explained by the flow map. Run every flow. "
                 "No flow was re-verified by this selection.")
-    return ("This is a selection for a change-focused check. Flows not selected were NOT re-verified "
-            "by it. A release verdict still needs every flow run: ct-check.py --require-ready rejects "
-            "receipts recorded before the product changed.")
+    return ("This list orders the work: run these flows first. It is a best-effort reading of the "
+            "code, not a proof. Flows not listed had no link found to the change and were NOT "
+            "re-verified. The readiness gate requires every flow to be rerun on the changed product: "
+            "ct-check.py --require-ready rejects receipts recorded before the product changed.")
 
 
 def render(report):
@@ -852,10 +1588,10 @@ def render(report):
         lines.append(f"Verdict: CANNOT NARROW - run every flow ({len(report['flows_to_run'])})")
     elif report["verdict"] == "SELECTED":
         total = len(report["affected"]) + len(report["not_affected"])
-        lines.append(f"Verdict: SELECTED {len(report['affected'])} of {total} flows for a change-focused check")
+        lines.append(f"Verdict: SELECTED {len(report['affected'])} of {total} flows to run first")
     else:
-        lines.append("Verdict: NONE SELECTED - no flow is affected by these changes")
-    lines += ["", "Flows affected:"]
+        lines.append("Verdict: NONE SELECTED - no link found from these changes to any flow")
+    lines += ["", "Flows to run first:"]
     for flow in report["affected"]:
         lines.append(f"  {flow['id']} [{flow['priority']}] {flow['title']}")
         for why in flow["because"]:
@@ -866,7 +1602,7 @@ def render(report):
     if report.get("run_problems"):
         lines += ["", "Runs whose product state cannot be worked out:"]
         lines += [f"  {p['reason']} (flows {', '.join(p['flows'])})" for p in report["run_problems"]]
-    lines += ["", "Flows not affected (NOT re-verified by this selection):",
+    lines += ["", "Flows with no link found (NOT re-verified by this selection):",
               "  " + (", ".join(report["not_affected"]) or "(none)")]
     lines += ["", "Changed files that match no surface:"]
     lines += [f"  {u['file']}: {u['reason']}" for u in report["unmatched_files"]] or ["  (none)"]
@@ -910,7 +1646,7 @@ def main():
         # `flows_to_run` without checking the verdict fails instead of running a guess.
         if args.json:
             print(json.dumps({"version": 1, "verdict": "ERROR", "run_all": None, "flows_to_run": None,
-                              "error": str(exc)}))
+                              "guarantee": None, "error": str(exc)}))
         print(f"ERROR {exc} (no selection was made; fix this and run again)", file=sys.stderr)
         sys.exit(EXIT_ERROR)
     print(json.dumps(report, indent=2) if args.json else render(report))

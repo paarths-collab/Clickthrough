@@ -8,7 +8,7 @@ import unittest
 import yaml
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from test_ct_affected import ROOT, Fixture  # noqa: E402  (a Git repository with four flows)
+from test_ct_affected import ROOT, Fixture, load_script  # noqa: E402  (a Git repository with four flows)
 
 NEW_RUN = os.path.join(ROOT, "scripts", "ct-new-run.py")
 
@@ -123,6 +123,51 @@ class ReceiptsTest(Fixture):
         self.assertEqual(code, 0)
         self.assertIn("each flow's receipt", result.stdout)
         self.assertIn("      no receipt", result.stdout)
+
+    def test_several_runs_scan_the_project_once(self):
+        # Each run is judged separately, but the code map and the import graph are the
+        # same for all of them: building them per run made the selection N times slower.
+        first = self.new_run()
+        self.record(first, ["F001", "F002"])
+        second = self.new_run()
+        self.record(second, ["F003", "F004"])
+        self.write("src/projects/page.js", "// edited\n", "a")
+        module = load_script()
+        built = []
+        original = module.ImportGraph
+
+        def counting(*args, **kwargs):
+            built.append(1)
+            return original(*args, **kwargs)
+
+        module.ImportGraph = counting
+        scans = []
+        real_scan = module.load_inventory_items
+        module.load_inventory_items = lambda *a: scans.append(1) or real_scan(*a)
+        report = module.analyse_receipts(self.dir)
+        self.assertEqual(report["flows_to_run"], ["F001"])
+        self.assertEqual(len(report["per_run"]), 2)
+        self.assertEqual((len(built), len(scans)), (1, 1))
+
+    def test_a_later_run_does_not_reuse_an_earlier_runs_deleted_files(self):
+        # Run 1 still sees util.js (deleted since), run 2 only util.ts. Sharing run 1's import
+        # graph resolved `../projects/util` to the deleted util.js, so run 2's change to
+        # util.ts had no importers and F003 was left out.
+        self.write("src/projects/util.js", "export const u = 1;\n")
+        self.write("src/settings/page.js", "import { u } from '../projects/util';\n")
+        self.commit_base()
+        first = self.new_run()
+        self.record(first, ["F001", "F002", "F004"])
+        self.git("mv", "src/projects/util.js", "src/projects/util.ts")
+        self.commit_base()
+        second = self.new_run()
+        self.record(second, ["F003"])
+        self.write("src/projects/util.ts", "// edited\n", "a")
+        code, report = self.receipts()
+        self.assertEqual(code, 0, report)
+        self.assertIn("F003", report["flows_to_run"])
+        run2 = [p for p in report["per_run"] if p["run_id"] == second][0]
+        self.assertEqual(run2["selected"], ["F003"])
 
     def test_base_and_since_receipts_are_exclusive(self):
         result = subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "ct-affected.py"), "--base", "HEAD",
