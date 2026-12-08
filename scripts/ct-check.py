@@ -818,6 +818,12 @@ def main():
                         err(f"bug {b.get('id')}: duplicate_of {other.get('id')} is itself marked duplicate; "
                             + ("the duplicates point at each other, so none of them is left open"
                                if loop else f"name the bug it duplicates ({end.get('id')})"))
+                    elif other.get("status") not in ("open", "wont_fix"):
+                        # A fixed bug has left the verdict already, so a duplicate of it would leave with no run
+                        # behind it. If it came back, reopen the bug (or mark this one open) instead.
+                        err(f"bug {b.get('id')}: duplicate_of {other.get('id')} is {other.get('status')}, so this bug "
+                            "would leave the verdict with nothing open; a duplicate must point at an open or wont_fix bug "
+                            f"(reopen {other.get('id')}, or keep {b.get('id')} open)")
                     elif (b.get("severity") in SEVERITIES and other.get("severity") in SEVERITIES
                           and SEVERITIES.index(b["severity"]) < SEVERITIES.index(other["severity"])):
                         err(f"bug {b.get('id')}: a {b['severity']} bug cannot be a duplicate of {other['severity']} bug "

@@ -1169,6 +1169,18 @@ class BugRegisterEditTest(unittest.TestCase):
         self.assertEqual(code, 0, out)
         self.assertEqual(self.verdict(out), "CANNOT TELL, likely NOT READY (unresolved critical/high findings)")
 
+    def test_a_duplicate_of_a_fixed_bug_is_an_error(self):
+        fixed = bug("B0", status="fixed", flows=["F1"], fixed_in={"commit": "x", "run": "r1"})
+        code, out = self.run_check(history_registry(), bugs=[fixed], extra_args=("--require-ready",))
+        self.assertEqual((code, self.verdict(out)), (0, "READY"), out)  # the fix itself is proven
+        code, out = self.run_check(history_registry(), bugs=[fixed, bug("B1", status="duplicate", duplicate_of="B0")],
+                                   extra_args=("--require-ready",))
+        self.assertEqual(code, 1, out)
+        self.assertIn("ERROR bug B1: duplicate_of B0 is fixed, so this bug would leave the verdict with nothing open", out)
+        self.assertNotEqual(self.verdict(out), "READY")
+        code, out = self.run_check(BASE, bugs=[bug("B0", status="wont_fix"), bug("B1", status="duplicate", duplicate_of="B0")])
+        self.assertNotIn("duplicate_of B0", out)
+
     def test_a_fixed_critical_bug_with_no_flow_does_not_reach_ready(self):
         # Already enforced before this change (as an error); kept here so the ticket's case stays covered.
         bugs = [bug("B1", status="fixed", flows=[], fixed_in={"commit": "x", "run": "r1"})]
