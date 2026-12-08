@@ -23,6 +23,13 @@ Agents say "done" when the code looks right. Users find out it isn't.
 3. **Test** each flow against the running app, security included.
 4. **Report** flow by flow, with proof: "tested 42 of 42, 3 broken, here's how".
 
+## Try it and see the evidence
+
+Run the [browser demo](docs/quickstart.md): three seeded failures, the same checks
+against the corrected app, and a local HTML report with screenshots, video,
+traces and before/after results. Then use `ct.py init` and `ct.py check` for your
+own configured journeys. This is a scoped check, not a full release verdict.
+
 ## Quick start
 
 **1. Install.** Ask your agent, from your project root:

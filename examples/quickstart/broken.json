@@ -1,0 +1,96 @@
+{
+  "version": 1,
+  "base_url": "http://127.0.0.1:4318",
+  "start": [
+    "python3",
+    "examples/quickstart/app.py"
+  ],
+  "flows": [
+    {
+      "id": "F001",
+      "title": "Saved note survives reload",
+      "steps": [
+        {
+          "action": "goto",
+          "path": "/?user=alice"
+        },
+        {
+          "action": "fill",
+          "selector": "#note",
+          "value": "Remember me"
+        },
+        {
+          "action": "click",
+          "selector": "#save"
+        },
+        {
+          "action": "text",
+          "selector": "#items li",
+          "value": "Remember me"
+        },
+        {
+          "action": "reload"
+        },
+        {
+          "action": "text",
+          "selector": "#items li",
+          "value": "Remember me"
+        }
+      ]
+    },
+    {
+      "id": "F002",
+      "title": "Bob cannot see Alice notes",
+      "steps": [
+        {
+          "action": "goto",
+          "path": "/?user=alice"
+        },
+        {
+          "action": "fill",
+          "selector": "#note",
+          "value": "Private Alice note"
+        },
+        {
+          "action": "click",
+          "selector": "#save"
+        },
+        {
+          "action": "text",
+          "selector": "#items li:last-child",
+          "value": "Private Alice note"
+        },
+        {
+          "action": "goto",
+          "path": "/?user=bob"
+        },
+        {
+          "action": "count",
+          "selector": "#items li",
+          "value": 0
+        }
+      ]
+    },
+    {
+      "id": "F003",
+      "title": "Mobile Save control is usable",
+      "viewport": {
+        "width": 390,
+        "height": 844
+      },
+      "steps": [
+        {
+          "action": "goto",
+          "path": "/"
+        },
+        {
+          "action": "usable",
+          "selector": "#save"
+        }
+      ]
+    }
+  ],
+  "sandbox_files": [
+    "examples/quickstart/app.py"
+  ]
+}

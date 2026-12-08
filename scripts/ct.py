@@ -36,6 +36,9 @@ def check(root):
 
 
 def main():
+    if len(sys.argv) > 1 and sys.argv[1] in ('init', 'check', 'verify'):
+        from ct_quick import main as quick_main
+        return quick_main(sys.argv[1:])
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--project', default='.')
     subs = parser.add_subparsers(dest='action', required=True)

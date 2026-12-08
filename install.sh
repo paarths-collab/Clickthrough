@@ -177,7 +177,7 @@ ct="$project/.clickthrough"
 mkdir -p "$ct/bin" "$ct/templates" "$ct/runs" "$project/clickthrough-tests"
 cp "$pack/templates/guide.md" "$ct/guide.md"
 cp "$pack/docs/runner.md" "$pack/docs/service-doubles.md" "$pack/templates/case-card.yaml" "$pack/templates/assertions.json" "$pack/templates/report.md" "$pack/templates/decisions.md" "$pack/templates/ci-github.yml" "$pack/templates/tester-kit.md" "$ct/templates/"
-cp "$pack/scripts/ct.py" "$pack/scripts/ct_core.py" "$pack/scripts/ct-new-run.py" "$pack/scripts/new-run.sh" "$pack/scripts/collect-run.sh" "$pack/scripts/ct-check.py" "$pack/scripts/ct-inventory.py" "$pack/scripts/ct-double.py" "$ct/bin/"
+cp "$pack/scripts/ct.py" "$pack/scripts/ct_quick.py" "$pack/scripts/ct-guard.py" "$pack/scripts/ct_core.py" "$pack/scripts/ct-new-run.py" "$pack/scripts/new-run.sh" "$pack/scripts/collect-run.sh" "$pack/scripts/ct-check.py" "$pack/scripts/ct-inventory.py" "$pack/scripts/ct-double.py" "$ct/bin/"
 chmod +x "$ct/bin/new-run.sh" "$ct/bin/collect-run.sh" "$ct/bin/ct-check.py" "$ct/bin/ct-inventory.py" "$ct/bin/ct-double.py"
 echo "folder   -> .clickthrough/ (guide, templates, bin)"
 touch_path .clickthrough

@@ -1,0 +1,26 @@
+name: browser evidence demo
+on:
+  pull_request:
+  push:
+permissions:
+  contents: read
+jobs:
+  demo:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - run: pip install -r requirements-browser.txt
+      - run: python -m playwright install --with-deps chromium
+      - name: Verify three failures become three passes
+        run: python examples/quickstart/verify_demo.py
+      - name: Build isolated runner
+        run: docker build -f sandbox/Dockerfile -t clickthrough-browser:1.58.0 .
+      - name: Verify the same demo without network access
+        env:
+          CT_DEMO_MODE: docker
+        run: python examples/quickstart/verify_demo.py
+      # Raw browser artifacts are private; do not upload them from real projects.

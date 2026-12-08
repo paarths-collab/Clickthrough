@@ -9,3 +9,5 @@ evals/results/
 .clickthrough-backups/
 .ct-install.lock
 __pycache__/
+
+.venv/
