@@ -633,7 +633,8 @@ def main():
                             if fid in stated_revisions else "")
                          + ": the gate does not check which build answered there")
             if status == "pass" and receipt:
-                flagged = [a for a in receipt.get("assertions") or [] if isinstance(a, dict)
+                listed = receipt.get("assertions")  # a malformed list is reported by evidence_errors
+                flagged = [a for a in (listed if isinstance(listed, list) else []) if isinstance(a, dict)
                            and a.get("passed") is True and a.get("flag") == BROWSER_CLOCK_ONLY]
                 if flagged:
                     warn(f"{fid}: {len(flagged)} passing observation(s) are flagged \"{BROWSER_CLOCK_ONLY}\": the server "
@@ -985,8 +986,8 @@ def main():
                         err(f"{cid}: coverage pass refers to an unpassed flow")
                     elif status == "pass":
                         for fid in refs:
-                            receipt = json.loads(local_file(root, (by_id[fid].get("last_run") or {}).get("result")).read_text())
-                            seen = observation(receipt.get("assertions"), "check_ids", cid)
+                            # An unreadable receipt is reported by evidence_errors; here it observed nothing.
+                            seen = observation((read_receipt(root, by_id[fid]) or {}).get("assertions"), "check_ids", cid)
                             if seen == "clock":
                                 clock_only[cid] = fid
                             elif not seen:
@@ -1019,8 +1020,7 @@ def main():
                     if f["status"] != "pass":
                         matrix_open.append(case["id"])
                     else:
-                        receipt = json.loads(local_file(root, (f.get("last_run") or {}).get("result")).read_text())
-                        seen = observation(receipt.get("assertions"), "case_ids", case["id"])
+                        seen = observation((read_receipt(root, f) or {}).get("assertions"), "case_ids", case["id"])
                         if seen == "clock":
                             clock_only[case["id"]] = f["id"]
                         elif not seen:

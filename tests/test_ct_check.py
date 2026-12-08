@@ -927,6 +927,24 @@ def edit_receipt(root, flow_id, change):
     path.write_text(json.dumps(receipt))
 
 
+class MalformedReceiptTest(unittest.TestCase):
+    """A malformed or unreadable receipt is invalid data (exit 1), never a traceback."""
+    run_check = CheckTest.run_check
+
+    def test_malformed_receipts_are_errors_not_crashes(self):
+        def unreadable(root):
+            (root / ".clickthrough/runs/r1/evidence/F1.json").write_text("[1, 2]")
+        for name, mutate in (("assertions is a number", lambda root: edit_receipt(root, "F1", lambda r: r.update(assertions=5))),
+                             ("assertions is an object", lambda root: edit_receipt(root, "F1", lambda r: r.update(assertions={"a": 1}))),
+                             ("receipt is a list", unreadable)):
+            with self.subTest(name):
+                code, out = self.run_check(BASE, mutate=mutate, extra_args=("--json", "--require-ready"))
+                self.assertNotIn("Traceback", out)
+                data = json.loads(out)
+                self.assertEqual(code, 1, data)
+                self.assertTrue(any(e.startswith("F1: invalid execution result") for e in data["errors"]), data["errors"])
+
+
 P1_FLOW = {"id": "F2", "goal": "G1", "persona": "P1", "priority": "P1", "variant": "wrong_input", "route": "sidebar",
            "surfaces": ["S1"], "start": "login", "steps": [{"do": "x", "see": "y"}], "test_file": "t/F2.test.js",
            "status": "pass", "last_run": {"commit": "none", "run_id": "r1", "evidence": [".clickthrough/runs/r1/evidence/F2.txt"]}}
