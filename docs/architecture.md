@@ -100,7 +100,7 @@ Protect keeps approved expectations, reviewed tests and secrets from silent chan
    It holds the flow, test and product hashes, the command, exit code,
    assertions, artifact hashes and `evidence_source: executed`. Without
    `--update` the registry is unchanged.
-4. **Registry update.** With `--update`, `save_flow_result` writes the status and
+4. **Registry update.** With `--update`, `save_result_in_place` writes the status and
    `last_run` under a lock. It refuses if `flows.yaml` changed during the run.
 5. **Gate.** `ct-check.py` re-reads every receipt (`evidence_errors`) and reports
    drift. It then applies the verdict rules. Errors give CANNOT TELL. Open or
