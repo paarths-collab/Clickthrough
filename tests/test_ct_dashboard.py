@@ -618,5 +618,24 @@ class ViewsTest(unittest.TestCase):
         self.assertNotRegex(content, r'script-src|connect-src|frame-src|object-src|\*|http')
 
 
+class QualifiedReadyTest(unittest.TestCase):
+    """A READY that carries a note ("READY (1 lower-priority flow failing: F2)") is shown as READY."""
+
+    def test_a_qualified_ready_is_green(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location('ct_dashboard_module', DASHBOARD)
+        dashboard = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(dashboard)
+        current = {'commit': 'abc1234', 'product_sha256': '0' * 64}
+        verdict = 'READY (1 lower-priority flow failing: F2)'
+        page = dashboard.verdict_section({'verdict': verdict, 'errors': [], 'exit_code': 0}, current, 'now')
+        self.assertIn('class="verdict ok">' + html_escape(verdict) + '<', page)
+        self.assertIn('Reported by ct-check.py with no errors.', page)
+        for check in ({'verdict': verdict, 'errors': ['bad'], 'exit_code': 1},
+                      {'verdict': 'CANNOT TELL (flaky on this product and test: F1)', 'errors': [], 'exit_code': 2}):
+            page = dashboard.verdict_section(check, current, 'now')
+            self.assertNotIn('class="verdict ok"', page)
+
+
 if __name__ == '__main__':
     unittest.main()
