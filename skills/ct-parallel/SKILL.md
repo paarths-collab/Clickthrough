@@ -105,10 +105,16 @@ python3 .clickthrough/bin/ct-parallel.py --run-id RUN_ID --target local \
 
 `--all` runs every flow; `-` reads ids from stdin, so
 `ct-affected.py --base main --json | ct-parallel.py - ...` reruns what a change
-touched. If `ct-affected.py` says `CANNOT NARROW` (exit 3), it lists every
+touched first; the gate still requires every flow rerun on the changed product. If `ct-affected.py` says `CANNOT NARROW` (exit 3), it lists every
 flow and `ct-parallel.py` refuses until you pass `--all`: run everything.
 `--affected-since REF --new-run --gate` does the selection, the run and the
 gate in one command, and runs every flow itself on `CANNOT NARROW`.
+`--needs-run` instead of `--affected-since REF` reruns what `ct.py resume`
+lists: every flow not passing and every pass whose receipt is stale (the
+command the Stop hook names). To compare each flow with the product state it
+last ran on, pipe `ct-affected.py --since-receipts --json` into `ct-parallel.py -`.
+A change-focused run is a change check, not a release verdict: its
+`change_check` names the flows it did not re-verify.
 Flows without a `test_file` are not run (`not_run`). Each flow still gets its own `ct.py run` receipt and the usual
 checks; the JSON summary is a log, not evidence, and never a reason to
 claim the run was faster or better. Flows that change the same data get the

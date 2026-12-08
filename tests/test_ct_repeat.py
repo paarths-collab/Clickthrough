@@ -126,6 +126,19 @@ class RepeatTest(unittest.TestCase):
         self.assertEqual(report['verdict'], 'flaky')
         self.assert_receipts_kept(report)
 
+    def test_suite_command_and_deployed_revision_reach_every_attempt(self):
+        out, report = self.repeat(2, 'P', extra=('--suite-command', '--deployed-revision', 'abc123'), target='staging')
+        self.assertEqual(out.returncode, 0, out.stderr)
+        for attempt in report['attempts']:
+            receipt = json.loads((self.root / attempt['receipt']).read_text())
+            self.assertIs(receipt.get('suite_command'), True)
+            self.assertEqual(receipt['environment'].get('deployed_revision'), 'abc123')
+        out, report = self.repeat(2, 'P')
+        self.assertEqual(out.returncode, 0, out.stderr)
+        receipt = json.loads((self.root / report['attempts'][0]['receipt']).read_text())
+        self.assertNotIn('suite_command', receipt)
+        self.assertNotIn('deployed_revision', receipt['environment'])
+
     def test_always_pass_is_stable_pass(self):
         out, report = self.repeat(3, 'P')
         self.assertEqual(out.returncode, 0, out.stderr)

@@ -69,6 +69,20 @@ class QuickTests(unittest.TestCase):
         self.assertNotIn('--privileged', cmd)
         self.assertNotIn('/var/run/docker.sock', ' '.join(cmd))
 
+    def test_the_run_inside_the_sandbox_does_not_announce_local_mode(self):
+        cmd = quick.docker_command(Path('/project'), Path('/project/config.json'), Path('/out'), 'image')
+        self.assertIn('--sandboxed', cmd)
+        inside = quick.mode_banner(sandboxed=True)
+        self.assertNotIn('LOCAL MODE', inside)
+        self.assertNotIn('on this host', inside)
+        self.assertIn('Docker sandbox', inside)
+        self.assertTrue(quick.mode_banner(sandboxed=False).startswith('LOCAL MODE:'))
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()):
+            # Accepted on the command line (a missing configuration is then the error, not the option).
+            self.assertEqual(quick.main(['check', '--mode', 'local', '--sandboxed', '--config',
+                                         str(Path(tmp) / 'missing.json'), '--output', str(Path(tmp) / 'out')]), 2)
+
     def test_sandbox_runs_the_staged_copy_of_this_runner(self):
         cmd = quick.docker_command(Path('/project'), Path('/project/config.json'), Path('/out'), 'image')
         self.assertIn('/project/.clickthrough-runner/ct_quick.py', cmd)

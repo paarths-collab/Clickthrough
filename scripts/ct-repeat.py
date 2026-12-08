@@ -158,7 +158,11 @@ def run_group(cmd, timeout, **kwargs):
 def one_attempt(root, args, command, seen):
     """Run ct.py once. Returns (attempt record, registry patch) or raises RuntimeError for infrastructure errors."""
     cmd = [sys.executable, str(HERE / 'ct.py'), '--project', str(root), 'run', '--flow', args.flow, '--run-id', args.run_id,
-           '--target', args.target, '--environment', args.environment, '--timeout', str(args.timeout), '--', *command]
+           '--target', args.target, '--environment', args.environment, '--timeout', str(args.timeout),
+           *(['--suite-command'] if getattr(args, 'suite_command', False) else []),
+           *(['--deployed-revision', args.deployed_revision] if getattr(args, 'deployed_revision', None) is not None
+             else []),
+           '--', *command]
     done, complete = run_group(cmd, args.timeout + OUTER_SLACK)
     if done is None:
         note = 'its test process group was stopped too' if complete else 'could not list its processes, so the test may still be running'
@@ -209,6 +213,12 @@ def main():
     parser.add_argument('--update', action='store_true', help='not supported; use --record (see docs/flaky.md)')
     parser.add_argument('--record', action='store_true',
                         help='write the verdict to flows.yaml once all attempts ran (a flaky flow is recorded as a failure)')
+    parser.add_argument('--suite-command', action='store_true',
+                        help='the command runs each flow\'s test without naming its test_file (one suite command for all flows); '
+                             'passed to each ct.py run, which records it on the receipt and in the READY verdict')
+    parser.add_argument('--deployed-revision',
+                        help='what a staging or production target runs (a commit or version), as stated by you; passed to each '
+                             'ct.py run, which records it and the gate repeats it as stated, not verified')
     parser.add_argument('command', nargs=argparse.REMAINDER)
     args = parser.parse_args()
     command = args.command[1:] if args.command[:1] == ['--'] else args.command

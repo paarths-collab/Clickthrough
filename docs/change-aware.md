@@ -1,8 +1,13 @@
 # Change-aware flow selection
 
-`ct-affected.py` tells you which user flows a code change could affect, so you
-can run those first. It never replaces the full run: when it cannot explain a
-change, it says "run everything" and exits with its own code.
+`ct-affected.py` lists the user flows to run first after a code change: the
+ones it finds a link to. It orders the work; it does not decide what can be
+skipped. Its reading of the code is a best-effort heuristic, not a proof, and
+it can miss a link. The guarantee is the readiness gate: `ct-check.py
+--require-ready` rejects every receipt recorded before the product content
+changed, so a release still needs every flow rerun on the changed product.
+When the tool cannot explain a change at all, it says "run everything" and
+exits with its own code.
 
 ```bash
 python3 .clickthrough/bin/ct-affected.py --base origin/main
@@ -67,14 +72,16 @@ python3 .clickthrough/bin/ct-parallel.py --affected-since main --new-run --gate 
 
 It runs the flows `--base main` selects, or every flow on `CANNOT NARROW`, and
 adds the gate's verdict to its summary. After a change-focused run the gate is
-usually `CANNOT TELL`, because the flows that were not selected hold receipts
-from before the change. See [parallel runs](parallel.md).
+not `READY`, because the flows that were not selected hold receipts from before
+the change. `--needs-run` then runs the rest. See [parallel runs](parallel.md).
 
 ## What it prints
 
-- **Flows affected**, each with the changed file, the surface and the pattern
-  that matched.
-- **Flows not affected.** These were NOT re-verified.
+- **Flows to run first**, each with the changed file, the surface and the
+  pattern that linked it.
+- **Flows with no link found.** The tool found no link from the change to
+  them. That is not proof that the change cannot affect them, and they were
+  NOT re-verified.
 - **Changed files that match no surface.**
 - Files that can affect every flow, files covered only by excluded surfaces,
   flows with no surfaces, and test, audit and tooling changes, when there are
@@ -82,18 +89,22 @@ from before the change. See [parallel runs](parallel.md).
 
 | Exit | Verdict | Meaning |
 |---|---|---|
-| 0 | `SELECTED` | Every changed file is explained. Run the flows listed. |
-| 0 | `NONE SELECTED` | Nothing changed, or every change is explained and no flow uses it. |
+| 0 | `SELECTED` | Every changed file is explained. Run the flows listed first, then the rest. |
+| 0 | `NONE SELECTED` | Nothing changed, or no link was found from any change to a flow. |
 | 3 | `CANNOT NARROW` | At least one change cannot be attributed. Run every flow. |
-| 2 | `ERROR` | Bad base ref, not a Git repository, or an unreadable registry. |
+| 2 | `ERROR` | Bad base ref, not a Git repository, or an unreadable or malformed registry. |
 
-In JSON, `flows_to_run` is always the safe list: every flow when `run_all` is
-true.
+In JSON, `flows_to_run` is the list to run first: every flow when `run_all` is
+true. `guarantee` states what the list promises:
+
+```json
+"guarantee": "ordering only; the readiness gate requires every flow to be rerun on the changed product"
+```
 
 An error is not a selection. With `--json` it prints only
 
 ```json
-{"version": 1, "verdict": "ERROR", "run_all": null, "flows_to_run": null, "error": "base ref `x` is not a commit in this repository (...)"}
+{"version": 1, "verdict": "ERROR", "run_all": null, "flows_to_run": null, "guarantee": null, "error": "base ref `x` is not a commit in this repository (...)"}
 ```
 
 and exits 2. `run_all` and `flows_to_run` are `null`, never "every flow": a
@@ -146,19 +157,56 @@ another surface's page imports therefore selects both surfaces' flows. Each
 such flow's `because` entry says `imported by <file>` and carries the
 `import_chain` in JSON.
 
-It reads static imports without running anything:
+It reads imports without running anything, with regular expressions and a
+small hand-written lexer, not a parser. The aim is to widen whenever a file
+that could load another module does so in a way it does not understand, but
+the reading is a heuristic and can be wrong both ways (see "What it does not
+see"). Comments, strings, template-literal text and regular expressions are
+told apart from code, so a word such as `import` or `require` there is not a
+load; a `/` the lexer cannot place is read as division, so the code after it
+is still read. In code, each load must be one of the forms below, or the file
+is **opaque** (it may load anything). A word such as `require` or `import` used
+as an object key, a type member, a method name or a line of JSX or template
+text is not a load.
 
 - JavaScript and TypeScript (also `.vue`, `.svelte`, `.astro`, `.mdx`):
-  `import ... from`, `export ... from`, `import "x"`, `require("x")` and
-  `import("x")` with a literal path. Relative paths are resolved with extension
-  and `index.*` probing (`./x.js` also finds `x.ts`). A bare name that is a
-  package in the same repository (a `package.json` `name`) counts as importing
-  every file in that package.
-- Python: `import a.b`, `from a.b import c`, relative imports such as
-  `from .x import y`, and `importlib.import_module("a.b")`. An absolute module
-  name matches any file whose path ends in it (`app.util` matches both
-  `app/util.py` and `src/app/util.py`), and importing `a.b` counts as importing
-  `a/__init__.py` too.
+  `import ... from`, `export ... from` (also `export x from`), `import "x"`,
+  TS `import x = require()`,
+  and `require`, `import()`, `require.resolve`, `import.meta.resolve`,
+  `importScripts`, `new Worker`, `new URL("x", import.meta.url)`, and
+  `jest`/`vi` mocks with a literal path. A literal relative folder counts as
+  importing every file in it: `` import(`./pages/${n}`) ``,
+  `require("./x/" + n)`, `import.meta.glob("./x/*.js")` and
+  `require.context("./x")`. `<script src>`, `<style src>` and `<link href>`
+  in single-file components are read too, and so is the style sheet in each
+  `<style>` block (in the language its `lang` names). `require.main`,
+  `require.cache`, `typeof require`, `const require = createRequire(...)`,
+  `new URL(import.meta.url)` and `import.meta.env`, `.url`, `.hot`, `.dirname`
+  and `.filename` load nothing.
+- Style sheets (`.css`, `.scss`, `.sass`, `.less`): `@import`, `@use`,
+  `@forward`, `url()` and CSS-module `composes ... from`.
+- Python: `import a.b`, `from a.b import c` at any depth, relative imports such
+  as `from .x import y`, and `importlib.import_module("a.b")`,
+  `import_module(".b", "a")` or `import_module(".b", package="a")`, and
+  `__import__("a")` or `__import__("a", fromlist=["b"])` with literal
+  arguments. An absolute module name matches any
+  file whose path ends in it (`app.util` matches both `app/util.py` and
+  `src/app/util.py`), and importing `a.b` counts as importing `a/__init__.py`
+  too. Any other use of `importlib`, `runpy`, `imp`, `pkgutil` or `zipimport`
+  (loading by file path, an aliased `import_module` with a computed name), and a
+  file this Python cannot parse (or that nests too deeply to parse), make the
+  file opaque; `importlib.metadata`, `importlib.resources`, `importlib.reload`,
+  `pkgutil.extend_path` and `pkgutil.get_data` do not.
+
+A leading byte order mark is ignored. A source file larger than 4 MB is not
+read and is opaque. Only regular files are read: a symlink to a pipe or device
+is treated as empty, never opened.
+
+A specifier is recorded against every file it could name: `./format` imports
+`format.js`, `format.d.ts` and `format/index.js` if they all exist, and a
+folder with a `package.json` counts as importing every file in it. A bare name
+that is a package in the same repository (a `package.json` `name`) counts as
+importing every file in that package.
 
 When it cannot see every importer, it widens:
 
@@ -172,15 +220,21 @@ When it cannot see every importer, it widens:
   `.babelrc`, or `imports` in a `package.json`) and some non-relative import
   that is not a listed dependency could name the file: `CANNOT NARROW`
   ("may be imported through a path alias").
-- A product file loads a computed path (`import(name)`, `require(dir + x)`,
-  `importlib.import_module(name)`): every file of that language widens. A
-  computed path with a literal relative folder (`` import(`./pages/${n}`) ``)
-  counts as importing every file in that folder instead.
+- A product file is opaque (`import(name)`, `module.require(x)`,
+  `createRequire(...)` under another name, `import.meta.glob(patterns)`,
+  `runpy.run_path(...)`, an import statement that cannot be read): every
+  change to a file it could load widens ("may be loaded by X, which ..."). A
+  JavaScript-family or style-sheet file can load any file except Python; a
+  Python file can load Python files.
 
 Importers that are unit tests (`*.test.*`, `*.spec.*`, `test_*.py`, files in
 `tests/` and similar) or tooling are followed further but never widen the
-selection. A flow's own `test_file` that imports the changed file selects that
-flow.
+selection. A file that looks like test code only because of its folder (for
+example `src/settings/fixtures/page.js`) and that a surface covers selects that
+surface's flows. A flow's own `test_file`, or a file beside it in the pack's
+folders that it imports, that imports the changed file selects that flow. An
+opaque test file counts as importing every file it could load, so its flow is
+selected rather than every flow.
 
 In an app whose entry file (for example `src/App.jsx` or a router) imports
 every page, every page change reaches that entry file. Map it to a surface,
@@ -194,6 +248,9 @@ pack's own folders (`.clickthrough/`, `clickthrough-tests/`, the legacy
 code. They are reported separately:
 
 - a changed test file selects exactly the flows whose `test_file` it is;
+- a changed file no flow names in a test folder (`clickthrough-tests/`), beside
+  a flow's `test_file` in the pack's folders, or imported by test code there,
+  is a test helper every test may share: `CANNOT NARROW`;
 - a changed case card selects the flows of the surface or goal that names it;
 - a changed `flows.yaml` whose only changes are inside flow entries selects the
   flows that are new or changed since the base. Any field counts except the
@@ -223,27 +280,52 @@ if [ "$status" -eq 2 ]; then exit 1; fi        # fetch the base with enough hist
 python3 -c 'import json; print("\n".join(json.load(open("affected.json"))["flows_to_run"]))'
 ```
 
-Run the listed flows with `ct.py run`. When the status is 3, the list already
-contains every flow. Before a release, run the full set and
+Run the listed flows first with `ct.py run`. When the status is 3, the list
+already contains every flow. Before a release, run the full set and
 `ct-check.py --require-ready`: that gate rejects every receipt recorded before
-the product content changed, and this tool does not change that.
+the product content changed, so a flow this tool leaves out can never count as
+verified on the changed product, and this tool does not change that.
 
-## Limits
+## What it does not see
+
+A flow the tool finds no link to may still be affected. These are known gaps;
+the readiness gate, not this list, is what catches them.
 
 - **The map is only as good as the `covers` entries a human reviewed.** If a
   surface's `covers` misses a file it depends on, a change to that file is
-  either reported as unmatched (safe) or, if another surface's pattern happens
-  to match it, attributed to the wrong flows (not safe). Review `covers` the
-  way you review code.
+  either reported as unmatched or, if another surface's pattern happens to
+  match it, attributed to the wrong flows. Review `covers` the way you review
+  code.
+- **Framework conventions.** Files a framework loads by name or folder
+  (Next.js, Nuxt, SvelteKit or Remix routes and layouts, Django apps and
+  templates, auto-imported components, plugin folders) have no import to read.
+- **Resolver settings.** Framework aliases (`@/`, `~/`, `$lib`) set outside the
+  config files listed under "Imports", every variant of `tsconfig` `paths`
+  (`extends` chains, `references`, `rootDirs`), webpack `resolve.modules`,
+  root-relative specifiers in an app that lives in a sub-folder, and
+  platform-specific extensions (`.ios.js`, `.native.ts`, `.server.ts`).
+- **Repository layout.** Symlinked files or folders, monorepos whose packages
+  are linked from outside the project folder, and product files named or
+  placed like tests (followed, but never widening).
+- **JavaScript lexing.** A regular expression right after `)` (for example
+  `if (x) /re/.test(s)`) is read as division; quotes and backticks in markup
+  text can pair up wrongly. Either can hide or invent a load.
+- **Python.** `exec`/`eval` of source text, loaders found through
+  `importlib.util.find_spec` or `sys.meta_path`, `from x import *` re-exports
+  that depend on `__all__`, and source encoding declarations other than UTF-8.
+- **Other loaders.** `.html` files, CSS `@reference`, `@plugin`,
+  `meta.load-css()` and other preprocessor-specific loaders, and data files
+  read with `fs` or `open`.
 - **File-based mapping cannot see dynamic dispatch.** Routes built at runtime,
   plugin registries, feature flags, dependency injection and string-based
   lookups connect code that shares no path.
-- **Imports are read, not run.** Static imports are followed (see "Imports"),
-  but loading by string that is not an import call (plugin registries,
-  dependency injection, Django-style dotted paths in settings, templates
-  named by string) is invisible. An `extends` in `tsconfig.json` that
+- **Imports are read, not run.** Imports and the loaders listed under
+  "Imports" are followed, and other uses of a loader widen, but loading by
+  string through code that is not a loader (plugin registries, dependency
+  injection, Django-style dotted paths in settings, templates named by string,
+  `fs.readFile` of a data file) is invisible. An `extends` in `tsconfig.json` that
   pulls `paths` from a package outside the repository is not seen.
 - It reads files, not behaviour: data, environment and third-party changes are
   invisible to it.
-- A selected run is a change-focused check. Flows it does not select were not
-  re-verified, and a release verdict still needs every flow.
+- The selection orders the work. Flows it does not list were not re-verified,
+  and a release verdict still needs every flow rerun on the changed product.

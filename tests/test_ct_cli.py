@@ -169,7 +169,7 @@ class DeclaredTargetTest(unittest.TestCase):
                 with self.subTest(flow=flow):
                     out = run_flow(tmp, run_id, flow, target=target)
                     self.assertEqual(out.returncode, 1, out.stderr)
-                    self.assertIn(f"declared for target '{declared}'", out.stderr)
+                    self.assertIn(f"declared for target {declared} ", out.stderr)
                     self.assertIn('nothing was run', out.stderr)
                     self.assertEqual(out.stdout, '')
             self.assertEqual(receipts(tmp), [])
@@ -181,7 +181,7 @@ class DeclaredTargetTest(unittest.TestCase):
             run_id = self.project(tmp)
             out = self.record(tmp, run_id, 'STAGING', 'local')
             self.assertEqual(out.returncode, 1, out.stderr)
-            self.assertIn("declared for target 'staging'", out.stderr)
+            self.assertIn("declared for target staging ", out.stderr)
             self.assertEqual(receipts(tmp), [])
             self.assertEqual({f['status'] for f in registry(tmp)['flows']}, {'untested'})
 
@@ -208,7 +208,8 @@ class DeclaredTargetTest(unittest.TestCase):
             statuses = {f['id']: f['status'] for f in registry(tmp)['flows']}
             self.assertEqual((statuses['LOCAL'], statuses['STAGING']), ('pass', 'untested'))
             self.assertEqual(len(receipts(tmp)), 1)
-            self.assertIn("declared for target 'staging'", out.stdout + out.stderr)
+            staging = [f for f in json.loads(out.stdout)['flows'] if f['id'] == 'STAGING'][0]
+            self.assertEqual((staging['outcome'], staging['reason']), ('not_run', 'declared for target staging, not local'))
 
 
 def alive(pid):
@@ -255,6 +256,45 @@ class HangupTest(unittest.TestCase):
                     process.communicate()
                 if pid and alive(pid):   # the old runner died alone and left this behind
                     os.kill(pid, signal.SIGKILL)
+
+
+class StatusCostTest(unittest.TestCase):
+    """status, resume and recheck read the registry and hash the test helpers once, not once per flow."""
+
+    def test_the_registry_and_the_helpers_are_read_once_whatever_the_number_of_flows(self):
+        import contextlib
+        import importlib.util
+        import io
+        from unittest import mock
+        sys.path.insert(0, str(ROOT / 'scripts'))
+        import ct_core
+        spec = importlib.util.spec_from_file_location('ct_runner_under_test', CT)
+        ct = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(ct)
+        with tempfile.TemporaryDirectory() as tmp:
+            flows = [f'F{n:03}' for n in range(1, 6)]
+            run_id = make_project(tmp, [(fid, {}) for fid in flows])
+            for fid in flows:
+                self.assertEqual(run_flow(tmp, run_id, fid).returncode, 0)
+            counts = {'read_registry': 0, 'support_digest': 0}
+
+            def counted(name, real):
+                def wrapper(*args, **kwargs):
+                    counts[name] += 1
+                    return real(*args, **kwargs)
+                return wrapper
+            for action in ('status', 'resume', 'recheck'):
+                with self.subTest(action=action):
+                    counts.update(read_registry=0, support_digest=0)
+                    patches = [mock.patch.object(module, name, counted(name, getattr(ct_core, name)), create=True)
+                               for module in (ct, ct_core) for name in counts]
+                    with contextlib.ExitStack() as stack, contextlib.redirect_stdout(io.StringIO()) as out:
+                        for patch in patches:
+                            stack.enter_context(patch)
+                        stack.enter_context(mock.patch.object(sys, 'argv', ['ct.py', '--project', tmp, action]))
+                        self.assertEqual(ct.main(), 0)
+                    self.assertEqual(counts, {'read_registry': 1, 'support_digest': 1})
+                    self.assertEqual(json.loads(out.getvalue())['next_flows'], [])
 
 
 if __name__ == '__main__':

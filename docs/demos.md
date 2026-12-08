@@ -53,9 +53,9 @@ Docker mode runs the app and the browser in a container with no network:
 
 ```bash
 docker build -f sandbox/Dockerfile -t clickthrough-browser:1.58.0 .
-CT_DEMO_MODE=docker python examples/quickstart/verify_demo.py
-CT_DEMO_MODE=docker python examples/bad-day/verify_demo.py
-CT_DEMO_MODE=docker python examples/multi-user/verify_demo.py
+CT_DEMO_MODE=docker python3 examples/quickstart/verify_demo.py
+CT_DEMO_MODE=docker python3 examples/bad-day/verify_demo.py
+CT_DEMO_MODE=docker python3 examples/multi-user/verify_demo.py
 ```
 
 `CT_DEMO_IMAGE=NAME` selects another image (the default is

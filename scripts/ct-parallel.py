@@ -292,7 +292,9 @@ def launch(job, args, root, folder, command):
     runner = [sys.executable, str(HERE / 'ct.py'), '--project', str(root), 'run', '--flow', fid,
               '--run-id', args.run_id, '--target', args.target, '--environment', args.environment,
               '--timeout', str(args.timeout), '--expect-flow-sha256', flow_digest(flow),
-              *(['--update'] if args.update else []), '--', *argv]
+              *(['--update'] if args.update else []), *(['--suite-command'] if args.suite_command else []),
+              *(['--deployed-revision', args.deployed_revision] if args.deployed_revision is not None else []),
+              '--', *argv]
     with job['stdout'].open('w') as out, job['log'].open('w') as err:
         # Own process group, so stopping it never touches this tool or its siblings.
         job['process'] = subprocess.Popen(runner, cwd=root, stdout=out, stderr=err, start_new_session=True)
@@ -372,6 +374,12 @@ def main():
                         help='total seconds for the batch: no flow starts with less than --timeout plus 15 s left, '
                              'and flows still running at the deadline are stopped')
     parser.add_argument('--update', action='store_true', help='pass --update to every ct.py run')
+    parser.add_argument('--suite-command', action='store_true',
+                        help='the command runs each flow\'s test without naming its test_file (one suite command for all flows); '
+                             'passed to every ct.py run, which records it on the receipt and in the READY verdict')
+    parser.add_argument('--deployed-revision',
+                        help='what a staging or production target runs (a commit or version), as stated by you; passed to every '
+                             'ct.py run, which records it and the gate repeats it as stated, not verified')
     began = time.monotonic()
     argv = sys.argv[1:]
     command = []
@@ -455,7 +463,8 @@ def main():
                 if not launch(job, args, root, folder, command):
                     running.remove(job)
                     continue
-                busy.add(job['flow'].get('serial_group'))
+                if job['flow'].get('serial_group') is not None:   # flows with no group never wait for each other
+                    busy.add(job['flow']['serial_group'])
             time.sleep(0.05)
             for job in list(running):
                 if job['process'].poll() is not None:

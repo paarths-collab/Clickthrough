@@ -1,6 +1,9 @@
 """Tests for scripts/ct-affected.py: change-aware flow selection."""
+import importlib.util
+import ast
 import json
 import os
+from pathlib import Path
 import shutil
 import subprocess
 import sys
@@ -11,6 +14,14 @@ import yaml
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCRIPT = os.path.join(ROOT, "scripts", "ct-affected.py")
+
+
+def load_script():
+    """ct-affected.py as a module, for checks that need its internals."""
+    spec = importlib.util.spec_from_file_location("ct_affected_under_test", SCRIPT)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 REGISTRY = {
     "version": 2,
@@ -241,7 +252,7 @@ class AffectedTest(Fixture):
     def test_error_json_is_not_a_selection(self):
         code, report = self.run_tool(base="no-such-ref")
         self.assertEqual(code, 2)
-        self.assertEqual(set(report), {"version", "verdict", "run_all", "flows_to_run", "error"})
+        self.assertEqual(set(report), {"version", "verdict", "run_all", "flows_to_run", "guarantee", "error"})
         self.assertEqual((report["version"], report["verdict"], report["run_all"], report["flows_to_run"]),
                          (1, "ERROR", None, None))
         self.assertIn("base ref `no-such-ref`", report["error"])
@@ -264,7 +275,7 @@ class AffectedTest(Fixture):
         self.assertEqual(report["not_affected"], ["F002", "F003", "F004"])
         self.assertEqual(report["affected"][0]["because"][0]["surface"], "S001")
         self.assertIn("NOT re-verified", report["notice"])
-        self.assertIn("release verdict still needs every flow", report["notice"])
+        self.assertIn("requires every flow to be rerun", report["notice"])
 
     def test_route_pattern_maps_through_the_code_map(self):
         self.write("src/billing/api.py", "# edited\n", "a")
@@ -341,6 +352,12 @@ class AffectedTest(Fixture):
         self.write(".clickthrough/runs/r1/run.json", "{}\n")
         code, report = self.run_tool()
         self.assertEqual((code, report["verdict"], report["flows_to_run"]), (0, "NONE SELECTED", []))
+
+    def test_a_root_file_the_fingerprint_leaves_out_selects_nothing(self):
+        # .mcp.json at the project root is the pack's own (ct_core.OWN_ROOT_FILES): not product.
+        self.write(".mcp.json", '{"mcpServers": {}}\n')
+        code, report = self.run_tool()
+        self.assertEqual((code, report["verdict"], report["flows_to_run"]), (0, "NONE SELECTED", []), report)
 
     def test_excluded_surface_explains_change_without_selecting(self):
         self.write("docs/guide.md", "more\n", "a")
@@ -439,6 +456,89 @@ class AffectedTest(Fixture):
         code, report = self.run_tool()
         self.assertEqual((code, report["flows_to_run"]), (0, ["F001"]))
 
+    # Found on real code: words that look like imports but are not.
+
+    def test_import_flag_in_a_string_is_not_a_specifier(self):
+        # `"--import", "tsx"` once read as importing the module ", " and, with an alias
+        # declared, widened every change in the project.
+        self.write("tsconfig.json", '{"compilerOptions": {"baseUrl": ".", "paths": {"@/*": ["src/*"]}}}\n')
+        self.write("scripts/smoke.ts", 'const NODE_TEST = ["node", "--import", "tsx", "--test"];\n')
+        self.imported_helper("src/settings/page.js", "import { fmt } from '../projects/format';\n")
+        code, report = self.run_tool()
+        self.assertEqual((code, report["flows_to_run"]), (0, ["F001", "F003"]), report["whole_product_files"])
+
+    def test_import_in_a_comment_line_is_not_a_computed_import(self):
+        self.imported_helper("src/settings/page.js", "// Dynamic import (SSR-safe)\n/* require (x) */\n"
+                             "/* Loads lazily with import (below)\nimport { fmt } from '../projects/format';\n")
+        code, report = self.run_tool()
+        self.assertEqual((code, report["flows_to_run"]), (0, ["F001", "F003"]), report["whole_product_files"])
+
+    def test_code_after_a_closed_block_comment_still_counts(self):
+        # `/* istanbul ignore next */ require(x)` is code: the computed load must widen.
+        self.imported_helper("src/settings/page.js", "/* istanbul ignore next */ const p = require(process.env.P);\n")
+        code, report = self.run_tool()
+        self.assertEqual(code, 3, report["flows_to_run"])
+        # A folder import after a closed comment still selects its importer.
+        self.imported_helper("src/settings/page.js", "/* c8 ignore next */ const l = (n) => import(`../projects/${n}.js`);\n")
+        code, report = self.run_tool()
+        self.assertEqual((code, report["flows_to_run"]), (0, ["F001", "F003"]))
+
+    def test_star_line_and_minified_banner_still_count(self):
+        for text in ("  * require(name).k\n", "/*! lib v1 | MIT */!function(e){var t=require(e)}(n);\n"):
+            self.imported_helper("src/settings/page.js", text)
+            code, report = self.run_tool()
+            self.assertEqual(code, 3, (text, report["flows_to_run"]))
+
+    def test_dynamic_import_right_after_a_quote_or_dash_counts(self):
+        self.imported_helper("src/settings/Panel.vue",
+                             "<button @click=\"import('../projects/format').then(m => m.fmt)\">go</button>\n")
+        code, report = self.run_tool()
+        self.assertEqual((code, report["flows_to_run"]), (0, ["F001", "F003"]))
+        self.imported_helper("src/settings/page.js", "const x = -require('../projects/format');\n")
+        code, report = self.run_tool()
+        self.assertEqual((code, report["flows_to_run"]), (0, ["F001", "F003"]))
+
+    def test_flow_test_file_under_a_tooling_folder_is_still_read(self):
+        self.write_registry(lambda r: r["flows"][2].update(test_file=".clickthrough/tests/F003.test.js"))
+        self.imported_helper(".clickthrough/tests/F003.test.js",
+                             "const { fmt } = require('../../src/projects/format');\n")
+        code, report = self.run_tool()
+        self.assertEqual((code, report["flows_to_run"]), (0, ["F001", "F003"]))
+
+    def test_python_import_module_in_a_comment_is_not_computed(self):
+        self.write_registry(lambda r: r["surfaces"][0]["covers"].append("app/util.py"))
+        self.imported_helper("src/settings/views.py", "# avoid importlib.import_module(name) here\n"
+                             "from app.util import x\n", helper="app/util.py")
+        code, report = self.run_tool()
+        self.assertEqual((code, report["flows_to_run"]), (0, ["F001", "F003"]), report["whole_product_files"])
+
+    def test_computed_import_after_code_on_the_same_line_still_widens(self):
+        self.imported_helper("src/settings/page.js", "const a = 'http://x'; const m = import(name);\n")
+        code, report = self.run_tool()
+        self.assertEqual(code, 3)
+
+    def test_imports_nested_in_blocks_are_found(self):
+        self.write_registry(lambda r: r["surfaces"][0]["covers"].append("app/util.py"))
+        self.imported_helper("src/settings/views.py", "import os\ntry:\n    pass\nexcept ImportError:\n    pass\n"
+                             "class A:\n    def f(self):\n        if os:\n            with open('x') as h:\n"
+                             "                for _ in h:\n                    from app.util import x\n",
+                             helper="app/util.py")
+        code, report = self.run_tool()
+        self.assertEqual((code, report["flows_to_run"]), (0, ["F001", "F003"]))
+
+    def test_tooling_folders_are_not_read_for_imports(self):
+        # The pack's own scripts (.clickthrough/bin, .claude) are large and never import product code;
+        # flow test folders are still read.
+        self.write(".clickthrough/bin/tool.py", "import app.util\n")
+        self.write(".claude/hooks/hook.js", "require('../../src/projects/format');\n")
+        self.write("clickthrough-tests/helpers.py", "import app.util\n")
+        module = load_script()
+        graph = module.ImportGraph(Path(self.dir), [], lambda path: False)
+        readers = set().union(*graph.by_name.values(), *graph.by_path.values(), *graph.by_stem.values())
+        self.assertNotIn(".clickthrough/bin/tool.py", readers)
+        self.assertNotIn(".claude/hooks/hook.js", readers)
+        self.assertIn("clickthrough-tests/helpers.py", readers)
+
     def test_unit_test_importer_does_not_widen(self):
         self.imported_helper("src/projects/format.test.js", "import { fmt } from './format';\n")
         code, report = self.run_tool()
@@ -470,6 +570,303 @@ class AffectedTest(Fixture):
         os.remove(os.path.join(self.dir, "src/projects/format.js"))
         code, report = self.run_tool()
         self.assertEqual((code, report["flows_to_run"]), (0, ["F001", "F003"]))
+
+    # Every construct that can load a module is either read or widens the selection.
+
+    def selects_importer(self, importer, text, helper="src/projects/format.js", extra=None):
+        """(exit code, flows) when `helper` changes and `importer` loads it with `text`."""
+        for path, body in (extra or {}).items():
+            self.write(path, body)
+        self.imported_helper(importer, text, helper)
+        code, report = self.run_tool()
+        return code, report["flows_to_run"]
+
+    def test_helper_beside_a_flow_test_in_a_tooling_folder_is_followed(self):
+        self.write_registry(lambda r: r["flows"][2].update(test_file=".clickthrough/tests/F003.test.js"))
+        result = self.selects_importer(".clickthrough/tests/F003.test.js", "const h = require('./helpers');\n",
+                                       extra={".clickthrough/tests/helpers.js":
+                                              "module.exports = require('../../src/projects/format');\n"})
+        self.assertEqual(result, (0, ["F001", "F003"]))
+
+    def test_changed_helper_beside_a_flow_test_in_a_tooling_folder_cannot_narrow(self):
+        self.write_registry(lambda r: r["flows"][2].update(test_file=".clickthrough/tests/F003.test.js"))
+        self.write(".clickthrough/tests/F003.test.js", "const h = require('./helpers');\n")
+        self.write(".clickthrough/tests/helpers.js", "module.exports = 1;\n")
+        self.commit_base()
+        self.write(".clickthrough/tests/helpers.js", "// edited\n", "a")
+        code, report = self.run_tool()
+        self.assertEqual((code, report["verdict"]), (3, "CANNOT NARROW"))
+        self.assertEqual(report["whole_product_files"][0]["file"], ".clickthrough/tests/helpers.js")
+        self.assertIn("test helper", report["whole_product_files"][0]["reason"])
+
+    def test_import_clause_holding_a_comment_is_read(self):
+        for text in ("import {\n  fmt, // don't remove\n} from '../projects/format';\n",
+                     "import {\n  fmt, // used below; keep\n} from '../projects/format';\n",
+                     "export {\n  fmt, /* it's public */\n} from '../projects/format';\n"):
+            self.assertEqual(self.selects_importer("src/settings/page.js", text), (0, ["F001", "F003"]), text)
+
+    def test_require_after_a_spread_or_a_dot_is_read(self):
+        result = self.selects_importer("src/settings/page.js",
+                                       "module.exports = {...require('../projects/format'), a: 1};\n")
+        self.assertEqual(result, (0, ["F001", "F003"]))
+        for text in ("const p = module.require(process.env.P);\n", "const all = [...require(name)];\n",
+                     "const all = [...import(name)];\n"):
+            self.assertEqual(self.selects_importer("src/settings/page.js", text)[0], 3, text)
+
+    def test_every_file_a_specifier_may_name_keeps_the_importer(self):
+        # A declaration file, or a folder with an index, beside the module must not capture the import.
+        extra = {"src/projects/format.d.ts": "export declare const fmt: number;\n"}
+        result = self.selects_importer("src/settings/page.js", "import { fmt } from '../projects/format';\n",
+                                       extra=extra)
+        self.assertEqual(result, (0, ["F001", "F003"]))
+        extra = {"src/projects/format/index.js": "export const fmt = 2;\n"}
+        result = self.selects_importer("src/settings/page.js", "import { fmt } from '../projects/format';\n",
+                                       extra=extra)
+        self.assertEqual(result, (0, ["F001", "F003"]))
+
+    def test_folder_with_a_package_main_counts_as_imported(self):
+        result = self.selects_importer("src/settings/page.js", "const m = require('../projects/fmt');\n",
+                                       helper="src/projects/fmt/main.js",
+                                       extra={"src/projects/fmt/package.json": '{"main": "main.js"}\n'})
+        self.assertEqual(result, (0, ["F001", "F003"]))
+
+    def test_bundler_and_runtime_loaders_are_read(self):
+        for text in ("const mods = import.meta.glob('../projects/*.js', { eager: true });\n",
+                     "const mods = import.meta.glob(['../projects/*.js', '!**/x.js']);\n",
+                     "const ctx = require.context('../projects', true, /\\.js$/);\n",
+                     "const w = new Worker(new URL('../projects/format.js', import.meta.url));\n",
+                     "const p = require.resolve('../projects/format');\n",
+                     "const p = import.meta.resolve('../projects/format.js');\n"):
+            self.assertEqual(self.selects_importer("src/settings/page.js", text), (0, ["F001", "F003"]), text)
+
+    def test_loaders_that_cannot_be_read_cannot_narrow(self):
+        for text in ("import { createRequire } from 'node:module';\nconst load = createRequire(import.meta.url);\n"
+                     "const m = load(process.env.P);\n",
+                     "const mods = import.meta.glob(PATTERNS);\n",
+                     "const ctx = require.context(dir, true);\n",
+                     "const w = new Worker(new URL(name, import.meta.url));\n",
+                     "const r = require;\nconst m = r('../projects/format');\n",
+                     "const m = __non_webpack_require__(name);\n",
+                     "const m = await import.meta.load('../projects/format.js');\n"):
+            code, flows = self.selects_importer("src/settings/page.js", text)
+            self.assertEqual(code, 3, (text, flows))
+
+    def test_markup_and_style_loads_are_read(self):
+        result = self.selects_importer("src/settings/Panel.vue",
+                                       '<template><p/></template>\n<script src="../projects/format.js"></script>\n')
+        self.assertEqual(result, (0, ["F001", "F003"]))
+        result = self.selects_importer("src/settings/page.js", "import './style.css';\n",
+                                       helper="src/projects/shared.css",
+                                       extra={"src/settings/style.css":
+                                              "@import url('https://fonts.example/css2?f=A:wght@4;7&d=swap');\n"
+                                              "@import '../projects/shared.css';\n"})
+        self.assertEqual(result, (0, ["F001", "F003"]))
+        result = self.selects_importer("src/settings/page.js", "import './theme.scss';\n",
+                                       helper="src/projects/shared.css",
+                                       extra={"src/settings/theme.scss": "@import $theme;\n"})
+        self.assertEqual(result[0], 3, result)
+
+    def test_slashes_inside_a_template_literal_are_not_a_comment(self):
+        result = self.selects_importer("src/settings/page.js", "const banner = `\n// ${require(process.env.P).name}\n`;\n")
+        self.assertEqual(result[0], 3, result)
+
+    def test_words_that_only_look_like_loaders_do_not_widen(self):
+        text = ("import { fmt } from '../projects/format';\n"
+                "if (require.main === module && typeof require === 'function') {}\n"
+                "const here = fileURLToPath(import.meta.url); const mode = import.meta.env.MODE;\n"
+                "const help = 'Please import your data; require(x) is not code here';\n"
+                "const msg = `Fields ${name} require a value, see import(x) docs`;\n"
+                "/* Loads lazily with import (below) */\n"
+                "export const Panel = () => <p>These fields require attention. Don't import it twice.</p>;\n"
+                "const re = /import\\(|require\\(/;\n"
+                "const require = createRequire(import.meta.url); const pkg = require('../../package.json');\n")
+        result = self.selects_importer("src/settings/page.jsx", text)
+        self.assertEqual(result, (0, ["F001", "F003"]))
+
+    def test_python_loads_by_path_or_alias_cannot_narrow(self):
+        for text in ("import importlib.util, os\nspec = importlib.util.spec_from_file_location('f', "
+                     "os.path.join(os.path.dirname(__file__), '..', 'projects', 'format.py'))\n"
+                     "m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)\n",
+                     "import runpy\nm = runpy.run_path('src/projects/format.py')\n",
+                     "from importlib import import_module as load\nm = load(name)\n",
+                     "import importlib as il\nm = il.import_module(name)\n",
+                     # Not Python 3 at all: what it loads cannot be read.
+                     "print 'old'\ntry: from ..projects import format\nexcept ImportError: format = None\n"):
+            code, flows = self.selects_importer("src/settings/views.py", text, helper="src/projects/format.py")
+            self.assertEqual(code, 3, (text, flows))
+
+    def test_python_loader_calls_that_are_understood_still_narrow(self):
+        text = ("import importlib\nfrom importlib import metadata\n"
+                "m = importlib.import_module('src.projects.format')\nv = metadata.version('x')\n"
+                "importlib.reload(m)\n")
+        result = self.selects_importer("src/settings/views.py", text, helper="src/projects/format.py")
+        self.assertEqual(result, (0, ["F001", "F003"]))
+
+    def test_computed_load_in_a_flow_test_selects_that_flow(self):
+        # A flow test that may load anything is affected by any change, but it is not product code:
+        # its flow is selected rather than every flow.
+        result = self.selects_importer("clickthrough-tests/F004.test.js", "const m = require(process.env.X);\n")
+        self.assertEqual(result, (0, ["F001", "F004"]))
+
+    def test_product_file_in_a_fixtures_folder_is_attributed(self):
+        result = self.selects_importer("src/settings/fixtures/page.js", "import { fmt } from '../../projects/format';\n")
+        self.assertEqual(result, (0, ["F001", "F003"]))
+
+    # The selection orders the work; the readiness gate is the guarantee.
+
+    def test_report_says_the_selection_only_orders_the_work(self):
+        self.write("src/projects/page.js", "// edited\n", "a")
+        code, report = self.run_tool()
+        self.assertEqual(report["guarantee"],
+                         "ordering only; the readiness gate requires every flow to be rerun on the changed product")
+        code, result = self.run_tool(json_out=False)
+        self.assertIn("to run first", result.stdout)
+        self.assertIn("no link found", result.stdout)
+        code, report = self.run_tool(base="no-such-ref")
+        self.assertEqual((code, report["verdict"], report["guarantee"]), (2, "ERROR", None))
+
+    # Robustness: every run reads the whole project, so no file may hang or crash it.
+
+    def test_byte_order_mark_does_not_hide_the_first_import(self):
+        for text in ("﻿import { fmt } from '../projects/format';\n", "﻿export * from '../projects/format';\n"):
+            self.assertEqual(self.selects_importer("src/settings/page.js", text), (0, ["F001", "F003"]), text)
+        result = self.selects_importer("src/settings/views.py", "﻿from ..projects import format\n",
+                                       helper="src/projects/format.py")
+        self.assertEqual(result, (0, ["F001", "F003"]))
+
+    def test_hostile_files_are_read_in_bounded_time(self):
+        import time
+        module = load_script()
+        bundle = ('function(e,t,n){"use strict";var r=n(1),o=n(2);e.exports=function(a){return '
+                  '__webpack_require__.d(t,"x",function(){return r(a)+o(a)})}}') * 14000
+        cases = [("js", "src/b/odd.js", "export const re = 1;\n" + "(/[" * 20000),
+                 ("js", "src/b/gen.js", "import a\n" * 30000),
+                 ("js", "src/b/req.js", ";".join(f'var a{i}=require("./m{i}")' for i in range(8000))),
+                 ("js", "src/b/vendor.min.js", bundle),
+                 ("js", "src/b/glob.js", "import.meta.glob(['a' " * 8000),
+                 ("js", "src/b/Odd.vue", "<script " * 20000),
+                 ("css", "src/b/odd.css", "composes:" * 20000),
+                 ("css", "src/b/url.css", "url('" * 80000),
+                 ("css", "src/b/at.css", "@import " * 20000)]
+        for kind, path, text in cases:
+            start = time.monotonic()
+            (module.js_loads if kind == "js" else module.css_loads)(text, path)
+            self.assertLess(time.monotonic() - start, 10, path)
+
+    def test_symlink_to_a_fifo_does_not_hang(self):
+        os.mkfifo(os.path.join(self.dir, "src/reports/pipe"))
+        os.symlink("pipe", os.path.join(self.dir, "src/reports/stream.js"))
+        code = ("import importlib.util, sys\nfrom pathlib import Path\n"
+                f"spec = importlib.util.spec_from_file_location('m', {SCRIPT!r})\n"
+                "m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)\n"
+                f"m.ImportGraph(Path({self.dir!r}), [], lambda p: False)\n")
+        result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=120)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_python_too_deep_to_parse_is_opaque_not_a_crash(self):
+        deep = "x = " + "+".join(["a"] * 5000) + "\n"
+        found, problem = load_script().python_loads(deep)
+        try:   # newer Pythons parse this depth; where the parser gives up, the file must be reported
+            ast.parse(deep)
+        except (RecursionError, MemoryError, SyntaxError):
+            self.assertIsNotNone(problem)
+        self.write("src/reports/gen.py", "TOTAL = " + " + ".join(["1"] * 5000) + "\n")
+        self.commit_base()
+        self.write("src/projects/page.js", "// edited\n", "a")
+        code, report = self.run_tool()
+        self.assertIn(code, (0, 3), report)
+        self.assertIn(report["verdict"], ("SELECTED", "CANNOT NARROW"))
+
+    def test_malformed_registry_values_give_error_json(self):
+        def covers(r):
+            r["surfaces"][0]["covers"] = 5
+
+        def nested(r):
+            r["flows"][0]["surfaces"] = [["S001"]]
+
+        def twice(r):
+            r["flows"].append(dict(r["flows"][0]))
+
+        self.write("src/projects/page.js", "// edited\n", "a")
+        for change in (covers, nested, twice):
+            self.write_registry(change)
+            code, report = self.run_tool()
+            self.assertEqual((code, report["verdict"], report["flows_to_run"]), (2, "ERROR", None), change.__name__)
+        with open(os.path.join(self.dir, ".clickthrough/flows.yaml"), "wb") as handle:
+            handle.write(b"version: 2\n# caf\xe9\nsurfaces: []\nflows: []\n")
+        code, report = self.run_tool()
+        self.assertEqual((code, report["verdict"]), (2, "ERROR"))
+
+    # Ordinary code must not make the whole project unnarrowable.
+
+    def test_ordinary_code_named_like_a_loader_does_not_widen(self):
+        files = {
+            "src/reports/db.js": "module.exports = {\n  dialectOptions: {\n    ssl: {\n      require: true,\n    },\n  },\n};\n",
+            "src/reports/types.ts": "export interface Rule {\n  require?: boolean;\n  message: string;\n}\n",
+            "src/reports/en.ts": "export default {\n  password: 'Passwords require {min} characters',\n};\n",
+            "src/reports/CsvService.ts": "export class CsvService {\n  async import(file: File): Promise<number> {\n"
+                                         "    return 1;\n  }\n}\n",
+            "src/reports/api.ts": "export interface ContactsApi {\n  import(file: File): Promise<void>;\n}\n",
+            "src/reports/a.js": "export const actions = {\n  import(file) { return 1 },\n};\n"
+                                "class A { require(a) { return a } }\n",
+            "src/reports/Empty.tsx": "export function Empty() {\n  return (\n    <p>\n      Click the button to\n"
+                                     "      import your contacts from a CSV file.\n      export * of your data.\n"
+                                     "    </p>\n  );\n}\n",
+            "src/reports/Empty.vue": "<template>\n  <p>\n    Click the button to\n    import your contacts.\n"
+                                     "  </p>\n</template>\n",
+            "src/reports/paths.mjs": "export const self = new URL(import.meta.url).pathname;\n",
+            "src/reports/ns/__init__.py": "from pkgutil import extend_path\n__path__ = extend_path(__path__, __name__)\n",
+            "src/reports/schema.py": "import pkgutil\nSCHEMA = pkgutil.get_data(__name__, 'schema.json')\n",
+        }
+        result = self.selects_importer("src/settings/page.js", "import { fmt } from '../projects/format';\n", extra=files)
+        self.assertEqual(result, (0, ["F001", "F003"]))
+        result = self.selects_importer("src/settings/views.py", "from ..projects import format\n",
+                                       helper="src/projects/format.py", extra=files)
+        self.assertEqual(result, (0, ["F001", "F003"]))
+
+    # Cheap under-selection fixes.
+
+    def test_slash_after_markup_or_an_operand_is_division(self):
+        for importer, text in (
+                ("src/settings/page.tsx", "const routes = [{ el: <Home user={u} />, lazy: () => import('../projects/format') },"
+                                          " { el: <B /> }];\n"),
+                ("src/settings/Panel.svelte", "<Nav {items}/>{#await import('../projects/format')}x{/await}\n"),
+                ("src/settings/page.js", "const pct = done++ / total; const m = require('../projects/format'); "
+                                         "const half = total / 2;\n"),
+                ("src/settings/page.jsx", 'export const U = () => <td>{used} / {lazy(() => import("../projects/format"))}</td>;\n'),
+                ("src/settings/page.js", "const z = a.return / 2 + require('../projects/format') / 2;\n")):
+            self.assertEqual(self.selects_importer(importer, text), (0, ["F001", "F003"]), text)
+        # A regular expression where one is certain is still read as one.
+        result = self.selects_importer("src/settings/page.js", "const re = /require\\(x\\)/;\n"
+                                       "import { fmt } from '../projects/format';\n")
+        self.assertEqual(result, (0, ["F001", "F003"]))
+
+    def test_style_blocks_in_single_file_components_are_read(self):
+        for importer, text, helper in (
+                ("src/settings/Panel.vue", "<template><p/></template>\n<style lang=\"scss\" scoped>\n"
+                                           "@import '../projects/vars';\n</style>\n", "src/projects/_vars.scss"),
+                ("src/settings/Panel.svelte", "<p>x</p>\n<style>@import '../projects/shared.css';</style>\n",
+                 "src/projects/shared.css"),
+                ("src/settings/Panel.astro", "---\n---\n<p>x</p>\n<style>\n  .a { background: url('../projects/bg.svg'); }\n"
+                                             "</style>\n", "src/projects/bg.svg")):
+            self.assertEqual(self.selects_importer(importer, text, helper=helper), (0, ["F001", "F003"]), importer)
+
+    def test_export_default_from_is_read(self):
+        result = self.selects_importer("src/settings/page.js", "export fmt from '../projects/format';\n")
+        self.assertEqual(result, (0, ["F001", "F003"]))
+
+    def test_python_import_module_package_and_fromlist_are_read(self):
+        for text in ("import importlib\nm = importlib.import_module('.format', package='src.projects')\n",
+                     "from importlib import import_module\nm = import_module('.projects.format', 'src')\n",
+                     "m = __import__('src.projects', fromlist=['format']).format\n",
+                     "m = __import__('src.projects', globals(), locals(), ['format'])\n"):
+            result = self.selects_importer("src/settings/views.py", text, helper="src/projects/format.py")
+            self.assertEqual(result, (0, ["F001", "F003"]), text)
+        for text in ("import importlib\nm = importlib.import_module('.format', package=__name__.rpartition('.')[0])\n",
+                     "m = __import__('src.projects', fromlist=names)\n",
+                     "import builtins\nm = builtins.__import__(name)\n"):
+            code, flows = self.selects_importer("src/settings/views.py", text, helper="src/projects/format.py")
+            self.assertEqual(code, 3, (text, flows))
 
     def test_text_output_states_the_limits(self):
         self.write("src/projects/page.js", "// edited\n", "a")

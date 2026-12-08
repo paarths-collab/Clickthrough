@@ -96,25 +96,32 @@ Results per fault and flow:
 
 | result | meaning |
 | --- | --- |
-| `caught` | with the fault planted, the test command exited non-zero and recorded at least one failed assertion in `CT_ASSERTIONS_FILE`, in two fresh runs. Only an assertion the control also recorded (the same `expected`) counts: a placeholder such as "did not finish", written before the test crashed, is not a check that saw the wrong outcome (`failed_assertions_not_in_control` counts those) |
-| `caught_without_assertion` | it exited non-zero in both runs but recorded no counted failed assertion in at least one of them: the fault stopped the code loading or building, the app did not start, or the test crashed. Not counted as caught |
-| `not_checked` | the test said it could not check: a quick-check run (`ct.py check`, also with `--project DIR` before `check` or inside a shell wrapper such as `bash -c`) that exited 2, or every failed assertion marked `outcome: not_checked`. Neither caught nor missed |
+| `caught` | in two fresh runs with the fault planted, the test recorded a failed assertion in `CT_ASSERTIONS_FILE` whose `expected` the control also recorded, whatever the exit code. Like `ct.py run`, which passes a run only when it exits 0 and every assertion passed, a recorded failed assertion fails the run even after an exit of 0 |
+| `caught_without_assertion` | the runs failed, but at least one recorded no such assertion: a non-zero exit only, or only failed assertions the control never recorded (such as a "did not finish" placeholder written before the test crashed; `failed_assertions_not_in_control` counts them). The fault stopped the code loading or building, the app did not start, or the test crashed. Not counted as caught |
+| `not_checked` | the test said it could not check: a quick-check run (`ct.py check`, also with `--project DIR` before `check` or inside a shell wrapper such as `bash -c`) that exited 2, or every failed assertion marked `outcome: not_checked`, whether or not the control recorded it. Neither caught nor missed |
 | `unrepeatable` | it failed once, then passed or timed out on the repeat; neither caught nor missed |
-| `missed` | the test command exited 0 with the fault planted |
+| `missed` | with the fault planted, the test exited 0 and recorded no failed assertion |
 | `not_applied` | the fault could not be planted; the test was not run |
 | `timed_out` | the test did not finish in time; neither caught nor missed |
 
 A test that only crashes under a fault has not shown that it saw the wrong
-outcome, so `caught` needs both the non-zero exit and a failed assertion (an
-entry with `"passed": false`) in the file `ct.py run` also reads. Each result
+outcome, so `caught` needs a failed assertion (an entry with
+`"passed": false`) in the file `ct.py run` also reads. With that assertion the
+exit code does not decide the result, because `ct.py run` fails the run either
+way: it passes a run only when the command exits 0 and every assertion passed.
+Entries `ct.py run` would reject (no non-empty `expected`, no `observed`, or a
+`passed` that is not `true` or `false`) are not assertions and are never
+counted. Each result
 lists `failed_assertions` (and `repeat_failed_assertions`); `null` means the
 test left no readable list. It is still not proof that the assertion failed
 for the planted reason: read `output.txt` (with `--keep`) when it matters. The
 JSON repeats this in `caught_means`.
 
-For tests that record no assertions, `--exit-code-only` counts any non-zero
-exit as caught, as earlier versions did. A crash and a failed assertion are
-then not told apart, and the report says so (`exit_code_only: true`).
+For tests that record no assertions, `--exit-code-only` judges by the exit
+code alone, as earlier versions did: recorded assertions are not read, a
+non-zero exit is `caught` and an exit of 0 is `missed`, even when a failed
+assertion was recorded. A crash and a failed assertion are then not told apart,
+and the report says so (`exit_code_only: true`).
 
 JSON goes to stdout and a short summary to stderr. Every result lists the
 control result, the exit code (and `repeat_exit_code` when the test was run
@@ -161,8 +168,13 @@ names the folder, and each run's `output.txt` is kept there.
 
 - Results cover only the listed faults. They are not a general test-quality
   score: a test that catches every listed fault can still miss others.
-- Caught means the test exited non-zero and recorded a failed assertion the
-  control also recorded, twice. A wrong check can still fail for an unrelated
+- Caught means the test recorded a failed assertion the control also
+  recorded, twice, whatever its exit code. ct-mutate matches assertions on
+  `expected` only, so it cannot tell a real check from a placeholder that
+  reuses the finished check's `expected` (a test that writes "did not finish"
+  under that name and then gives up). Write placeholders under an `expected`
+  the finished test never records, so a test that gives up is
+  `caught_without_assertion`, not caught. A wrong check can still fail for an unrelated
   reason; a crash with no such assertion (for example the fault breaking
   imports) is `caught_without_assertion`, not caught.
 - The fault only exists in the copy. If the test talks to a server started from

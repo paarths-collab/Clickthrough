@@ -204,3 +204,41 @@ pair. An empty credential variable now counts as missing in `ct-env.py` and
 and `clickthrough.json` by default, so more pull requests are flagged for
 review. A new workflow checks the benchmark app's planted bugs still behave as
 recorded.
+
+The gate keys its rules on recorded history. A flow that failed on record, or
+the regression test of a fixed bug, needs a person's approval when its test
+file, its content or its shared helpers changed since the runs on record
+(`ct-approve.py test FLOW...` or `test --all-changed`); a later pass never
+removes a recorded failure, and the history ledger keeps failures whose run was
+pruned. A visual comparison that passed only with loosened settings or on a
+screenshot supplied with `--image` is not a plain pass: the gate answers
+CANNOT TELL and names the options. The inventory review is recorded with
+`ct-approve.py inventory` and pins the entry points reviewed, so product edits
+that change none of them keep it current; `ct-approve.py list` shows every
+approval and whether it still holds.
+
+An executed pass counts only when its recorded command runs the flow's test
+file in one of the shapes listed in docs/runner.md, by path, without `-O`,
+shadowing modules or an inherited variable that loads other code.
+`--suite-command` declares a command that names no test file; `ct-parallel.py`,
+`ct-run-all.py` and `ct-repeat.py` pass it to `ct.py run`, and
+`ct-parallel.py` and `ct-repeat.py` pass `--deployed-revision` too.
+
+`ct-guard.py` fails closed when the base ledger is in the tree but cannot be
+read, reads which protected paths existed at the base from the tree (a
+blobless clone cannot hide a deletion), refuses a protected path in a
+submodule, and now protects `.clickthrough/baselines` by default.
+
+Contracts: `ct-applicable.py` answers only "applies" or "cannot tell" and
+offers "does not apply" as a suggestion resting on files it read.
+`ct-affected.py` orders the work: run its flows first; the gate still requires
+every flow rerun on the changed product. It narrows only when it understands
+every module load in a file, and `.mcp.json` at the project root, which the
+product fingerprint leaves out, no longer selects every flow.
+
+`ct-adopt.py` reads JUnit reports with colour codes or characters XML forbids
+without hiding a failure, keeps a pytest xfail that never ran from reading as a
+pass, and refuses unknown encodings and deeply nested JSON cleanly.
+`ct-inventory.py` opens only regular files (a FIFO named like source code no
+longer hangs it) and reports a Python file its parser cannot handle. The quick
+check's run inside the Docker sandbox says DOCKER MODE instead of LOCAL MODE.

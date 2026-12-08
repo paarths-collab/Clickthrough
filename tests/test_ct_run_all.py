@@ -149,6 +149,16 @@ class ScheduleTests(RunAllTestCase):
         self.assertEqual(receipt['command'][-1], 'clickthrough-tests/F1.py')
         self.assertEqual(receipt['environment']['description'], 'fixture machine')
 
+    def test_suite_command_reaches_ct_py_run(self):
+        root = self.project()
+        (root / 'suite.py').write_text("import runpy\nrunpy.run_path('clickthrough-tests/F1.py', run_name='__main__')\n")
+        for extra, expected in ((('--suite-command',), True), ((), None)):
+            done = self.run_all(root, *extra, command=['--', sys.executable, 'suite.py', '{flow_id}'])
+            self.assertEqual(done.returncode, 0, done.stderr)
+            schedule = json.loads(done.stdout)
+            receipt = json.loads((root / schedule['flows'][0]['result']).read_text())
+            self.assertIs(receipt.get('suite_command'), expected)
+
     def test_registry_text_is_never_run_by_a_shell(self):
         marker = 'pwned-by-run-all'
 
@@ -323,6 +333,99 @@ class MissingCredentialTests(RunAllTestCase):
         done = self.run_all(root)
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(json.loads(done.stdout)['missing_env'], [])
+
+
+class StackTests(RunAllTestCase):
+    def test_project_without_a_stack_runs_its_flows_and_says_so(self):
+        # A command-line tool has nothing to boot: no `run:` block at all.
+        root = self.project(registry_edit=lambda registry: registry.pop('run'))
+        done = self.run_all(root)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        schedule = json.loads(done.stdout)
+        self.assertIsNone(schedule['stack'])
+        self.assertEqual([(f['id'], f['outcome']) for f in schedule['flows']], [('F1', 'pass')])
+        self.assertIn('no stack is declared', done.stderr)
+        self.assertNotIn('ct-env', done.stderr)
+        code, checked = self.verdict(root)
+        self.assertEqual(code, 0, checked)
+        self.assertTrue(checked['verdict'].startswith('READY'), checked['verdict'])
+
+    def test_seed_without_a_stack_fails_with_ct_envs_reason(self):
+        # ct-env.py seeds only a declared stack; that is reported, never skipped silently.
+        def edit(registry):
+            del registry['run']['boot'], registry['run']['base_url']
+        root = self.project(registry_edit=edit)
+        done = self.run_all(root)
+        self.assertEqual(done.returncode, 2, done.stderr)
+        schedule = json.loads(done.stdout)
+        self.assertIsNone(schedule['stack'])
+        self.assertEqual(schedule['flows'], [])
+        self.assertIn('seeding failed', schedule['error'])
+        self.assertIn('base_url', schedule['error'])
+
+    def test_a_base_url_without_boot_is_still_a_declared_stack(self):
+        # Something must answer on base_url; run-all does not guess that someone else started it.
+        root = self.project(registry_edit=lambda registry: registry['run'].pop('boot'))
+        done = self.run_all(root)
+        self.assertEqual(done.returncode, 2, done.stderr)
+        error = json.loads(done.stdout)['error']
+        self.assertIn('the test stack did not start', error)
+        self.assertIn('run.boot is not declared', error)
+
+    def test_a_declared_stack_that_fails_to_start_gives_ct_envs_reason(self):
+        def edit(registry):
+            registry['run']['boot'] = [sys.executable, '-c', 'import sys; sys.exit(3)']
+        root = self.project(registry_edit=edit)
+        done = self.run_all(root)
+        self.assertEqual(done.returncode, 2, done.stderr)
+        schedule = json.loads(done.stdout)
+        self.assertEqual(schedule['flows'], [])
+        self.assertIn('the test stack did not start', schedule['error'])
+        self.assertIn('run.boot exited 3', schedule['error'])
+        self.assertEqual(schedule['not_run'][0]['id'], 'F1')
+
+    def test_the_reason_is_ct_envs_message_not_the_products_last_log_line(self):
+        def edit(registry):
+            registry['run']['boot'] = [sys.executable, '-c',
+                                       "print('starting server'); print('KeyError: DATABASE_URL'); "
+                                       "print('Sentry flush: done'); import sys; sys.exit(3)"]
+        root = self.project(registry_edit=edit)
+        done = self.run_all(root)
+        self.assertEqual(done.returncode, 2, done.stderr)
+        error = json.loads(done.stdout)['error']
+        self.assertIn('run.boot exited 3', error)
+        self.assertNotIn('Sentry flush', error)
+        self.assertIn('Sentry flush: done', done.stderr)          # the full output is still shown
+
+    def test_a_product_log_line_posing_as_ct_env_is_not_the_reason(self):
+        def edit(registry):
+            registry['run']['boot'] = [sys.executable, '-c',
+                                       "print('Clickthrough ct-env: up: healthy, everything is fine'); "
+                                       "import sys; sys.exit(3)"]
+        root = self.project(registry_edit=edit)
+        done = self.run_all(root)
+        self.assertEqual(done.returncode, 2, done.stderr)
+        schedule = json.loads(done.stdout)
+        self.assertIn('run.boot exited 3', schedule['error'])
+        self.assertNotIn('everything is fine', schedule['error'])
+        self.assertNotIn('everything is fine', schedule['not_run'][0]['reason'])
+
+    def test_install_without_a_stack_is_refused_not_recorded_as_a_product_failure(self):
+        # ct-env.py runs run.install only when it starts a stack; skipping it would make the
+        # tests fail for want of their dependencies, and that would read as the product failing.
+        def edit(registry):
+            registry['run'] = {'install': [sys.executable, '-c', "open('built_dep.py', 'w').write('OK = 1')"]}
+        root = self.project(registry_edit=edit)
+        (root / 'clickthrough-tests/F1.py').write_text(
+            'import built_dep\n' + (root / 'clickthrough-tests/F1.py').read_text())
+        done = self.run_all(root)
+        self.assertEqual(done.returncode, 2, done.stderr)
+        schedule = json.loads(done.stdout)
+        self.assertEqual(schedule['flows'], [])
+        self.assertIn('run.install', schedule['error'])
+        self.assertEqual(schedule['not_run'][0]['id'], 'F1')
+        self.assertEqual(self.registry(root)['flows'][0]['status'], 'untested')
+        self.assertFalse((root / '.clickthrough/runs').exists())
 
 
 class InterruptTests(RunAllTestCase):

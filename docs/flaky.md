@@ -35,6 +35,9 @@ Arguments are the same as `ct.py run`, plus:
   the reset or its data check fails or times out, the run stops with an error.
   If `flows.yaml` cannot be parsed, no attempt runs and the report is an `error`
   with the parse message. Without this flag, attempts run back to back.
+- `--suite-command` and `--deployed-revision REV`: passed to each attempt's
+  `ct.py run`, with the meaning they have there ([runner.md](runner.md),
+  [parallel.md](parallel.md)).
 - `--reset-timeout SECONDS`: how long the reset command, and then the data check,
   may each run (default 300).
   When it is exceeded the command and its process group are killed and the run
@@ -120,7 +123,8 @@ Without `--record` the registry is never written. For `stable_pass` and
 Rerunning a flow until it passes does not hide a failure from the gate.
 `ct-check.py` treats a flow as flaky when its registry entry is an executed
 pass and an executed failure of the same flow is on record with the same
-product fingerprint and the same test hash. It reads both the live receipts
+product fingerprint and the same test: the same test file hash and the same
+shared helpers (`test_support_sha256`). It reads both the live receipts
 and the `ct-history.py` ledger, so a failing run removed by `ct-prune.py` still
 counts. Receipts from `ct-repeat.py` and from single `ct.py run` calls count
 alike: a `stable_pass` recorded after an earlier failure on the same product
@@ -131,12 +135,14 @@ and test is still flaky.
   `CANNOT TELL (flaky on this product and test: F001 failed in <receipt>,
   passed in <receipt>; see docs/flaky.md)`. Otherwise it is a warning.
 - `ct-check.py --json` lists every flaky flow under `flaky`.
-- More passes never clear it. It clears when the product or the test file
-  changes, so the failing receipt no longer matches, or when a person records
-  an excuse.
+- More passes never clear it. It clears when the product, the test file or
+  a shared helper changes, so the failing receipt no longer matches, or when a
+  person records an excuse. A test bug fixed in a shared helper is a changed
+  test, not a flaky one: with a failure on record, the gate asks a person to
+  approve the change (`ct-approve.py test`) instead.
 - A failing receipt whose unpassed assertions are all `outcome: not_checked`
-  observed nothing and is not counted. A failing receipt with no known test hash is
-  counted as the same test.
+  observed nothing and is not counted. A failing receipt with no known test or
+  helper hash is counted as the same test.
 
 ### Excusing a failure caused by the environment
 

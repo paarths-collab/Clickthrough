@@ -21,9 +21,15 @@ It uses only the Python standard library and PyYAML. It decodes PNG itself.
   baselines and comparison runs in the same environment. The Docker sandbox
   mode (the default for `ct.py check`) helps here: the browser build and the
   fonts installed in the image are the same on every run.
-- Screenshots are full-page, so a page that grows by one line has a different
-  height. That is reported as "changed" with both sizes; it is not compared
-  further.
+- Screenshots are full-page, so a page that grows or shrinks by one line has a
+  different height. That is reported as "changed" with both sizes. The area
+  both images cover is still compared, at a tolerance no looser than the
+  default whatever `--tolerance` says: the reason names the first row where
+  they differ, `overlap` gives the changed pixels and regions there, and a
+  diff of that area is written. Everything below the first difference has
+  usually just moved, so look at that row first. If the shared area is the
+  same, the reason says the difference is only in the extra rows or columns;
+  if it is all ignored, the reason says nothing there was compared.
 - Colour profiles and gamma chunks in the PNG are ignored: raw pixel values are
   compared.
 
@@ -62,18 +68,44 @@ Rules:
   more than 25% of the image are refused (`--max-ignored`).
 - To change ignore regions, approve again with `--replace`.
 
+A flow that declares `viewports` runs once per viewport, and each run is a
+flow of its own with the id `JOURNEY@NAME` (screenshots in
+`.clickthrough/runs/<run>/checkout@phone/`). Use that id with `--flow`, and the
+variant's size with `--viewport`, both when approving and when comparing:
+
+```bash
+python3 .clickthrough/bin/ct-visual.py baseline approve --flow checkout@phone --viewport 390x844 \
+  --step 3 --image .clickthrough/runs/browser-<id>/checkout@phone/step-3.png --by "product owner, in chat"
+python3 .clickthrough/bin/ct-visual.py compare --flow checkout@phone --viewport 390x844 --run browser-<id>
+```
+
+A flow id is one folder name: letters, digits, `_ . -`, and at most one `@`
+between two such names. A slash, a backslash or `..` is refused, so an id
+cannot point outside the run or baselines folder.
+
 Commit `.clickthrough/baselines/`. Unlike `.clickthrough/runs/` it is not
 Git-ignored: baselines are expectations, like approved case cards.
 
-### Protect the folder with ct-guard
+### Protect the folder: the approval is only as good as that protection
 
 A baseline defines what "looks right" means. An agent that replaces a baseline
-with a screenshot of the broken page makes every comparison pass. Add the folder
-to the protected paths in CI:
+with a screenshot of the broken page makes every comparison pass, and
+`ct-visual.py` cannot tell. Two ways need no special skill:
 
-```bash
-git show "$BASE_SHA:.clickthrough/bin/ct-guard.py" > "$RUNNER_TEMP/ct-guard.py" && python3 "$RUNNER_TEMP/ct-guard.py" --base "$BASE_SHA" --path .clickthrough/baselines
-```
+- `baseline approve --replace --by "<any text>" --image <broken page>`. `--by`
+  is free text; nothing checks that a person looked.
+- Copy an image over a baseline and recompute `sha256` and `record_sha256` in
+  the index: a few lines of code. The tool then compares against the new image
+  and reports `same`.
+
+So `.clickthrough/baselines/` must be a protected path: changes to it reviewed
+by a person (CODEOWNERS and branch protection) and flagged in CI by ct-guard.
+It is in ct-guard's default path set, so the CI template's `protected-paths`
+job flags any change to it; an older install whose guard predates this needs
+`--path .clickthrough/baselines` (or a `CT_GUARD_PATHS` line) until it is
+reinstalled. Treat a baseline approval as exactly as trustworthy as the review
+of that folder: without it, a `same` verdict says only that the page matches
+whatever image is in the folder.
 
 The index also makes a hand edit visible without CI:
 
@@ -85,7 +117,7 @@ The index also makes a hand edit visible without CI:
 | Index not valid YAML or wrong shape | invalid input, exit 1 |
 
 Anyone can recompute a SHA-256, so the hashes catch accidents and careless
-edits; ct-guard review is what stops a deliberate swap.
+edits, not a deliberate swap. Only review of the protected folder stops that.
 
 ### Baselines and the product fingerprint
 
@@ -106,13 +138,21 @@ at the viewport, one verdict:
 
 | Verdict | Meaning | Passes |
 |---|---|---|
-| `same` | No more than `--max-changed` of the compared pixels differ by more than `--tolerance` in any channel. | yes |
-| `changed` | More pixels changed, or the image size differs (both sizes reported). | no |
+| `same` | No more than `--max-changed` of the compared pixels differ by more than `--tolerance` in any channel. When the step is `same` only because `--tolerance` or `--max-changed` was set looser than the defaults, it is labelled: `"loosened": true`, outcome `same_loosened`, and the assertion reads `SAME ONLY WITH LOOSENED SETTINGS` (see below). | yes |
+| `changed` | More pixels changed, or the image size differs (both sizes reported, and where the area both cover first differs). | no |
 | `cannot compare` | The screenshot or baseline cannot be decoded, is too large, was altered, is missing from the run, or ignore regions exceed `--max-ignored`. | no |
 | `no baseline` | Nobody has approved what this step should look like. | no |
 
 `--step N` (repeatable) limits the comparison to chosen steps.
-`--image N=PATH` (repeatable) uses a screenshot from elsewhere for step N.
+`--image N=PATH` (repeatable) uses a screenshot from elsewhere for step N
+instead of the run's own. That is never silent either: the step carries
+`"image_supplied": true`, the report lists passing ones in
+`supplied_image_steps` with an `image_notice` (also on stderr), and the
+recorded assertion carries `image_supplied` (the path compared), says in its
+observed text that the image replaced the run's own screenshot and, when it
+passes, has `"flag": "screenshot supplied by --image"` (`loosened settings`
+when it is also loosened). A path inside `.clickthrough/baselines/` is refused
+as invalid input: comparing a baseline with itself proves nothing.
 Only `same` passes: a step with no baseline is never reported as a pass.
 
 Options and defaults:
@@ -120,10 +160,50 @@ Options and defaults:
 | Option | Default | Meaning |
 |---|---|---|
 | `--viewport` | `1280x800` | Which baselines to use. |
-| `--tolerance` | `16` | Per-channel difference (0-255) treated as anti-aliasing noise. |
+| `--tolerance` | `2` | Per-channel difference (0-255) not counted as a change. |
 | `--max-changed` | `0` | Fraction of compared pixels allowed to change and still be `same`. The verdict is decided on the exact pixel counts (`changed_pixels > max_changed x compared_pixels`), so with the default one changed pixel in any size of image is `changed`. |
 | `--max-ignored` | `0.25` | Above this ignored fraction the step cannot be compared. |
 | `--max-regions` | `20` | Changed regions listed per step; the total is always reported. |
+
+Every compared step reports the `tolerance` it was compared with and
+`max_changed_pixels`, the most changed pixels it could have and still be
+`same`; the assertion's expected text names both.
+
+Why the default tolerance is 2: five captures of the same pages (two
+viewports, a 1280x3702 page among them) in one browser image were
+bit-identical, with zero changed pixels even at tolerance 0. Rendering in a
+fixed environment has no anti-aliasing noise to absorb, so a higher default
+only hides real changes: at 16, a button whose colour moved by 16/255 per
+channel passed. 2 leaves room for rounding and still counts any change a
+person could see. A different machine or browser build changes far more than
+a few levels (text shifts by whole pixels), so raising the tolerance does not
+make baselines portable; take them in the same environment instead.
+
+Loosening is allowed but never silent. A step is loosened when it is `same`
+only because of a `--tolerance` above 2 or a nonzero `--max-changed` (it would
+be `changed` with the defaults; the check always recounts at tolerance 2, so a
+stricter `--tolerance` with `--max-changed` is not loosened when the defaults
+would also say `same`), or because a `--max-ignored` above 0.25 let
+ignore regions cover more than a quarter of the image (with the defaults it
+cannot be compared; with everything ignored, nothing was compared at all). The
+step then carries `"loosened": true`, `loosened_by` (the options responsible)
+and, for the first case, `changed_pixels_at_defaults`; the report lists it in
+`loosened_steps` with a `notice`, printed to stderr too. The recorded
+assertion has outcome `same_loosened`, `"flag": "loosened settings"` and
+`loosened_by`, and its observed text starts with `SAME ONLY WITH LOOSENED
+SETTINGS`, so the record a runner keeps shows the qualification, not only this
+command's output. It still passes: the person who chose the setting decides,
+and the result says what they decided.
+
+The readiness gate does not count either flag as a plain pass. A passing flow
+whose receipt holds a passing assertion flagged `loosened settings` or
+`screenshot supplied by --image` makes the verdict CANNOT TELL, naming the flow
+and the options its pass rests on (its `loosened_by`, or `--image`), as it
+does for an observation made with the browser clock only; `ct-check.py --json`
+lists them in `visual_flagged`. Compare at the defaults on the run's own
+screenshot to clear it.
+`--tolerance 255` makes every image of the right size `same`, so read such a
+result as "not compared".
 
 For each compared step the JSON output reports the changed pixel count and
 fraction (rounded to six decimals for display only; a single changed pixel in a
@@ -135,14 +215,15 @@ merged, largest region first.
 When any pixel changed, a diff image is written to
 `.clickthrough/runs/<run>/visual/<flow>/step-<N>-diff.png`: the baseline faded,
 changed pixels in red, ignored regions tinted blue. A later compare of the same
-run overwrites it.
+run overwrites it. If the folder cannot be written, the step keeps its verdict,
+`diff_error` says why, and the assertion is still recorded.
 
 ### Assertions
 
 The output includes runner assertions:
 
 ```json
-{"expected": "[visual checkout step 3 @1280x800] screenshot matches the baseline approved by product owner, in chat on 2026-12-08 (per-channel tolerance 16, at most 0.0000% of pixels changed)",
+{"expected": "[visual checkout step 3 @1280x800] screenshot matches the baseline approved by product owner, in chat on 2026-12-08 (per-channel tolerance 2, at most 0 changed pixel(s))",
  "observed": "CHANGED: 6000 of 1019520 compared pixels changed (0.5885%) in 2 region(s); 0.4% of the image ignored (1 region(s)); diff .clickthrough/runs/browser-1/visual/checkout/step-3-diff.png",
  "passed": false, "outcome": "changed", "flow": "checkout", "step": "3"}
 ```
@@ -150,10 +231,15 @@ The output includes runner assertions:
 When `CT_ASSERTIONS_FILE` is set, they are appended to it under a lock with an
 atomic write, as `ct-trace.py` does. A file that is not a valid list of
 assertions is never overwritten (exit 1). Invalid input is also appended as a
-failing assertion, so a test that ignores the exit code cannot pass.
+failing assertion, so a test that ignores the exit code cannot pass. When the
+file cannot be written at all (its folder is missing or read-only), the report
+with every verdict is still printed, stderr says
+`cannot write CT_ASSERTIONS_FILE ...; the verdicts above were not recorded`,
+and the exit code is 1, never 0.
 
 Exit codes: `0` every step is `same`; `4` any step is `changed`, `cannot
-compare` or `no baseline`; `1` invalid input.
+compare` or `no baseline`; `1` invalid input, or `CT_ASSERTIONS_FILE` cannot
+be written.
 
 ## PNG support and limits
 
@@ -176,3 +262,28 @@ compared as whole byte strings and as big integers, not pixel by pixel, and
 Paeth-filtered rows take the per-byte path only at edges. An image that is
 detailed everywhere, such as a full-screen photograph, can take several seconds
 per image to decode, and longer for very tall full-page screenshots.
+
+## What has been checked with a real browser
+
+Run against real screenshots from Playwright 1.58.0 with Chromium 145 in the
+Docker sandbox image, on one machine, using the quickstart demo app (its notes
+page after four steps, plus a 1280x3702 long page and a page with a clock, a
+random id and a CSS animation added to the same app), at 1280x800 and 390x844:
+
+- Five captures of the same pages were bit-identical: zero changed pixels at
+  tolerance 0.
+- Moved, hidden, overlapping, truncated and recoloured elements were reported,
+  down to a single changed pixel at the bottom of the long page, a one-pixel
+  shift and a one-step font size change. With the old default tolerance (16),
+  colour changes of up to 16/255 per channel passed; the default is now 2.
+- On the dynamic page, masking the clock, the id and the spinner with ignore
+  regions gave `same` on every capture; the changed regions reported before
+  masking showed where to put the masks.
+- A screenshot of another viewport size is reported as a size change, never
+  resized.
+
+Not checked: other machines, other Chromium builds or operating systems (so
+how much rendering moves between environments is unmeasured), the 16384 px and
+128 MiB limits, and pages from apps other than the quickstart demo. A pixel
+baseline pins what a page looked like when approved; it does not know whether
+that look was right.

@@ -201,5 +201,36 @@ class NewToolWordingTests(unittest.TestCase):
         self.assertNotIn("should use it in CI", read("skills/ct-run/SKILL.md"))
 
 
+AFFECTED_RULE = "the gate still requires every flow rerun on the changed product"
+AFFECTED_PLACES = ("skills/ct-discover/SKILL.md", "skills/ct-parallel/SKILL.md", "skills/ct-ready-check/SKILL.md",
+                   "skills/ct-evaluate/SKILL.md", "skills/ct-fix/SKILL.md", "README.md", "templates/guide.md",
+                   "docs/architecture.md", "docs/mcp.md")
+
+
+class ChangeAwareWordingTest(unittest.TestCase):
+    def test_every_place_that_offers_ct_affected_says_the_gate_still_wants_every_flow(self):
+        for rel in AFFECTED_PLACES:
+            text = " ".join(read(rel).split())
+            self.assertIn(AFFECTED_RULE, text, rel)
+
+    def test_mcp_guide_no_longer_says_mcp_json_stales_receipts(self):
+        # .mcp.json at the project root is outside the product fingerprint (ct_core.OWN_ROOT_FILES).
+        self.assertNotIn("changes the product fingerprint", " ".join(read("docs/mcp.md").split()))
+
+    def test_approvals_a_person_gives_are_named_where_agents_read(self):
+        readme, run = " ".join(read("README.md").split()), " ".join(read("skills/ct-run/SKILL.md").split())
+        for words in ("test FLOW...", "--all-changed", "`inventory`", "`list`"):
+            self.assertIn(words, readme)
+        for words in ("ct-approve.py test FLOW...", "test --all-changed", "ct-approve.py inventory", "ct-approve.py list"):
+            self.assertIn(words, run)
+        self.assertIn("ct-approve.py inventory", read("skills/ct-discover/SKILL.md"))
+
+    def test_mutate_section_says_it_judges_like_ct_py_run_and_names_the_placeholder_limit(self):
+        text = " ".join(section(read("skills/ct-test/SKILL.md"), "Would the test notice? `ct-mutate.py`").split())
+        self.assertIn("as `ct.py run` does", text)
+        self.assertIn("placeholder", text)
+        self.assertIn("docs/test-the-tests.md", text)
+        self.assertNotIn("`caught` means the command exited non-zero", text)
+
 if __name__ == "__main__":
     unittest.main()

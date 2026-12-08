@@ -66,6 +66,10 @@ def read_registry(root):
 
 
 def loopback_url(value, label):
+    # A backslash or control character is read differently by browsers (\\ as /, tabs dropped) than here.
+    if isinstance(value, str) and re.search(r'[\\\x00-\x1f\x7f]', value):
+        raise EnvError(f'refusing: {label} contains a backslash or a control character, which browsers and this '
+                       'check would read as different hosts')
     url = urlparse(value) if isinstance(value, str) else None
     if not url or url.scheme not in ('http', 'https') or not url.hostname:
         raise EnvError(f'{label} must be an http(s) URL on this machine')

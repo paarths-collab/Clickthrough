@@ -3,6 +3,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import shutil
 import subprocess
@@ -10,6 +11,7 @@ import sys
 import tempfile
 import time
 import unittest
+import unittest.mock
 import yaml
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -482,9 +484,22 @@ class ConvertTest(TempProject):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(data, [
             {'expected': 'adds a task', 'observed': 'passed', 'passed': True},
-            {'expected': 'saves', 'observed': 'failed: expected 1 got 2', 'passed': False},
-            {'expected': 'loads', 'observed': 'error: TimeoutError: page.goto', 'passed': False}])
+            {'expected': 'saves', 'observed': 'failed: expected 1 got 2: trace', 'passed': False},
+            {'expected': 'loads', 'observed': 'error: TimeoutError: page.goto: trace', 'passed': False}])
         self.assertIsNone(assertion_problem(data))
+
+    def test_a_short_message_attribute_keeps_the_cause_from_the_body(self):
+        body = ("ImportError while importing test module 'tests/test_cart.py'.\n"
+                'Hint: make sure your test modules/packages have valid Python names.\nTraceback:\n'
+                + '    frame line\n' * 40 + "E   ModuleNotFoundError: No module named 'payments'\n")
+        xml = junit(f'<testcase classname="" name="test_cart"><error message="collection failure">{body}</error></testcase>',
+                    '<testcase name="b"><failure message="test failed">[Error: test failed] {\n  code: 1\n}</failure></testcase>',
+                    '<testcase name="c"><failure message="expected 1 got 2">expected 1 got 2</failure></testcase>')
+        _, data = self.convert(self.report(xml))
+        self.assertTrue(data[0]['observed'].startswith('error: collection failure: ImportError while importing'))
+        self.assertIn("ModuleNotFoundError: No module named 'payments'", data[0]['observed'])
+        self.assertEqual(data[1]['observed'], 'failed: test failed: [Error: test failed] { ... code: 1')
+        self.assertEqual(data[2]['observed'], 'failed: expected 1 got 2')  # nothing repeated
 
     def test_testsuites_root_and_case_ids(self):
         xml = junit('<testsuite><testcase name="t1"/></testsuite><testsuite><testcase name="t2"/></testsuite>', root='testsuites')
@@ -519,6 +534,63 @@ class ConvertTest(TempProject):
         self.assertEqual([a['expected'] for a in data], ['a'])
         self.assertIn('1 skipped', result.stderr)
 
+    def test_pytest_xfail_is_an_expected_failure_never_a_pass_or_a_skip(self):
+        # As pytest --junitxml writes them: xfail, non-strict xpass (a plain pass), strict xpass (a failure).
+        xml = junit('<testcase classname="t" name="test_ok"/>',
+                    '<testcase classname="t" name="test_known_bug"><skipped type="pytest.xfail" message="bug 12" /></testcase>',
+                    '<testcase classname="t" name="test_xpass"/>',
+                    '<testcase classname="t" name="test_xpass_strict"><failure message="[XPASS(strict)] fixed now" /></testcase>',
+                    '<testcase classname="t" name="test_later"><skipped type="pytest.skip" message="not today">t.py:3: not today</skipped></testcase>')
+        for extra in ((), ('--allow-skips',)):
+            with self.subTest(extra):
+                result, data = self.convert(self.report(xml), 'from-junit', None, *extra)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                by = {a['expected']: a for a in data}
+                self.assertFalse(by['test_known_bug']['passed'])
+                self.assertEqual(by['test_known_bug']['observed'],
+                                 'expected failure (xfail): pytest reports it as expected to fail, not as passed: bug 12')
+                self.assertTrue(by['test_xpass']['passed'])
+                self.assertFalse(by['test_xpass_strict']['passed'])
+                self.assertIn('XPASS(strict)', by['test_xpass_strict']['observed'])
+                self.assertEqual('test_later' in by, not extra)
+                self.assertIn('1 skipped', result.stderr)
+                self.assertIn('1 expected failure(s) (xfail), counted as not passed', result.stderr)
+        # A report of only expected failures ran, so it is converted (all not passed), not refused as skipped.
+        result, data = self.convert(self.report(junit('<testcase name="a"><skipped type="pytest.xfail"/></testcase>')))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([a['passed'] for a in data], [False])
+
+    def test_pytest_xfail_marked_notrun_is_never_dropped_and_claims_neither_way(self):
+        # pytest writes xfail(run=False) as message="[NOTRUN] <reason>", but an xfail that ran and failed with
+        # a reason the author began with "[NOTRUN]" is written byte for byte the same. Unsure whether it ran,
+        # so it stays not passed, says it may not have run, and --allow-skips never drops it.
+        xml = junit('<testcase classname="t" name="test_ok"/>',
+                    '<testcase classname="t" name="test_never_run"><skipped type="pytest.xfail" '
+                    'message="[NOTRUN] crashes the interpreter, bug 12" /></testcase>',
+                    '<testcase classname="t" name="test_ran_with_that_reason"><skipped type="pytest.xfail" '
+                    'message="[NOTRUN] on CI only, see bug 14" /></testcase>',
+                    '<testcase classname="t" name="test_imperative"><skipped type="pytest.xfail" '
+                    'message="backend not deployed" /></testcase>')
+        for extra in ((), ('--allow-skips',)):
+            with self.subTest(extra):
+                result, data = self.convert(self.report(xml), 'from-junit', None, *extra)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                by = {a['expected']: a for a in data}
+                self.assertEqual(sorted(by), ['test_imperative', 'test_never_run', 'test_ok', 'test_ran_with_that_reason'])
+                for name in ('test_never_run', 'test_ran_with_that_reason'):
+                    observed = by[name]['observed']
+                    self.assertFalse(by[name]['passed'])
+                    self.assertNotIn('did not run', observed)
+                    self.assertNotIn('ran and failed', observed)
+                    self.assertIn('may not have run', observed)
+                self.assertFalse(by['test_imperative']['passed'])
+                self.assertNotIn('ran and failed', by['test_imperative']['observed'])
+                self.assertIn('expected failure (xfail)', by['test_imperative']['observed'])
+        # A report of only such tests is converted, all not passed, rather than refused as all skipped.
+        result, data = self.convert(self.report(junit('<testcase name="a"><skipped type="pytest.xfail" message="[NOTRUN] x"/></testcase>')))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([a['passed'] for a in data], [False])
+
     def test_stale_report_is_refused(self):
         xml = junit('<testcase name="a"/>')
         path = self.report(xml, age=3600)
@@ -545,6 +617,34 @@ class ConvertTest(TempProject):
         xml = f'<?xml version="1.0"?><testsuite timestamp="{fresh}"><testcase name="a"/></testsuite>'
         result, data = self.convert(self.report(xml))
         self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_suite_that_failed_to_load_with_an_epoch_timestamp_is_an_error_not_a_stale_report(self):
+        # The shape jest-junit writes with reportTestSuiteErrors=true: the suite that could not load gets
+        # timestamp 1970-01-01T00:00:00 and one test case holding the load error.
+        fresh = time.strftime('%Y-%m-%dT%H:%M:%S', time.gmtime())
+        broken = ('<testsuite name="broken.test.js" errors="1" failures="0" skipped="0" timestamp="1970-01-01T00:00:00" '
+                  'time="0" tests="0"><testcase classname="Test suite failed to run" name="broken.test.js" time="0">'
+                  "<error>  Test suite failed to run\n\n    Cannot find module './missing' from 'broken.test.js'</error>"
+                  '</testcase></testsuite>')
+        main = (f'<testsuite name="cart" errors="0" failures="0" skipped="0" timestamp="{fresh}" time="0.1" tests="1">'
+                '<testcase classname="cart adds" name="cart adds" time="0.002"></testcase></testsuite>')
+        xml = f'<?xml version="1.0" encoding="UTF-8"?><testsuites name="jest tests" tests="1" failures="0" errors="1">{main}{broken}</testsuites>'
+        result, data = self.convert(self.report(xml))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([(a['expected'], a['passed']) for a in data], [('cart adds', True), ('broken.test.js', False)])
+        self.assertTrue(data[1]['observed'].startswith('error:'))
+        self.assertIn('Cannot find module', data[1]['observed'])
+        # A really old time next to the placeholder still makes the report stale.
+        old = time.strftime('%Y-%m-%dT%H:%M:%S+00:00', time.gmtime(time.time() - 3600))
+        result, data = self.convert(self.report(xml.replace(f'timestamp="{fresh}"', f'timestamp="{old}"')))
+        self.assertEqual(result.returncode, 3, result.stderr)
+        self.assertIn('testsuite timestamp', result.stderr)
+        # And a placeholder in an old file does not rescue it: the file time is still checked.
+        result, data = self.convert(self.report(xml, age=3600))
+        self.assertEqual(result.returncode, 3)
+        self.assertIn('older than the run start', result.stderr)
+        self.assertFalse(adopt.epoch_placeholder('1970-01-01T00:00:01'))
+        self.assertTrue(adopt.epoch_placeholder('1970-01-01T00:00:00.000Z'))
 
     def test_go_event_time_older_than_the_run_is_refused(self):
         def events(stamp):
@@ -601,6 +701,92 @@ class ConvertTest(TempProject):
                 self.assertIn('ct-adopt: error:', result.stderr)
                 self.assertNotIn('Traceback', result.stderr)
                 self.assertIsNone(data)
+
+    def test_raw_colour_codes_and_control_characters_are_removed_and_said(self):
+        # Node's JUnit reporter and jest-junit copy a coloured assertion message into the XML as is.
+        xml = ('<?xml version="1.0" encoding="utf-8"?>\n<testsuites><testsuite name="cart">'
+               '<testcase name="adds \x1b[32mgreen\x1b[0m"/>'
+               '<testcase name="pays" failure="\x1b[31mred\x1b[0m and bell \x07 end">'
+               '<failure type="testCodeFailure" message="\x1b[31mexpected 2\x1b[0m &#27;[1mgot 3&#x1B;[22m">x</failure>'
+               '</testcase></testsuite></testsuites>')
+        path = self.root / 'report.xml'
+        path.write_bytes(xml.encode('utf-8'))
+        result, data = self.convert(path)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([(a['expected'], a['passed']) for a in data], [('adds green', True), ('pays', False)])
+        self.assertIn('expected 2 got 3', data[1]['observed'])
+        self.assertNotIn('[31m', json.dumps(data))
+        self.assertIn('note: removed', result.stderr)
+        self.assertIn('XML does not allow', result.stderr)
+        # A clean report gets no note.
+        result, _ = self.convert(self.report(junit('<testcase name="a"/>')))
+        self.assertNotIn('note:', result.stderr)
+        # Declarations are refused exactly as before, with or without such characters around them.
+        hostile = '<?xml version="1.0"?>\x1b[0m<!DOCTYPE x [<!ENTITY ok "passed">]><testsuite><testcase name="&ok;\x07"/></testsuite>'
+        path.write_bytes(hostile.encode('utf-8'))
+        (self.root / 'assertions.json').unlink(missing_ok=True)
+        result, data = self.convert(path)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn('DOCTYPE or ENTITY', result.stderr)
+        self.assertIsNone(data)
+        # Not touched in an encoding where those bytes mean something else.
+        self.assertEqual(adopt.clean_xml(b'\xff\xfe<\x00\x1b\x00')[1], 0)
+        self.assertEqual(adopt.clean_xml(b'<?xml version="1.0" encoding="UTF-16"?>\x1b')[1], 0)
+        self.assertEqual(adopt.clean_xml(b'<a>&#9;&#10;&#13;&#x9;&#xA;&#xD;&#32;</a>'), (b'<a>&#9;&#10;&#13;&#x9;&#xA;&#xD;&#32;</a>', 0))
+
+    def test_removed_characters_never_join_into_markup_that_hides_a_failure(self):
+        # Test-controlled text in comments or CDATA: deleting the character between "-" and "->", or between
+        # "]]" and ">", would close the section early and swallow the failing test case after it.
+        failing = '<testcase name="pays"><failure message="expected 1 got 2">AssertionError</failure></testcase>'
+        reports = {
+            'comment, bell': f'<testcase name="logs"/><!-- note -\x07-><![CDATA[ -->{failing}<!-- ]]\x07> --><testcase name="ends"/>',
+            'comment, colour': f'<testcase name="logs"/><!-- -\x1b[0m-><![CDATA[ -->{failing}<!-- ]]\x1b[0m> --><testcase name="ends"/>',
+            'cdata, colour': (f'<testcase name="logs"><system-out><![CDATA[grid [[1]]\x1b[0m><!--]]></system-out></testcase>'
+                              f'{failing}<testcase name="ends"><system-out><![CDATA[-->]]></system-out></testcase>'),
+            'cdata, reference': (f'<testcase name="logs"><system-out><![CDATA[x ]]&#27;><!--]]></system-out></testcase>'
+                                 f'{failing}<testcase name="ends"><system-out><![CDATA[-->]]></system-out></testcase>'),
+        }
+        for label, body in reports.items():
+            with self.subTest(label):
+                path = self.root / 'report.xml'
+                path.write_bytes(('<?xml version="1.0" encoding="utf-8"?><testsuites><testsuite name="s">'
+                                  + body + '</testsuite></testsuites>').encode('utf-8'))
+                (self.root / 'assertions.json').unlink(missing_ok=True)
+                result, data = self.convert(path)
+                if result.returncode == 0:
+                    by = {a['expected']: a for a in data}
+                    self.assertIn('pays', by, data)
+                    self.assertFalse(by['pays']['passed'])
+                else:
+                    self.assertEqual(result.returncode, 1, result.stderr)
+                    self.assertIsNone(data)
+
+    def test_a_cut_off_colour_code_never_eats_a_delimiter(self):
+        # A colour code cut off at the end of captured output: ESC[ (or ESC[0;, or &#27;[) right before the
+        # "]]>" that closes the CDATA section must not take its first "]" as the code's last byte.
+        for cut in ('\x1b[', '\x1b[0;', '&#27;[', '\x1b[?', '\x1b[ '):
+            for label, body in (
+                    ('system-out', f'<testcase name="TestA"><system-out><![CDATA[progress 50% {cut}]]></system-out></testcase>'
+                                   '<testcase name="TestB pays"><failure message="expected 200 got 500">trace</failure>'
+                                   '<system-out><![CDATA[POST /pay -> 500]]></system-out></testcase><testcase name="TestC"/>'),
+                    ('failure body', f'<testcase name="A"><failure message="m"><![CDATA[stack {cut}]]></failure></testcase>'
+                                     '<testcase name="B"><failure message="second"><![CDATA[boom]]></failure></testcase>')):
+                with self.subTest(cut=repr(cut), where=label):
+                    path = self.root / 'report.xml'
+                    path.write_bytes(('<?xml version="1.0" encoding="UTF-8"?><testsuites><testsuite name="pkg">'
+                                      + body + '</testsuite></testsuites>').encode('utf-8'))
+                    (self.root / 'assertions.json').unlink(missing_ok=True)
+                    result, data = self.convert(path)
+                    if result.returncode != 0:
+                        self.assertEqual(result.returncode, 1, result.stderr)
+                        self.assertIsNone(data)
+                        continue
+                    failed = [a['expected'] for a in data if not a['passed']]
+                    self.assertEqual(failed, ['TestB pays'] if label == 'system-out' else ['A', 'B'], data)
+        # Defence in depth: cleaning that would change the markup is refused, whatever the pattern.
+        with self.assertRaises(adopt.BadInput):
+            with unittest.mock.patch.object(adopt, 'ANSI_BYTES', re.compile(rb'\x1b\[[^>]*>')):
+                adopt.clean_xml(b'<a><![CDATA[x \x1b[]]></a>')
 
     def test_entity_declarations_are_refused_in_every_encoding(self):
         hostile = ('<!DOCTYPE x [<!ENTITY ok "passed">]><testsuite><testcase name="&ok;"/></testsuite>')
@@ -766,6 +952,35 @@ class ConvertTest(TempProject):
                 _, data = self.convert(self.report(xml))
                 self.assertEqual([a['passed'] for a in data], [True, False])
                 self.assertIn(needle, data[1]['observed'])
+
+    def test_junit_root_counts_more_failures_than_it_records(self):
+        xml = ('<?xml version="1.0"?><testsuites tests="1" failures="0" errors="1">'
+               '<testsuite name="cart"><testcase name="adds"/></testsuite></testsuites>')
+        result, data = self.convert(self.report(xml))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([a['passed'] for a in data], [True, False])
+        self.assertIn('counts 1 errors and failures but only 0', data[1]['observed'])
+        # Consistent counts add nothing, and a test count that differs from the cases listed is not used
+        # (reporters disagree on whether skipped and todo tests count).
+        xml = ('<?xml version="1.0"?><testsuites tests="3" failures="1" errors="0">'
+               '<testsuite name="cart"><testcase name="adds"/><testcase name="pays"><failure>no</failure></testcase>'
+               '</testsuite></testsuites>')
+        _, data = self.convert(self.report(xml))
+        self.assertEqual([a['passed'] for a in data], [True, False])
+
+    def test_unknown_encoding_and_deep_nesting_are_clean_refusals(self):
+        cases = (('enc.xml', 'from-junit', '<?xml version="1.0" encoding="x-no-such-encoding"?><testsuite><testcase name="a"/></testsuite>',
+                  'encoding'),
+                 ('deep.json', 'from-json', '[' * 100000 + ']' * 100000, 'nested too deeply'),
+                 ('deep-obj.json', 'from-json', '{"testResults": ' + '[' * 100000 + ']' * 100000 + '}', 'nested too deeply'))
+        for name, kind, text, needle in cases:
+            with self.subTest(name):
+                result, data = self.convert(self.report(text, name), kind)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertNotIn('Traceback', result.stderr)
+                self.assertIn('ct-adopt: error:', result.stderr)
+                self.assertIn(needle, result.stderr)
+                self.assertIsNone(data)
 
     def test_json_that_is_not_a_known_report_or_has_no_tests(self):
         for label, text, code in (('unknown shape', '{"hello": 1}', 1), ('garbage', 'not json at all', 1),

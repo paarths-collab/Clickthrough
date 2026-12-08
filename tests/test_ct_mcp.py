@@ -746,5 +746,33 @@ class ToolSetTest(unittest.TestCase):
         self.assertEqual(tree(self.root), self.before)
 
 
+class QualifiedReadyTest(unittest.TestCase):
+    """A READY that carries a note ("READY (1 lower-priority flow failing: F2)") is still READY."""
+
+    def test_ct_check_counts_a_qualified_ready_as_ready(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location('ct_mcp_module', SCRIPTS / 'ct-mcp.py')
+        mcp = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mcp)
+
+        class Project:
+            root = Path('project')
+
+            def __init__(self, report):
+                self.report = report
+
+            def run(self, name, args, accept):
+                return 0, dict(self.report)
+
+        failing_p1 = [{'id': 'F1', 'status': 'pass'}, {'id': 'F2', 'status': 'fail'}]
+        data = mcp.tool_check(Project({'verdict': 'READY (1 lower-priority flow failing: F2)', 'errors': [],
+                                       'flows': failing_p1}), {'require_ready': True})
+        self.assertEqual((data['ready'], data['blocking_reasons']), (True, []))
+        for verdict in ('READY-ish', 'NOT READY', 'CANNOT TELL (flaky on this product and test: F1)'):
+            data = mcp.tool_check(Project({'verdict': verdict, 'errors': [], 'flows': failing_p1}), {})
+            self.assertFalse(data['ready'], verdict)
+            self.assertEqual(data['blocking_reasons'][0], 'verdict: ' + verdict)
+
+
 if __name__ == '__main__':
     unittest.main()

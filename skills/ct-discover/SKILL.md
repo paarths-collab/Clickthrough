@@ -127,9 +127,9 @@ Let the tools narrow the work, never the verdict. `ct-intent.py` reports intent
 files that changed since their hashes were recorded.
 `python3 .clickthrough/bin/ct-affected.py --since-receipts` (or `--base <ref>`)
 lists the flows a code
-change could touch (exit 0), or says `CANNOT NARROW` (exit 3): then treat every
-flow as touched and run them all (`docs/change-aware.md`). Flows it does not
-select were not re-verified.
+change could touch (exit 0): run these first; the gate still requires every flow rerun on the changed product. On `CANNOT NARROW`
+(exit 3) treat every flow as touched (`docs/change-aware.md`). Flows it does
+not select were not re-verified.
 
 ## Check your work
 
@@ -153,7 +153,10 @@ stop and record that the map was not reviewed.
 ## Reconcile the inventory
 
 Review diagnostics and merge a local runtime/OpenAPI export with `--runtime` when
-available. Record `inventory_review: {reviewer, notes, product_sha256}` in the
-registry using the current inventory fingerprint. Account for dynamic/mounted
-routes and unsupported files; never use blanket `covers: ["*"]`. Regenerate the
-inventory after product changes. The map is heuristic, not proof of completeness.
+available. When the reviewer has gone through it, record the review with
+`python3 .clickthrough/bin/ct-approve.py inventory --by "<who reviewed>" --notes "<what was reconciled>"`
+(never by hand): it pins the entry points reviewed, so a later change that adds,
+removes or renames one needs a new review, and `ct-approve.py list` shows
+whether it is current. Account for dynamic/mounted routes and unsupported
+files; never use blanket `covers: ["*"]`. Regenerate the inventory after
+product changes. The map is heuristic, not proof of completeness.

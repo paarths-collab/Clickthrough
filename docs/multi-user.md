@@ -188,7 +188,7 @@ change something, then have actor B `reload` and assert with `text` or `count`.
 {"actor": "alice", "action": "count", "selector": "#revisions li", "value": 2}
 ```
 
-`together` takes 2 to 5 `click` steps, one per actor. Each control is first
+`together` takes from 2 `click` steps up to one per declared actor (a flow has at most 5 actors), one per actor. Each control is first
 checked as actionable (a trial click), then the clicks are released back to back,
 in the listed order, as DOM `click()` calls on the prepared elements. The report
 and `summary.json` (`together`) record the order and how many milliseconds after

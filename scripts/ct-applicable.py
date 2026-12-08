@@ -999,7 +999,9 @@ def code_map(root):
             position[0] += 1
             arm(rel)
             yield dirpath, [], [name]   # one file at a time, so that each one has its own time bound
-        arm("(joining the client-side routes)")
+
+    def step(phase):   # a joining step after the walk (Python, client-side or ASP.NET routes): bounded on its own
+        arm("(%s)" % phase)
 
     def safe_open(path, *args, **kwargs):
         if not regular_target(path):
@@ -1016,7 +1018,7 @@ def code_map(root):
     try:
         while True:
             try:
-                return inventory.scan(root, [], state), left_out
+                return inventory.scan(root, [], state, step), left_out
             except Exception as exc:   # a time-out, or RecursionError, MemoryError or a shape error in one file
                 if timer:
                     os_signal.setitimer(os_signal.ITIMER_REAL, 0)
@@ -1024,26 +1026,22 @@ def code_map(root):
                 reason = ("took over %g seconds" % CODE_MAP_SECONDS if isinstance(exc, CodeMapTimeout)
                           else "the code map failed on it (%s)" % type(exc).__name__)
                 left_out.append({"path": what, "reason": reason})
-                del state.setdefault("found", [])[current[1]:]   # what that file had added so far
-                state.setdefault("client", {}).pop(what, None)
+                # Drop what that file (or step) had added so far, and its entries in the tables the joining steps
+                # read; then go on from the next file, or skip the step.
+                del state.setdefault("found", [])[current[1]:]
+                for table in ("client", "pyfiles", "csfiles"):
+                    for key in (what, what.replace("/", os.sep)):
+                        state.setdefault(table, {}).pop(key, None)
                 if what.startswith("("):
-                    if inventory.add_client_routes is _no_client_routes:
-                        return state["found"], left_out
-                    inventory.add_client_routes = _no_client_routes   # again, without joining the routes
+                    if what == "(the code map)" or what[1:-1] in state.setdefault("skip", set()):
+                        return state["found"], left_out   # failed outside any file or step: keep what was found
+                    state["skip"].add(what[1:-1])
     finally:
         if timer:
             os_signal.setitimer(os_signal.ITIMER_REAL, 0)
             os_signal.signal(os_signal.SIGALRM, previous)
         os.walk = real_walk
         del inventory.open
-        inventory.add_client_routes = _client_routes
-
-
-_client_routes = inventory.add_client_routes
-
-
-def _no_client_routes(*args, **kwargs):
-    return None
 
 
 REQUIREMENT_NAME = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)")

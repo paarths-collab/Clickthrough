@@ -127,11 +127,31 @@ it first and pass `--flow F###`. The wrapper:
 | RSpec | `--format json --out` |
 | Go | `go test -count=1 -json` redirected to the report |
 
-`ct-adopt.py` does not run any of these tools itself and this pack has not been run
-against real Playwright, Cypress, Jest, Vitest, RSpec or Go installs: the flags
-follow each tool's documented options, so run the generated command once by hand
-before relying on it. A runner that is not installed fails the test command, the
-report never appears, and the flow fails with "test wrote no observed assertions".
+`scan` does not detect the next three, so `wrap` does not write a wrapper for
+them; write one by hand in the same shape (delete the old report, record the
+start, run, convert with `from-junit --since`, keep the test's exit code).
+
+| Runner | Reporter to use | Watch out for |
+|---|---|---|
+| Mocha | `mocha-junit-reporter` (`--reporter mocha-junit-reporter --reporter-options mochaFile=...`) | Pending tests are left out unless `includePending=true`. A spec file that cannot load writes no report, so the converter fails with "report not found". mocha-junit-reporter 2.2.1 crashes under Mocha 12; Mocha 11 works. |
+| Node's built-in runner | `node --test --test-reporter=junit --test-reporter-destination=...` | Names show `&quot;` where the test has `"` (the reporter escapes twice). A file that cannot load is recorded as a failed test named after the file. |
+| unittest | `unittest-xml-reporting` (`python3 -m xmlrunner`) | It writes **one XML file per test class** and `from-junit` reads one file: convert one class per flow, or run the same tests with `pytest --junitxml` (pytest runs `unittest.TestCase` classes and writes one file). |
+
+`ct-adopt.py` does not run any of these tools itself. The converters were checked
+against reports written by real installs: pytest 9.2 (`--junitxml`), Jest 30.5
+(`--json`, and jest-junit 17.0), Vitest 5.1 (`--reporter=json` and `junit`),
+RSpec 3.13 (`--format json`, and rspec_junit_formatter 0.4.1), Mocha 11.8 with
+mocha-junit-reporter 2.2.1, Node 26's built-in runner (`junit`) and unittest with
+unittest-xml-reporting 4.0. Each suite had nested groups, skipped, failing and
+erroring tests, parametrized cases, unusual names, a file that cannot load and a
+500-test file, and every count matched the framework's own summary line, except
+where the reporter itself leaves an item out (above). **Not run: Go, Playwright
+and Cypress**, and the wrappers as `wrap` writes them were not run end to end
+(for example `bundle exec rspec`, which needs a Gemfile; plain `rspec` was used).
+For those, the flags follow each tool's documented options: run the generated
+command once by hand before relying on it. A runner that is not installed fails
+the test command, the report never appears, and the flow fails with "test wrote
+no observed assertions".
 
 ## from-junit and from-json
 
@@ -150,7 +170,10 @@ ct-adopt.py from-json  report.json --since 2026-01-05T10:00:00Z
   2 seconds of slack: Jest/Vitest `startTime`, Playwright `stats.startTime`, every
   JUnit `<testsuite timestamp>` and every `go test -json` event `Time`. A JUnit
   timestamp without a time zone is only called stale when it is older than
-  `--since` in every zone. RSpec JSON records no start time, so only the file time
+  `--since` in every zone. A timestamp of exactly `1970-01-01T00:00:00` is a
+  placeholder, not a time: jest-junit writes it for a test file that failed to
+  load (with `reportTestSuiteErrors`), so it is ignored, and that file's load
+  error is recorded as a failed observation. RSpec JSON records no start time, so only the file time
   is checked for it. Because the wrapper deletes the old report before the run, a
   report that is present afterwards was written by this run even when it is
   within the same second as the start.
@@ -158,8 +181,20 @@ ct-adopt.py from-json  report.json --since 2026-01-05T10:00:00Z
   ("skipped: the test did not run"), because a skipped test is not evidence. Pass
   `--allow-skips` to leave them out; the count is printed on stderr, which the
   runner keeps in `output.txt`.
+- A pytest expected failure (`xfail`, written as `<skipped type="pytest.xfail">`)
+  is recorded as "expected failure (xfail)" with `passed: false`: it is not
+  evidence that the flow works, and `--allow-skips` does not leave it out. pytest
+  writes `xfail(run=False)` with a message starting `[NOTRUN]`, but an xfail that
+  ran and whose reason starts with that text is written identically, so the report
+  cannot say whether it ran: such a test is recorded the same way (not passed,
+  never left out) with "it may not have run". An unexpected pass keeps pytest's own result: a
+  non-strict `xpass` is written as a plain pass and counts as passed; with
+  `xfail_strict` it is a failure.
 - JUnit `failure` and `error` and the other runners' failed states are `passed:
-  false`, with the failure message. A Playwright test that passed only after a
+  false`, with the failure message. When a JUnit element has both a `message`
+  attribute and a body, both are kept: the attribute, then the first and last
+  line of the body (a pytest collection error's attribute is only "collection
+  failure"; the missing module is at the end of the body). A Playwright test that passed only after a
   retry (`flaky`) is `passed: false`.
 - Duplicate test names are prefixed with their class or package.
 - A suite that cannot run (a Jest syntax error, a Go build failure, a Playwright
@@ -171,7 +206,30 @@ ct-adopt.py from-json  report.json --since 2026-01-05T10:00:00Z
   larger than the suite errors already recorded, Playwright top-level `errors`, and
   a JUnit `<error>` or `<failure>` directly under a `<testsuite>` or `errors` plus
   `failures` attributes that count more than the failing test cases in it.
+- A JUnit `<testsuites>` root whose `errors` plus `failures` count more than the
+  failures recorded in the report gets one failed observation too. A differing
+  `tests` count is not used: reporters disagree on whether skipped and todo tests
+  count.
 - `--case-id` and `--check-id` attach those ids to every assertion.
+
+**ct-adopt cannot see a test that is not in the report.** Some reporters leave
+out a test file that failed to load, and leave no count or attribute that shows
+it; the rest of the report then converts as if that file did not exist:
+
+- **jest-junit** by default writes nothing for a file that fails to load (a
+  syntax error, a missing module), and its totals do not count it. Set
+  `reportTestSuiteErrors: true` in its options (or
+  `JEST_JUNIT_REPORT_TEST_SUITE_ERRORS=true`): the file then appears as a suite
+  with an error, which is recorded as a failed observation. Better, use Jest's
+  own `--json --outputFile`, as the wrapper does: it lists the file and the
+  failure. jest-junit also leaves out `test.todo` tests.
+- **mocha-junit-reporter** leaves out pending tests unless `includePending` is
+  set, and writes no report at all when a spec file cannot load (the converter
+  then fails with "report not found").
+
+The wrapper also exits with the test command's own exit code, so a run in which
+a file failed to load still fails the flow; the converted assertions are just
+missing that file.
 
 Text from reports is untrusted. Control characters, ANSI codes and bidirectional
 overrides are removed, whitespace is collapsed, secrets are redacted with the same
@@ -179,7 +237,19 @@ overrides are removed, whitespace is collapsed, secrets are redacted with the sa
 reports over 20 MB or with more than 2000 tests are refused, and XML with a
 `DOCTYPE` or `ENTITY` declaration is rejected in any encoding (UTF-8, UTF-8 with a
 byte-order mark, UTF-16): the XML parser refuses the declaration before any entity
-could be expanded. The result must pass the runner's own
+could be expanded. Characters XML forbids (control characters other than tab and
+line breaks), raw or as `&#27;`-style references, are replaced by a space in a
+UTF-8, ASCII or 8-bit Latin JUnit report before it is read, together with the
+terminal colour code they start (`ESC[`, digits and semicolons, a letter): Node's
+JUnit reporter and jest-junit copy a coloured assertion message into the XML as
+is, and one such character would make the whole report unreadable. stderr then
+says how many were removed. Text from a test must never change the markup around
+it, or a failing test case could become comment or CDATA text and vanish: so each
+is replaced by a space rather than deleted (deleting could join `-` and `->` into
+`-->`), a colour code ends only at a letter (a code cut off before it cannot take
+the `]` of a `]]>`), and if the counts of `<`, `>`, `]]>`, `-->`, `<!--` or
+`<![CDATA[` would differ after cleaning, the report is refused. Declarations are refused
+after that exactly as before. The result must pass the runner's own
 `assertion_problem` check before it is written.
 
 ## Exit codes

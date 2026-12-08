@@ -172,9 +172,14 @@ class Project:
         return data
 
 
+def is_ready_verdict(verdict):
+    """READY, or READY with what it must say alongside ("READY (1 lower-priority flow failing: F2)")."""
+    return isinstance(verdict, str) and (verdict == 'READY' or verdict.startswith('READY ('))
+
+
 def blocking_reasons(report):
-    """Why the checker's verdict is not a clean READY, as the checker reported it."""
-    if report.get('verdict') == 'READY' and not report.get('errors'):
+    """Why the checker's verdict is not a READY, as the checker reported it."""
+    if is_ready_verdict(report.get('verdict')) and not report.get('errors'):
         return []
     reasons = ['verdict: ' + str(report.get('verdict'))]
     reasons += [str(e) for e in report.get('errors') or []]
@@ -245,7 +250,7 @@ def tool_check(project, args):
                                accept=(0, 1, 2))
     report.setdefault('blocking_reasons', blocking_reasons(report))
     report['exit_code'] = code
-    report['ready'] = report.get('verdict') == 'READY' and not report.get('errors') and code == 0
+    report['ready'] = is_ready_verdict(report.get('verdict')) and not report.get('errors') and code == 0
     return report
 
 
@@ -311,7 +316,7 @@ TOOLS = {
                  'Run the Clickthrough checker. Returns verdict, errors, warnings, blocking_reasons, coverage, per-flow status and '
                  'evidence_source, approvals (unapproved cases, plan state), reviews (open findings) and bug summaries. '
                  'Set require_ready to apply the release gate (exit_code 2 means valid data that is not READY). '
-                 'Only verdict READY with no errors counts as ready.',
+                 'Only verdict READY (alone or with a parenthesised note) with no errors counts as ready.',
                  schema({'require_ready': {'type': 'boolean', 'description': 'Apply the release gate.'}})),
     'ct_flow': (tool_flow, 'One flow and its last receipt',
                 "Read-only registry entry for one flow id, a summary of its last recorded receipt, and the checker's current view "

@@ -11,6 +11,7 @@ fast test_benchmark_workflow
 fast test_collect_run
 fast test_ct_applicable
 fast test_ct_approve
+fast test_ct_approve_list
 fast test_ct_cli
 fast test_ct_doctor
 fast test_ct_double
@@ -20,6 +21,7 @@ fast test_ct_guard
 fast test_ct_identity_submodule
 fast test_ct_intent
 fast test_ct_inventory
+fast test_ct_inventory_review
 fast test_ct_mcp_wording
 fast test_ct_new_run
 fast test_ct_pairs
@@ -27,9 +29,15 @@ fast test_ct_prune
 fast test_ct_quick
 fast test_ct_receipt_binding
 fast test_ct_run_quick_binding
+fast test_ct_signals
 fast test_ct_summary
+fast test_ct_target_contract
+fast test_ct_trace_rules
 fast test_ct_visual
 fast test_demo_docs
+fast test_doc_references
+fast test_exit_codes
+fast test_install_python
 fast test_pack_workflow
 fast test_plugin_manifest
 fast test_quickstart_recipes
@@ -45,6 +53,7 @@ slow test_ci_guard_template
 slow test_ci_template
 slow test_ct_adopt
 slow test_ct_affected
+slow test_ct_affected_gate
 slow test_ct_affected_receipts
 slow test_ct_benchmark
 slow test_ct_check
@@ -64,6 +73,7 @@ slow test_ct_repeat
 slow test_ct_review
 slow test_ct_review_gate
 slow test_ct_run_all
+slow test_ct_run_receipt
 slow test_ct_trace
 slow test_run_cohort
 slow test_score_run

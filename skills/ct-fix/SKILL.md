@@ -37,8 +37,11 @@ updated registry. Read `.clickthrough/guide.md` first.
    for real, and check the result, not the message (saved data, other user's
    view, email, audit row). Then run the other routes to the same goal and the
    flows that share the files you changed (`ct-affected.py --since-receipts`
-   lists them, comparing against what each flow last ran on; `CANNOT NARROW`
-   means run every flow). A test
+   lists them, comparing against what each flow last ran on: run these first;
+   the gate still requires every flow rerun on the changed product; `CANNOT NARROW` means run every flow). One command selects, runs and gates them:
+   `ct-affected.py --since-receipts --json | ct-parallel.py - --new-run --gate --update --target local --environment '<stack, data>' -- python3 '{test_file}'`
+   (on `CANNOT NARROW` it refuses: use `ct-parallel.py --needs-run` instead).
+   Its `change_check` is a change check, not a release verdict. A test
    that passes only sometimes is not a fix: `ct-repeat.py` (see `ct-parallel`).
 5. **Keep the test.** The flow test stays in `clickthrough-tests/` so the bug
    cannot come back silently. Add a unit test too if the project has the
@@ -50,7 +53,8 @@ updated registry. Read `.clickthrough/guide.md` first.
    their tests are the regression check, and `ct-check.py` reports a fixed bug
    without them. Then run
    `python3 .clickthrough/bin/ct-history.py bugs --fail-on unverified_fix,test_changed`
-   and report its verdict. `fix_verified` needs an executed failing receipt
+   and report its verdict: the bug's `gate_verdict` (`--json`) or the first line
+   of the text output, which outranks what the receipts alone read. `fix_verified` needs an executed failing receipt
    before the fix and an executed passing one after, on a changed product; an
    agent-reported pass never verifies. Exit 3 means a fixed bug is not
    verified or its regression test changed since the fix (`docs/history.md`). In `decisions.md`: what was wrong, what you

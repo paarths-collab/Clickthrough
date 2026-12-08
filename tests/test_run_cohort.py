@@ -114,12 +114,16 @@ class CohortTest(unittest.TestCase):
         self.assertIn('workspace', raw)
         self.assertNotIn('answer-key', raw)
         self.assertNotIn('experiment', raw)
+        # The workspace is a random temporary path, which can spell a short answer-key word by
+        # chance; the words are looked for in everything else a request carries.
+        requests = [json.loads(line) for line in raw.splitlines() if line.strip()]
+        said = json.dumps([{k: v for k, v in request.items() if k != 'workspace'} for request in requests])
         for key in ('sample-app-hard.md', 'change-sets.md'):
             text = (ROOT / 'experiment/answer-key' / key).read_text()
             for line in text.splitlines():
                 if line.startswith('| B') or line.startswith('| `'):
-                    self.assertNotIn(line.split('|')[3].strip()[:40], raw)
-        self.assertNotIn('B01', raw)
+                    self.assertNotIn(line.split('|')[3].strip()[:40], said)
+        self.assertNotIn('B01', said)
 
     def test_unscored_rows_share_the_commit_and_validate_once_scored(self):
         self.assertEqual(self.cohort()[0], 0)

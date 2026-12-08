@@ -17,6 +17,8 @@ from ct_core import digest, identity, review_record_hash  # noqa: E402
 BASE = test_ct_check.BASE
 REVIEW = os.path.join(ROOT, "scripts", "ct-review.py")
 NOTICE = "no current independent review on record"
+# A READY under --require-review says who reviewed, as the reviewer stated it.
+REVIEWED = "READY (reviewed by fixture harness / fixture model (self-reported))"
 
 
 def finding(fid="R1", severity="high", state="open", by=None, reason=None):
@@ -79,7 +81,7 @@ class ReviewGateTest(unittest.TestCase):
 
     def test_current_review_without_findings_satisfies_require_review(self):
         code, result = self.check_json(lambda r: write_review(r, review_id="evidence-ok"), ["--require-review"])
-        self.assertEqual((code, result["verdict"]), (0, "READY"), result)
+        self.assertEqual((code, result["verdict"]), (0, REVIEWED), result)
         self.assertEqual(result["reviews"]["status"], "current")
         self.assertEqual(result["reviews"]["current_evidence_reviews"], ["evidence-ok"])
         self.assertNotIn(NOTICE, result["reviews"]["notice"])
@@ -115,7 +117,7 @@ class ReviewGateTest(unittest.TestCase):
             write_review(root, [finding("R1", "critical", "accepted", by="product owner", reason="billing ships later"),
                                 finding("R2", "high", "resolved")], review_id="evidence-b")
         code, result = self.check_json(mutate, ["--require-review"])
-        self.assertEqual((code, result["verdict"]), (0, "READY"), result)
+        self.assertEqual((code, result["verdict"]), (0, REVIEWED), result)
         self.assertEqual(result["reviews"]["accepted"][0]["finding"], "evidence-b:R1")
         self.assertEqual(result["reviews"]["accepted"][0]["accepted_by"], "product owner")
         self.assertEqual(result["reviews"]["accepted"][0]["reason"], "billing ships later")
@@ -242,8 +244,123 @@ class ReviewGateTest(unittest.TestCase):
         self.assertEqual(open_code, 2, open_result)
         self.assertEqual(open_result["verdict"], f"CANNOT TELL (independent review findings open: {seen['review_id']}:R1)")
         self.assertEqual(open_result["reviews"]["status"], "current")
-        self.assertEqual((code, result["verdict"]), (0, "READY"), result)
+        self.assertEqual((code, result["verdict"]), (0, REVIEWED), result)
         self.assertEqual(result["reviews"]["accepted"][0]["accepted_by"], "release owner")
+
+
+class WalkedPassReviewTest(unittest.TestCase):
+    """An evidence review counts for an agent-reported pass only if its packet showed the captures."""
+    run_check = test_ct_check.CheckTest.run_check
+
+    @staticmethod
+    def walk(root):
+        """Turn F1's receipt into an agent walk resting on one screenshot. flows.yaml does not change."""
+        def change(r):
+            r["evidence_source"] = "agent_reported"
+            r["steps"] = [{"do": "open home"}]
+            for key in ("command", "exit_code", "test_file", "test_sha256"):
+                r.pop(key, None)
+            shot = root / ".clickthrough/runs/r1/walk/home.png"
+            shot.parent.mkdir(parents=True, exist_ok=True)
+            shot.write_bytes(b"\x89PNG\r\n\x1a\n" + b"home page" * 4)
+            r["artifacts"].append({"path": ".clickthrough/runs/r1/walk/home.png", "sha256": digest(shot)})
+        test_ct_check.edit_receipt(root, "F1", change)
+        return digest(root / ".clickthrough/runs/r1/walk/home.png")
+
+    def review(self, root, findings=(), examined=None, name="evidence"):
+        packet = root / ".clickthrough/runs/r1/review" / name
+        out = subprocess.run([sys.executable, REVIEW, "--project", str(root), "packet", "--kind", "evidence",
+                              "--run-id", "r1", "--out", str(packet)], capture_output=True, text=True)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        manifest = json.loads((packet / "manifest.json").read_text())
+        data = {"harness": "fixture harness", "model": "fixture model", "fresh_session": True,
+                "packet_sha256": manifest["packet_sha256"], "findings": list(findings)}
+        if examined is not None:
+            data["examined"] = examined
+        path = root / ".clickthrough/runs/r1/findings.json"
+        path.write_text(json.dumps(data))
+        out = subprocess.run([sys.executable, REVIEW, "--project", str(root), "record", "--packet", str(packet),
+                              "--findings", str(path)], capture_output=True, text=True)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        return packet, manifest
+
+    def gate(self, mutate, *flags):
+        code, out = self.run_check(BASE, mutate=mutate, extra_args=("--json", "--require-ready", *flags))
+        return code, json.loads(out)
+
+    def test_an_evidence_packet_copies_the_captures_of_walked_passes(self):
+        seen = {}
+
+        def mutate(root):
+            sha = self.walk(root)
+            packet, manifest = self.review(root, examined=[{"flow": "F1", "captures": [sha]}])
+            seen.update(sha=sha, manifest=manifest, copied=(packet / "artifacts/.clickthrough/runs/r1/walk/home.png").is_file(),
+                        text=(packet / "REVIEW.md").read_text())
+        code, result = self.gate(mutate, "--require-review", "--accept-agent-reported")
+        walked = seen["manifest"]["agent_reported_passes"]
+        self.assertEqual([(w["flow"], w["copied"]) for w in walked], [("F1", True)])
+        self.assertEqual([c["sha256"] for c in walked[0]["captures"]], [seen["sha"]])
+        self.assertTrue(seen["copied"], "the PNG is in the packet without --include-binaries")
+        self.assertIn("does each capture show what the assertion naming it says was observed", seen["text"])
+        self.assertEqual(code, 0, result)
+        self.assertEqual(result["reviews"]["agent_reported_seen"], ["F1"])
+        self.assertEqual(result["reviews"]["agent_reported_unseen"], [])
+        self.assertTrue(result["verdict"].startswith("READY (1 of 1 passes agent-reported"), result["verdict"])
+        self.assertTrue(result["verdict"].endswith("; reviewed by fixture harness / fixture model (self-reported))"),
+                        result["verdict"])
+
+    def test_a_review_with_no_findings_must_list_what_it_examined(self):
+        def mutate(root):
+            self.walk(root)
+            self.review(root)
+        code, result = self.gate(mutate, "--require-review", "--accept-agent-reported")
+        self.assertEqual(code, 2, result)
+        self.assertEqual(result["reviews"]["status"], "unexamined")
+        self.assertIn("does not list in `examined` the captures it opened of the agent-reported passes F1",
+                      result["verdict"])
+
+    def test_a_review_with_findings_must_still_list_the_captures_its_packet_held(self):
+        def mutate(root):
+            self.walk(root)
+            self.review(root, findings=[{"id": "R1", "target": "F1", "kind": "other", "statement": "naming",
+                                         "severity": "low"}])
+        code, result = self.gate(mutate, "--require-review", "--accept-agent-reported")
+        self.assertEqual(code, 2, result)
+        self.assertEqual(result["reviews"]["status"], "unexamined")
+
+    def test_a_sealed_record_with_a_malformed_examined_entry_is_invalid_not_a_crash(self):
+        def mutate(root):
+            sha = self.walk(root)
+            self.review(root, examined=[{"flow": "F1", "captures": [sha]}])
+            path = next((root / ".clickthrough/runs/r1/reviews").glob("*.json"))
+            record = json.loads(path.read_text())
+            record["examined"] = [{"flow": ["F1"], "captures": [sha]}]
+            record["agent_reported_passes"] = [{"flow": {"x": 1}, "copied": True, "captures": [sha]}]
+            record["record_sha256"] = review_record_hash(record)
+            path.write_text(json.dumps(record))
+        code, out = self.run_check(BASE, mutate=mutate, extra_args=("--json", "--require-ready", "--require-review",
+                                                                    "--accept-agent-reported"))
+        self.assertNotIn("Traceback", out)
+        result = json.loads(out)
+        self.assertNotEqual(result["verdict"].split(" ")[0], "READY")
+
+    def test_a_walk_the_reviewed_packet_did_not_show_is_unseen(self):
+        def mutate(root):
+            # The review is current (same product and flows.yaml) but was built before the walk's capture existed.
+            self.review(root, findings=[{"id": "R1", "target": "F1", "kind": "other", "statement": "naming",
+                                         "severity": "low"}])
+            self.walk(root)
+        code, result = self.gate(mutate, "--require-review", "--accept-agent-reported")
+        self.assertEqual(code, 2, result)
+        self.assertEqual(result["reviews"]["status"], "current")
+        self.assertEqual(result["reviews"]["agent_reported_unseen"], ["F1"])
+        self.assertEqual(result["verdict"], "CANNOT TELL (agent-reported passes whose captures no current evidence "
+                                            "review saw: F1; build a new evidence packet and review it)")
+        code, result = self.gate(mutate, "--accept-agent-reported")
+        self.assertEqual(code, 0, result)
+        self.assertEqual(result["verdict"], "READY (1 of 1 passes agent-reported, not executed by a test; accepted with "
+                                            "--accept-agent-reported; the current evidence review did not see the "
+                                            "captures of F1)")
 
 
 if __name__ == "__main__":

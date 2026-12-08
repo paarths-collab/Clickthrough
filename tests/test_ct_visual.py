@@ -205,11 +205,48 @@ class CompareTests(Project):
 
     def test_one_pixel_change_under_tolerance_is_same(self):
         self.approve(1, self.write("shots/base.png", encode(64, 48, page(64, 48))))
-        self.shot(1, page(64, 48, change=(5, 5, (250, 250, 250, 255))))
+        self.shot(1, page(64, 48, change=(5, 5, (253, 253, 253, 255))))
         code, report, _ = self.compare()
         self.assertEqual((code, report["steps"][0]["verdict"]), (0, "same"))
-        code, report, _ = self.compare("--tolerance", "2")
+        self.assertNotIn("loosened", report["steps"][0])
+        code, report, _ = self.compare("--tolerance", "1")
         self.assertEqual((code, report["steps"][0]["verdict"], report["steps"][0]["changed_pixels"]), (4, "changed", 1))
+
+    def test_default_tolerance_counts_a_small_colour_change(self):
+        # A button face changed by 5/255 per channel: identical captures of one page were bit-identical,
+        # so a default that hid this would hide a real change.
+        self.approve(1, self.write("shots/base.png", encode(64, 48, page(64, 48, block=(4, 4, 10, 6)))))
+        cur = [bytearray(r) for r in page(64, 48, block=(4, 4, 10, 6))]
+        for y in range(4, 10):
+            cur[y][4 * 4:14 * 4] = b"\x25\x45\x85\xff" * 10
+        self.shot(1, cur)
+        code, report, _ = self.compare()
+        step = report["steps"][0]
+        self.assertEqual((code, step["verdict"], step["changed_pixels"]), (4, "changed", 60))
+        self.assertEqual((step["tolerance"], step["max_changed_pixels"]), (2, 0))
+        self.assertEqual((report["tolerance"], report["default_tolerance"]), (2, 2))
+        self.assertIn("tolerance 2, at most 0 changed pixel(s)", report["assertions"][0]["expected"])
+
+    def test_a_pass_reached_only_with_loosened_settings_is_labelled(self):
+        self.approve(1, self.write("shots/base.png", encode(64, 48, page(64, 48, block=(4, 4, 10, 6)))))
+        self.shot(1, page(64, 48))   # the block is gone
+        for extra in (("--tolerance", "255"), ("--max-changed", "1")):
+            with self.subTest(extra=extra):
+                code, report, err = self.compare(*extra)
+                step, check = report["steps"][0], report["assertions"][0]
+                self.assertEqual((code, step["verdict"], step["loosened"]), (0, "same", True))
+                self.assertEqual(step["changed_pixels_at_defaults"], 60)
+                self.assertEqual(report["loosened_steps"], ["1"])
+                self.assertEqual(check["outcome"], "same_loosened")
+                self.assertTrue(check["observed"].startswith("SAME ONLY WITH LOOSENED SETTINGS"), check["observed"])
+                self.assertIn("only with loosened settings", err)
+        # Loosened settings on a step that is the same anyway: a plain "same".
+        self.shot(1, page(64, 48, block=(4, 4, 10, 6)))
+        code, report, err = self.compare("--tolerance", "255", "--max-changed", "1")
+        self.assertEqual((code, report["steps"][0]["verdict"]), (0, "same"))
+        self.assertNotIn("loosened", report["steps"][0])
+        self.assertNotIn("loosened_steps", report)
+        self.assertEqual(err, "")
 
     def test_one_changed_pixel_in_a_large_image_is_changed(self):
         # 1280x3000 has 3.84 million pixels: one changed pixel is a fraction that rounds to 0.0 at
@@ -225,6 +262,7 @@ class CompareTests(Project):
         # the threshold is still honoured on the exact counts
         code, report, _ = self.compare("--max-changed", str(1 / (width * height)))
         self.assertEqual((code, report["steps"][0]["verdict"]), (0, "same"))
+        self.assertEqual((report["steps"][0]["max_changed_pixels"], report["steps"][0]["loosened"]), (1, True))
 
     def test_files_over_the_size_limit_are_refused_before_reading(self):
         path = self.write("shots/big.png", encode(64, 48, page(64, 48)))
@@ -273,6 +311,30 @@ class CompareTests(Project):
         self.assertIn("64x48", step["reason"])
         self.assertIn("64x60", step["reason"])
 
+    def test_a_height_change_still_says_where_the_pages_first_differ(self):
+        # Something above the block grew by 12 rows: the page is taller and everything below moved down.
+        self.approve(1, self.write("shots/base.png", encode(64, 48, page(64, 48, block=(4, 30, 10, 6)))))
+        self.shot(1, page(64, 60, block=(4, 42, 10, 6)), height=60)
+        code, report, _ = self.compare()
+        step = report["steps"][0]
+        self.assertEqual((code, step["verdict"]), (4, "changed"))
+        self.assertIn("64x48", step["reason"])
+        self.assertIn("first differ at row 30", step["reason"])
+        overlap = step["overlap"]
+        self.assertEqual((overlap["width"], overlap["height"], overlap["first_changed_row"]), (64, 48, 30))
+        self.assertEqual(sorted((r["x"], r["y"], r["width"], r["height"]) for r in overlap["regions"]),
+                         [(4, 30, 10, 18)])
+        diff = visual.read_png(Path(self.root, step["diff"]).read_bytes())
+        self.assertEqual((diff.width, diff.height), (64, 48))
+        self.assertEqual(diff.rows[31][5 * 4:5 * 4 + 4], b"\xff\x00\x00\xff")
+        self.assertIn(step["diff"], report["assertions"][0]["observed"])
+        # Only added rows at the bottom: the shared area is the same, and the reason says so.
+        self.shot(1, page(64, 60, block=(4, 30, 10, 6)), height=60)
+        code, report, _ = self.compare()
+        step = report["steps"][0]
+        self.assertEqual((code, step["verdict"], step["overlap"]["changed_pixels"]), (4, "changed", 0))
+        self.assertIn("area both cover is the same", step["reason"])
+
     def test_no_baseline_is_never_a_pass(self):
         self.shot(1, page(64, 48))
         code, report, _ = self.compare()
@@ -318,11 +380,218 @@ class CompareTests(Project):
         code, report, _ = self.compare("--step", "7")
         self.assertEqual((code, report["steps"][0]["verdict"]), (4, "no baseline"))
 
+    def test_flow_ids_of_viewport_variants_are_accepted(self):
+        # A flow with `viewports` runs as JOURNEY@NAME, with screenshots in that folder.
+        rows = page(64, 48, block=(4, 4, 10, 6))
+        self.write(".clickthrough/runs/browser-1/long@phone/step-1.png", encode(64, 48, rows))
+        base = self.write("shots/base.png", encode(64, 48, rows))
+        code, out, err = run(["baseline", "approve", "--flow", "long@phone", "--step", "1", "--image", base,
+                              "--by", "product owner", "--viewport", "390x844"], self.root)
+        self.assertEqual(code, 0, err)
+        self.assertTrue(Path(self.root, ".clickthrough/baselines/long@phone/1-390x844.png").is_file())
+        code, out, err = run(["compare", "--flow", "long@phone", "--run", "browser-1", "--viewport", "390x844"], self.root)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out)["steps"][0]["verdict"], "same")
+        # The id still cannot name another folder.
+        for flow in ("long@../x", "../x@phone", "long@ph/one", "long@", "@phone", "a@b@c", "long@ph\\one", "long@.."):
+            for args in (["compare", "--flow", flow, "--run", "browser-1"],
+                         ["baseline", "approve", "--flow", flow, "--step", "1", "--image", base, "--by", "x"]):
+                with self.subTest(flow=flow, command=args[0]):
+                    code, _, err = run(args, self.root)
+                    self.assertEqual(code, 1, err)
+                    self.assertIn("JOURNEY@VIEWPORT", err)
+
     def test_invalid_input_exit_one(self):
         self.assertEqual(run(["compare", "--flow", "checkout", "--run", "missing"], self.root)[0], 1)
         self.assertEqual(run(["compare", "--flow", "../x", "--run", "browser-1"], self.root)[0], 1)
         self.assertEqual(run(["compare", "--flow", "checkout", "--run", "browser-1", "--viewport", "big"],
                              self.root)[0], 1)
+
+
+class LoosenedAndUnwritableTests(Project):
+    def recorded(self, *extra):
+        target = Path(self.root, "assertions.json")
+        code, report, err = self.compare(*extra, env={"CT_ASSERTIONS_FILE": str(target)})
+        return code, report, err, json.loads(target.read_text())
+
+    def test_a_loosened_pass_is_flagged_in_the_recorded_assertion(self):
+        # The readiness gate reads recorded assertions, not stderr: the label must be in the record.
+        self.approve(1, self.write("shots/base.png", encode(64, 48, page(64, 48, block=(4, 4, 10, 6)))))
+        self.shot(1, page(64, 48))
+        code, report, _, recorded = self.recorded("--tolerance", "255")
+        self.assertEqual(code, 0)
+        self.assertEqual((recorded[0]["passed"], recorded[0]["flag"]), (True, "loosened settings"))
+        self.assertEqual(recorded[0]["loosened_by"], ["--tolerance"])
+        sys.path.insert(0, os.path.join(ROOT, "scripts"))
+        import ct_core
+        self.assertIsNone(ct_core.assertion_problem(recorded))
+        # Not loosened: no flag at all.
+        self.shot(1, page(64, 48, block=(4, 4, 10, 6)))
+        Path(self.root, "assertions.json").unlink()
+        _, _, _, recorded = self.recorded("--tolerance", "255")
+        self.assertNotIn("flag", recorded[0])
+
+    def test_a_pass_only_because_max_ignored_was_raised_is_loosened(self):
+        self.approve(1, self.write("shots/base.png", encode(64, 48, page(64, 48))),
+                     "--ignore", "0,0,64,48 everything", "--max-ignored", "1")
+        self.shot(1, [bytes(64 * 4)] * 48)   # a completely different page
+        code, report, _ = self.compare()
+        self.assertEqual((code, report["steps"][0]["verdict"]), (4, "cannot compare"))
+        code, report, err, recorded = self.recorded("--max-ignored", "1")
+        step = report["steps"][0]
+        self.assertEqual((code, step["verdict"], step["loosened"], step["compared_pixels"]), (0, "same", True, 0))
+        self.assertEqual(step["loosened_by"], ["--max-ignored"])
+        self.assertEqual(recorded[0]["flag"], "loosened settings")
+        self.assertTrue(recorded[0]["observed"].startswith("SAME ONLY WITH LOOSENED SETTINGS"), recorded[0]["observed"])
+        self.assertIn("--max-ignored", err)
+
+    def test_a_size_change_is_located_at_the_default_tolerance_even_when_loosened(self):
+        self.approve(1, self.write("shots/base.png", encode(64, 48, page(64, 48, block=(4, 4, 10, 6)))))
+        cur = [bytearray(r) for r in page(64, 60, block=(4, 4, 10, 6))]
+        for y in range(4, 10):
+            cur[y][4 * 4:14 * 4] = b"\x2a\x4a\x8a\xff" * 10   # recoloured by 10/255
+        self.shot(1, cur, height=60)
+        for extra in ((), ("--tolerance", "16"), ("--tolerance", "255")):
+            with self.subTest(extra=extra):
+                code, report, _ = self.compare(*extra)
+                step = report["steps"][0]
+                self.assertEqual((code, step["verdict"]), (4, "changed"))
+                self.assertIn("first differ at row 4", step["reason"])
+                self.assertTrue(Path(self.root, step["diff"]).is_file())
+
+    def test_a_size_change_whose_shared_area_is_all_ignored_says_so(self):
+        self.approve(1, self.write("shots/base.png", encode(64, 48, page(64, 48))),
+                     "--ignore", "0,0,64,48 everything", "--max-ignored", "1")
+        self.shot(1, page(64, 60), height=60)
+        code, report, _ = self.compare("--max-ignored", "1")
+        step = report["steps"][0]
+        self.assertEqual((code, step["verdict"]), (4, "changed"))
+        self.assertNotIn("is the same", step["reason"])
+        self.assertIn("nothing in the 64x48 area both cover was compared", step["reason"])
+
+    @unittest.skipIf(hasattr(os, "geteuid") and os.geteuid() == 0, "root can write anywhere")
+    def test_an_unwritable_run_folder_still_records_the_failure(self):
+        self.approve(1, self.write("shots/base.png", encode(64, 48, page(64, 48))))
+        self.approve(2, self.write("shots/base2.png", encode(64, 48, page(64, 48))))
+        self.shot(1, [bytes(64 * 4)] * 60, height=60)   # size changed
+        self.shot(2, [bytes(64 * 4)] * 48)              # same size, changed
+        run_folder = Path(self.root, ".clickthrough/runs/browser-1")
+        run_folder.chmod(0o555)
+        try:
+            code, report, err, recorded = self.recorded()
+        finally:
+            run_folder.chmod(0o755)   # before tearDown removes the folder
+        self.assertEqual(code, 4, err)
+        self.assertNotIn("Traceback", err)
+        self.assertEqual([r["passed"] for r in recorded], [False, False])
+        for step in report["steps"]:
+            self.assertEqual(step["verdict"], "changed")
+            self.assertNotIn("diff", step)
+            self.assertIn("diff not written", step["diff_error"])
+        self.assertIn("diff not written", recorded[0]["observed"])
+
+    def test_a_stricter_tolerance_with_max_changed_is_not_called_loosened(self):
+        # A difference of 1/255 is "same" at the defaults (tolerance 2). --tolerance 0 counts it, and
+        # --max-changed then accepts it: the step is "same" at the defaults too, so it is not loosened.
+        self.approve(1, self.write("shots/base.png", encode(64, 48, page(64, 48, block=(4, 4, 10, 6)))))
+        cur = [bytearray(r) for r in page(64, 48, block=(4, 4, 10, 6))]
+        for y in range(4, 10):
+            cur[y][4 * 4:14 * 4] = b"\x21\x40\x80\xff" * 10
+        self.shot(1, cur)
+        code, report, err, recorded = self.recorded("--tolerance", "0", "--max-changed", "0.5")
+        step = report["steps"][0]
+        self.assertEqual((code, step["verdict"], step["changed_pixels"]), (0, "same", 60))
+        self.assertNotIn("loosened", step)
+        self.assertNotIn("changed_pixels_at_defaults", step)
+        self.assertNotIn("flag", recorded[0])
+        self.assertNotIn("with the defaults", recorded[0]["observed"])
+        self.assertNotIn("loosened", err)
+        # A difference the defaults do count is still loosened, with the count at the defaults.
+        for y in range(4, 10):
+            cur[y][4 * 4:14 * 4] = b"\x24\x40\x80\xff" * 10
+        self.shot(1, cur)
+        Path(self.root, "assertions.json").unlink()
+        code, report, _, recorded = self.recorded("--tolerance", "1", "--max-changed", "0.5")
+        step = report["steps"][0]
+        self.assertEqual((code, step["loosened_by"], step["changed_pixels_at_defaults"]), (0, ["--max-changed"], 60))
+        self.assertEqual(recorded[0]["flag"], "loosened settings")
+
+    def test_a_screenshot_supplied_by_image_is_flagged_in_the_record(self):
+        rows = page(64, 48, block=(4, 4, 10, 6))
+        self.approve(1, self.write("shots/base.png", encode(64, 48, rows)))
+        self.shot(1, [bytes(64 * 4)] * 48)   # the run's own screenshot: a different page
+        elsewhere = self.write("other/a.png", encode(64, 48, rows))
+        code, report, err, recorded = self.recorded("--image", "1=" + elsewhere)
+        step = report["steps"][0]
+        self.assertEqual((code, step["verdict"], step["image_supplied"]), (0, "same", True))
+        self.assertEqual(recorded[0]["passed"], True)
+        self.assertEqual(recorded[0]["flag"], "screenshot supplied by --image")
+        self.assertEqual(recorded[0]["image_supplied"], "other/a.png")
+        self.assertEqual(recorded[0]["outcome"], "same")
+        self.assertIn("other/a.png", recorded[0]["observed"])
+        self.assertIn("instead of the run's own", recorded[0]["observed"])
+        self.assertIn("--image", err)
+        # A failing step records the supplied image too, without a flag (it does not pass).
+        Path(self.root, "assertions.json").unlink()
+        self.write("other/b.png", encode(64, 48, [bytes(64 * 4)] * 48))
+        code, _, _, recorded = self.recorded("--image", "1=" + str(Path(self.root, "other/b.png")))
+        self.assertEqual((code, recorded[0]["passed"], recorded[0]["image_supplied"]), (4, False, "other/b.png"))
+        self.assertNotIn("flag", recorded[0])
+        # The run's own screenshot: no flag, no image_supplied.
+        Path(self.root, "assertions.json").unlink()
+        self.shot(1, rows)
+        code, _, _, recorded = self.recorded()
+        self.assertEqual(code, 0)
+        self.assertNotIn("flag", recorded[0])
+        self.assertNotIn("image_supplied", recorded[0])
+
+    def test_a_loosened_pass_on_a_supplied_image_keeps_the_loosened_flag(self):
+        self.approve(1, self.write("shots/base.png", encode(64, 48, page(64, 48, block=(4, 4, 10, 6)))))
+        elsewhere = self.write("other/a.png", encode(64, 48, page(64, 48)))
+        code, _, _, recorded = self.recorded("--image", "1=" + elsewhere, "--tolerance", "255")
+        self.assertEqual((code, recorded[0]["flag"], recorded[0]["image_supplied"]),
+                         (0, "loosened settings", "other/a.png"))
+
+    def test_a_baseline_cannot_be_supplied_as_the_screenshot(self):
+        self.approve(1, self.write("shots/base.png", encode(64, 48, page(64, 48, block=(4, 4, 10, 6)))))
+        self.shot(1, [bytes(64 * 4)] * 48)
+        baseline = ".clickthrough/baselines/checkout/1-1280x800.png"
+        self.assertTrue(Path(self.root, baseline).is_file())
+        for path in (str(Path(self.root, baseline)), str(Path(self.root, ".clickthrough/baselines/../baselines",
+                                                              "checkout/1-1280x800.png"))):
+            with self.subTest(path=path):
+                Path(self.root, "assertions.json").unlink(missing_ok=True)
+                code, report, err, recorded = self.recorded("--image", "1=" + path)
+                self.assertEqual((code, report), (1, None), err)
+                self.assertIn("baseline", json.loads(err)["error"])
+                self.assertEqual((recorded[0]["passed"], recorded[0]["outcome"]), (False, "invalid_input"))
+
+    @unittest.skipIf(hasattr(os, "geteuid") and os.geteuid() == 0, "root can write anywhere")
+    def test_an_assertions_file_that_cannot_be_written_never_exits_zero(self):
+        self.approve(1, self.write("shots/base.png", encode(64, 48, page(64, 48))))
+        self.shot(1, page(64, 48))   # "same": exit 0 if the write failure were ignored
+        locked = Path(self.root, "locked")
+        locked.mkdir()
+        locked.chmod(0o555)
+        try:
+            for target in (Path(self.root, "missing", "a.json"), locked / "a.json"):
+                with self.subTest(target=target.parent.name):
+                    code, out, err = run(["compare", "--flow", "checkout", "--run", "browser-1"], self.root,
+                                         {"CT_ASSERTIONS_FILE": str(target)})
+                    self.assertEqual(code, 1, err)
+                    self.assertNotIn("Traceback", err)
+                    self.assertEqual(json.loads(out)["steps"][0]["verdict"], "same")   # the verdict is not lost
+                    message = json.loads(err.strip().splitlines()[-1])["error"]
+                    self.assertIn("cannot write CT_ASSERTIONS_FILE", message)
+                    self.assertIn("not recorded", message)
+                    # Invalid input with the same file: still a clear error, no traceback.
+                    code, out, err = run(["compare", "--flow", "checkout", "--run", "missing"], self.root,
+                                         {"CT_ASSERTIONS_FILE": str(target)})
+                    self.assertEqual(code, 1, err)
+                    self.assertNotIn("Traceback", err)
+                    self.assertIn("cannot write CT_ASSERTIONS_FILE", json.loads(err)["error"])
+        finally:
+            locked.chmod(0o755)
 
 
 class IgnoreTests(Project):

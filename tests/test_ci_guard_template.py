@@ -17,6 +17,9 @@ from pathlib import Path
 import yaml
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / 'tests'))
+import runner_commands  # noqa: E402
+
 TEMPLATE = ROOT / 'templates' / 'ci-github.yml'
 GUARD = ROOT / 'scripts' / 'ct-guard.py'
 GIT_ENV = dict(os.environ, GIT_AUTHOR_NAME='Test Fixture', GIT_AUTHOR_EMAIL='fixture@example.com',
@@ -125,20 +128,41 @@ class ExecutionTests(unittest.TestCase):
         self.assertNotIn('::warning', log)
         self.assertIn('Protected paths match the base revision.', summary)
 
-    def test_hostile_file_names_never_start_a_log_line_with_a_workflow_command(self):
-        # The runner trims leading whitespace before it looks for "::", so the indentation is
-        # not what keeps these out; every guard line starts with fixed text or a status letter.
+    def test_names_from_the_pull_request_never_become_workflow_commands(self):
+        # On a real runner "##[warning]" anywhere in a line, and "::warning::" after spaces or a
+        # tab, are commands. The guard's output is printed with commands stopped, and broken up.
         self.install_guard_and_commit_base()
-        self.write('clickthrough-tests/::error title=forged::committed.py', 'x\n')
+        self.write('clickthrough-tests/##[warning]forged-w', 'x\n')
+        self.write('clickthrough-tests/::error title=forged::committed', 'x\n')
         self.commit()
-        self.write('clickthrough-tests/::error title=forged::untracked.py', 'x\n')
-        code, log, summary = self.run_job('warn')
+        self.write('clickthrough-tests/##[error]forged-e', 'x\n')       # untracked
+        # Extra protected paths are printed at the start of a line, after two spaces.
+        self.write('    ::warning::forged-indented', 'x\n')
+        self.write('\t::warning::forged-tab', 'x\n')
+        extra = '    ::warning::forged-indented\n\t::warning::forged-tab\n'
+        code, log, summary = self.run_job('warn', extra_paths=extra)
         self.assertEqual(code, 0, log)
-        self.assertIn('forged', log)                                  # the names were printed
-        commands = [line.lstrip() for line in log.splitlines() if line.lstrip().startswith('::')]
-        self.assertEqual(commands, ['::warning title=Protected tests or policy changed::Independent review is '
-                                    'required. The job summary lists the changed paths.'])
-        self.assertFalse([line for line in summary.splitlines() if line.lstrip().startswith('::')])
+        commands = runner_commands.processed(log)
+        self.assertEqual([name for name, _ in commands], ['stop-commands', 'resume', 'warning'], log)
+        self.assertRegex(commands[0][1], r'^ct-[0-9a-f]{32}$')
+        self.assertEqual(commands[2][1], 'Independent review is required. The job summary lists the changed paths.')
+        for shown in ('#\\#[warning]forged-w', '#\\#[error]forged-e', '\\::warning::forged-indented',
+                      '\\::warning::forged-tab', 'clickthrough-tests/::error title=forged::committed'):
+            self.assertIn(shown, log)                     # still readable
+        # The job summary is Markdown, never read for commands: the names stay as they are, in a code block.
+        self.assertIn('    A\tclickthrough-tests/##[warning]forged-w', summary)
+
+    def test_the_stop_token_is_new_for_each_run(self):
+        self.install_guard_and_commit_base()
+        tokens = {runner_commands.processed(self.run_job()[1])[0][1] for _ in range(2)}
+        self.assertEqual(len(tokens), 2)
+
+    def test_a_name_holding_the_resume_line_does_not_resume_commands(self):
+        # Whatever the token, a printed line cannot be "::TOKEN::" or carry "##[TOKEN]".
+        token = 'ct-' + '0' * 32
+        names = ['::%s::\n' % token, '  ::%s::\n' % token, 'A\tx/##[%s]\n' % token, '##[%s]\n' % token]
+        log = '::stop-commands::%s\n%s::warning::after\n' % (token, runner_commands.neutralise(guard_step()['run'], names))
+        self.assertEqual(runner_commands.processed(log), [('stop-commands', token)], log)
 
     def test_edited_approvals_warn_and_name_the_file(self):
         self.install_guard_and_commit_base()
@@ -149,6 +173,31 @@ class ExecutionTests(unittest.TestCase):
         self.assertIn('::warning title=Protected tests or policy changed::', log)
         self.assertIn('## Independent review required', summary)
         self.assertIn('.clickthrough/approvals.yaml', summary)
+
+    def test_ledger_may_grow_but_a_rewrite_or_deletion_fails_in_fail_mode(self):
+        ledger = '.clickthrough/history.jsonl'
+        self.write(ledger, '{"key": "a", "status": "fail"}\n')
+        self.write('.clickthrough/bugs.yaml', 'bugs: []\n')
+        self.install_guard_and_commit_base()
+        self.write(ledger, '{"key": "a", "status": "fail"}\n{"key": "b", "status": "pass"}\n')
+        self.commit('snapshot')
+        code, log, summary = self.run_job('fail')
+        self.assertEqual(code, 0, log)
+        self.assertIn('Protected paths match the base revision.', summary)
+        for change in ('rewrite', 'delete', 'bugs'):
+            with self.subTest(change):
+                if change == 'rewrite':
+                    self.write(ledger, '{"key": "b", "status": "pass"}\n')
+                elif change == 'delete':
+                    (self.root / ledger).unlink()
+                else:
+                    self.write('.clickthrough/bugs.yaml', 'bugs: [{id: B001, status: fixed}]\n')
+                self.commit(change)
+                code, log, summary = self.run_job('fail')
+                self.assertNotEqual(code, 0, log)
+                self.assertIn('## Independent review required', summary)
+                self.assertIn('.clickthrough/bugs.yaml' if change == 'bugs' else ledger, summary)
+                self.git('reset', '-q', '--hard', 'HEAD~1')
 
     def test_edited_approvals_fail_in_fail_mode_and_in_any_unknown_mode(self):
         self.install_guard_and_commit_base()
@@ -228,17 +277,26 @@ class ExecutionTests(unittest.TestCase):
         self.assertNotIn('match the base revision', summary)
 
     def test_extra_paths_are_protected_and_a_typo_is_not_verified(self):
+        self.write('docs/requirements/home.md', 'approved requirement\n')
+        self.install_guard_and_commit_base()
+        self.write('docs/requirements/home.md', 'rewritten requirement\n')
+        self.commit()
+        self.assertEqual(self.run_job('fail')[0], 0)     # not in the default set
+        code, log, summary = self.run_job('fail', extra_paths='docs/requirements\n')
+        self.assertNotEqual(code, 0, log)
+        self.assertIn('docs/requirements/home.md', summary)
+        code, log, _ = self.run_job('warn', extra_paths='docs/requirement\n')
+        self.assertNotEqual(code, 0, log)
+        self.assertIn('::error title=Protected paths not verified::', log)
+
+    def test_baselines_are_protected_by_default(self):
         self.write('.clickthrough/baselines/F1/home.png', 'approved image\n')
         self.install_guard_and_commit_base()
         self.write('.clickthrough/baselines/F1/home.png', 'swapped image\n')
         self.commit()
-        self.assertEqual(self.run_job('fail')[0], 0)     # not in the default set
-        code, log, summary = self.run_job('fail', extra_paths='.clickthrough/baselines\n')
+        code, log, summary = self.run_job('fail')
         self.assertNotEqual(code, 0, log)
         self.assertIn('.clickthrough/baselines/F1/home.png', summary)
-        code, log, _ = self.run_job('warn', extra_paths='.clickthrough/baseline\n')
-        self.assertNotEqual(code, 0, log)
-        self.assertIn('::error title=Protected paths not verified::', log)
 
     def test_hostile_file_name_cannot_forge_an_annotation_or_leave_the_code_block(self):
         self.install_guard_and_commit_base()

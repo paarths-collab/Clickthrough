@@ -62,7 +62,7 @@ Every probe has:
 
 | Kind | What it does | Assertions |
 |---|---|---|
-| `http` | `GET` a `path` on the local target's own base URL (the target's `url`, else `run.base_url`) | `status` (default: any 2xx), `body_contains`, `body_excludes`, `json` (JSON pointer to expected value) |
+| `http` | `GET` a `path` on the local target's own base URL (the target's `url`, else `run.base_url` for the target named `local`) | `status` (default: any 2xx), `body_contains`, `body_excludes`, `json` (JSON pointer to expected value) |
 | `command` | runs an argument array from the project root | `exit_code` (default 0), `stdout_contains`, `stdout_excludes` |
 | `file` | looks at a file, or every file under a folder, inside the project | `exists` (default true), `contains` |
 
@@ -131,8 +131,10 @@ unsafe probe refuses the whole run: no before-check, no test, no receipt.
 would refuse is an error there too.
 
 - **Local only, decided from the target, not its name.** A target is on this
-  machine when its `url` (else `run.base_url`) is an http(s) URL on
-  `localhost`, `127.0.0.1` or `::1`. A target with no http(s) URL at all (a CLI
+  machine when its `url` (else `run.base_url`, for the target named `local`
+  only, as the runner reads it) is an http(s) URL on `localhost`, `127.0.0.1`
+  or `::1`. A URL with a backslash or a control character is not on this
+  machine: browsers read it as another host than this check would. A target with no http(s) URL at all (a CLI
   or a job run in the project) counts as local for `file` and `command` probes;
   `http` probes then have nothing to reach and are skipped. On a target that is
   not on this machine every probe is validated, not run, and recorded as

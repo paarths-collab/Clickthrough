@@ -26,7 +26,10 @@ python3 .clickthrough/bin/ct-parallel.py --run-id RUN_ID --target local \
   rather than running everything. `--affected-since REF` (below) does both
   steps in one command.
 - After `--` comes the test command. `{flow_id}` and `{test_file}` are replaced
-  for each flow; at least one of them must appear. Arguments are passed without
+  for each flow; at least one of them must appear. Only `{test_file}` binds the
+  run to the flow's test: a pass from a command that names only `{flow_id}`
+  (a dispatcher script) is recorded but does not count toward READY, because
+  the receipt cannot show which test ran (see `--suite-command` in runner.md). Arguments are passed without
   a shell, as with `ct.py run`. The values come from flows.yaml as read just
   before that flow starts, not when ct-parallel started, and ct-parallel passes
   that flow's definition digest to `ct.py run --expect-flow-sha256`: if the flow
@@ -53,6 +56,17 @@ python3 .clickthrough/bin/ct-parallel.py --run-id RUN_ID --target local \
 - `--update` is passed to every `ct.py run`. Each run writes only its own flow's
   `status`, `last_run` and `finding`, under the registry lock, so results of
   flows finishing at the same moment all survive.
+- `--suite-command` is passed to every `ct.py run`. Give it when one command
+  runs each flow's test without naming its `test_file` (for example
+  `-- npm test -- --grep '{flow_id}'`). Without it such a pass is recorded but
+  never counts toward READY, because nothing shows the flow's own test ran;
+  with it the receipt records `suite_command: true` and the gate counts the
+  pass while stating in the READY verdict that it rests on a suite command
+  (see [runner.md](runner.md)). A command that does name each test file does
+  not need it.
+- `--deployed-revision REV` is passed to every `ct.py run`: what a staging or
+  production `--target` runs, as you state it. The receipt records it and the
+  gate repeats it as stated, not verified. A local run refuses it.
 - `--run-id` must be an existing run (`new-run.sh` / `ct-new-run.py`), or give
   `--new-run` to create one (`ct-new-run.py --mode recheck`); exactly one of the
   two. All flows record under it; each gets its own attempt folder and receipt.
@@ -83,8 +97,11 @@ python3 .clickthrough/bin/ct-parallel.py --affected-since main --new-run --gate 
   and `change_check: {selected, passed, failed, no_result, not_reverified,
   statement}`. The statement reads like "The 3 selected flow(s) passed, and 9
   flow(s) were not re-verified by this batch." It says READY only when the gate
-  does. After a change-focused run the gate is usually `CANNOT TELL`: the
-  unselected flows' receipts were recorded before the change.
+  does. After a change to the product, a run of only the selected flows leaves
+  the gate at `CANNOT TELL (fix the errors above first)`: each flow not rerun
+  has a receipt recorded on the earlier product, which is an error ("stale")
+  until that flow is rerun too. The gate requires every flow rerun on the
+  changed product; `--needs-run` reruns the rest.
 - `--gate` does not change the exit code. Add `--require-ready` to exit at least
   2 when the gate verdict is not READY.
 

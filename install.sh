@@ -256,11 +256,39 @@ for line in '.clickthrough/runs/' '.clickthrough/proof/' '.clickthrough/complain
   fi
 done
 
+# The runner needs Python 3.11 or newer, and every command we print (and the guide and
+# skills write) starts with python3. Check that python3; when it is too old, find a newer
+# one on PATH to name in the next step. Never fails the install and never installs Python.
+python_ok() { # $1 = interpreter name; prints "version path", succeeds when it is 3.11 or newer
+  "$1" -c 'import sys; v = sys.version_info; print("%d.%d.%d %s" % (v[0], v[1], v[2], sys.executable)); sys.exit(0 if v >= (3, 11) else 1)' 2>/dev/null
+}
+py=python3
+if ! found=$(python_ok python3); then
+  py=""
+  for candidate in python3.15 python3.14 python3.13 python3.12 python3.11; do
+    if command -v "$candidate" >/dev/null 2>&1 && python_ok "$candidate" >/dev/null; then
+      py="$candidate"
+      break
+    fi
+  done
+  echo "python   -> WARNING: python3 here is Python ${found:-of unknown version}; Clickthrough needs Python 3.11 or newer." >&2
+  if [ -n "$py" ]; then
+    echo "            Found $py on PATH: use it wherever the guide and skills write python3" >&2
+    echo "            (or put it first on PATH as python3). Next step: $py .clickthrough/bin/ct.py doctor" >&2
+    echo "            It needs PyYAML in that Python too: $py -m pip install 'PyYAML>=6,<7'" >&2
+  else
+    echo "            Found no Python 3.11 or newer on PATH (looked for python3.11 to python3.15)." >&2
+    echo "            Install one (python.org, \`brew install python@3.13\` or \`uv python install 3.13\`)," >&2
+    echo "            then run the next step with it, for example: python3.13 .clickthrough/bin/ct.py doctor" >&2
+    py=python3
+  fi
+fi
+
 cat <<EOF
 
 Installed. Next:
-  1. Check the runner can start (needs Python and PyYAML):
-       python3 .clickthrough/bin/ct.py doctor
+  1. Check the runner can start (needs Python 3.11+ and PyYAML):
+       $py .clickthrough/bin/ct.py doctor
      It exits 0 on a fresh install and names the next step in next_action.
   2. Review the installed files. If you choose to publish them:
        git add$touched

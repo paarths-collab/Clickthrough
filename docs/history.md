@@ -90,7 +90,7 @@ For each bug in `bugs.yaml` that names flows (`flows`) and has a `fixed_in`,
 and for each of its flows, the tool looks for a failing receipt before the fix
 and a passing one after, on a different product fingerprint.
 
-Only fields that exist in `templates/bugs.yaml` are used: `id`, `status`,
+Only fields that exist in the bug register (`.clickthrough/bugs.yaml`) are used: `id`, `status`,
 `flows`, `fixed_in`. The schema has no field naming a regression test; the
 flow is the test, so `flows` is what is read (the test file itself comes from
 the flow's `test_file` in `flows.yaml`, see "Regression test"). `fixed_in` is
@@ -143,23 +143,42 @@ Text output prints it under each flow, for example `regression test changed
 since the fix: review the diff`. Precedence is `missing`, then `unknown`, then
 `moved`, then `changed` or `unchanged`. A fact known only from the ledger has
 a hash but no file path, so `moved` cannot be detected for it; the hash is
-still compared. The ledger format is unchanged. A `flows.yaml` that cannot be
-parsed makes `bugs` exit 1.
+still compared. Snapshot also records, outside the fields compared with the
+receipt, whether a failing receipt only recorded steps that could not run
+(`not_checked`) and the hash of the shared test helpers (`test_support_sha256`),
+so both survive pruning. A `flows.yaml` that cannot be parsed makes `bugs`
+exit 1.
 
 ### Gating on fixes
 
 `--fail-on` for `bugs` (exit 3, named per condition in text output and in
-`fail_on_conditions` in JSON; `fail_on.present` lists the bug ids):
+`fail_on_conditions` in JSON; `fail_on.present` lists the ids):
 
-- `regressed`: a bug whose verdict is `regressed`.
+- `regressed`: a bug the readiness gate reports as come back. It uses the
+  gate's own functions (`came_back` in ct-history.py), so the two cannot
+  disagree: the history is the live receipts plus the ledger, and a ledger
+  record of a failure stays when its receipt is spoiled or deleted. A bug that
+  came back and then passed on the current product, which is not the product
+  that failed, is fixed again and no longer listed. A failing receipt a person
+  excused under `flaky` in approvals.yaml is not counted.
 - `unverified_fix`: a bug with `status: fixed` whose verdict is not
   `fix_verified`, or which is listed as not assessed (no `flows` or no
   `fixed_in`).
-- `test_changed`: a bug with `status: fixed` for which any flow's regression
-  test is `changed`, `missing` or `moved`. `unknown` does not trip it; an
-  agent-reported fix is caught by `unverified_fix` instead.
+- `test_changed`: a changed test the readiness gate blocks
+  (`regression_changes`, the gate's own function; see docs/approved-rules.md):
+  a bug with `status: fixed` whose flow's test differs from any executed run of
+  it on record, and is not approved with `ct-approve.py test`, or whose
+  regression test is `missing`. A flow with a failure on record and a changed
+  unapproved test is listed by flow id when no fixed bug names it. A change a
+  person approved is not listed.
 
-Bugs whose `status` is not `fixed` are ignored by the last two.
+The per-flow `regression_test` above still compares with the proving pass
+only; the text output prints the gate's finding instead where the two would
+disagree. Each bug also has `gate_verdict`: `came_back`, `test_changed` or
+`clear`, what the readiness gate concludes for it, which outranks `verdict`
+(the receipts alone). Where the gate has a finding, the text output's first
+line for the bug says it, followed by "the receipts alone read: ...".
+Bugs whose `status` is not `fixed` are ignored by `unverified_fix`.
 
 ## The ledger
 

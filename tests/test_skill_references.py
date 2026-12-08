@@ -103,7 +103,37 @@ def problems(text, label, installed=None, subcommands=None):
         names = choices(script)
         if names and word not in names:
             found.append("%s: %s has no subcommand %r (it has %s)" % (label, script, word, ", ".join(sorted(names))))
+    # `ct-x.py ... --flag` inside code: the flag must be in that tool's --help (its subcommand's, if it names one).
+    for script, sub, flag in flags_in_code(code):
+        if not (SCRIPTS / script).is_file():
+            continue
+        known = ct_py_subcommands() if script == "ct.py" else choices(script)
+        args = (sub,) if sub and sub in known else ()
+        if not re.search(r"(?<![\w-])%s(?![\w-])" % re.escape(flag), help_text(script) + help_text(script, *args)):
+            found.append("%s: %s%s has no option %s" % (label, script, " " + args[0] if args else "", flag))
     return found
+
+
+COMMAND_TOOL = re.compile(r"(?<![\w-])(ct[-_][\w-]*\.py|ct\.py)(?![\w-])")
+FLAG = re.compile(r"(?<![\w-])(--[a-z][\w-]*)")
+
+
+def flags_in_code(code):
+    """(script, first word after it, flag) for every option written after a pack tool in a command.
+
+    A command ends at a newline (a trailing backslash continues it), a pipe, `;`, `&&` or a bare
+    ` -- ` (what follows is the command the tool runs, not its options)."""
+    out = []
+    code = code.replace("\\\n", " ")
+    for command in re.split(r"\n|\|\|?|;|&&|\s--(?:\s|$)", code):
+        matches = list(COMMAND_TOOL.finditer(command))
+        for i, match in enumerate(matches):
+            end = matches[i + 1].start() if i + 1 < len(matches) else len(command)
+            rest = command[match.end():end]
+            word = re.match(r"\s+([a-z][a-z-]*)", rest)
+            for flag in FLAG.findall(rest):
+                out.append((match.group(1), word.group(1) if word else None, flag))
+    return sorted(set(out))
 
 
 class SkillReferenceTests(unittest.TestCase):
@@ -164,6 +194,14 @@ class PlantedReferenceTests(unittest.TestCase):
     def test_unknown_subcommand_of_another_tool_fails(self):
         self.assertEqual(len(self.check("Run `ct-history.py nonsense`.")), 1)
         self.assertEqual(self.check("Run `ct-history.py snapshot`."), [])
+
+    def test_unknown_option_fails_and_known_options_pass(self):
+        self.assertEqual(len(self.check("Run `ct-parallel.py --needs-run --frobnicate`.")), 1)
+        self.assertEqual(len(self.check("Run `ct.py run --no-such-option`.")), 1)
+        self.assertEqual(self.check(
+            "```bash\npython3 .clickthrough/bin/ct-parallel.py --needs-run --new-run --gate \\\n"
+            "  --target local --environment x -- python3 '{test_file}' --not-ours\n```\n"
+            "`ct-affected.py --since-receipts --json | ct-parallel.py - --new-run`, `ct.py check --mode local`"), [])
 
     def test_trailing_sentence_period_is_not_part_of_the_name(self):
         self.assertEqual(self.check("Run .clickthrough/bin/ct-check.py."), [])

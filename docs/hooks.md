@@ -125,9 +125,39 @@ On every `Stop` event it reads the hook JSON from stdin and decides:
 | `stop_hook_active` is `true` (a stop hook is already continuing the turn) | allow |
 | No `.clickthrough/flows.yaml` found (see "Which project it checks") | allow |
 | State equals the one last evaluated as clear or blocked | allow, checker not run |
-| State changed; `ct-check.py --json` finds stale or failing flows | block once: the agent gets the flow IDs and `python3 .clickthrough/bin/ct.py recheck` |
-| Checker timed out, crashed, printed non-JSON, or the audit data itself is invalid | allow, and a message says the changes are **unverified**; not remembered, so the next stop checks again |
+| State changed; a flow is stale or failing (see below) | block once: the agent gets the flow IDs and the one command that reruns them (below) |
+| `ct-check.py --json` timed out, crashed or printed non-JSON | allow, and a message says the changes are **unverified**; not remembered, so the next stop checks again |
+| State changed; nothing stale or failing, but the checker reports errors (invalid audit data) | allow, and a message says the changes are **unverified** with the first error; not remembered |
 | State changed; nothing stale or failing | allow |
+
+How it tells stale from failing. Failing flows are those the checker reports as
+`fail` or `likely_broken`. A flow is stale when either holds:
+
+- the checker's own error for it says `stale result`, `flow expectations
+  changed` or `test changed since execution` (every pack version prints these,
+  so this works when the checked tree has an older pack than the hook);
+- it is marked pass, the checker reports an error for it, and the gate's receipt
+  test (`ct_core.evidence_errors`, the test `ct.py resume` uses for
+  `stale_flows`) finds its receipt stale, missing or altered. The hook runs that
+  test itself with the registry and helper digest read once.
+
+The hook does not call `ct.py resume`: that command re-reads the whole registry
+for each flow, which on a 79-flow, 121 KB registry took about 25 s of CPU
+against 1.5 s for the hook (checker included), and a hook that ran it timed out
+and allowed the stop on large registries.
+
+The block names the one command that reruns every flow that is not passing or
+whose receipt is stale, then reports the checker's verdict:
+
+```bash
+python3 .clickthrough/bin/ct-parallel.py --needs-run --new-run --gate --update \
+  --target <target> --environment "<where it runs>" -- <the flows' test command, such as python3 {test_file}>
+```
+
+The hook cannot know the target, environment or test command, so it leaves
+those for the agent (`.clickthrough/guide.md` and `docs/parallel.md` say what
+to fill in). A batch selected by a change (`--affected-since`) is a change
+check, not a release verdict; so is the hook's block.
 
 The state is the product fingerprint (`product_sha256` from
 `ct_core.identity`, the same value receipts use) plus a digest of the audit
@@ -164,7 +194,9 @@ Guarantees:
   product size) plus hashing the audit files above.
 - Turns where it changed, and every turn while the check cannot run or the
   audit data is invalid: the fingerprint plus one `ct-check.py --json` run,
-  normally under a second for a small registry. The checker is cut off after
+  plus one registry read, one `git ls-files` and about a millisecond per
+  flow for the receipt test. Normally under a second for a small registry;
+  about 1.5 s of CPU for 79 flows. The checker is cut off after
   30 s (`CT_HOOK_TIMEOUT` environment variable, in seconds); the settings
   `timeout` (60) is the outer limit.
 - A block costs the agent one extra turn, at most once per change.
@@ -221,7 +253,7 @@ hook cannot block the session.
 What it does:
 
 - It finds the project the same way as the Stop hook ("Which project it
-  checks") and runs the same `ct-check.py --json`, with the same timeout
+  checks") and runs the same check, with the same timeout
   (`CT_HOOK_TIMEOUT`, 30 s by default).
 - When there are untested, stale or failing flows it adds at most 1,500
   characters of context: the three counts, up to five flow IDs (failing first,
@@ -235,7 +267,7 @@ What it does:
 - It never writes anything (not even the Stop hook's state file), never blocks,
   makes no model calls and runs no project code; the checker only reads.
 
-Cost: one `ct-check.py --json` run per session start or compaction.
+Cost: one check, as for `Stop`, per session start or compaction.
 
 ## Other agents
 
