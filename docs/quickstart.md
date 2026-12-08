@@ -78,7 +78,9 @@ configured app only, never the query string or another host. `*` matches any
 characters and `?` and brackets are not allowed. Every fault, each time it fires and
 each clearing is written to the flow's `events.json` and listed in the report.
 A `fail_request`, `drop_response` or `delay_request` that never matches a request
-fails the flow: the scenario was not exercised.
+fails the flow: the scenario was not exercised. An `offline` window in which no
+request failed does not fail the flow, but the flow result gets a `warnings` entry,
+shown in the report, saying the offline scenario was not exercised.
 
 ```json
 {"action": "drop_response", "method": "POST", "path": "/items", "expect_errors": ["Save failed"]},
@@ -125,7 +127,11 @@ checks axe could not decide (`needs_review`). axe-core is vendored in
 `scripts/vendor/axe-core.LICENSE`) and checked against a pinned SHA-256 hash
 before each use. It is injected through the browser debugging protocol, so it
 works offline in the container and under a page Content-Security-Policy. It checks
-the top document, not content inside iframes.
+the top document, not content inside iframes. The vendored copy is injected at
+every accessibility step and run directly, even if the page bundles its own axe
+or has an element with `id="axe"`; if the page keeps its own `window.axe` or the
+installed copy does not report version 4.10.3, the step fails as not checked
+rather than trusting another copy or configuration.
 **Automated checks cover only part of accessibility.** axe cannot detect many
 WCAG issues. A pass does not mean the page is accessible: keyboard use, focus order, screen reader behaviour, content quality and
 many contrast and layout cases need a person. Reports repeat this next to every

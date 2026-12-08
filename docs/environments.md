@@ -38,9 +38,10 @@ personas:
   - {id: P1, name: Owner, goal: "Run projects", auth: "seeded; sign in with CT_OWNER_EMAIL and CT_OWNER_PASSWORD"}
 ```
 
-- **Commands.** Each of `install`, `boot`, `seed`, `reset`, `stop` is an argument
+- **Commands.** Each of `install`, `boot`, `seed`, `reset` is an argument
   array (run directly, no shell) or a plain string. A string runs through
   `bash -c`, and the tool prints that it does. Prefer arrays: no quoting surprises.
+  `stop` runs only as an array (see below). `ct-mutate.py` reads `reset` the same way.
 - **`boot`** runs as a background process group (`up` returns once it is healthy).
   Use the foreground form of the command (`docker compose up`, not `up -d`). If
   `boot` starts detached daemons and exits 0, `up` keeps waiting for the
@@ -50,10 +51,13 @@ personas:
   accept a connection. Hosts are loopback only. With no `services`, `GET /` on
   `base_url` must answer with anything below 500. A failure prints each failing
   check and the tail of the boot log, and stops what `up` started.
-- **`stop`**: `down` always stops the process group `up` started. If `stop` is
-  an array, or a string whose first word is an executable, it also runs after
-  that (for `docker compose down`, say). Words such as the template's "stop the
-  process started by boot" are recognised as prose and not executed.
+- **`stop`**: `down` always stops the process group `up` started. Only an
+  argument array such as `[docker, compose, down]` is also run after that. A
+  string is treated as a description (the template allows "stop the process
+  started by boot") and is never run or passed to a shell, whatever its first
+  word; `down` prints that it was skipped. If the array fails, `down` has still
+  stopped the process group and clears its record, so a later `down` or `up`
+  is not blocked, then reports the failure and exits non-zero.
 - **`reset`** must be declared. If it is not, `ct-env.py reset` fails with an
   error instead of skipping; if the product truly has no reset, say so in the
   report and make every flow create its own data. After a reset, if the stack is
@@ -81,7 +85,9 @@ reads it when present, so adding it to the template is the only change needed.
   reused pid is left alone. It sends SIGTERM, then SIGKILL, and reports if the
   port still answers afterwards.
 - **No unbounded waits.** Defaults: install 600 s, seed 120 s, reset 120 s,
-  stop 30 s, health wait 60 s. A step that overruns has its process group killed.
+  stop 30 s, health wait 60 s. A step that overruns, or is interrupted with
+  Ctrl-C, has its process group killed. Processes a step leaves running in its
+  group after it exits are killed too, and the tool says so.
 - **No secrets on screen.** Step failures show the log tail through the pack's
   redaction. `personas` prints variable names and "set"/"unset", never values.
   A free-text `auth` hint that appears to contain a credential is withheld, and

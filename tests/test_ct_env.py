@@ -255,6 +255,68 @@ class EnvTest(unittest.TestCase):
         self.assertEqual(self.ct('down').returncode, 0)
         self.assertEqual((self.root / 'stopped.txt').read_text(), 'yes')
 
+    def test_stop_text_is_never_run_even_if_it_starts_with_a_command(self):
+        for text in ('make sure nothing is left running', 'kill the `touch stop-ran.txt` process'):
+            with self.subTest(text):
+                self.write(run={'stop': text})
+                self.assertEqual(self.ct('up').returncode, 0)
+                pgid = self.state()['pgid']
+                down = self.ct('down')
+                self.assertEqual(down.returncode, 0, down.stderr + down.stdout)
+                self.assertIn('run.stop was not run', down.stdout)
+                self.assertIn('argument array', down.stdout)
+                self.assertFalse(self.alive(pgid))
+                self.assertFalse((self.root / 'stop-ran.txt').exists())
+                self.assertFalse((self.root / '.clickthrough/runs/env/local-stop.log').exists())
+
+    def test_failing_stop_still_stops_clears_the_record_and_fails(self):
+        self.write(run={'stop': [sys.executable, '-c', 'print("stop broke"); raise SystemExit(4)']})
+        self.assertEqual(self.ct('up').returncode, 0)
+        pgid = self.state()['pgid']
+        down = self.ct('down')
+        self.assertNotEqual(down.returncode, 0)
+        self.assertIn('run.stop failed', down.stderr)
+        self.assertIn('exited 4', down.stderr)
+        self.assertFalse(self.alive(pgid))
+        self.assertFalse((self.root / '.clickthrough/runs/env/local.json').exists())
+        self.assertIn('nothing to stop', self.ct('down').stdout)
+        self.assertEqual(self.ct('up').returncode, 0)
+
+    def wait_gone(self, pids):
+        deadline = time.time() + 5
+        for check in [lambda: os.killpg(pids[0], 0)] + [lambda p=p: os.kill(p, 0) for p in pids[1:]]:
+            while True:
+                try:
+                    check()
+                except ProcessLookupError:
+                    break
+                if time.time() > deadline:
+                    self.fail('a step process is still running')
+                time.sleep(0.1)
+
+    def test_step_leaves_nothing_running_after_exit_or_ctrl_c(self):
+        pidfile = self.root / 'pids.txt'
+        spawn = ('import os, subprocess, sys, time; child = subprocess.Popen(["sleep", "60"]); '
+                 f'open({str(pidfile)!r}, "w").write(f"{{os.getpgrp()}} {{child.pid}}")')
+        self.write(run={'seed': [sys.executable, '-c', spawn]})
+        seed = self.ct('seed')
+        self.assertEqual(seed.returncode, 0, seed.stderr)
+        self.assertIn('left processes running', seed.stdout)
+        self.wait_gone([int(x) for x in pidfile.read_text().split()])
+
+        pidfile.unlink()
+        self.write(run={'seed': [sys.executable, '-c', spawn + '; time.sleep(60)']})
+        tool = subprocess.Popen([sys.executable, SCRIPT, '--project', str(self.root), 'seed'],
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        deadline = time.time() + 30
+        while not (pidfile.exists() and pidfile.read_text()):
+            self.assertLess(time.time(), deadline, 'seed never started')
+            time.sleep(0.1)
+        tool.send_signal(signal.SIGINT)
+        _, err = tool.communicate(timeout=30)
+        self.assertEqual(tool.returncode, 130, err)
+        self.wait_gone([int(x) for x in pidfile.read_text().split()])
+
     def test_personas_print_names_never_values(self):
         secret = 'hunter2-very-secret'
         self.write(

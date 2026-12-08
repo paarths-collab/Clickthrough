@@ -204,9 +204,18 @@ class Faults:
         self._result = (unexpected, unused)
         return self._result
 
+    def warnings(self):
+        """Offline windows in which no request failed. The flow still passes, but the app was never seen
+        trying the network while offline, so the offline scenario may not have been exercised."""
+        return [f'offline from step {f["from_step"]} to {f["until_step"] or "the end"}: {f["warning"]}'
+                for f in self.summary() if 'warning' in f]
+
     def summary(self):
+        self.resolve()   # offline hits are counted here
+        quiet = 'no request was made (or failed) while the browser was offline, so the offline scenario was not exercised'
         return [{'id': f['id'], 'action': f['action'], 'from_step': f['start'], 'until_step': f['end'], 'hits': f['hits'],
-                 **{k: f[k] for k in ('method', 'path', 'ms') if k in f}} for f in self.faults]
+                 **{k: f[k] for k in ('method', 'path', 'ms') if k in f},
+                 **({'warning': quiet} if f['action'] == 'offline' and not f['hits'] else {})} for f in self.faults]
 
 
 def load_axe():
@@ -232,11 +241,22 @@ def axe_artifact(raw, impact, url):
                              for v in raw.get('incomplete', [])]}
 
 
+def axe_script(source):
+    """A page function that always installs the vendored axe-core and runs that copy, never one the page
+    already has (a bundled axe, or an element with id="axe"). Evaluated, unlike a script tag, it is not
+    blocked by the page's CSP."""
+    return ('async (pinned) => {\nconst before = window.axe;\n' + source + '\n;const mine = window.axe;\n'
+            'if (!mine || mine === before || typeof mine.run !== "function" || mine.version !== pinned) {\n'
+            '  return {error: "the vendored axe-core " + pinned + " could not be installed on this page; window.axe is "'
+            ' + (mine && mine.version ? "axe-core " + mine.version + " from the page" : typeof mine)};\n}\n'
+            'const r = await mine.run(document, {resultTypes: ["violations", "incomplete"]});\n'
+            'return {version: mine.version, violations: r.violations, incomplete: r.incomplete};\n}')
+
+
 def run_axe(page, source, folder, index, impact, results):
-    if page.evaluate('typeof window.axe') != 'object':
-        page.evaluate(source)  # evaluate, unlike a script tag, is not blocked by the page's CSP
-    raw = page.evaluate("""async () => { const r = await axe.run(document, {resultTypes: ['violations', 'incomplete']});
-        return {violations: r.violations, incomplete: r.incomplete}; }""")
+    raw = page.evaluate(axe_script(source), AXE_VERSION)
+    if raw.get('error') or raw.get('version') != AXE_VERSION:
+        raise AssertionError('accessibility: not checked: ' + str(raw.get('error') or 'axe-core reported a different version'))
     artifact = axe_artifact(raw, impact, page.url)
     failing = failing_violations(artifact['violations'], impact)
     name = f'step-{index}-axe.json'
@@ -297,7 +317,9 @@ def save_report(out, report):
         faults = f'<p>Injected faults, each recorded in events.json. Errors they caused are marked expected there; all other errors still fail the flow.</p><ul>{faults}</ul>' if faults else ''
         axe = ''.join(f'<li>Step {a["step"]}: {a["violations"]} violation(s), {a["failing"]} at or above {esc(a["impact_threshold"])} (axe-core {esc(a["axe_version"])}; <a href="{esc(a["artifact"])}">details</a>)</li>' for a in flow.get('accessibility', []))
         axe = f'<p>Accessibility checks. {esc(AXE_NOTE)}</p><ul>{axe}</ul>' if axe else ''
-        cards.append(f'<article><h2>{esc(flow["id"])} · {esc(flow["title"])} — {esc(flow["status"])}</h2><p>{esc(flow.get("error", "All configured assertions passed."))}</p><ol>{steps}</ol>{faults}{axe}<p>{evidence}</p>{visual}</article>')
+        warnings = ''.join(f'<li>{esc(w)}</li>' for w in flow.get('warnings', []))
+        warnings = f'<p><strong>Warnings</strong></p><ul>{warnings}</ul>' if warnings else ''
+        cards.append(f'<article><h2>{esc(flow["id"])} · {esc(flow["title"])} — {esc(flow["status"])}</h2><p>{esc(flow.get("error", "All configured assertions passed."))}</p>{warnings}<ol>{steps}</ol>{faults}{axe}<p>{evidence}</p>{visual}</article>')
     changes = ''.join(f'<li>{esc(c["id"])}: {esc(c["before"])} → {esc(c["after"])}</li>' for c in report.get('changes', []))
     (out / 'report.html').write_text('''<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Clickthrough evidence</title><style>body{font:16px system-ui;max-width:960px;margin:40px auto;padding:0 20px;color:#172535;background:#f4f6fa}article{background:white;border:1px solid #ccd5e0;border-radius:12px;padding:20px;margin:20px 0}h1{font-size:36px}a{color:#145cc2}li{margin:8px 0}code{overflow-wrap:anywhere}</style>'''
         + f'<h1>Clickthrough · {esc(report["status"])}</h1><p>Configured browser checks only. This is not a whole-product readiness verdict.</p><p>Mode: {esc(report["mode"])}</p><p>{esc(report.get("error", ""))}</p><p>Private evidence: traces and recordings may contain sensitive data. Review before sharing.</p><p>{len(report["flows"])} journeys checked · {sum(f["status"] == "pass" for f in report["flows"])} passed</p><h2>Changes since previous run</h2><ul>{changes or "<li>No previous run supplied.</li>"}</ul>' + ''.join(cards) + '</html>')
@@ -416,6 +438,8 @@ def run_browser(config, root, out, report):
                     context.close()
                     faults.resolve()
                     result['faults'] = faults.summary()
+                    if faults.warnings():
+                        result['warnings'] = faults.warnings()
                     (folder / 'events.json').write_text(json.dumps(faults.events, indent=2))
                     result['artifacts'] = {str(p.relative_to(out)): hashlib.sha256(p.read_bytes()).hexdigest() for p in folder.iterdir() if p.is_file()}
                     save_report(out, report)

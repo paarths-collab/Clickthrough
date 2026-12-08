@@ -2,6 +2,8 @@ import hashlib
 import importlib.util
 import json
 from pathlib import Path
+import shutil
+import subprocess
 import tempfile
 import unittest
 
@@ -202,6 +204,26 @@ class FaultBookkeepingTests(unittest.TestCase):
         self.assertEqual([(e['kind'], e['url']) for e in unexpected], [('network', 'http://127.0.0.1:1/other'), ('console', 'http://127.0.0.1:1/other')])
         self.assertEqual(unused, [])  # an offline step does not have to fail a request
 
+    def test_offline_window_without_requests_is_a_warning(self):
+        faults, _ = self.faults_with({'action': 'offline'})
+        faults.step = 4
+        faults.lift('online')
+        self.assertEqual(faults.resolve(), ([], []))   # still not a failure
+        self.assertEqual(len(faults.warnings()), 1)
+        self.assertIn('offline scenario was not exercised', faults.warnings()[0])
+        self.assertIn('from step 2 to 4', faults.warnings()[0])
+        self.assertIn('warning', faults.summary()[0])
+        with tempfile.TemporaryDirectory() as tmp:
+            flow = {'id': 'F001', 'title': 't', 'status': 'pass', 'steps': [], 'faults': faults.summary(), 'warnings': faults.warnings()}
+            quick.save_report(Path(tmp), {'status': 'pass', 'mode': 'local', 'flows': [flow]})
+            self.assertIn('offline scenario was not exercised', (Path(tmp) / 'report.html').read_text())
+
+        faults, _ = self.faults_with({'action': 'offline'})
+        faults.step = 3
+        faults.record({'kind': 'network', 'url': 'http://127.0.0.1:1/items', 'message': 'net::ERR_INTERNET_DISCONNECTED'}, object())
+        self.assertEqual(faults.warnings(), [])
+        self.assertNotIn('warning', faults.summary()[0])
+
     def test_declared_request_fault_that_never_fires_is_reported(self):
         faults, (fault,) = self.faults_with({'action': 'delay_request', 'method': 'GET', 'path': '/items', 'ms': 100})
         self.assertEqual(faults.resolve(), ([], [fault]))
@@ -236,6 +258,61 @@ class AccessibilityTests(unittest.TestCase):
             with self.assertRaises(ValueError): quick.load_axe()
         finally:
             quick.AXE_SHA256 = original
+
+    def test_vendored_axe_is_injected_even_when_the_page_has_one_and_its_version_is_checked(self):
+        class Page:
+            url = 'http://127.0.0.1:1/'
+
+            def __init__(self, answer):
+                self.answer, self.calls = answer, []
+
+            def evaluate(self, expression, arg=None):
+                if expression == 'typeof window.axe':
+                    return 'object'   # the page bundles its own axe
+                self.calls.append((expression, arg))
+                return self.answer
+
+        clean = {'version': quick.AXE_VERSION, 'violations': [], 'incomplete': []}
+        with tempfile.TemporaryDirectory() as tmp:
+            page, results = Page(clean), []
+            quick.run_axe(page, 'VENDORED-AXE-SOURCE', Path(tmp), 1, 'serious', results)
+            self.assertEqual(len(page.calls), 1)
+            self.assertIn('VENDORED-AXE-SOURCE', page.calls[0][0])
+            self.assertEqual(page.calls[0][1], quick.AXE_VERSION)
+            self.assertEqual(results[0]['axe_version'], quick.AXE_VERSION)
+            for answer in ({'error': 'window.axe is axe-core 4.2.0 from the page'}, dict(clean, version='4.2.0')):
+                with self.subTest(answer=answer), self.assertRaises(AssertionError) as caught:
+                    quick.run_axe(Page(answer), 'VENDORED-AXE-SOURCE', Path(tmp), 2, 'serious', [])
+                self.assertIn('not checked', str(caught.exception))
+
+    @unittest.skipUnless(shutil.which('node'), 'node is not installed')
+    def test_axe_script_runs_only_the_injected_copy(self):
+        fake = ('!function i(window){var axe=axe||{};axe.version="%s";axe.run=async function(){'
+                'return {violations:[{id:"vendored"}],incomplete:[]}};'
+                '"function"==typeof window.getComputedStyle&&(window.axe=axe)}("object"==typeof window?window:this);')
+        page_axe = '{version: "%s", run: async () => ({violations: [], incomplete: []})}' % quick.AXE_VERSION
+        cases = {
+            'page bundles axe': ('window.axe = %s;' % page_axe, quick.AXE_VERSION, 'vendored'),
+            'element with id axe': ('window.axe = {tagName: "DIV"};', quick.AXE_VERSION, 'vendored'),
+            'page pins window.axe': ('Object.defineProperty(window, "axe", {value: %s, writable: false});' % page_axe,
+                                     quick.AXE_VERSION, 'error'),
+            'wrong vendored version': ('', '4.0.0', 'error'),
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            real = Path(tmp) / 'real.js'   # the real vendored file still parses inside the wrapper
+            real.write_text('const f = ' + quick.axe_script(quick.load_axe()) + ';\n')
+            subprocess.run(['node', '--check', str(real)], check=True, timeout=60)
+            for label, (setup, version, expected) in cases.items():
+                with self.subTest(label):
+                    script = Path(tmp) / 'run.js'
+                    script.write_text('const window = {document: {}, getComputedStyle() {}};\nconst document = window.document;\n' + setup + '\n'
+                                      'const f = ' + quick.axe_script(fake % version) + ';\n'
+                                      'f(%s).then(r => process.stdout.write(JSON.stringify(r)));\n' % json.dumps(quick.AXE_VERSION))
+                    out = json.loads(subprocess.run(['node', str(script)], capture_output=True, text=True, timeout=30, check=True).stdout)
+                    if expected == 'error':
+                        self.assertIn('could not be installed', out['error'])
+                    else:
+                        self.assertEqual((out['version'], out['violations'][0]['id']), (quick.AXE_VERSION, 'vendored'))
 
     def test_report_lists_faults_and_the_accessibility_caveat(self):
         with tempfile.TemporaryDirectory() as tmp:

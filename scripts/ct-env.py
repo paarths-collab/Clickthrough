@@ -112,14 +112,10 @@ def command_of(run, key):
 
 
 def stop_command(run):
-    """run.stop as a command, or None when it is prose such as "stop the process started by boot"."""
-    value = run.get('stop')
-    if isinstance(value, str):
-        words = value.split()
-        if not words or value.lower().startswith('stop the '):
-            return None
-        if not shutil.which(words[0]) and '/' not in words[0]:
-            return None
+    """run.stop as a command only when it is an argument array. A string may be a description such as
+    "stop the process started by boot", so it is never guessed at or passed to a shell."""
+    if isinstance(run.get('stop'), str):
+        return None
     return command_of(run, 'stop')
 
 
@@ -323,12 +319,24 @@ class Stack:
         fd = os.open(log, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, 'wb') as stream:
             proc = self.spawn(key, *cmd, env, stream)
+            code, leftover = None, False
             try:
                 code = proc.wait(timeout=timeout)
             except subprocess.TimeoutExpired:
-                os.killpg(proc.pid, signal.SIGKILL)
+                pass
+            finally:
+                # Also on Ctrl-C, and for anything the step left running in its group after it exited.
+                try:
+                    os.killpg(proc.pid, 0)
+                    leftover = code is not None
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    pass
                 proc.wait()
-                raise EnvError(f'run.{key} exceeded {timeout}s and its process group was stopped; log: {self.rel(log)}')
+        if code is None:
+            raise EnvError(f'run.{key} exceeded {timeout}s and its process group was stopped; log: {self.rel(log)}')
+        if leftover:
+            say(f'note: run.{key} left processes running in its process group; they were stopped')
         if code:
             raise EnvError(f'run.{key} exited {code}; log: {self.rel(log)}\n{tail(log)}')
         say(f'{key}: ok (log: {self.rel(log)})')
@@ -426,12 +434,23 @@ def cmd_down(stack, args):
         say(f'recorded pid {state["pid"]} now belongs to a process ct-env did not start; leaving it alone')
     else:
         say('the process up started has already exited')
-    stop = stop_command(stack.run)
-    if stop:
-        stack.step('stop', args.timeout)
-    elif stack.run.get('stop'):
-        say('run.stop is prose, not a command; down stopped the process group up started')
+    failure = None
+    value = stack.run.get('stop')
+    if isinstance(value, str) and value.strip():
+        say(f'run.stop was not run: it is text, not an argument array ({value!r}). '
+            'down stopped the process group up started; to run a stop command, write run.stop as an array, '
+            'for example [docker, compose, down]')
+    else:
+        try:
+            if stop_command(stack.run):
+                stack.step('stop', args.timeout)
+        except EnvError as exc:
+            failure = exc
+    # The group up started is stopped, so the record is cleared even when run.stop failed:
+    # a stuck record would block every later down and up.
     stack.state_path.unlink()
+    if failure:
+        raise EnvError(f'down stopped the process group up started and cleared its record, but run.stop failed: {failure}')
     if port_open(stack.port):
         raise EnvError(f'stopped, but port {stack.port} still answers: something left the process group (a daemon?). '
                        'Declare run.stop as a command that stops it')
@@ -537,5 +556,8 @@ def main():
 if __name__ == '__main__':
     try:
         sys.exit(main())
+    except KeyboardInterrupt:
+        print('Clickthrough ct-env: interrupted; the running step was stopped', file=sys.stderr)
+        sys.exit(130)
     except (EnvError, ValueError, OSError, yaml.YAMLError) as exc:
         sys.exit('Clickthrough ct-env: ' + str(exc))
