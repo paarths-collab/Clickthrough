@@ -215,9 +215,32 @@ comparisons, not proof that changed requirements or environments are equivalent.
 Use `--flow F001` to rerun one selected journey; the report records selected and
 configured counts. Reports also bind the configuration and explicitly declared
 `sandbox_files` to hashes; this is not a fingerprint of undeclared project files.
-Exit codes: 0 all configured checks pass; 1 observed flow failure; 2 a step could
-not run (`not_checked`) or an infrastructure error. Output folders must be empty, so
-reruns never erase earlier evidence.
+Output folders must be empty, so reruns never erase earlier evidence.
+
+### Exit codes
+
+`ct.py init`, `check` and `verify` follow one rule: 0 is ok, 1 is a finding about
+the product or its evidence, 2 means the command could not run or was given bad
+input. A typo in `clickthrough.json` is therefore never reported as a failing
+product. Messages for 1 and 2 go to standard error and start with `Clickthrough:`.
+
+| Command | Situation | Exit code |
+|---|---|---|
+| `check` | every selected journey passed | 0 |
+| `check` | a journey failed | 1 |
+| `check` | a step could not run (`not_checked`) and no journey failed | 2 |
+| `check` | the app or the browser could not be started | 2 |
+| `check` | no `clickthrough.json` | 2 |
+| `check` | invalid `clickthrough.json` | 2 |
+| `check` | unknown `--flow` | 2 |
+| `check` | the `--output` folder is not empty | 2 |
+| `check` | under `ct.py run` without `--flow`, or with another flow's ID | 2 |
+| `check` | unknown option | 2 |
+| `init` | the file was created | 0 |
+| `init` | the file already exists | 2 |
+| `verify` | the run passed and every artifact matches its hash | 0 |
+| `verify` | the run did not pass, or evidence is missing or altered | 1 |
+| `verify` | no `summary.json` in the folder | 2 |
 
 A step that could not run, such as an accessibility check whose pinned axe-core
 could not be installed, a clock step on a Playwright without the clock API, a

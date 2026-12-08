@@ -483,9 +483,11 @@ class MultiUserConfigTests(unittest.TestCase):
             try:
                 import os
                 os.chdir(root)
-                with self.assertRaises(ValueError) as caught:
-                    quick.main(['check', '--mode', 'local', '--config', str(config), '--output', str(root / 'out')])
-                self.assertIn('unknown actor', str(caught.exception))
+                stderr = io.StringIO()
+                with contextlib.redirect_stderr(stderr):
+                    code = quick.main(['check', '--mode', 'local', '--config', str(config), '--output', str(root / 'out')])
+                self.assertEqual(code, 2)    # a configuration error, not a failing product
+                self.assertIn('unknown actor', stderr.getvalue())
                 self.assertFalse((root / 'out').exists())
             finally:
                 os.chdir(cwd)
@@ -1257,8 +1259,11 @@ class MultiUserRunTests(unittest.TestCase):
             self.assertIsNone(ct_core.assertion_problem(entries))
             target.write_text('{"not": "a list"}')   # an invalid existing file is refused, never overwritten
             (evidence / 'browser').rename(evidence / 'browser-1')
-            with self.assertRaises(ValueError):
-                run_main_with_fakes(self, flows, app=app, args=['--flow', 'F001'], env=env)
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                _, code, _ = run_main_with_fakes(self, flows, app=app, args=['--flow', 'F001'], env=env)
+            self.assertEqual(code, 2)     # could not record: never 0, and not a product failure
+            self.assertIn('refusing to overwrite', stderr.getvalue())
             self.assertEqual(target.read_text(), '{"not": "a list"}')
 
     def test_case_and_check_ids_validated_and_passed_through(self):
@@ -1304,6 +1309,93 @@ class MultiUserRunTests(unittest.TestCase):
         entries = quick.flow_assertions({'status': 'error', 'error': 'application health check timed out', 'flows': []}, 'F003')
         self.assertEqual([e['passed'] for e in entries], [False])
         self.assertIn('health check timed out', entries[0]['observed'])
+
+    def test_documented_exit_codes_are_the_real_ones(self):
+        """Every row of the exit-code table in docs/quickstart.md is run here, and every case here is in the table."""
+        import os
+        import sys
+        section = (ROOT / 'docs/quickstart.md').read_text().split('### Exit codes')[1].split('\n## ')[0]
+        documented = {}
+        for line in section.splitlines():
+            cells = [c.strip() for c in line.strip().strip('|').split('|')]
+            if len(cells) == 3 and cells[2].isdigit():
+                documented[(cells[0].strip('`'), cells[1])] = int(cells[2])
+        good = {'id': 'F001', 'title': 't', 'steps': [{'action': 'goto', 'path': '/'}, {'action': 'text', 'selector': 'h1', 'value': 'Hi'}]}
+        bad = dict(good, id='F002', steps=[good['steps'][0], {'action': 'text', 'selector': 'h1', 'value': 'nope'}])
+        unchecked = dict(good, id='F003', steps=[{'action': 'clock_install'}, *good['steps']])
+        app = FakeApp({'/': (200, '/', {'h1': 'Hi'})})
+
+        def fakes(flows, browser=FakeBrowser, **kw):
+            with contextlib.redirect_stderr(io.StringIO()):
+                return run_main_with_fakes(self, flows, browser, app=app, **kw)[1]
+
+        def cli(*args, files=None):
+            """The installed entry point, ct.py, in a fresh project folder. No case here reaches a browser."""
+            tmp = tempfile.TemporaryDirectory()
+            self.addCleanup(tmp.cleanup)
+            for name, text in (files or {}).items():
+                (Path(tmp.name) / name).parent.mkdir(parents=True, exist_ok=True)
+                (Path(tmp.name) / name).write_text(text)
+            env = {k: v for k, v in os.environ.items() if not k.startswith('CT_')}
+            result = subprocess.run([sys.executable, str(ROOT / 'scripts/ct.py'), *args], cwd=tmp.name, env=env,
+                                    capture_output=True, text=True, timeout=60)
+            if result.returncode:
+                self.assertIn('Clickthrough:' if 'unrecognized' not in result.stderr else 'usage:', result.stderr)
+                self.assertNotIn('Traceback', result.stderr)
+            return result.returncode
+
+        def cannot_start():
+            def stub(config, root, out, report):
+                raise ValueError('application exited before health check; inspect server.log')
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                (root / 'clickthrough.json').write_text(json.dumps(dict(config_with([]), flows=[good])))
+                with contextlib.redirect_stdout(io.StringIO()):
+                    return self.run_main(root, stub, ['--output', str(root / 'out')], {})
+
+        def verified(status='pass', summary=True):
+            with tempfile.TemporaryDirectory() as tmp:
+                out, artifacts = Path(tmp), {}
+                for suffix in ('png', 'zip', 'webm', 'json'):
+                    (out / f'evidence.{suffix}').write_bytes(b'fixture')
+                    artifacts[f'evidence.{suffix}'] = hashlib.sha256(b'fixture').hexdigest()
+                if summary:
+                    (out / 'summary.json').write_text(json.dumps(
+                        {'status': status, 'flows': [{'id': 'F001', 'status': status, 'artifacts': artifacts}]}))
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    return quick.main(['verify', '--output', str(out)])
+
+        valid = json.dumps(dict(config_with([]), flows=[good]))
+        cases = {
+            ('check', 'every selected journey passed'): lambda: fakes([good]),
+            ('check', 'a journey failed'): lambda: fakes([bad, unchecked], NoClockBrowser),
+            ('check', 'a step could not run (`not_checked`) and no journey failed'): lambda: fakes([good, unchecked], NoClockBrowser),
+            ('check', 'the app or the browser could not be started'): cannot_start,
+            ('check', 'no `clickthrough.json`'): lambda: cli('check', '--mode', 'local'),
+            ('check', 'invalid `clickthrough.json`'): lambda: max(
+                cli('check', '--mode', 'local', files={'clickthrough.json': text}) for text in (
+                    json.dumps(dict(json.loads(valid), version=2)), '{not json', json.dumps(dict(json.loads(valid), flows=[1])))),
+            ('check', 'unknown `--flow`'): lambda: cli('check', '--mode', 'local', '--flow', 'F999', files={'clickthrough.json': valid}),
+            ('check', 'the `--output` folder is not empty'): lambda: cli(
+                'check', '--mode', 'local', '--output', 'out', files={'clickthrough.json': valid, 'out/earlier.txt': 'x'}),
+            ('check', 'under `ct.py run` without `--flow`, or with another flow\'s ID'): lambda: max(
+                fakes([good], env={'CT_ASSERTIONS_FILE': str(Path(tempfile.mkdtemp()) / 'a.json')}),
+                fakes([good], args=['--flow', 'F001'], env={'CT_FLOW_ID': 'F002'})),
+            ('check', 'unknown option'): lambda: cli('check', '--no-such-option'),
+            ('init', 'the file was created'): lambda: cli('init'),
+            ('init', 'the file already exists'): lambda: cli('init', files={'clickthrough.json': valid}),
+            ('verify', 'the run passed and every artifact matches its hash'): verified,
+            ('verify', 'the run did not pass, or evidence is missing or altered'): lambda: verified('fail'),
+            ('verify', 'no `summary.json` in the folder'): lambda: verified(summary=False),
+        }
+        self.assertEqual(set(documented), set(cases))
+        for key, case in cases.items():
+            with self.subTest(case=key):
+                self.assertEqual(case(), documented[key])
+        # Every setup error is 2 on its own, not only the worst of a group.
+        for text in (json.dumps(dict(json.loads(valid), version=2)), '{not json', json.dumps(dict(json.loads(valid), flows=[1]))):
+            self.assertEqual(cli('check', '--mode', 'local', files={'clickthrough.json': text}), 2, text)
+        self.assertEqual(fakes([good], env={'CT_ASSERTIONS_FILE': str(Path(tempfile.mkdtemp()) / 'a.json')}), 2)
 
     def test_verify_requires_trace_and_video_for_every_actor(self):
         with tempfile.TemporaryDirectory() as tmp:

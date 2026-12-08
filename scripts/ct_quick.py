@@ -55,6 +55,10 @@ MAX_DENIAL_BODY = 2 * 1024 * 1024
 API_DENIAL_STATUSES = (401, 403, 404)
 
 
+class Finding(Exception):
+    """verify looked at a finished run and it does not hold: exit 1, unlike a command that could not run (2)."""
+
+
 class NotChecked(AssertionError):
     """A step could not run, so nothing about the product was observed. Never a pass, and never a found defect."""
 
@@ -1122,6 +1126,21 @@ def append_assertions(path, items):
 
 
 def main(argv=None):
+    """Exit status. 0: ok. 1: a finding (a journey failed; verify found a run that did not pass or evidence that is
+    missing or altered). 2: could not run or bad input (setup and configuration errors, a refused command, a step
+    that could not run, an infrastructure error). docs/quickstart.md has the table; a test keeps it true."""
+    try:
+        return run(argv)
+    except Finding as exc:
+        print('Clickthrough: ' + str(exc), file=sys.stderr)
+        return 1
+    except (ValueError, OSError, KeyError) as exc:
+        # A typo in clickthrough.json is not a failing product: setup errors are never exit 1.
+        print('Clickthrough: ' + str(exc), file=sys.stderr)
+        return 2
+
+
+def run(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('action', choices=['init', 'check', 'verify'])
     parser.add_argument('--config', default='clickthrough.json')
@@ -1156,15 +1175,25 @@ def main(argv=None):
         print('Created ' + str(path) + '; edit the start command, port and expected behavior before running.')
         return 0
     if args.action == 'verify':
-        verify(Path(args.output or '.'))
+        folder = Path(args.output or '.')
+        if not (folder / 'summary.json').is_file():
+            raise ValueError(f'no summary.json in {folder}: pass --output with the folder of a finished check')
+        try:
+            verify(folder)
+        except (ValueError, KeyError, TypeError, AttributeError) as exc:
+            raise Finding(str(exc))
         print('Recorded artifacts match their hashes. This does not certify assertion truth.')
         return 0
-    config = read_config(path)
+    try:
+        config = read_config(path)
+    except (TypeError, AttributeError):
+        raise ValueError(f'{path.name} is malformed: flows must be objects with an id and a list of step objects')
     total_flows = len(config['flows'])
     if args.flow:
         config['flows'] = [f for f in config['flows'] if f['id'] == args.flow]
         if not config['flows']:
-            raise ValueError('unknown flow ID')
+            raise ValueError(f'unknown flow ID {args.flow}: {path.name} has '
+                             + ', '.join(f['id'] for f in read_config(path)['flows'][:20]))
     source_files = {}
     for name in [str(path.relative_to(root)), *config.get('sandbox_files', [])]:
         file = (root / name).resolve()
@@ -1238,7 +1267,4 @@ def main(argv=None):
 
 
 if __name__ == '__main__':
-    try:
-        sys.exit(main())
-    except (ValueError, OSError, KeyError) as exc:
-        sys.exit('Clickthrough: ' + str(exc))
+    sys.exit(main())
