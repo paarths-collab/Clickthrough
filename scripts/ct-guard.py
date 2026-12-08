@@ -1,28 +1,104 @@
 #!/usr/bin/env python3
-"""Flag changes to reviewed test/policy paths relative to a trusted Git revision."""
+"""Flag changes to reviewed test/policy paths relative to a trusted Git revision.
+
+Exit codes: 0 = every checked path matches the base, 1 = a protected path
+changed (independent review needed), 2 = the check could not be done (usage
+error, bad base, git failure, or a path that exists nowhere).
+
+Paths are literal and relative to the repository root, whatever the current
+directory is. No pathspec magic or globs. In an installed project (a
+`.clickthrough/` directory at the root) these are protected by default:
+.clickthrough/approvals.yaml, .clickthrough/bin, clickthrough-tests,
+userflow-tests (legacy) and .github/workflows. `--path` adds to them and
+`--only` uses just the given paths.
+"""
 import argparse
+import os
+import posixpath
 import subprocess
 import sys
 
+CHANGED, UNVERIFIED = 1, 2
+DEFAULT_PATHS = ('.clickthrough/approvals.yaml', '.clickthrough/bin', 'clickthrough-tests', 'userflow-tests', '.github/workflows')
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--base', required=True, help='trusted commit, typically the PR base SHA')
-    parser.add_argument('--path', action='append', required=True, help='protected repository-relative path')
-    args = parser.parse_args()
-    base = subprocess.run(['git', 'rev-parse', '--verify', args.base + '^{commit}'], text=True, capture_output=True, check=True).stdout.strip()
-    if any(p.startswith(('/', '-')) or '..' in p.split('/') for p in args.path):
-        parser.error('protected paths must be repository-relative')
-    changed = subprocess.run(['git', 'diff', '--name-status', base, '--', *args.path], text=True, capture_output=True, check=True).stdout
+
+class Unverified(Exception):
+    pass
+
+
+def git(top, *args, check=True):
+    try:
+        result = subprocess.run(['git', '--literal-pathspecs', *args], cwd=top, text=True, capture_output=True)
+    except OSError as exc:
+        raise Unverified('cannot run git: %s' % exc)
+    if check and result.returncode != 0:
+        raise Unverified('git %s failed: %s' % (args[0], result.stderr.strip() or 'exit %d' % result.returncode))
+    return result
+
+
+def clean_path(raw):
+    if not raw or raw.startswith((':', '/', '-')) or '\0' in raw or '..' in raw.split('/'):
+        raise Unverified('protected path %r must be a literal repository-relative path (no pathspec magic, no leading "/" or "-", no "..")' % raw)
+    path = posixpath.normpath(raw)
+    if path == '.':
+        raise Unverified('protected path %r names the whole repository; name specific paths' % raw)
+    return path
+
+
+def run(args):
+    top = git(os.getcwd(), 'rev-parse', '--show-toplevel').stdout.strip()
+    if not top:
+        raise Unverified('not inside a Git working tree')
+    base = git(top, 'rev-parse', '--verify', args.base + '^{commit}').stdout.strip()
+    given = [clean_path(p) for p in args.path]
+    installed = os.path.isdir(os.path.join(top, '.clickthrough'))
+    if args.only:
+        if not given:
+            raise Unverified('--only needs at least one --path')
+        defaults = []
+    elif installed:
+        defaults = list(DEFAULT_PATHS)
+    elif given:
+        defaults = []
+    else:
+        raise Unverified('no --path given and %s has no .clickthrough/ directory, so there is no default set' % 'the repository')
+    explicit = set(given)
+    checked, absent = [], []
+    for path in list(dict.fromkeys(defaults + given)):
+        at_base = git(top, 'cat-file', '-e', '%s:%s' % (base, path), check=False).returncode == 0
+        if at_base or os.path.lexists(os.path.join(top, path)):
+            checked.append(path)
+        elif path in explicit:
+            raise Unverified('protected path %r exists neither at %s nor in the working tree (typo?)' % (path, args.base))
+        else:
+            absent.append(path)
+    print('Protected paths checked against %s:' % args.base)
+    for path in checked:
+        print('  ' + path)
+    for path in absent:
+        print('  %s (not present)' % path)
+    if not checked:
+        raise Unverified('none of the default protected paths exist, so nothing was checked')
+    changed = git(top, 'diff', '--name-status', base, '--', *checked).stdout
     if changed:
         print('Protected tests or policy changed. Independent review required; do not waive automatically.\n' + changed)
-        return 1
+        return CHANGED
     print('Protected paths match the trusted base revision.')
     return 0
 
 
-if __name__ == '__main__':
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('--base', required=True, help='trusted commit, typically the PR base SHA')
+    parser.add_argument('--path', action='append', default=[], help='extra protected path, literal and relative to the repository root (repeatable)')
+    parser.add_argument('--only', action='store_true', help='protect only the --path values, not the default set')
+    args = parser.parse_args()
     try:
-        sys.exit(main())
-    except subprocess.CalledProcessError as exc:
-        sys.exit('Cannot verify protected paths: ' + exc.stderr)
+        return run(args)
+    except Unverified as exc:
+        print('Cannot verify protected paths: %s' % exc, file=sys.stderr)
+        return UNVERIFIED
+
+
+if __name__ == '__main__':
+    sys.exit(main())
