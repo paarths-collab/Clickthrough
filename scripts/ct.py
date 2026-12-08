@@ -213,6 +213,14 @@ def preflight(root, registry, args):
         raise ValueError(f'target {args.target} is not declared with data and confirmed_by under targets: in '
                          '.clickthrough/flows.yaml; add it once someone has checked where its data lives '
                          '(.clickthrough/templates/runner.md, "Execute one flow")')
+    declared = flow.get('target')
+    if declared is not None and declared != args.target:
+        # The receipt would say the flow passed somewhere it was never meant to be judged.
+        where = ('it is checked by reading code, so it gets no receipt' if declared == 'code'
+                 else f'run it with --target {declared}')
+        raise ValueError(f'flow {args.flow} is declared for target {declared!r} in .clickthrough/flows.yaml, not {args.target}; '
+                         f'nothing was run and no receipt was written. Either {where}, or, if it is meant to be '
+                         f'tested on {args.target}, change its target: there first')
     if not (root / '.clickthrough/runs' / args.run_id / 'run.json').is_file():
         raise ValueError(f'no run named {args.run_id} (.clickthrough/runs/{args.run_id}/run.json is missing): start one with '
                          'bash .clickthrough/bin/new-run.sh --mode continue and pass the folder name it prints as --run-id')

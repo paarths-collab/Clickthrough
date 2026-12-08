@@ -115,6 +115,14 @@ python3 .clickthrough/bin/ct.py run --flow F001 --run-id RUN_ID \
   --timeout 300 -- python3 clickthrough-tests/F001.py
 ```
 
+A flow that declares `target:` gets a receipt only from that target: `run` and
+`record` refuse any other `--target` before anything runs, so a flow declared
+for staging cannot be marked passed by a local run. A flow declared `target:
+code` is checked by reading code and gets no receipt. A flow that declares no
+target runs on whichever declared target `--target` names. `ct-parallel.py`
+starts each flow through `ct.py run`, so it reports such a flow as refused and
+runs the others.
+
 The runner sets `CT_FLOW_ID` to the `--flow` value for the command, replacing
 any inherited value, so a test that covers several journeys can check that it
 is recording the one the receipt names.

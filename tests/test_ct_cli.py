@@ -26,10 +26,15 @@ def call(root, *args, env=None, cwd=None):
                           env={**os.environ, **(env or {})}, timeout=120)
 
 
+WALK = json.dumps({'tool': 'fixture browser', 'steps': [{'do': 'open the page', 'saw': 'the page'}],
+                   'assertions': [{'expected': 'page opens', 'observed': 'it opened', 'passed': True}]})
+
+
 def make_project(root, flows, targets=('local',)):
     """A minimal project: one product file, one fixture test, a registry and a run. Returns the run id."""
     root = Path(root)
     (root / 'value.txt').write_text('correct')
+    (root / 'o.json').write_text(WALK)   # an agent's walk for `record`; written before the run, which pins the product
     (root / 'clickthrough-tests').mkdir()
     (root / 'clickthrough-tests/F.py').write_text(FIXTURE_TEST)
     (root / '.clickthrough').mkdir()
@@ -89,7 +94,6 @@ class NextStepTest(unittest.TestCase):
     def test_run_and_record_refusals_name_the_next_step(self):
         with tempfile.TemporaryDirectory() as tmp:
             run_id = make_project(tmp, [('F001', {}), ('F002', {})])
-            (Path(tmp) / 'o.json').write_text('{}')
             base = ['--environment', 'fixture']
             cases = [
                 (['--flow', 'F404', '--run-id', run_id, '--target', 'local'], ['F404', 'F001, F002', 'flows.yaml']),
@@ -140,6 +144,66 @@ class NextStepTest(unittest.TestCase):
             self.assertNotIn('invalid choice', out.stderr)
             out = call(project, '--help')
             self.assertIn('--project', out.stdout)
+
+
+class DeclaredTargetTest(unittest.TestCase):
+    """A flow declared for one target gets no receipt from another."""
+
+    def project(self, tmp):
+        return make_project(tmp, [('LOCAL', {'target': 'local'}), ('STAGING', {'target': 'staging'}),
+                                  ('CODE', {'target': 'code'}), ('ANY', {})], targets=('local', 'staging'))
+
+    def record(self, tmp, run_id, flow, target):
+        return call(tmp, 'record', '--flow', flow, '--run-id', run_id, '--target', target, '--environment', 'fixture',
+                    '--observations', 'o.json', '--update')
+
+    def test_run_refuses_a_flow_declared_for_another_target(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run_id = self.project(tmp)
+            for flow, target, declared in (('STAGING', 'local', 'staging'), ('LOCAL', 'staging', 'local'), ('CODE', 'local', 'code')):
+                with self.subTest(flow=flow):
+                    out = run_flow(tmp, run_id, flow, target=target)
+                    self.assertEqual(out.returncode, 1, out.stderr)
+                    self.assertIn(f"declared for target '{declared}'", out.stderr)
+                    self.assertIn('nothing was run', out.stderr)
+                    self.assertEqual(out.stdout, '')
+            self.assertEqual(receipts(tmp), [])
+            self.assertEqual(list((Path(tmp) / '.clickthrough/runs').glob('*/evidence/*/output.txt')), [])
+            self.assertEqual({f['status'] for f in registry(tmp)['flows']}, {'untested'})
+
+    def test_record_refuses_a_flow_declared_for_another_target(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run_id = self.project(tmp)
+            out = self.record(tmp, run_id, 'STAGING', 'local')
+            self.assertEqual(out.returncode, 1, out.stderr)
+            self.assertIn("declared for target 'staging'", out.stderr)
+            self.assertEqual(receipts(tmp), [])
+            self.assertEqual({f['status'] for f in registry(tmp)['flows']}, {'untested'})
+
+    def test_matching_and_undeclared_targets_still_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run_id = self.project(tmp)
+            for flow, target in (('LOCAL', 'local'), ('STAGING', 'staging'), ('ANY', 'local'), ('ANY', 'staging')):
+                with self.subTest(flow=flow, target=target):
+                    out = run_flow(tmp, run_id, flow, target=target)
+                    self.assertEqual(out.returncode, 0, out.stderr)
+                    self.assertEqual(json.loads(out.stdout)['last_run']['target'], target)
+            # record on the declared target gets past this guard (it then asks for a capture, as always).
+            out = self.record(tmp, run_id, 'STAGING', 'staging')
+            self.assertNotIn('declared for target', out.stderr)
+            self.assertIn('--artifact', out.stderr)
+
+    def test_ct_parallel_reports_the_refusal_and_runs_the_rest(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run_id = self.project(tmp)
+            out = subprocess.run([sys.executable, str(ROOT / 'scripts/ct-parallel.py'), '--project', tmp, '--run-id', run_id,
+                                  '--target', 'local', '--environment', 'fixture', '--update', 'LOCAL', 'STAGING', '--',
+                                  sys.executable, '{test_file}'], cwd=tmp, text=True, capture_output=True, timeout=120)
+            self.assertNotEqual(out.returncode, 0, out.stdout)
+            statuses = {f['id']: f['status'] for f in registry(tmp)['flows']}
+            self.assertEqual((statuses['LOCAL'], statuses['STAGING']), ('pass', 'untested'))
+            self.assertEqual(len(receipts(tmp)), 1)
+            self.assertIn("declared for target 'staging'", out.stdout + out.stderr)
 
 
 if __name__ == '__main__':
