@@ -102,7 +102,8 @@ def short(ids):
 
 
 def audit_inputs(root):
-    """Digest of the audit files the checker reads, which the product fingerprint leaves out."""
+    """Digest of the audit files the checker reads, which the product fingerprint leaves out: the top-level
+    .clickthrough files, case cards, each flow's test file and receipt, and the shared test helpers."""
     ct = root / '.clickthrough'
     names = {p for p in ct.iterdir() if p.is_file()} if ct.is_dir() else set()
     names |= {p for p in (ct / 'cases').rglob('*') if p.is_file()}
@@ -116,6 +117,10 @@ def audit_inputs(root):
             for ref in (entry.get('test_file'), entry.get('cases'), last.get('result')):
                 if isinstance(ref, str) and ref:
                     names.add(root / ref)
+        # The shared test helpers receipts bind (test_support_sha256): a changed, added or deleted one
+        # makes receipts stale, so it must change the state too.
+        from ct_core import support_files
+        names |= {root / name for name in support_files(root, registry if isinstance(registry, dict) else None)}
     except Exception as exc:  # unreadable registry: its bytes are still hashed below
         names.add(Path('unreadable: ' + type(exc).__name__))
     h = hashlib.sha256()
