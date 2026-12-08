@@ -1,0 +1,160 @@
+# Flow history, flakiness and fix verification
+
+`ct-history.py` reads the receipts under `.clickthrough/runs/` and answers two
+questions the registry cannot: how stable is each flow over time, and was each
+recorded bug fix actually seen to work. It never runs a test and never edits
+the registry. The only file it can write is its own ledger,
+`.clickthrough/history.jsonl` (see "The ledger").
+
+```bash
+python3 .clickthrough/bin/ct-history.py flows [--flow F001] [--json] [--fail-on flaky]
+python3 .clickthrough/bin/ct-history.py bugs [--json] [--fail-on regressed]
+python3 .clickthrough/bin/ct-history.py snapshot [--json]
+```
+
+`--project DIR` (before the subcommand) selects the project root; the default
+is the current directory. Exit codes: 0 normally, 1 for invalid input (no
+`.clickthrough/`, unknown `--flow`, unreadable `flows.yaml`/`bugs.yaml`, a
+missing `bugs.yaml` for `bugs`, an unknown `--fail-on` value, a ledger that is
+not a regular file), 3 when a `--fail-on` condition is present. `--fail-on`
+takes `flaky` (checked by `flows`) and `regressed` (checked by `bugs`); a
+condition the chosen subcommand does not evaluate is ignored.
+
+## Which receipts count
+
+Every `.clickthrough/runs/<run>/evidence/<attempt>/result.json` is read, from
+`ct.py run`, `ct-repeat.py` and `ct.py record`. Symlinks are not followed.
+A receipt is **valid history** when it is a version 1 receipt whose run id
+matches its folder and its `run.json`, whose status is `pass` or `fail`, with a
+timezone-aware `recorded_at`, an `environment.target`, observations that agree
+with the status (a pass has no failed assertion and, if executed, exit code 0;
+a fail has a failed assertion), and artifacts whose hashes still match the
+files on disk. An executed receipt needs its command, exit code and test hash;
+an agent-reported receipt needs its steps, must not claim a command, and a pass
+needs a captured image, video, trace or recording.
+
+This is not the readiness gate. `ct-check.py --require-ready` rejects a receipt
+as stale once the product changed; history exists to compare receipts across
+product changes, so an old receipt for an older product is valid here.
+
+A receipt that fails these checks, or cannot be read, is listed with the
+reason, and is **not counted at all**: not as a pass, and not as a failure
+either, because a damaged record cannot be trusted in either direction. It is
+also never revived from the ledger (below). Receipts whose JSON cannot be read
+cannot be tied to a flow and are listed separately.
+
+## `flows`
+
+For each flow (every flow found in receipts or in `flows.yaml`, or just
+`--flow`), receipts in time order, each with run id, timestamp, status,
+product fingerprint (`product_sha256`), test hash (`test_sha256`, empty for
+agent-reported receipts) and evidence source (`executed` or `agent_reported`).
+Order is by `recorded_at`, then run id, then attempt id.
+
+Derived from that:
+
+- **Transitions**: each pass-to-fail and fail-to-pass step between neighbouring
+  receipts. If the product fingerprint, the test hash and the evidence source
+  are all unchanged, the transition is `flaky`: the same code and the same test
+  gave both answers. If any differs, it is `changed`, naming what changed
+  (`product`, `test`, `evidence_source`): a real change, not instability.
+- **Flaky groups**: receipts that share one product fingerprint, test hash and
+  evidence source and include both a pass and a fail, with the counts.
+- **Current streak**: how many of the latest receipts share the latest outcome,
+  and how many of those were executed rather than agent-reported.
+- **Stability label**, always printed with the numbers behind it:
+
+| Label | Meaning |
+|---|---|
+| `flaky` | some product fingerprint, **the latest one**, has both passes and fails |
+| `was_flaky` | an older fingerprint had mixed outcomes; the latest does not |
+| `stable_pass` | latest outcome is pass, no mixed outcomes, and at least 3 executed receipts in the streak |
+| `passing_thin_history` | passing, but fewer than 3 executed receipts in the streak |
+| `passing_agent_reported_only` | passing, and no receipt in the streak was executed |
+| `stable_fail` | latest outcome is fail with a streak of 3 or more |
+| `failing` | latest outcome is fail with a shorter streak |
+| `no_valid_receipts` | nothing usable on record |
+
+Agent-reported passes never make a flow `stable_pass`: nothing was executed.
+The threshold of 3 is a constant (`STABLE_MIN`), not a statistical claim; the
+printed counts are the evidence.
+
+## `bugs`
+
+For each bug in `bugs.yaml` that names flows (`flows`) and has a `fixed_in`,
+and for each of its flows, the tool looks for a failing receipt before the fix
+and a passing one after, on a different product fingerprint.
+
+Only fields that exist in `templates/bugs.yaml` are used: `id`, `status`,
+`flows`, `fixed_in`. The schema has no field naming a regression test; the
+flow is the test, so `flows` is what is read. `fixed_in` is documented as
+`{commit, run}`; the ct-fix skill also says a bare commit, so a string is read
+as a commit. A bug with no `flows` or no usable `fixed_in` is listed as not
+assessed, with what is missing. `found_in`, `proof` and `evidence` are not
+used.
+
+**The fix point** is the earliest valid receipt of that flow in the run named by
+`fixed_in.run`; if there is none, the earliest receipt whose recorded `commit`
+equals `fixed_in.commit` (7 characters or more, prefix match). Receipts in the
+fix run itself are never "before the fix". Verdicts per flow:
+
+| Verdict | Meaning |
+|---|---|
+| `fix_verified` | the last failure before the fix and a later pass at or after it have different product fingerprints, and nothing failed after that pass |
+| `no_failing_run_before_fix` | no valid failing receipt before the fix point: the bug was never seen failing on record |
+| `no_passing_run_after_fix` | a failure was on record, but no pass at or after the fix point |
+| `regressed` | verified, and then a later failing receipt. If it has the same fingerprint as the verifying pass it is marked as possibly flakiness; it is still reported |
+| `fix_unproven_same_fingerprint` | passes exist after the fix, but only on the product fingerprint that failed: that is flakiness or a missing change, not a fix |
+| `fix_not_on_record` | no valid receipt for the flow in `fixed_in.run` or at `fixed_in.commit` (pruned, never recorded, or invalid) |
+
+A bug naming several flows takes the worst verdict of its flows, in the order
+above. Attribution is by flow, not by assertion: a failure in the flow counts
+for the bug even if a different assertion failed. Whether the bug's `status` is
+`fixed` is not checked; `ct-check.py` owns that.
+
+## The ledger
+
+`ct-prune.py` deletes old run folders, and with them the receipts.
+`snapshot` copies the facts of every currently valid receipt into
+`.clickthrough/history.jsonl` first, so history survives:
+
+```bash
+python3 .clickthrough/bin/ct-history.py snapshot
+python3 .clickthrough/bin/ct-prune.py --older-than 90 --delete
+```
+
+Each line is one JSON object with the key (the receipt's project-relative
+path), flow id, run id, attempt id, `recorded_at`, status, product
+fingerprint, test hash, evidence source, commit, and `snapshot_at`. No
+artifacts, observations, commands, steps or other free text. Appending is
+idempotent: a receipt already in the ledger (by key) is never added again, so
+run `snapshot` as often as you like, for example before every prune. Invalid
+receipts are never recorded. The ledger is only ever appended to; nothing in
+this tool edits or deletes a line.
+
+`flows` and `bugs` merge ledger and live receipts by key. Facts from the ledger
+only (the receipt is gone) are marked `ledger only` in text output and
+`"source": "ledger"` in JSON, bug results say `uses_ledger_only_facts`, and
+`ledger_only_receipts` counts them per flow. Malformed or inconsistent ledger
+lines are reported and skipped. If the ledger and a receipt still on disk
+disagree, the receipt on disk is used, the key is listed as a conflict, and the
+ledger line is not changed.
+
+**The ledger is not tamper-proof.** It is a plain text file with no signature
+or hash chain. Anyone who can write to `.clickthrough/` can add, edit or remove
+lines, and a ledger-only fact has no artifacts left to check it against. Treat
+ledger-only facts as "recorded at the time", not as verified evidence, and do
+not use them for a release decision. If you keep the ledger in Git, review its
+diffs; it has no protection against a rewritten history. Because the ledger
+holds no artifacts, it contains nothing that needs the privacy handling raw
+runs do, but run ids, flow ids and hashes are still project data: do not
+publish it from a private project.
+
+## Limits
+
+- Hashing every artifact of every run on each call is thorough but slow on
+  projects with large videos or traces. `snapshot` once and prune.
+- A receipt shows what was recorded, not that the assertions were true. The
+  verdicts describe the record, as `ct-check.py` does.
+- A fingerprint change shows that the product content differed, not that the
+  change was the fix.
