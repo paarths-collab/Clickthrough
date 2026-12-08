@@ -1,0 +1,115 @@
+#!/usr/bin/env bash
+# Run every check CI runs, locally: shell syntax, skill frontmatter, unit
+# tests, an installer smoke test into a temporary project, and lint when ruff
+# is installed. Exits non-zero if any step fails. A step that did not run is
+# reported as skipped, never as passed.
+#
+#   scripts/verify
+#
+# Environment (mainly for tests/test_verify.py):
+#   PYTHON            interpreter to use (default: python3)
+#   CT_VERIFY_RUFF    ruff command to look for (default: ruff)
+#   CT_VERIFY_SKIP    space-separated steps not to run: shell frontmatter
+#                     unittest installer lint
+set -u
+
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$root" || exit 1
+
+PYTHON="${PYTHON:-python3}"
+ruff_cmd="${CT_VERIFY_RUFF:-ruff}"
+skip=" ${CT_VERIFY_SKIP:-} "
+
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/ct-verify.XXXXXX")" || exit 1
+trap 'rm -rf "$tmp"' EXIT
+
+failed=()
+skipped=()
+passed=()
+
+want() { # want <step>: true unless the step was named in CT_VERIFY_SKIP
+  case "$skip" in *" $1 "*) skipped+=("$1 (CT_VERIFY_SKIP)"); echo "== $1: skipped (CT_VERIFY_SKIP)"; return 1 ;; esac
+  return 0
+}
+
+record() { # record <step> <exit code>
+  if [ "$2" -eq 0 ]; then passed+=("$1"); echo "== $1: passed"
+  else failed+=("$1"); echo "== $1: FAILED"; fi
+}
+
+step_shell() {
+  bash -n install.sh && bash -n scripts/new-run.sh && bash -n scripts/collect-run.sh && bash -n scripts/verify
+}
+
+step_frontmatter() {
+  "$PYTHON" - <<'PY'
+import glob, re, yaml
+bad = []
+paths = sorted(glob.glob("skills/*/SKILL.md"))
+if not paths:
+    bad.append("no skills/*/SKILL.md files found")
+for path in paths:
+    text = open(path, encoding="utf-8").read()
+    meta = yaml.safe_load(text.split("---\n")[1])
+    folder = path.split("/")[1]
+    if meta.get("name") != folder or not re.fullmatch(r"[a-z0-9-]{1,64}", folder):
+        bad.append(f"{path}: name must equal the folder name")
+    if not meta.get("description") or len(meta["description"]) > 1024:
+        bad.append(f"{path}: description missing or over 1024 characters")
+if bad:
+    raise SystemExit("\n".join(bad))
+print(f"{len(paths)} skills ok")
+PY
+}
+
+step_unittest() {
+  "$PYTHON" -m unittest discover -s tests
+}
+
+step_installer() {
+  local target="$tmp/target"
+  mkdir -p "$target" || return 1
+  ( cd "$target" && git init -q ) || return 1
+  bash "$root/install.sh" both "$target" || return 1
+  bash "$root/install.sh" both "$target" || return 1 # second run must be idempotent
+  local installed expected
+  installed="$(ls "$target/.claude/skills" | wc -l | tr -d ' ')"
+  expected="$(ls "$root/skills" | wc -l | tr -d ' ')"
+  if [ "$installed" != "$expected" ]; then
+    echo "installed $installed skills, expected $expected"; return 1
+  fi
+  test -x "$target/.clickthrough/bin/ct-double.py" || { echo "ct-double.py not installed executable"; return 1; }
+  test -x "$target/.clickthrough/bin/ct-inventory.py" || { echo "ct-inventory.py not installed executable"; return 1; }
+  grep -q "clickthrough:start" "$target/CLAUDE.md" || { echo "CLAUDE.md block missing"; return 1; }
+}
+
+step_lint() {
+  "$ruff_cmd" check .
+}
+
+if want shell; then step_shell; record shell $?; fi
+if want frontmatter; then step_frontmatter; record frontmatter $?; fi
+if want unittest; then step_unittest; record unittest $?; fi
+if want installer; then step_installer; record installer $?; fi
+if want lint; then
+  if command -v "$ruff_cmd" >/dev/null 2>&1; then
+    step_lint; record lint $?
+  else
+    skipped+=("lint (ruff not installed)")
+    echo "== lint: ruff not installed, lint skipped (pip install -r requirements-dev.txt)"
+  fi
+fi
+
+echo
+echo "verify summary"
+echo "  passed:  ${passed[*]:-none}"
+echo "  skipped: ${skipped[*]:-none}"
+echo "  failed:  ${failed[*]:-none}"
+if [ "${#failed[@]}" -gt 0 ]; then
+  exit 1
+fi
+if [ "${#skipped[@]}" -gt 0 ]; then
+  echo "verify: OK, but some steps did not run (see skipped above)"
+else
+  echo "verify: OK"
+fi
