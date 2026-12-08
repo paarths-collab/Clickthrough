@@ -1,9 +1,22 @@
-# User-flow tests on every pull request.
+# Clickthrough on every pull request: run the user flows in CI, then gate.
 #
-# Copy to .github/workflows/clickthrough.yml once clickthrough-tests/stack/ exists
-# (see the ct-env skill), then adjust the "Set up the toolchain" step for
-# this project's language. It starts the disposable test stack, runs every
-# flow test, and keeps the evidence as a build artifact.
+# Copy to .github/workflows/clickthrough.yml. Receipts live under
+# .clickthrough/runs/, which is Git-ignored, so a fresh checkout has none. This job
+# therefore executes the flows itself (boot, run each flow through the runner, gate)
+# and only then asks whether the result is READY. Gating without running can never
+# pass.
+#
+# Look for "FILL IN" below: the toolchain setup, and how a test file is run.
+# The result appears as the job summary, as annotations on the run, and as JUnit
+# XML in the evidence artifact. See docs/pull-requests.md.
+#
+# Safety choices (change them only on purpose):
+#  - `pull_request`, never `pull_request_target`: a fork's code runs without
+#    secrets and with a read-only token.
+#  - Actions are pinned by full commit SHA; the version is in the comment. To
+#    update one, look up the new tag's commit in the action's own repository.
+#  - Values from the event or the registry go in `env:` or argument lists, never
+#    straight into a `run:` script.
 name: user flows
 
 on:
@@ -13,54 +26,105 @@ on:
 permissions:
   contents: read
 
+# A newer push to the same pull request replaces the run in progress.
+concurrency:
+  group: clickthrough-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   flows:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      # Set up the toolchain: replace with what this project needs, e.g.
-      # actions/setup-node, actions/setup-python, dtolnay/rust-toolchain.
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      # FILL IN: this project's own toolchain, for example actions/setup-node,
+      # actions/setup-go or dtolnay/rust-toolchain (pin them by SHA too). The
+      # install, boot and seed commands come from `run:` in .clickthrough/flows.yaml.
       - name: Set up the toolchain
         run: echo "Add the project's toolchain setup here"
 
-      - name: Install
-        run: echo "Add the project's install command here (npm ci, pip install -r ..., cargo build)"
-
-      - name: Install the registry checker dependency
+      - name: Install the Clickthrough dependency
         run: python3 -m pip install 'PyYAML>=6.0,<7'
 
+      # Starts the stack as the registry's run.boot says, waits for every service
+      # check, then seeds if run.seed is declared. Only local, writable-test
+      # targets are touched.
       - name: Start the test stack
-        run: bash clickthrough-tests/stack/up && bash clickthrough-tests/stack/seed
-
-      - name: Run the flow tests
-        env:
-          CT_EVIDENCE_DIR: ${{ github.workspace }}/clickthrough-evidence
         run: |
-          # The command recorded in .clickthrough/flows.yaml under run.test_command.
-          python3 - <<'PY' > /tmp/ct-test-command
-          import yaml
-          print(yaml.safe_load(open(".clickthrough/flows.yaml"))["run"]["test_command"])
-          PY
-          bash -c "$(cat /tmp/ct-test-command)"
+          python3 .clickthrough/bin/ct-env.py up
+          if python3 -c 'import sys, yaml; sys.exit(0 if (yaml.safe_load(open(".clickthrough/flows.yaml")).get("run") or {}).get("seed") else 1)'; then
+            python3 .clickthrough/bin/ct-env.py seed
+          fi
 
-      # Tests must emit fresh execution receipts via ct.py run (see docs/runner.md).
-      - name: Require evidence-backed readiness
-        run: python3 .clickthrough/bin/ct-check.py --require-ready --json
+      # One receipt per flow, written by the runner from the test's own assertions.
+      # A failing flow does not stop this step: the gate below reports it. Flows
+      # for other targets (staging, production) are not run here and stay
+      # unverified, so the verdict cannot be READY until they are covered.
+      - name: Run every flow
+        env:
+          # FILL IN: the command that runs ONE test file, with the file appended.
+          # Examples: "node", "python3", "bash", "npx playwright test".
+          CT_TEST_RUNNER: REPLACE_ME
+          CT_ENVIRONMENT: GitHub Actions ${{ runner.os }}, commit ${{ github.sha }}
+        run: |
+          set -eu
+          if [ "$CT_TEST_RUNNER" = REPLACE_ME ]; then
+            echo "::error title=Clickthrough not configured::Set CT_TEST_RUNNER in the Run every flow step."
+            exit 1
+          fi
+          run_dir="$(python3 .clickthrough/bin/ct-new-run.py --mode recheck --harness github-actions)"
+          CT_RUN_ID="$(basename "$run_dir")"
+          export CT_RUN_ID
+          python3 - <<'PY'
+          import os, shlex, subprocess, sys, yaml
+          bin_dir = ".clickthrough/bin/"
+          registry = yaml.safe_load(open(".clickthrough/flows.yaml", encoding="utf-8"))
+          has_reset = bool((registry.get("run") or {}).get("reset"))
+          not_run = 0
+          for flow in registry.get("flows") or []:
+              if not flow.get("test_file") or (flow.get("target") or "local") != "local":
+                  print("not run here:", flow.get("id"))
+                  not_run += 1
+                  continue
+              if has_reset:  # known data before each flow
+                  subprocess.run([sys.executable, bin_dir + "ct-env.py", "reset"], check=True)
+              # Argument lists, no shell: nothing from the registry is parsed as a command.
+              command = [sys.executable, bin_dir + "ct.py", "run", "--flow", str(flow["id"]),
+                         "--run-id", os.environ["CT_RUN_ID"], "--target", "local",
+                         "--environment", os.environ["CT_ENVIRONMENT"], "--update", "--timeout", "300",
+                         "--", *shlex.split(os.environ["CT_TEST_RUNNER"]), flow["test_file"]]
+              subprocess.run(command)
+          print(not_run, "flow(s) not run here")
+          PY
+
+      # Gate and present: runs ct-check.py --require-ready and writes the job
+      # summary, annotations and JUnit XML. Exits 0 only for READY. NOT READY and
+      # CANNOT TELL (exit 2) and an unusable result (exit 1) all fail the job.
+      - name: Gate and summarize
+        if: ${{ !cancelled() }}
+        run: python3 .clickthrough/bin/ct-summary.py --run --annotations --junit .clickthrough/runs/junit.xml
 
       - name: Stop the test stack
-        if: always()
-        run: bash clickthrough-tests/stack/down || true
+        if: ${{ always() }}
+        run: python3 .clickthrough/bin/ct-env.py down || true
 
+      # The runs folder holds raw test output, traces and recordings. Anyone who can
+      # read this repository can download its artifacts, and on a public repository
+      # that is everyone: before keeping it there, confirm the tests record nothing
+      # private, or narrow `path` to the junit.xml and result.json files.
       - name: Keep the evidence
-        if: always()
-        uses: actions/upload-artifact@v4
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: clickthrough-evidence
-          path: |
-            clickthrough-evidence
-            .clickthrough/runs/
+          path: .clickthrough/runs/
           if-no-files-found: error
-          retention-days: 7
-          include-hidden-files: true
+          retention-days: 14
+          include-hidden-files: true  # .clickthrough is a hidden folder
