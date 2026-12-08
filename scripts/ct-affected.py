@@ -105,10 +105,11 @@ NODE_BUILTINS = {
     "string_decoder", "sys", "timers", "tls", "trace_events", "tty", "url", "util", "v8", "vm", "wasi",
     "worker_threads", "zlib",
 }
-JS_FROM = re.compile(r"""(?<![\w$.])(?:import|export)\b[^'"`;]*?\bfrom\s*(['"])([^'"\n]+)\1""")
-JS_SIDE_EFFECT = re.compile(r"""(?<![\w$.])import\s*(['"])([^'"\n]+)\1""")
+# A keyword right after a quote or a dash is a word in a string (`"--import", "tsx"`), not an import.
+JS_FROM = re.compile(r"""(?<![\w$.'"`-])(?:import|export)\b[^'"`;]*?\bfrom\s*(['"])([^'"\s,][^'"\n]*)\1""")
+JS_SIDE_EFFECT = re.compile(r"""(?<![\w$.'"`-])import\s*(['"])([^'"\s,][^'"\n]*)\1""")
 # require(...) / import(...): a whole literal, or a literal or template that a computed part follows.
-JS_CALL = re.compile(r"""(?<![\w$.])(?:require|import)\s*\(\s*"""
+JS_CALL = re.compile(r"""(?<![\w$.'"`-])(?:require|import)\s*\(\s*"""
                      r"""(?:(['"])([^'"\n]*)\1(\s*[),])?|`([^`]*)`(\s*[),])?|(?=[^\s)]))""")
 PY_DYNAMIC = re.compile(r"""\b(?:import_module|__import__)\s*\(\s*(?:(['"])([\w.]+)\1)?""")
 PY_IMPORT_LINE = re.compile(r"^\s*(?:from\s+(\.*)([\w.]*)\s+import\s+([\w\s,*()]+)|import\s+([\w.\s,]+))", re.M)
@@ -209,6 +210,12 @@ def python_dotted_suffixes(path):
     return {".".join(parts[i:]) for i in range(len(parts))}
 
 
+def in_comment_line(text, position, markers):
+    """True when the line holding `position` is a comment from its start (after indentation)."""
+    line = text[text.rfind("\n", 0, position) + 1:position].lstrip()
+    return line.startswith(markers)
+
+
 def python_imports(text):
     """[(level, module, names)] for static imports, and whether a computed module name is loaded."""
     found, dynamic = [], False
@@ -230,6 +237,8 @@ def python_imports(text):
             elif isinstance(node, ast.ImportFrom):
                 found.append((node.level or 0, node.module or "", [a.name for a in node.names]))
     for m in PY_DYNAMIC.finditer(text):
+        if in_comment_line(text, m.start(), ("#",)):
+            continue
         if m.group(2):
             name = m.group(2)
             level = len(name) - len(name.lstrip("."))
@@ -309,6 +318,8 @@ class ImportGraph:
             literal = m.group(2) if m.group(1) else m.group(4)
             if literal and (m.group(3) or m.group(5)) and "${" not in literal:
                 specs.append(literal)
+            elif in_comment_line(text, m.start(), ("//", "/*", "*")):
+                continue  # prose such as "// Dynamic import (SSR-safe)"; a trailing comment still counts
             else:
                 prefix = (literal or "").split("${", 1)[0]
                 if prefix.startswith(("./", "../")):

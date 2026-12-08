@@ -439,6 +439,35 @@ class AffectedTest(Fixture):
         code, report = self.run_tool()
         self.assertEqual((code, report["flows_to_run"]), (0, ["F001"]))
 
+    # Found on real code: words that look like imports but are not.
+
+    def test_import_flag_in_a_string_is_not_a_specifier(self):
+        # `"--import", "tsx"` once read as importing the module ", " and, with an alias
+        # declared, widened every change in the project.
+        self.write("tsconfig.json", '{"compilerOptions": {"baseUrl": ".", "paths": {"@/*": ["src/*"]}}}\n')
+        self.write("scripts/smoke.ts", 'const NODE_TEST = ["node", "--import", "tsx", "--test"];\n')
+        self.imported_helper("src/settings/page.js", "import { fmt } from '../projects/format';\n")
+        code, report = self.run_tool()
+        self.assertEqual((code, report["flows_to_run"]), (0, ["F001", "F003"]), report["whole_product_files"])
+
+    def test_import_in_a_comment_line_is_not_a_computed_import(self):
+        self.imported_helper("src/settings/page.js", "// Dynamic import (SSR-safe)\n/* require (x) */\n"
+                             " * import (something)\nimport { fmt } from '../projects/format';\n")
+        code, report = self.run_tool()
+        self.assertEqual((code, report["flows_to_run"]), (0, ["F001", "F003"]), report["whole_product_files"])
+
+    def test_python_import_module_in_a_comment_is_not_computed(self):
+        self.write_registry(lambda r: r["surfaces"][0]["covers"].append("app/util.py"))
+        self.imported_helper("src/settings/views.py", "# avoid importlib.import_module(name) here\n"
+                             "from app.util import x\n", helper="app/util.py")
+        code, report = self.run_tool()
+        self.assertEqual((code, report["flows_to_run"]), (0, ["F001", "F003"]), report["whole_product_files"])
+
+    def test_computed_import_after_code_on_the_same_line_still_widens(self):
+        self.imported_helper("src/settings/page.js", "const a = 'http://x'; const m = import(name);\n")
+        code, report = self.run_tool()
+        self.assertEqual(code, 3)
+
     def test_unit_test_importer_does_not_widen(self):
         self.imported_helper("src/projects/format.test.js", "import { fmt } from './format';\n")
         code, report = self.run_tool()
