@@ -216,6 +216,17 @@ def in_comment_line(text, position, markers):
     return line.startswith(markers)
 
 
+def statements(tree):
+    """Every statement in a module, at any depth. An import is always a statement, so
+    expressions (most of a module's nodes) need not be visited."""
+    stack = [tree]
+    while stack:
+        node = stack.pop()
+        yield node
+        for field in ("body", "orelse", "finalbody", "handlers", "cases"):
+            stack.extend(child for child in getattr(node, field, None) or () if isinstance(child, ast.AST))
+
+
 def python_imports(text):
     """[(level, module, names)] for static imports, and whether a computed module name is loaded."""
     found, dynamic = [], False
@@ -231,7 +242,7 @@ def python_imports(text):
                 names = [n.split()[0] for n in m.group(3).replace("(", " ").replace(")", " ").split(",") if n.strip()]
                 found.append((len(m.group(1)), m.group(2), names))
     else:
-        for node in ast.walk(tree):
+        for node in statements(tree):
             if isinstance(node, ast.Import):
                 found += [(0, alias.name, []) for alias in node.names]
             elif isinstance(node, ast.ImportFrom):
@@ -270,6 +281,8 @@ class ImportGraph:
         self.packages, self.dependencies, self.alias_files = {}, set(), []
         self.read_config()
         for path in sorted(self.files):
+            if set(PurePosixPath(path).parts) & (OWN - TEST_DIRS):
+                continue  # the pack's own tooling and records never import product code
             if path.endswith(JS_HOSTS):
                 self.read_js(path)
             elif path.endswith(".py"):
@@ -493,9 +506,14 @@ def registry_changes(before, after):
     return keys, changed
 
 
-def analyse(project, base, registry_path=None, changed=None):
+def analyse(project, base, registry_path=None, changed=None, cache=None):
     """The selection for the changes between `base` and the working tree, or for
-    `changed` = (git top, [project-relative paths]) when the caller worked them out."""
+    `changed` = (git top, [project-relative paths]) when the caller worked them out.
+
+    `cache` (a dict) lets several calls on one working tree share the code-map scan and
+    the import graph. The graph is rebuilt when a call's changed files include one it
+    has not seen (a deleted file), so every call resolves imports of its own changes."""
+    cache = {} if cache is None else cache
     project = Path(project).resolve()
     registry_path = Path(registry_path) if registry_path else project / ".clickthrough" / "flows.yaml"
     data = load_registry(registry_path)
@@ -529,8 +547,10 @@ def analyse(project, base, registry_path=None, changed=None):
         else:
             product_files.append(path)
 
-    module = inventory_module() if product_files else None
-    fresh, saved = load_inventory_items(project, module) if product_files else ([], [])
+    if product_files and "inventory" not in cache:
+        module = inventory_module()
+        cache["inventory"] = (module, *load_inventory_items(project, module))
+    module, fresh, saved = cache["inventory"] if product_files else (None, [], [])
     fresh_by_file, by_file = {}, {}
     for item in fresh:
         fresh_by_file.setdefault(where_file(item), []).append(item)
@@ -619,7 +639,11 @@ def analyse(project, base, registry_path=None, changed=None):
             continue
         # About to narrow: first find every file that imports this one.
         if graph is None:
-            graph = ImportGraph(project, files, module.is_test_path)
+            # A deleted file is resolved only if the graph knows it: rebuild when this
+            # call's changes name a path the shared graph has not seen.
+            if "graph" not in cache or not {p for p in files if not p.startswith("../")} <= cache["graph"].files:
+                cache["graph"] = ImportGraph(project, files, module.is_test_path)
+            graph = cache["graph"]
         problem, entries, tests = follow(path)
         if problem:
             (whole if problem[0] == "whole" else unmatched).append({"file": path, "reason": problem[1]})
@@ -794,6 +818,7 @@ def analyse_receipts(project, registry_path=None):
     combined = {key: [] for key in keys}
     run_problems, per_run, changed_all, unmapped = [], [], set(), []
     states = new_run_module().file_state if groups else None
+    cache = {}  # one code-map scan and import graph for every run
     for run_id, members in groups.items():
         run = read_json(project / ".clickthrough" / "runs" / run_id / "run.json")
         problem = run_problem(project, run_id, run, members, flows_by_id)
@@ -810,7 +835,7 @@ def analyse_receipts(project, registry_path=None):
                 files.discard(path)
             else:
                 files.add(path)
-        report = analyse(project, run["commit"], registry_path, changed=(top, sorted(files)))
+        report = analyse(project, run["commit"], registry_path, changed=(top, sorted(files)), cache=cache)
         changed_all.update(files)
         for key in keys:
             combined[key] += [dict(entry, run=run_id) for entry in report[key]]

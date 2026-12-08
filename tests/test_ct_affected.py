@@ -1,6 +1,8 @@
 """Tests for scripts/ct-affected.py: change-aware flow selection."""
+import importlib.util
 import json
 import os
+from pathlib import Path
 import shutil
 import subprocess
 import sys
@@ -11,6 +13,14 @@ import yaml
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCRIPT = os.path.join(ROOT, "scripts", "ct-affected.py")
+
+
+def load_script():
+    """ct-affected.py as a module, for checks that need its internals."""
+    spec = importlib.util.spec_from_file_location("ct_affected_under_test", SCRIPT)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 REGISTRY = {
     "version": 2,
@@ -467,6 +477,28 @@ class AffectedTest(Fixture):
         self.imported_helper("src/settings/page.js", "const a = 'http://x'; const m = import(name);\n")
         code, report = self.run_tool()
         self.assertEqual(code, 3)
+
+    def test_imports_nested_in_blocks_are_found(self):
+        self.write_registry(lambda r: r["surfaces"][0]["covers"].append("app/util.py"))
+        self.imported_helper("src/settings/views.py", "import os\ntry:\n    pass\nexcept ImportError:\n    pass\n"
+                             "class A:\n    def f(self):\n        if os:\n            with open('x') as h:\n"
+                             "                for _ in h:\n                    from app.util import x\n",
+                             helper="app/util.py")
+        code, report = self.run_tool()
+        self.assertEqual((code, report["flows_to_run"]), (0, ["F001", "F003"]))
+
+    def test_tooling_folders_are_not_read_for_imports(self):
+        # The pack's own scripts (.clickthrough/bin, .claude) are large and never import product code;
+        # flow test folders are still read.
+        self.write(".clickthrough/bin/tool.py", "import app.util\n")
+        self.write(".claude/hooks/hook.js", "require('../../src/projects/format');\n")
+        self.write("clickthrough-tests/helpers.py", "import app.util\n")
+        module = load_script()
+        graph = module.ImportGraph(Path(self.dir), [], lambda path: False)
+        readers = set().union(*graph.by_name.values(), *graph.by_path.values(), *graph.by_stem.values())
+        self.assertNotIn(".clickthrough/bin/tool.py", readers)
+        self.assertNotIn(".claude/hooks/hook.js", readers)
+        self.assertIn("clickthrough-tests/helpers.py", readers)
 
     def test_unit_test_importer_does_not_widen(self):
         self.imported_helper("src/projects/format.test.js", "import { fmt } from './format';\n")

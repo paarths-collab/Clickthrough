@@ -8,7 +8,7 @@ import unittest
 import yaml
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from test_ct_affected import ROOT, Fixture  # noqa: E402  (a Git repository with four flows)
+from test_ct_affected import ROOT, Fixture, load_script  # noqa: E402  (a Git repository with four flows)
 
 NEW_RUN = os.path.join(ROOT, "scripts", "ct-new-run.py")
 
@@ -123,6 +123,31 @@ class ReceiptsTest(Fixture):
         self.assertEqual(code, 0)
         self.assertIn("each flow's receipt", result.stdout)
         self.assertIn("      no receipt", result.stdout)
+
+    def test_several_runs_scan_the_project_once(self):
+        # Each run is judged separately, but the code map and the import graph are the
+        # same for all of them: building them per run made the selection N times slower.
+        first = self.new_run()
+        self.record(first, ["F001", "F002"])
+        second = self.new_run()
+        self.record(second, ["F003", "F004"])
+        self.write("src/projects/page.js", "// edited\n", "a")
+        module = load_script()
+        built = []
+        original = module.ImportGraph
+
+        def counting(*args, **kwargs):
+            built.append(1)
+            return original(*args, **kwargs)
+
+        module.ImportGraph = counting
+        scans = []
+        real_scan = module.load_inventory_items
+        module.load_inventory_items = lambda *a: scans.append(1) or real_scan(*a)
+        report = module.analyse_receipts(self.dir)
+        self.assertEqual(report["flows_to_run"], ["F001"])
+        self.assertEqual(len(report["per_run"]), 2)
+        self.assertEqual((len(built), len(scans)), (1, 1))
 
     def test_base_and_since_receipts_are_exclusive(self):
         result = subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "ct-affected.py"), "--base", "HEAD",
