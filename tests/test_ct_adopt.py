@@ -424,6 +424,31 @@ class WrapTest(TempProject):
         missing = cli('wrap', '--project', str(self.root), '--proposal', 'P900', '--flow', 'F404', '--script')
         self.assertEqual(missing.returncode, 1)
 
+    def test_wrapper_removes_an_old_report_before_running(self):
+        proposal = self.accept('e2e/projects.spec.ts')
+        script = cli('wrap', '--project', str(self.root), '--proposal', proposal['id'], '--script').stdout
+        lines = script.splitlines()
+        run_line = next(i for i, line in enumerate(lines) if line.startswith('PLAYWRIGHT_JUNIT_OUTPUT_FILE'))
+        remove = [i for i, line in enumerate(lines) if line.startswith('rm -f "$REPORT"')]
+        # A test command that writes no report, with a passing report from an earlier run (written this
+        # second, so neither the file time nor a whole-second start time can tell them apart).
+        lines[run_line] = 'true'
+        script = '\n'.join(lines).replace('python3 .clickthrough', f'{shlex.quote(sys.executable)} .clickthrough') + '\n'
+        bin_dir = self.root / '.clickthrough/bin'
+        bin_dir.mkdir(parents=True, exist_ok=True)
+        for name in ('ct-adopt.py', 'ct_core.py'):
+            shutil.copy2(ROOT / 'scripts' / name, bin_dir / name)
+        evidence = self.root / 'evidence'
+        evidence.mkdir()
+        (evidence / 'adopt-report.xml').write_text(junit('<testcase name="from an earlier run"/>'))
+        out = self.root / 'assertions.json'
+        result = subprocess.run(['bash', '-c', script], cwd=self.root, text=True, capture_output=True, timeout=60,
+                                env=dict(os.environ, CT_ASSERTIONS_FILE=str(out), CT_EVIDENCE_DIR=str(evidence)))
+        self.assertNotEqual(result.returncode, 0, result.stderr)
+        self.assertIn('report not found', result.stderr)
+        self.assertFalse(out.exists())
+        self.assertTrue(remove and remove[0] < run_line)
+
     def test_go_wrapper_redirects_json_to_the_report(self):
         make(self.root, {'go.mod': 'module example.test/app\n', 'api/cart_test.go': 'package api\nfunc TestAddItem(t *testing.T) {}\n'})
         cli('propose', '--project', str(self.root))
@@ -504,6 +529,37 @@ class ConvertTest(TempProject):
         iso = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(time.time() - 7200))
         result, data = self.convert(path, 'from-junit', iso)
         self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_junit_timestamp_older_than_the_run_is_refused(self):
+        old_aware = time.strftime('%Y-%m-%dT%H:%M:%S+00:00', time.gmtime(time.time() - 3600))
+        old_naive = time.strftime('%Y-%m-%dT%H:%M:%S.123456', time.gmtime(time.time() - 3 * 86400))
+        for stamp in (old_aware, old_naive):
+            with self.subTest(stamp):
+                xml = f'<?xml version="1.0"?><testsuite timestamp="{stamp}"><testcase name="a"/></testsuite>'
+                result, data = self.convert(self.report(xml))   # file written now: only the in-report time is old
+                self.assertEqual(result.returncode, 3, result.stderr)
+                self.assertIn('testsuite timestamp', result.stderr)
+                self.assertIsNone(data)
+        # A zone-less time from this run is accepted whatever local zone wrote it.
+        fresh = time.strftime('%Y-%m-%dT%H:%M:%S', time.localtime())
+        xml = f'<?xml version="1.0"?><testsuite timestamp="{fresh}"><testcase name="a"/></testsuite>'
+        result, data = self.convert(self.report(xml))
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_go_event_time_older_than_the_run_is_refused(self):
+        def events(stamp):
+            return '\n'.join(json.dumps(e) for e in [
+                {'Time': stamp, 'Action': 'run', 'Package': 'p', 'Test': 'TestA'},
+                {'Time': stamp, 'Action': 'pass', 'Package': 'p', 'Test': 'TestA'}])
+        old = time.strftime('%Y-%m-%dT%H:%M:%S.123456789Z', time.gmtime(time.time() - 3600))
+        result, data = self.convert(self.report(events(old), 'go.json'), 'from-json')
+        self.assertEqual(result.returncode, 3, result.stderr)
+        self.assertIn('go test event Time', result.stderr)
+        self.assertIsNone(data)
+        fresh = time.strftime('%Y-%m-%dT%H:%M:%S.5Z', time.gmtime())
+        result, data = self.convert(self.report(events(fresh), 'go.json'), 'from-json')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(data[0]['passed'])
 
     def test_hostile_strings_are_redacted_capped_and_cleaned(self):
         secret = 'Authorization: Bearer abcdefghijklmnop1234567890 and password=hunter2hunter2'

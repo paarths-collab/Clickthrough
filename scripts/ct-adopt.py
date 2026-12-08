@@ -492,6 +492,36 @@ def parse_since(value):
     return parsed.timestamp()
 
 
+FURTHEST_BEHIND_UTC = 12 * 3600   # UTC-12: the furthest any local clock runs behind UTC
+
+
+def report_time(text):
+    """Epoch seconds for an ISO-8601 time written in a report, or None if it cannot be read. A time without a
+    zone is read as the latest instant it could mean (local time at UTC-12), so it is only called stale when
+    it is older than the run start in every zone."""
+    if not isinstance(text, str):
+        return None
+    value = text.strip().replace('Z', '+00:00')
+    # exactly six fraction digits, which Python 3.9 needs: go test -json writes up to nine, trimmed
+    value = re.sub(r'\.(\d+)', lambda m: '.' + (m.group(1) + '000000')[:6], value, count=1)
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=timezone.utc).timestamp() + FURTHEST_BEHIND_UTC
+    return parsed.timestamp()
+
+
+def refuse_older(times, since, where):
+    """Refuse a report whose own recorded times say it ran before this run started (2 s slack)."""
+    known = [t for t in times if t is not None]
+    if known and min(known) < since - 2:
+        raise Refused('report says it ran before this run started (%s %s, run started %s): stale report'
+                      % (where, datetime.fromtimestamp(min(known), timezone.utc).isoformat(timespec='seconds'),
+                         datetime.fromtimestamp(since, timezone.utc).isoformat(timespec='seconds')))
+
+
 def load_report(path, since):
     path = Path(path)
     try:
@@ -534,7 +564,7 @@ def refuse_declarations(data):
         raise BadInput('report is not valid XML: ' + sanitize(error, 120))
 
 
-def junit_results(data):
+def junit_results(data, since=None):
     refuse_declarations(data)
     try:
         root = ET.fromstring(data)
@@ -542,6 +572,10 @@ def junit_results(data):
         raise BadInput('report is not valid XML: ' + sanitize(error, 120))
     if root.tag not in ('testsuites', 'testsuite'):
         raise BadInput(f'not a JUnit report: root element is <{sanitize(root.tag, 40)}>')
+    if since is not None:
+        suites = [root] + [s for s in root.iter('testsuite') if s is not root]
+        refuse_older([report_time(s.get('timestamp')) for s in suites if s.get('timestamp')], since,
+                     'testsuite timestamp')
     results = []
     for case in root.iter('testcase'):
         outcome, message = 'passed', ''
@@ -606,6 +640,7 @@ def json_results(data, since):
                 events.append(item)
         if not events:
             raise BadInput('report is not valid JSON, and has no go test -json events')
+        refuse_older([report_time(e.get('Time')) for e in events if e.get('Time')], since, 'go test event Time')
         return go_results(events)
     if isinstance(doc, dict) and 'testResults' in doc:
         return jest_results(doc, since)
@@ -797,7 +832,7 @@ def to_assertions(results, allow_skips, case_ids, check_ids):
 def convert(args, kind):
     since = parse_since(args.since)
     data = load_report(args.report, since)
-    results = junit_results(data) if kind == 'junit' else json_results(data, since)
+    results = junit_results(data, since) if kind == 'junit' else json_results(data, since)
     assertions, skipped = to_assertions(results, args.allow_skips, args.case_id, args.check_id)
     out = args.out or os.environ.get('CT_ASSERTIONS_FILE')
     failing = sum(1 for a in assertions if not a['passed'])
@@ -1084,6 +1119,7 @@ def wrapper_script(entry, case, flow_id, case_ids, check_ids):
         ': "${CT_ASSERTIONS_FILE:?run this through ct.py run --flow ... -- bash <this file>}"',
         'EVIDENCE="${CT_EVIDENCE_DIR:-$(dirname "$CT_ASSERTIONS_FILE")}"',
         f'REPORT="$EVIDENCE/adopt-report{ext}"',
+        'rm -f "$REPORT" "$REPORT.txt"  # a report left from an earlier run must not be read as this one',
         'STARTED=$(date +%s)',
         line,
         'CODE=$?',
