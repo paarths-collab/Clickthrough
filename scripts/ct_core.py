@@ -388,13 +388,13 @@ def registry_lock(root):
 
 @contextlib.contextmanager
 def interrupts_held(drop=False):
-    """Hold Ctrl-C and SIGTERM until the block ends, so it cannot stop halfway.
+    """Hold Ctrl-C, SIGTERM and a hang-up (SIGHUP) until the block ends, so it cannot stop halfway.
 
     A signal that arrived meanwhile is delivered when the block ends; with
     drop=True it is discarded instead (use it once the result is committed and
     only reporting it is left, so a late stop cannot hide a recorded result)."""
     import signal
-    held = (signal.SIGINT, signal.SIGTERM)
+    held = held_signals()
     previous = signal.pthread_sigmask(signal.SIG_BLOCK, held)
     try:
         yield
@@ -407,10 +407,16 @@ def interrupts_held(drop=False):
             signal.signal(number, signal.SIG_DFL if handler is None else handler)
 
 
+def held_signals():
+    """The stop signals the runner treats alike: Ctrl-C, SIGTERM and, where it exists, SIGHUP (a closed terminal)."""
+    import signal
+    return tuple(getattr(signal, name) for name in ('SIGINT', 'SIGTERM', 'SIGHUP') if hasattr(signal, name))
+
+
 def unblock_interrupts():
     """For preexec_fn: a child started inside interrupts_held() must not inherit the held mask."""
     import signal
-    signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGINT, signal.SIGTERM})
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, set(held_signals()))
 
 
 class UnsafeEdit(ValueError):
