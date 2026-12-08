@@ -36,6 +36,34 @@ python3 .clickthrough/bin/ct.py resume
 python3 .clickthrough/bin/ct.py recheck
 ```
 
+`doctor` is the first-run check. It needs only Python, so it still answers
+when PyYAML or the install is missing. It prints JSON with a `checks` list,
+each entry `{id, ok, required, detail, fix}`, where `fix` is the command or
+sentence that puts a failing check right:
+
+- Required, exit 1 when one fails: `python` (3.10 or newer), `pyyaml`,
+  `install` (the tools, the guide and the rules block in `CLAUDE.md` or
+  `AGENTS.md`), `gitignore` (the private run folders are ignored) and
+  `registry` (`flows.yaml` parses).
+- Audit stages, reported but never a failure: `inventory` and `coverage`. A
+  fresh install has no inventory yet; `next_action` then names the command
+  that generates it.
+- Browser quick check, optional: `playwright` (the pinned version), `chromium`
+  (a downloaded build exists; it is not launched), `docker` (the sandbox image
+  is built) and `clickthrough.json` (valid, when present).
+
+`next_action` is the `fix` of the first failing required check, otherwise the
+next stage. Every other `ct.py` command exits 2 with the install command when
+PyYAML is missing. `ct.py --help` also lists the quick-check commands `init`,
+`check` and `verify`.
+
+Run from the product root, or pass `--project DIR` before or after the command;
+`init`, `check` and `verify` accept it too and then work in `DIR`. In a folder
+without `.clickthrough/flows.yaml`, `status`, `resume`, `recheck`, `run` and
+`record` exit 2 and name the installer and `--project`. `run` and `record`
+refuse, with exit 1 and the step to take, a flow that is not registered, a
+target that is not declared and a run ID that does not exist.
+
 Keep the printed run ID: `CURRENT` is only a convenience for interactive use.
 All seven modes are accepted: review, auto, discover, continue, update, fix,
 recheck. Starting a run never executes tests or changes the product.
@@ -87,6 +115,18 @@ python3 .clickthrough/bin/ct.py run --flow F001 --run-id RUN_ID \
   --timeout 300 -- python3 clickthrough-tests/F001.py
 ```
 
+A flow that declares `target:` gets a receipt only from that target: `run` and
+`record` refuse any other `--target` before anything runs, so a flow declared
+for staging cannot be marked passed by a local run. A flow declared `target:
+code` is checked by reading code and gets no receipt. A flow that declares no
+target runs on whichever declared target `--target` names. `ct-parallel.py`
+starts each flow through `ct.py run`, so it reports such a flow as refused and
+runs the others.
+
+The runner sets `CT_FLOW_ID` to the `--flow` value for the command, replacing
+any inherited value, so a test that covers several journeys can check that it
+is recording the one the receipt names.
+
 Arguments after `--` are executed as an argument vector, without a shell. For a
 shell pipeline, explicitly invoke `bash -c`. `--artifact PATH` attaches another
 project-relative file. Without `--update`, the command prints the registry patch
@@ -103,6 +143,8 @@ content. Git-ignored runtime data is not part of the product fingerprint;
 describe the dataset, services and stubs in the environment. A run that times
 out, crashes or writes no valid assertions is recorded as a failure, and with
 `--update` it replaces any earlier pass.
+Ctrl-C, SIGTERM or a closed terminal (SIGHUP) stops the test's whole process
+group, exits 130 and records no result.
 These records detect drift and missing evidence; they cannot certify the truth
 of assertions written by an agent. Secrets and binary recordings remain private.
 
@@ -290,8 +332,24 @@ python3 .clickthrough/bin/ct.py export .clickthrough/runs/RUN_ID/evidence/reques
 
 Comparisons include changed statuses, removed flows and the next action. Export
 redacts credential keys recursively and known credential patterns; add
-`--redact-key` or `--redact-pattern` for project-specific fields. It refuses binary
-exports and overwriting existing files. Review the derivative for personal data
+`--redact-key` or `--redact-pattern` for project-specific fields. It copies only
+`.json`, `.jsonl`, `.txt`, `.log` and `.md` files: screenshots, recordings, traces
+and report pages stay private. It never overwrites an existing file.
+
+The browser quick check's `report.html` links its screenshots, recordings and
+traces, so it is not shareable as it is. For a version that is:
+
+```bash
+python3 .clickthrough/bin/ct.py export --from-browser-run .clickthrough/runs/browser-RUN \
+  --out .clickthrough/shared/browser-check.md
+```
+
+It writes Markdown from that folder's `summary.json`: the status and mode, the
+note that only configured checks ran, and for each journey its status, error,
+warnings, steps and accessibility counts, plus the comparison when there is
+one. Captures are counted as withheld and never named or linked. Text typed
+into the page is shown as `<entered text>`, the project and home folders as
+`<project>` and `<home>`, and credential patterns are masked as in any export. Review the derivative for personal data
 and unknown secrets before sharing. No pattern-based scanner can guarantee all
 sensitive content is removed. Never commit raw traces or session logs.
 

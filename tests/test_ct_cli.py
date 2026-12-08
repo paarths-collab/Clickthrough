@@ -1,0 +1,261 @@
+"""`ct.py` as a command: what it tells the test, what it refuses, and what its errors say."""
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+import yaml
+
+ROOT = Path(__file__).resolve().parent.parent
+CT = str(ROOT / 'scripts/ct.py')
+
+# Records what the runner told it, then passes. With CT_FIXTURE_HANG it writes its pid and hangs.
+FIXTURE_TEST = '''
+import json, os, sys, time
+from pathlib import Path
+if os.environ.get('CT_FIXTURE_HANG'):
+    Path('clickthrough-tests/hang.pid').write_text(str(os.getpid()))
+    time.sleep(60)
+seen = {name: os.environ.get(name) for name in ('CT_FLOW_ID',)}
+Path(os.environ['CT_ASSERTIONS_FILE']).write_text(json.dumps(
+    [{'expected': 'fixture ran', 'observed': json.dumps(seen, sort_keys=True), 'passed': True}]))
+'''
+
+
+def call(root, *args, env=None, cwd=None):
+    return subprocess.run([sys.executable, CT, *args], cwd=cwd or root, text=True, capture_output=True,
+                          env={**os.environ, **(env or {})}, timeout=120)
+
+
+WALK = json.dumps({'tool': 'fixture browser', 'steps': [{'do': 'open the page', 'saw': 'the page'}],
+                   'assertions': [{'expected': 'page opens', 'observed': 'it opened', 'passed': True}]})
+
+
+def make_project(root, flows, targets=('local',)):
+    """A minimal project: one product file, one fixture test, a registry and a run. Returns the run id."""
+    root = Path(root)
+    (root / 'value.txt').write_text('correct')
+    (root / 'o.json').write_text(WALK)   # an agent's walk for `record`; written before the run, which pins the product
+    (root / 'clickthrough-tests').mkdir()
+    (root / 'clickthrough-tests/F.py').write_text(FIXTURE_TEST)
+    (root / '.clickthrough').mkdir()
+    registry = {'version': 2, 'targets': [{'name': name, 'data': 'writable-test', 'confirmed_by': 'fixture'} for name in targets],
+                'flows': [dict({'id': fid, 'status': 'untested', 'test_file': 'clickthrough-tests/F.py'}, **extra)
+                          for fid, extra in flows]}
+    (root / '.clickthrough/flows.yaml').write_text(yaml.safe_dump(registry, sort_keys=False))
+    out = subprocess.run([sys.executable, str(ROOT / 'scripts/ct-new-run.py'), '--project', str(root)],
+                         cwd=root, text=True, capture_output=True)
+    assert out.returncode == 0, out.stderr
+    return Path(out.stdout.strip()).name
+
+
+def run_flow(root, run_id, flow, target='local', update=True, env=None):
+    return call(root, 'run', '--flow', flow, '--run-id', run_id, '--target', target, '--environment', 'fixture',
+                *(['--update'] if update else []), '--', sys.executable, 'clickthrough-tests/F.py', env=env)
+
+
+def registry(root):
+    return yaml.safe_load((Path(root) / '.clickthrough/flows.yaml').read_text())
+
+
+def receipts(root):
+    return list((Path(root) / '.clickthrough/runs').glob('*/evidence/*/result.json'))
+
+
+class FlowIdTest(unittest.TestCase):
+    def test_run_tells_the_command_which_flow_it_is_recording(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run_id = make_project(tmp, [('F001', {}), ('F002', {})])
+            # An inherited value (a shell export, or an outer runner) must not survive.
+            for flow in ('F001', 'F002'):
+                out = run_flow(tmp, run_id, flow, env={'CT_FLOW_ID': 'F999'})
+                self.assertEqual(out.returncode, 0, out.stderr)
+                receipt = json.loads((Path(tmp) / json.loads(out.stdout)['last_run']['result']).read_text())
+                self.assertEqual(json.loads(receipt['assertions'][0]['observed']), {'CT_FLOW_ID': flow})
+
+
+class NextStepTest(unittest.TestCase):
+    """An error says what to do next, not just what went wrong."""
+
+    def test_no_registry_names_the_installer_and_project_flag(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for action in (['status'], ['resume'], ['recheck'],
+                           ['run', '--flow', 'F1', '--run-id', 'r', '--target', 'local', '--environment', 'e', '--', 'true'],
+                           ['record', '--flow', 'F1', '--run-id', 'r', '--target', 'local', '--environment', 'e',
+                            '--observations', 'o.json']):
+                with self.subTest(action=action[0]):
+                    out = call(tmp, *action)
+                    self.assertEqual(out.returncode, 2, out.stderr)
+                    self.assertIn('install.sh', out.stderr)
+                    self.assertIn('--project', out.stderr)
+                    self.assertNotIn('Errno', out.stderr)
+                    self.assertNotIn('Traceback', out.stderr)
+                    self.assertEqual(out.stdout, '')
+
+    def test_run_and_record_refusals_name_the_next_step(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run_id = make_project(tmp, [('F001', {}), ('F002', {})])
+            base = ['--environment', 'fixture']
+            cases = [
+                (['--flow', 'F404', '--run-id', run_id, '--target', 'local'], ['F404', 'F001, F002', 'flows.yaml']),
+                (['--flow', 'F001', '--run-id', run_id, '--target', 'staging'], ['staging', 'targets:', 'confirmed_by']),
+                (['--flow', 'F001', '--run-id', 'no-such-run', '--target', 'local'], ['no-such-run', 'new-run.sh', '--run-id']),
+            ]
+            for options, words in cases:
+                for action, tail in (('run', ['--', sys.executable, 'clickthrough-tests/F.py']), ('record', ['--observations', 'o.json'])):
+                    with self.subTest(action=action, options=options):
+                        out = call(tmp, action, *options, *base, *tail)
+                        self.assertEqual(out.returncode, 1, out.stderr)
+                        for word in words:
+                            self.assertIn(word, out.stderr)
+                        self.assertNotIn('Errno', out.stderr)
+            out = call(tmp, 'run', '--flow', 'F001', '--run-id', run_id, '--target', 'local', *base)
+            self.assertEqual(out.returncode, 1)
+            self.assertIn('after --', out.stderr)
+            self.assertIn('clickthrough-tests/', out.stderr)
+            self.assertEqual(receipts(tmp), [])
+            self.assertEqual(registry(tmp)['flows'][0]['status'], 'untested')
+
+    def test_export_refusal_says_what_can_be_exported(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / 'x.html').write_text('<a href="F001/trace.zip">trace</a>')
+            (Path(tmp) / 'shot.png').write_bytes(b'\x89PNG')
+            for name in ('x.html', 'shot.png'):
+                out = call(tmp, 'export', name, '--out', 'y.md')
+                self.assertEqual(out.returncode, 1)
+                self.assertNotIn('binary', out.stderr.lower())
+                self.assertIn('.json', out.stderr)
+                self.assertIn('summary', out.stderr)
+                self.assertFalse((Path(tmp) / 'y.md').exists())
+
+    def test_project_flag_works_with_the_quick_check_commands(self):
+        with tempfile.TemporaryDirectory() as project, tempfile.TemporaryDirectory() as elsewhere:
+            for order, name in ((['--project', project, 'init'], 'clickthrough.json'),
+                                (['init', '--project', project, '--config', 'second.json'], 'second.json'),
+                                (['--project=' + project, 'init', '--config', 'third.json'], 'third.json')):
+                out = call(project, *order, cwd=elsewhere)
+                self.assertEqual(out.returncode, 0, out.stderr)
+                self.assertEqual(json.loads((Path(project) / name).read_text())['version'], 1)
+            self.assertEqual(os.listdir(elsewhere), [])
+            # check reads the config of the project it was pointed at (this one is invalid on purpose).
+            (Path(project) / 'clickthrough.json').write_text('{"version": 2}')
+            out = call(project, '--project', project, 'check', '--mode', 'local', cwd=elsewhere)
+            self.assertNotEqual(out.returncode, 0)
+            self.assertIn('version: 1', out.stderr)
+            self.assertNotIn('invalid choice', out.stderr)
+            out = call(project, '--help')
+            self.assertIn('--project', out.stdout)
+
+
+class DeclaredTargetTest(unittest.TestCase):
+    """A flow declared for one target gets no receipt from another."""
+
+    def project(self, tmp):
+        return make_project(tmp, [('LOCAL', {'target': 'local'}), ('STAGING', {'target': 'staging'}),
+                                  ('CODE', {'target': 'code'}), ('ANY', {})], targets=('local', 'staging'))
+
+    def record(self, tmp, run_id, flow, target):
+        return call(tmp, 'record', '--flow', flow, '--run-id', run_id, '--target', target, '--environment', 'fixture',
+                    '--observations', 'o.json', '--update')
+
+    def test_run_refuses_a_flow_declared_for_another_target(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run_id = self.project(tmp)
+            for flow, target, declared in (('STAGING', 'local', 'staging'), ('LOCAL', 'staging', 'local'), ('CODE', 'local', 'code')):
+                with self.subTest(flow=flow):
+                    out = run_flow(tmp, run_id, flow, target=target)
+                    self.assertEqual(out.returncode, 1, out.stderr)
+                    self.assertIn(f"declared for target '{declared}'", out.stderr)
+                    self.assertIn('nothing was run', out.stderr)
+                    self.assertEqual(out.stdout, '')
+            self.assertEqual(receipts(tmp), [])
+            self.assertEqual(list((Path(tmp) / '.clickthrough/runs').glob('*/evidence/*/output.txt')), [])
+            self.assertEqual({f['status'] for f in registry(tmp)['flows']}, {'untested'})
+
+    def test_record_refuses_a_flow_declared_for_another_target(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run_id = self.project(tmp)
+            out = self.record(tmp, run_id, 'STAGING', 'local')
+            self.assertEqual(out.returncode, 1, out.stderr)
+            self.assertIn("declared for target 'staging'", out.stderr)
+            self.assertEqual(receipts(tmp), [])
+            self.assertEqual({f['status'] for f in registry(tmp)['flows']}, {'untested'})
+
+    def test_matching_and_undeclared_targets_still_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run_id = self.project(tmp)
+            for flow, target in (('LOCAL', 'local'), ('STAGING', 'staging'), ('ANY', 'local'), ('ANY', 'staging')):
+                with self.subTest(flow=flow, target=target):
+                    out = run_flow(tmp, run_id, flow, target=target)
+                    self.assertEqual(out.returncode, 0, out.stderr)
+                    self.assertEqual(json.loads(out.stdout)['last_run']['target'], target)
+            # record on the declared target gets past this guard (it then asks for a capture, as always).
+            out = self.record(tmp, run_id, 'STAGING', 'staging')
+            self.assertNotIn('declared for target', out.stderr)
+            self.assertIn('--artifact', out.stderr)
+
+    def test_ct_parallel_reports_the_refusal_and_runs_the_rest(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run_id = self.project(tmp)
+            out = subprocess.run([sys.executable, str(ROOT / 'scripts/ct-parallel.py'), '--project', tmp, '--run-id', run_id,
+                                  '--target', 'local', '--environment', 'fixture', '--update', 'LOCAL', 'STAGING', '--',
+                                  sys.executable, '{test_file}'], cwd=tmp, text=True, capture_output=True, timeout=120)
+            self.assertNotEqual(out.returncode, 0, out.stdout)
+            statuses = {f['id']: f['status'] for f in registry(tmp)['flows']}
+            self.assertEqual((statuses['LOCAL'], statuses['STAGING']), ('pass', 'untested'))
+            self.assertEqual(len(receipts(tmp)), 1)
+            self.assertIn("declared for target 'staging'", out.stdout + out.stderr)
+
+
+def alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+@unittest.skipUnless(hasattr(signal, 'SIGHUP'), 'no SIGHUP on this platform')
+class HangupTest(unittest.TestCase):
+    def test_a_closed_terminal_stops_the_test_and_records_nothing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run_id = make_project(tmp, [('F001', {})])
+            pid_file = Path(tmp) / 'clickthrough-tests/hang.pid'
+            process = subprocess.Popen([sys.executable, CT, 'run', '--flow', 'F001', '--run-id', run_id, '--target', 'local',
+                                        '--environment', 'fixture', '--update', '--', sys.executable, 'clickthrough-tests/F.py'],
+                                       cwd=tmp, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                       env={**os.environ, 'CT_FIXTURE_HANG': '1'})
+            pid = None
+            try:
+                deadline = time.time() + 30
+                while not (pid_file.exists() and pid_file.read_text()) and time.time() < deadline:
+                    time.sleep(0.05)
+                pid = int(pid_file.read_text())
+                self.assertTrue(alive(pid))
+                process.send_signal(signal.SIGHUP)
+                stdout, stderr = process.communicate(timeout=30)
+                self.assertEqual(process.returncode, 130, stderr)
+                self.assertIn('no result recorded', stderr)
+                self.assertEqual(stdout, '')
+                deadline = time.time() + 5
+                while alive(pid) and time.time() < deadline:
+                    time.sleep(0.05)
+                self.assertFalse(alive(pid), 'the test process survived the runner being hung up')
+                self.assertEqual(receipts(tmp), [])
+                self.assertEqual(registry(tmp)['flows'][0]['status'], 'untested')
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                    process.communicate()
+                if pid and alive(pid):   # the old runner died alone and left this behind
+                    os.kill(pid, signal.SIGKILL)
+
+
+if __name__ == '__main__':
+    unittest.main()

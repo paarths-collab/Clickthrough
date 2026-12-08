@@ -1,0 +1,163 @@
+"""`ct.py doctor` is the first command a new user runs: it must report, never crash."""
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parent.parent
+CT = str(ROOT / 'scripts/ct.py')
+# Runs ct.py the way `python3 ct.py ...` does, after a line of setup (block a module, fake a version).
+DRIVER = ('import runpy, sys\n'
+          '{setup}\n'
+          'sys.argv = [sys.argv[1]] + sys.argv[2:]\n'
+          'sys.path.insert(0, {scripts!r})\n'
+          'runpy.run_path(sys.argv[0], run_name="__main__")\n')
+NO_YAML = 'sys.modules["yaml"] = None'
+OLD_PYTHON = ('import collections\n'
+              'sys.version_info = collections.namedtuple("version_info", "major minor micro releaselevel serial")(3, 9, 6, "final", 0)')
+
+
+def ct(root, *args, setup=None):
+    if setup is None:
+        command = [sys.executable, CT, *args]
+    else:
+        command = [sys.executable, '-c', DRIVER.format(setup=setup, scripts=str(ROOT / 'scripts')), CT, *args]
+    return subprocess.run(command, cwd=root, text=True, capture_output=True)
+
+
+def checks(out):
+    return {c['id']: c for c in json.loads(out.stdout)['checks']}
+
+
+class DoctorTest(unittest.TestCase):
+    def installed(self, tmp):
+        subprocess.run(['git', 'init', '-q'], cwd=tmp, check=True)
+        out = subprocess.run(['bash', str(ROOT / 'install.sh'), 'both', tmp], cwd=tmp, text=True, capture_output=True)
+        self.assertEqual(out.returncode, 0, out.stderr)
+
+    def test_fresh_install_passes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.installed(tmp)
+            out = ct(tmp, 'doctor')
+            self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+            report = json.loads(out.stdout)
+            found = {c['id']: c for c in report['checks']}
+            for name in ('python', 'pyyaml', 'install', 'gitignore', 'registry'):
+                self.assertTrue(found[name]['ok'], found[name])
+                self.assertTrue(found[name]['required'])
+            # The inventory comes later, in discovery: named as the next step, not as a failure.
+            self.assertFalse(found['inventory']['ok'])
+            self.assertFalse(found['inventory']['required'])
+            self.assertIn('ct-inventory.py', report['next_action'])
+            self.assertEqual(report['missing'], [])
+            for check in report['checks']:
+                self.assertEqual(set(check), {'id', 'ok', 'required', 'detail', 'fix'})
+                self.assertEqual(bool(check['fix']), not check['ok'], check)
+
+    def test_missing_pyyaml_is_reported_without_a_traceback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.installed(tmp)
+            out = ct(tmp, 'doctor', setup=NO_YAML)
+            self.assertEqual(out.returncode, 1, out.stderr)
+            self.assertNotIn('Traceback', out.stderr)
+            report = json.loads(out.stdout)
+            found = {c['id']: c for c in report['checks']}
+            self.assertFalse(found['pyyaml']['ok'])
+            self.assertIn('pip install', found['pyyaml']['fix'])
+            self.assertIn('pip install', report['next_action'])
+            self.assertIsNone(report['pyyaml'])
+            self.assertTrue(found['install']['ok'], found['install'])
+
+    def test_other_commands_without_pyyaml_exit_2_with_the_install_command(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.installed(tmp)
+            for action in (['status'], ['resume'], ['export', 'a.json', '--out', 'b.json']):
+                out = ct(tmp, *action, setup=NO_YAML)
+                self.assertEqual(out.returncode, 2, out.stderr)
+                self.assertIn('PyYAML is missing', out.stderr)
+                self.assertIn('pip install', out.stderr)
+                self.assertNotIn('Traceback', out.stderr)
+
+    def test_old_python_fails_the_python_check(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.installed(tmp)
+            out = ct(tmp, 'doctor', setup=OLD_PYTHON)
+            self.assertEqual(out.returncode, 1, out.stderr)
+            check = checks(out)['python']
+            self.assertFalse(check['ok'])
+            self.assertIn('3.9', check['detail'])
+            self.assertIn('3.10', check['fix'])
+            self.assertIn('3.10', json.loads(out.stdout)['next_action'])
+
+    def test_no_install_names_the_installer(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = ct(tmp, 'doctor')
+            self.assertEqual(out.returncode, 1, out.stderr)
+            report = json.loads(out.stdout)
+            found = {c['id']: c for c in report['checks']}
+            self.assertFalse(found['install']['ok'])
+            self.assertIn('install.sh', found['install']['fix'])
+            self.assertIn('install.sh', report['next_action'])
+            self.assertFalse(found['registry']['ok'])
+            self.assertIn('.clickthrough/flows.yaml', report['missing'])
+            self.assertNotIn('.clickthrough/inventory.json', report['missing'])
+
+    def test_missing_ignore_line_and_broken_registry_fail_with_a_fix(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.installed(tmp)
+            ignore = Path(tmp) / '.gitignore'
+            ignore.write_text(ignore.read_text().replace('.clickthrough/runs/\n', ''))
+            (Path(tmp) / '.clickthrough/flows.yaml').write_text('flows: [unclosed\n')
+            out = ct(tmp, 'doctor')
+            self.assertEqual(out.returncode, 1, out.stderr)
+            self.assertNotIn('Traceback', out.stderr)
+            found = checks(out)
+            self.assertFalse(found['gitignore']['ok'])
+            self.assertIn('.clickthrough/runs/', found['gitignore']['detail'])
+            self.assertIn('.clickthrough/runs/', found['gitignore']['fix'])
+            self.assertIn('.gitignore', found['gitignore']['fix'])
+            self.assertNotIn('.clickthrough/proof/', found['gitignore']['fix'])
+            self.assertFalse(found['registry']['ok'])
+            self.assertTrue(found['registry']['fix'])
+
+    def test_a_broader_ignore_rule_counts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.installed(tmp)
+            (Path(tmp) / '.gitignore').write_text('.clickthrough/runs\n.clickthrough/proof\n.clickthrough/complaints\n.clickthrough-backups\n')
+            self.assertTrue(checks(ct(tmp, 'doctor'))['gitignore']['ok'])
+
+    def test_browser_checks_never_fail_the_doctor(self):
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as empty:
+            self.installed(tmp)
+            (Path(tmp) / 'clickthrough.json').write_text('{"version": 2}')
+            env = dict(os.environ, PATH='/usr/bin:/bin', PLAYWRIGHT_BROWSERS_PATH=empty)
+            out = subprocess.run([sys.executable, CT, 'doctor'], cwd=tmp, text=True, capture_output=True, env=env)
+            self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+            found = checks(out)
+            for name in ('playwright', 'chromium', 'docker', 'clickthrough.json'):
+                self.assertFalse(found[name]['required'], name)
+            self.assertFalse(found['chromium']['ok'])
+            self.assertIn('playwright install chromium', found['chromium']['fix'])
+            self.assertFalse(found['clickthrough.json']['ok'])
+            self.assertIn('version: 1', found['clickthrough.json']['detail'])
+
+    def test_browser_pin_matches_the_quick_check_image(self):
+        tag = re.search(r"'--image', default='clickthrough-browser:([^']+)'", (ROOT / 'scripts/ct_quick.py').read_text()).group(1)
+        pin = re.search(r"^BROWSER_PIN = '([^']+)'", (ROOT / 'scripts/ct.py').read_text(), re.M).group(1)
+        self.assertEqual(pin, tag)
+
+    def test_help_lists_the_quick_check_commands(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for setup in (None, NO_YAML):
+                out = ct(tmp, '--help', setup=setup)
+                self.assertEqual(out.returncode, 0, out.stderr)
+                for word in ('init', 'check', 'verify', 'doctor', 'guide.md'):
+                    self.assertIn(word, out.stdout)
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -14,16 +14,39 @@ from pathlib import Path
 import subprocess
 import sys
 import uuid
-import yaml
-from ct_core import (atomic_json, digest, identity, flow_digest, local_file, redact, SECRET_TEXT, ARTIFACT_TYPES,
-                     EXECUTED, evidence_errors, read_registry, run_guard, assertion_problem, hash_artifacts, run_inputs, result_fields,
-                     registry_lock, interrupts_held, unblock_interrupts, save_result_in_place)
+try:
+    import yaml
+except ImportError:  # doctor and --help must still run, to say that PyYAML is missing
+    yaml = None
+try:
+    from ct_core import (atomic_json, digest, identity, flow_digest, local_file, redact, SECRET_TEXT, ARTIFACT_TYPES,
+                         EXECUTED, evidence_errors, read_registry, run_guard, assertion_problem, hash_artifacts, run_inputs, result_fields,
+                         registry_lock, interrupts_held, unblock_interrupts, save_result_in_place)
+    CORE_ERROR = None
+except (ImportError, SyntaxError) as exc:  # a damaged install: doctor reports it instead of a traceback
+    CORE_ERROR = exc
 try:
     import ct_probe
 except ImportError:  # an install that predates outcome probes copied no ct_probe.py
     ct_probe = None
 
 HERE = Path(__file__).resolve().parent
+QUICK = ('init', 'check', 'verify')
+PYYAML_FIX = "python3 -m pip install 'PyYAML>=6,<7'"
+INSTALL_FIX = ('git clone --depth 1 https://github.com/paarths-collab/Clickthrough.git /tmp/clickthrough '
+               '&& bash /tmp/clickthrough/install.sh both .')
+# Lines install.sh adds to .gitignore: run logs, proof and complaints can hold private data.
+PRIVATE_PATHS = ('.clickthrough/runs/', '.clickthrough/proof/', '.clickthrough/complaints/', '.clickthrough-backups/')
+BROWSER_PIN = '1.58.0'  # the Playwright version of ct_quick's default image tag
+EPILOG = """browser quick check (its own options: ct.py check --help):
+  init      write a starter clickthrough.json
+  check     run the journeys in clickthrough.json in a real browser
+  verify    recheck the hashes of a quick-check result folder
+--project works with these too: ct.py --project DIR check runs in DIR.
+
+Every other tool (ct-check.py, ct-inventory.py, ct-summary.py, ...) is listed
+in the tool table of .clickthrough/guide.md. Start with: ct.py doctor
+"""
 
 
 def check(root):
@@ -35,14 +58,186 @@ def check(root):
         raise ValueError(result.stderr.strip() or result.stdout.strip() or 'checker returned no result')
 
 
+def ignored(root, line):
+    """Whether .gitignore covers this private folder: the installer's own line, or any rule git applies."""
+    path = root / '.gitignore'
+    if path.is_file() and line in path.read_text(errors='replace').splitlines():
+        return True
+    try:
+        probe = subprocess.run(['git', '-C', str(root), 'check-ignore', '-q', line + 'probe'], capture_output=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return probe.returncode == 0
+
+
+def browser_cache():
+    """Where Playwright keeps downloaded browsers (its documented defaults)."""
+    custom = os.environ.get('PLAYWRIGHT_BROWSERS_PATH')
+    if custom and custom != '0':
+        return Path(custom)
+    if sys.platform == 'darwin':
+        return Path.home() / 'Library/Caches/ms-playwright'
+    if sys.platform == 'win32':
+        return Path(os.environ.get('LOCALAPPDATA', str(Path.home()))) / 'ms-playwright'
+    return Path.home() / '.cache/ms-playwright'
+
+
+def doctor(root):
+    """First-run check. Returns (report, exit code): 1 when a required check fails.
+
+    Uses nothing outside the standard library until a check needs it, so it
+    still reports when PyYAML, ct_core.py or the whole install is missing."""
+    checks = []
+
+    def add(name, ok, detail, fix='', required=True):
+        checks.append({'id': name, 'ok': bool(ok), 'required': required, 'detail': detail, 'fix': '' if ok else fix})
+
+    version = '.'.join(str(part) for part in tuple(sys.version_info)[:3])
+    add('python', tuple(sys.version_info)[:2] >= (3, 10), f'Python {version} ({sys.executable})',
+        'Clickthrough needs Python 3.10 or newer: install it, then run this command with that python3')
+    add('pyyaml', yaml is not None, f'PyYAML {yaml.__version__}' if yaml else 'PyYAML is not installed in this Python', PYYAML_FIX)
+    ct = root / '.clickthrough'
+    rules = [name for name in ('CLAUDE.md', 'AGENTS.md')
+             if (root / name).is_file() and '<!-- clickthrough:start -->' in (root / name).read_text(errors='replace')]
+    absent = [p for p in ('.clickthrough/bin/ct-check.py', '.clickthrough/bin/ct_core.py', '.clickthrough/guide.md')
+              if not (root / p).is_file()]
+    if not rules:
+        absent.append('the Clickthrough rules block in CLAUDE.md or AGENTS.md')
+    if CORE_ERROR and not absent:
+        absent.append(f'a ct_core.py this Python can load ({CORE_ERROR})')
+    add('install', not absent, 'missing: ' + ', '.join(absent) if absent else 'tools, guide and rules block (' + ', '.join(rules) + ')',
+        'Install Clickthrough into this project, from its root: ' + INSTALL_FIX)
+    unignored = [line for line in PRIVATE_PATHS if not ignored(root, line)]
+    add('gitignore', not unignored, 'not ignored by git: ' + ', '.join(unignored) if unignored else 'private run folders are ignored',
+        "printf '%s\\n' " + ' '.join(unignored) + ' >> .gitignore')
+    registry = ct / 'flows.yaml'
+    if not registry.is_file():
+        add('registry', False, 'no .clickthrough/flows.yaml', 'Install Clickthrough (it creates the registry): ' + INSTALL_FIX)
+    elif yaml is None:
+        add('registry', False, 'cannot read .clickthrough/flows.yaml without PyYAML', PYYAML_FIX)
+    else:
+        try:
+            data = yaml.safe_load(registry.read_text())
+            problem = None if isinstance(data, dict) and isinstance(data.get('flows'), list) else 'it must be an object with a flows list'
+        except (yaml.YAMLError, OSError, ValueError) as exc:
+            problem = ' '.join(str(exc).split())
+        add('registry', not problem, f'.clickthrough/flows.yaml does not parse: {problem}' if problem
+            else f'.clickthrough/flows.yaml parses ({len(data["flows"])} flow(s))',
+            'Correct the YAML at the place named, then: python3 .clickthrough/bin/ct-check.py --stage discover')
+    # Stages of the audit: reported, never a failure. A fresh install has not reached them.
+    add('inventory', (ct / 'inventory.json').is_file(), '.clickthrough/inventory.json ' +
+        ('exists' if (ct / 'inventory.json').is_file() else 'is not generated yet (discovery does it)'),
+        'python3 .clickthrough/bin/ct-inventory.py --json --out .clickthrough/inventory.json', required=False)
+    add('coverage', (ct / 'coverage.yaml').is_file(), '.clickthrough/coverage.yaml ' +
+        ('exists' if (ct / 'coverage.yaml').is_file() else 'is missing'),
+        'Reinstall to restore the template, then fill it in: ' + INSTALL_FIX, required=False)
+    # The browser quick check (ct.py check) is optional; the audit runs without it.
+    browser_fix = f'python3 -m pip install playwright=={BROWSER_PIN} && python3 -m playwright install chromium'
+    try:
+        from importlib import metadata
+        found = metadata.version('playwright')
+    except Exception:  # not installed, or its metadata is unreadable
+        found = None
+    add('playwright', found == BROWSER_PIN, f'Playwright {found}' + ('' if found == BROWSER_PIN else f'; the quick check is pinned to {BROWSER_PIN}')
+        if found else 'Playwright is not installed in this Python (only ct.py check --mode local needs it)', browser_fix, required=False)
+    cache = browser_cache()
+    builds = sorted(p.name for p in cache.glob('chromium*') if p.is_dir()) if cache.is_dir() else []
+    add('chromium', builds, 'downloaded browser builds: ' + ', '.join(builds) + ' (not launched, and not matched to the Playwright version)'
+        if builds else f'no Chromium build in {cache}', 'python3 -m playwright install chromium', required=False)
+    image = 'clickthrough-browser:' + BROWSER_PIN
+    image_fix = (f'From a Clickthrough clone: docker build -f sandbox/Dockerfile -t {image} . '
+                 '(or run ct.py check --mode local, for trusted code only)')
+    try:
+        inspected = subprocess.run(['docker', 'image', 'inspect', image], capture_output=True, timeout=20)
+        add('docker', inspected.returncode == 0, f'image {image} is built' if inspected.returncode == 0
+            else f'image {image} is not built, or Docker is not running', image_fix, required=False)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        add('docker', False, 'Docker did not answer in 20 seconds' if isinstance(exc, subprocess.TimeoutExpired)
+            else 'Docker is not installed or not on PATH', 'Start Docker, then: ' + image_fix, required=False)
+    config = root / 'clickthrough.json'
+    if not config.is_file():
+        add('clickthrough.json', False, 'no clickthrough.json (only the browser quick check needs one)',
+            'python3 .clickthrough/bin/ct.py init', required=False)
+    else:
+        try:
+            from ct_quick import read_config
+            read_config(config)
+            add('clickthrough.json', True, 'clickthrough.json is valid', required=False)
+        except Exception as exc:  # any reason it cannot be read is the finding
+            add('clickthrough.json', False, 'clickthrough.json is not usable: ' + ' '.join(str(exc).split()),
+                'Correct clickthrough.json (docs/quickstart.md lists the fields)', required=False)
+    failing = [c for c in checks if c['required'] and not c['ok']]
+    stage = next((c for c in checks if c['id'] in ('inventory', 'coverage') and not c['ok']), None)
+    if failing:
+        next_action = failing[0]['fix']
+    elif stage:
+        next_action = 'Setup is complete. Next stage, ' + stage['id'] + ': ' + stage['fix']
+    else:
+        next_action = 'Run status: python3 .clickthrough/bin/ct.py status'
+    report = {'python': version, 'pyyaml': yaml.__version__ if yaml else None,
+              'missing': [p for p in ('.clickthrough/flows.yaml', '.clickthrough/coverage.yaml') if not (root / p).is_file()],
+              'checks': checks, 'next_action': next_action}
+    return report, 1 if failing else 0
+
+
+def quick_call(argv):
+    """(project, arguments) when argv is a quick-check command, else None.
+
+    ct_quick works in the current folder, so `--project DIR` (before or after
+    init, check or verify) is taken out here and becomes that folder."""
+    project, rest, index = None, [], 0
+    while index < len(argv):
+        arg = argv[index]
+        if arg == '--project' and index + 1 < len(argv):
+            project, index = argv[index + 1], index + 2
+        elif arg.startswith('--project='):
+            project, index = arg.split('=', 1)[1], index + 1
+        else:
+            rest.append(arg)
+            index += 1
+    if not rest or rest[0] not in QUICK:
+        return None
+    return project, (rest if project is not None else argv)
+
+
+def preflight(root, registry, args):
+    """Refusals for run and record that can name the next step. Nothing has run yet."""
+    flows = [f for f in registry['flows'] if isinstance(f, dict)]
+    flow = next((f for f in flows if f.get('id') == args.flow), None)
+    if flow is None:
+        known = ', '.join(str(f.get('id')) for f in flows[:20]) or 'none yet'
+        raise ValueError(f'flow {args.flow} is not in .clickthrough/flows.yaml (registered: {known}); '
+                         'correct --flow or add the flow there first')
+    target = next((t for t in registry.get('targets') or [] if isinstance(t, dict) and t.get('name') == args.target), None)
+    if not target or not target.get('confirmed_by') or not target.get('data'):
+        raise ValueError(f'target {args.target} is not declared with data and confirmed_by under targets: in '
+                         '.clickthrough/flows.yaml; add it once someone has checked where its data lives '
+                         '(.clickthrough/templates/runner.md, "Execute one flow")')
+    declared = flow.get('target')
+    if declared is not None and declared != args.target:
+        # The receipt would say the flow passed somewhere it was never meant to be judged.
+        where = ('it is checked by reading code, so it gets no receipt' if declared == 'code'
+                 else f'run it with --target {declared}')
+        raise ValueError(f'flow {args.flow} is declared for target {declared!r} in .clickthrough/flows.yaml, not {args.target}; '
+                         f'nothing was run and no receipt was written. Either {where}, or, if it is meant to be '
+                         f'tested on {args.target}, change its target: there first')
+    if not (root / '.clickthrough/runs' / args.run_id / 'run.json').is_file():
+        raise ValueError(f'no run named {args.run_id} (.clickthrough/runs/{args.run_id}/run.json is missing): start one with '
+                         'bash .clickthrough/bin/new-run.sh --mode continue and pass the folder name it prints as --run-id')
+    return flow
+
+
 def main():
-    if len(sys.argv) > 1 and sys.argv[1] in ('init', 'check', 'verify'):
+    quick = quick_call(sys.argv[1:])
+    if quick:
         from ct_quick import main as quick_main
-        return quick_main(sys.argv[1:])
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--project', default='.')
+        if quick[0] is not None:
+            os.chdir(quick[0])
+        return quick_main(quick[1])
+    parser = argparse.ArgumentParser(description=__doc__, epilog=EPILOG, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('--project', default='.', help='project root (default: the current folder); also accepted by init, check and verify')
     subs = parser.add_subparsers(dest='action', required=True)
-    subs.add_parser('doctor')
+    subs.add_parser('doctor', help='first-run check: Python, PyYAML, the install, .gitignore, the registry, browser prerequisites')
     for name in ('status', 'resume', 'recheck'):
         sub = subs.add_parser(name)
         sub.add_argument('--compare', help='previous summary JSON for status changes')
@@ -67,18 +262,29 @@ def main():
     record.add_argument('--artifact', action='append', default=[], help='project-relative capture (screenshot, video, trace, HAR)')
     record.add_argument('--update', action='store_true', help='update the flow; failures still require triage and a bug')
     export = subs.add_parser('export')
-    export.add_argument('source', help='project-relative JSON/text artifact; binary exports are refused')
+    export.add_argument('source', nargs='?', help='project-relative .json, .jsonl, .txt, .log or .md file; captures and report pages are refused')
+    export.add_argument('--from-browser-run', metavar='DIR', help='instead of a file: the result folder of ct.py check; writes a '
+                        'Markdown summary of its summary.json without capture names, entered text or local paths')
     export.add_argument('--out', required=True, help='project-relative destination; never overwrites input')
     export.add_argument('--redact-key', action='append', default=[])
     export.add_argument('--redact-pattern', action='append', default=[])
     args = parser.parse_args()
     root = Path(args.project).resolve()
     if args.action == 'doctor':
-        needed = ['.clickthrough/flows.yaml', '.clickthrough/coverage.yaml', '.clickthrough/inventory.json']
-        missing = [p for p in needed if not (root / p).is_file()]
-        print(json.dumps({'python': sys.version.split()[0], 'pyyaml': yaml.__version__,
-                          'missing': missing, 'next_action': 'Install, generate inventory and fill coverage' if missing else 'Run status'}, indent=2))
-        return 1 if missing else 0
+        report, code = doctor(root)
+        print(json.dumps(report, indent=2))
+        return code
+    if yaml is None:
+        print('Clickthrough: PyYAML is missing: ' + PYYAML_FIX, file=sys.stderr)
+        return 2
+    if CORE_ERROR:
+        print(f'Clickthrough: ct_core.py could not be loaded ({CORE_ERROR}); run ct.py doctor', file=sys.stderr)
+        return 2
+    if args.action != 'export' and not (root / '.clickthrough/flows.yaml').is_file():
+        print(f'Clickthrough: no .clickthrough/flows.yaml in {root}: install Clickthrough there (bash install.sh both {root}, '
+              'from a Clickthrough clone) or pass --project with the folder that has it. ct.py doctor checks the setup.',
+              file=sys.stderr)
+        return 2
     if args.action in ('status', 'resume', 'recheck'):
         summary = check(root)
         registry = read_registry(root)
@@ -124,11 +330,19 @@ def main():
         return 0
     if args.action == 'record':
         from ct_record import record
+        preflight(root, read_registry(root), args)
         return record(root, args)
     if args.action == 'export':
+        if bool(args.source) == bool(args.from_browser_run):
+            raise ValueError('export takes one source: a text file, or --from-browser-run DIR for a quick-check result folder')
+        if args.from_browser_run:
+            return export_browser_run(root, args)
         source = local_file(root, args.source)
         if source.suffix.lower() not in ('.json', '.jsonl', '.txt', '.log', '.md'):
-            raise ValueError('binary evidence stays private; manually review a sanitized derivative')
+            kind = source.suffix.lower() or 'a file without an extension'
+            raise ValueError(f'export copies only .json, .jsonl, .txt, .log and .md files; {kind} stays private because '
+                             'screenshots, recordings, traces and report pages show or link to private captures. To share a '
+                             'quick-check result use ct.py export --from-browser-run DIR --out FILE.md; for the audit, ct-summary.py')
         destination = safe_output(root, args.out)
         if source == destination or destination.exists():
             raise ValueError('export destination must be a new file')
@@ -149,11 +363,13 @@ def main():
                           'review_required': 'Inspect for personal data and unrecognized secrets before sharing. Binary originals remain private.'}))
         return 0
     registry = read_registry(root)
-    if not args.command:
-        raise ValueError('supply a registered flow and command after --')
-    command = args.command[1:] if args.command[0] == '--' else args.command
-    if not command or args.timeout <= 0:
-        raise ValueError('command and positive timeout required')
+    command = args.command[1:] if args.command[:1] == ['--'] else args.command
+    if not command:
+        raise ValueError('no test command: give it after --, for example '
+                         f'ct.py run --flow {args.flow} ... -- python3 clickthrough-tests/{args.flow}.py')
+    if args.timeout <= 0:
+        raise ValueError('--timeout must be a positive number of seconds')
+    preflight(root, registry, args)
     flow, source = run_guard(root, registry, args.flow, args.target, args.run_id)
     if args.expect_flow_sha256 and flow_digest(flow) != args.expect_flow_sha256:
         raise ValueError(f'flow {args.flow} changed after the command was built (test_file or another field); '
@@ -172,7 +388,10 @@ def main():
     attempt = root / '.clickthrough/runs' / args.run_id / 'evidence' / uuid.uuid4().hex
     attempt.mkdir(mode=0o700)
     assertion_path = attempt / 'assertions.json'
-    env = {**os.environ, 'CT_ASSERTIONS_FILE': str(assertion_path), 'CT_EVIDENCE_DIR': str(attempt), 'CT_RECORD': '1'}
+    # CT_FLOW_ID names the flow this receipt is for, so a test that covers several
+    # journeys (ct.py check --flow) can refuse to record one under another's id.
+    env = {**os.environ, 'CT_ASSERTIONS_FILE': str(assertion_path), 'CT_EVIDENCE_DIR': str(attempt), 'CT_RECORD': '1',
+           'CT_FLOW_ID': args.flow}
     # Before the test: each probe's expected state must be absent, or it proves nothing.
     before = ct_probe.run_phase(root, probes, 'before') if probes else {}
     output = attempt / 'output.txt'
@@ -289,6 +508,115 @@ def other_test_file(root, registry, flow, command):
     return None
 
 
+CAPTURE_KINDS = (('screenshot', ('.png', '.jpg', '.jpeg')), ('recording', ('.webm', '.mp4')), ('trace', ('.zip', '.har')))
+
+
+def export_browser_run(root, args):
+    """A Markdown summary of a quick-check result that can be shared: statuses, steps and
+    counts, with captures withheld and entered text, local paths and credentials removed."""
+    folder = (root / args.from_browser_run).resolve()
+    if folder.name in ('summary.json', 'report.html'):
+        folder = folder.parent
+    if not folder.is_relative_to(root) or not (folder / 'summary.json').is_file():
+        raise ValueError(f'no summary.json in {args.from_browser_run}: give the result folder of ct.py check, inside the project '
+                         '(check prints the path of its report.html; the folder is the one that holds it)')
+    destination = safe_output(root, args.out)
+    if destination.suffix.lower() != '.md':
+        raise ValueError('--out must be a .md file: the shareable report is Markdown')
+    if destination.exists():
+        raise ValueError('export destination must be a new file')
+    report = json.loads((folder / 'summary.json').read_text(encoding='utf-8'))
+    flows = report.get('flows') if isinstance(report, dict) else None
+    if not isinstance(flows, list) or not all(isinstance(f, dict) for f in flows):
+        raise ValueError('summary.json is not a quick-check summary (no flows list)')
+    from ct_quick import describe_step
+    keys = tuple(k.lower() for k in args.redact_key)
+    captures = sorted({name for f in flows for name in (f.get('artifacts') or {})}, key=len, reverse=True)
+    places = sorted({(str(p), label) for base, label in ((root, '<project>'), (Path.home(), '<home>'))
+                     for p in (base, base.resolve(), Path(os.path.abspath(base)))}, key=lambda item: len(item[0]), reverse=True)
+
+    def clean(value):
+        text = ' '.join(str(value).split())
+        for name in captures:
+            text = text.replace(name, '<private capture>').replace(Path(name).name, '<private capture>')
+        for place, label in places:
+            text = text.replace(place, label)
+            if place.startswith('/private/'):
+                text = text.replace(place[len('/private'):], label)
+        return redact(text, keys, args.redact_pattern)
+
+    def masked(step):
+        """The step as configured, without the text that was typed into the page."""
+        step = dict(step) if isinstance(step, dict) else {'action': str(step)}
+        if step.get('action') == 'fill':
+            step['value'] = '<entered text>'
+        if isinstance(step.get('steps'), list):
+            step['steps'] = [masked(s) for s in step['steps']]
+        return step
+
+    def label(status):
+        return 'not checked' if status == 'not_checked' else str(status)
+
+    counts = {}
+    for flow in flows:
+        counts[label(flow.get('status'))] = counts.get(label(flow.get('status')), 0) + 1
+    lines = [f'# Clickthrough browser check: {clean(label(report.get("status")))}', '',
+             'Configured browser checks only. This is not a whole-product readiness verdict.', '',
+             f'- Status: {clean(label(report.get("status")))}', f'- Mode: {clean(report.get("mode", "unknown"))}',
+             f'- Recorded: {clean(report.get("recorded_at", "unknown"))}',
+             f'- Journeys: {len(flows)} checked of {clean(report.get("configured_flows", len(flows)))} configured ('
+             + ', '.join(f'{count} {status}' for status, count in sorted(counts.items())) + ')']
+    if report.get('error'):
+        lines.append(f'- Run error: {clean(report["error"])}')
+    withheld = 0
+    for flow in flows:
+        lines += ['', f'## {clean(flow.get("id", "?"))} · {clean(flow.get("title", ""))}: {clean(label(flow.get("status")))}', '']
+        lines.append(f'Error: {clean(flow["error"])}' if flow.get('error') else
+                     ('All configured assertions passed.' if flow.get('status') == 'pass' else 'No error text was recorded.'))
+        if flow.get('warnings'):
+            lines += ['', 'Warnings:'] + [f'- {clean(w)}' for w in flow['warnings']]
+        steps = [masked(s) for s in flow.get('steps') or []]
+        log = flow.get('step_log') if isinstance(flow.get('step_log'), list) and len(flow.get('step_log')) == len(steps) else []
+        if steps:
+            lines += ['', 'Steps:']
+        for number, step in enumerate(steps, 1):
+            entry = log[number - 1] if log and isinstance(log[number - 1], dict) else {}
+            who = f'[{clean(entry["actor"])}] ' if entry.get('actor') else ''
+            tail = (f' ({clean(entry["status"])})' if entry.get('status') else '') + (f' **{clean(entry["flag"])}**' if entry.get('flag') else '')
+            lines.append(f'{number}. {who}{clean(describe_step(step))}{tail}')
+        checks = [a for a in flow.get('accessibility') or [] if isinstance(a, dict)]
+        if checks:
+            lines += ['', 'Accessibility (axe-core covers only part of accessibility):']
+            lines += [f'- Step {clean(a.get("step"))}: {clean(a.get("violations"))} violation(s), {clean(a.get("failing"))} at or above '
+                      f'{clean(a.get("impact_threshold"))} (axe-core {clean(a.get("axe_version"))})' for a in checks]
+        names = list(flow.get('artifacts') or {})
+        withheld += len(names)
+        if names:
+            kinds = {}
+            for name in names:
+                kind = next((k for k, endings in CAPTURE_KINDS if name.lower().endswith(endings)), 'other file')
+                kinds[kind] = kinds.get(kind, 0) + 1
+            lines += ['', f'Private captures withheld: {len(names)} (' + ', '.join(f'{n} {k}{"s" if n != 1 else ""}' for k, n in sorted(kinds.items())) + ')']
+    changes = [c for c in report.get('changes') or [] if isinstance(c, dict)]
+    if changes:
+        lines += ['', '## Changes since the compared run', '']
+        lines += [f'- {clean(c.get("id"))}: {clean(c.get("before"))} → {clean(c.get("after"))}' for c in changes]
+        if report.get('comparison_note'):
+            lines += ['', clean(report['comparison_note'])]
+    lines += ['', '---', 'Written by `ct.py export --from-browser-run`. Screenshots, recordings and traces stay private; '
+              'text typed into the page is shown as <entered text>.']
+    output = '\n'.join(lines)
+    if SECRET_TEXT.search(output):
+        raise ValueError('secret signature remains after redaction')
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with destination.open('x', encoding='utf-8') as stream:
+        stream.write(output + '\n')
+    print(json.dumps({'export': args.out, 'sha256': digest(destination), 'withheld_captures': withheld,
+                      'review_required': 'Inspect for personal data and unrecognized secrets before sharing: selectors, page '
+                                         'text and error messages are copied as recorded. Captures remain private.'}))
+    return 0
+
+
 def safe_output(root, relative):
     path = (root / relative).resolve()
     if Path(relative).is_absolute() or not path.is_relative_to(root):
@@ -301,11 +629,15 @@ def stop(signum, frame):
 
 
 if __name__ == '__main__':
-    signal.signal(signal.SIGTERM, stop)
+    # A closed terminal (SIGHUP) stops the run the way Ctrl-C and SIGTERM do. Left to
+    # its default it would kill only this runner: the test runs in its own session.
+    for name in ('SIGTERM', 'SIGHUP'):
+        if hasattr(signal, name):
+            signal.signal(getattr(signal, name), stop)
     try:
         sys.exit(main())
     except KeyboardInterrupt:
         print('Clickthrough: interrupted; no result recorded', file=sys.stderr)
         sys.exit(130)
-    except (ValueError, OSError, KeyError, TypeError, yaml.YAMLError) as exc:
+    except (ValueError, OSError, KeyError, TypeError, *((yaml.YAMLError,) if yaml else ())) as exc:
         sys.exit('Clickthrough: ' + str(exc))
