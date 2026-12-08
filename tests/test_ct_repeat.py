@@ -214,6 +214,66 @@ class RepeatTest(unittest.TestCase):
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertEqual(log.read_text().strip(), 'bash=yes listed=one other=')
 
+    def run_with_env(self, times, env):
+        command = [sys.executable, REPEAT, '--project', str(self.root), '--times', str(times), '--flow', 'F1',
+                   '--run-id', self.run_id, '--target', 'local', '--environment', 'local fixture', '--timeout', '30',
+                   '--reset-between', '--', sys.executable, str(self.outside / 'seq_test.py'),
+                   str(self.outside / 'counter.txt'), 'P']
+        out = subprocess.run(command, text=True, capture_output=True, cwd=self.root, env={**os.environ, **env})
+        try:
+            return out, json.loads(out.stdout)
+        except ValueError:
+            return out, None
+
+    def test_reset_is_refused_when_a_listed_variable_points_off_the_machine(self):
+        marker = self.outside / 'remote-env.marker'
+        self.write_registry(reset=f"touch '{marker}'", env=['DATABASE_URL'])
+        out, report = self.run_with_env(3, {'DATABASE_URL': 'postgres://u:s3cretpw@db.example.com/app'})
+        self.assertEqual(out.returncode, 1, out.stderr)
+        self.assertEqual(report['verdict'], 'error')
+        self.assertEqual(report['attempts_run'], 0)
+        self.assertIn('DATABASE_URL', report['error'])
+        self.assertNotIn('s3cretpw', out.stdout + out.stderr)
+        self.assertFalse(marker.exists())
+        self.assertEqual(self.evidence_dirs(), [])
+
+    def test_reset_check_runs_after_each_reset_and_a_failing_one_stops_the_run(self):
+        log = self.outside / 'check.log'
+        check = self.outside / 'check.py'
+        # The first data check passes, every later one fails.
+        check.write_text("import sys\nfrom pathlib import Path\nlog = Path(sys.argv[1])\n"
+                         "n = len(log.read_text().splitlines()) if log.exists() else 0\n"
+                         "log.write_text('check\\n' * (n + 1))\nsys.exit(0 if n == 0 else 1)\n")
+        self.write_registry(reset='true')
+        registry = yaml.safe_load((self.root / '.clickthrough/flows.yaml').read_text())
+        registry['run']['reset_check'] = [sys.executable, str(check), str(log)]
+        (self.root / '.clickthrough/flows.yaml').write_text(yaml.safe_dump(registry))
+        out, report = self.repeat(4, 'P', extra=['--reset-between'])
+        self.assertEqual(out.returncode, 1, out.stderr)
+        self.assertEqual(report['verdict'], 'error')
+        self.assertEqual(report['attempts_run'], 2)
+        self.assertIn('data check failed', report['error'])
+        self.assertEqual(len(log.read_text().splitlines()), 2)
+        record = json.loads((self.root / '.clickthrough/runs/env/local-data.json').read_text())
+        self.assertEqual((record['step'], record['exit'], record['verified']), ('reset', 0, False))
+
+    def test_reset_writes_the_data_record(self):
+        self.write_registry(reset='true')
+        out, report = self.repeat(2, 'P', extra=['--reset-between'])
+        self.assertEqual(out.returncode, 0, out.stderr)
+        record = json.loads((self.root / '.clickthrough/runs/env/local-data.json').read_text())
+        self.assertEqual((record['step'], record['exit'], record['verified']), ('reset', 0, None))
+
+    def test_malformed_reset_check_is_refused_before_any_attempt(self):
+        self.write_registry(reset='true')
+        registry = yaml.safe_load((self.root / '.clickthrough/flows.yaml').read_text())
+        registry['run']['reset_check'] = 'check the data'
+        (self.root / '.clickthrough/flows.yaml').write_text(yaml.safe_dump(registry))
+        out, report = self.repeat(3, 'P', extra=['--reset-between'])
+        self.assertEqual(out.returncode, 1, out.stderr)
+        self.assertEqual(report['attempts_run'], 0)
+        self.assertIn('reset_check', report['error'])
+
     def test_failing_reset_stops_and_keeps_earlier_attempts(self):
         self.write_registry(reset='exit 7')
         out, report = self.repeat(4, 'P', extra=['--reset-between'])

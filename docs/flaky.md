@@ -18,17 +18,23 @@ Arguments are the same as `ct.py run`, plus:
 
 - `--times N`: number of attempts, 2 to 20. Anything else is refused before any
   attempt runs.
-- `--reset-between`: run the registry's `run.reset` command between attempts. It
-  follows the same rules as `ct-env reset`: `--target` must be `local`, and that
-  target must have `confirmed_by`, `data: writable-test` and a `run.base_url` on
-  this machine; otherwise no attempt runs and the report is an `error`. `run.reset`
-  may be a string (run under `bash -c`) or an array of arguments (run as given,
-  no shell). It gets a minimal environment plus only the variable names listed in
+- `--reset-between`: run `ct-env.py reset` between attempts, so the reset goes
+  through every check `ct-env reset` makes (see `docs/environments.md`):
+  `--target` must be `local`, and that target must have `confirmed_by`,
+  `data: writable-test` and a `run.base_url` on this machine; every `run.env`
+  value must point at a local service or be listed under `remote_dependencies`;
+  `run.reset_check`, if declared, must pass after each reset; and ct-env writes
+  its data record (`.clickthrough/runs/env/<target>-data.json`). These checks
+  also run once before the first attempt, so a refused reset means no attempt
+  runs and the report is an `error`. `run.reset` may be a string (run under
+  `bash -e -o pipefail -c`) or an array of arguments (run as given, no shell).
+  It gets a minimal environment plus only the variable names listed in
   `run.env`, not the whole shell environment. If `run.reset` is not declared, or
-  the command fails or times out, the run stops with an error. If `flows.yaml` cannot be parsed, no attempt
-  runs and the report is an `error` with the parse message. Without this flag,
-  attempts run back to back.
-- `--reset-timeout SECONDS`: how long the reset command may run (default 300).
+  the reset or its data check fails or times out, the run stops with an error.
+  If `flows.yaml` cannot be parsed, no attempt runs and the report is an `error`
+  with the parse message. Without this flag, attempts run back to back.
+- `--reset-timeout SECONDS`: how long the reset command, and then the data check,
+  may each run (default 300).
   When it is exceeded the command and its process group are killed and the run
   stops with an error.
 

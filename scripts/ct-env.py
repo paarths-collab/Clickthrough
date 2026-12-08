@@ -605,11 +605,17 @@ def cmd_status(stack, args):
     return 0 if result['healthy'] else 1
 
 
+def reset_check_of(run):
+    """run.reset_check as an argument array, None when it is not declared; raises when it is malformed."""
+    check = run.get('reset_check')
+    if check is not None and not (isinstance(check, list) and check and all(isinstance(x, str) and x for x in check)):
+        raise EnvError('run.reset_check must be an argument array, for example [node, clickthrough-tests/stack/check-seeded.js]')
+    return check
+
+
 def cmd_step(key):
     def run(stack, args):
-        check = stack.run.get('reset_check')
-        if check is not None and not (isinstance(check, list) and check and all(isinstance(x, str) and x for x in check)):
-            raise EnvError('run.reset_check must be an argument array, for example [node, clickthrough-tests/stack/check-seeded.js]')
+        check = reset_check_of(stack.run)
         stack.check_destinations()
         if command_of(stack.run, key) is None:
             stack.step(key, args.timeout)  # raises: the step is not declared, so nothing ran and nothing is recorded
