@@ -10,6 +10,7 @@ import signal
 from datetime import datetime, timezone
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -548,6 +549,12 @@ def other_test_file(root, registry, flow, command):
     return None
 
 
+# An absolute path that does not continue a word or URL: /first/more..., up to whitespace or a quote.
+ABSOLUTE_PATH = re.compile(r'''(?<![\w.:/~-])/([^\s/'"`<>()\[\],;]+)/[^\s'"`<>()\[\],;]*''')
+# Top folders of machine paths on Linux, macOS and CI runners, scrubbed even when they do not exist here
+# (a container's paths). URL paths rarely start with one of these.
+MACHINE_ROOTS = {'Users', 'home', 'tmp', 'private', 'var', 'opt', 'srv', 'mnt', 'root', 'usr', 'etc', 'Volumes',
+                 'workspace', 'work', 'builds', 'runner'}
 CAPTURE_KINDS = (('screenshot', ('.png', '.jpg', '.jpeg')), ('recording', ('.webm', '.mp4')), ('trace', ('.zip', '.har')))
 
 
@@ -583,6 +590,10 @@ def export_browser_run(root, args):
             text = text.replace(place, label)
             if place.startswith('/private/'):
                 text = text.replace(place[len('/private'):], label)
+        # Any other absolute path (a temporary --output folder, a CI or container work folder): one whose first
+        # folder is a usual machine root or exists at this file system's root, so a URL path such as /login is kept.
+        text = ABSOLUTE_PATH.sub(lambda m: '<local path>' if m.group(1) in MACHINE_ROOTS or os.path.isdir('/' + m.group(1))
+                                 else m.group(0), text)
         return redact(text, keys, args.redact_pattern)
 
     def masked(step):

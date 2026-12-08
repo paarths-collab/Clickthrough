@@ -376,7 +376,9 @@ note that only configured checks ran, and for each journey its status, error,
 warnings, steps and accessibility counts, plus the comparison when there is
 one. Captures are counted as withheld and never named or linked. Text typed
 into the page is shown as `<entered text>`, the project and home folders as
-`<project>` and `<home>`, and credential patterns are masked as in any export. Review the derivative for personal data
+`<project>` and `<home>`, any other absolute path (one starting with a folder
+that exists at this machine's root, or with a usual one such as `/tmp`,
+`/var` or `/work`) as `<local path>`, and credential patterns are masked as in any export. Review the derivative for personal data
 and unknown secrets before sharing. No pattern-based scanner can guarantee all
 sensitive content is removed. Never commit raw traces or session logs.
 
