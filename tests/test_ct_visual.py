@@ -1,0 +1,471 @@
+"""Tests for scripts/ct-visual.py: approved visual baselines and pixel comparison of journey screenshots."""
+import importlib.util
+import json
+import os
+import random
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+import zlib
+from pathlib import Path
+
+import yaml
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SCRIPT = os.path.join(ROOT, "scripts", "ct-visual.py")
+sys.path.insert(0, os.path.join(ROOT, "scripts"))
+from ct_core import identity  # noqa: E402
+
+spec = importlib.util.spec_from_file_location("ct_visual", SCRIPT)
+visual = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(visual)
+
+
+# ---- an independent PNG encoder, so the decoder is not tested against itself
+
+def _chunk(kind, body):
+    return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body) & 0xffffffff)
+
+
+def _paeth_predict(a, b, c):
+    p = a + b - c
+    pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+    if pa <= pb and pa <= pc:
+        return a
+    return b if pb <= pc else c
+
+
+_FILTERED = {}
+
+
+def _filter(kind, row, prior, bpp):
+    key = (kind, row, prior, bpp)
+    if key not in _FILTERED:   # pages repeat rows; filtering each distinct pair once keeps tests fast
+        _FILTERED[key] = _filter_row(kind, row, prior, bpp)
+    return _FILTERED[key]
+
+
+def _filter_row(kind, row, prior, bpp):
+    out = bytearray()
+    for i, x in enumerate(row):
+        a = row[i - bpp] if i >= bpp else 0
+        b = prior[i]
+        c = prior[i - bpp] if i >= bpp else 0
+        pred = [0, a, b, (a + b) // 2, _paeth_predict(a, b, c)][kind]
+        out.append((x - pred) & 255)
+    return bytes(out)
+
+
+def encode(width, height, rows, color=6, filters=(0,), depth=8, interlace=0, palette=None, trns=None):
+    """rows hold raw samples for the colour type; filters cycle over the rows."""
+    bpp = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}[color]
+    raw, prior = bytearray(), bytes(len(rows[0]))
+    for y, row in enumerate(rows):
+        kind = filters[y % len(filters)]
+        raw += bytes([kind]) + _filter(kind, bytes(row), prior, bpp)
+        prior = bytes(row)
+    body = _chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, depth, color, 0, 0, interlace))
+    if palette is not None:
+        body += _chunk(b"PLTE", b"".join(bytes(p) for p in palette))
+    if trns is not None:
+        body += _chunk(b"tRNS", bytes(trns))
+    return b"\x89PNG\r\n\x1a\n" + body + _chunk(b"IDAT", zlib.compress(bytes(raw))) + _chunk(b"IEND", b"")
+
+
+def page(width, height, block=None, change=None):
+    """A white RGBA page with a dark 'button' block at block=(x, y, w, h); change=(x, y, rgba) edits one pixel."""
+    rows = [bytearray(b"\xff" * (width * 4)) for _ in range(height)]
+    if block:
+        x, y, w, h = block
+        for r in range(y, y + h):
+            rows[r][x * 4:(x + w) * 4] = b"\x20\x40\x80\xff" * w
+    if change:
+        x, y, rgba = change
+        rows[y][x * 4:x * 4 + 4] = bytes(rgba)
+    return [bytes(r) for r in rows]
+
+
+def run(args, cwd, env=None):
+    full = dict(os.environ)
+    full.pop("CT_ASSERTIONS_FILE", None)
+    full.update(env or {})
+    p = subprocess.run([sys.executable, SCRIPT, "--root", cwd] + args, capture_output=True, text=True, env=full)
+    return p.returncode, p.stdout, p.stderr
+
+
+class Project(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = self.tmp.name
+        self.run_dir = Path(self.root, ".clickthrough", "runs", "browser-1", "checkout")
+        self.run_dir.mkdir(parents=True)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def write(self, rel, data):
+        path = Path(self.root, rel)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+        return str(path)
+
+    def shot(self, step, rows, width=64, height=48, **kw):
+        return self.write(f".clickthrough/runs/browser-1/checkout/step-{step}.png", encode(width, height, rows, **kw))
+
+    def approve(self, step, image, *extra):
+        return run(["baseline", "approve", "--flow", "checkout", "--step", str(step), "--image", image,
+                    "--by", "product owner, in chat"] + list(extra), self.root)
+
+    def compare(self, *extra, env=None):
+        code, out, err = run(["compare", "--flow", "checkout", "--run", "browser-1"] + list(extra), self.root, env)
+        return code, (json.loads(out) if out.strip() else None), err
+
+
+class DecodeTests(unittest.TestCase):
+    pixels = [[(10, 20, 30, 255), (200, 100, 50, 128), (0, 0, 0, 0)],
+              [(255, 255, 255, 255), (1, 2, 3, 4), (90, 80, 70, 60)],
+              [(5, 250, 5, 255), (123, 45, 67, 89), (250, 250, 250, 250)]]
+
+    def rgba_rows(self):
+        return [bytes(v for p in row for v in p) for row in self.pixels]
+
+    def test_each_filter_type_decodes_known_pixels(self):
+        for kind in range(5):
+            with self.subTest(filter=kind):
+                image = visual.read_png(encode(3, 3, self.rgba_rows(), filters=(kind,)))
+                self.assertEqual(image.rows, self.rgba_rows())
+        image = visual.read_png(encode(3, 3, self.rgba_rows(), filters=(4, 3, 2)))
+        self.assertEqual(image.rows, self.rgba_rows())
+
+    def test_each_colour_type_decodes_to_rgba(self):
+        rgb = [bytes(v for p in row for v in p[:3]) for row in self.pixels]
+        want_rgb = [bytes(v for p in row for v in p[:3] + (255,)) for row in self.pixels]
+        grey = [bytes([0, 128, 255]), bytes([7, 8, 9]), bytes([100, 0, 50])]
+        want_grey = [bytes(v for g in row for v in (g, g, g, 255)) for row in grey]
+        grey_alpha = [bytes([0, 255, 128, 10, 255, 0])] * 2
+        want_ga = [bytes([0, 0, 0, 255, 128, 128, 128, 10, 255, 255, 255, 0])] * 2
+        palette = [(255, 0, 0), (0, 255, 0), (0, 0, 255)]
+        indexed = [bytes([0, 1, 2]), bytes([2, 2, 0])]
+        want_pal = [bytes([255, 0, 0, 40, 0, 255, 0, 255, 0, 0, 255, 255]),
+                    bytes([0, 0, 255, 255, 0, 0, 255, 255, 255, 0, 0, 40])]
+        cases = [(2, 3, 3, rgb, want_rgb, {}), (0, 3, 3, grey, want_grey, {}),
+                 (4, 3, 2, grey_alpha, want_ga, {}), (3, 3, 2, indexed, want_pal, {"palette": palette, "trns": [40]})]
+        for color, w, h, rows, want, extra in cases:
+            for kind in range(5):
+                with self.subTest(color=color, filter=kind):
+                    image = visual.read_png(encode(w, h, rows, color=color, filters=(kind,), **extra))
+                    self.assertEqual((image.width, image.height), (w, h))
+                    self.assertEqual(image.rows, want)
+
+    def test_unsupported_and_corrupt_images_are_refused(self):
+        good = encode(3, 3, self.rgba_rows())
+        crc = bytearray(good)
+        crc[40] ^= 0xff   # inside IDAT data
+        cases = {
+            "16-bit": encode(2, 1, [bytes(16)], depth=16),
+            "interlaced": encode(3, 3, self.rgba_rows(), interlace=1),
+            "CRC": bytes(crc),
+            "not a PNG": b"GIF89a" + good[6:],
+            "too large": encode(1, 1, [bytes(4)]).replace(
+                struct.pack(">II", 1, 1), struct.pack(">II", 20000, 1)),
+            "palette index": encode(2, 1, [bytes([0, 5])], color=3, palette=[(0, 0, 0)]),
+            "truncated": good[:-20],
+        }
+        for label, data in cases.items():
+            with self.subTest(label):
+                with self.assertRaises(visual.CannotCompare):
+                    visual.read_png(data)
+        with self.assertRaisesRegex(visual.CannotCompare, "bit depth 16"):
+            visual.read_png(cases["16-bit"])
+        with self.assertRaisesRegex(visual.CannotCompare, "interlaced"):
+            visual.read_png(cases["interlaced"])
+        with self.assertRaisesRegex(visual.CannotCompare, "CRC"):
+            visual.read_png(cases["CRC"])
+
+    def test_diff_encoder_round_trips(self):
+        rows = self.rgba_rows()
+        self.assertEqual(visual.read_png(visual.png_bytes(3, 3, rows)).rows, rows)
+
+
+class CompareTests(Project):
+    def test_identical_screenshot_is_same_and_exit_zero(self):
+        rows = page(64, 48, block=(10, 10, 20, 8))
+        base = self.write("shots/base.png", encode(64, 48, rows, filters=(4,)))
+        self.shot(1, rows, filters=(1,))   # same pixels, different filters
+        code, out, err = self.approve(1, base)
+        self.assertEqual(code, 0, err)
+        code, report, _ = self.compare()
+        self.assertEqual(code, 0)
+        step = report["steps"][0]
+        self.assertEqual((step["verdict"], step["changed_pixels"]), ("same", 0))
+        self.assertNotIn("diff", step)
+        self.assertTrue(report["assertions"][0]["passed"])
+
+    def test_one_pixel_change_under_tolerance_is_same(self):
+        self.approve(1, self.write("shots/base.png", encode(64, 48, page(64, 48))))
+        self.shot(1, page(64, 48, change=(5, 5, (250, 250, 250, 255))))
+        code, report, _ = self.compare()
+        self.assertEqual((code, report["steps"][0]["verdict"]), (0, "same"))
+        code, report, _ = self.compare("--tolerance", "2")
+        self.assertEqual((code, report["steps"][0]["verdict"], report["steps"][0]["changed_pixels"]), (4, "changed", 1))
+
+    def test_moved_block_is_changed_with_regions_and_diff(self):
+        self.approve(1, self.write("shots/base.png", encode(64, 48, page(64, 48, block=(4, 4, 10, 6)))))
+        self.shot(1, page(64, 48, block=(40, 30, 10, 6)))
+        code, report, _ = self.compare()
+        self.assertEqual(code, 4)
+        step = report["steps"][0]
+        self.assertEqual(step["verdict"], "changed")
+        self.assertEqual(step["changed_pixels"], 120)
+        self.assertAlmostEqual(step["changed_fraction"], round(120 / (64 * 48), 6))
+        boxes = sorted((r["x"], r["y"], r["width"], r["height"]) for r in step["regions"])
+        self.assertEqual(boxes, [(4, 4, 10, 6), (40, 30, 10, 6)])
+        diff = visual.read_png(Path(self.root, step["diff"]).read_bytes())
+        self.assertEqual(diff.rows[5][5 * 4:5 * 4 + 4], b"\xff\x00\x00\xff")
+        self.assertTrue(step["diff"].startswith(".clickthrough/runs/browser-1/"))
+        self.assertFalse(report["assertions"][0]["passed"])
+        self.assertIn("CHANGED", report["assertions"][0]["observed"])
+
+    def test_region_list_is_capped(self):
+        base = page(64, 48)
+        cur = [bytearray(r) for r in base]
+        for x, y in ((2, 2), (40, 2), (2, 40), (40, 40)):
+            cur[y][x * 4:x * 4 + 4] = b"\x00\x00\x00\xff"
+        self.approve(1, self.write("shots/base.png", encode(64, 48, base)))
+        self.shot(1, cur)
+        _, report, _ = self.compare("--max-regions", "2")
+        self.assertEqual((len(report["steps"][0]["regions"]), report["steps"][0]["regions_total"]), (2, 4))
+
+    def test_different_sizes_fail_with_both_sizes(self):
+        self.approve(1, self.write("shots/base.png", encode(64, 48, page(64, 48))))
+        self.shot(1, page(64, 60), height=60)
+        code, report, _ = self.compare()
+        step = report["steps"][0]
+        self.assertEqual((code, step["verdict"]), (4, "changed"))
+        self.assertIn("64x48", step["reason"])
+        self.assertIn("64x60", step["reason"])
+
+    def test_no_baseline_is_never_a_pass(self):
+        self.shot(1, page(64, 48))
+        code, report, _ = self.compare()
+        self.assertEqual((code, report["steps"][0]["verdict"]), (4, "no baseline"))
+        self.assertFalse(report["assertions"][0]["passed"])
+        self.assertIn("NO BASELINE", report["assertions"][0]["observed"])
+
+    def test_unreadable_screenshot_and_missing_screenshot_cannot_compare(self):
+        self.approve(1, self.write("shots/base.png", encode(64, 48, page(64, 48))))
+        self.approve(2, self.write("shots/base2.png", encode(64, 48, page(64, 48))))
+        self.write(".clickthrough/runs/browser-1/checkout/step-1.png", encode(2, 1, [bytes(16)], depth=16))
+        code, report, _ = self.compare()
+        verdicts = {s["step"]: (s["verdict"], s["reason"]) for s in report["steps"]}
+        self.assertEqual(code, 4)
+        self.assertEqual(verdicts["1"][0], "cannot compare")
+        self.assertIn("bit depth 16", verdicts["1"][1])
+        self.assertEqual(verdicts["2"][0], "cannot compare")
+        self.assertIn("no screenshot", verdicts["2"][1])
+
+    def test_explicit_image_and_actor_steps(self):
+        rows = page(64, 48, block=(1, 1, 5, 5))
+        self.approve("2-alice", self.write("shots/base.png", encode(64, 48, rows)))
+        elsewhere = self.write("other/a.png", encode(64, 48, rows))
+        code, report, _ = self.compare("--image", "2-alice=" + elsewhere)
+        self.assertEqual((code, report["steps"][0]["step"], report["steps"][0]["verdict"]), (0, "2-alice", "same"))
+        self.assertEqual(report["steps"][0]["image"], "other/a.png")
+
+    def test_other_viewport_baseline_is_not_used(self):
+        self.approve(1, self.write("shots/base.png", encode(64, 48, page(64, 48))), "--viewport", "390x844")
+        self.shot(1, page(64, 48))
+        _, report, _ = self.compare()
+        self.assertEqual(report["steps"][0]["verdict"], "no baseline")
+        code, report, _ = self.compare("--viewport", "390x844")
+        self.assertEqual((code, report["steps"][0]["verdict"]), (0, "same"))
+
+    def test_step_filter(self):
+        rows = page(64, 48)
+        self.approve(1, self.write("shots/base.png", encode(64, 48, rows)))
+        self.shot(1, rows)
+        self.shot(2, rows)
+        code, report, _ = self.compare("--step", "1", "--step", "1")
+        self.assertEqual((code, [s["step"] for s in report["steps"]]), (0, ["1"]))
+        code, report, _ = self.compare("--step", "7")
+        self.assertEqual((code, report["steps"][0]["verdict"]), (4, "no baseline"))
+
+    def test_invalid_input_exit_one(self):
+        self.assertEqual(run(["compare", "--flow", "checkout", "--run", "missing"], self.root)[0], 1)
+        self.assertEqual(run(["compare", "--flow", "../x", "--run", "browser-1"], self.root)[0], 1)
+        self.assertEqual(run(["compare", "--flow", "checkout", "--run", "browser-1", "--viewport", "big"],
+                             self.root)[0], 1)
+
+
+class IgnoreTests(Project):
+    def test_ignore_region_excludes_clock_and_is_counted(self):
+        self.approve(1, self.write("shots/base.png", encode(64, 48, page(64, 48, block=(50, 0, 10, 4)))),
+                     "--ignore", "48,0,16,8 clock")
+        self.shot(1, page(64, 48, block=(52, 1, 10, 4)))
+        code, report, _ = self.compare()
+        step = report["steps"][0]
+        self.assertEqual((code, step["verdict"], step["changed_pixels"]), (0, "same", 0))
+        self.assertEqual(step["ignored_pixels"], 16 * 8)
+        self.assertIn("ignored", report["assertions"][0]["observed"])
+        entry = yaml.safe_load(Path(self.root, ".clickthrough/baselines/index.yaml").read_text())["baselines"][0]
+        self.assertEqual(entry["ignore"], [{"x": 48, "y": 0, "width": 16, "height": 8, "reason": "clock"}])
+
+    def test_ignore_region_covering_too_much_is_refused(self):
+        base = self.write("shots/base.png", encode(64, 48, page(64, 48)))
+        code, _, err = self.approve(1, base, "--ignore", "0,0,64,48 whole page")
+        self.assertEqual(code, 1)
+        self.assertIn("100.0%", err)
+        self.assertFalse(Path(self.root, ".clickthrough/baselines/index.yaml").exists())
+        code, _, err = self.approve(1, base, "--ignore", "0,0,70,8 off the edge")
+        self.assertEqual(code, 1)
+        self.assertEqual(self.approve(1, base, "--ignore", "0,0,8,8")[0], 1)   # reason required
+
+    def test_ignore_limit_enforced_at_compare_time(self):
+        self.approve(1, self.write("shots/base.png", encode(64, 48, page(64, 48))),
+                     "--ignore", "0,0,64,20 header", "--max-ignored", "0.5")
+        self.shot(1, page(64, 48))
+        code, report, _ = self.compare()
+        self.assertEqual((code, report["steps"][0]["verdict"]), (4, "cannot compare"))
+        self.assertIn("41.7%", report["steps"][0]["reason"])
+        self.assertEqual(self.compare("--max-ignored", "0.5")[0], 0)
+
+
+class BaselineTests(Project):
+    def test_overwrite_refused_without_replace(self):
+        first = self.write("shots/a.png", encode(64, 48, page(64, 48)))
+        second = self.write("shots/b.png", encode(64, 48, page(64, 48, block=(0, 0, 4, 4))))
+        self.assertEqual(self.approve(1, first)[0], 0)
+        code, _, err = self.approve(1, second)
+        self.assertEqual(code, 1)
+        self.assertIn("--replace", err)
+        stored = Path(self.root, ".clickthrough/baselines/checkout/1-1280x800.png")
+        self.assertEqual(stored.read_bytes(), Path(first).read_bytes())
+        code, out, _ = self.approve(1, second, "--replace")
+        self.assertEqual(code, 0)
+        self.assertTrue(json.loads(out)["replaced"])
+        self.assertEqual(stored.read_bytes(), Path(second).read_bytes())
+        index = yaml.safe_load(Path(self.root, ".clickthrough/baselines/index.yaml").read_text())
+        self.assertEqual(len(index["baselines"]), 1)
+
+    def test_stray_baseline_file_also_needs_replace(self):
+        self.write(".clickthrough/baselines/checkout/1-1280x800.png", b"x")
+        self.assertEqual(self.approve(1, self.write("shots/a.png", encode(64, 48, page(64, 48))))[0], 1)
+
+    def test_index_records_hash_approver_date_and_relative_source(self):
+        src = self.shot(1, page(64, 48))
+        code, _, err = self.approve(1, src)
+        self.assertEqual(code, 0, err)
+        entry = yaml.safe_load(Path(self.root, ".clickthrough/baselines/index.yaml").read_text())["baselines"][0]
+        self.assertEqual(entry["approved_by"], "product owner, in chat")
+        self.assertEqual(entry["viewport"], "1280x800")
+        self.assertEqual(entry["source"], ".clickthrough/runs/browser-1/checkout/step-1.png")
+        self.assertEqual(len(entry["sha256"]), 64)
+        self.assertRegex(entry["approved_on"], r"^\d{4}-\d{2}-\d{2}$")
+        outside = tempfile.TemporaryDirectory()
+        self.addCleanup(outside.cleanup)
+        path = os.path.join(outside.name, "x.png")
+        Path(path).write_bytes(encode(64, 48, page(64, 48)))
+        self.approve(2, path)
+        entry = yaml.safe_load(Path(self.root, ".clickthrough/baselines/index.yaml").read_text())["baselines"][1]
+        self.assertNotIn("source", entry)   # never a path outside the project
+
+    def test_hand_swapped_baseline_is_detected(self):
+        self.approve(1, self.write("shots/a.png", encode(64, 48, page(64, 48))))
+        swapped = encode(64, 48, page(64, 48, block=(0, 0, 4, 4)))
+        self.write(".clickthrough/baselines/checkout/1-1280x800.png", swapped)
+        self.write(".clickthrough/runs/browser-1/checkout/step-1.png", swapped)   # would otherwise match
+        code, report, _ = self.compare()
+        self.assertEqual((code, report["steps"][0]["verdict"]), (4, "cannot compare"))
+        self.assertIn("SHA-256", report["steps"][0]["reason"])
+
+    def test_hand_edited_index_is_detected(self):
+        self.approve(1, self.write("shots/a.png", encode(64, 48, page(64, 48))))
+        self.shot(1, page(64, 48, block=(0, 0, 4, 4)))
+        path = Path(self.root, ".clickthrough/baselines/index.yaml")
+        data = yaml.safe_load(path.read_text())
+        data["baselines"][0]["ignore"] = [{"x": 0, "y": 0, "width": 4, "height": 4, "reason": "sneaky"}]
+        path.write_text(yaml.safe_dump(data))
+        code, report, _ = self.compare()
+        self.assertEqual((code, report["steps"][0]["verdict"]), (4, "cannot compare"))
+        self.assertIn("edited after approval", report["steps"][0]["reason"])
+
+    def test_malformed_index_is_invalid_input(self):
+        self.write(".clickthrough/baselines/index.yaml", b"version: 1\nbaselines: [1]\n")
+        self.shot(1, page(64, 48))
+        self.assertEqual(self.compare()[0], 1)
+
+    def test_undecodable_image_cannot_be_approved(self):
+        bad = self.write("shots/bad.png", encode(3, 3, [bytes(9)] * 3, color=2, interlace=1))
+        code, _, err = self.approve(1, bad)
+        self.assertEqual(code, 1)
+        self.assertIn("interlaced", err)
+
+    def test_baselines_do_not_change_product_fingerprint(self):
+        self.write("app.py", b"print('product')\n")
+        before = identity(self.root)
+        self.approve(1, self.shot(1, page(64, 48)))
+        self.assertTrue(Path(self.root, ".clickthrough/baselines/index.yaml").exists())
+        self.assertEqual(identity(self.root)["product_sha256"], before["product_sha256"])
+
+
+class AssertionFileTests(Project):
+    def setUp(self):
+        super().setUp()
+        self.approve(1, self.write("shots/a.png", encode(64, 48, page(64, 48))))
+        self.shot(1, page(64, 48, block=(0, 0, 4, 4)))
+        self.target = os.path.join(self.root, "assertions.json")
+
+    def test_appends_to_existing_assertions(self):
+        prior = [{"expected": "earlier", "observed": "ok", "passed": True}]
+        Path(self.target).write_text(json.dumps(prior))
+        code, _, _ = self.compare(env={"CT_ASSERTIONS_FILE": self.target})
+        self.assertEqual(code, 4)
+        data = json.loads(Path(self.target).read_text())
+        self.assertEqual(data[0], prior[0])
+        self.assertEqual(len(data), 2)
+        self.assertFalse(data[1]["passed"])
+        self.assertEqual(data[1]["outcome"], "changed")
+
+    def test_refuses_to_clobber_invalid_file(self):
+        for content in ("not json", json.dumps({"a": 1}), json.dumps([{"nope": 1}])):
+            with self.subTest(content=content):
+                Path(self.target).write_text(content)
+                code, _, err = self.compare(env={"CT_ASSERTIONS_FILE": self.target})
+                self.assertEqual(code, 1)
+                self.assertIn("refusing to overwrite", err)
+                self.assertEqual(Path(self.target).read_text(), content)
+
+    def test_invalid_input_is_recorded_as_failure(self):
+        code, _, _ = run(["compare", "--flow", "checkout", "--run", "nope"], self.root,
+                         {"CT_ASSERTIONS_FILE": self.target})
+        self.assertEqual(code, 1)
+        data = json.loads(Path(self.target).read_text())
+        self.assertEqual((data[0]["passed"], data[0]["outcome"]), (False, "invalid_input"))
+
+
+class TimingTests(unittest.TestCase):
+    def test_1280x720_rgba_compare_is_fast(self):
+        width, height = 1280, 720
+        rng = random.Random(7)
+        text = [bytes(rng.choice((0, 255)) for _ in range(width * 4)) for _ in range(24)]   # edges on every byte
+
+        def screen(dx):
+            rows = page(width, height, block=(100 + dx, 100, 300, 200))
+            return rows[:400] + text + rows[424:]
+        a = encode(width, height, screen(0), filters=(4, 1, 2, 3, 0))
+        b = encode(width, height, screen(30), filters=(4,))
+        started = time.monotonic()
+        one, two = visual.read_png(a), visual.read_png(b)
+        result, diff = visual.compare_images(one, two, 16, [], 20)
+        visual.png_bytes(width, height, diff)
+        elapsed = time.monotonic() - started
+        self.assertEqual(result["changed_pixels"], 2 * 30 * 200)
+        self.assertEqual(one.rows[410], text[10])
+        self.assertLess(elapsed, 30, f"1280x720 compare took {elapsed:.1f}s")
+
+
+if __name__ == "__main__":
+    unittest.main()

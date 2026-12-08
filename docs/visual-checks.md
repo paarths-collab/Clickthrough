@@ -1,0 +1,174 @@
+# Visual checks against approved baselines
+
+A journey can satisfy every text assertion while the page is visibly broken: a
+button pushed off screen, a sidebar overlapping the form, a stylesheet that
+failed to load. Browser journeys already save a screenshot after every step
+(`.clickthrough/runs/<run>/<flow>/step-<N>.png`, or `step-<N>-<actor>.png`
+when a flow has actors). `ct-visual.py` compares those screenshots with images
+a person approved as the expected look, and reports every difference.
+
+It uses only the Python standard library and PyYAML. It decodes PNG itself.
+
+## What it does not prove
+
+- **It does not judge whether a change is a defect.** A redesign and a broken
+  layout both show up as "changed". A person looks at the diff and either
+  fixes the product or approves the new screenshot as the baseline.
+- **Pixel comparison only works when the rendering is fixed:** the same
+  viewport, device scale factor, installed fonts, browser build and operating
+  system. A different machine, a font update or a browser upgrade changes
+  anti-aliasing and text metrics, and every step reports "changed". Take
+  baselines and comparison runs in the same environment. The Docker sandbox
+  mode (the default for `ct.py check`) helps here: the browser build and the
+  fonts installed in the image are the same on every run.
+- Screenshots are full-page, so a page that grows by one line has a different
+  height. That is reported as "changed" with both sizes; it is not compared
+  further.
+- Colour profiles and gamma chunks in the PNG are ignored: raw pixel values are
+  compared.
+
+## Approve a baseline
+
+A person looks at a screenshot and agrees it is what the step should look
+like. The agent records that:
+
+```bash
+python3 .clickthrough/bin/ct-visual.py baseline approve \
+  --flow checkout --step 3 \
+  --image .clickthrough/runs/browser-<id>/checkout/step-3.png \
+  --by "product owner, in chat" \
+  --ignore "1100,12,160,28 clock in the header"
+```
+
+This copies the image to `.clickthrough/baselines/checkout/3-1280x800.png` and
+records in `.clickthrough/baselines/index.yaml`:
+
+| Field | Meaning |
+|---|---|
+| `flow`, `step`, `viewport` | Which screenshot this is the expectation for. `--viewport` defaults to `1280x800`, the runner's default; pass the flow's viewport if it sets one. |
+| `sha256`, `width`, `height` | The approved image. |
+| `approved_by`, `approved_on` | Who approved it, and the date. |
+| `ignore` | Rectangles excluded from comparison, each with a reason. |
+| `source` | Where the image came from, only when it is inside the project. |
+| `record_sha256` | A SHA-256 over all of the above. |
+
+Rules:
+
+- An existing baseline is never overwritten without `--replace`. A stray image
+  at the baseline path without an index entry also needs `--replace`.
+- The image must be a PNG the tool can decode; otherwise nothing is recorded.
+- Ignore regions (for clocks, avatars, ads, anything that differs on every
+  run) must lie inside the image and carry a reason. Ignore regions covering
+  more than 25% of the image are refused (`--max-ignored`).
+- To change ignore regions, approve again with `--replace`.
+
+Commit `.clickthrough/baselines/`. Unlike `.clickthrough/runs/` it is not
+Git-ignored: baselines are expectations, like approved case cards.
+
+### Protect the folder with ct-guard
+
+A baseline defines what "looks right" means. An agent that replaces a baseline
+with a screenshot of the broken page makes every comparison pass. Add the folder
+to the protected paths in CI:
+
+```bash
+python3 .clickthrough/bin/ct-guard.py --base "$BASE_SHA" --path .clickthrough/baselines
+```
+
+The index also makes a hand edit visible without CI:
+
+| Situation | Result for that step |
+|---|---|
+| Image replaced outside `ct-visual.py` (hash differs from `sha256`) | **cannot compare**, naming the file |
+| Index entry edited (ignore regions, approver, hash...) | **cannot compare**: record hash mismatch |
+| Approved image deleted | **cannot compare** |
+| Index not valid YAML or wrong shape | invalid input, exit 1 |
+
+Anyone can recompute a SHA-256, so the hashes catch accidents and careless
+edits; ct-guard review is what stops a deliberate swap.
+
+### Baselines and the product fingerprint
+
+Everything under `.clickthrough/` is audit material and is excluded from the
+product fingerprint (`ct_core.identity`). Approving or replacing a baseline
+therefore does not make flow receipts stale. The other side of this: changing a
+baseline does not invalidate receipts either, which is another reason the
+folder belongs under ct-guard.
+
+## Compare a run
+
+```bash
+python3 .clickthrough/bin/ct-visual.py compare --flow checkout --run browser-<id>
+```
+
+For every `step-*.png` of the flow in the run, and every baseline of the flow
+at the viewport, one verdict:
+
+| Verdict | Meaning | Passes |
+|---|---|---|
+| `same` | No more than `--max-changed` of the compared pixels differ by more than `--tolerance` in any channel. | yes |
+| `changed` | More pixels changed, or the image size differs (both sizes reported). | no |
+| `cannot compare` | The screenshot or baseline cannot be decoded, is too large, was altered, is missing from the run, or ignore regions exceed `--max-ignored`. | no |
+| `no baseline` | Nobody has approved what this step should look like. | no |
+
+`--step N` (repeatable) limits the comparison to chosen steps.
+`--image N=PATH` (repeatable) uses a screenshot from elsewhere for step N.
+Only `same` passes: a step with no baseline is never reported as a pass.
+
+Options and defaults:
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--viewport` | `1280x800` | Which baselines to use. |
+| `--tolerance` | `16` | Per-channel difference (0-255) treated as anti-aliasing noise. |
+| `--max-changed` | `0` | Fraction of compared pixels allowed to change and still be `same`. |
+| `--max-ignored` | `0.25` | Above this ignored fraction the step cannot be compared. |
+| `--max-regions` | `20` | Changed regions listed per step; the total is always reported. |
+
+For each compared step the JSON output reports the changed pixel count and
+fraction, how much of the image was ignored (`ignored_fraction`, so an ignore
+region covering half the page is visible), and the bounding boxes of changed
+regions: changed pixels are grouped on a 16-pixel grid and touching cells are
+merged, largest region first.
+
+When any pixel changed, a diff image is written to
+`.clickthrough/runs/<run>/visual/<flow>/step-<N>-diff.png`: the baseline faded,
+changed pixels in red, ignored regions tinted blue. A later compare of the same
+run overwrites it.
+
+### Assertions
+
+The output includes runner assertions:
+
+```json
+{"expected": "[visual checkout step 3 @1280x800] screenshot matches the baseline approved by product owner, in chat on 2026-12-08 (per-channel tolerance 16, at most 0.0000% of pixels changed)",
+ "observed": "CHANGED: 6000 of 1019520 compared pixels changed (0.5885%) in 2 region(s); 0.4% of the image ignored (1 region(s)); diff .clickthrough/runs/browser-1/visual/checkout/step-3-diff.png",
+ "passed": false, "outcome": "changed", "flow": "checkout", "step": "3"}
+```
+
+When `CT_ASSERTIONS_FILE` is set, they are appended to it under a lock with an
+atomic write, as `ct-trace.py` does. A file that is not a valid list of
+assertions is never overwritten (exit 1). Invalid input is also appended as a
+failing assertion, so a test that ignores the exit code cannot pass.
+
+Exit codes: `0` every step is `same`; `4` any step is `changed`, `cannot
+compare` or `no baseline`; `1` invalid input.
+
+## PNG support and limits
+
+Decoded: 8-bit greyscale, greyscale with alpha, RGB, RGBA and palette images
+(with palette transparency), not interlaced, all five row filter types. All
+four channels, alpha included, are compared after conversion to RGBA.
+
+Refused as `cannot compare`, never passed: 16-bit or 1/2/4-bit images,
+interlaced images, colour-key transparency on non-palette images, unknown
+critical chunks, CRC errors, truncated or wrongly sized image data, and images
+larger than 16384 pixels per side or 16,777,216 pixels in total (about
+1280 x 13100; a very long full-page screenshot).
+
+Speed: two 1280x720 RGBA screenshots of an ordinary page (flat backgrounds,
+some text) decode and compare in a few seconds at most in pure Python. Rows are
+compared as whole byte strings and as big integers, not pixel by pixel, and
+Paeth-filtered rows take the per-byte path only at edges. An image that is
+detailed everywhere, such as a full-screen photograph, can take several seconds
+per image to decode, and longer for very tall full-page screenshots.
