@@ -18,6 +18,10 @@ import uuid
 import yaml
 from ct_core import (atomic_json, digest, identity, flow_digest, local_file, redact, SECRET_TEXT, ARTIFACT_TYPES,
                      EXECUTED, read_registry, run_guard, assertion_problem, hash_artifacts)
+try:
+    import ct_probe
+except ImportError:  # an install that predates outcome probes copied no ct_probe.py
+    ct_probe = None
 
 HERE = Path(__file__).resolve().parent
 
@@ -128,12 +132,18 @@ def main():
         raise ValueError('command and positive timeout required')
     flow, source = run_guard(root, registry, args.flow, args.target, args.run_id)
     started_with = run_inputs(registry, flow, args.target)
+    # Registry probes are validated before anything runs; unsafe ones refuse the whole run.
+    if ct_probe is None and flow.get('probes'):
+        raise ValueError('flow declares probes but ct_probe.py is not installed; reinstall Clickthrough')
+    probes = ct_probe.plan(root, registry, flow, args.target) if ct_probe else None
     test = local_file(root, flow.get('test_file'))
     test_hash = digest(test)
     attempt = root / '.clickthrough/runs' / args.run_id / 'evidence' / uuid.uuid4().hex
     attempt.mkdir(mode=0o700)
     assertion_path = attempt / 'assertions.json'
     env = {**os.environ, 'CT_ASSERTIONS_FILE': str(assertion_path), 'CT_EVIDENCE_DIR': str(attempt), 'CT_RECORD': '1'}
+    # Before the test: each probe's expected state must be absent, or it proves nothing.
+    before = ct_probe.run_phase(root, probes, 'before') if probes else {}
     output = attempt / 'output.txt'
     with output.open('w') as stream:
         stream.write('Command: ' + json.dumps(command) + '\n')
@@ -154,6 +164,7 @@ def main():
         except KeyboardInterrupt:
             stream.write('\nClickthrough: interrupted; process group stopped, no result recorded.\n')
             raise
+    after = ct_probe.run_phase(root, probes, 'after') if probes else {}
     if identity(root)['product_sha256'] != source['product_sha256'] or digest(test) != test_hash:
         raise ValueError('product or test changed during execution; evidence retained, result not accepted')
     # A run that produced no usable assertions (hang, crash, bad file) is a recorded
@@ -166,8 +177,16 @@ def main():
         problem = 'test wrote no observed assertions to CT_ASSERTIONS_FILE'
     except ValueError:
         problem = 'assertions file is not valid JSON'
+    if not problem and any(isinstance(a, dict) and a.get('source') == 'runner' for a in assertions):
+        problem = 'test assertions may not claim source "runner"; only the runner writes those'
     if problem:
         assertions = [{'expected': 'test records its observed assertions', 'observed': f'{problem}; exit {code}', 'passed': False}]
+    outcome = None
+    if probes and (probes['probes'] or probes['claims']):
+        # Runner-observed: a failing or proved-nothing probe fails the flow even if the test passed.
+        checked, outcome = ct_probe.conclude(probes, before, after)
+        assertions = assertions + checked
+        atomic_json(attempt / 'probes.json', outcome)
     status = 'pass' if code == 0 and all(a['passed'] for a in assertions) else 'fail'
     if status == 'fail' and all(a['passed'] for a in assertions):
         assertions.append({'expected': 'test command completes successfully', 'observed': f'exit {code}', 'passed': False})
@@ -179,8 +198,14 @@ def main():
                'exit_code': code, 'status': status, 'recorded_at': datetime.now(timezone.utc).isoformat(),
                'environment': {'target': args.target, 'description': args.environment, 'stubs': registry.get('run', {}).get('stubs', [])},
                'assertions': assertions, 'artifacts': artifacts}
+    if outcome is not None:
+        receipt['outcome_checks'] = outcome
     receipt_path = attempt / 'result.json'
     atomic_json(receipt_path, receipt)
+    if outcome is not None:
+        # stderr: stdout is the registry patch that callers parse and merge.
+        for line in ct_probe.summary_lines(outcome):
+            print('Clickthrough: ' + line, file=sys.stderr)
     update = {'status': status, 'last_run': {'commit': source['commit'], 'run_id': args.run_id,
               'result': str(receipt_path.relative_to(root)), 'evidence': [a['path'] for a in artifacts], 'target': args.target}}
     if args.update:
@@ -193,9 +218,9 @@ def main():
 
 
 def run_inputs(registry, flow, target_name):
-    """What a receipt depends on in the registry: the flow definition, its target and the stubs."""
+    """What a receipt depends on in the registry: the flow definition and its probes, its target and the stubs."""
     target = next((t for t in registry.get('targets') or [] if isinstance(t, dict) and t.get('name') == target_name), None)
-    return flow_digest(flow), target, (registry.get('run') or {}).get('stubs', [])
+    return flow_digest(flow), flow.get('probes'), target, (registry.get('run') or {}).get('stubs', [])
 
 
 class UnsafeEdit(ValueError):

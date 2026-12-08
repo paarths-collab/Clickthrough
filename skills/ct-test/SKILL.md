@@ -77,6 +77,34 @@ For every step, check the `see`. Then, at the end, all four of these:
 - **Side effects**: the email, notification, job or call to another system
   listed in `side_effects`.
 
+### Probes: let the runner check what was saved
+
+The test's own checks of `persisted` and `side_effects` are still the test
+marking its own homework. For every **P0** flow with `persisted` or
+`side_effects`, also declare `probes` on the flow in flows.yaml
+(`docs/outcome-checks.md`). The runner runs each probe itself, before the test
+(the state must be absent) and after it (the state must be present):
+
+- `http`: `GET` a path on the local target, for example the API that lists the
+  saved item. Assert `status`, `body_contains`, `json` pointer values.
+- `command`: an argument array (never a shell string) that runs a small project
+  script, for example one that queries the test database or counts files in the
+  captured-mail folder. Assert `exit_code`, `stdout_contains`.
+- `file`: a Git-ignored file or folder inside the project, such as a local
+  outbox or upload folder. Assert `exists`, `contains`.
+
+Each probe names the entry it backs: `backs:` repeats one `persisted` or
+`side_effects` entry exactly. Make the test create a fresh, unique value (a new
+title, a new email address) and probe for that value, so the before-check finds
+it absent. A probe that holds before and after "proved nothing" and fails the
+flow. Entries no probe backs are reported as "claimed by the test only".
+
+What probes cannot prove: a command probe trusts the project's script, so keep
+it small and readable; the test process could have made the change itself, so a
+probe does not replace reviewing the test; probes run only on a local target.
+Do not loosen a probe to get a pass, and do not write `"source": "runner"` in
+test assertions (the run is refused as a failure).
+
 What to check at the end of each flow comes from `ct-patterns`: the
 result after a refresh, the other user's view, the email and its links,
 the saved data, and that every process is still alive.
