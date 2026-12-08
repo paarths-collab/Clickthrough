@@ -675,6 +675,25 @@ class TestOneWordIsNotACategory(unittest.TestCase):
             self.assertFalse(data["signals"][signal]["found"],
                              "%s: %s" % (signal, data["signals"][signal]["evidence"][:2]))
 
+    def test_a_word_in_a_comment_is_not_code(self):
+        decided, data = self.decide({
+            "requirements.txt": "fastapi\n",
+            "backend/limits.py": ("import time\nclass Limiter:\n    def check(self, key):\n"
+                                  "        # LRU cap plus expiry prevent client addresses growing memory.\n"
+                                  "        return time.monotonic()\n"),
+            "frontend/Canvas.jsx": ("// pendingFitRef holds an expiry timestamp so a late change never re-fits.\n"
+                                    "/* is_admin is not checked here */\n"
+                                    "export const Canvas = () => <canvas />;\n")})
+        self.assertFalse(data["signals"]["expiry"]["found"], data["signals"]["expiry"]["evidence"][:2])
+        self.assertFalse(data["signals"]["roles"]["found"], data["signals"]["roles"]["evidence"][:2])
+        self.assertNotEqual(decided["time_clock"], "applies")
+        decided, data = self.decide({
+            "requirements.txt": "fastapi\n",
+            "backend/session.py": "# sessions\nsession.expires_at = now + ttl\n",
+            "frontend/App.jsx": "export const App = () => <form />;\n"})
+        self.assertTrue(data["signals"]["expiry"]["found"])   # the same word in code still counts
+        self.assertEqual(decided["time_clock"], "applies")
+
 
 class TestInvalidInput(unittest.TestCase):
     def test_not_a_folder(self):

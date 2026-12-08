@@ -213,6 +213,13 @@ ABSOLUTE_FETCH = re.compile(r"^fetch\(\s*[`'\"]https?://", re.I)
 STORED_WRITE = re.compile(r"(DELETE\s+FROM|TRUNCATE|DROP\s+TABLE|deleteMany|delete_many|\.remove\(\s*\{)", re.I)
 QUOTED = re.compile(r"""(['"])((?:\\.|(?!\1).)*)\1""")
 REGEX_TEXT = re.compile(r"\\[bsdwBSDW.(]|\(\?|\w\|\w")   # escapes, groups, alternation
+# A source line that is only a comment ("# ... expiry ...", "// ...", "/* ... */"): words there describe, not do.
+# Not #!, #include/#define/#if/#import/#pragma or Rust's #[...], which are code.
+COMMENT_LINE = re.compile(r"^\s*(#(?![!\[]|include|define|if|import|pragma)|//|/\*|\*(?:\s|/|$)|\{/\*)")
+
+
+def is_comment(ext, line):
+    return ext in SCRIPT_EXT and bool(COMMENT_LINE.match(line))
 
 
 def mentioned_not_used(line, start):
@@ -240,6 +247,8 @@ def code_map_counts(item, line_text):
     """Whether a ct-inventory finding is evidence for its signal."""
     kind, what, path = item["kind"], item["what"], item["where"].rpartition(":")[0]
     if line_text is not None:
+        if is_comment(os.path.splitext(path)[1].lower(), line_text):
+            return False
         start = line_text.lower().find(what.lower()[:20])
         if start >= 0 and mentioned_not_used(line_text, start):
             return False
@@ -609,7 +618,7 @@ def gather(root):
                         add(signal, rel, number, line)
                         if signal == "persistence" and norm(dep) in ("redis", "ioredis"):
                             redis.append((rel, number))
-                if manifest:
+                if manifest or is_comment(ext, line):
                     continue
                 for signal, pattern in CODE_PATTERNS.items():
                     if signal == "ui_hint" and (ext not in SCRIPT_EXT or ext in WEB_UI_EXT):
