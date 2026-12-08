@@ -483,5 +483,155 @@ class TestApiSurfaces(unittest.TestCase):
         self.assertEqual(section[-1], "- ... 10 more (use --json for all)")
 
 
+class TestServerRouteDsls(unittest.TestCase):
+    def routes(self, files):
+        items, notes = scan_project(files)
+        return {what for kind, what in items if kind == "route"}, notes
+
+    def test_rails_routes(self):
+        routes, notes = self.routes({"config/routes.rb": (
+            "Rails.application.routes.draw do\n"
+            "  # get 'commented', to: 'x#y'\n"
+            "  root to: 'pages#home'\n"
+            "  get 'about', to: 'pages#about'\n"
+            "  post \"/contact\", to: 'pages#contact'\n"
+            "  match 'legacy', to: 'pages#legacy', via: [:get, :post]\n"
+            "  resource :profile\n"
+            "  resources :users, :teams, only: [:index]\n"
+            "  namespace :admin do\n"
+            "    resources :reports\n"
+            "    scope 'v2' do\n      get 'status', to: 'admin#status'\n    end\n"
+            "  end\n"
+            "  scope module: 'api' do\n    get 'plain', to: 'api#plain'\n  end\n"
+            "  scope path: 'shop' do\n    get 'cart', to: 'carts#show'\n  end\n"
+            "  resources :projects do\n"
+            "    member do\n      post :archive\n    end\n"
+            "    collection do\n      get :search\n    end\n"
+            "    resources :tasks\n"
+            "  end\n"
+            "  if Rails.env.development?\n    get 'dev', to: 'dev#index'\n  end\n"
+            "  constraints(subdomain: 'api') do\n    get 'ping', to: 'api#ping'\n  end\n"
+            "  mount Sidekiq::Web => '/sidekiq'\n"
+            "  get path_variable, to: 'x#y'\n"
+            "  draw(:more)\n"
+            "end\n")})
+        self.assertEqual(routes, {
+            "GET /", "GET /about", "POST /contact", "ANY /legacy", "ANY /profile",
+            "ANY /users", "ANY /users/:id", "ANY /teams", "ANY /teams/:id",
+            "ANY /admin/reports", "ANY /admin/reports/:id", "GET /admin/v2/status",
+            "GET /plain", "GET /shop/cart",
+            "ANY /projects", "ANY /projects/:id", "POST /projects/:id/archive", "GET /projects/search",
+            "ANY /projects/:project_id/tasks", "ANY /projects/:project_id/tasks/:id",
+            "GET /dev", "GET /ping", "ANY /sidekiq"})
+        self.assertEqual([(n["path"], n["reason"].split(": ", 1)[1]) for n in notes], [
+            ("config/routes.rb:36", "routes of the mounted engine or app are not listed"),
+            ("config/routes.rb:37", "route path is not a string literal"),
+            ("config/routes.rb:38", "routes drawn from another file are not listed")])
+
+    def test_rails_prefix_applies_to_root_and_nested_names_without_s(self):
+        routes, _ = self.routes({"config/routes.rb": (
+            "Rails.application.routes.draw do\n  namespace :admin do\n    root 'dash#index'\n  end\n"
+            "  resources :people do\n    resources :notes\n  end\n  resources :news do\n    get :latest\n  end\nend\n")})
+        self.assertEqual(routes, {
+            "GET /admin", "ANY /people", "ANY /people/:id", "ANY /people/:id/notes", "ANY /people/:id/notes/:id",
+            "ANY /news", "ANY /news/:id", "GET /news/:new_id/latest"})
+
+    def test_aspnet_attribute_routing(self):
+        routes, notes = self.routes({
+            "Controllers/OrdersController.cs": (
+                "using Microsoft.AspNetCore.Mvc;\n\n[ApiController]\n[Route(\"api/[controller]\")]\n"
+                "public class OrdersController : ControllerBase\n{\n"
+                "    [HttpGet]\n    public IActionResult List() => Ok();\n\n"
+                "    [HttpGet(\"{id}\")]\n    public IActionResult Get(int id) => Ok();\n\n"
+                "    [HttpPost, Route(\"new\")]\n    public IActionResult Create([FromBody] Order o) => Ok();\n\n"
+                "    [HttpGet(\"/health\")]\n    public IActionResult Health() => Ok();\n\n"
+                "    [HttpDelete(\"~/orders/{id}\", Name = \"drop\")]\n    public IActionResult Drop(int id) => Ok();\n\n"
+                "    [HttpGet(\"[action]\")]\n    public IActionResult Stats() => Ok();\n\n"
+                "    [Route(\"any\")]\n    public IActionResult Whatever() => Ok();\n\n"
+                "    [HttpGet(Routes.Computed)]\n    public IActionResult Computed() => Ok();\n\n"
+                "    // [HttpGet(\"commented\")]\n    public IActionResult Helper() => Ok();\n}\n\n"
+                "[Route(\"v2/[controller]\")]\npublic class ItemsController : ControllerBase\n{\n"
+                "    [HttpPut(\"{id}\")]\n    public IActionResult Put(int id) => Ok();\n}\n"),
+            "Controllers/PagesController.cs": (
+                "public class PagesController : Controller\n{\n    public IActionResult Index() => View();\n}\n"),
+            "Controllers/AreaController.cs": (
+                "[Area(\"billing\")]\n[Route(\"[area]/[controller]\")]\npublic class InvoicesController : Controller\n{\n"
+                "    [HttpGet]\n    public IActionResult Index() => View();\n}\n")})
+        self.assertEqual(routes, {
+            "GET /api/Orders", "GET /api/Orders/{id}", "POST /api/Orders/new", "GET /health", "DELETE /orders/{id}",
+            "GET /api/Orders/Stats", "ANY /api/Orders/any", "PUT /v2/Items/{id}", "GET /billing/Invoices"})
+        self.assertEqual(sorted((n["path"].split(":")[0], n["reason"].split(": ", 1)[1]) for n in notes), [
+            ("Controllers/OrdersController.cs", "route template is not a string literal"),
+            ("Controllers/PagesController.cs", "controller uses conventional routing (MapControllerRoute)")])
+
+    def test_go_routers(self):
+        routes, notes = self.routes({
+            "main.go": ("package main\n\nfunc main() {\n\tr := gin.Default()\n\tv1 := r.Group(\"/v1\")\n"
+                        "\tv1.GET(\"/items\", h)\n\tv1.POST(\"/items\", h)\n\tr.Any(\"/any\", h)\n"
+                        "\tcr := chi.NewRouter()\n\tcr.Get(\"/x\", h)\n\tcr.Handle(\"/raw\", h)\n"
+                        "\tcr.Mount(\"/admin\", sub)\n\tr.Group(\"/\")\n"
+                        "\thttp.Get(\"/x\")\n\thttp.Post(\"/y\", \"text/plain\", nil)\n}\n"),
+            "client.js": "client.get('/x')\nclient.Get('/y')\nhttp.get('/z')\n"})
+        self.assertEqual(routes, {"GET /items", "POST /items", "ANY /any", "GET /x", "ANY /raw"})
+        self.assertEqual([(n["path"], n["reason"].split(": ", 1)[1]) for n in notes], [
+            ("main.go:5", "routes registered on this group are listed without its prefix /v1"),
+            ("main.go:12", "routes registered on this group are listed without its prefix /admin")])
+
+    def test_phoenix_router(self):
+        routes, notes = self.routes({
+            "lib/app_web/router.ex": (
+                "defmodule AppWeb.Router do\n  use AppWeb, :router\n\n"
+                "  pipeline :api do\n    plug :accepts, [\"json\"]\n  end\n\n"
+                "  scope \"/\", AppWeb do\n    pipe_through :browser\n    live \"/thermostat\", ThermostatLive\n"
+                "    live \"/things/:id/edit\", ThingLive, :edit\n"
+                "    live_session :admin do\n      live \"/dash\", DashLive\n    end\n  end\n\n"
+                "  scope \"/api\", AppWeb do\n    pipe_through :api\n    get \"/status\", S, :index\n"
+                "    post \"/jobs\", J, :create\n    resources \"/users\", UserController\n"
+                "    forward \"/hooks\", HookPlug\n    get path, S, :dynamic\n  end\n\n"
+                "  scope AppWeb do\n    get \"/bare\", S, :index\n  end\nend\n"),
+            "lib/app/other.ex": "defmodule App.Other do\n  def get(\"/not-a-route\"), do: 1\nend\n"})
+        self.assertEqual(routes, {
+            "GET /thermostat", "GET /things/:id/edit", "GET /dash", "GET /api/status", "POST /api/jobs",
+            "ANY /api/users", "ANY /api/users/:id", "ANY /api/hooks", "GET /bare"})
+        self.assertEqual([(n["path"], n["reason"].split(": ", 1)[1]) for n in notes],
+                         [("lib/app_web/router.ex:23", "route path is not a string literal")])
+
+    def test_drf_router_register(self):
+        routes, notes = self.routes({"api/urls.py": (
+            "from rest_framework import routers\nrouter = routers.DefaultRouter()\n"
+            "router.register(r'users', UserViewSet)\nrouter.register('teams', TeamViewSet, basename='team')\n"
+            "router.register(prefix='/orders/', viewset=OrderViewSet)\nrouter.register(PREFIX, X)\n"
+            "# router.register(r'old', Old)\ncelery.register('task', f)\n")})
+        self.assertEqual(routes, {"ANY /users/", "ANY /users/{pk}/", "ANY /teams/", "ANY /teams/{pk}/",
+                                  "ANY /orders/", "ANY /orders/{pk}/"})
+        self.assertEqual([(n["path"], n["reason"].split(": ", 1)[1]) for n in notes],
+                         [("api/urls.py:6", "router prefix is not a string literal")])
+
+    def test_nuxt_server_routes_need_nuxt(self):
+        handler = "export default defineEventHandler(() => 'ok')\n"
+        files = {"server/api/users.get.ts": handler, "server/api/users/[id].ts": handler,
+                 "server/api/users/index.post.ts": handler, "server/api/[...slug].ts": handler,
+                 "server/routes/sitemap.xml.ts": handler, "server/routes/index.js": handler,
+                 "server/middleware/log.ts": handler, "server/utils/db.ts": handler}
+        routes, _ = self.routes({"package.json": package("nuxt"), **files})
+        self.assertEqual(routes, {"GET /api/users", "ANY /api/users/:id", "POST /api/users", "ANY /api/*",
+                                  "ANY /sitemap.xml", "ANY /"})
+        routes, _ = self.routes({"package.json": package("express"), **files})
+        self.assertEqual(routes, set())
+
+    def test_sveltekit_server_files(self):
+        routes, _ = self.routes({
+            "src/routes/api/orders/+server.ts": ("export async function GET() {}\nexport const POST = async () => {};\n"
+                                                 "export const OPTIONS = () => {};\n"),
+            "src/routes/(app)/items/[id]/+server.ts": "export const GET = () => {};\n",
+            "src/routes/files/[...rest]/+server.js": "export function fallback() {}\nexport function HEAD() {}\n",
+            "src/routes/blog/[[page=integer]]/[slug=word]/+server.ts": "export const DELETE = () => {};\n",
+            "src/routes/pages/x/+server.ts": "export const GET = () => {};\n",
+            "src/lib/settings.ts": "export const fallback = 1;\n"})
+        self.assertEqual(routes, {
+            "GET /api/orders", "POST /api/orders", "OPTIONS /api/orders", "GET /items/:id",
+            "ANY /files/*rest", "HEAD /files/*rest", "DELETE /blog/:page?/:slug", "GET /pages/x"})
+
+
 if __name__ == "__main__":
     unittest.main()

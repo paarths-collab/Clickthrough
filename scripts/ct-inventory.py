@@ -80,6 +80,39 @@ API surfaces beyond plain HTTP routes (static text analysis, route items):
                         (connection, disconnect, error, close, ...) are skipped.
               Could not determine: event names that are not string literals.
 
+Server route DSLs (static text analysis, route items; METHOD is ANY when the DSL does not fix one):
+    Rails     .rb files that contain `routes.draw`: get / post / put / patch / delete / match
+              with a literal path (a symbol, as in `post :archive`, is the path too), resources
+              (ANY /x and ANY /x/:id), resource, root and mount (ANY plus a note). Prefixes come
+              from the do / end blocks of the same file: namespace, scope with a path, resources
+              (children under /x/:x_id; the name minus a trailing s, or :id when it has none),
+              member and collection. Any other block adds nothing.
+              Not read: only: / except: / path: options (every resources line lists its
+              index and member path), the routes of a mounted engine or app, files pulled in by
+              draw(:name), and paths that are not string literals (all reported as could not determine).
+    Phoenix   .ex / .exs files that contain `Phoenix.Router` or `, :router`: live (GET), get / post /
+              put / patch / delete / head / options, resources (ANY /x and ANY /x/:id), forward,
+              with scope "/prefix" blocks. Routes nested inside a resources block are listed
+              without the parent's path (reported as could not determine).
+    ASP.NET   .cs controllers: [Route] / [RoutePrefix] on the class, [HttpGet("tpl")] and the other
+              verbs or [Route] on actions, with [controller], [action] and [Area]-based [area]
+              tokens; a template starting with / or ~/ replaces the class template. A
+              `class XController` with no route attribute is conventional routing and is reported
+              as could not determine, as are templates that are not string literals.
+    Go        .go files: `.GET("/x"` (gin, echo) and `.Get("/x"` (chi) and the other verbs, `.Any`,
+              `.Handle` and `.HandleFunc` (ANY). The http package itself is skipped. Group
+              prefixes (`.Group` / `.Route` / `.Mount`) are not composed: routes are listed without
+              them and each group is reported as could not determine.
+    DRF       `router.register(r'users', ViewSet)` in .py files: ANY /users/ and ANY /users/{pk}/.
+              The prefix of include(router.urls) is not composed; a prefix that is not a string
+              literal is reported as could not determine.
+    Nuxt      server/api and server/routes files (Nitro) when the nearest package.json lists nuxt or
+              nitropack: the file path gives the route and a .get / .post / ... suffix the method.
+              Not read: server/middleware, [[optional]] segments, and routes added by modules.
+    SvelteKit `+server.ts` / `+server.js` under routes/: the folder path is the URL ((group) dropped,
+              [x] -> :x, [[x]] -> :x?, [...rest] -> *rest) and each exported GET / POST / PUT /
+              PATCH / DELETE / OPTIONS / HEAD is a method; `fallback` is ANY.
+
 Scan limits: a file is reported as "no static adapter" only when it can declare
 entry points that nothing here reads: OpenAPI / Swagger documents, serverless.yml,
 .proto files, GitHub workflows with a schedule, and routes.yml, cron.yaml, app.yaml.
@@ -158,8 +191,8 @@ PATTERNS = [
      lambda m: f"{m.group(1).upper()} {m.group(2)}"),
     ("route", re.compile(r"method\s*===?\s*['\"](GET|POST|PUT|PATCH|DELETE)['\"]\s*&&\s*\(?\s*\w+\s*=\s*\w+\.match\(\s*/\^?((?:\\/|[^/])+)/", re.I),
      lambda m: f"{m.group(1).upper()} {m.group(2).replace(chr(92), '')}"),
-    ("route", re.compile(r"^\s*export\s+(?:async\s+)?(?:function|const)\s+(GET|POST|PUT|PATCH|DELETE)\b"),
-     lambda m: f"{m.group(1)} <file route>"),
+    ("route", re.compile(r"^\s*export\s+(?:async\s+)?(?:function|const)\s+(GET|POST|PUT|PATCH|DELETE|OPTIONS|HEAD|fallback)\b"),
+     lambda m: f"{'ANY' if m.group(1) == 'fallback' else m.group(1)} <file route>"),
     # ---- CLI ------------------------------------------------------------
     ("cli", re.compile(r"\.add_parser\s*\(\s*['\"]([^'\"]+)"), lambda m: m.group(1)),
     ("cli", re.compile(r"@(?:\w+\.)?(?:command|group)\s*\(\s*(?:name\s*=\s*)?['\"]?([\w:-]*)"), lambda m: m.group(1) or "<command>"),
@@ -220,7 +253,21 @@ def api_from_path(rel):
     m = re.search(r"(?:^|/)pages/(api/.+)\.(ts|js)$", rel)
     if m:
         return "/" + re.sub(r"/?index$", "", m.group(1))
+    m = re.search(r"(?:^|/)routes/(.*?)/?\+server\.(ts|js)$", rel)
+    if m:  # SvelteKit
+        return "/" + "/".join(sveltekit_segments(m.group(1)))
     return None
+
+
+def sveltekit_segments(path):
+    """URL segments of a SvelteKit route folder: (group) dropped, [x=matcher] -> :x, [[x]] -> :x?, [...x] -> *x."""
+    parts = []
+    for seg in path.split("/"):
+        if seg and not (seg.startswith("(") and seg.endswith(")")):
+            seg = re.sub(r"\[\[(\w+)(?:=\w+)?\]\]", r":\1?", seg)
+            seg = re.sub(r"\[\.\.\.(\w+)(?:=\w+)?\]", r"*\1", seg)
+            parts.append(re.sub(r"\[(\w+)(?:=\w+)?\]", r":\1", seg))
+    return parts
 
 
 # ---- client-side routers and file-route frameworks -------------------------
@@ -881,6 +928,267 @@ def ws_items(text):
     return items, notes
 
 
+# ---- server route DSLs: Rails, Phoenix, ASP.NET, Go, DRF, Nuxt ---------------
+# Same contract as the readers above: (items, notes) with offsets into the text.
+BLOCK_OPEN = re.compile(r"\bdo(?:\s*\|[^|]*\|)?$")
+RUBY_BLOCK_KEYWORD = re.compile(r"(?:if|unless|case|begin|while|until|for|def|class|module)\b")
+RAILS_VERBS = {"get", "post", "put", "patch", "delete", "match"}
+PHOENIX_VERBS = {"get", "post", "put", "patch", "delete", "head", "options"}
+RAILS_SYMBOLS = re.compile(r":\w+(?!\w)(?!\s*=>)(?:\s*,\s*:\w+(?!\w)(?!\s*=>))*")
+CS_VERBS = {"HttpGet": "GET", "HttpPost": "POST", "HttpPut": "PUT", "HttpPatch": "PATCH",
+            "HttpDelete": "DELETE", "HttpHead": "HEAD", "HttpOptions": "OPTIONS"}
+GO_ROUTE = re.compile(r"""(?<!\bhttp)\.\s*(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS|Get|Post|Put|Patch|Delete|Head|"""
+                      r"""Options|Any|HandleFunc|Handle)\s*\(\s*"(/[^"]*)\"""")
+GO_GROUP = re.compile(r"""\.\s*(?:Group|Route|Mount)\s*\(\s*"([^"]*)\"""")
+DRF_REGISTER = re.compile(r"^[ \t]*[\w.]*[Rr]outer\s*\.\s*register\s*\(", re.M)
+NITRO_FILE = re.compile(r"server/(api|routes)/(.+?)(?:\.(get|post|put|patch|delete|head|options))?\.(?:ts|js|mjs)")
+
+
+def path_under(prefix, path):
+    return join_route(prefix, path.lstrip("/"))
+
+
+def route_literal(args):
+    """The quoted string at the start of args, or None when it is interpolated or not a string."""
+    m = re.match(r"""(['"])([^'"\\]*)\1""", args)
+    return None if not m or "#{" in m.group(2) else m.group(2)
+
+
+def dsl_routes(text, statement, keyword_blocks=None):
+    """(items, notes) of a Rails or Phoenix route file; `statement` reads one line given the current prefix.
+
+    A line that ends in `do` opens a block and a line that is just `end` closes one, so a prefix
+    holds for the lines inside its block. Ruby also opens blocks with keywords (if, def, ...).
+    """
+    items, notes, stack, offset = [], [], [], 0
+    for raw in text.splitlines(keepends=True):
+        line = re.sub(r"(?:^|\s)#(?!\{).*$", "", raw.strip())
+        if line == "end":
+            if stack:
+                stack.pop()
+        elif line:
+            prefix = stack[-1]["path"] if stack else ""
+            whats, reasons, frame = statement(line, prefix, stack)
+            items += [(what, offset) for what in whats]
+            notes += [(offset, reason) for reason in reasons]
+            if BLOCK_OPEN.search(line) or keyword_blocks and keyword_blocks.match(line):
+                stack.append(frame)
+        offset += len(raw)
+    return items, notes
+
+
+def rails_statement(line, prefix, stack):
+    """(route items, reasons, frame the line opens) for one line of a Rails routes file."""
+    whats, reasons, frame = [], [], {"path": prefix}
+    word, rest = re.match(r"(\w*)\s*\(?\s*(.*)$", line).groups()
+    if word in RAILS_VERBS:
+        symbol = re.match(r":(\w+)", rest)
+        path = symbol.group(1) if symbol else route_literal(rest)
+        if path is None:
+            reasons.append("route path is not a string literal")
+        else:
+            whats.append(f"{'ANY' if word == 'match' else word.upper()} {path_under(prefix, path)}")
+    elif word in ("resources", "resource"):
+        names = RAILS_SYMBOLS.match(rest)
+        if not names:
+            reasons.append("resource name is not a symbol literal")
+        for name in re.findall(r":(\w+)", names.group()) if names else []:
+            base = path_under(prefix, name)
+            whats += ["ANY " + base] + (["ANY " + path_under(base, ":id")] if word == "resources" else [])
+            param = ":" + name[:-1] + "_id" if name.endswith("s") else ":id"
+            frame = {"path": path_under(base, param), "res": base} if word == "resources" else {"path": base}
+        if names and names.group().count(":") > 1 and BLOCK_OPEN.search(line):
+            frame = {"path": prefix}
+            reasons.append("nested routes under several resources are listed without their parent path")
+    elif word in ("member", "collection") and BLOCK_OPEN.search(line):
+        parent = next((f for f in reversed(stack) if f.get("res")), None)
+        if parent:
+            frame = {"path": path_under(parent["res"], ":id") if word == "member" else parent["res"]}
+    elif word == "namespace":
+        name = re.match(r"""[:'"]([\w/-]+)""", rest)
+        if name:
+            frame = {"path": path_under(prefix, name.group(1))}
+    elif word == "scope":
+        path = re.match(r"""(['"])([^'"]*)\1""", rest) or re.search(r"""\bpath\s*(?::|=>)\s*(['"])([^'"]*)\1""", rest)
+        if path and path.group(2).strip("/"):
+            frame = {"path": path_under(prefix, path.group(2))}
+    elif word == "root":
+        whats.append("GET " + join_route(prefix, ""))
+    elif word == "mount":
+        path = re.search(r"""(?:=>|\bat:)\s*(['"])([^'"]*)\1""", rest)
+        if path:
+            whats.append("ANY " + path_under(prefix, path.group(2)))
+        reasons.append("routes of the mounted engine or app are not listed" if path else "mount path is not a string literal")
+    elif word == "draw":
+        reasons.append("routes drawn from another file are not listed")
+    return whats, reasons, frame
+
+
+def phoenix_statement(line, prefix, stack):
+    """(route items, reasons, frame the line opens) for one line of a Phoenix router."""
+    whats, reasons, frame = [], [], {"path": prefix}
+    word, rest = re.match(r"(\w*)\s*\(?\s*(.*)$", line).groups()
+    path = route_literal(rest) if rest.startswith('"') else None
+    if word == "scope":
+        if path and path.strip("/"):
+            frame = {"path": path_under(prefix, path)}
+    elif word in PHOENIX_VERBS | {"live", "forward", "resources"}:
+        if path is None:
+            reasons.append("route path is not a string literal")
+        elif word == "resources":
+            whats += ["ANY " + path_under(prefix, path), "ANY " + path_under(prefix, path + "/:id")]
+            if BLOCK_OPEN.search(line):
+                reasons.append("nested resources are listed without their parent path")
+        else:
+            method = "GET" if word == "live" else "ANY" if word == "forward" else word.upper()
+            whats.append(f"{method} {path_under(prefix, path)}")
+    return whats, reasons, frame
+
+
+def rails_items(text):
+    return dsl_routes(text, rails_statement, RUBY_BLOCK_KEYWORD)
+
+
+def phoenix_items(text):
+    return dsl_routes(text, phoenix_statement)
+
+
+def cs_attributes(body):
+    """(name, arguments) of each attribute in the text between the brackets of one C# attribute list."""
+    found, i = [], 0
+    while True:
+        m = re.compile(r"[\s,]*([\w.]+)").match(body, i)
+        if not m:
+            return found
+        i, args = m.end(), ""
+        j = SPACE.match(body, i).end()
+        if body.startswith("(", j):
+            i = match_brace(body, j, len(body), "()")
+            args = body[j + 1:i - 1]
+        found.append((re.sub(r"Attribute$", "", m.group(1).rsplit(".", 1)[-1]), args))
+
+
+def cs_template(args):
+    """(template, ok): the string literal that starts a route attribute's arguments, None when it has none.
+
+    ok is False when there is a first argument that is not a plain string literal.
+    """
+    args = args.strip()
+    if not args or re.match(r"\w+\s*=(?!=)", args):
+        return None, True
+    value = literal_string(args, 0) if args[0] == '"' else None
+    return value, value is not None
+
+
+def cs_action(controller, offset, name, attrs):
+    """(items, notes) of one controller action from its attributes."""
+    items, notes = [], []
+    verbs = [(CS_VERBS[a], args) for a, args in attrs if a in CS_VERBS]
+    route = next((args for a, args in attrs if a == "Route"), None)
+    controller["routed"] = controller["routed"] or bool(verbs) or route is not None
+    for verb, args in verbs or ([("ANY", route)] if route is not None else []):
+        template, ok = cs_template(args)
+        if template is None and ok and route is not None:
+            template, ok = cs_template(route)  # [HttpGet, Route("x")]: the template sits on the Route attribute
+        if not ok:
+            notes.append((offset, "route template is not a string literal"))
+            continue
+        if template is None:
+            path = controller["template"] or ""
+        elif template.startswith(("/", "~/")):
+            path = template.lstrip("~")  # a rooted template replaces the class template
+        else:
+            path = (controller["template"] or "") + "/" + template
+        path = path.replace("[controller]", controller["name"]).replace("[action]", name)
+        if "[area]" in path and controller["area"] is None:
+            notes.append((offset, "route uses [area] but the controller has no [Area] attribute with a string literal"))
+            continue
+        items.append((f"{verb} {join_route('', path.replace('[area]', controller['area'] or ''))}", offset))
+    return items, notes
+
+
+def aspnet_items(text):
+    """Attribute-routed MVC / Web API controllers; the nearest preceding class owns an action."""
+    items, notes, n, end, class_attrs, events = [], [], len(text), 0, {}, []
+    for m in re.finditer(r"^[ \t]*\[", text, re.M):
+        if m.start() < end:
+            continue  # inside an attribute list that was already read
+        attrs, i = [], m.end() - 1
+        while text.startswith("[", i):
+            close = match_brace(text, i, n, "[]")
+            attrs += cs_attributes(text[i + 1:close - 1])
+            i = SPACE.match(text, close).end()
+        end = i
+        header = re.compile(r"[^;{(=\[]*").match(text, i).group()
+        declared = re.search(r"\bclass\s+\w+", header)
+        if declared:
+            class_attrs[i + declared.start()] = attrs
+        elif text.startswith("(", i + len(header)):
+            name = re.search(r"(\w+)\s*(?:<[^<>]*>)?\s*$", header)
+            if name:
+                events.append((m.start(), "method", name.group(1), attrs))
+    events += [(m.start(), "class", m.group(1), class_attrs.get(m.start(), [])) for m in re.finditer(r"\bclass\s+(\w+)", text)]
+    current = None
+    for offset, kind, name, attrs in sorted(events, key=lambda e: e[0]) + [(n, "end", "", [])]:
+        if kind == "method":
+            if current and current["controller"]:
+                found, found_notes = cs_action(current, offset, name, attrs)
+                items += found
+                notes += found_notes
+            continue
+        if current and current["controller"] and not current["routed"]:
+            notes.append((current["offset"], "controller uses conventional routing (MapControllerRoute)"))
+        if kind == "class":
+            route = next((a for a in attrs if a[0] in ("Route", "RoutePrefix")), None)
+            area = next((a for a in attrs if a[0] == "Area"), None)
+            template, ok = cs_template(route[1]) if route else (None, True)
+            current = {"controller": name.endswith("Controller") and ok, "name": name.removesuffix("Controller"),
+                       "template": template, "area": cs_template(area[1])[0] if area else None,
+                       "routed": route is not None, "offset": offset}
+            if not ok:
+                notes.append((offset, "route template is not a string literal"))
+    return items, notes
+
+
+def go_items(text):
+    """gin / echo / chi style registrations; group prefixes are reported, not composed."""
+    items = [(f"{'ANY' if m.group(1) in ('Any', 'Handle', 'HandleFunc') else m.group(1).upper()} {m.group(2)}", m.start())
+             for m in GO_ROUTE.finditer(text)]
+    notes = [(m.start(), f"routes registered on this group are listed without its prefix {m.group(1)}")
+             for m in GO_GROUP.finditer(text) if m.group(1) not in ("", "/")]
+    return items, notes
+
+
+def drf_items(text):
+    items, notes = [], []
+    for m in DRF_REGISTER.finditer(text):
+        args = text[m.end():match_brace(text, m.end() - 1, len(text), "()") - 1]
+        keyword = re.search(r"\bprefix\s*=\s*", args)
+        prefix = re.match(r"""[rRuU]?(['"])([^'"\\\n]*)\1\s*(?:,|$)""", args[keyword.end() if keyword else 0:].lstrip())
+        if prefix is None:
+            notes.append((m.start(), "router prefix is not a string literal"))
+            continue
+        base = ("/" + prefix.group(2).strip("/")).rstrip("/")
+        items += [(f"ANY {base}/", m.start()), (f"ANY {base}/{{pk}}/", m.start())]
+    return items, notes
+
+
+def nitro_route(root, rel, cache):
+    """`METHOD /path` for a Nuxt / Nitro server file under server/api or server/routes, else None."""
+    rel = rel.replace(os.sep, "/")
+    package = nearest_package(root, rel, cache)
+    if not package or not package[1] & {"nuxt", "nitropack"}:
+        return None
+    folder = package[0]
+    m = NITRO_FILE.fullmatch(rel[len(folder) + 1 if folder else 0:])
+    if not m or m.group(2).endswith(".d"):
+        return None
+    parts = [re.sub(r"\[(\w+)\]", r":\1", re.sub(r"\[\.\.\.\w*\]", "*", seg)) for seg in m.group(2).split("/")]
+    if parts[-1] == "index":
+        parts.pop()  # server/api/foo/index.get.ts is /api/foo
+    return f"{(m.group(3) or 'ANY').upper()} /" + "/".join((["api"] if m.group(1) == "api" else []) + parts)
+
+
 def add_api_items(found, seen, diagnostics, rel, is_test, text, readers):
     """Record what the readers find in one comment-free file as route items and diagnostics."""
     line = lambda offset: text.count("\n", 0, offset) + 1
@@ -965,6 +1273,25 @@ def scan(root, diagnostics=None):
             if lines is None:
                 continue
             text = "".join(lines)
+            dsl = None  # reader of a server route DSL that owns this file's routes; the generic route patterns skip it
+            if ext == ".rb" and "routes.draw" in text:
+                dsl = rails_items
+            elif ext in (".ex", ".exs") and ("Phoenix.Router" in text or ", :router" in text):
+                dsl = phoenix_items
+            if dsl:
+                add_api_items(found, seen, diagnostics, rel, is_test, text, [dsl])
+            elif ext == ".go":
+                add_api_items(found, seen, diagnostics, rel, is_test, blank_comments(text), [go_items])
+            elif ext == ".cs":
+                add_api_items(found, seen, diagnostics, rel, is_test, blank_comments(text), [aspnet_items])
+            elif ext == ".py":
+                add_api_items(found, seen, diagnostics, rel, is_test, text, [drf_items])
+            elif ext in (".ts", ".js", ".mjs"):
+                what = nitro_route(root, rel, package_cache)
+                default = re.search(r"^[ \t]*export\s+default\b", text, re.M)
+                if what:
+                    add_api_items(found, seen, diagnostics, rel, is_test, text,
+                                  [lambda t: ([(what, default.start() if default else 0)], [])])
             if ext in JS_EXT:
                 masked = blank_comments(text)
                 add_api_items(found, seen, diagnostics, rel, is_test, masked, [graphql_items, trpc_items, action_items, ws_items])
@@ -989,7 +1316,7 @@ def scan(root, diagnostics=None):
                         seen.add(("mcp_tool", tool.group(1), rel))
                         found.append({"kind": "mcp_tool", "what": tool.group(1), "where": f"{rel}:{number}", "test": False})
                 for kind, pattern, label in PATTERNS:
-                    if ext == ".sql" and kind not in ("data_write", "job"):
+                    if ext == ".sql" and kind not in ("data_write", "job") or dsl and kind == "route":
                         continue
                     for match in pattern.finditer(line):
                         try:
@@ -998,14 +1325,17 @@ def scan(root, diagnostics=None):
                             what = match.group(0)[:60]
                         if kind == "outbound" and re.search(r"\([`'\"]/", what):
                             continue  # relative URL: the product calling itself
-                        if kind == "route" and what.endswith("<file route>") and api_path:
-                            what = what.replace("<file route>", api_path)
+                        if kind == "route" and what.endswith("<file route>"):
+                            if api_path:
+                                what = what.replace("<file route>", api_path)
+                            elif what.startswith("ANY "):
+                                continue  # a plain `fallback` export is a route only in a SvelteKit +server file
                         key = (kind, what, rel) if kind == "env" else (kind, what, rel, number)
                         if key in seen:
                             continue
                         seen.add(key)
                         found.append({"kind": kind, "what": what, "where": f"{rel}:{number}", "test": is_test})
-            if api_path and "/pages/" in "/" + rel and not is_test:
+            if api_path and "/pages/" in "/" + rel and not name.startswith("+server") and not is_test:
                 found.append({"kind": "route", "what": "ANY " + api_path, "where": f"{rel}:1", "test": False})
             if name == "crontab":
                 for number, line in enumerate(lines, 1):
