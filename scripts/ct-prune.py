@@ -147,14 +147,16 @@ def review_summary(run_path):
 
 
 def unsnapshotted_receipts(root, doomed):
-    """{run id: receipts of that run missing from the history ledger}, using ct-history.py's own
-    definitions of a valid receipt (live_facts) and of being in the ledger (read_ledger, by key)."""
+    """({run id: receipts of that run missing from the history ledger}, {run id: receipts history could not
+    parse}), using ct-history.py's own definitions of a valid receipt (live_facts) and of being in the
+    ledger (read_ledger, by key). A receipt history cannot parse is never recorded, so deleting its run
+    would lose it without a trace."""
     spec = importlib.util.spec_from_file_location('ct_history', Path(__file__).with_name('ct-history.py'))
     history = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(history)
     try:
         ledger, _problems = history.read_ledger(root)
-        live, _invalid = history.live_facts(root)
+        live, invalid = history.live_facts(root)
     except (history.Invalid, OSError) as error:
         raise Refused(f'cannot check the history ledger: {error}; run ct-history.py snapshot, '
                       'or pass --no-history to delete without checking')
@@ -162,7 +164,12 @@ def unsnapshotted_receipts(root, doomed):
     for key, fact in live.items():
         if fact['run_id'] in doomed and key not in ledger:
             missing[fact['run_id']] = missing.get(fact['run_id'], 0) + 1
-    return missing
+    unparsable = {}
+    for bad in invalid:
+        run_id = bad['path'].split('/')[2]  # .clickthrough/runs/<run>/evidence/<attempt>/result.json
+        if run_id in doomed:
+            unparsable.setdefault(run_id, []).append({'path': bad['path'], 'problems': bad['problems']})
+    return missing, unparsable
 
 
 def prune(project, older_than, delete, include_reviewed=False, check_history=True):
@@ -215,7 +222,7 @@ def prune(project, older_than, delete, include_reviewed=False, check_history=Tru
     # Phase 1b: a run that would otherwise go must have its receipts in the history ledger.
     doomed = {r['run_id'] for r in runs if not r['kept_because']}
     if doomed and check_history:
-        missing = unsnapshotted_receipts(root, doomed)
+        missing, unparsable = unsnapshotted_receipts(root, doomed)
         if missing and delete:
             listing = ', '.join(f'{run} ({count})' for run, count in sorted(missing.items()))
             raise Refused(f'receipts of {listing} are not in .clickthrough/history.jsonl. Run '
@@ -225,6 +232,9 @@ def prune(project, older_than, delete, include_reviewed=False, check_history=Tru
             if entry['run_id'] in missing:
                 entry['kept_because'].append('history_not_snapshotted')
                 entry['history_receipts_missing'] = missing[entry['run_id']]
+            if entry['run_id'] in unparsable:
+                entry['kept_because'].append('receipt_unparsable')
+                entry['receipts_unparsable'] = unparsable[entry['run_id']]
     for entry in runs:
         if not entry['kept_because']:
             entry['status'] = 'would_remove'
@@ -284,6 +294,10 @@ def main(argv=None):
     if s['kept_by_reason'].get('history_not_snapshotted'):
         print('ct-prune: run ct-history.py snapshot before --delete, or pass --no-history to delete '
               'without recording those receipts', file=sys.stderr)
+    if s['kept_by_reason'].get('receipt_unparsable'):
+        print('ct-prune: kept runs holding receipts ct-history.py could not parse (see receipts_unparsable): '
+              'they were never recorded in the history ledger, so deleting them would lose them without a trace. '
+              'Inspect them, then remove those runs by hand or pass --no-history', file=sys.stderr)
     return 1 if any(r['status'] == 'error' for r in report['runs']) else 0
 
 
