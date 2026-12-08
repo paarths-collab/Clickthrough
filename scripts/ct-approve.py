@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Record that a named person approved case expectations.
+"""Record that a named person approved case expectations or the test plan.
 
 Usage:
     python3 ct-approve.py cases --by "<who approved>" CASE_ID [CASE_ID ...]
     python3 ct-approve.py cases --by "<who approved>" --all
+    python3 ct-approve.py plan --by "<who approved>"
 
 Run it only after the person named in --by approved the expectations as
 printed. It writes `approved_by` and `approved_on` into each case card and
@@ -12,6 +13,11 @@ ct-check.py compares on every run. A case whose `source` is missing or
 `assumption` is refused: record where the expectation comes from first.
 Naming a case that is pinned but in no card removes its approval.
 `--all` approves every case not yet approved or changed since approval.
+
+`plan` pins the plan scope: the flow ids, the not_applicable coverage checks
+with their reasons, and the excluded surfaces and areas. It prints that scope;
+run it only after the person saw it and agreed. The approval goes stale when
+the scope changes, not when flows are run.
 
 Exit 1 if any case was refused; the others are still recorded.
 See docs/approved-rules.md.
@@ -69,9 +75,19 @@ def approve_cases(root, registry, approvals, ids, everything, by, on):
     return refused
 
 
+def approve_plan(root, registry, approvals, by, on):
+    scope = check.plan_scope(registry, check.read_coverage_checks(root))
+    approvals["plan"] = {"approved_by": by, "approved_on": on, "sha256": check.fingerprint(scope), "scope": scope}
+    print(f"plan approved by {by} on {on}: {len(scope['flows'])} flows")
+    for key in ("not_applicable", "excluded"):
+        print(f"  {key}: " + ("none" if not scope[key] else ""))
+        for entry in scope[key]:
+            print(f"    {entry}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("what", choices=["cases"])
+    parser.add_argument("what", choices=["cases", "plan"])
     parser.add_argument("ids", nargs="*", help="case ids to approve")
     parser.add_argument("--by", required=True, help="who approved, e.g. 'product owner, in chat'")
     parser.add_argument("--on", default=datetime.date.today().isoformat(), help="approval date, YYYY-MM-DD")
@@ -85,7 +101,9 @@ def main():
         datetime.date.fromisoformat(args.on)
     except ValueError:
         parser.error("--on must be a date, YYYY-MM-DD")
-    if bool(args.ids) == args.all:
+    if args.what == "plan" and (args.ids or args.all):
+        parser.error("plan takes no case ids")
+    if args.what == "cases" and bool(args.ids) == args.all:
         parser.error("name case ids, or pass --all")
     root = os.path.dirname(os.path.dirname(os.path.abspath(args.file)))
     with open(args.file, encoding="utf-8") as handle:
@@ -94,7 +112,11 @@ def main():
         sys.exit("registry must be a YAML object")
     approvals = check.load_approvals(root)
     approvals.setdefault("version", 1)
-    refused = approve_cases(root, registry, approvals, args.ids, args.all, by, args.on)
+    refused = []
+    if args.what == "plan":
+        approve_plan(root, registry, approvals, by, args.on)
+    else:
+        refused = approve_cases(root, registry, approvals, args.ids, args.all, by, args.on)
     write_yaml(os.path.join(root, check.APPROVALS), approvals,
                "# Human approvals, written by ct-approve.py. Protect this file with ct-guard.py\n"
                "# against a trusted base revision; see docs/approved-rules.md.\n")

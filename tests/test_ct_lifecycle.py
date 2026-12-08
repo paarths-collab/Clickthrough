@@ -123,9 +123,11 @@ class LifecycleTest(unittest.TestCase):
         registry['inventory_review'] = {**source, 'reviewer': 'fixture reviewer', 'notes': 'one CLI command, all inputs reviewed'}
         (ct / 'inventory.json').write_text(json.dumps({**source, 'items': [{'kind': 'cli', 'what': 'read-value', 'where': 'clickthrough-tests/F1.py:1'}]}))
         (ct / 'flows.yaml').write_text(yaml.safe_dump(registry))
-        # READY needs a person's approval of P0 expectations (docs/approved-rules.md).
-        out = self.call(root, sys.executable, str(ROOT / 'scripts/ct-approve.py'), 'cases', '--all', '--by', 'fixture approver')
-        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        # READY needs a person's approval of P0 expectations and of the not-applicable
+        # list (docs/approved-rules.md). Approving before the run also shows runs do not stale it.
+        for what in (['cases', '--all'], ['plan']):
+            out = self.call(root, sys.executable, str(ROOT / 'scripts/ct-approve.py'), *what, '--by', 'fixture approver')
+            self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
         out = self.call(root, 'bash', str(ct / 'bin/new-run.sh'), '--project', tmp, '--mode', 'continue')
         self.assertEqual(out.returncode, 0, out.stderr)
         run_id = Path(out.stdout.strip()).name

@@ -1,9 +1,10 @@
 # Approved rules
 
 An audit is only as strong as its definition of "correct". If an agent can
-quietly rewrite an expectation so a broken product passes, a green gate means
-nothing. Clickthrough records where each expectation came from and who agreed
-to it, and the release gate notices when an agreed expectation changes.
+quietly rewrite an expectation so a broken product passes, or mark checks
+not applicable to skip them, a green gate means nothing. Clickthrough records
+where each expectation came from and who agreed to it and to the plan, and
+the release gate notices when an agreed expectation or plan changes.
 
 ## Case expectations
 
@@ -55,6 +56,49 @@ until a person approves the P0 expectations. A CI job that runs
 READY) until then. Case ids must be unique across all cards, because a pin is
 keyed by case id, as receipt `case_ids` already are.
 
+## Plan approval
+
+`coverage.yaml` lets a check be `not_applicable` with a reason, and a surface
+or area can be excluded. That keeps audits proportionate, and it is also a
+quiet way to skip checks. So the plan is approved by a person:
+
+```bash
+python3 .clickthrough/bin/ct-approve.py plan --by "product owner, in chat"
+```
+
+The script prints and pins the plan scope in `.clickthrough/approvals.yaml`
+under `plan`: approver, date, the scope itself and its SHA-256. The scope is:
+
+- the flow ids in `flows.yaml`;
+- every `not_applicable` coverage check, with category and reason;
+- every surface with `excluded:` and every area with `status: excluded`,
+  with the reason.
+
+Statuses, results and receipts are not part of it, so running flows never
+stales the approval. Adding or removing a flow, or adding, removing or
+re-wording a not-applicable or excluded entry, does.
+
+The approval is kept in `approvals.yaml`, not in `flows.yaml`, because
+`flows.yaml` changes on every run and so cannot be a protected path.
+
+| Situation | Result |
+|---|---|
+| Pin matches the current scope | Plan approved. |
+| No plan approval | Warning `plan not human-approved`. |
+| Scope changed since approval | Warning naming the approver and what changed (`flows added: F12`, `not_applicable added: Q09 ...`). |
+| No current approval, and something is not applicable or excluded | Warning listing those entries, and the verdict cannot be READY: `CANNOT TELL (plan not human-approved: ...)` or `CANNOT TELL (plan stale: ...)`. |
+| No current approval, nothing skipped | Reported only; READY is still possible, since every flow and coverage check must run anyway. |
+
+`--json` output carries `approvals.plan` (`approved`, `stale` or
+`not human-approved`) and `approvals.plan_gaps`. `auto` mode runs never
+approve, so their reports stay visibly "plan not human-approved". The
+`ct-run` skill asks for the sign-off once at first setup and again only on a
+significant scope change, never per routine run.
+
+Existing audits get the warning and, when they have not-applicable or
+excluded entries (the installed coverage template has none until the agent
+fills it), a CANNOT TELL verdict until the plan is approved. No new errors.
+
 ## What this does not protect against
 
 The pin detects an edit made without re-running the approval. It does not
@@ -69,7 +113,8 @@ python scripts/ct-guard.py --base BASE_COMMIT \
   --path .clickthrough/approvals.yaml --path clickthrough-tests
 ```
 
-Any change to the file then needs independent review. Case cards themselves
-need no protection: an edit to an approved case shows up as a pin mismatch.
+Any change to the file then needs independent review. Case cards,
+`coverage.yaml` and `flows.yaml` need no protection for this purpose: an
+edit to an approved case or to the approved scope shows up as a pin mismatch.
 Nothing here checks that the approver named in `--by` is real or entitled to
 approve.

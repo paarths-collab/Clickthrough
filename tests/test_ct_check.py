@@ -23,10 +23,12 @@ APPROVED = {"source": "README.md", "approved_by": "fixture approver", "approved_
 
 
 def approve_fixture(root, registry):
-    """Pin every case as approved by the fixture approver (what ct-approve.py records)."""
+    """Pin every case and the plan as approved by the fixture approver (what ct-approve.py records)."""
     pins = {c["id"]: {"approved_by": c["approved_by"], "approved_on": c["approved_on"], "sha256": CT.case_pin(c)}
             for _, card in CT.load_cards(root, registry) for c in card["cases"] if c.get("approved_by")}
-    (root / CT.APPROVALS).write_text(yaml.safe_dump({"version": 1, "cases": pins}))
+    scope = CT.plan_scope(registry, CT.read_coverage_checks(root))
+    plan = {"approved_by": "fixture approver", "approved_on": "2026-01-01", "sha256": CT.fingerprint(scope), "scope": scope}
+    (root / CT.APPROVALS).write_text(yaml.safe_dump({"version": 1, "cases": pins, "plan": plan}))
 
 BASE = {
     "version": 1,
@@ -434,6 +436,74 @@ class CheckTest(unittest.TestCase):
         code, out = self.run_check(BASE, mutate=drop_case)
         self.assertEqual(code, 1, out)
         self.assertIn('approved case S1-C1 is in no readable case card', out)
+
+    # ---- plan approval (docs/approved-rules.md) ---------------------------
+    @staticmethod
+    def drop_plan(root):
+        path = root / CT.APPROVALS
+        data = yaml.safe_load(path.read_text())
+        del data['plan']
+        path.write_text(yaml.safe_dump(data))
+
+    def test_unapproved_not_applicable_blocks_ready(self):
+        code, out = self.run_check(BASE, mutate=self.drop_plan, extra_args=['--require-ready'])
+        self.assertEqual(code, 2, out)
+        self.assertNotIn('ERROR', out)
+        self.assertIn('plan not human-approved', out)
+        self.assertIn(f'{len(CATEGORIES)} not-applicable or excluded entries have no current human approval', out)
+        self.assertIn('CANNOT TELL (plan not human-approved', self.verdict(out))
+
+    def test_unapproved_plan_without_skips_is_only_reported(self):
+        def change(root):
+            self.drop_plan(root)
+            path = root / '.clickthrough/coverage.yaml'
+            data = yaml.safe_load(path.read_text())
+            for check in data['checks']:
+                check.update(status='pass', flows=['F1'], expected='works', verification='sandbox')
+            path.write_text(yaml.safe_dump(data))
+            receipt = root / '.clickthrough/runs/r1/evidence/F1.json'
+            data = json.loads(receipt.read_text())
+            data['assertions'][0]['check_ids'] = list(CATEGORIES)
+            receipt.write_text(json.dumps(data))
+        code, out = self.run_check(BASE, mutate=change, extra_args=['--json'])
+        result = json.loads(out)
+        self.assertEqual((code, result['verdict']), (0, 'READY'), out)
+        self.assertEqual(result['approvals']['plan'], 'not human-approved')
+        self.assertIn('plan not human-approved: no plan approval in .clickthrough/approvals.yaml', result['warnings'])
+
+    def test_scope_change_stales_the_plan_approval(self):
+        def change(root):
+            path = root / '.clickthrough/coverage.yaml'
+            data = yaml.safe_load(path.read_text())
+            data['checks'].append({'id': 'Q99', 'category': 'devices', 'status': 'not_applicable', 'reason': 'desktop only'})
+            path.write_text(yaml.safe_dump(data))
+        code, out = self.run_check(BASE, mutate=change, extra_args=['--require-ready'])
+        self.assertEqual(code, 2, out)
+        self.assertIn('is stale', out)
+        self.assertIn('not_applicable added: Q99 (devices): desktop only', out)
+        self.assertIn('CANNOT TELL (plan stale', self.verdict(out))
+        reg = copy.deepcopy(BASE)
+        reg['flows'].append(dict(copy.deepcopy(BASE['flows'][0]), id='F2', priority='P1'))
+        def remove_flow(root):
+            path = root / '.clickthrough/flows.yaml'
+            data = yaml.safe_load(path.read_text())
+            data['flows'] = data['flows'][:1]
+            path.write_text(yaml.safe_dump(data))
+        code, out = self.run_check(reg, mutate=remove_flow)
+        self.assertIn('flows removed: F2', out)
+
+    def test_explicit_plan_reapproval_clears_staleness(self):
+        results = []
+        def change(root):
+            path = root / '.clickthrough/coverage.yaml'
+            data = yaml.safe_load(path.read_text())
+            data['checks'][0]['reason'] = 'a different reason'
+            path.write_text(yaml.safe_dump(data))
+            results.append(self.approve_cli(root, 'plan', '--by', 'product owner, in chat'))
+        code, out = self.run_check(BASE, mutate=change)
+        self.assertEqual(results[0].returncode, 0, results[0].stderr)
+        self.assertIn('a different reason', results[0].stdout)
+        self.assertEqual((code, self.verdict(out)), (0, 'READY'), out)
 
 
 if __name__ == "__main__":

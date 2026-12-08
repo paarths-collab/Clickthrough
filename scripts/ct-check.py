@@ -87,9 +87,36 @@ def load_approvals(root):
         return {}
     with open(path, encoding="utf-8") as handle:
         data = yaml.safe_load(handle) or {}
-    if not isinstance(data, dict) or not isinstance(data.get("cases") or {}, dict):
-        raise ValueError("expected an object with a `cases` mapping")
+    if not isinstance(data, dict) or any(not isinstance(data.get(k) or {}, dict) for k in ("cases", "plan")):
+        raise ValueError("expected an object with `cases` and `plan` mappings")
     return data
+
+
+def read_coverage_checks(root):
+    """Coverage checks for the plan scope; [] if the file is absent or unreadable (evaluate reports why)."""
+    try:
+        with open(os.path.join(root, ".clickthrough", "coverage.yaml"), encoding="utf-8") as handle:
+            checks = (yaml.safe_load(handle) or {}).get("checks")
+    except (OSError, yaml.YAMLError, AttributeError):
+        return []
+    return [c for c in checks if isinstance(c, dict)] if isinstance(checks, list) else []
+
+
+def plan_scope(registry, checks):
+    """What a plan approval covers: which flows run, and what is skipped and why.
+
+    Statuses and results are left out, so routine runs do not stale the approval."""
+    def listed(key):
+        value = registry.get(key)
+        return [v for v in value if isinstance(v, dict)] if isinstance(value, list) else []
+    return {
+        "flows": sorted(str(f.get("id")) for f in listed("flows")),
+        "not_applicable": sorted(f"{c.get('id')} ({c.get('category')}): {c.get('reason')}"
+                                 for c in checks if c.get("status") == "not_applicable"),
+        "excluded": sorted([f"surface {s.get('id')}: {s.get('excluded')}" for s in listed("surfaces") if s.get("excluded")]
+                           + [f"area {a.get('id')}: {a.get('note') or a.get('name')}" for a in listed("areas")
+                              if a.get("status") == "excluded"]),
+    }
 
 
 def main():
@@ -597,6 +624,33 @@ def main():
             warn(f"{len(unapproved)} case expectation(s) not approved by a person (no approval, or source is "
                  f"an assumption): " + ", ".join(unapproved[:15]) + (" ..." if len(unapproved) > 15 else ""))
 
+    # ---- plan approval: what runs and what is skipped ---------------------
+    plan_state, plan_gaps = None, []
+    if stage >= 1:
+        scope = plan_scope(data, read_coverage_checks(root))
+        plan = approvals.get("plan") or {}
+        if plan.get("sha256") == fingerprint(scope):
+            plan_state = "approved"
+        else:
+            plan_state = "stale" if plan else "not human-approved"
+            if plan:
+                old = plan.get("scope") if isinstance(plan.get("scope"), dict) else {}
+                changes = []
+                for key in ("flows", "not_applicable", "excluded"):
+                    before = {str(x) for x in old.get(key) or []} if isinstance(old.get(key) or [], list) else set()
+                    after = set(scope[key])
+                    for label, diff in (("added", after - before), ("removed", before - after)):
+                        if diff:
+                            changes.append(f"{key} {label}: " + ", ".join(sorted(diff)[:10]))
+                warn(f"plan approval by {plan.get('approved_by')} on {plan.get('approved_on')} is stale; the scope "
+                     f"changed ({'; '.join(changes) or 'approved scope not recorded'}). Ask the human once to re-approve")
+            else:
+                warn("plan not human-approved: no plan approval in " + APPROVALS)
+            plan_gaps = scope["not_applicable"] + scope["excluded"]
+            if plan_gaps:
+                warn(f"{len(plan_gaps)} not-applicable or excluded entries have no current human approval: "
+                     + "; ".join(plan_gaps[:10]) + (" ..." if len(plan_gaps) > 10 else ""))
+
     # ---- summary ----------------------------------------------------------
     print(f"{args.file}: {len(persona_ids)} personas, {len(surface_ids)} surfaces, "
           f"{len(goal_ids)} goals, {len(flow_ids)} flows  (stage: {args.stage})")
@@ -684,6 +738,9 @@ def main():
             elif unapproved_p0:
                 verdict = ("CANNOT TELL (P0 expectations not approved by a person: "
                            + ", ".join(unapproved_p0[:10]) + (" ..." if len(unapproved_p0) > 10 else "") + ")")
+            elif plan_gaps:
+                verdict = (f"CANNOT TELL (plan {plan_state}: {len(plan_gaps)} not-applicable or excluded "
+                           "entries need a person's approval)")
             else:
                 verdict = "READY"
         else:
@@ -696,7 +753,8 @@ def main():
             "coverage": {"total": len(flows), "executed": sum(f.get("status") in tested_statuses for f in flows),
                          **dict(Counter(f.get("status") for f in flows))},
             "flows": [{"id": f["id"], "status": f.get("status"), "finding": f.get("finding", "")} for f in flows],
-            "approvals": {"unapproved_cases": unapproved, "unapproved_p0_cases": unapproved_p0},
+            "approvals": {"unapproved_cases": unapproved, "unapproved_p0_cases": unapproved_p0,
+                          "plan": plan_state, "plan_gaps": plan_gaps},
             "bugs": [{"id": b.get("id"), "status": b.get("status"), "severity": b.get("severity")} for b in bug_list]}))
     sys.exit(1 if errors else (2 if args.require_ready and verdict != "READY" else 0))
 

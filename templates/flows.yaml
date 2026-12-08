@@ -37,6 +37,7 @@ personas: []
 # Parts of the product, for working through a large product a piece at a time.
 areas: []
 #  - {id: A1, name: "Accounts", status: mapped}     # pending | mapped | tested | excluded (say why in a note)
+#    Excluded areas and surfaces are part of the plan a person approves (see the end of this file).
 
 # Everything a user can touch.
 surfaces: []
@@ -87,6 +88,13 @@ flows: []
 #    failure_class: null  # FLOW_BROKEN | SOFTWARE_BUG | INTEGRATION | MISSING_FEATURE | ENV_BLOCKED | TEST_DEFECT | TOOL_GAP
 #    finding: ""          # one line: what the user experiences
 #    last_run: {commit: "", run_id: "", evidence: []}
+
+# Plan approval: the flow ids, excluded surfaces and areas, and not_applicable
+# coverage checks are approved together by a person, once at first setup and
+# again when that scope changes, with:
+#   python3 .clickthrough/bin/ct-approve.py plan --by "<who, where>"
+# The approval is pinned in .clickthrough/approvals.yaml, not in this file, so
+# it can be protected with ct-guard.py (docs/approved-rules.md).
 
 # Filled after reconciling the generated inventory against runtime/docs.
 inventory_review: {}
