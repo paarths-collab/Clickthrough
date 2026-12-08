@@ -146,19 +146,41 @@ another surface's page imports therefore selects both surfaces' flows. Each
 such flow's `because` entry says `imported by <file>` and carries the
 `import_chain` in JSON.
 
-It reads static imports without running anything:
+It reads imports without running anything. The rule is conservative by
+construction: a file is narrowed past only when every construct in every file
+that could load another module is understood. Comments, strings, template-literal
+text and regular expressions are told apart from code by a small lexer, so a word
+such as `import` or `require` there is not a load; in code, each one must be one
+of the forms below, or the file is **opaque** (it may load anything).
 
 - JavaScript and TypeScript (also `.vue`, `.svelte`, `.astro`, `.mdx`):
-  `import ... from`, `export ... from`, `import "x"`, `require("x")` and
-  `import("x")` with a literal path. Relative paths are resolved with extension
-  and `index.*` probing (`./x.js` also finds `x.ts`). A bare name that is a
-  package in the same repository (a `package.json` `name`) counts as importing
-  every file in that package.
-- Python: `import a.b`, `from a.b import c`, relative imports such as
-  `from .x import y`, and `importlib.import_module("a.b")`. An absolute module
-  name matches any file whose path ends in it (`app.util` matches both
-  `app/util.py` and `src/app/util.py`), and importing `a.b` counts as importing
-  `a/__init__.py` too.
+  `import ... from`, `export ... from`, `import "x"`, TS `import x = require()`,
+  and `require`, `import()`, `require.resolve`, `import.meta.resolve`,
+  `importScripts`, `new Worker`, `new URL("x", import.meta.url)`, and
+  `jest`/`vi` mocks with a literal path. A literal relative folder counts as
+  importing every file in it: `` import(`./pages/${n}`) ``,
+  `require("./x/" + n)`, `import.meta.glob("./x/*.js")` and
+  `require.context("./x")`. `<script src>`, `<style src>` and `<link href>`
+  in single-file components are read too. `require.main`, `require.cache`,
+  `typeof require`, `const require = createRequire(...)` and `import.meta.env`,
+  `.url`, `.hot`, `.dirname` and `.filename` load nothing.
+- Style sheets (`.css`, `.scss`, `.sass`, `.less`): `@import`, `@use`,
+  `@forward`, `url()` and CSS-module `composes ... from`.
+- Python: `import a.b`, `from a.b import c` at any depth, relative imports such
+  as `from .x import y`, and `importlib.import_module("a.b")` or
+  `__import__("a")` with a literal name. An absolute module name matches any
+  file whose path ends in it (`app.util` matches both `app/util.py` and
+  `src/app/util.py`), and importing `a.b` counts as importing `a/__init__.py`
+  too. Any other use of `importlib`, `runpy`, `imp`, `pkgutil` or `zipimport`
+  (loading by file path, an aliased `import_module` with a computed name), and a
+  file this Python cannot parse, make the file opaque; `importlib.metadata`,
+  `importlib.resources` and `importlib.reload` do not.
+
+A specifier is recorded against every file it could name: `./format` imports
+`format.js`, `format.d.ts` and `format/index.js` if they all exist, and a
+folder with a `package.json` counts as importing every file in it. A bare name
+that is a package in the same repository (a `package.json` `name`) counts as
+importing every file in that package.
 
 When it cannot see every importer, it widens:
 
@@ -172,15 +194,21 @@ When it cannot see every importer, it widens:
   `.babelrc`, or `imports` in a `package.json`) and some non-relative import
   that is not a listed dependency could name the file: `CANNOT NARROW`
   ("may be imported through a path alias").
-- A product file loads a computed path (`import(name)`, `require(dir + x)`,
-  `importlib.import_module(name)`): every file of that language widens. A
-  computed path with a literal relative folder (`` import(`./pages/${n}`) ``)
-  counts as importing every file in that folder instead.
+- A product file is opaque (`import(name)`, `module.require(x)`,
+  `createRequire(...)` under another name, `import.meta.glob(patterns)`,
+  `runpy.run_path(...)`, an import statement that cannot be read): every
+  change to a file it could load widens ("may be loaded by X, which ..."). A
+  JavaScript-family or style-sheet file can load any file except Python; a
+  Python file can load Python files.
 
 Importers that are unit tests (`*.test.*`, `*.spec.*`, `test_*.py`, files in
 `tests/` and similar) or tooling are followed further but never widen the
-selection. A flow's own `test_file` that imports the changed file selects that
-flow.
+selection. A file that looks like test code only because of its folder (for
+example `src/settings/fixtures/page.js`) and that a surface covers selects that
+surface's flows. A flow's own `test_file`, or a file beside it in the pack's
+folders that it imports, that imports the changed file selects that flow. An
+opaque test file counts as importing every file it could load, so its flow is
+selected rather than every flow.
 
 In an app whose entry file (for example `src/App.jsx` or a router) imports
 every page, every page change reaches that entry file. Map it to a surface,
@@ -194,6 +222,9 @@ pack's own folders (`.clickthrough/`, `clickthrough-tests/`, the legacy
 code. They are reported separately:
 
 - a changed test file selects exactly the flows whose `test_file` it is;
+- a changed file no flow names in a test folder (`clickthrough-tests/`), beside
+  a flow's `test_file` in the pack's folders, or imported by test code there,
+  is a test helper every test may share: `CANNOT NARROW`;
 - a changed case card selects the flows of the surface or goal that names it;
 - a changed `flows.yaml` whose only changes are inside flow entries selects the
   flows that are new or changed since the base. Any field counts except the
@@ -238,10 +269,11 @@ the product content changed, and this tool does not change that.
 - **File-based mapping cannot see dynamic dispatch.** Routes built at runtime,
   plugin registries, feature flags, dependency injection and string-based
   lookups connect code that shares no path.
-- **Imports are read, not run.** Static imports are followed (see "Imports"),
-  but loading by string that is not an import call (plugin registries,
-  dependency injection, Django-style dotted paths in settings, templates
-  named by string) is invisible. An `extends` in `tsconfig.json` that
+- **Imports are read, not run.** Imports and the loaders listed under
+  "Imports" are followed, and other uses of a loader widen, but loading by
+  string through code that is not a loader (plugin registries, dependency
+  injection, Django-style dotted paths in settings, templates named by string,
+  `fs.readFile` of a data file) is invisible. An `extends` in `tsconfig.json` that
   pulls `paths` from a package outside the repository is not seen.
 - It reads files, not behaviour: data, environment and third-party changes are
   invisible to it.
