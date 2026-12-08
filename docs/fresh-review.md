@@ -50,13 +50,26 @@ python3 $B/ct-review.py accept  --finding <review>:<id> --by 'product owner' --r
 
 Text artifacts (`.txt`, `.log`, `.json`, `.jsonl`, `.har`, `.cast`, `.md`,
 `.yaml`, `.csv`, `.html`) are copied through the `ct_core` redaction, plus
-header-style `{name, value}` pairs such as HAR cookies. Binary artifacts are
+header-style `{name, value}` pairs such as HAR cookies, plus a stricter pass
+for packets: whole private key blocks, passwords in URLs
+(`postgres://user:<redacted>@host`), the full value of `Authorization`,
+`Cookie` and `Set-Cookie` headers (any scheme, `Basic` included), and
+`NAME=value` / `NAME: value` where the name contains secret, token,
+password, api key, access key, private key or credential
+(`AWS_SECRET_ACCESS_KEY=...`). Binary artifacts are
 listed by path and hash, and copied unredacted only with `--include-binaries`
 (a screenshot can show a secret; look before sharing). Redaction is
 pattern-based; it can miss a secret it has no pattern for.
 
+Every copy is placed by the source file's real project-relative path under
+`sources/` or `artifacts/`, never by the path text in the registry, so a path
+with `..` cannot write outside the packet or over a product file; a copy
+that would land outside its folder is refused and listed with a note. Every
+file in the packet is listed in `manifest.json`.
+
 `record` and `launch` re-hash every packet file and refuse a packet that
-changed after it was built.
+changed after it was built, including one with files its manifest does not
+list. A findings file must carry the packet's `packet_sha256`.
 
 ### Questions
 
@@ -87,10 +100,19 @@ rejected whole; nothing is stored.
 
 Findings are stored in `.clickthrough/runs/<run>/reviews/<review-id>.json`,
 each `open`. A finding changes state once, through `resolve` (what changed)
-or `accept` (who and why); both append to its history. `status` lists every
+or `accept` (who and why); both append to its history and re-seal the
+record. `record_sha256` covers the whole record: findings, their state and
+history, the reviewer and the packet fingerprint. `status` lists every
 finding in every state, warns when the product changed since the packet was
-built, and warns when the stored findings no longer match the hash taken at
-recording (a hand edit or deletion).
+built, and marks a record **tampered** when it no longer matches its hash
+(a hand edit of a statement, a state, a history entry, or a deleted
+finding) or is malformed; a malformed record's findings are not shown, and
+`resolve` / `accept` refuse to touch a tampered record.
+
+**The seal is keyless.** It catches an edit made without ct-review, by
+accident or by an agent that does not bother to hide it. Anyone who can
+rewrite the files can also recompute the hashes, so it is not proof against
+a deliberate forger. `status` says so in its output.
 
 ## Reviewer adapter
 
@@ -117,8 +139,9 @@ it can: the packet hash, the adapter command (if any), timestamps, the
 reviewer's self-reported harness, model and `fresh_session`. Independence
 remains self-reported. A packet kept inside the project can still be read
 alongside the rest of `.clickthrough/`; copy it to a separate folder for the
-review. The stored records are plain files: `status` detects edits to
-recorded findings, but cannot detect a deleted review file.
+review. The stored records are plain files with a keyless hash: `status`
+detects careless edits, not a forger who recomputes the hash, and cannot
+detect a deleted review file.
 
 ## Integration notes (not implemented)
 
@@ -132,7 +155,8 @@ need to:
    the current `flows.yaml` hash, so a review of older evidence does not count.
    Optionally require a `plan` review for the same registry version of the
    flows (plan fields only, for example via `flow_digest`).
-3. Recompute `findings_sha256` and refuse a review whose findings were edited.
+3. Recompute `record_sha256` and refuse a review that was edited (keyless:
+   this catches careless edits only).
 4. Treat any `open` finding with severity `critical` or `high` as blocking
    (verdict `CANNOT TELL (independent review findings open)`), and list
    `accepted` ones with who accepted them in the report.

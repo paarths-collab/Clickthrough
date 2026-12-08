@@ -60,12 +60,14 @@ Evidence review:
 
 ## Write the findings
 
-Write `findings.json` (or YAML) next to the packet copy you were given, in
-the shape shown in `REVIEW.md`:
+Write `findings.json` (or YAML) next to the packet copy you were given (not
+inside the original packet: a packet with files it did not list is refused),
+in the shape shown in `REVIEW.md`:
 
 - `harness`, `model`: yours, honestly. `fresh_session`: true only if this
   session has none of the builder's conversation.
-- `packet_sha256`: copied from `manifest.json`.
+- `packet_sha256`: copied from `manifest.json`. Required: findings without
+  it are rejected.
 - `findings`: each with `id` (R1, R2, ...), `target` (an id from
   `manifest.json` `ids`, or `product`), `kind` (one of the kinds listed in
   `REVIEW.md`), `statement` (what is wrong and why, one or two sentences,

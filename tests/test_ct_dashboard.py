@@ -147,13 +147,36 @@ class DashboardTest(unittest.TestCase):
 
     def test_custom_output_links_are_relative_to_the_page(self):
         root = self.project()
-        out = self.generate(root, '--out', str(root / 'reports/audit.html'))
+        out = self.generate(root, '--out', str(root / '.clickthrough/runs/reports/audit.html'))
         self.assertEqual(out.returncode, 0, out.stderr)
-        self.assertIn('private audit data', out.stderr)
-        page = (root / 'reports/audit.html').read_text()
+        page = (root / '.clickthrough/runs/reports/audit.html').read_text()
         href = re.search(r'<a href="([^"]+)" class="wrap">\.clickthrough/runs/', page).group(1)
-        self.assertTrue((root / 'reports' / href).resolve().is_file())
+        self.assertTrue((root / '.clickthrough/runs/reports' / href).resolve().is_file())
+        self.assertIn('class="verdict ok">READY<', page)
 
+    def test_output_outside_runs_is_refused_so_the_page_cannot_stale_the_audit(self):
+        root = self.project()
+        for target in (str(root / 'reports/audit.html'), 'audit.html', str(root / '.clickthrough/audit.html')):
+            out = self.generate(root, '--out', target)
+            self.assertEqual(out.returncode, 2, target)
+            self.assertIn('.clickthrough/runs/', out.stderr)
+        self.assertFalse((root / 'reports').exists())
+        self.assertFalse((root / 'audit.html').exists())
+        (root / '.clickthrough/runs/out').symlink_to(root)
+        self.assertEqual(self.generate(root, '--out', '.clickthrough/runs/out/x.html').returncode, 2)
+        self.assertFalse((root / 'x.html').exists())
+        check = subprocess.run([sys.executable, str(root / '.clickthrough/bin/ct-check.py'), '--json'],
+                               cwd=root, capture_output=True, text=True)
+        self.assertNotIn('stale', check.stdout)
+
+    def test_relative_out_is_read_from_the_project_not_the_cwd(self):
+        root = self.project()
+        with tempfile.TemporaryDirectory() as elsewhere:
+            out = subprocess.run([sys.executable, DASHBOARD, '--project', str(root), '--out', '.clickthrough/runs/audit.html'],
+                                 capture_output=True, text=True, cwd=elsewhere)
+            self.assertEqual(out.returncode, 0, out.stderr)
+            self.assertFalse((Path(elsewhere) / '.clickthrough').exists())
+        self.assertTrue((root / '.clickthrough/runs/audit.html').is_file())
 
 if __name__ == '__main__':
     unittest.main()
