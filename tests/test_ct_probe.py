@@ -158,8 +158,8 @@ class ProbeRunTest(unittest.TestCase):
         (root / '.clickthrough/flows.yaml').write_text(yaml.safe_dump(registry, sort_keys=False))
         (root / '.clickthrough/runs/R1/run.json').write_text(json.dumps({'run_id': 'R1', **identity(root)}))
 
-    def run_ct(self, mode='honest', target='local', timeout='60'):
-        env = dict(os.environ, CT_FIXTURE_MODE=mode, CT_FIXTURE_BASE=self.base)
+    def run_ct(self, mode='honest', target='local', timeout='60', env_extra=None):
+        env = dict(os.environ, CT_FIXTURE_MODE=mode, CT_FIXTURE_BASE=self.base, **(env_extra or {}))
         return subprocess.run([sys.executable, str(ROOT / 'scripts/ct.py'), '--project', str(self.root), 'run', '--flow', 'F1',
                                '--run-id', 'R1', '--target', target, '--environment', 'fixture stack', '--timeout', timeout,
                                '--update', '--', sys.executable, 'clickthrough-tests/F1.py'],
@@ -283,7 +283,8 @@ class ProbeRunTest(unittest.TestCase):
 
     def test_probes_do_not_run_on_a_non_local_target(self):
         # staging is read-only and holds a command probe: the run goes ahead, every probe is skipped.
-        self.project(self.probes())
+        # A target with data: read-only only runs flows that declare read_only: true (run_guard).
+        self.project(self.probes(), flow_extra={'read_only': True})
         out = self.run_ct(target='staging')
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertTrue((self.root / 'data/ran.marker').exists(), 'the test did not run')
@@ -305,20 +306,48 @@ class ProbeRunTest(unittest.TestCase):
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertEqual(self.verdicts(), {'item-api': 'pass', 'db-row': 'pass', 'mail': 'pass'})
         self.assertNotIn('skipped', self.receipt()['outcome_checks'])
-        # A target named local whose URL is elsewhere is not local: nothing is probed or refused.
+        # A target named local whose URL is elsewhere is refused before anything runs: local means this
+        # machine (run_guard), so neither the test nor a probe touches the other host.
         self.tearDown_project()
         self.state.update(items=set(), hits=0)
         remote = {'name': 'local', 'url': 'http://example.test:8080', 'data': 'writable-test', 'confirmed_by': 'fixture'}
         self.project(self.probes(), target=remote)
         out = self.run_ct()
-        self.assertEqual(out.returncode, 0, out.stderr)
-        self.assertEqual(set(self.verdicts().values()), {'skipped'})
-        self.assertIn('example.test is not this machine', self.receipt()['outcome_checks']['skipped'])
+        self.assertNotEqual(out.returncode, 0, out.stdout)
+        self.assertIn('not this machine', out.stderr)
+        self.assertFalse(list(self.root.rglob('result.json')))
         self.assertEqual(self.state['hits'] + self.other_state['hits'], 0)
+
+    def test_probes_read_the_target_url_as_the_runner_expands_it(self):
+        # A local $NAME URL on this machine: the test is told the expanded URL, and the http probe reaches it.
+        self.project(self.probes(), target={'name': 'local', 'url': '$CT_PROBE_APP_URL', 'data': 'writable-test',
+                                            'confirmed_by': 'fixture'})
+        out = self.run_ct(env_extra={'CT_PROBE_APP_URL': self.base})
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(self.verdicts(), {'item-api': 'pass', 'db-row': 'pass', 'mail': 'pass'})
+        # A staging $NAME URL on another host: no probe runs on this machine for a run against that host.
+        self.tearDown_project()
+        self.state.update(items=set(), hits=0)
+        far = {'name': 'staging', 'url': '${CT_PROBE_STAGING_URL}', 'data': 'writable-test', 'confirmed_by': 'fixture'}
+        self.project(self.probes(), staging=far)
+        out = self.run_ct(target='staging', env_extra={'CT_PROBE_STAGING_URL': 'https://staging.example.test'})
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(self.verdicts(), {'item-api': 'skipped', 'db-row': 'skipped', 'mail': 'skipped'})
+        self.assertIn('staging.example.test', self.receipt()['outcome_checks']['skipped'])
+
+    def test_a_target_url_is_placed_however_it_is_written(self):
+        for url in ('HTTPS://app.example.com', ' https://app.example.com', '//app.example.com'):
+            with self.subTest(url=url):
+                base, remote = ct_probe.target_place({'url': url}, {})
+                self.assertIsNone(base)
+                self.assertIn('app.example.com', remote or '')
+        base, remote = ct_probe.target_place({'url': 'HTTP://127.0.0.1:4318/app'}, {})
+        self.assertEqual((base, remote), ('http://127.0.0.1:4318', None))
+        self.assertIsNotNone(ct_probe.target_place({'url': '$CT_PROBE_UNSET_FOR_TEST'}, {})[1])
 
     def test_command_probe_on_a_read_only_local_target_is_skipped_not_refused(self):
         read_only = {'name': 'local', 'url': self.base, 'data': 'read-only', 'confirmed_by': 'fixture'}
-        self.project(self.probes(), target=read_only)
+        self.project(self.probes(), target=read_only, flow_extra={'read_only': True})
         out = self.run_ct()
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertEqual(self.verdicts(), {'item-api': 'pass', 'db-row': 'skipped', 'mail': 'pass'})
@@ -572,7 +601,8 @@ class GateTest(unittest.TestCase):
             self.assertEqual(json.loads(out.stdout)['verdict'], 'READY')
             # The same passing test on a target where the probe cannot run is not verified for release.
             registry = yaml.safe_load((ct / 'flows.yaml').read_text())
-            registry['targets'].append({'name': 'staging', 'url': 'https://staging.example.test', 'data': 'read-only',
+            # writable-test, so this writing flow may run there (run_guard); its probes are still skipped there.
+            registry['targets'].append({'name': 'staging', 'url': 'https://staging.example.test', 'data': 'writable-test',
                                         'confirmed_by': 'fixture'})
             (ct / 'flows.yaml').write_text(yaml.safe_dump(registry))
             out = self.call(root, sys.executable, runner, 'run', '--flow', 'F1', '--run-id', run_id, '--target', 'staging',

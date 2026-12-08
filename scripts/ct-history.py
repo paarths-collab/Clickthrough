@@ -24,7 +24,7 @@ import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from ct_core import (AGENT_REPORTED, ARTIFACT_TYPES, EXECUTED, assertion_problem, capture_problem,  # noqa: E402
-                     digest, local_file)
+                     digest, local_file, not_checked_reasons)
 
 LEDGER = '.clickthrough/history.jsonl'
 STABLE_MIN = 3  # consecutive executed receipts of one outcome before a flow reads as stable
@@ -54,6 +54,10 @@ REGRESSION_TEXT = {
 }
 FACT_FIELDS = ('flow_id', 'run_id', 'attempt', 'recorded_at', 'status', 'product_sha256', 'test_sha256',
                'evidence_source', 'commit')
+# Also written to the ledger, outside FACT_FIELDS so records written before it existed still match: whether a
+# failing receipt only recorded steps that could not run. The gate reads the ledger's value, not the receipt's,
+# so relabelling an old failure "not checked" afterwards does not remove it.
+NOT_CHECKED_FIELD = 'not_checked'
 
 
 class Invalid(Exception):
@@ -199,7 +203,8 @@ def make_fact(root, path):
             'product_sha256': receipt['product_sha256'],
             'test_sha256': receipt.get('test_sha256') if receipt.get('evidence_source', EXECUTED) == EXECUTED else None,
             'evidence_source': receipt.get('evidence_source', EXECUTED),
-            'commit': receipt.get('commit') if isinstance(receipt.get('commit'), str) else None}
+            'commit': receipt.get('commit') if isinstance(receipt.get('commit'), str) else None,
+            NOT_CHECKED_FIELD: not_checked_reasons(receipt) is not None}
     return fact, None
 
 
@@ -227,6 +232,8 @@ def ledger_problem(record):
             return f'{field} is not a string or null'
     if record['status'] not in ('pass', 'fail'):
         return 'status is not pass or fail'
+    if record.get(NOT_CHECKED_FIELD) is not None and not isinstance(record[NOT_CHECKED_FIELD], bool):
+        return f'{NOT_CHECKED_FIELD} is not true, false or null'
     if record['evidence_source'] not in (EXECUTED, AGENT_REPORTED):
         return 'unknown evidence_source'
     if parse_time(record['recorded_at']) is None:
@@ -262,7 +269,7 @@ def read_ledger(root):
         elif record['key'] in facts:
             problems.append({'line': number, 'problem': 'duplicate key; the earlier record is used'})
         else:
-            facts[record['key']] = {k: record.get(k) for k in ('key', *FACT_FIELDS)}
+            facts[record['key']] = {k: record.get(k) for k in ('key', *FACT_FIELDS, NOT_CHECKED_FIELD)}
     return facts, problems
 
 
@@ -587,7 +594,8 @@ def snapshot(root):
             else:
                 conflicts.append(key)  # append-only: the earlier record stays, and the difference is reported
         if new:
-            lines = ''.join(json.dumps({'v': 1, **{k: f.get(k) for k in ('key', *FACT_FIELDS)}, 'snapshot_at': now},
+            lines = ''.join(json.dumps({'v': 1, **{k: f.get(k) for k in ('key', *FACT_FIELDS, NOT_CHECKED_FIELD)},
+                                        'snapshot_at': now},
                                        sort_keys=True) + '\n' for f in new)
             stream.write(('\n' if text and not text.endswith('\n') else '') + lines)
     return {'ledger': LEDGER, 'appended': len(new), 'already_in_ledger': present,

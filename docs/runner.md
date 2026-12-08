@@ -96,8 +96,28 @@ automatically proven claim of completeness. Catch-all coverage globs are refused
 Declare a reviewed target in flows.yaml, including `name`, `data` and
 `confirmed_by`. Target checks are procedural guards, not network isolation:
 verify the product's database, email and storage settings before running it.
-Production additionally requires `data: read-only` and `read_only: true` on the
-flow. Security/attack variants are local-only.
+`data` must be `writable-test` (the test may write test data there) or
+`read-only`. The rules follow the data, not the name: on any target with
+`data: read-only` only a flow that declares `read_only: true` runs, and
+production must be `data: read-only`. The target named `local` means this
+machine: when its `url` (else `run.base_url`) is an http(s) URL, its host
+must be `localhost`, `127.0.0.1` or `::1`. Security/attack variants are
+local-only. `run` and `record` refuse all of these before anything runs, and
+so does a direct caller of `ct_record.record`.
+
+The test is told where it runs: `ct.py run` sets `CT_TARGET` to `--target`
+and `CT_BASE_URL` to the target's `url` (else `run.base_url` for `local`),
+with `$NAME` expanded from the environment, replacing any inherited values;
+with no URL declared, an inherited `CT_BASE_URL` is removed. A URL that names
+an unset variable, or expands to nothing, is refused. Outcome probes read the
+same expanded URL. A `local` URL must be on this machine however it is
+written (`HTTPS://`, leading space, `//host`). The receipt records the URL as declared
+(unexpanded) in `environment.base_url`. For a staging or production run,
+`run` and `record` accept `--deployed-revision REV`, the revision the
+deployed target is said to run; it is recorded as
+`environment.deployed_revision` exactly as stated, and the gate repeats it
+without verifying it. A local run refuses it: the receipt already binds the
+checkout's content.
 
 The test must write a nonempty JSON array to `CT_ASSERTIONS_FILE`:
 
@@ -123,6 +143,30 @@ target runs on whichever declared target `--target` names. `ct-parallel.py`
 starts each flow through `ct.py run`, so it reports such a flow as refused and
 runs the others.
 
+The command must run the flow's `test_file`, and the check is conservative:
+naming the file is not running it. Bound forms, run from the project root
+without a shell (a leading `env NAME=VALUE`, and `npx`, `uv run`, `poetry run`
+and similar wrappers without options of their own, are allowed): the test file
+as the program; Python, node, bash or another script runner whose script is the
+test file; `python -m pytest`, pytest, jest, vitest, mocha, `playwright test`,
+`node --test` or `deno test` with the test file as a positional argument (a
+`FILE::test` node or `FILE:line` is fine) and no option that ignores, deselects
+or only lists tests or moves the root (`--ignore`, `--deselect`,
+`--collect-only`, `--rootdir`, `-c` ...); and the installed `ct.py check` whose
+configuration (`--config`, default `clickthrough.json`) is that file, with no
+`--project` or abbreviated option. A shell (`bash -c '...'`), `cd`, `make` or a
+script that dispatches by flow id is never bound. Otherwise `run` still runs it and
+records the result, warns, and records `test_file_in_command: false`: such a
+pass does not count, since it would be another file's outcome under this
+flow's test. If one suite command runs every flow's test without naming the
+file, pass `--suite-command`: the receipt records `suite_command: true` and a
+READY verdict names those passes. The gate reads the recorded command
+itself, so a pass whose command names no test file and is not a declared
+suite command gives
+`CANNOT TELL (passes from a command that does not run the flow's test file:
+...)`; `--json` lists them in `command_not_running_test_file`, and declared
+suite-command passes in `suite_command_passes`.
+
 The runner sets `CT_FLOW_ID` to the `--flow` value for the command, replacing
 any inherited value, so a test that covers several journeys can check that it
 is recording the one the receipt names.
@@ -139,12 +183,16 @@ environment, command, observations and artifact hashes. Product/test changes
 or altered artifacts invalidate the receipt. The Git revision is recorded for
 reference; committing unchanged files does not invalidate a receipt. In a Git
 repository every tracked or un-ignored file outside the audit folders is product
-content. Git-ignored runtime data is not part of the product fingerprint;
+content, except `.mcp.json` at the project root (agent configuration written
+when an MCP server is registered for the project; one deeper in the tree,
+including at the root of a nested repository or submodule, counts). Git-ignored runtime data is not part of the product fingerprint;
 describe the dataset, services and stubs in the environment. A run that times
 out, crashes or writes no valid assertions is recorded as a failure, and with
 `--update` it replaces any earlier pass.
 Ctrl-C, SIGTERM or a closed terminal (SIGHUP) stops the test's whole process
-group, exits 130 and records no result.
+group, exits 130 and records no result. Once the receipt is being written,
+all three are held until the registry is updated and the result printed, so
+a run that wrote a receipt always reports it.
 These records detect drift and missing evidence; they cannot certify the truth
 of assertions written by an agent. Secrets and binary recordings remain private.
 
@@ -155,6 +203,17 @@ A probe that fails, errors or already held before the test fails the flow. A
 probe runs only when the target is on this machine (its base URL is loopback;
 command probes also need `data: writable-test`); otherwise it is recorded as
 `skipped`. See `docs/outcome-checks.md`.
+
+A flow whose product contains an AI agent may declare `trace_rules: {rules:
+FILE, file: NAME}`: a `ct-trace.py` rules file in the project, and the name of
+the trace file the test writes to `CT_EVIDENCE_DIR`. After the test, `ct.py run`
+checks the rules against that trace itself and adds one assertion per rule with
+`source: "runner"`, so a test that stops calling `ct-trace.py check` cannot drop
+them. A missing or invalid trace, a rules file that changed while the test ran,
+or a rule not exercised is a failed assertion. The receipt records
+`trace_checks` with the hash of the rules file, and `trace_rules` is part of the
+flow digest (only when declared). (`trace` is a different field: the note on a
+flow traced in code.)
 
 ## Coverage and release policy
 
@@ -223,7 +282,10 @@ One policy applies to reports and CI:
   not checked, not as a failure: it needs no bug, failure class or finding,
   a P0 one gives `CANNOT TELL (P0 flows not checked: ...)` and any other
   counts as not tested. One observed failure in the same receipt keeps the
-  flow a failure. `--json` lists them in `not_checked`.
+  flow a failure. `--json` lists them in `not_checked`. `ct.py run` keeps
+  `outcome: not_checked` only from the browser quick check's own result
+  (exit 2 and status `not_checked` in `CT_EVIDENCE_DIR/browser/summary.json`);
+  from any other test it removes the label, warns, and records a failure.
 - A receipt is bound to the fingerprint of the local checkout, but a pass
   recorded with `--target staging` or `production` says what the deployed
   build did, and nothing ties that build to this checkout. Such a pass does
@@ -231,7 +293,9 @@ One policy applies to reports and CI:
   target whose build was not checked against this checkout: ...)`. With
   `--accept-deployed-target` it counts and READY carries that sentence. A
   receipt whose target differs from the flow's declared `target`, or from
-  `last_run.target`, is invalid data. `--json` reports `evidence_targets`,
+  `last_run.target`, is invalid data, and so is a target value that is not
+  one of `local`, `staging` and `production` (`code` too, for a flow's
+  `target`); only `local` counts as this checkout. `--json` reports `evidence_targets`,
   and `deployed_revisions_stated_by_caller` for receipts that carry
   `environment.deployed_revision`: the gate repeats that value and never
   verifies it.
@@ -239,15 +303,18 @@ One policy applies to reports and CI:
   excluded) that matches no code-map item and no product file is a warning,
   listed in `--json` as `unmatched_covers`: the code moved or was deleted, so
   update `covers` or retire the surface. It does not make any receipt wrong.
-- A receipt is stale when the shared test support changed: an executed
-  receipt that records `test_support_sha256` must match the hash of every
-  file under `clickthrough-tests/` and `userflow-tests/` that Git does not
-  ignore, leaving out generated output (`.results/`, `node_modules/`, ...) and
-  every flow's own `test_file` (bound separately, so editing one flow's test
-  does not stale the others): `F: test helpers changed since execution`. An
-  executed receipt that does not record the field is listed in a warning and
-  in `--json` as `test_support_unbound`; it does not block READY yet, because
-  a helper change cannot be detected for it. A receipt whose
+- A receipt is stale when the shared test support changed: `ct.py run`
+  records `test_support_sha256`, the hash of every file under
+  `clickthrough-tests/` and `userflow-tests/` that Git does not ignore,
+  leaving out generated output (`.results/`, `node_modules/`, ...) and every
+  flow's own `test_file` (bound separately, so editing one flow's test does
+  not stale the others). It must match those files now: `F: test helpers
+  changed since execution`. A test that writes under those folders changes
+  them, so its own receipt reads as stale (the runner warns): write test
+  output to `CT_EVIDENCE_DIR`. An executed receipt that does not record the field is invalid
+  (rerun the flow); `--json` also lists those flows in
+  `test_support_unbound`. Agent-reported receipts have no test and do not
+  record it. A receipt whose
   `environment.stubs` differs from `run.stubs` is stale too: `F: stubs
   changed since execution`.
 - A passing flow that declares `probes` counts toward READY only when its
@@ -256,6 +323,12 @@ One policy applies to reports and CI:
   (even with `--accept-agent-reported`), give `CANNOT TELL (runner probes did
   not run or did not pass: ...)`. A probe that passed with its before-check
   turned off is a warning. P0 claims no probe backs are warned about.
+- A passing flow that declares `trace_rules` counts toward READY only when its
+  receipt was executed by `ct.py run`, its runner trace checks passed and the
+  rules file still has the hash they were checked with. Otherwise, or for an
+  agent-reported pass, the verdict is `CANNOT TELL (runner-checked trace rules
+  did not run, did not pass or changed since: ...)`, and the JSON lists the
+  flow under `trace_rules_not_verified`.
 - An agent-reported pass (`ct.py record`) does not count, even with
   `--accept-agent-reported`, when an executed test of the same flow failed on
   the same product fingerprint: `CANNOT TELL
@@ -295,7 +368,11 @@ One policy applies to reports and CI:
   recorded later brings the finding back. READY then names the person and the
   reason. The gate cannot prove a person wrote it. A failing receipt whose
   unpassed assertions are all `outcome: not_checked` observed nothing and is
-  not counted; a failing receipt with no known test hash is counted.
+  not counted; a failing receipt with no known test hash is counted. Once
+  `ct-history.py snapshot` has put a failure in the ledger, the ledger's
+  `not_checked` value decides this, so marking an old failure not checked
+  afterwards does not remove it; a ledger record written before that field
+  existed counts as an observed failure.
 - When an approval pin records the document its case cites (`source_path`
   and `source_sha256` in `.clickthrough/approvals.yaml`), a document that
   changed or is gone since the approval is a warning and is listed in
@@ -320,6 +397,29 @@ One policy applies to reports and CI:
   `--require-review` says to run the gate where the records are stored.
 - Exit 1: invalid audit data. Exit 2 with `--require-ready`: valid data but not
   READY. Exit 0 without the flag means validation succeeded, not release approval.
+
+### Exit codes
+
+Across the tools, 0 is success and 130 is an interrupt. The other codes are not
+one scale: 2 means "not READY" from the gate but "could not run" from the
+runners, so read each tool's row.
+
+| Tool | 0 | 1 | 2 | Other |
+| --- | --- | --- | --- | --- |
+| `ct-check.py` | data valid (with `--require-ready`: READY) | invalid audit data | valid data, not READY (only with `--require-ready`) | |
+| `ct.py run` | the flow passed | the flow failed, or the run was refused before anything ran (the message says which) | no `flows.yaml` or PyYAML (also the test's own exit 2, which it passes through) | the test's own nonzero exit code; 130 interrupted, no result |
+| `ct.py record` | the walk passed | the walk failed, or it was refused | no `flows.yaml` or PyYAML | 130 interrupted |
+| `ct.py status`, `resume`, `recheck` | done | bad input | no `flows.yaml` or PyYAML | |
+| `ct.py export` | done | bad input or refused | PyYAML missing | |
+| `ct.py doctor` | every required check passed | a required check failed | | |
+| `ct.py check` (quick check) | every journey passed | a journey failed (observed) | a step could not run (not checked), or a setup error | |
+| `ct-review.py` | done | refused (bad packet, findings or arguments) | | |
+| `ct-summary.py` | READY | error | NOT READY or CANNOT TELL | |
+| `ct-parallel.py` | every selected flow passed | a flow failed | a flow was not run, or a refusal or error | 130 interrupted |
+| `ct-repeat.py` | stable pass | error | | 3 flaky, 4 stable fail |
+| `ct-run-all.py` | as `ct-parallel.py` | error | flows not run (for example credentials missing) | |
+| `ct-trace.py check` | every rule passed | invalid trace or rules | | 4 a rule failed |
+| `ct-guard.py` | protected paths unchanged | changed | could not verify | |
 
 ## Compare reports and share evidence
 
@@ -349,7 +449,11 @@ note that only configured checks ran, and for each journey its status, error,
 warnings, steps and accessibility counts, plus the comparison when there is
 one. Captures are counted as withheld and never named or linked. Text typed
 into the page is shown as `<entered text>`, the project and home folders as
-`<project>` and `<home>`, and credential patterns are masked as in any export. Review the derivative for personal data
+`<project>` and `<home>`, a `file:` URL and any other absolute path in error
+and warning text (one starting with a folder named exactly so at this machine's
+root, or with a usual one such as `/tmp`, `/var` or `/work`, also after a colon
+and across spaces in a folder name) as `<local path>`; the routes a journey's
+steps open, such as `/home/dashboard`, are kept, and credential patterns are masked as in any export. Review the derivative for personal data
 and unknown secrets before sharing. No pattern-based scanner can guarantee all
 sensitive content is removed. Never commit raw traces or session logs.
 

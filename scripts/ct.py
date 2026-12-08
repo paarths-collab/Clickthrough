@@ -10,7 +10,9 @@ import signal
 from datetime import datetime, timezone
 import json
 import os
+import re
 from pathlib import Path
+import shlex
 import subprocess
 import sys
 import uuid
@@ -21,7 +23,8 @@ except ImportError:  # doctor and --help must still run, to say that PyYAML is m
 try:
     from ct_core import (atomic_json, digest, identity, flow_digest, local_file, redact, SECRET_TEXT, ARTIFACT_TYPES,
                          EXECUTED, evidence_errors, read_registry, run_guard, assertion_problem, hash_artifacts, run_inputs, result_fields,
-                         registry_lock, interrupts_held, unblock_interrupts, save_result_in_place)
+                         registry_lock, interrupts_held, unblock_interrupts, save_result_in_place, support_digest, NOT_CHECKED,
+                         command_runs_test_file, target_url, TRACE_RULES, trace_rules_problem, run_trace_rules)
     CORE_ERROR = None
 except (ImportError, SyntaxError) as exc:  # a damaged install: doctor reports it instead of a traceback
     CORE_ERROR = exc
@@ -32,7 +35,9 @@ except ImportError:  # an install that predates outcome probes copied no ct_prob
 
 HERE = Path(__file__).resolve().parent
 QUICK = ('init', 'check', 'verify')
-PYYAML_FIX = "python3 -m pip install 'PyYAML>=6,<7'"
+# Install commands name this interpreter: `python3` on PATH can be another one than the one running ct.py.
+PYTHON = shlex.quote(sys.executable or 'python3')
+PYYAML_FIX = PYTHON + " -m pip install 'PyYAML>=6,<7'"
 INSTALL_FIX = ('git clone --depth 1 https://github.com/paarths-collab/Clickthrough.git /tmp/clickthrough '
                '&& bash /tmp/clickthrough/install.sh both .')
 # Lines install.sh adds to .gitignore: run logs, proof and complaints can hold private data.
@@ -132,7 +137,7 @@ def doctor(root):
         ('exists' if (ct / 'coverage.yaml').is_file() else 'is missing'),
         'Reinstall to restore the template, then fill it in: ' + INSTALL_FIX, required=False)
     # The browser quick check (ct.py check) is optional; the audit runs without it.
-    browser_fix = f'python3 -m pip install playwright=={BROWSER_PIN} && python3 -m playwright install chromium'
+    browser_fix = f'{PYTHON} -m pip install playwright=={BROWSER_PIN} && {PYTHON} -m playwright install chromium'
     try:
         from importlib import metadata
         found = metadata.version('playwright')
@@ -143,7 +148,7 @@ def doctor(root):
     cache = browser_cache()
     builds = sorted(p.name for p in cache.glob('chromium*') if p.is_dir()) if cache.is_dir() else []
     add('chromium', builds, 'downloaded browser builds: ' + ', '.join(builds) + ' (not launched, and not matched to the Playwright version)'
-        if builds else f'no Chromium build in {cache}', 'python3 -m playwright install chromium', required=False)
+        if builds else f'no Chromium build in {cache}', PYTHON + ' -m playwright install chromium', required=False)
     image = 'clickthrough-browser:' + BROWSER_PIN
     image_fix = (f'From a Clickthrough clone: docker build -f sandbox/Dockerfile -t {image} . '
                  '(or run ct.py check --mode local, for trusted code only)')
@@ -200,8 +205,16 @@ def quick_call(argv):
     return project, (rest if project is not None else argv)
 
 
+DEPLOYED_HELP = ('staging or production only: the revision the deployed target is said to run (a commit or release); '
+                 'recorded in the receipt as stated and never verified')
+
+
 def preflight(root, registry, args):
     """Refusals for run and record that can name the next step. Nothing has run yet."""
+    if getattr(args, 'deployed_revision', None) is not None and (args.target == 'local' or not args.deployed_revision.strip()):
+        raise ValueError('--deployed-revision names what a staging or production target runs; a local run is this '
+                         'checkout, whose content the receipt already records' if args.target == 'local'
+                         else '--deployed-revision needs a value')
     flows = [f for f in registry['flows'] if isinstance(f, dict)]
     flow = next((f for f in flows if f.get('id') == args.flow), None)
     if flow is None:
@@ -247,17 +260,22 @@ def main():
     run.add_argument('--run-id', required=True)
     run.add_argument('--target', required=True, choices=('local', 'staging', 'production'))
     run.add_argument('--environment', required=True, help='non-secret environment/version description')
+    run.add_argument('--deployed-revision', help=DEPLOYED_HELP)
     run.add_argument('--timeout', type=float, default=300)
     run.add_argument('--artifact', action='append', default=[], help='additional project-relative evidence file')
     run.add_argument('--update', action='store_true', help='update the flow; failures still require triage and a bug')
     run.add_argument('--expect-flow-sha256', help='refuse unless the flow still has this definition digest '
                      '(ct-parallel passes the digest of the flow it built the command from)')
+    run.add_argument('--suite-command', action='store_true',
+                     help='the command runs the flow\'s test without naming its test_file (one suite command for all '
+                     'flows); recorded in the receipt and stated in the READY verdict')
     run.add_argument('command', nargs=argparse.REMAINDER)
     record = subs.add_parser('record', help='receipt for a walk an agent did with its own browser or computer tools')
     record.add_argument('--flow', required=True)
     record.add_argument('--run-id', required=True)
     record.add_argument('--target', required=True, choices=('local', 'staging', 'production'))
     record.add_argument('--environment', required=True, help='non-secret environment/version description')
+    record.add_argument('--deployed-revision', help=DEPLOYED_HELP)
     record.add_argument('--observations', required=True, help='project-relative JSON: tool, steps and assertions')
     record.add_argument('--artifact', action='append', default=[], help='project-relative capture (screenshot, video, trace, HAR)')
     record.add_argument('--update', action='store_true', help='update the flow; failures still require triage and a bug')
@@ -290,11 +308,11 @@ def main():
         registry = read_registry(root)
         # A pass is only as good as its receipt. Use the gate's own validity test, and
         # its probe verdict, so a stale, missing, altered or unprobed pass is listed to rerun.
-        current = identity(root)
+        current, support = identity(root), support_digest(root, registry)
         problems, untrusted = {}, {}
         for f in registry['flows']:
             if f.get('status') in ('pass', 'fail'):
-                found = evidence_errors(root, f, current)
+                found = evidence_errors(root, f, current, registry, support)
                 if found:
                     problems[f['id']] = found
                     if f.get('status') == 'pass':
@@ -374,24 +392,51 @@ def main():
     if args.expect_flow_sha256 and flow_digest(flow) != args.expect_flow_sha256:
         raise ValueError(f'flow {args.flow} changed after the command was built (test_file or another field); '
                          'nothing was run, build the command again from the current flows.yaml')
+    target = next(t for t in registry.get('targets') or [] if isinstance(t, dict) and t.get('name') == args.target)
+    declared_url, base_url = target_url(registry, target)
+    if declared_url and base_url is None:
+        raise ValueError(f'target {args.target} has url {declared_url!r}, but a variable it names is not set or is empty; set it '
+                         'before running, so the test is told where it runs (CT_BASE_URL)')
     other = other_test_file(root, registry, flow, command)
     if other:
         raise ValueError(f'the command runs {other}, the test file of another flow, but flow {args.flow} has test_file '
                          f'{flow.get("test_file")}; nothing was run, so no result can be recorded for the wrong file')
+    # The receipt binds the flow's test file and its hash, so the command must run that file. A command that
+    # does not name it (a different, trivial file) would record its outcome as the flow's.
+    # It still runs (and a failure still counts), but the receipt records that it is not bound, and the gate
+    # does not count such a pass unless --suite-command declared it.
+    names_test = command_runs_test_file(root, command, flow.get('test_file'))
+    if not names_test and not args.suite_command:
+        print(f'Clickthrough: warning: the command does not name flow {args.flow}\'s test_file {flow.get("test_file")}, '
+              'so a pass will not count toward READY (it does not show that test ran). Put the test file in the command '
+              '(a pytest node such as FILE::test_name counts), or, if one suite command runs every flow\'s test, pass '
+              '--suite-command: the receipt and the READY verdict then say so', file=sys.stderr)
     started_with = run_inputs(registry, flow, args.target)
     # Registry probes are validated before anything runs; unsafe ones refuse the whole run.
     if ct_probe is None and flow.get('probes'):
         raise ValueError('flow declares probes but ct_probe.py is not installed; reinstall Clickthrough')
     probes = ct_probe.plan(root, registry, flow, args.target) if ct_probe else None
+    # Declared trace rules are checked by the runner after the test, whatever the test does (docs/ai-checks.md).
+    trace_spec, rules_hash = flow.get(TRACE_RULES), None
+    if trace_spec is not None:
+        if trace_rules_problem(flow):
+            raise ValueError(trace_rules_problem(flow))
+        rules_hash = digest(local_file(root, trace_spec['rules']))
     test = local_file(root, flow.get('test_file'))
     test_hash = digest(test)
+    # Shared helpers, fixtures and configuration next to the tests: the receipt goes stale when they change.
+    support_hash = support_digest(root, registry)
     attempt = root / '.clickthrough/runs' / args.run_id / 'evidence' / uuid.uuid4().hex
     attempt.mkdir(mode=0o700)
     assertion_path = attempt / 'assertions.json'
     # CT_FLOW_ID names the flow this receipt is for, so a test that covers several
     # journeys (ct.py check --flow) can refuse to record one under another's id.
     env = {**os.environ, 'CT_ASSERTIONS_FILE': str(assertion_path), 'CT_EVIDENCE_DIR': str(attempt), 'CT_RECORD': '1',
-           'CT_FLOW_ID': args.flow}
+           'CT_FLOW_ID': args.flow, 'CT_TARGET': args.target}
+    # The test is told where it runs: the target's URL, never one inherited from the shell.
+    env.pop('CT_BASE_URL', None)
+    if base_url:
+        env['CT_BASE_URL'] = base_url
     # Before the test: each probe's expected state must be absent, or it proves nothing.
     before = ct_probe.run_phase(root, probes, 'before') if probes else {}
     output = attempt / 'output.txt'
@@ -427,6 +472,10 @@ def main():
     after = ct_probe.run_phase(root, probes, 'after') if probes else {}
     if identity(root)['product_sha256'] != source['product_sha256'] or digest(test) != test_hash:
         raise ValueError('product or test changed during execution; evidence retained, result not accepted')
+    if support_digest(root, registry) != support_hash:
+        # The receipt keeps the hash from before the test, so the gate will read it as stale.
+        print('Clickthrough: warning: files under clickthrough-tests/ changed while the test ran, so this result will '
+              'read as "test helpers changed since execution"; write test output to CT_EVIDENCE_DIR instead', file=sys.stderr)
     # A run that produced no usable assertions (hang, crash, bad file) is a recorded
     # failure. Raising here would leave an earlier pass standing in the registry.
     problem = None
@@ -441,6 +490,17 @@ def main():
         problem = 'test assertions may not claim source "runner"; only the runner writes those'
     if problem:
         assertions = [{'expected': 'test records its observed assertions', 'observed': f'{problem}; exit {code}', 'passed': False}]
+    elif any(a.get('outcome') == NOT_CHECKED for a in assertions) and not quick_check_not_checked(attempt, code):
+        # "Could not run" takes a failure out of the verdict and needs no bug, so only the browser quick
+        # check's own not-checked result may say it; from any other test it stays an observed failure.
+        print('Clickthrough: warning: the test marked assertions outcome "not_checked", but ct.py check did not report '
+              'a step that could not run (exit 2 and status not_checked in CT_EVIDENCE_DIR/browser/summary.json); '
+              'they are recorded as failures', file=sys.stderr)
+        assertions = [{k: v for k, v in a.items() if not (k == 'outcome' and v == NOT_CHECKED)} for a in assertions]
+    trace_checks = None
+    if trace_spec is not None:
+        checked, trace_checks = run_trace_rules(root, trace_spec, attempt, rules_hash)
+        assertions = assertions + checked
     outcome = None
     if probes and (probes['probes'] or probes['claims']):
         # Runner-observed: a failing or proved-nothing probe fails the flow even if the test passed.
@@ -454,12 +514,18 @@ def main():
     paths.update(str(p.relative_to(root)) for p in attempt.rglob('*') if p.is_file() and p.suffix.lower() in ARTIFACT_TYPES)
     artifacts = hash_artifacts(root, paths)
     receipt = {'version': 1, 'evidence_source': EXECUTED, 'flow_id': args.flow, 'run_id': args.run_id, **source,
-               'flow_sha256': flow_digest(flow), 'test_file': flow['test_file'], 'test_sha256': test_hash, 'command': command,
+               'flow_sha256': flow_digest(flow), 'test_file': flow['test_file'], 'test_sha256': test_hash,
+               'test_support_sha256': support_hash, 'command': command, 'test_file_in_command': names_test,
+               **({'suite_command': True} if args.suite_command and not names_test else {}),
                'exit_code': code, 'status': status, 'recorded_at': datetime.now(timezone.utc).isoformat(),
-               'environment': {'target': args.target, 'description': args.environment, 'stubs': registry.get('run', {}).get('stubs', [])},
+               'environment': {'target': args.target, 'description': args.environment, 'stubs': registry.get('run', {}).get('stubs', []),
+                               **({'base_url': declared_url} if declared_url else {}),
+                               **({'deployed_revision': args.deployed_revision} if args.deployed_revision else {})},
                'assertions': assertions, 'artifacts': artifacts}
     if outcome is not None:
         receipt['outcome_checks'] = outcome
+    if trace_checks is not None:
+        receipt['trace_checks'] = trace_checks
     receipt_path = attempt / 'result.json'
     update = {'status': status, 'last_run': {'commit': source['commit'], 'run_id': args.run_id,
               'result': str(receipt_path.relative_to(root)), 'evidence': [a['path'] for a in artifacts], 'target': args.target}}
@@ -482,6 +548,17 @@ def main():
         print(json.dumps(update, indent=2))
         sys.stdout.flush()
     return code if code else (0 if status == 'pass' else 1)
+
+
+def quick_check_not_checked(attempt, code):
+    """Whether the command was the browser quick check reporting a step that could not run: its exit code for
+    that (2) and status not_checked in the summary it writes under CT_EVIDENCE_DIR/browser/ when ct.py runs it.
+    A test can still forge both; this keeps an ordinary test or helper from relabelling a failure by mistake."""
+    try:
+        summary = json.loads((attempt / 'browser' / 'summary.json').read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return False
+    return code == 2 and isinstance(summary, dict) and summary.get('status') == NOT_CHECKED
 
 
 def other_test_file(root, registry, flow, command):
@@ -508,6 +585,18 @@ def other_test_file(root, registry, flow, command):
     return None
 
 
+# An absolute path that does not continue a word or URL host (it may follow a colon, as in `log:/srv/x`):
+# /first/more..., up to a quote or bracket, and on across up to three spaced words while a later word goes on
+# with a / (a folder name with spaces, /Volumes/Backup Disk/proj/x). A URL (with ://) is never swallowed.
+_PATH_CHARS = r'''[^\s'"`<>()\[\],;]'''
+_PATH_WORD = r'''[^\s/:'"`<>()\[\],;]+'''
+ABSOLUTE_PATH = re.compile(rf'''(?<![\w.~/-])/([^\s/'"`<>()\[\],;:]+)/{_PATH_CHARS}*(?:(?:\s+{_PATH_WORD}){{1,3}}/{_PATH_CHARS}*)*''')
+# A file URL always names a path on some machine.
+FILE_URL = re.compile(r'''(?i)\bfile:/{1,3}[^\s'"`<>()\[\],;]*''')
+# Top folders of machine paths on Linux, macOS and CI runners, scrubbed even when they do not exist here
+# (a container's paths). URL paths rarely start with one of these.
+MACHINE_ROOTS = {'Users', 'home', 'tmp', 'private', 'var', 'opt', 'srv', 'mnt', 'root', 'usr', 'etc', 'Volumes',
+                 'workspace', 'work', 'builds', 'runner'}
 CAPTURE_KINDS = (('screenshot', ('.png', '.jpg', '.jpeg')), ('recording', ('.webm', '.mp4')), ('trace', ('.zip', '.har')))
 
 
@@ -535,7 +624,11 @@ def export_browser_run(root, args):
     places = sorted({(str(p), label) for base, label in ((root, '<project>'), (Path.home(), '<home>'))
                      for p in (base, base.resolve(), Path(os.path.abspath(base)))}, key=lambda item: len(item[0]), reverse=True)
 
-    def clean(value):
+    root_entries = set(os.listdir('/')) if os.path.isdir('/') else set()
+
+    def clean(value, paths=True):
+        """Shareable text. paths=False is for a configured step, whose /route is a page of the product
+        (/home/dashboard, /users/42), not a file: captures, the project and home are still replaced."""
         text = ' '.join(str(value).split())
         for name in captures:
             text = text.replace(name, '<private capture>').replace(Path(name).name, '<private capture>')
@@ -543,6 +636,13 @@ def export_browser_run(root, args):
             text = text.replace(place, label)
             if place.startswith('/private/'):
                 text = text.replace(place[len('/private'):], label)
+        text = FILE_URL.sub('<local path>', text)
+        if paths:
+            # Any other absolute path (a temporary --output folder, a CI or container work folder): one whose first
+            # folder is a usual machine root or is named exactly so at this file system's root (a case-insensitive
+            # disk would also match /users), so a URL path such as /login is kept.
+            text = ABSOLUTE_PATH.sub(lambda m: '<local path>' if m.group(1) in MACHINE_ROOTS or m.group(1) in root_entries
+                                     else m.group(0), text)
         return redact(text, keys, args.redact_pattern)
 
     def masked(step):
@@ -583,7 +683,7 @@ def export_browser_run(root, args):
             entry = log[number - 1] if log and isinstance(log[number - 1], dict) else {}
             who = f'[{clean(entry["actor"])}] ' if entry.get('actor') else ''
             tail = (f' ({clean(entry["status"])})' if entry.get('status') else '') + (f' **{clean(entry["flag"])}**' if entry.get('flag') else '')
-            lines.append(f'{number}. {who}{clean(describe_step(step))}{tail}')
+            lines.append(f'{number}. {who}{clean(describe_step(step), paths=False)}{tail}')
         checks = [a for a in flow.get('accessibility') or [] if isinstance(a, dict)]
         if checks:
             lines += ['', 'Accessibility (axe-core covers only part of accessibility):']

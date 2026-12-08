@@ -15,6 +15,9 @@ CATEGORIES = ('accessibility', 'devices', 'recovery', 'concurrency', 'background
 # Audit tooling and records: never part of the product fingerprint.
 OWN = {'.clickthrough-backups', '.ct-install.lock', '.git', '.clickthrough', '.userflow', 'clickthrough-tests', 'userflow-tests',
        '.agents', '.claude'}
+# Agent configuration at the project root, written when an MCP server is registered at project scope
+# (install.sh --with-mcp, claude mcp add --scope project). Only this exact root path: anywhere else it counts.
+OWN_ROOT_FILES = {'.mcp.json'}
 # Usually generated. Skipped only when Git cannot say what is ignored: a tracked
 # or un-ignored file under one of these names is product code.
 GENERATED = {'node_modules', '__pycache__', '.venv', 'venv', 'dist', 'build', '.next', 'coverage'}
@@ -30,6 +33,8 @@ _MP4_BOXES = (b'ftyp', b'moov', b'mdat', b'wide', b'free', b'skip', b'pnot')
 # Every receipt says where its observations came from. Receipts without the
 # label were written by `ct.py run` and are read as executed.
 EXECUTED, AGENT_REPORTED = 'executed', 'agent_reported'
+# The targets ct.py run and record accept; a receipt names one of them.
+RUN_TARGETS = ('local', 'staging', 'production')
 SECRET_KEY = re.compile(r'password|passwd|secret|token|authorization|cookie|api[-_]?key', re.I)
 SECRET_TEXT = re.compile(r'(?i)(Bearer\s+)[\w.\-/+=]+|\b(?:sk-[\w-]{16,}|gh[pousr]_[\w]{20,}|AKIA[A-Z0-9]{16})\b|-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----')
 
@@ -71,7 +76,7 @@ def directory_value(path, name, git):
     """Value for a listed path that is a directory: a submodule or a nested repository."""
     top = subprocess.run(['git', '-C', str(path), 'rev-parse', '--show-toplevel'], capture_output=True)
     if top.returncode == 0 and Path(os.fsdecode(top.stdout).strip()).resolve() == path.resolve():
-        nested = identity(path)
+        nested = identity(path, project_root=False)
         return 'repo:' + nested['commit'] + ':' + nested['product_sha256']
     linked = git('ls-files', '-s', '-z', '--', name).stdout.decode(errors='replace')
     for entry in linked.split('\0'):
@@ -88,9 +93,10 @@ def directory_value(path, name, git):
     return 'dir:' + h.hexdigest()
 
 
-def product_files(root):
+def product_files(root, project_root=True):
     """Project-relative paths of the files the product fingerprint covers, sorted: what Git tracks or
-    does not ignore (a plain walk outside Git), without the audit's own folders."""
+    does not ignore (a plain walk outside Git), without the audit's own folders. OWN_ROOT_FILES are left
+    out only at the project root, not at the root of a nested repository or submodule."""
     root = Path(root).resolve()
     result = subprocess.run(['git', '-C', str(root), 'ls-files', '-z', '--cached', '--others', '--exclude-standard'],
                             capture_output=True)
@@ -103,16 +109,18 @@ def product_files(root):
         for directory, dirs, files in os.walk(root):
             dirs[:] = [d for d in dirs if d not in IGNORED]
             names.update(str((Path(directory) / f).relative_to(root)) for f in files)
-    return [name for name in sorted(names) if not set(Path(name).parts) & skipped]
+    own_files = OWN_ROOT_FILES if project_root else set()
+    return [name for name in sorted(names) if not set(Path(name).parts) & skipped and name not in own_files]
 
 
-def identity(root):
-    """Hash product files separately from audit artifacts; never expose contents."""
+def identity(root, project_root=True):
+    """Hash product files separately from audit artifacts; never expose contents. project_root is False
+    for a nested repository, which is hashed as part of the product around it."""
     root = Path(root).resolve()
     def git(*args):
         return subprocess.run(['git', '-C', str(root), *args], capture_output=True)
     h = hashlib.sha256()
-    for name in product_files(root):
+    for name in product_files(root, project_root):
         path = root / name
         if path.is_dir() and not path.is_symlink():
             value = directory_value(path, name, git)
@@ -181,7 +189,77 @@ def flow_digest(flow):
     pinned = {k: flow.get(k) for k in fields}
     if flow.get('probes'):  # only when declared, so receipts of flows without probes stay valid
         pinned['probes'] = flow['probes']
+    if flow.get(TRACE_RULES):  # the same: only when declared
+        pinned[TRACE_RULES] = flow[TRACE_RULES]
     return hashlib.sha256(json.dumps(pinned, sort_keys=True).encode()).hexdigest()
+
+
+# A flow's `trace_rules: {rules: FILE, file: NAME}`: ct.py run checks the ct-trace rules in FILE against
+# the trace the test writes as CT_EVIDENCE_DIR/NAME. (`trace` is taken: it is a traced flow's note.)
+TRACE_RULES = 'trace_rules'
+
+
+def trace_rules_problem(flow):
+    """Why a flow's trace_rules is malformed, or None (also None when it declares none)."""
+    spec = flow.get(TRACE_RULES)
+    if spec is None:
+        return None
+    name = spec.get('file') if isinstance(spec, dict) else None
+    if not isinstance(spec, dict) or set(spec) - {'rules', 'file'} or not isinstance(spec.get('rules'), str) \
+            or not spec['rules'].strip() or not isinstance(name, str) or not name.strip() \
+            or '/' in name or '\\' in name or name in ('.', '..'):
+        return (f"flow {flow.get('id')}: trace_rules must be {{rules: <ct-trace rules file in the project>, "
+                "file: <name of the trace file the test writes in CT_EVIDENCE_DIR>}")
+    return None
+
+
+def run_trace_rules(root, spec, evidence_dir, rules_sha256):
+    """Check a flow's trace rules against the trace its test wrote. Returns (assertions, trace_checks).
+
+    The assertions carry source "runner". A missing or invalid trace or rules file, or a rules file
+    that changed while the test ran (rules_sha256 is its hash from before), is one failed assertion."""
+    import importlib.util
+    spec_ = importlib.util.spec_from_file_location('ct_trace', Path(__file__).resolve().parent / 'ct-trace.py')
+    tool = importlib.util.module_from_spec(spec_)
+    spec_.loader.exec_module(tool)
+    expected = (f"[trace rules {spec['rules']}] the test writes the trace {spec['file']} to CT_EVIDENCE_DIR "
+                'and every rule is checked')
+    try:
+        rules_path = local_file(root, spec['rules'])
+        if digest(rules_path) != rules_sha256:
+            raise tool.InputError('the rules file changed while the test ran')
+        results = tool.evaluate(tool.load_rules(str(rules_path)), tool.load_trace(str(Path(evidence_dir) / spec['file'])))
+    except (tool.InputError, ValueError, OSError) as exc:
+        results = [{'expected': expected, 'observed': f'{exc}; no trace rule was checked', 'passed': False}]
+    assertions = [{**r, 'source': 'runner'} for r in results]
+    return assertions, {'checked_by': 'runner', 'rules': spec['rules'], 'rules_sha256': rules_sha256,
+                        'file': spec['file'], 'rules_checked': sum(1 for r in results if 'rule' in r),
+                        'passed': all(a['passed'] for a in assertions)}
+
+
+def trace_rules_outcome(root, flow, receipt):
+    """Why a passing flow's declared trace rules do not back its pass, or None when they do (or none are declared)."""
+    spec = flow.get(TRACE_RULES)
+    if not spec:
+        return None
+    if trace_rules_problem(flow):
+        return trace_rules_problem(flow)
+    if not isinstance(receipt, dict):
+        return 'its receipt cannot be read'
+    if receipt.get('evidence_source', EXECUTED) != EXECUTED:
+        return 'agent-reported pass: the runner did not check its trace rules'
+    checks = receipt.get('trace_checks')
+    if not isinstance(checks, dict) or checks.get('checked_by') != 'runner' or checks.get('passed') is not True:
+        return 'the receipt has no passing runner trace-rule results'
+    if (checks.get('rules'), checks.get('file')) != (spec['rules'], spec['file']):
+        return 'trace_rules changed since the run'
+    try:
+        current = digest(local_file(root, spec['rules']))
+    except (OSError, ValueError) as exc:
+        return f'the rules file cannot be read: {exc}'
+    if current != checks.get('rules_sha256'):
+        return 'the rules file changed since the run'
+    return None
 
 
 def read_registry(root):
@@ -192,8 +270,44 @@ def read_registry(root):
     return data
 
 
+# What a target's `data:` may say: the test may write test data there, or must not write at all.
+DATA_RULES = ('writable-test', 'read-only')
+LOOPBACK_HOSTS = ('localhost', '127.0.0.1', '::1')  # the same list as ct-env.py
+
+
+def target_url(registry, target):
+    """(declared, expanded) base URL of a target: its `url`, else `run.base_url` for the target named local.
+
+    declared is the value as written (None when there is none); expanded replaces $NAME and ${NAME} from the
+    environment, and is None when a variable it names is not set or the result is empty."""
+    declared = target.get('url') if isinstance(target, dict) else None
+    if not declared and isinstance(target, dict) and target.get('name') == 'local':
+        declared = (registry.get('run') or {}).get('base_url')
+    if not isinstance(declared, str) or not declared:
+        return None, None
+    expanded = os.path.expandvars(declared).strip()
+    # A variable that is set but empty (a missing CI secret) is as good as unset: there is no URL to run against.
+    return declared, (None if not expanded or re.search(r'\$\{?[A-Za-z_]', expanded) else expanded)
+
+
+def web_url_host(url):
+    """(is a web URL, lower-case host or None) of a base URL as a client would read it: the scheme is
+    case-insensitive, surrounding space is ignored, and a scheme-less //host is a web URL too."""
+    from urllib.parse import urlparse
+    text = url.strip() if isinstance(url, str) else ''
+    if text.startswith('//'):
+        text = 'http:' + text
+    try:
+        parsed = urlparse(text)
+        host = parsed.hostname
+    except ValueError:
+        return text.lower().startswith(('http:', 'https:')), None
+    return parsed.scheme.lower() in ('http', 'https'), host
+
+
 def run_guard(root, registry, flow_id, target_name, run_id):
-    """Checks shared by every receipt writer. Returns (flow, product identity)."""
+    """Checks shared by every receipt writer (ct.py run and record, and anything that imports ct_record).
+    Returns (flow, product identity). The rules read the target's properties, not only its name."""
     flow = next((f for f in registry['flows'] if f.get('id') == flow_id), None)
     if flow is None:
         raise ValueError('supply a registered flow')
@@ -201,8 +315,27 @@ def run_guard(root, registry, flow_id, target_name, run_id):
     target = next((t for t in registry.get('targets', []) if t.get('name') == target_name), None)
     if not target or not target.get('confirmed_by') or not target.get('data'):
         raise ValueError('target needs confirmed_by and data rules in flows.yaml')
+    if target['data'] not in DATA_RULES:
+        raise ValueError(f'target {target_name} has data: {target["data"]!r}; it must be one of {", ".join(DATA_RULES)}')
+    declared = flow.get('target')
+    if declared is not None and declared != target_name:
+        raise ValueError(f'flow {flow_id} is declared for target {declared!r}, not {target_name}; no receipt was written')
     if target_name == 'production' and (target['data'] != 'read-only' or flow.get('read_only') is not True):
         raise ValueError('production requires a read-only target and explicitly read_only flow')
+    if target['data'] == 'read-only' and flow.get('read_only') is not True:
+        raise ValueError(f'target {target_name} has data: read-only, so flow {flow_id} must declare read_only: true '
+                         '(a flow that writes must run on a target with data: writable-test)')
+    if target_name == 'local':
+        declared_url, url = target_url(registry, target)
+        if declared_url and url is None:
+            raise ValueError(f'target local has url {declared_url!r}, but a variable it names is not set or is empty; '
+                             'set it, so the URL can be checked to be on this machine')
+        is_web, host = web_url_host(url)
+        if url and is_web:
+            if host not in LOOPBACK_HOSTS:
+                raise ValueError(f'target local has base URL host {host or url}, which is not this machine '
+                                 f'({", ".join(LOOPBACK_HOSTS)}); local means this machine: give it a loopback URL, '
+                                 'or declare that host as a staging target')
     if flow.get('variant') in ('abuse', 'not_allowed') and target_name != 'local':
         raise ValueError('security/attack checks run locally only')
     source = identity(root)
@@ -210,6 +343,170 @@ def run_guard(root, registry, flow_id, target_name, run_id):
     if metadata.get('run_id') != run_id or metadata.get('product_sha256') != source['product_sha256']:
         raise ValueError('run identity is stale; start a new run after product changes')
     return flow, source
+
+
+QUICK_CHECK_SCRIPTS = ('ct.py', 'ct_quick.py')
+
+
+# Binding a recorded command to a flow's test file is conservative: when the gate cannot tell from the
+# command alone that the test file is what ran, the command is not bound. No shell is parsed: `sh -c`,
+# `cd`, comments, `&&` and redirections are never bound (ct.py run --suite-command states such a command).
+PYTHON_NAME = re.compile(r'(python|pypy)(\d+(\.\d+)*)?(\.exe)?')
+# Programs that run the script given as their first argument.
+SCRIPT_RUNNERS = {'node', 'deno', 'bash', 'sh', 'zsh', 'ts-node', 'tsx', 'bun', 'ruby', 'perl'}
+# Test runners that run the test files given anywhere among their positional arguments.
+TEST_RUNNERS = {'pytest', 'py.test', 'jest', 'vitest', 'mocha', 'ava', 'tap'}
+# Wrappers that run the rest of the command unchanged (only without options of their own).
+WRAPPERS = (('npx',), ('pnpm', 'exec'), ('yarn',), ('uv', 'run'), ('poetry', 'run'), ('pipenv', 'run'), ('bunx',))
+# Options that keep a named file from running or only list tests: such a command is never bound.
+UNBINDING_OPTIONS = {'--ignore', '--ignore-glob', '--deselect', '--exclude', '--collect-only', '--co', '--list',
+                     '--listTests', '--testPathIgnorePatterns', '--help', '-h', '--version', '--dry-run', '--setup-only',
+                     '--setup-plan', '--fixtures', '--markers', '--grep-invert', '--rootdir', '-c', '--config',
+                     '--confcutdir', '--pyargs'}
+# Options whose value is the next word, so that word is not a file to run.
+VALUE_OPTIONS = {'--junitxml', '--junit-xml', '--basetemp', '-p', '-o', '--log-file', '--output', '--reporter',
+                 '-k', '-m', '--grep', '-g', '--project', '-r', '--require', '--import', '--loader',
+                 '--reporter-options', '--timeout', '-W', '-X', '--workers', '-j', '-n'}
+QUICK_CHECK_OPTIONS = ('--config', '--mode', '--image', '--output', '--compare', '--flow')
+
+
+def command_runs_test_file(root, command, test_file):
+    """Whether a recorded command runs the flow's test file, so its result is evidence for that file.
+
+    Bound forms, run from the project root without a shell (a leading `env NAME=VALUE`, and npx, uv run,
+    poetry run and similar wrappers without options of their own, are allowed): the test file itself as
+    the program; a Python interpreter or a script runner (node, bash, ...) whose script is the test file;
+    `python -m pytest` / `-m unittest` or a test runner (pytest, jest, vitest, mocha, `playwright test`,
+    `node --test`, `deno test`) with the test file as a positional argument (a `::node` or `:line` suffix
+    is allowed) and no option that ignores, deselects or only lists tests, or moves the root; and the
+    installed browser quick check (`ct.py check`) whose configuration (`--config`, default
+    clickthrough.json) is the test file. Anything else, a shell (`sh -c`) included, is not bound:
+    naming the file is not running it."""
+    if not isinstance(command, list) or not command or not all(isinstance(a, str) for a in command) \
+            or not isinstance(test_file, str) or not test_file:
+        return False
+    root = Path(root).resolve()
+
+    def same(value, suffix=True):
+        if suffix:
+            value = value.split('::', 1)[0]
+            head, colon, tail = value.rpartition(':')
+            if colon and tail.isdigit():
+                value = head
+        if not value or value.startswith('-'):
+            return False
+        try:
+            return (root / value).resolve() == (root / test_file).resolve()
+        except (OSError, RuntimeError, ValueError):
+            return False
+
+    words = list(command)
+    if Path(words[0]).name == 'env':
+        words = words[1:]
+        while words and (words[0].startswith('-') or '=' in words[0]):
+            if words[0].startswith('-'):
+                return False  # env options (-C DIR, -S ...) change what runs
+            words = words[1:]
+    unwrapped = True
+    while unwrapped and words:
+        unwrapped = False
+        for wrapper in WRAPPERS:
+            if [Path(words[0]).name, *words[1:len(wrapper)]] == list(wrapper):
+                words = words[len(wrapper):]
+                if words and words[0].startswith('-'):
+                    return False  # wrapper options (--with, --directory, ...) are not judged
+                unwrapped = True
+                break
+    if not words:
+        return False
+    program, rest = Path(words[0]).name, words[1:]
+
+    def runner_binds(args):
+        found, skip = [], False
+        for arg in args:
+            if skip:
+                skip = False
+            elif arg == '--':
+                continue
+            elif arg.startswith('-'):
+                name = arg.split('=', 1)[0]
+                if name in UNBINDING_OPTIONS:
+                    return False
+                skip = name in VALUE_OPTIONS and '=' not in arg
+            else:
+                found.append(arg)
+        return any(same(a) for a in found)
+
+    def first_script(args, value_options=()):
+        index = 0
+        while index < len(args) and args[index].startswith('-'):
+            if args[index] in ('-c', '-e', '--eval', '-p', '--print', '-m') or args[index].startswith(('-c', '-e')):
+                return None
+            index += 2 if args[index] in value_options else 1
+        return args[index] if index < len(args) else None
+
+    if same(words[0], suffix=False):
+        return True  # the test file itself is the program
+    if PYTHON_NAME.fullmatch(program):
+        for index, arg in enumerate(rest):
+            if arg == '-m':
+                module = rest[index + 1] if index + 1 < len(rest) else None
+                return module in ('pytest', 'unittest') and \
+                    all(a.startswith('-') and a not in ('-c', '-W', '-X') for a in rest[:index]) and runner_binds(rest[index + 2:])
+            if not arg.startswith('-'):
+                break
+        script = first_script(rest, ('-W', '-X'))
+        if script is None:
+            return False
+        if Path(script).name in QUICK_CHECK_SCRIPTS:
+            return quick_check_binds(root, script, rest[rest.index(script) + 1:], same)
+        return same(script, suffix=False)
+    if program in TEST_RUNNERS:
+        return runner_binds(rest)
+    if program == 'playwright' and rest[:1] == ['test']:
+        return runner_binds(rest[1:])
+    if program == 'node' and '--test' in rest:
+        return runner_binds([a for a in rest if a != '--test'])
+    if program == 'deno':
+        if rest[:1] == ['test']:
+            return runner_binds(rest[1:])
+        if rest[:1] != ['run']:
+            return False
+        rest = rest[1:]
+    if program in SCRIPT_RUNNERS:
+        script = first_script(rest, ('-r', '--require', '--import', '--loader'))
+        return script is not None and same(script, suffix=False)
+    if program in QUICK_CHECK_SCRIPTS:
+        return quick_check_binds(root, words[0], rest, same)
+    return False
+
+
+def quick_check_binds(root, script, args, same):
+    """The installed browser quick check (`ct.py check` or `ct_quick.py check`) runs its configuration.
+    Only its own options are allowed, spelled out: `--project` or an abbreviation changes what runs."""
+    try:
+        place = (root / script).resolve()
+    except (OSError, RuntimeError, ValueError):
+        return False
+    here = Path(__file__).resolve().parent
+    installed = {here / name for name in QUICK_CHECK_SCRIPTS} | {(root / '.clickthrough/bin' / name).resolve()
+                                                                 for name in QUICK_CHECK_SCRIPTS}
+    if place not in installed or args[:1] != ['check']:
+        return False
+    config, index, args = 'clickthrough.json', 0, args[1:]
+    while index < len(args):
+        name, eq, value = args[index].partition('=')
+        if name not in QUICK_CHECK_OPTIONS:
+            return False
+        if not eq:
+            if index + 1 >= len(args):
+                return False
+            index += 1
+            value = args[index]
+        if name == '--config':
+            config = value
+        index += 1
+    return same(config, suffix=False)
 
 
 def assertion_problem(assertions):
@@ -257,8 +554,12 @@ def not_checked_reasons(receipt):
     """For a failing receipt in which nothing was observed to fail: what each unchecked assertion
     recorded. That is the case when every assertion that did not pass carries outcome "not_checked"
     (a step that could not run). Returns None for any other receipt, so one observed failure keeps
-    the receipt a failure."""
+    the receipt a failure. An agent-reported walk never qualifies: its assertions are the agent's word,
+    and only the quick check's own report of a step that could not run (kept by ct.py run) says nothing
+    was observed."""
     assertions = receipt.get('assertions') if isinstance(receipt, dict) else None
+    if not isinstance(receipt, dict) or receipt.get('evidence_source', EXECUTED) != EXECUTED:
+        return None
     if not isinstance(assertions, list) or any(not isinstance(a, dict) for a in assertions):
         return None
     failed = [a for a in assertions if a.get('passed') is not True]
@@ -304,6 +605,70 @@ def capture_problem(root, run_id, relative):
     return None if ok else f'{relative}: content is not a {suffix[1:]} file'
 
 
+# Marks an agent-reported receipt whose walk names the flow step each observation step covers and a
+# capture for each passing assertion (walk_binding_problems). Receipts without it predate the rule.
+WALK_BINDING = 1
+
+
+def walk_captures(steps, assertions):
+    """The capture paths a walk's steps and assertions name (strings only; others are reported as problems)."""
+    named = [x.get('capture') for x in list(steps or []) + list(assertions or []) if isinstance(x, dict)]
+    return {c for c in named if isinstance(c, str) and c.strip()}
+
+
+def walk_binding_problems(root, flow, run_id, steps, assertions, artifact_paths):
+    """Why an agent-reported pass does not show, step by step, what it claims; [] when it does.
+
+    Every step of the flow needs an observation step naming it with `flow_step` (1-based); every
+    passing assertion names a `capture` that counts as one for this run, is among the receipt's
+    artifacts and is a different file (by content) from the capture of every other passing assertion.
+    This makes a walk reviewable against its pictures. It does not make it true."""
+    problems = []
+    declared = flow.get('steps') if isinstance(flow.get('steps'), list) else []
+    named = set()
+    for at, step in enumerate(steps or [], 1):
+        if not isinstance(step, dict):
+            continue
+        index = step.get('flow_step')
+        if index is not None:
+            if isinstance(index, bool) or not isinstance(index, int) or not 1 <= index <= len(declared):
+                problems.append(f'observation step {at}: flow_step must be a step number of the flow, 1 to {len(declared)}')
+            else:
+                named.add(index)
+        if 'capture' in step:
+            capture = step['capture']
+            problem = capture_problem(root, run_id, capture) if isinstance(capture, str) and capture.strip() \
+                else 'capture must name a file'
+            if problem:
+                problems.append(f'observation step {at}: {problem}')
+    missing = [str(i) for i in range(1, len(declared) + 1) if i not in named]
+    if missing:
+        problems.append(f"no observation step names flow step {', '.join(missing)} of {flow.get('id')} (flow_step); "
+                        'a walk covers every step of the flow')
+    seen = {}
+    for at, assertion in enumerate(assertions or [], 1):
+        if not isinstance(assertion, dict) or assertion.get('passed') is not True:
+            continue
+        capture = assertion.get('capture')
+        if not isinstance(capture, str) or not capture.strip():
+            problems.append(f"passing assertion {at} ({str(assertion.get('expected'))[:80]!r}) names no capture; "
+                            'each passing assertion names the screenshot or video that shows it')
+            continue
+        problem = capture_problem(root, run_id, capture)
+        if problem:
+            problems.append(f'assertion {at}: {problem}')
+            continue
+        if capture not in artifact_paths:
+            problems.append(f'assertion {at}: capture {capture} is not among the artifacts of the result')
+        content = digest(local_file(root, capture))
+        if content in seen:
+            problems.append(f'assertions {seen[content]} and {at} rest on the same capture ({capture}); '
+                            'each passing assertion needs its own')
+        else:
+            seen[content] = at
+    return problems
+
+
 def hash_artifacts(root, paths):
     return [{'path': p, 'sha256': digest(local_file(root, p))} for p in sorted(paths)]
 
@@ -339,13 +704,13 @@ def registry_lock(root):
 
 @contextlib.contextmanager
 def interrupts_held(drop=False):
-    """Hold Ctrl-C and SIGTERM until the block ends, so it cannot stop halfway.
+    """Hold Ctrl-C, SIGTERM and a hang-up (SIGHUP) until the block ends, so it cannot stop halfway.
 
     A signal that arrived meanwhile is delivered when the block ends; with
     drop=True it is discarded instead (use it once the result is committed and
     only reporting it is left, so a late stop cannot hide a recorded result)."""
     import signal
-    held = (signal.SIGINT, signal.SIGTERM)
+    held = held_signals()
     previous = signal.pthread_sigmask(signal.SIG_BLOCK, held)
     try:
         yield
@@ -358,10 +723,16 @@ def interrupts_held(drop=False):
             signal.signal(number, signal.SIG_DFL if handler is None else handler)
 
 
+def held_signals():
+    """The stop signals the runner treats alike: Ctrl-C, SIGTERM and, where it exists, SIGHUP (a closed terminal)."""
+    import signal
+    return tuple(getattr(signal, name) for name in ('SIGINT', 'SIGTERM', 'SIGHUP') if hasattr(signal, name))
+
+
 def unblock_interrupts():
     """For preexec_fn: a child started inside interrupts_held() must not inherit the held mask."""
     import signal
-    signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGINT, signal.SIGTERM})
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, set(held_signals()))
 
 
 class UnsafeEdit(ValueError):
@@ -554,7 +925,9 @@ def _reads_as_executed_failure(receipt):
 def executed_failures(root):
     """Executed failing receipts on record, for the readiness gate and ct.py record: live receipts plus the
     ct-history ledger, so a failure removed by ct-prune.py still counts. Each is
-    {key, flow_id, product_sha256, test_sha256s, problems}; problems is [] for a receipt that validates.
+    {key, flow_id, product_sha256, test_sha256s, problems, ledger_not_checked}; problems is [] for a receipt that
+    validates. ledger_not_checked is None when the ledger has no record of the receipt or its record predates
+    the field, else whether the ledger recorded it as a run whose steps could not run.
     test_sha256s lists every test hash on record for it (the receipt's and the ledger's), with None when
     one is unknown, so a caller matching on the test can treat an unknown hash as a match. The flow definition
     is not compared: no approval pins it, so editing it must not free a pass.
@@ -575,11 +948,14 @@ def executed_failures(root):
         raise ValueError(str(exc))
     found = {}
 
-    def add(key, flow_id, product_sha256, test_sha256, problems=()):
+    def add(key, flow_id, product_sha256, test_sha256, problems=(), ledger_not_checked=None):
         if not isinstance(flow_id, str) or not isinstance(product_sha256, str):
             return
         entry = found.setdefault((key, flow_id, product_sha256), {
-            'key': key, 'flow_id': flow_id, 'product_sha256': product_sha256, 'test_sha256s': [], 'problems': []})
+            'key': key, 'flow_id': flow_id, 'product_sha256': product_sha256, 'test_sha256s': [], 'problems': [],
+            'ledger_not_checked': None})
+        if ledger_not_checked is not None:
+            entry['ledger_not_checked'] = ledger_not_checked
         test_sha256 = test_sha256 if isinstance(test_sha256, str) and test_sha256 else None
         if test_sha256 not in entry['test_sha256s']:
             entry['test_sha256s'].append(test_sha256)
@@ -602,7 +978,9 @@ def executed_failures(root):
         problems = list(problems_by_key.get(key, []))
         if key in live and not history.same_facts(live[key], fact):
             problems.append('the receipt on disk no longer matches its ct-history ledger record')
-        add(key, fact['flow_id'], fact['product_sha256'], fact.get('test_sha256'), problems)
+        # A record written before the ledger kept not_checked has None: the live receipt decides then.
+        add(key, fact['flow_id'], fact['product_sha256'], fact.get('test_sha256'), problems,
+            ledger_not_checked=fact.get('not_checked') if isinstance(fact.get('not_checked'), bool) else None)
     return [found[k] for k in sorted(found)]
 
 
@@ -646,6 +1024,8 @@ def evidence_errors(root, flow, current, registry=None, support=None):
             errors.append(f'{fid}: result does not belong to recorded run')
         if not isinstance(receipt.get('environment'), dict) or not receipt['environment'].get('target'):
             errors.append(f'{fid}: result needs environment.target')
+        elif receipt['environment']['target'] not in RUN_TARGETS:
+            errors.append(f"{fid}: result environment.target must be one of {', '.join(RUN_TARGETS)}")
         elif registry is not None and (receipt['environment'].get('stubs') or []) != ((registry.get('run') or {}).get('stubs') or []):
             # The stubs decide what the product talked to, so a result recorded under other stubs is stale.
             errors.append(f'{fid}: stubs changed since execution')
@@ -654,9 +1034,12 @@ def evidence_errors(root, flow, current, registry=None, support=None):
                 errors.append(f'{fid}: result needs command and recorded_at')
             if receipt.get('test_sha256') != digest(local_file(root, flow.get('test_file'))):
                 errors.append(f'{fid}: test changed since execution')
-            # A receipt written before the runner recorded this field cannot be compared: ct-check.py
-            # reports those. One that records it must match the helpers as they are now.
-            if support is not None and receipt.get('test_support_sha256') not in (None, support):
+            # ct.py run records the helpers next to the tests; a receipt without them cannot show
+            # that a changed helper did not change the result, so it does not count.
+            if not receipt.get('test_support_sha256'):
+                errors.append(f'{fid}: result does not record the test helpers it ran with (test_support_sha256); '
+                              'rerun the flow with ct.py run')
+            elif support is not None and receipt['test_support_sha256'] != support:
                 errors.append(f'{fid}: test helpers changed since execution')
         else:
             if 'command' in receipt or 'exit_code' in receipt:
@@ -684,6 +1067,11 @@ def evidence_errors(root, flow, current, registry=None, support=None):
         if not executed and flow['status'] == 'pass' and all(capture_problem(root, receipt.get('run_id'), p) for p in paths):
             errors.append(f'{fid}: agent-reported pass needs a captured image or video of the product, saved under '
                           f".clickthrough/runs/{receipt.get('run_id')}/")
+        if not executed and 'walk_binding' in receipt and receipt['walk_binding'] != WALK_BINDING:
+            errors.append(f"{fid}: unknown walk_binding {receipt['walk_binding']!r}")
+        elif not executed and flow['status'] == 'pass' and receipt.get('walk_binding') == WALK_BINDING:
+            errors.extend(f'{fid}: walk not bound: {p}' for p in
+                          walk_binding_problems(root, flow, receipt.get('run_id'), receipt.get('steps'), assertions, paths))
         if not set(last.get('evidence') or []).issubset(paths):
             errors.append(f'{fid}: evidence is not bound to result')
     except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:

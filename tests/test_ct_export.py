@@ -150,6 +150,51 @@ class BrowserRunExportTest(unittest.TestCase):
             self.assertNotIn('hunter2-secret', text)
             self.assertIn(f'{len(steps)}. ', text)
 
+    def test_an_absolute_path_outside_the_project_and_home_is_not_shared(self):
+        # A quick check run with --output in a temporary folder names that folder in its errors.
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as other:
+            data = summary(tmp)
+            data['flows'][0]['error'] = (f'h1 not found; see {other}/F001/trace.png, {Path(other).resolve()}/F001/log.txt '
+                                         'and /usr/local/share/ci-runner/run.log, /work/out/F001/x.png at http://127.0.0.1:4318/login')
+            folder = self.project(tmp, data)
+            out = export(tmp, '--from-browser-run', folder, '--out', 'a.md')
+            self.assertEqual(out.returncode, 0, out.stderr)
+            text = (Path(tmp) / 'a.md').read_text()
+            for private in (other, str(Path(other).resolve()), '/usr/local/share', 'ci-runner', '/work/out'):
+                self.assertNotIn(private, text)
+            for kept in ('h1 not found', 'Open /login', 'http://127.0.0.1:4318/login', '<local path>'):
+                self.assertIn(kept, text)
+
+    def test_paths_after_a_colon_in_a_file_url_or_with_spaces_are_not_shared(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data = summary(tmp)
+            data['flows'][0]['error'] = ('page.goto: net::ERR_FILE_NOT_FOUND at file:///opt/acme-internal/site/index.html; '
+                                         'log written to:/srv/ci-agent-7/build/log.txt; trace in /Volumes/Jane Doe Backup/proj/'
+                                         'run.log; retry at http://127.0.0.1:4318/login')
+            folder = self.project(tmp, data)
+            out = export(tmp, '--from-browser-run', folder, '--out', 'a.md')
+            self.assertEqual(out.returncode, 0, out.stderr)
+            text = (Path(tmp) / 'a.md').read_text()
+            for private in ('acme-internal', 'ci-agent-7', '/srv', 'Jane', 'Doe', 'Backup', 'run.log'):
+                self.assertNotIn(private, text)
+            for kept in ('net::ERR_FILE_NOT_FOUND', 'log written to:', 'http://127.0.0.1:4318/login'):
+                self.assertIn(kept, text)
+
+    def test_the_routes_a_journey_opened_are_kept(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data = summary(tmp)
+            data['flows'] = [{'id': 'F001', 'title': 't', 'status': 'pass',
+                              'steps': [{'action': 'goto', 'path': '/home/dashboard'},
+                                        {'action': 'goto', 'path': '/users/42/orders'},
+                                        {'action': 'goto', 'path': '/private/messages/1'}]}]
+            folder = self.project(tmp, data)
+            out = export(tmp, '--from-browser-run', folder, '--out', 'a.md')
+            self.assertEqual(out.returncode, 0, out.stderr)
+            text = (Path(tmp) / 'a.md').read_text()
+            for kept in ('/home/dashboard', '/users/42/orders', '/private/messages/1'):
+                self.assertIn(kept, text)
+            self.assertNotIn('<local path>', text)
+
     def test_plain_json_export_is_unchanged(self):
         with tempfile.TemporaryDirectory() as tmp:
             original = {'password': 'fake-password', 'note': 'kept', 'list': [{'api_key': 'fake-key'}]}

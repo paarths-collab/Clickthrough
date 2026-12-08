@@ -20,7 +20,8 @@ and log a tool gap.
 """
 import argparse
 import builtins
-from ct_core import (AGENT_REPORTED, BROWSER_CLOCK_ONLY, CATEGORIES, EXECUTED, digest, identity, evidence_errors,
+from ct_core import (AGENT_REPORTED, BROWSER_CLOCK_ONLY, CAPTURE_TYPES, CATEGORIES, TRACE_RULES, trace_rules_outcome,
+                     trace_rules_problem, EXECUTED, command_runs_test_file, digest, redact, identity, evidence_errors,
                      executed_failures, item_pattern, load_review, local_file, match_pattern, not_checked_reasons,
                      observation, product_files, read_receipt, receipt_source, support_digest, surface_patterns)
 import hashlib
@@ -201,15 +202,20 @@ def review_runs(root, flows=None):
     return runs, problems
 
 
-def read_reviews(root, run_ids, product_sha256, registry_sha256):
+def read_reviews(root, run_ids, product_sha256, registry_sha256, walked=None):
     """Fresh-session review records (ct-review.py) for these runs, as the gate sees them.
 
     Returns (block, problems). problems are records that are unreadable, malformed or
     edited since ct-review sealed them; their findings are not used. An evidence review
-    is current when its packet was built from this product fingerprint and this flows.yaml."""
+    is current when its packet was built from this product fingerprint and this flows.yaml,
+    and, if it records no findings, it lists in `examined` every capture of the agent-reported
+    passes in `walked` ({flow id: capture sha256s}). An agent-reported pass is seen by a current
+    review whose packet held a copy of each of its captures; the others are unseen."""
+    walked = walked or {}
     block = {"status": "none", "current_evidence_reviews": [], "records": [], "open_blocking": [],
-             "open_other": [], "accepted": [], "invalid": [], "runs": run_ids, "limit": REVIEW_LIMIT}
-    problems = []
+             "open_other": [], "accepted": [], "invalid": [], "runs": run_ids, "limit": REVIEW_LIMIT,
+             "agent_reported_seen": [], "agent_reported_unseen": []}
+    problems, seen = [], set()
     for run_id in run_ids:
         folder = os.path.join(root, ".clickthrough", "runs", run_id, "reviews")
         try:
@@ -232,11 +238,35 @@ def read_reviews(root, run_ids, product_sha256, registry_sha256):
             registry_current = packet.get("registry_sha256") == registry_sha256
             current = record.get("kind") == "evidence" and product_current and registry_current
             rid = record["review_id"]
+            not_current = None
+            if current:
+                shown, examined = {}, {}
+                for key, into in (("agent_reported_passes", shown), ("examined", examined)):
+                    for entry in record.get(key) if isinstance(record.get(key), list) else []:
+                        # Entries of any other shape count for nothing (a sealed record is not proof of shape).
+                        if isinstance(entry, dict) and isinstance(entry.get("flow"), str) \
+                                and (key == "examined" or entry.get("copied") is True) \
+                                and isinstance(entry.get("captures"), list):
+                            into.setdefault(entry["flow"], set()).update(
+                                c for c in entry["captures"] if isinstance(c, str))
+                shown_flows = {fid for fid, hashes in walked.items() if hashes and hashes <= shown.get(fid, set())}
+                # Whatever it found, a review says which captures it opened of the walks its packet showed;
+                # one with no findings must list every walk. Otherwise it does not count as current.
+                required = set(walked) if not record["findings"] else shown_flows
+                missed = sorted(fid for fid in required if not walked[fid] <= examined.get(fid, set()))
+                if missed:
+                    current = False
+                    not_current = (("records no findings and " if not record["findings"] else "")
+                                   + "does not list in `examined` the captures it opened of the agent-reported passes "
+                                   + ", ".join(missed[:10]))
+                else:
+                    seen.update(shown_flows)
             block["records"].append({
                 "review_id": rid, "run_id": run_id, "kind": record.get("kind"),
                 "reviewer": {k: reviewer.get(k) for k in ("harness", "model", "fresh_session")},
                 "self_reported": True, "product_current": product_current, "registry_current": registry_current,
                 "current_evidence_review": current,
+                **({"not_current": not_current} if not_current else {}),
                 "findings": dict(Counter(f["state"] for f in record["findings"]))})
             if current:
                 block["current_evidence_reviews"].append(rid)
@@ -252,6 +282,10 @@ def read_reviews(root, run_ids, product_sha256, registry_sha256):
                                               "at": last.get("at")})
     if block["current_evidence_reviews"]:
         block["status"] = "current"
+        block["agent_reported_seen"] = sorted(seen)
+        block["agent_reported_unseen"] = sorted(set(walked) - seen)
+    elif any(r.get("not_current") for r in block["records"]):
+        block["status"] = "unexamined"
     elif any(r["kind"] == "evidence" for r in block["records"]):
         block["status"] = "stale"
     return block, problems
@@ -653,10 +687,14 @@ def main():
                     err(f"{key}: {field} must be a string")
             if "steps" in value and not isinstance(value["steps"], list):
                 err(f"{key}: steps must be a list")
+            if key == "flows" and value.get("target") is not None and value["target"] not in (*RUN_TARGETS, "code"):
+                err(f"{key}: target must be one of code, {', '.join(RUN_TARGETS)}")
             if value.get("last_run") is not None:
                 last = value["last_run"]
                 if not isinstance(last, dict) or not isinstance(last.get("evidence", []), list) or any(not isinstance(x, str) for x in last.get("evidence", [])):
                     err(f"{key}: last_run must be an object with an evidence list")
+                elif last.get("target") is not None and last["target"] not in RUN_TARGETS:
+                    err(f"{key}: last_run.target must be one of {', '.join(RUN_TARGETS)}")
     if errors:
         builtins.print(json.dumps({"verdict": "CANNOT TELL", "errors": errors}) if args.json else "\n".join("ERROR " + e for e in errors))
         sys.exit(1)
@@ -830,30 +868,48 @@ def main():
     # ---- results ----------------------------------------------------------
     sources = {}  # flow id -> executed | agent_reported, for flows with a receipt
     unprobed = {}  # flow id -> why its declared probes do not back its pass
+    untraced = {}  # flow id -> why its declared trace_rules do not back its pass (runner-run, like probes)
     overridden = {}  # flow id -> executed failing receipts on this product behind its agent-reported pass
     not_checked = {}  # flow id -> what its unchecked steps recorded: status fail, but nothing was observed to fail
     clock_only = {}  # case or coverage check id -> the flow that observed it with the browser clock only
     targets = {}  # flow id -> environment.target of its receipt, for flows with a result
     stated_revisions = {}  # flow id -> environment.deployed_revision, as the caller of ct.py stated it; never verified
-    unbound = []  # flows whose executed receipt does not record the test helpers it ran with
+    unbound = []  # flows whose executed receipt does not record the test helpers it ran with (an error, from evidence_errors)
     flaky = []  # executed passes of a flow that also failed on the same product and test (docs/flaky.md)
+    command_unbound = {}  # flow id -> the command of its executed pass, which does not name the flow's test file
+    suite_commands = []  # executed passes run with --suite-command: the command names no test file, by declaration
+    walk_captures = {}  # sha256 of a capture -> agent-reported passes that list it (one picture, two walks: warned)
+    ledger_cache = []
+
+    def ledgered_failure(flow):
+        """The executed-failure record (live receipt plus ct-history ledger) of a flow's current receipt, or {}.
+        A receipt relabelled not checked after the ledger recorded an observed failure stays a failure."""
+        if not ledger_cache:
+            try:
+                ledger_cache.append({x["key"]: x for x in executed_failures(root)})
+            except ValueError:
+                ledger_cache.append({})  # reported where the history is compared with passes
+        return ledger_cache[0].get(str((flow.get("last_run") or {}).get("result"))) or {}
+
     if stage >= 3:
         current = identity(root)
         support = support_digest(root, data)
         for f in flows:
             fid, status = f.get("id"), f.get("status")
             receipt = read_receipt(root, f) if status in ("pass", "fail") else None
-            if status == "fail" and not_checked_reasons(receipt) is not None:
+            if status == "fail" and not_checked_reasons(receipt) is not None \
+                    and ledgered_failure(f).get("ledger_not_checked") is not False:
                 # A step that could not run is not an observed failure (docs/quickstart.md): the flow is
                 # reported as not checked, needs no bug, and can never count as a pass.
                 not_checked[fid] = not_checked_reasons(receipt)
                 warn(f"{fid}: not checked, not failed: {'; '.join(not_checked[fid][:3])}. Nothing about the product "
                      "was observed; rerun it once the step can run")
             environment = receipt.get("environment") if receipt else None
-            if isinstance(environment, dict) and isinstance(environment.get("target"), str) and environment["target"]:
+            if isinstance(environment, dict) and environment.get("target"):
                 # The receipt is bound to the fingerprint of this checkout, but only a local run is known to
-                # have exercised it: a deployed target answers with whatever build is deployed there.
-                ran_on = targets[fid] = environment["target"]
+                # have exercised it: a deployed target answers with whatever build is deployed there. Anything
+                # but the string "local" counts as deployed (evidence_errors rejects values that are no target).
+                ran_on = targets[fid] = environment["target"] if isinstance(environment["target"], str) else str(environment["target"])
                 if environment.get("deployed_revision"):
                     stated_revisions[fid] = str(environment["deployed_revision"])
                 if f.get("target") in RUN_TARGETS and f["target"] != ran_on:
@@ -866,7 +922,8 @@ def main():
                             if fid in stated_revisions else "")
                          + ": the gate does not check which build answered there")
             if status == "pass" and receipt:
-                flagged = [a for a in receipt.get("assertions") or [] if isinstance(a, dict)
+                listed = receipt.get("assertions")  # a malformed list is reported by evidence_errors
+                flagged = [a for a in (listed if isinstance(listed, list) else []) if isinstance(a, dict)
                            and a.get("passed") is True and a.get("flag") == BROWSER_CLOCK_ONLY]
                 if flagged:
                     warn(f"{fid}: {len(flagged)} passing observation(s) are flagged \"{BROWSER_CLOCK_ONLY}\": the server "
@@ -877,6 +934,32 @@ def main():
                 sources[fid] = receipt_source(root, f)
                 if sources[fid] == EXECUTED and (receipt or {}).get("test_support_sha256") is None:
                     unbound.append(fid)
+                if status == "pass" and sources[fid] == EXECUTED and receipt \
+                        and not command_runs_test_file(root, receipt.get("command"), receipt.get("test_file")):
+                    # Computed from the recorded command, so receipts written before the runner checked it
+                    # are judged the same way. Only ct.py run --suite-command records the exception.
+                    if receipt.get("suite_command") is True:
+                        suite_commands.append(fid)
+                    else:
+                        command_unbound[fid] = redact(receipt.get("command"))
+                        warn(f"{fid}: pass ran {command_unbound[fid]!r}, which does not name the flow's test file "
+                             f"{receipt.get('test_file')}; it does not show that test passed")
+            if status == "pass" and sources.get(fid) == AGENT_REPORTED and receipt:
+                if receipt.get("walk_binding") is None:
+                    warn(f"{fid}: walk not bound to the flow's steps: it was recorded before ct.py record asked for "
+                         "flow_step on each observation step and a capture on each passing assertion, so a reviewer "
+                         "cannot match what it observed to a picture; record the walk again (docs/native-evidence.md)")
+                for artifact in receipt.get("artifacts") if isinstance(receipt.get("artifacts"), list) else []:
+                    if isinstance(artifact, dict) and isinstance(artifact.get("sha256"), str) \
+                            and os.path.splitext(str(artifact.get("path")))[1].lower() in CAPTURE_TYPES:
+                        walk_captures.setdefault(artifact["sha256"], []).append(fid)
+            if trace_rules_problem(f):
+                err(trace_rules_problem(f))
+            elif status == "pass" and f.get(TRACE_RULES):
+                reason = trace_rules_outcome(root, f, receipt)
+                if reason:
+                    untraced[fid] = reason
+                    warn(f"{fid}: pass not verified by its runner-checked trace rules: {reason}")
             if status == "pass" and isinstance(f.get("probes"), list) and f["probes"]:
                 reason, notes = probe_outcome(root, f)
                 warnings.extend(notes)
@@ -905,15 +988,15 @@ def main():
                     err(f"{fid}: {status} needs a failure_class from {sorted(CLASSES)}")
                 if not f.get("finding"):
                     err(f"{fid}: {status} needs a one-line `finding`")
-        if unbound:
-            warn(f"{len(unbound)} executed result(s) do not record the test helpers they ran with (test_support_sha256), "
-                 "so a helper changed since then cannot be detected: " + ", ".join(str(x) for x in unbound[:10])
-                 + (" ..." if len(unbound) > 10 else "") + "; rerun them with a runner that records it")
         # An agent's walk must not paper over an executed failure: a pass recorded with ct.py record
         # does not count when a test of the same flow failed on this same product, even if that run
         # was since pruned (the ct-history ledger keeps it). Matched by flow id and product content,
         # not time and not the flow definition: no approval pins preconditions or steps, so editing
         # them must not free the pass.
+        for content, walked in walk_captures.items():
+            if len(set(walked)) > 1:
+                warn(f"the agent-reported passes of {', '.join(sorted(set(walked)))} rest on the same capture "
+                     f"(sha256 {content[:12]}): one picture cannot show two different walks")
         passing = [f for f in flows if f.get("status") == "pass" and sources.get(f.get("id")) in (EXECUTED, AGENT_REPORTED)]
         if passing:
             try:
@@ -939,7 +1022,8 @@ def main():
                     continue
                 # Same product and same test, two outcomes: flaky. A failing receipt that only says a step
                 # could not run observed nothing, so it is not one of the outcomes; one whose test hash is
-                # unknown is treated as the same test.
+                # unknown is treated as the same test. Once the ledger holds the failure, its record decides
+                # whether steps could not run, so editing the receipt afterwards does not remove it.
                 test_hash = (read_receipt(root, f) or {}).get("test_sha256")
                 failed_in = []
                 for x in matched:
@@ -949,7 +1033,14 @@ def main():
                         live = json.loads(local_file(root, x["key"]).read_text(encoding="utf-8"))
                     except (OSError, ValueError):
                         live = None
-                    if not x["problems"] and not_checked_reasons(live) is not None:
+                    # Not checked only when nothing on record says an observed failure: the ledger (once it
+                    # recorded the field) and the receipt still on disk must both say steps could not run.
+                    live_unchecked = live is None or (not x["problems"] and not_checked_reasons(live) is not None)
+                    if x["ledger_not_checked"] is not None:
+                        unchecked = x["ledger_not_checked"] and live_unchecked
+                    else:
+                        unchecked = live is not None and live_unchecked
+                    if unchecked:
                         continue
                     failed_in.append(x["key"])
                 if failed_in:
@@ -1037,7 +1128,9 @@ def main():
                     for f in kept:
                         if f.get("status") != "pass":
                             warn(f"bug {b.get('id')}: fixed, but its flow {f.get('id')} is {f.get('status')}, not pass")
-                if b.get("status") == "duplicate" and (b.get("duplicate_of") not in bug_ids or b.get("duplicate_of") == b.get("id")):
+                if b.get("status") == "duplicate" and (not isinstance(b.get("duplicate_of"), str)
+                                                       or b.get("duplicate_of") not in bug_ids
+                                                       or b.get("duplicate_of") == b.get("id")):
                     err(f"bug {b.get('id')}: duplicate needs a different registered duplicate_of")
                 elif b.get("status") == "duplicate":
                     # A duplicate leaves the verdict, so it must point at a bug that stays in it and is
@@ -1052,6 +1145,12 @@ def main():
                         err(f"bug {b.get('id')}: duplicate_of {other.get('id')} is itself marked duplicate; "
                             + ("the duplicates point at each other, so none of them is left open"
                                if loop else f"name the bug it duplicates ({end.get('id')})"))
+                    elif other.get("status") not in ("open", "wont_fix"):
+                        # A fixed bug has left the verdict already, so a duplicate of it would leave with no run
+                        # behind it. If it came back, reopen the bug (or mark this one open) instead.
+                        err(f"bug {b.get('id')}: duplicate_of {other.get('id')} is {other.get('status')}, so this bug "
+                            "would leave the verdict with nothing open; a duplicate must point at an open or wont_fix bug "
+                            f"(reopen {other.get('id')}, or keep {b.get('id')} open)")
                     elif (b.get("severity") in SEVERITIES and other.get("severity") in SEVERITIES
                           and SEVERITIES.index(b["severity"]) < SEVERITIES.index(other["severity"])):
                         err(f"bug {b.get('id')}: a {b['severity']} bug cannot be a duplicate of {other['severity']} bug "
@@ -1230,8 +1329,8 @@ def main():
                         err(f"{cid}: coverage pass refers to an unpassed flow")
                     elif status == "pass":
                         for fid in refs:
-                            receipt = json.loads(local_file(root, (by_id[fid].get("last_run") or {}).get("result")).read_text())
-                            seen = observation(receipt.get("assertions"), "check_ids", cid)
+                            # An unreadable receipt is reported by evidence_errors; here it observed nothing.
+                            seen = observation((read_receipt(root, by_id[fid]) or {}).get("assertions"), "check_ids", cid)
                             if seen == "clock":
                                 clock_only[cid] = fid
                             elif not seen:
@@ -1243,7 +1342,7 @@ def main():
         except (OSError, ValueError, KeyError, TypeError, AttributeError, yaml.YAMLError) as exc:
             err(f"invalid coverage.yaml: {exc}")
         p0_sids = {sid for f in flows if f.get("priority") == "P0" for sid in f.get("surfaces", [])}
-        p0_gids = {f["goal"] for f in flows if f.get("priority") == "P0"}
+        p0_gids = {f.get("goal") for f in flows if f.get("priority") == "P0" and isinstance(f.get("goal"), str)}
         for entity in surfaces + items("goals"):
             if entity["id"] not in p0_sids | p0_gids or entity.get("excluded"):
                 continue
@@ -1264,8 +1363,7 @@ def main():
                     if f["status"] != "pass":
                         matrix_open.append(case["id"])
                     else:
-                        receipt = json.loads(local_file(root, (f.get("last_run") or {}).get("result")).read_text())
-                        seen = observation(receipt.get("assertions"), "case_ids", case["id"])
+                        seen = observation((read_receipt(root, f) or {}).get("assertions"), "case_ids", case["id"])
                         if seen == "clock":
                             clock_only[case["id"]] = f["id"]
                         elif not seen:
@@ -1399,13 +1497,17 @@ def main():
     reviews = None
     if stage >= 3:
         run_ids, run_problems = review_runs(root, flows)
-        reviews, problems = read_reviews(root, run_ids, current["product_sha256"], digest(args.file))
+        walked = {fid: {h for h, fl in walk_captures.items() if fid in fl} for fl in walk_captures.values() for fid in fl}
+        reviews, problems = read_reviews(root, run_ids, current["product_sha256"], digest(args.file), walked)
         reviews["required"] = args.require_review
         reviews["records_visible"] = len(reviews["records"]) + len(reviews["invalid"])
         errors.extend(run_problems + problems)
         if reviews["status"] != "current":
             reviews["notice"] = (NO_CURRENT_REVIEW + ": " + (
                 "the evidence reviews on record were made for an older product or flows.yaml" if reviews["status"] == "stale"
+                else "the evidence review on record " + "; ".join(r["not_current"] for r in reviews["records"]
+                                                                   if r.get("not_current"))
+                if reviews["status"] == "unexamined"
                 else "no evidence review was recorded") + " (ct-review.py packet --kind evidence)")
             if not reviews["records_visible"]:
                 reviews["notice"] += ". " + REVIEWS_NOT_HERE
@@ -1413,6 +1515,10 @@ def main():
         else:
             reviews["notice"] = ("current evidence review on record: " + ", ".join(reviews["current_evidence_reviews"])
                                  + " (reviewer self-reported; see limit)")
+            if reviews["agent_reported_unseen"]:
+                warn("the current evidence review did not see the captures of the agent-reported passes "
+                     + ", ".join(reviews["agent_reported_unseen"][:10]) + ": its packet held no copy of them; "
+                     "build a new evidence packet and review it")
         for f in reviews["accepted"]:
             warn(f"review finding {f['finding']} ({f['severity']}) accepted by {f['accepted_by']}: {f['reason']}")
 
@@ -1506,6 +1612,10 @@ def main():
                 verdict = ("CANNOT TELL (runner probes did not run or did not pass: " + ", ".join(listing[:10])
                            + (" ..." if len(listing) > 10 else "") + "; a pass whose declared probes did not all "
                            "pass is not verified)")
+            elif untraced:
+                listing = sorted(str(k) for k in untraced)
+                verdict = ("CANNOT TELL (runner-checked trace rules did not run, did not pass or changed since: "
+                           + ", ".join(listing[:10]) + (" ..." if len(listing) > 10 else "") + "; rerun them with ct.py run)")
             elif clock_only:
                 listing = [f"{k} ({v})" for k, v in sorted(clock_only.items())]
                 verdict = (f"CANNOT TELL (observed with the {BROWSER_CLOCK_ONLY}, so the server-enforced outcome was not "
@@ -1546,7 +1656,14 @@ def main():
             elif args.require_review and reviews["status"] != "current":
                 verdict = (f"CANNOT TELL ({NO_CURRENT_REVIEW}; --require-review needs an evidence review of this product "
                            "and flows.yaml" + ("" if reviews["records_visible"] else "; no review record is present in this "
-                                               "checkout, so run the gate where the review records are stored") + ")")
+                                               "checkout, so run the gate where the review records are stored")
+                           + "".join("; " + r["review_id"] + " " + r["not_current"] for r in reviews["records"]
+                                     if r.get("not_current"))[:600] + ")")
+            elif args.require_review and reviews["agent_reported_unseen"]:
+                listing = reviews["agent_reported_unseen"]
+                verdict = ("CANNOT TELL (agent-reported passes whose captures no current evidence review saw: "
+                           + ", ".join(listing[:10]) + (" ..." if len(listing) > 10 else "")
+                           + "; build a new evidence packet and review it)")
             else:
                 verdict = "READY"
         else:
@@ -1565,6 +1682,9 @@ def main():
             if args.accept_agent_reported:
                 qualifiers.append(f"{len(reported)} of {passes} passes agent-reported, not executed by a test; "
                                   "accepted with --accept-agent-reported")
+                if reviews["agent_reported_unseen"]:
+                    qualifiers.append("the current evidence review did not see the captures of "
+                                      + ", ".join(reviews["agent_reported_unseen"][:10]))
             else:
                 ready = False
                 verdict = (f"CANNOT TELL ({len(reported)} of {passes} passes are agent-reported, not executed by a test: "
@@ -1594,6 +1714,23 @@ def main():
                            "was not checked against this checkout: "
                            + ", ".join(f"{fid} ({targets[fid]})" for fid in deployed[:10]) + (" ..." if len(deployed) > 10 else "")
                            + "; rerun them with --target local, or accept them with --accept-deployed-target)")
+        if ready and command_unbound:
+            ready = False
+            listing = sorted(str(k) for k in command_unbound)
+            verdict = ("CANNOT TELL (passes from a command that does not run the flow's test file: "
+                       + ", ".join(listing[:10]) + (" ..." if len(listing) > 10 else "")
+                       + "; rerun them with the test file in the command)")
+        elif ready and suite_commands:
+            passes = sum(1 for f in flows if f.get("status") == "pass")
+            qualifiers.append(f"{len(suite_commands)} of {passes} passes ran a suite command that does not name the flow's "
+                              "test file (ct.py run --suite-command), so the gate did not check that the test ran: "
+                              + ", ".join(suite_commands[:10]) + (" ..." if len(suite_commands) > 10 else ""))
+        if ready and args.require_review:
+            # Who reviewed is part of what READY rests on; the gate cannot check it.
+            who = [r["reviewer"] for r in reviews["records"] if r["current_evidence_review"]]
+            qualifiers.append("reviewed by " + ", ".join(dict.fromkeys(
+                f"{w.get('harness') or 'unknown harness'} / {w.get('model') or 'unknown model'}" for w in who))
+                + " (self-reported)")
         if ready:
             qualifiers += failing_qualifier(flows, not_checked)
         if ready and qualifiers:
@@ -1619,10 +1756,13 @@ def main():
             "flaky": flaky,
             "test_support_sha256": support if stage >= 3 else None,
             "test_support_unbound": unbound,
+            "command_not_running_test_file": command_unbound,
+            "suite_command_passes": suite_commands,
             "evidence_targets": {t: [fid for fid, ran_on in targets.items() if ran_on == t] for t in sorted(set(targets.values()))},
             "deployed_revisions_stated_by_caller": stated_revisions,
             "browser_clock_only": clock_only,
             "probes_not_verified": unprobed,
+            "trace_rules_not_verified": untraced,
             "agent_reported_over_executed_failure": overridden,
             "evidence_sources": {src: [fid for fid, s in sources.items() if s == src] for src in ("executed", AGENT_REPORTED)},
             "approvals": {"unapproved_cases": unapproved, "unapproved_p0_cases": unapproved_p0,

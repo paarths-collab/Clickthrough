@@ -89,7 +89,7 @@ class CheckTest(unittest.TestCase):
                 last = f.setdefault("last_run", {})
                 last.setdefault("result", ".clickthrough/runs/r1/evidence/" + f["id"] + ".json")
                 evidence = [p for p in last.get("evidence", []) if (root / p).is_file()]
-                atomic_json(root / last["result"], {"version": 1, **source, "flow_id": f["id"], "flow_sha256": flow_digest(f), "status": f["status"], "run_id": "r1", "test_file": f.get("test_file"), "test_sha256": digest(root / f["test_file"]) if f.get("test_file") and (root / f["test_file"]).is_file() else "", "test_support_sha256": support_digest(root, registry), "environment": {"target": "local", "stubs": (registry.get("run") or {}).get("stubs", [])}, "recorded_at": "2026-01-01T00:00:00Z", "command": ["test"], "exit_code": 0 if f["status"] == "pass" else 1, "assertions": [{"expected": "home visible", "observed": "home", "passed": f["status"] == "pass", "case_ids": [e["id"] + "-C1" for e in registry.get("surfaces", []) + registry.get("goals", []) if e["id"] in f.get("surfaces", []) or e["id"] == f.get("goal")]}], "artifacts": [{"path": p, "sha256": digest(root / p)} for p in evidence]})
+                atomic_json(root / last["result"], {"version": 1, **source, "flow_id": f["id"], "flow_sha256": flow_digest(f), "status": f["status"], "run_id": "r1", "test_file": f.get("test_file"), "test_sha256": digest(root / f["test_file"]) if f.get("test_file") and (root / f["test_file"]).is_file() else "", "test_support_sha256": support_digest(root, registry), "environment": {"target": "local", "stubs": (registry.get("run") or {}).get("stubs", [])}, "recorded_at": "2026-01-01T00:00:00Z", "command": ["node", f.get("test_file") or "t/none.js"], "exit_code": 0 if f["status"] == "pass" else 1, "assertions": [{"expected": "home visible", "observed": "home", "passed": f["status"] == "pass", "case_ids": [e["id"] + "-C1" for e in registry.get("surfaces", []) + registry.get("goals", []) if e["id"] in f.get("surfaces", []) or e["id"] == f.get("goal")]}], "artifacts": [{"path": p, "sha256": digest(root / p)} for p in evidence]})
             (root / ".clickthrough/flows.yaml").write_text(yaml.safe_dump(registry))
             if approve:
                 approve_fixture(root, registry)
@@ -928,6 +928,38 @@ def edit_receipt(root, flow_id, change):
     path.write_text(json.dumps(receipt))
 
 
+class MalformedReceiptTest(unittest.TestCase):
+    """A malformed or unreadable receipt is invalid data (exit 1), never a traceback."""
+    run_check = CheckTest.run_check
+
+    def test_a_p0_flow_without_a_goal_and_a_list_duplicate_of_are_errors_not_crashes(self):
+        reg = copy.deepcopy(BASE)
+        del reg["flows"][0]["goal"]
+        cases = {"no goal": (reg, None),
+                 "list duplicate_of": (BASE, [bug("B0", severity="low"),
+                                              bug("B1", severity="low", status="duplicate", duplicate_of=["B0"])])}
+        for name, (registry, bugs) in cases.items():
+            with self.subTest(name):
+                code, out = self.run_check(registry, bugs=bugs, extra_args=("--json", "--require-ready"))
+                self.assertNotIn("Traceback", out)
+                data = json.loads(out.strip().splitlines()[-1])
+                self.assertEqual(code, 1, data)
+                self.assertNotEqual(data["verdict"], "READY")
+
+    def test_malformed_receipts_are_errors_not_crashes(self):
+        def unreadable(root):
+            (root / ".clickthrough/runs/r1/evidence/F1.json").write_text("[1, 2]")
+        for name, mutate in (("assertions is a number", lambda root: edit_receipt(root, "F1", lambda r: r.update(assertions=5))),
+                             ("assertions is an object", lambda root: edit_receipt(root, "F1", lambda r: r.update(assertions={"a": 1}))),
+                             ("receipt is a list", unreadable)):
+            with self.subTest(name):
+                code, out = self.run_check(BASE, mutate=mutate, extra_args=("--json", "--require-ready"))
+                self.assertNotIn("Traceback", out)
+                data = json.loads(out)
+                self.assertEqual(code, 1, data)
+                self.assertTrue(any(e.startswith("F1: invalid execution result") for e in data["errors"]), data["errors"])
+
+
 P1_FLOW = {"id": "F2", "goal": "G1", "persona": "P1", "priority": "P1", "variant": "wrong_input", "route": "sidebar",
            "surfaces": ["S1"], "start": "login", "steps": [{"do": "x", "see": "y"}], "test_file": "t/F2.test.js",
            "status": "pass", "last_run": {"commit": "none", "run_id": "r1", "evidence": [".clickthrough/runs/r1/evidence/F2.txt"]}}
@@ -1022,6 +1054,30 @@ class QualifiedObservationTest(unittest.TestCase):
         self.assertEqual(code, 1, out)
         self.assertIn("F1: fail but names no bug", out)
 
+    def test_an_agent_walk_cannot_label_an_observed_value_not_checked(self):
+        # Only the quick check's own report of a step that could not run makes a fail "not checked". An agent
+        # walk's assertions are its word: one labelled not_checked that records a wrong value stays a failure,
+        # and the gate never says nothing was observed next to it.
+        reg, fid = self.not_checked_registry()
+
+        def mutate(root):
+            def change(r):
+                r["evidence_source"] = "agent_reported"
+                r["steps"] = [{"do": "open the invoice"}]
+                for key in ("command", "exit_code", "test_file", "test_sha256"):
+                    r.pop(key, None)
+                r["assertions"] = [{"expected": "the total is 10", "observed": "the total showed 0", "passed": False,
+                                    "outcome": "not_checked"}]
+                shot = root / ".clickthrough/runs/r1/shot.png"
+                shot.write_bytes(b"\x89PNG\r\n\x1a\n" + b"0" * 16)
+                r["artifacts"].append({"path": ".clickthrough/runs/r1/shot.png", "sha256": digest(shot)})
+            edit_receipt(root, fid, change)
+        code, out = self.run_check(reg, bugs=[], mutate=mutate)
+        self.assertNotIn("Nothing about the product was observed", out)
+        self.assertNotIn("not checked, not failed", out)
+        self.assertIn("F1: fail but names no bug", out)
+        self.assertEqual(code, 1, out)
+
     def test_a_lower_priority_flow_that_could_not_be_checked_counts_as_not_tested(self):
         reg, fid = self.not_checked_registry("P1")
         code, out = self.run_check(reg, bugs=[], files=TWO_TESTS, mutate=self.unchecked(fid))
@@ -1095,6 +1151,51 @@ class DeployedTargetTest(unittest.TestCase):
         self.assertTrue(any("deployed revision 'abc123' as stated by whoever ran it; not verified" in w
                             for w in data["warnings"]), data["warnings"])
 
+    def test_a_receipt_target_that_is_not_a_target_name_is_an_error_and_never_local(self):
+        reg = copy.deepcopy(BASE)
+        reg["flows"][0]["last_run"]["target"] = "staging"
+        for value in (["staging"], {"name": "staging"}, "Local"):
+            with self.subTest(value=value):
+                code, out = self.run_check(reg, mutate=self.ran_on(value), extra_args=("--json", "--require-ready"))
+                data = json.loads(out)
+                self.assertEqual(code, 1, data)
+                self.assertIn("F1: result environment.target must be one of local, staging, production", data["errors"])
+                self.assertNotEqual(data["verdict"], "READY")
+
+    def test_a_flow_or_last_run_target_that_is_not_a_target_name_is_an_error(self):
+        for where, value in (("flow", ["local"]), ("flow", "everywhere"), ("last_run", ["local"])):
+            with self.subTest(where=where, value=value):
+                reg = copy.deepcopy(BASE)
+                (reg["flows"][0] if where == "flow" else reg["flows"][0]["last_run"])["target"] = value
+                code, out = self.run_check(reg, extra_args=("--require-ready",))
+                self.assertEqual(code, 1, out)
+                self.assertIn("target must be one of", out)
+
+    def test_two_walked_passes_on_one_picture_are_warned_about(self):
+        reg = copy.deepcopy(BASE)
+        reg["flows"].append(copy.deepcopy(P1_FLOW))
+
+        def mutate(root, distinct):
+            for fid in ("F1", "F2"):
+                def change(r, fid=fid):
+                    r["evidence_source"] = "agent_reported"
+                    r["steps"] = [{"do": "open home"}]
+                    for key in ("command", "exit_code", "test_file", "test_sha256"):
+                        r.pop(key, None)
+                    shot = root / f".clickthrough/runs/r1/{fid}.png"
+                    shot.write_bytes(b"\x89PNG\r\n\x1a\n" + (fid.encode() if distinct else b"same") + b"0" * 16)
+                    r["artifacts"].append({"path": f".clickthrough/runs/r1/{fid}.png", "sha256": digest(shot)})
+                edit_receipt(root, fid, change)
+        code, out = self.run_check(reg, files=TWO_TESTS, mutate=lambda root: mutate(root, False),
+                                   extra_args=("--accept-agent-reported",))
+        self.assertEqual(code, 0, out)
+        self.assertIn("the agent-reported passes of F1, F2 rest on the same capture", out)
+        # Receipts recorded before walks were bound still validate, and say so.
+        self.assertIn("F1: walk not bound to the flow's steps", out)
+        code, out = self.run_check(reg, files=TWO_TESTS, mutate=lambda root: mutate(root, True),
+                                   extra_args=("--accept-agent-reported",))
+        self.assertNotIn("rest on the same capture", out)
+
     def test_agent_reported_and_deployed_qualifiers_are_both_stated(self):
         def mutate(root):
             def change(r):
@@ -1149,6 +1250,18 @@ class BugRegisterEditTest(unittest.TestCase):
         code, out = self.run_check(BASE, bugs=bugs)
         self.assertEqual(code, 0, out)
         self.assertEqual(self.verdict(out), "CANNOT TELL, likely NOT READY (unresolved critical/high findings)")
+
+    def test_a_duplicate_of_a_fixed_bug_is_an_error(self):
+        fixed = bug("B0", status="fixed", flows=["F1"], fixed_in={"commit": "x", "run": "r1"})
+        code, out = self.run_check(history_registry(), bugs=[fixed], extra_args=("--require-ready",))
+        self.assertEqual((code, self.verdict(out)), (0, "READY"), out)  # the fix itself is proven
+        code, out = self.run_check(history_registry(), bugs=[fixed, bug("B1", status="duplicate", duplicate_of="B0")],
+                                   extra_args=("--require-ready",))
+        self.assertEqual(code, 1, out)
+        self.assertIn("ERROR bug B1: duplicate_of B0 is fixed, so this bug would leave the verdict with nothing open", out)
+        self.assertNotEqual(self.verdict(out), "READY")
+        code, out = self.run_check(BASE, bugs=[bug("B0", status="wont_fix"), bug("B1", status="duplicate", duplicate_of="B0")])
+        self.assertNotIn("duplicate_of B0", out)
 
     def test_a_fixed_critical_bug_with_no_flow_does_not_reach_ready(self):
         # Already enforced before this change (as an error); kept here so the ticket's case stays covered.
@@ -1352,6 +1465,72 @@ class FlakyGateTest(unittest.TestCase):
     def test_a_run_whose_steps_could_not_run_is_not_one_of_the_two_outcomes(self):
         unchecked = [{"expected": "home visible", "observed": "not run", "passed": False, "outcome": "not_checked"}]
         code, data = self.check(history_registry(), earlier_failure(assertions=unchecked))
+        self.assertEqual((code, data["verdict"], data["flaky"]), (0, "READY", []), data)
+
+    def test_relabelling_a_ledgered_failure_as_not_checked_does_not_clear_it(self):
+        def snapshot(root):
+            out = subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "ct-history.py"), "snapshot", "--json"],
+                                 cwd=root, capture_output=True, text=True)
+            self.assertEqual(out.returncode, 0, out.stderr)
+
+        def relabel(root):
+            receipt = json.loads((root / FAILED_IN).read_text())
+            for a in receipt["assertions"]:
+                if not a["passed"]:
+                    a["outcome"] = "not_checked"
+            atomic_json(root / FAILED_IN, receipt)
+        code, data = self.check(history_registry(), both(earlier_failure(), snapshot, relabel))
+        self.assertEqual(code, 2, data)
+        self.assertEqual([i["failed_in"] for i in data["flaky"]], [[FAILED_IN]])
+        # A run whose steps really could not run is recorded so in the ledger, and stays out of the rule.
+        unchecked = [{"expected": "home visible", "observed": "not run", "passed": False, "outcome": "not_checked"}]
+        code, data = self.check(history_registry(), both(earlier_failure(assertions=unchecked), snapshot))
+        self.assertEqual((code, data["verdict"], data["flaky"]), (0, "READY", []), data)
+
+    def snapshot(self, root):
+        out = subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "ct-history.py"), "snapshot", "--json"],
+                             cwd=root, capture_output=True, text=True)
+        self.assertEqual(out.returncode, 0, out.stderr)
+
+    @staticmethod
+    def edit_ledger(change):
+        def edit(root):
+            path = root / ".clickthrough/history.jsonl"
+            lines = [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+            for line in lines:
+                if line.get("key") == FAILED_IN:
+                    change(line)
+            path.write_text("".join(json.dumps(line) + "\n" for line in lines))
+        return edit
+
+    def test_a_ledger_not_checked_mark_does_not_hide_a_live_observed_failure(self):
+        # The ledger is an unsealed file: its word that steps could not run counts only when the receipt agrees.
+        mark = self.edit_ledger(lambda line: line.update(not_checked=True))
+        code, data = self.check(history_registry(), both(earlier_failure(), self.snapshot, mark))
+        self.assertEqual(code, 2, data)
+        self.assertEqual([i["failed_in"] for i in data["flaky"]], [[FAILED_IN]])
+
+    def test_relabelling_a_ledgered_observed_failure_keeps_it_a_failure(self):
+        reg = history_registry()
+        reg["flows"][0].update(status="fail", failure_class="FLOW_BROKEN", finding="home is missing")
+        current = ".clickthrough/runs/r1/evidence/F1/result.json"
+
+        def relabel(root):   # after the ledger recorded the observed failure
+            receipt = json.loads((root / current).read_text())
+            for a in receipt["assertions"]:
+                if not a["passed"]:
+                    a["outcome"] = "not_checked"
+            atomic_json(root / current, receipt)
+        code, data = self.check(reg, both(self.snapshot, relabel), bugs=[])
+        self.assertNotIn("F1", data["not_checked"])
+        self.assertTrue(any("F1: fail but names no bug" in e for e in data["errors"]), data["errors"])
+        self.assertNotEqual(data["verdict"].split(" (")[0], "READY")
+
+    def test_an_old_ledger_record_of_a_not_checked_run_defers_to_its_receipt(self):
+        # Written before the ledger recorded not_checked: the untouched receipt decides, as it did then.
+        unchecked = [{"expected": "home visible", "observed": "not run", "passed": False, "outcome": "not_checked"}]
+        old = self.edit_ledger(lambda line: line.pop("not_checked", None))
+        code, data = self.check(history_registry(), both(earlier_failure(assertions=unchecked), self.snapshot, old))
         self.assertEqual((code, data["verdict"], data["flaky"]), (0, "READY", []), data)
 
     def test_a_pruned_failure_kept_by_the_ledger_still_counts(self):
