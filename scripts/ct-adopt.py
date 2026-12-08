@@ -580,13 +580,19 @@ ASCII_COMPATIBLE = re.compile(rb'(?:utf-?8|us-ascii|ascii|iso[-_]?8859[-_]?\d+|l
 
 
 def clean_xml(data):
-    """Remove the characters XML 1.0 forbids (C0 controls other than tab, line feed and carriage return),
-    as raw bytes and as character references, with any ANSI colour sequence they start. Reporters copy a
-    coloured assertion message into the XML as is, and one such character makes the whole report unreadable.
+    """Replace the characters XML 1.0 forbids (C0 controls other than tab, line feed and carriage return),
+    as raw bytes and as character references, with any ANSI colour sequence they start, by one space each.
+    Reporters copy a coloured assertion message into the XML as is, and one such character makes the whole
+    report unreadable.
+
+    A space, never nothing: deleting would join the bytes on either side, so `-<BEL>->` in a comment or
+    `]]<ESC>[0m>` in CDATA would become `-->` or `]]>` and close the section early, letting test-controlled
+    text turn what follows (a failing test case) into comment. No XML delimiter contains a space, so a space
+    can only break a token (and the report is then refused) or add whitespace to text.
+
     Only in documents whose encoding keeps those bytes as those characters: no UTF-16 or UTF-32 byte-order
     mark or NUL in the first bytes, and no declared encoding other than UTF-8, ASCII or an 8-bit Latin one.
-    Declarations are still refused afterwards exactly as before: removing these bytes cannot hide one.
-    Returns (data, number of characters removed)."""
+    Declarations are still refused afterwards exactly as before. Returns (data, number replaced)."""
     head = data[:4]
     if head.startswith((b'\xff\xfe', b'\xfe\xff')) or b'\x00' in head:
         return data, 0
@@ -595,7 +601,7 @@ def clean_xml(data):
         return data, 0
     removed = 0
     for pattern in (ANSI_BYTES, FORBIDDEN_BYTES, FORBIDDEN_REFS):
-        data, count = pattern.subn(b'', data)
+        data, count = pattern.subn(b' ', data)
         removed += count
     return data, removed
 
@@ -604,7 +610,7 @@ def junit_results(data, since=None, notes=None):
     data, removed = clean_xml(data)
     if removed and notes is not None:
         notes.append(f'removed {removed} control character(s) or terminal colour code(s) that XML does not allow '
-                     'before reading the report')
+                     '(each replaced by a space) before reading the report')
     refuse_declarations(data)
     try:
         root = ET.fromstring(data)
@@ -627,10 +633,13 @@ def junit_results(data, since=None, notes=None):
             if tag in kids:
                 outcome = label
                 message = element_message(kids[tag])
-                if tag == 'skipped' and kids[tag].get('type') == 'pytest.xfail':
-                    # pytest writes an expected failure as <skipped type="pytest.xfail">: the test ran and
-                    # failed as its marker says. A non-strict xpass is written as a plain pass and a strict
-                    # one as a <failure>, so those keep pytest's own result.
+                if tag == 'skipped' and kids[tag].get('type') == 'pytest.xfail' \
+                        and not (kids[tag].get('message') or '').lstrip().startswith('[NOTRUN]'):
+                    # pytest writes an expected failure as <skipped type="pytest.xfail">: a test that failed
+                    # under an xfail marker, or that called pytest.xfail() part-way. xfail(run=False) is
+                    # written the same way with a "[NOTRUN]" message: it never ran, so it stays a skip.
+                    # A non-strict xpass is written as a plain pass and a strict one as a <failure>, so
+                    # those keep pytest's own result.
                     outcome = 'xfail'
                 break
         results.append({'name': case.get('name') or '(unnamed test)', 'group': case.get('classname') or '',
@@ -896,7 +905,7 @@ def to_assertions(results, allow_skips, case_ids, check_ids):
         elif r['outcome'] == 'xfail':
             # Never a pass of the flow, and not a skip either, so --allow-skips does not drop it.
             message = sanitize(r['message'], MESSAGE_CAP)
-            observed = ('expected failure (xfail): the test ran and failed, as its marker expects'
+            observed = ('expected failure (xfail): pytest reports it as expected to fail, not as passed'
                         + (': ' + message if message else ''))
             passed = False
         else:

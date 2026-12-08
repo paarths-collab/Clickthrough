@@ -182,9 +182,10 @@ ct-adopt.py from-json  report.json --since 2026-01-05T10:00:00Z
   `--allow-skips` to leave them out; the count is printed on stderr, which the
   runner keeps in `output.txt`.
 - A pytest expected failure (`xfail`, written as `<skipped type="pytest.xfail">`)
-  is recorded as "expected failure (xfail): the test ran and failed" with
-  `passed: false`: it is not evidence that the flow works, and `--allow-skips`
-  does not leave it out. An unexpected pass keeps pytest's own result: a
+  is recorded as "expected failure (xfail)" with `passed: false`: it is not
+  evidence that the flow works, and `--allow-skips` does not leave it out. An
+  xfail that never ran (`xfail(run=False)`, message `[NOTRUN] ...`) is a skip like
+  any other. An unexpected pass keeps pytest's own result: a
   non-strict `xpass` is written as a plain pass and counts as passed; with
   `xfail_strict` it is a failure.
 - JUnit `failure` and `error` and the other runners' failed states are `passed:
@@ -235,9 +236,10 @@ reports over 20 MB or with more than 2000 tests are refused, and XML with a
 `DOCTYPE` or `ENTITY` declaration is rejected in any encoding (UTF-8, UTF-8 with a
 byte-order mark, UTF-16): the XML parser refuses the declaration before any entity
 could be expanded. Characters XML forbids (control characters other than tab and
-line breaks), raw or as `&#27;`-style references, are removed from a UTF-8, ASCII
-or 8-bit Latin JUnit report before it is read, together with the terminal colour
-code they start: Node's JUnit reporter and jest-junit copy a coloured assertion
+line breaks), raw or as `&#27;`-style references, are replaced by a space in a
+UTF-8, ASCII or 8-bit Latin JUnit report before it is read, together with the
+terminal colour code they start (a space, so the text around them can never join
+into a `-->` or `]]>` that would hide the test cases after it): Node's JUnit reporter and jest-junit copy a coloured assertion
 message into the XML as is, and one such character would make the whole report
 unreadable. stderr then says how many were removed. Declarations are refused
 after that exactly as before. The result must pass the runner's own
