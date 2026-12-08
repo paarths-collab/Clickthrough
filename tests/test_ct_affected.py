@@ -346,6 +346,117 @@ class AffectedTest(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertIn("base ref `no-such-ref`", result.stderr)
 
+    # Imports: a file narrowed to its own surface is followed to its importers.
+
+    def imported_helper(self, importer, text, helper="src/projects/format.js"):
+        self.write(helper, "export const fmt = 1;\n")
+        self.write(importer, text)
+        self.commit_base()
+        self.write(helper, "// edited\n", "a")
+
+    def test_helper_required_by_another_surface_selects_both(self):
+        self.imported_helper("src/settings/page.js", "const { fmt } = require('../projects/format');\n")
+        code, report = self.run_tool()
+        self.assertEqual((code, report["flows_to_run"]), (0, ["F001", "F003"]))
+        because = report["affected"][1]["because"][0]
+        self.assertEqual(because["surface"], "S003")
+        self.assertIn("imported by src/settings/page.js", because["via"])
+        self.assertEqual(because["import_chain"], ["src/projects/format.js", "src/settings/page.js"])
+
+    def test_helper_imported_by_unmapped_file_cannot_narrow(self):
+        self.imported_helper("src/lib/util.js", "import { fmt } from '../projects/format.js';\n")
+        code, report = self.run_tool()
+        self.assertEqual((code, report["verdict"]), (3, "CANNOT NARROW"))
+        self.assertEqual(report["unmatched_files"], [{"file": "src/projects/format.js", "reason":
+                         "imported by src/lib/util.js, which matches no surface's location or covers"}])
+
+    def test_python_module_imported_by_another_surface_selects_both(self):
+        self.write_registry(lambda r: r["surfaces"][0]["covers"].append("app/util.py"))
+        self.imported_helper("src/settings/views.py", "from app.util import x\n", helper="app/util.py")
+        code, report = self.run_tool()
+        self.assertEqual((code, report["flows_to_run"]), (0, ["F001", "F003"]))
+        self.assertIn("imported by src/settings/views.py", report["affected"][1]["because"][0]["via"])
+
+    def test_python_relative_import_selects_importer(self):
+        self.imported_helper("src/settings/views.py", "from ..projects.util import x\n", helper="src/projects/util.py")
+        code, report = self.run_tool()
+        self.assertEqual((code, report["flows_to_run"]), (0, ["F001", "F003"]))
+
+    def test_python_package_init_selects_importers_of_its_modules(self):
+        self.write("src/projects/util.py", "x = 1\n")
+        self.imported_helper("src/settings/views.py", "import src.projects.util\n", helper="src/projects/__init__.py")
+        code, report = self.run_tool()
+        self.assertEqual((code, report["flows_to_run"]), (0, ["F001", "F003"]))
+
+    def test_path_alias_cannot_narrow(self):
+        self.write("tsconfig.json", '{"compilerOptions": {"baseUrl": ".", "paths": {"@/*": ["src/*"]}}}\n')
+        self.imported_helper("src/settings/page.js", "import { fmt } from '@/projects/format';\n")
+        code, report = self.run_tool()
+        self.assertEqual((code, report["verdict"]), (3, "CANNOT NARROW"))
+        reason = report["whole_product_files"][0]["reason"]
+        self.assertIn("may be imported through a path alias", reason)
+        self.assertIn("tsconfig.json", reason)
+
+    def test_imports_are_followed_transitively(self):
+        self.write("src/reports/page.js", "import { s } from '../settings/shared';\n")
+        self.imported_helper("src/settings/shared.ts", "export * from '../projects/format.js';\n")
+        code, report = self.run_tool()
+        self.assertEqual((code, report["flows_to_run"]), (0, ["F001", "F003", "F004"]))
+        via = report["affected"][2]["because"][0]["via"]
+        self.assertIn("imported by src/reports/page.js through src/settings/shared.ts", via)
+
+    def test_computed_dynamic_import_cannot_narrow(self):
+        self.imported_helper("src/settings/page.js", "const load = (name) => import(name);\n")
+        code, report = self.run_tool()
+        self.assertEqual(code, 3)
+        self.assertIn("computed import() or require()", report["whole_product_files"][0]["reason"])
+
+    def test_template_import_of_a_folder_selects_importer(self):
+        self.imported_helper("src/settings/page.js", "const load = (n) => import(`../projects/${n}.js`);\n")
+        code, report = self.run_tool()
+        self.assertEqual((code, report["flows_to_run"]), (0, ["F001", "F003"]))
+
+    def test_concatenated_require_is_not_read_as_a_literal(self):
+        self.imported_helper("src/settings/page.js", "const load = (n) => require('../projects/' + n);\n")
+        code, report = self.run_tool()
+        self.assertEqual((code, report["flows_to_run"]), (0, ["F001", "F003"]))
+        # A computed path inside the importer's own folder cannot reach src/projects/.
+        self.imported_helper("src/settings/page.js", "const load = (n) => require('./x-' + n);\n")
+        code, report = self.run_tool()
+        self.assertEqual((code, report["flows_to_run"]), (0, ["F001"]))
+
+    def test_unit_test_importer_does_not_widen(self):
+        self.imported_helper("src/projects/format.test.js", "import { fmt } from './format';\n")
+        code, report = self.run_tool()
+        self.assertEqual((code, report["flows_to_run"]), (0, ["F001"]))
+
+    def test_flow_test_file_importing_helper_selects_that_flow(self):
+        self.imported_helper("clickthrough-tests/F004.test.js", "const f = require('../src/projects/format');\n")
+        code, report = self.run_tool()
+        self.assertEqual((code, report["flows_to_run"]), (0, ["F001", "F004"]))
+        self.assertIn("test file", report["affected"][1]["because"][0]["via"])
+
+    def test_excluded_helper_imported_by_a_surface_selects_its_flows(self):
+        self.imported_helper("src/settings/page.js", "import '../../docs/widget.js';\n", helper="docs/widget.js")
+        code, report = self.run_tool()
+        self.assertEqual((code, report["flows_to_run"]), (0, ["F003"]))
+        self.assertEqual(report["explained_without_flows"], [])
+
+    def test_importers_of_many_surfaces_count_as_shared(self):
+        self.write("src/reports/page.js", "import '../projects/format';\n")
+        self.write("src/billing/client.js", "import '../projects/format';\n")
+        self.write_registry(lambda r: r["surfaces"][1]["covers"].append("src/billing/*"))
+        self.imported_helper("src/settings/page.js", "import '../projects/format';\n")
+        code, report = self.run_tool()
+        self.assertEqual(code, 3)
+        self.assertIn("match 4 surfaces", report["whole_product_files"][0]["reason"])
+
+    def test_imports_of_a_deleted_helper_still_select_importers(self):
+        self.imported_helper("src/settings/page.js", "import { fmt } from '../projects/format';\n")
+        os.remove(os.path.join(self.dir, "src/projects/format.js"))
+        code, report = self.run_tool()
+        self.assertEqual((code, report["flows_to_run"]), (0, ["F001", "F003"]))
+
     def test_text_output_states_the_limits(self):
         self.write("src/projects/page.js", "// edited\n", "a")
         code, result = self.run_tool(json_out=False)

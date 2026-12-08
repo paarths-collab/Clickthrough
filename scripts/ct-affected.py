@@ -24,9 +24,12 @@ Needs PyYAML.
 import argparse
 import fnmatch
 import importlib.util
+import ast
 import json
 import os
 from pathlib import Path, PurePosixPath
+import posixpath
+import re
 import subprocess
 import sys
 
@@ -80,6 +83,32 @@ CONFIG_GLOBS = (
 )
 MIGRATION_DIRS = {"migrations", "migration", "migrate", "alembic"}
 
+# Import following. A file that would be narrowed to its own surfaces is
+# followed to every file that imports it, transitively; each importer counts
+# as if it had changed. Whatever cannot be resolved widens the selection.
+JS_CODE = (".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts", ".cts")
+JS_HOSTS = JS_CODE + (".vue", ".svelte", ".astro", ".mdx")  # files read for JS-style imports
+JS_PROBE = (".d.ts",) + JS_CODE + (".vue", ".svelte", ".astro", ".json")  # tried after an extensionless path
+# Files a JS-style import can name, and so an alias could name too.
+JS_IMPORTABLE = JS_HOSTS + (".json", ".css", ".scss", ".sass", ".less")
+MAX_IMPORTERS = 500  # more importers than this is shared code
+NODE_BUILTINS = {
+    "assert", "async_hooks", "buffer", "child_process", "cluster", "console", "constants", "crypto", "dgram",
+    "diagnostics_channel", "dns", "domain", "events", "fs", "http", "http2", "https", "inspector", "module",
+    "net", "os", "path", "perf_hooks", "process", "punycode", "querystring", "readline", "repl", "stream",
+    "string_decoder", "sys", "timers", "tls", "trace_events", "tty", "url", "util", "v8", "vm", "wasi",
+    "worker_threads", "zlib",
+}
+JS_FROM = re.compile(r"""(?<![\w$.])(?:import|export)\b[^'"`;]*?\bfrom\s*(['"])([^'"\n]+)\1""")
+JS_SIDE_EFFECT = re.compile(r"""(?<![\w$.])import\s*(['"])([^'"\n]+)\1""")
+# require(...) / import(...): a whole literal, or a literal or template that a computed part follows.
+JS_CALL = re.compile(r"""(?<![\w$.])(?:require|import)\s*\(\s*"""
+                     r"""(?:(['"])([^'"\n]*)\1(\s*[),])?|`([^`]*)`(\s*[),])?|(?=[^\s)]))""")
+PY_DYNAMIC = re.compile(r"""\b(?:import_module|__import__)\s*\(\s*(?:(['"])([\w.]+)\1)?""")
+PY_IMPORT_LINE = re.compile(r"^\s*(?:from\s+(\.*)([\w.]*)\s+import\s+([\w\s,*()]+)|import\s+([\w.\s,]+))", re.M)
+ALIAS_KEYS = re.compile(r'"(?:paths|baseUrl)"\s*:')
+ALIAS_WORD = re.compile(r"\balias\b")
+
 
 class Failure(Exception):
     pass
@@ -126,16 +155,20 @@ def changed_files(project, base):
     return top, result
 
 
-def load_inventory_items(project):
+def inventory_module():
+    here = os.path.dirname(os.path.abspath(__file__))
+    spec = importlib.util.spec_from_file_location("ct_inventory", os.path.join(here, "ct-inventory.py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def load_inventory_items(project, module):
     """Entry points from a fresh scan of the working tree plus the saved map.
 
     The fresh scan sees routes added by this change; the saved inventory still
     names files this change deleted.
     """
-    here = os.path.dirname(os.path.abspath(__file__))
-    spec = importlib.util.spec_from_file_location("ct_inventory", os.path.join(here, "ct-inventory.py"))
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
     fresh = [i for i in module.scan(str(project)) if not i.get("test") and i.get("kind") in INVENTORY_KINDS]
     saved_items = []
     saved = Path(project) / ".clickthrough" / "inventory.json"
@@ -147,6 +180,230 @@ def load_inventory_items(project):
         except (OSError, ValueError, AttributeError):
             pass  # a broken saved map only means fewer explanations, never more
     return fresh, saved_items
+
+
+def stem_of(path):
+    """`a/b.ts` -> `a/b`; `a/b.d.ts` -> `a/b`; a path without an extension is returned as it is."""
+    if path.endswith(".d.ts"):
+        return path[:-5]
+    root, ext = posixpath.splitext(path)
+    return root if ext else path
+
+
+def package_name(spec):
+    parts = spec.split("/")
+    return "/".join(parts[:2]) if spec.startswith("@") else parts[0]
+
+
+def python_dotted_suffixes(path):
+    """Every module name a Python file could be imported as: `src/app/util.py` -> src.app.util, app.util, util."""
+    parts = PurePosixPath(path[:-3]).parts
+    if parts and parts[-1] == "__init__":
+        parts = parts[:-1]
+    return {".".join(parts[i:]) for i in range(len(parts))}
+
+
+def python_imports(text):
+    """[(level, module, names)] for static imports, and whether a computed module name is loaded."""
+    found, dynamic = [], False
+    try:
+        tree = ast.parse(text)
+    except (SyntaxError, ValueError):
+        tree = None
+    if tree is None:  # not parseable by this Python: read the import lines instead
+        for m in PY_IMPORT_LINE.finditer(text):
+            if m.group(4) is not None:
+                found += [(0, n.split()[0], []) for n in m.group(4).split(",") if n.strip()]
+            else:
+                names = [n.split()[0] for n in m.group(3).replace("(", " ").replace(")", " ").split(",") if n.strip()]
+                found.append((len(m.group(1)), m.group(2), names))
+    else:
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                found += [(0, alias.name, []) for alias in node.names]
+            elif isinstance(node, ast.ImportFrom):
+                found.append((node.level or 0, node.module or "", [a.name for a in node.names]))
+    for m in PY_DYNAMIC.finditer(text):
+        if m.group(2):
+            name = m.group(2)
+            level = len(name) - len(name.lstrip("."))
+            found.append((level, name.lstrip("."), []))
+        else:
+            dynamic = True
+    return found, dynamic
+
+
+class ImportGraph:
+    """Who imports whom, from static imports read with a regex (JS family) or `ast` (Python).
+
+    Nothing is executed and no dependency is needed. What cannot be resolved is
+    recorded so that the caller widens instead of narrowing.
+    """
+
+    def __init__(self, project, changed, is_test_path):
+        self.project = project
+        result = subprocess.run(["git", "-C", str(project), "ls-files", "-z", "--cached", "--others",
+                                 "--exclude-standard"], capture_output=True)
+        names = set(os.fsdecode(result.stdout).split("\0")) if result.returncode == 0 else set()
+        names = {norm(n) for n in names if n and "node_modules" not in PurePosixPath(n).parts}
+        self.files = names | {p for p in changed if not p.startswith("../")}
+        self.is_test_path = is_test_path
+        self.by_path, self.by_stem, self.by_name, self.by_dir = {}, {}, {}, {}
+        self.bare = []          # [(importer, specifier)] for non-relative JS specifiers
+        self.dynamic_js = None  # a product file that loads a computed JS path
+        self.dynamic_py = None  # a product file that loads a computed Python module name
+        self.packages, self.dependencies, self.alias_files = {}, set(), []
+        self.read_config()
+        for path in sorted(self.files):
+            if path.endswith(JS_HOSTS):
+                self.read_js(path)
+            elif path.endswith(".py"):
+                self.read_py(path)
+
+    def text(self, path):
+        try:
+            return (self.project / path).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return ""
+
+    def product(self, path):
+        return not (set(PurePosixPath(path).parts) & OWN or self.is_test_path(path))
+
+    def read_config(self):
+        for path in sorted(self.files):
+            name = PurePosixPath(path).name
+            if name == "package.json":
+                try:
+                    data = json.loads(self.text(path))
+                except ValueError:
+                    data = None
+                if not isinstance(data, dict):
+                    continue
+                for key in ("dependencies", "devDependencies", "peerDependencies", "optionalDependencies"):
+                    if isinstance(data.get(key), dict):
+                        self.dependencies.update(data[key])
+                if isinstance(data.get("name"), str) and data["name"]:
+                    self.packages[data["name"]] = posixpath.dirname(path)
+                if data.get("imports"):
+                    self.alias_files.append(path)  # `#name` subpath imports
+            elif fnmatch.fnmatchcase(name, "[tj]sconfig*.json"):
+                if ALIAS_KEYS.search(self.text(path)):
+                    self.alias_files.append(path)
+            elif (fnmatch.fnmatchcase(name, "*.config.*") and name.endswith(JS_CODE)) or name.startswith(".babelrc"):
+                if ALIAS_WORD.search(self.text(path)):
+                    self.alias_files.append(path)
+
+    def add(self, index, key, importer):
+        index.setdefault(key, set()).add(importer)
+
+    def read_js(self, path):
+        text = self.text(path)
+        specs = [m.group(2) for m in JS_FROM.finditer(text)] + [m.group(2) for m in JS_SIDE_EFFECT.finditer(text)]
+        for m in JS_CALL.finditer(text):
+            literal = m.group(2) if m.group(1) else m.group(4)
+            if literal and (m.group(3) or m.group(5)) and "${" not in literal:
+                specs.append(literal)
+            else:
+                prefix = (literal or "").split("${", 1)[0]
+                if prefix.startswith(("./", "../")):
+                    # import(`./pages/${name}`): anything in that folder may be loaded
+                    folder = posixpath.normpath(posixpath.join(posixpath.dirname(path), prefix.rsplit("/", 1)[0]))
+                    self.add(self.by_dir, folder, path)
+                elif self.product(path) and self.dynamic_js is None:
+                    self.dynamic_js = path
+        for spec in specs:
+            spec = spec.split("?", 1)[0]
+            if spec.startswith(("./", "../", "/")) or spec in (".", ".."):
+                self.resolve_js(path, spec)
+            elif ":" not in spec:  # `node:fs`, `virtual:x` and URLs are never project files
+                self.bare.append((path, spec))
+                package = package_name(spec)
+                if package in self.packages:
+                    self.add(self.by_dir, self.packages[package], path)
+
+    def resolve_js(self, importer, spec):
+        base = spec.lstrip("/") if spec.startswith("/") else posixpath.join(posixpath.dirname(importer), spec)
+        base = posixpath.normpath(base)
+        root, ext = posixpath.splitext(base)
+        candidates = [base] + [base + e for e in JS_PROBE] + [base + "/index" + e for e in JS_PROBE]
+        if ext in (".js", ".jsx", ".mjs", ".cjs"):
+            candidates += [root + e for e in (".ts", ".tsx", ".mts", ".cts", ".d.ts")]
+        for candidate in candidates:
+            if candidate in self.files:
+                self.add(self.by_path, candidate, importer)
+                return
+        # Unresolved: anything with the same path apart from its extension may be it.
+        self.add(self.by_stem, stem_of(base), importer)
+        self.add(self.by_stem, base, importer)
+
+    def read_py(self, path):
+        found, dynamic = python_imports(self.text(path))
+        if dynamic and self.product(path) and self.dynamic_py is None:
+            self.dynamic_py = path
+        for level, module, names in found:
+            parts = [p for p in module.split(".") if p]
+            if level:
+                folder = posixpath.dirname(path)
+                for _ in range(level - 1):
+                    folder = posixpath.dirname(folder)
+                self.add(self.by_path, posixpath.join(folder, "__init__.py"), path)
+                for part in parts:
+                    folder = posixpath.join(folder, part)
+                    self.add(self.by_path, posixpath.join(folder, "__init__.py"), path)
+                if parts:
+                    self.add(self.by_path, folder + ".py", path)
+                for name in names:
+                    self.add(self.by_path, posixpath.join(folder, name + ".py"), path)
+                    self.add(self.by_path, posixpath.join(folder, name, "__init__.py"), path)
+            else:
+                # Importing a.b.c also runs a and a.b; `from a.b import c` may load a.b.c.
+                for i in range(1, len(parts) + 1):
+                    self.add(self.by_name, ".".join(parts[:i]), path)
+                for name in names:
+                    if parts and name != "*":
+                        self.add(self.by_name, ".".join(parts + [name]), path)
+
+    def importers(self, node):
+        found = set(self.by_path.get(node, ()))
+        if node.endswith(JS_IMPORTABLE):
+            found |= self.by_stem.get(stem_of(node), set()) | self.by_stem.get(node, set())
+        if node.endswith(".py"):
+            for name in python_dotted_suffixes(node):
+                found |= self.by_name.get(name, set())
+        for folder, importers in self.by_dir.items():
+            if folder in ("", ".") or node.startswith(folder + "/"):
+                found |= importers
+        found.discard(node)
+        return found
+
+    def known_package(self, spec):
+        package = package_name(spec)
+        return (package in self.dependencies or package in self.packages
+                or package in NODE_BUILTINS or package.split("/")[0] in NODE_BUILTINS)
+
+    def hazard(self, node):
+        """Why `node` may have importers this graph cannot see, or None."""
+        if node.endswith(JS_IMPORTABLE) and self.alias_files:
+            stem = PurePosixPath(stem_of(node)).name
+            folder = PurePosixPath(node).parent.name
+            for importer, spec in self.bare:
+                if self.known_package(spec):
+                    continue
+                last = PurePosixPath(stem_of(spec)).name
+                if "/" not in spec.lstrip("@") or last == stem or (stem == "index" and last == folder):
+                    return (f"may be imported through a path alias: {self.alias_files[0]} declares aliases "
+                            f"and {importer} imports `{spec}`")
+        if node.endswith(JS_HOSTS) and self.dynamic_js:
+            return f"may be loaded by a computed import() or require() path in {self.dynamic_js}"
+        if node.endswith(".py") and self.dynamic_py:
+            return f"may be loaded by a computed module name in {self.dynamic_py}"
+        return None
+
+
+def imported_by(chain):
+    """[f, a, b] -> "imported by b through a": b imports a, which imports f."""
+    text = f"imported by {chain[-1]}"
+    return text + (f" through {' and '.join(reversed(chain[1:-1]))}" if len(chain) > 2 else "")
 
 
 def where_file(item):
@@ -253,25 +510,30 @@ def analyse(project, base, registry_path=None):
         else:
             product_files.append(path)
 
-    fresh, saved = load_inventory_items(project) if product_files else ([], [])
+    module = inventory_module() if product_files else None
+    fresh, saved = load_inventory_items(project, module) if product_files else ([], [])
     fresh_by_file, by_file = {}, {}
     for item in fresh:
         fresh_by_file.setdefault(where_file(item), []).append(item)
     for item in fresh + saved:
         by_file.setdefault(where_file(item), []).append(item)
-    for path in product_files:
+    tests_of = {}
+    for f in flows:
+        if isinstance(f.get("test_file"), str):
+            tests_of.setdefault(norm(f["test_file"]), []).append(f["id"])
+
+    def attribute(path):
+        """("whole", reason), ("unmatched", reason) or ("hits", hits, live) for one product file."""
         reason = whole_product_reason(path)
         if reason:
-            whole.append({"file": path, "reason": reason})
-            continue
+            return "whole", reason
         # Every entry point the fresh scan finds in this file must be covered
         # by some surface: one covered route does not explain a new one.
         uncovered = [i for i in fresh_by_file.get(path, [])
                      if not any(item_pattern(i, pats) for pats in patterns.values())]
         if uncovered:
             names = ", ".join(sorted({f"{i.get('kind')} {i.get('what')}" for i in uncovered}))
-            unmatched.append({"file": path, "reason": f"no surface covers {names}"})
-            continue
+            return "unmatched", f"no surface covers {names}"
         hits = {}
         for sid, pats in patterns.items():
             pat = match_pattern(path, pats)
@@ -283,23 +545,89 @@ def analyse(project, base, registry_path=None):
                 if pat:
                     hits[sid] = f"{item.get('kind')} {item.get('what')} matches {pat}"
                     break
+        if not hits:
+            return "unmatched", "matches no surface's location or covers"
         # An excluded surface still selects the flows that list it.
         live = {sid: why for sid, why in hits.items() if not surfaces[sid].get("excluded") or flows_of[sid]}
-        if not hits:
-            unmatched.append({"file": path, "reason": "matches no surface's location or covers"})
-        elif len(live) > SHARED_SURFACES:
+        return "hits", hits, live
+
+    graph = None
+
+    def follow(start):
+        """Walk the files that import `start`, transitively.
+
+        Returns (problem, entries, tests): problem is None or ("whole"|"unmatched", reason);
+        entries are (chain, surface, why) for importers that match live surfaces; tests are
+        (chain, flow id) for flow test files that import it.
+        """
+        chains = {start: [start]}
+        queue, entries, tests = [start], [], []
+        while queue:
+            node = queue.pop(0)
+            hazard = graph.hazard(node)
+            if hazard:
+                return ("whole", hazard if node == start else f"{imported_by(chains[node])}, which {hazard}"), [], []
+            for importer in sorted(graph.importers(node)):
+                if importer in chains:
+                    continue
+                chains[importer] = chains[node] + [importer]
+                if len(chains) - 1 > MAX_IMPORTERS:
+                    return ("whole", f"shared: imported by more than {MAX_IMPORTERS} files"), [], []
+                queue.append(importer)
+                label = imported_by(chains[importer])
+                if importer in tests_of:
+                    tests += [(chains[importer], fid) for fid in tests_of[importer]]
+                if importer in tests_of or not graph.product(importer):
+                    continue  # tests and tooling: followed further, never attributed
+                kind, *rest = attribute(importer)
+                if kind == "whole":
+                    return ("whole", f"{label} ({rest[0]})"), [], []
+                if kind == "unmatched":
+                    joiner = ", which " if rest[0].startswith("matches") else ": "
+                    return ("unmatched", label + joiner + rest[0]), [], []
+                entries += [(chains[importer], sid, why) for sid, why in sorted(rest[1].items())]
+        return None, entries, tests
+
+    for path in product_files:
+        kind, *rest = attribute(path)
+        if kind != "hits":
+            (whole if kind == "whole" else unmatched).append({"file": path, "reason": rest[0]})
+            continue
+        hits, live = rest
+        if len(live) > SHARED_SURFACES:
             whole.append({"file": path, "reason": f"shared: matched by {len(live)} surfaces "
                           f"({', '.join(sorted(live))}), more than {SHARED_SURFACES}"})
-        elif not live:
+            continue
+        # About to narrow: first find every file that imports this one.
+        if graph is None:
+            graph = ImportGraph(project, files, module.is_test_path)
+        problem, entries, tests = follow(path)
+        if problem:
+            (whole if problem[0] == "whole" else unmatched).append({"file": path, "reason": problem[1]})
+            continue
+        total = set(live) | {sid for _, sid, _ in entries}
+        if len(total) > SHARED_SURFACES:
+            whole.append({"file": path, "reason": f"shared: it and the files that import it match {len(total)} "
+                          f"surfaces ({', '.join(sorted(total))}), more than {SHARED_SURFACES}"})
+            continue
+        orphan = sorted(sid for sid in total if not flows_of[sid])
+        if orphan:
+            whole.append({"file": path, "reason": f"surface {', '.join(orphan)} is in no flow"
+                          + ("" if set(orphan) <= set(live) else " (reached through imports)")})
+            continue
+        if not total and not tests:
             explained.append({"file": path, "surfaces": sorted(hits)})
-        else:
-            orphan = [sid for sid in live if not flows_of[sid]]
-            if orphan:
-                whole.append({"file": path, "reason": f"surface {', '.join(sorted(orphan))} is in no flow"})
-                continue
-            for sid, why in sorted(live.items()):
-                for fid in flows_of[sid]:
-                    select(fid, {"file": path, "surface": sid, "via": why})
+            continue
+        for sid, why in sorted(live.items()):
+            for fid in flows_of[sid]:
+                select(fid, {"file": path, "surface": sid, "via": why})
+        for chain, sid, why in entries:
+            for fid in flows_of[sid]:
+                select(fid, {"file": path, "surface": sid, "via": f"{imported_by(chain)} ({why})",
+                             "import_chain": chain})
+        for chain, fid in tests:
+            select(fid, {"file": path, "surface": None, "via": f"{imported_by(chain)} (the flow's test file)",
+                         "import_chain": chain})
     for path in product_files:
         for fid in unmapped:
             select(fid, {"file": path, "surface": None,
