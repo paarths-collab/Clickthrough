@@ -190,11 +190,16 @@ def interrupts_held():
             signal.signal(number, signal.SIG_DFL if handler is None else handler)
 
 
-USAGE = 'usage: install.sh claude|codex|cursor|both|plugin EXISTING_PROJECT [--with-hook]'
-FLAGS = ('--with-hook',)
+USAGE = 'usage: install.sh claude|codex|cursor|both|plugin EXISTING_PROJECT [--with-hook] [--with-mcp]'
+FLAGS = ('--with-hook', '--with-mcp')
 CLAUDE_MODES = ('claude', 'both', 'plugin')
 SETTINGS = '.claude/settings.json'
 HOOK_EXAMPLE = 'hooks/claude-code-stop-hook.example.json'
+MCP_FILE = '.mcp.json'
+# Claude Code sets CLAUDE_PROJECT_DIR only for the server it starts, so a project .mcp.json must give
+# ${CLAUDE_PROJECT_DIR} a default (https://code.claude.com/docs/en/mcp, environment variable expansion).
+MCP_ENTRY = {'command': 'python3', 'args': ['${CLAUDE_PROJECT_DIR:-.}/.clickthrough/bin/ct-mcp.py',
+                                            '--project', '${CLAUDE_PROJECT_DIR:-.}']}
 
 
 def main():
@@ -214,7 +219,7 @@ def main():
     lock = root / '.ct-install.lock'
     lock_fd = acquire_lock(lock)
     try:
-        install(target, root, pack, with_hook='--with-hook' in flags)
+        install(target, root, pack, with_hook='--with-hook' in flags, with_mcp='--with-mcp' in flags)
     finally:
         lock.unlink()  # Remove while still holding the lock, then release it.
         os.close(lock_fd)
@@ -275,6 +280,24 @@ def plan_stop_hook(root, pack):
         return None
     hooks['Stop'] = stop + entries
     data['hooks'] = hooks
+    return data
+
+
+def plan_mcp_server(root):
+    """The project's .mcp.json with the read-only Clickthrough server added, or None when it is already there.
+
+    Project scope is the .mcp.json at the project root (https://code.claude.com/docs/en/mcp)."""
+    data = read_json_object(root / MCP_FILE, MCP_FILE)
+    servers = data.get('mcpServers', {})
+    if not isinstance(servers, dict):
+        raise ValueError('%s: "mcpServers" is not a JSON object; fix it, then rerun. No files changed' % MCP_FILE)
+    if 'clickthrough' in servers:
+        if servers['clickthrough'] == MCP_ENTRY:
+            return None
+        raise ValueError('%s already has a server named "clickthrough" with other settings; remove or rename it, '
+                         'then rerun. No files changed' % MCP_FILE)
+    servers['clickthrough'] = MCP_ENTRY
+    data['mcpServers'] = servers
     return data
 
 
@@ -348,7 +371,7 @@ def rollback(root, backup, paths, existed, migrations):
             shutil.copytree(src, dst, symlinks=True) if src.is_dir() else shutil.copy2(src, dst)
 
 
-def install(target, root, pack, with_hook=False):
+def install(target, root, pack, with_hook=False, with_mcp=False):
     paths = ['.gitignore', '.clickthrough/bin', '.clickthrough/templates', '.clickthrough/guide.md',
              '.clickthrough/flows.yaml', '.clickthrough/bugs.yaml', '.clickthrough/tool-gaps.md', '.clickthrough/coverage.yaml']
     rules = []
@@ -360,6 +383,8 @@ def install(target, root, pack, with_hook=False):
         rules.append('CLAUDE.md')
     if target == 'plugin' or with_hook:
         paths.append(SETTINGS)
+    if with_mcp:
+        paths.append(MCP_FILE)
     # A symlinked CLAUDE.md or AGENTS.md is edited (and backed up) at its target.
     rule_files = list(dict.fromkeys(rule_target(root, name) for name in rules))
     paths.extend(name for name in rule_files if name not in paths)
@@ -381,6 +406,7 @@ def install(target, root, pack, with_hook=False):
             raise ValueError('plugin settings must contain JSON objects')
     # Checked now, so a settings file the merge cannot handle stops the install before any change.
     hook_settings = plan_stop_hook(root, pack) if with_hook else None
+    mcp_settings = plan_mcp_server(root) if with_mcp else None
     migrations = []
     for old, new in RENAMES:
         old_present = (root / old).exists() or (root / old).is_symlink()
@@ -415,6 +441,8 @@ def install(target, root, pack, with_hook=False):
             changes = migrate_registry_paths(root, registry, renamed)
         if hook_settings is not None:
             write_json_atomic(root / SETTINGS, hook_settings)
+        if mcp_settings is not None:
+            write_json_atomic(root / MCP_FILE, mcp_settings)
         if run_transaction(pack, target, root):
             raise ValueError('installer step failed')
     except BaseException as exc:
@@ -439,6 +467,10 @@ def install(target, root, pack, with_hook=False):
         print('hook     -> ' + ('added the Clickthrough Stop hook to ' if hook_settings is not None
                                 else 'the Clickthrough Stop hook is already in ') + SETTINGS
               + ' (docs/hooks.md says how to turn it off)')
+    if with_mcp:
+        print('mcp      -> ' + ('registered the read-only Clickthrough MCP server in ' if mcp_settings is not None
+                                else 'the Clickthrough MCP server is already in ') + MCP_FILE
+              + '; Claude Code asks each person to approve it once, and it needs a python3 with PyYAML (docs/mcp.md)')
     print('Backup of replaced files: ' + str(backup))
 
 

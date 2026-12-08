@@ -11,6 +11,8 @@
 # Options, after the project path (claude, both and plugin modes only):
 #   --with-hook   add the Clickthrough Stop hook to the project's .claude/settings.json
 #                 (docs/hooks.md); without it no Claude Code settings are touched
+#   --with-mcp    register the read-only MCP server in the project's .mcp.json
+#                 (docs/mcp.md); without it .mcp.json is not touched
 #
 # Safe to run again: it updates the skills, guide and scripts, and leaves
 # your registry (flows.yaml), tool-gaps.md and run folders alone. It never
@@ -27,7 +29,7 @@
 # so use claude mode when cloud sessions need the skills.
 set -euo pipefail
 
-usage() { sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+usage() { sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 
 if [ $# -ge 2 ] && [ "${!#}" != "--transaction" ]; then
   exec python3 "$(dirname "${BASH_SOURCE[0]}")/scripts/ct-install.py" "$@"

@@ -674,5 +674,87 @@ class WithHookTest(unittest.TestCase):
         self.assertIn('--with-hook', out.stdout)
 
 
+MCP_ENTRY = {'command': 'python3', 'args': ['${CLAUDE_PROJECT_DIR:-.}/.clickthrough/bin/ct-mcp.py',
+                                            '--project', '${CLAUDE_PROJECT_DIR:-.}']}
+
+
+class WithMcpTest(unittest.TestCase):
+    """--with-mcp registers the read-only server in the project's .mcp.json and nowhere else."""
+
+    def test_fresh_project_gets_exactly_the_entry_and_a_rerun_changes_nothing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out = install_with(root, 'claude', '--with-mcp')
+            self.assertEqual(out.returncode, 0, out.stderr)
+            self.assertEqual(json.loads((root / '.mcp.json').read_text()), {'mcpServers': {'clickthrough': MCP_ENTRY}})
+            self.assertIn('approve', out.stdout)
+            self.assertFalse((root / '.claude/settings.json').exists())
+            first = (root / '.mcp.json').read_bytes()
+            out = install_with(root, 'claude', '--with-mcp')
+            self.assertEqual(out.returncode, 0, out.stderr)
+            self.assertEqual((root / '.mcp.json').read_bytes(), first)
+
+    def test_other_servers_and_keys_are_kept(self):
+        other = {'command': 'node', 'args': ['server.js'], 'env': {'A': '1'}}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / '.mcp.json').write_text(json.dumps({'mcpServers': {'other': other}, 'extra': True}))
+            self.assertEqual(install_with(root, 'both', '--with-mcp', '--with-hook').returncode, 0)
+            data = json.loads((root / '.mcp.json').read_text())
+            self.assertEqual(data, {'mcpServers': {'other': other, 'clickthrough': MCP_ENTRY}, 'extra': True})
+            self.assertEqual(clickthrough_stop_entries(json.loads((root / '.claude/settings.json').read_text())),
+                             example_stop_entries())
+
+    def test_conflicting_or_unreadable_file_is_refused_before_any_change(self):
+        for text in ('{"mcpServers": {"clickthrough": {"command": "something-else"}}}', '{"mcpServers": []}', '{nope'):
+            with self.subTest(text=text), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                self.assertEqual(install(root, 'claude').returncode, 0)
+                (root / '.mcp.json').write_text(text)
+                state = snapshot(root)
+                out = install_with(root, 'claude', '--with-mcp')
+                self.assertNotEqual(out.returncode, 0)
+                self.assertIn('No files changed', out.stderr)
+                self.assertEqual(snapshot(root), state)
+
+    def test_without_the_flag_no_mcp_file_is_written(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.assertEqual(install_with(root, 'claude', '--with-hook').returncode, 0)
+            self.assertFalse((root / '.mcp.json').exists())
+
+    def test_failure_after_the_merge_removes_the_new_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root = base / 'project'
+            root.mkdir()
+            pack = scripted_pack(base, 'grep -q ct-mcp.py "$2/.mcp.json" || exit 9\nexit 1\n')
+            out = run(root, sys.executable, str(pack / 'scripts/ct-install.py'), 'claude', str(root), '--with-mcp')
+            self.assertNotEqual(out.returncode, 0)
+            self.assertIn('restored', out.stderr)
+            self.assertFalse((root / '.mcp.json').exists())
+
+    def test_registered_command_starts_the_server_and_lists_its_tools(self):
+        from test_ct_mcp import Session
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.assertEqual(install_with(root, 'claude', '--with-mcp').returncode, 0)
+            entry = json.loads((root / '.mcp.json').read_text())['mcpServers']['clickthrough']
+            args = [a.replace('${CLAUDE_PROJECT_DIR:-.}', str(root)) for a in entry['args']]
+            self.assertEqual(entry['command'], 'python3')
+            session = Session.__new__(Session)  # the MCP tests' harness, started with this exact command line
+            session.process = subprocess.Popen([sys.executable, *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                               stderr=subprocess.PIPE, text=True)
+            session.lines, session.next_id = [], 0
+            self.addCleanup(session.dispose)
+            self.assertEqual(session.handshake()['result']['serverInfo']['name'], 'clickthrough')
+            names = {tool['name'] for tool in session.request('tools/list')['result']['tools']}
+            self.assertIn('ct_status', names)
+            self.assertIn('ct_check', names)
+
+    def test_usage_lists_the_option(self):
+        self.assertIn('--with-mcp', run(ROOT, 'bash', str(ROOT / 'install.sh')).stdout)
+
+
 if __name__ == '__main__':
     unittest.main()
