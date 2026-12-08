@@ -23,11 +23,13 @@ It uses only the Python standard library and PyYAML. It decodes PNG itself.
   fonts installed in the image are the same on every run.
 - Screenshots are full-page, so a page that grows or shrinks by one line has a
   different height. That is reported as "changed" with both sizes. The area
-  both images cover is still compared: the reason names the first row where
+  both images cover is still compared, at a tolerance no looser than the
+  default whatever `--tolerance` says: the reason names the first row where
   they differ, `overlap` gives the changed pixels and regions there, and a
   diff of that area is written. Everything below the first difference has
   usually just moved, so look at that row first. If the shared area is the
-  same, the reason says the difference is only in the extra rows or columns.
+  same, the reason says the difference is only in the extra rows or columns;
+  if it is all ignored, the reason says nothing there was compared.
 - Colour profiles and gamma chunks in the PNG are ignored: raw pixel values are
   compared.
 
@@ -173,13 +175,19 @@ person could see. A different machine or browser build changes far more than
 a few levels (text shifts by whole pixels), so raising the tolerance does not
 make baselines portable; take them in the same environment instead.
 
-Loosening is allowed but never silent. If a step is `same` only because of a
-`--tolerance` above 2 or a nonzero `--max-changed` (it would be `changed` with
-the defaults), the step carries `"loosened": true` and
-`changed_pixels_at_defaults`, the report lists it in `loosened_steps` with a
-`notice`, the notice is printed to stderr, and the assertion's observed text
-starts with `SAME ONLY WITH LOOSENED SETTINGS`. It still passes: the person
-who chose the setting decides, and the result says what they decided.
+Loosening is allowed but never silent. A step is loosened when it is `same`
+only because of a `--tolerance` above 2 or a nonzero `--max-changed` (it would
+be `changed` with the defaults), or because a `--max-ignored` above 0.25 let
+ignore regions cover more than a quarter of the image (with the defaults it
+cannot be compared; with everything ignored, nothing was compared at all). The
+step then carries `"loosened": true`, `loosened_by` (the options responsible)
+and, for the first case, `changed_pixels_at_defaults`; the report lists it in
+`loosened_steps` with a `notice`, printed to stderr too. The recorded
+assertion has outcome `same_loosened`, `"flag": "loosened settings"` and
+`loosened_by`, and its observed text starts with `SAME ONLY WITH LOOSENED
+SETTINGS`, so the record a runner keeps shows the qualification, not only this
+command's output. It still passes: the person who chose the setting decides,
+and the result says what they decided.
 `--tolerance 255` makes every image of the right size `same`, so read such a
 result as "not compared".
 
@@ -193,7 +201,8 @@ merged, largest region first.
 When any pixel changed, a diff image is written to
 `.clickthrough/runs/<run>/visual/<flow>/step-<N>-diff.png`: the baseline faded,
 changed pixels in red, ignored regions tinted blue. A later compare of the same
-run overwrites it.
+run overwrites it. If the folder cannot be written, the step keeps its verdict,
+`diff_error` says why, and the assertion is still recorded.
 
 ### Assertions
 

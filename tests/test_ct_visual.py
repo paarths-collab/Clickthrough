@@ -408,6 +408,89 @@ class CompareTests(Project):
                              self.root)[0], 1)
 
 
+class LoosenedAndUnwritableTests(Project):
+    def recorded(self, *extra):
+        target = Path(self.root, "assertions.json")
+        code, report, err = self.compare(*extra, env={"CT_ASSERTIONS_FILE": str(target)})
+        return code, report, err, json.loads(target.read_text())
+
+    def test_a_loosened_pass_is_flagged_in_the_recorded_assertion(self):
+        # The readiness gate reads recorded assertions, not stderr: the label must be in the record.
+        self.approve(1, self.write("shots/base.png", encode(64, 48, page(64, 48, block=(4, 4, 10, 6)))))
+        self.shot(1, page(64, 48))
+        code, report, _, recorded = self.recorded("--tolerance", "255")
+        self.assertEqual(code, 0)
+        self.assertEqual((recorded[0]["passed"], recorded[0]["flag"]), (True, "loosened settings"))
+        self.assertEqual(recorded[0]["loosened_by"], ["--tolerance"])
+        sys.path.insert(0, os.path.join(ROOT, "scripts"))
+        import ct_core
+        self.assertIsNone(ct_core.assertion_problem(recorded))
+        # Not loosened: no flag at all.
+        self.shot(1, page(64, 48, block=(4, 4, 10, 6)))
+        Path(self.root, "assertions.json").unlink()
+        _, _, _, recorded = self.recorded("--tolerance", "255")
+        self.assertNotIn("flag", recorded[0])
+
+    def test_a_pass_only_because_max_ignored_was_raised_is_loosened(self):
+        self.approve(1, self.write("shots/base.png", encode(64, 48, page(64, 48))),
+                     "--ignore", "0,0,64,48 everything", "--max-ignored", "1")
+        self.shot(1, [bytes(64 * 4)] * 48)   # a completely different page
+        code, report, _ = self.compare()
+        self.assertEqual((code, report["steps"][0]["verdict"]), (4, "cannot compare"))
+        code, report, err, recorded = self.recorded("--max-ignored", "1")
+        step = report["steps"][0]
+        self.assertEqual((code, step["verdict"], step["loosened"], step["compared_pixels"]), (0, "same", True, 0))
+        self.assertEqual(step["loosened_by"], ["--max-ignored"])
+        self.assertEqual(recorded[0]["flag"], "loosened settings")
+        self.assertTrue(recorded[0]["observed"].startswith("SAME ONLY WITH LOOSENED SETTINGS"), recorded[0]["observed"])
+        self.assertIn("--max-ignored", err)
+
+    def test_a_size_change_is_located_at_the_default_tolerance_even_when_loosened(self):
+        self.approve(1, self.write("shots/base.png", encode(64, 48, page(64, 48, block=(4, 4, 10, 6)))))
+        cur = [bytearray(r) for r in page(64, 60, block=(4, 4, 10, 6))]
+        for y in range(4, 10):
+            cur[y][4 * 4:14 * 4] = b"\x2a\x4a\x8a\xff" * 10   # recoloured by 10/255
+        self.shot(1, cur, height=60)
+        for extra in ((), ("--tolerance", "16"), ("--tolerance", "255")):
+            with self.subTest(extra=extra):
+                code, report, _ = self.compare(*extra)
+                step = report["steps"][0]
+                self.assertEqual((code, step["verdict"]), (4, "changed"))
+                self.assertIn("first differ at row 4", step["reason"])
+                self.assertTrue(Path(self.root, step["diff"]).is_file())
+
+    def test_a_size_change_whose_shared_area_is_all_ignored_says_so(self):
+        self.approve(1, self.write("shots/base.png", encode(64, 48, page(64, 48))),
+                     "--ignore", "0,0,64,48 everything", "--max-ignored", "1")
+        self.shot(1, page(64, 60), height=60)
+        code, report, _ = self.compare("--max-ignored", "1")
+        step = report["steps"][0]
+        self.assertEqual((code, step["verdict"]), (4, "changed"))
+        self.assertNotIn("is the same", step["reason"])
+        self.assertIn("nothing in the 64x48 area both cover was compared", step["reason"])
+
+    @unittest.skipIf(hasattr(os, "geteuid") and os.geteuid() == 0, "root can write anywhere")
+    def test_an_unwritable_run_folder_still_records_the_failure(self):
+        self.approve(1, self.write("shots/base.png", encode(64, 48, page(64, 48))))
+        self.approve(2, self.write("shots/base2.png", encode(64, 48, page(64, 48))))
+        self.shot(1, [bytes(64 * 4)] * 60, height=60)   # size changed
+        self.shot(2, [bytes(64 * 4)] * 48)              # same size, changed
+        run_folder = Path(self.root, ".clickthrough/runs/browser-1")
+        run_folder.chmod(0o555)
+        try:
+            code, report, err, recorded = self.recorded()
+        finally:
+            run_folder.chmod(0o755)   # before tearDown removes the folder
+        self.assertEqual(code, 4, err)
+        self.assertNotIn("Traceback", err)
+        self.assertEqual([r["passed"] for r in recorded], [False, False])
+        for step in report["steps"]:
+            self.assertEqual(step["verdict"], "changed")
+            self.assertNotIn("diff", step)
+            self.assertIn("diff not written", step["diff_error"])
+        self.assertIn("diff not written", recorded[0]["observed"])
+
+
 class IgnoreTests(Project):
     def test_ignore_region_excludes_clock_and_is_counted(self):
         self.approve(1, self.write("shots/base.png", encode(64, 48, page(64, 48, block=(50, 0, 10, 4)))),

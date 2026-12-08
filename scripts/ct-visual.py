@@ -13,8 +13,9 @@ runner assertions (expected / observed / passed); when CT_ASSERTIONS_FILE is
 set they are appended to it.
 
 Verdicts: same, changed, cannot compare, no baseline. Only "same" passes. A step that is
-"same" only because --tolerance or --max-changed was loosened beyond the defaults is labelled
-loosened (verdict "same", "loosened": true, and the assertion says so), never a plain "same".
+"same" only because --tolerance, --max-changed or --max-ignored was loosened beyond the defaults
+is labelled loosened (verdict "same", "loosened": true), and its recorded assertion carries
+"flag": "loosened settings" for the readiness gate: never a plain "same".
 Exit 0: every step is the same. 4: a change, a step that cannot be compared or
 has no baseline. 1: invalid input. Standard library and PyYAML only; PNG is
 decoded here (8-bit greyscale, grey+alpha, RGB, RGBA, palette; not interlaced).
@@ -58,6 +59,9 @@ CELL = 16                    # changed pixels are clustered on a 16 px grid
 # Per-channel difference not counted as a change. Repeated captures of the same page in one browser image
 # were bit-identical, so this is only room for rounding; a difference a person could see is counted.
 DEFAULT_TOLERANCE = 2
+DEFAULT_MAX_IGNORED = 0.25
+# On a passing assertion reached only with loosened settings, as ct_quick.py flags "browser clock only".
+LOOSENED_FLAG = 'loosened settings'
 DIM = bytes(255 - (255 - v) // 4 for v in range(256))   # faded baseline under the diff marks
 BYTE = (255).__and__
 FLAT = re.compile(b'\\x00{16,}')
@@ -654,18 +658,23 @@ def compare(root, args):
         if (base.width, base.height) != (cur.width, cur.height):
             # Still say where: compare the area both images cover, so a defect that changes the page
             # height (a hidden paragraph, a larger font) is located, not only reported as two sizes.
+            # The step is "changed" whatever the settings, so it is located at no looser tolerance than the
+            # default: a loosened --tolerance must not point the reader away from a real difference.
             width, height = min(base.width, cur.width), min(base.height, cur.height)
-            found, diff = compare_images(crop(base, width, height), crop(cur, width, height), args.tolerance,
+            tolerance = min(args.tolerance, DEFAULT_TOLERANCE)
+            found, diff = compare_images(crop(base, width, height), crop(cur, width, height), tolerance,
                                          entry['ignore'], args.max_regions)
-            overlap = {'width': width, 'height': height, **found}
+            overlap = {'width': width, 'height': height, 'tolerance': tolerance, **found}
             reason = f'size changed: baseline {base.width}x{base.height}, screenshot {cur.width}x{cur.height}'
-            if found['changed_pixels']:
-                out_dir.mkdir(parents=True, exist_ok=True)
-                target = out_dir / f'step-{step}-diff.png'
-                target.write_bytes(png_bytes(width, height, diff))
-                overlap['diff'] = item['diff'] = str(target.relative_to(root))
+            if not found['compared_pixels']:
+                reason += f'; nothing in the {width}x{height} area both cover was compared (all of it is ignored)'
+            elif found['changed_pixels']:
+                written = write_diff(root, out_dir, step, width, height, diff, item)
+                if written:
+                    overlap['diff'] = written
                 reason += (f'; in the {width}x{height} area both cover, the pages first differ at row '
-                           f'{found["first_changed_row"]} ({found["changed_pixels"]} changed pixels, diff {item["diff"]})')
+                           f'{found["first_changed_row"]} ({found["changed_pixels"]} changed pixels, '
+                           + (f'diff {written})' if written else f'{item["diff_error"]})'))
             else:
                 reason += (f'; the {width}x{height} area both cover is the same, so the difference is in the '
                            'rows or columns only one of them has')
@@ -680,18 +689,23 @@ def compare(root, args):
         # For a whole count, "more than limit" is "more than floor(limit)": the most changed pixels still "same".
         item.update(tolerance=args.tolerance, max_changed_pixels=int(limit))
         item['verdict'] = 'changed' if found['changed_pixels'] > limit else 'same'
-        if item['verdict'] == 'same' and (args.tolerance > DEFAULT_TOLERANCE or args.max_changed > 0):
-            # Would the defaults have called it changed? Then "same" is only the loosened settings' doing.
-            strict = found['changed_pixels']
-            if args.tolerance != DEFAULT_TOLERANCE:
-                strict = compare_images(base, cur, DEFAULT_TOLERANCE, entry['ignore'], 0)[0]['changed_pixels']
-            if strict:
-                item.update(loosened=True, changed_pixels_at_defaults=strict)
+        if item['verdict'] == 'same':
+            # Would the defaults have refused it? Then "same" is only the loosened settings' doing.
+            loosened_by = []
+            if found['ignored_pixels'] > DEFAULT_MAX_IGNORED * base.width * base.height:
+                loosened_by.append('--max-ignored')   # at the defaults: cannot compare
+            if args.tolerance > DEFAULT_TOLERANCE or args.max_changed > 0:
+                strict = found['changed_pixels']
+                if args.tolerance > DEFAULT_TOLERANCE:
+                    strict = compare_images(base, cur, DEFAULT_TOLERANCE, entry['ignore'], 0)[0]['changed_pixels']
+                if strict:
+                    item['changed_pixels_at_defaults'] = strict
+                    loosened_by += [name for name, on in (('--tolerance', args.tolerance > DEFAULT_TOLERANCE),
+                                                          ('--max-changed', args.max_changed > 0)) if on]
+            if loosened_by:
+                item.update(loosened=True, loosened_by=loosened_by)
         if found['changed_pixels']:
-            out_dir.mkdir(parents=True, exist_ok=True)
-            target = out_dir / f'step-{step}-diff.png'
-            target.write_bytes(png_bytes(base.width, base.height, diff))
-            item['diff'] = str(target.relative_to(root))
+            write_diff(root, out_dir, step, base.width, base.height, diff, item)
         results.append(item)
     loosened = [r['step'] for r in results if r.get('loosened')]
     report = {'flow': args.flow, 'run': args.run, 'viewport': viewport, 'tolerance': args.tolerance,
@@ -700,10 +714,25 @@ def compare(root, args):
     if loosened:
         report['loosened_steps'] = loosened
         report['notice'] = (f'step(s) {", ".join(loosened)} are "same" only with loosened settings (--tolerance '
-                            f'{args.tolerance}, --max-changed {args.max_changed}); with the defaults (tolerance '
-                            f'{DEFAULT_TOLERANCE}, no changed pixel) they are changed')
+                            f'{args.tolerance}, --max-changed {args.max_changed}, --max-ignored {args.max_ignored}); '
+                            f'with the defaults (tolerance {DEFAULT_TOLERANCE}, no changed pixel, at most '
+                            f'{DEFAULT_MAX_IGNORED:.0%} ignored) they are not "same"')
     return {**report,
             'steps': results, 'assertions': [assertion(args.flow, r, args) for r in results]}
+
+
+def write_diff(root, out_dir, step, width, height, diff, item):
+    """Write the diff PNG and name it in item; a folder that cannot be written is reported, not fatal,
+    so the verdict and its assertion are still recorded."""
+    try:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        target = out_dir / f'step-{step}-diff.png'
+        target.write_bytes(png_bytes(width, height, diff))
+    except OSError as exc:
+        item['diff_error'] = f'diff not written: {exc.strerror or exc}'
+        return None
+    item['diff'] = str(target.relative_to(root))
+    return item['diff']
 
 
 def assertion(flow, r, args):
@@ -725,14 +754,22 @@ def assertion(flow, r, args):
             observed = (f'{verdict}: {r["changed_pixels"]} of {r["compared_pixels"]} compared pixels '
                         f'changed ({r["changed_fraction"]:.4%}) in {r["regions_total"]} region(s); '
                         f'{r["ignored_fraction"]:.1%} of the image ignored ({r["ignore_regions"]} region(s))')
-            if r.get('loosened'):
+            if r.get('changed_pixels_at_defaults'):
                 observed += (f'; with the defaults (tolerance {DEFAULT_TOLERANCE}, no changed pixel) '
                              f'{r["changed_pixels_at_defaults"]} pixel(s) changed')
+            if '--max-ignored' in r.get('loosened_by', ()):
+                observed += (f'; more than the default {DEFAULT_MAX_IGNORED:.0%} of the image is ignored, so with the '
+                             'defaults it cannot be compared')
             if r.get('diff'):
                 observed += f'; diff {r["diff"]}'
+            if r.get('diff_error'):
+                observed += f'; {r["diff_error"]}'
     outcome = 'same_loosened' if r.get('loosened') else r['verdict'].replace(' ', '_')
-    return {'expected': expected, 'observed': observed, 'passed': r['verdict'] == 'same',
-            'outcome': outcome, 'flow': flow, 'step': r['step']}
+    record = {'expected': expected, 'observed': observed, 'passed': r['verdict'] == 'same',
+              'outcome': outcome, 'flow': flow, 'step': r['step']}
+    if r.get('loosened'):
+        record.update(flag=LOOSENED_FLAG, loosened_by=r['loosened_by'])
+    return record
 
 
 def append_assertions(path, items):
@@ -780,8 +817,9 @@ def main(argv=None):
     cmp_.add_argument('--max-changed', type=float, default=0.0,
                       help='fraction of compared pixels allowed to change and still be "same" (default 0); '
                            'a step that is "same" only because of it is labelled loosened')
-    cmp_.add_argument('--max-ignored', type=float, default=0.25,
-                      help='cannot compare when ignore regions cover more than this fraction (default 0.25)')
+    cmp_.add_argument('--max-ignored', type=float, default=DEFAULT_MAX_IGNORED,
+                      help=f'cannot compare when ignore regions cover more than this fraction (default '
+                           f'{DEFAULT_MAX_IGNORED}); a step that is "same" only because of a higher value is labelled loosened')
     cmp_.add_argument('--max-regions', type=int, default=20, help='changed regions listed per step (default 20)')
     args = parser.parse_args(argv)
     root = Path(args.root).resolve()
