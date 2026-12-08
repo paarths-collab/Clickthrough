@@ -627,6 +627,11 @@ def junit_results(data, since=None, notes=None):
             if tag in kids:
                 outcome = label
                 message = element_message(kids[tag])
+                if tag == 'skipped' and kids[tag].get('type') == 'pytest.xfail':
+                    # pytest writes an expected failure as <skipped type="pytest.xfail">: the test ran and
+                    # failed as its marker says. A non-strict xpass is written as a plain pass and a strict
+                    # one as a <failure>, so those keep pytest's own result.
+                    outcome = 'xfail'
                 break
         results.append({'name': case.get('name') or '(unnamed test)', 'group': case.get('classname') or '',
                         'outcome': outcome, 'message': message})
@@ -888,6 +893,12 @@ def to_assertions(results, allow_skips, case_ids, check_ids):
             if allow_skips:
                 continue
             observed, passed = 'skipped: the test did not run', False
+        elif r['outcome'] == 'xfail':
+            # Never a pass of the flow, and not a skip either, so --allow-skips does not drop it.
+            message = sanitize(r['message'], MESSAGE_CAP)
+            observed = ('expected failure (xfail): the test ran and failed, as its marker expects'
+                        + (': ' + message if message else ''))
+            passed = False
         else:
             message = sanitize(r['message'], MESSAGE_CAP)
             observed = r['outcome'] + (': ' + message if message else '')
@@ -918,6 +929,9 @@ def convert(args, kind):
     out = args.out or os.environ.get('CT_ASSERTIONS_FILE')
     failing = sum(1 for a in assertions if not a['passed'])
     summary = f'{len(assertions)} assertions, {failing} not passed, {skipped} skipped' + (' (omitted by --allow-skips)' if args.allow_skips and skipped else '')
+    expected_failures = sum(1 for r in results if r['outcome'] == 'xfail')
+    if expected_failures:
+        summary += f', {expected_failures} expected failure(s) (xfail), counted as not passed'
     if out:
         atomic_json(out, assertions)
         print('ct-adopt: wrote ' + summary, file=sys.stderr)

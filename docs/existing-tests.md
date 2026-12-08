@@ -161,6 +161,12 @@ ct-adopt.py from-json  report.json --since 2026-01-05T10:00:00Z
   ("skipped: the test did not run"), because a skipped test is not evidence. Pass
   `--allow-skips` to leave them out; the count is printed on stderr, which the
   runner keeps in `output.txt`.
+- A pytest expected failure (`xfail`, written as `<skipped type="pytest.xfail">`)
+  is recorded as "expected failure (xfail): the test ran and failed" with
+  `passed: false`: it is not evidence that the flow works, and `--allow-skips`
+  does not leave it out. An unexpected pass keeps pytest's own result: a
+  non-strict `xpass` is written as a plain pass and counts as passed; with
+  `xfail_strict` it is a failure.
 - JUnit `failure` and `error` and the other runners' failed states are `passed:
   false`, with the failure message. When a JUnit element has both a `message`
   attribute and a body, both are kept: the attribute, then the first and last

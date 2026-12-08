@@ -532,6 +532,32 @@ class ConvertTest(TempProject):
         self.assertEqual([a['expected'] for a in data], ['a'])
         self.assertIn('1 skipped', result.stderr)
 
+    def test_pytest_xfail_is_an_expected_failure_never_a_pass_or_a_skip(self):
+        # As pytest --junitxml writes them: xfail, non-strict xpass (a plain pass), strict xpass (a failure).
+        xml = junit('<testcase classname="t" name="test_ok"/>',
+                    '<testcase classname="t" name="test_known_bug"><skipped type="pytest.xfail" message="bug 12" /></testcase>',
+                    '<testcase classname="t" name="test_xpass"/>',
+                    '<testcase classname="t" name="test_xpass_strict"><failure message="[XPASS(strict)] fixed now" /></testcase>',
+                    '<testcase classname="t" name="test_later"><skipped type="pytest.skip" message="not today">t.py:3: not today</skipped></testcase>')
+        for extra in ((), ('--allow-skips',)):
+            with self.subTest(extra):
+                result, data = self.convert(self.report(xml), 'from-junit', None, *extra)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                by = {a['expected']: a for a in data}
+                self.assertFalse(by['test_known_bug']['passed'])
+                self.assertEqual(by['test_known_bug']['observed'],
+                                 'expected failure (xfail): the test ran and failed, as its marker expects: bug 12')
+                self.assertTrue(by['test_xpass']['passed'])
+                self.assertFalse(by['test_xpass_strict']['passed'])
+                self.assertIn('XPASS(strict)', by['test_xpass_strict']['observed'])
+                self.assertEqual('test_later' in by, not extra)
+                self.assertIn('1 skipped', result.stderr)
+                self.assertIn('1 expected failure(s) (xfail), counted as not passed', result.stderr)
+        # A report of only expected failures ran, so it is converted (all not passed), not refused as skipped.
+        result, data = self.convert(self.report(junit('<testcase name="a"><skipped type="pytest.xfail"/></testcase>')))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([a['passed'] for a in data], [False])
+
     def test_stale_report_is_refused(self):
         xml = junit('<testcase name="a"/>')
         path = self.report(xml, age=3600)
