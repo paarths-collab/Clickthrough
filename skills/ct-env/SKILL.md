@@ -1,6 +1,6 @@
 ---
 name: ct-env
-description: Build a disposable, local, test-only copy of the whole product - every service, seeded data, a test account per role, an inbox for email - started and reset with one command, and saved so every later audit and CI run reuses it. Use when the product cannot be started for testing, when ct-preflight is blocked, or when asked to set up a test environment.
+description: Build a disposable, local, test-only copy of the whole product - every service, seeded data, a test account per role, an inbox for email - saved in the flows.yaml run block and started, seeded, reset and stopped with ct-env.py, so every later audit and CI run reuses it. Use when the product cannot be started for testing, when ct-preflight is blocked, when asked to set up a test environment, or to start, seed or reset one that is already recorded.
 ---
 
 # A test copy of the product, once, for every run after
@@ -20,20 +20,37 @@ save it, and reuse it. Commit only when the user authorized it.
   stand-in at the network edge, built from what this product actually
   calls. List every stand-in: results through a stand-in are not proof the
   real service works.
+- **`ct-env.py` only touches the local target.** It refuses staging,
+  production, anything without `confirmed_by` and `data: writable-test`, and any
+  non-loopback `base_url`. It never adopts or stops a process it did not start.
+  A staging or sandbox service is used as a dependency of the local stack
+  (step 2), not started or reset by this tool.
 - **Respect the project's rules.** If containers are not allowed, use
   native packages (system package manager, nix, language toolchains).
 
-## What to build, in `clickthrough-tests/stack/`
+## What to build, in `clickthrough-tests/stack/`, and save in `run:`
 
-| File | Does |
+The stack is saved as the `run:` block of `.clickthrough/flows.yaml`, and
+`ct-env.py` is the one command that executes it. Do not leave "how to start it"
+in a README or in your head: put it in the registry, then prove it with the tool.
+
+| Where | What |
 |---|---|
-| `up` | Start everything from nothing; wait until each part answers; print the URLs. |
-| `seed` | Load the test data: at least one account per role, two tenants if the product has tenants, an empty account for first-visit flows. |
-| `reset` | Back to the seeded state in seconds, between flows. |
-| `down` | Stop everything and remove what `up` created. |
-| `env.test` | The environment variables the product needs, with local values only. |
-| `accounts.md` | Each test account: role, tenant, how to sign in. |
-| `README.md` | What runs, how, every stand-in and what it does not cover, and what a run on a fresh machine needs installed. |
+| `run.install`, `run.boot` | Install once; start everything in the foreground (`docker compose up`, not `up -d`). `ct-env.py up` runs it as a managed background process group, waits for each check in `run.services`, and records pid and log under `.clickthrough/runs/env/`. |
+| `run.seed` | Load the test data: at least one account per role, two tenants if the product has tenants, an empty account for first-visit flows. |
+| `run.reset` | Back to the seeded state in seconds, between flows. Required: `ct-env.py reset` fails if it is missing. |
+| `run.stop`, `run.services`, `run.base_url` | A stop command only if `boot` leaves daemons behind (the tool already stops the process group it started); one `{name, check: "GET /health"}` or `{name, check: "TCP localhost:PORT"}` per part; the local URL. |
+| `run.env` | The NAMES of the shell variables the product needs, for example `[DATABASE_URL, CT_OWNER_PASSWORD]`. Only these reach the product, plus a minimal base. Local values go in your shell or a git-ignored file, never in the registry. |
+| `personas` | Each kind of user, with an `auth` hint that names the variables holding the credentials, never the credentials. `ct-env.py personas` lists them. |
+| `targets` | A `local` entry with `data: writable-test` and `confirmed_by`. The tool refuses anything else and any non-loopback `base_url`. |
+
+Commands are argument arrays (preferred) or strings; a string runs through
+`bash -c`. Put the real work in scripts under `clickthrough-tests/stack/`
+(`seed`, `reset`, optional `up`/`down` wrappers for CI) and point `run:` at them.
+Keep beside them: `env.test` (variable names and local-only values for people
+to export), `accounts.md` (each test account: role, tenant, how to sign in) and
+`README.md` (what runs, every stand-in and what it does not cover, what a fresh
+machine needs). Full reference: `docs/environments.md`.
 
 Plus, when the product sends email or messages: a way for tests to read
 every message (a mail catcher for SMTP, the `ct-double` email preset for
@@ -74,17 +91,24 @@ runs are predictable.
    **Email:** a product that sends through a provider's API never reaches
    an SMTP mail catcher. Find how it sends (SDK, API URL, SMTP) and catch
    it at that point.
-3. **Build `up`, `seed`, `reset`, `down`.** Apply the product's real
-   migrations or schema; never hand-write a schema the repo already has.
-4. **Prove it from scratch:** `down`, then `up`, `seed`; every part
-   answers; sign in as each role; send one email and read it from the
-   inbox; `reset` and check the data is back; `down` leaves nothing
-   running.
-5. **Record it:** fill `run.boot`, `run.seed`, `run.reset`, `run.stop` in
-   `.clickthrough/flows.yaml`, and add to `.clickthrough/tool-gaps.md` anything
-   the stack still cannot do.
+3. **Build the commands** for `boot`, `seed` and `reset` (and `install`).
+   Apply the product's real migrations or schema; never hand-write a schema
+   the repo already has.
+4. **Save it** in the `run:` block (`install`, `boot`, `seed`, `reset`,
+   `stop`, `base_url`, `services`, `env`, `stubs`), the `local` target and the
+   `personas`, and add to `.clickthrough/tool-gaps.md` anything the stack still
+   cannot do.
+5. **Prove it from scratch with the tool, not by hand:**
+   `python .clickthrough/bin/ct-env.py down`, then `up` and `seed`; `status`
+   says healthy; `personas` lists every role and each variable is set; sign in
+   as each role; send one email and read it from the inbox; change some data,
+   `reset`, and check it is back; `down` leaves nothing running (the tool
+   reports a port that still answers). If `up` refuses because the port is in
+   use, something else owns it: find out what, do not kill it.
 6. **Offer CI.** The template `.clickthrough/templates/ci-github.yml` runs the
-   stack and the flow tests on every pull request. Adding a CI workflow
+   stack and the flow tests on every pull request (it calls
+   `clickthrough-tests/stack/up`, `seed` and `down`: make those thin wrappers
+   around `ct-env.py up`, `seed` and `down`). Adding a CI workflow
    changes the project: ask the human first.
 
 If a part cannot run locally at all, say exactly what is missing (a

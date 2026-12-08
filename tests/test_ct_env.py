@@ -1,0 +1,290 @@
+"""Tests for scripts/ct-env.py: up, seed, reset, down, status and personas."""
+import json
+import os
+from pathlib import Path
+import shlex
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+import urllib.request
+import yaml
+
+ROOT = Path(__file__).resolve().parent.parent
+SCRIPT = str(ROOT / 'scripts' / 'ct-env.py')
+
+APP = '''
+import json, os, sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+json.dump(sorted(os.environ), open("env-seen.json", "w"))
+
+def rows():
+    return json.load(open("data.json")) if os.path.exists("data.json") else []
+
+class Handler(BaseHTTPRequestHandler):
+    def reply(self, code, body):
+        self.send_response(code); self.end_headers(); self.wfile.write(body.encode())
+    def do_GET(self):
+        self.reply(200, json.dumps(rows()) if self.path == "/data" else "ok")
+    def do_POST(self):
+        json.dump(rows() + ["mutated"], open("data.json", "w")); self.reply(200, "ok")
+    def log_message(self, *args):
+        pass
+
+HTTPServer(("127.0.0.1", int(sys.argv[1])), Handler).serve_forever()
+'''
+SEED = 'import json; json.dump(["alice", "bob"], open("data.json", "w"))\n'
+SLEEP = 'import time; time.sleep(60)'
+
+
+def free_port():
+    with socket.socket() as sock:
+        sock.bind(('127.0.0.1', 0))
+        return sock.getsockname()[1]
+
+
+class EnvTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.port = free_port()
+        self.url = f'http://127.0.0.1:{self.port}'
+        (self.root / 'app.py').write_text(APP)
+        (self.root / 'seed.py').write_text(SEED)
+        self.extra = []
+        self.addCleanup(self.cleanup)
+
+    def cleanup(self):
+        self.ct('down')
+        for proc in self.extra:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            proc.wait()
+        self.tmp.cleanup()
+
+    def write(self, run=None, target=None, personas=None):
+        py = sys.executable
+        block = {'install': [py, '-c', 'open("installs.txt", "a").write("x")'],
+                 'boot': [py, 'app.py', str(self.port)],
+                 'seed': f'{shlex.quote(py)} seed.py',
+                 'reset': [py, 'seed.py'],
+                 'stop': 'stop the process started by boot',
+                 'base_url': self.url,
+                 'services': [{'name': 'api', 'check': 'GET /health'}],
+                 'env': ['CT_TEST_ALLOWED']}
+        block.update(run or {})
+        entry = {'name': 'local', 'url': self.url, 'data': 'writable-test', 'confirmed_by': 'Test Fixture'}
+        entry.update(target or {})
+        registry = {'version': 2, 'run': {k: v for k, v in block.items() if v is not None},
+                    'targets': [entry], 'personas': personas or []}
+        (self.root / '.clickthrough').mkdir(exist_ok=True)
+        (self.root / '.clickthrough/flows.yaml').write_text(yaml.safe_dump(registry))
+
+    def ct(self, *args, env=None):
+        full = {**os.environ, 'CT_TEST_ALLOWED': 'allowed-value', 'CT_TEST_LEAK': 'leaked-value', **(env or {})}
+        return subprocess.run([sys.executable, SCRIPT, '--project', str(self.root), *args],
+                              capture_output=True, text=True, env=full, timeout=120)
+
+    def state(self):
+        return json.loads((self.root / '.clickthrough/runs/env/local.json').read_text())
+
+    def get(self, path):
+        return urllib.request.urlopen(self.url + path, timeout=3).read().decode()
+
+    def alive(self, pgid):
+        try:
+            os.killpg(pgid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+
+    def test_up_seed_reset_down_leaves_nothing_running(self):
+        self.write()
+        # Fixture app has no /health route of its own: it answers 200 to every GET.
+        up = self.ct('up')
+        self.assertEqual(up.returncode, 0, up.stderr + up.stdout)
+        state = self.state()
+        self.assertTrue(self.alive(state['pgid']))
+        self.assertEqual(state['pid'], state['pgid'])
+        log = self.root / state['log']
+        self.assertTrue(log.is_file())
+        self.assertEqual(oct(log.stat().st_mode & 0o777), '0o600')
+        self.assertEqual((self.root / 'installs.txt').read_text(), 'x')
+
+        status = self.ct('status')
+        self.assertEqual(status.returncode, 0, status.stderr)
+        report = json.loads(status.stdout)
+        self.assertTrue(report['healthy'])
+        self.assertEqual(report['process'], 'running')
+        self.assertEqual(report['pid'], state['pid'])
+
+        seed = self.ct('seed')
+        self.assertEqual(seed.returncode, 0, seed.stderr + seed.stdout)
+        self.assertIn('bash -c', seed.stdout)
+        self.assertEqual(json.loads(self.get('/data')), ['alice', 'bob'])
+
+        urllib.request.urlopen(urllib.request.Request(self.url + '/x', method='POST'), timeout=3)
+        self.assertEqual(json.loads(self.get('/data')), ['alice', 'bob', 'mutated'])
+        reset = self.ct('reset')
+        self.assertEqual(reset.returncode, 0, reset.stderr + reset.stdout)
+        self.assertEqual(json.loads(self.get('/data')), ['alice', 'bob'])
+
+        down = self.ct('down')
+        self.assertEqual(down.returncode, 0, down.stderr + down.stdout)
+        self.assertFalse(self.alive(state['pgid']))
+        self.assertFalse((self.root / '.clickthrough/runs/env/local.json').exists())
+        with self.assertRaises(OSError):
+            self.get('/')
+        self.assertEqual(self.ct('status').returncode, 1)
+
+        # A second cycle does not reinstall.
+        self.assertEqual(self.ct('up').returncode, 0)
+        self.assertEqual((self.root / 'installs.txt').read_text(), 'x')
+        self.assertEqual(self.ct('down').returncode, 0)
+
+    def test_child_gets_minimal_environment_plus_allow_list(self):
+        self.write()
+        self.assertEqual(self.ct('up').returncode, 0)
+        seen = json.loads((self.root / 'env-seen.json').read_text())
+        self.assertIn('CT_TEST_ALLOWED', seen)
+        self.assertIn('CT_BASE_URL', seen)
+        self.assertNotIn('CT_TEST_LEAK', seen)
+
+    def test_port_in_use_is_refused_and_listener_untouched(self):
+        self.write()
+        with socket.socket() as listener:
+            listener.bind(('127.0.0.1', self.port))
+            listener.listen(1)
+            up = self.ct('up')
+            self.assertNotEqual(up.returncode, 0)
+            self.assertIn('already in use', up.stderr)
+            self.assertFalse((self.root / 'env-seen.json').exists(), 'boot must not have run')
+            self.assertFalse((self.root / '.clickthrough/runs/env/local.json').exists())
+            self.assertEqual(self.ct('down').returncode, 0)
+            self.assertEqual(self.ct('status').returncode, 1)
+            self.assertIn('did not start', json.loads(self.ct('status').stdout)['note'])
+            self.assertEqual(listener.getsockname()[1], self.port)
+
+    def test_non_local_or_unconfirmed_targets_are_refused(self):
+        cases = {
+            'staging name': dict(target={'name': 'staging'}, args=('--target', 'staging')),
+            'production name': dict(target={'name': 'production', 'data': 'read-only'}, args=('--target', 'production')),
+            'remote url': dict(run={'base_url': 'http://app.example.com:%d' % self.port}),
+            'remote target url': dict(target={'url': 'https://staging.example.com'}),
+            'read-only data': dict(target={'data': 'read-only'}),
+            'no confirmation': dict(target={'confirmed_by': ''}),
+            'unknown data': dict(target={'data': ''}),
+        }
+        for label, case in cases.items():
+            with self.subTest(label):
+                self.write(run=case.get('run'), target=case.get('target'))
+                for action in ('up', 'seed', 'reset', 'down', 'status'):
+                    result = self.ct(*case.get('args', ()), action)
+                    self.assertNotEqual(result.returncode, 0, f'{action}: {result.stdout}')
+                    self.assertTrue(result.stderr.startswith('Clickthrough ct-env:'), result.stderr)
+                self.assertFalse((self.root / 'env-seen.json').exists())
+                self.assertFalse((self.root / 'data.json').exists())
+
+    def test_missing_reset_fails_loudly(self):
+        self.write(run={'reset': None})
+        result = self.ct('reset')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('run.reset is not declared', result.stderr)
+        self.assertIn('will not skip', result.stderr)
+
+    def test_failing_and_slow_steps_are_reported_with_the_log(self):
+        self.write(run={'reset': [sys.executable, '-c', 'print("boom"); raise SystemExit(3)'],
+                        'seed': [sys.executable, '-c', SLEEP]})
+        result = self.ct('reset')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('exited 3', result.stderr)
+        self.assertIn('boom', result.stderr)
+        started = time.time()
+        slow = self.ct('--timeout', '1', 'seed')
+        self.assertNotEqual(slow.returncode, 0)
+        self.assertIn('exceeded 1', slow.stderr)
+        self.assertLess(time.time() - started, 20)
+
+    def test_unhealthy_stack_is_stopped_and_the_error_points_at_the_log(self):
+        self.write(run={'boot': [sys.executable, '-c', SLEEP]})
+        result = self.ct('up', '--wait', '2')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('not healthy after 2', result.stderr)
+        self.assertIn('local-boot.log', result.stderr)
+        self.assertFalse((self.root / '.clickthrough/runs/env/local.json').exists())
+        self.assertTrue((self.root / '.clickthrough/runs/env/local-boot.log').is_file())
+        self.assertFalse(self.ct('status').returncode == 0)
+
+    def test_boot_that_exits_with_error_fails_fast(self):
+        self.write(run={'boot': [sys.executable, '-c', 'print("cannot bind"); raise SystemExit(2)']})
+        started = time.time()
+        result = self.ct('up', '--wait', '30')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('exited 2', result.stderr)
+        self.assertIn('cannot bind', result.stderr)
+        self.assertLess(time.time() - started, 15)
+
+    def test_down_never_kills_a_process_it_did_not_start(self):
+        self.write()
+        stranger = subprocess.Popen([sys.executable, '-c', SLEEP], start_new_session=True)
+        self.extra.append(stranger)
+        env_dir = self.root / '.clickthrough/runs/env'
+        env_dir.mkdir(parents=True)
+        # A record whose pid now belongs to an unrelated process (wrong start time).
+        (env_dir / 'local.json').write_text(json.dumps({
+            'target': 'local', 'pid': stranger.pid, 'pgid': stranger.pid, 'proc_start': 'Mon Jan  1 00:00:00 2001',
+            'started_at': 'then', 'log': 'x.log', 'base_url': self.url}))
+        down = self.ct('down')
+        self.assertEqual(down.returncode, 0, down.stderr)
+        self.assertIn('did not start', down.stdout)
+        self.assertIsNone(stranger.poll())
+        self.assertFalse((env_dir / 'local.json').exists())
+        # With no record at all, down does nothing either.
+        down = self.ct('down')
+        self.assertIn('nothing to stop', down.stdout)
+        self.assertIsNone(stranger.poll())
+
+    def test_stop_command_runs_when_declared(self):
+        self.write(run={'stop': [sys.executable, '-c', 'open("stopped.txt", "w").write("yes")']})
+        self.assertEqual(self.ct('up').returncode, 0)
+        self.assertEqual(self.ct('down').returncode, 0)
+        self.assertEqual((self.root / 'stopped.txt').read_text(), 'yes')
+
+    def test_personas_print_names_never_values(self):
+        secret = 'hunter2-very-secret'
+        self.write(
+            target={'accounts': {'owner': 'CT_OWNER_EMAIL'}},
+            personas=[
+                {'id': 'P1', 'name': 'Owner', 'goal': 'Run projects', 'auth': 'sign in with $CT_OWNER_EMAIL and CT_OWNER_PASSWORD, seeded'},
+                {'id': 'P2', 'name': 'Member', 'goal': 'Join', 'auth': 'member@example.com / password ' + secret},
+                {'id': 'P3', 'name': 'Guest', 'goal': 'Browse', 'auth': 'token: ' + secret, 'env': ['CT_GUEST_TOKEN']},
+                {'id': 'P4', 'name': 'Admin', 'goal': 'Manage', 'auth': 'admin@example.com signs in with ' + secret + '-from-env', 'env': ['CT_ADMIN_PASSWORD']},
+            ])
+        result = self.ct('personas', env={'CT_OWNER_EMAIL': 'owner@example.com', 'CT_OWNER_PASSWORD': secret,
+                                          'CT_ADMIN_PASSWORD': secret + '-from-env'})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        out = result.stdout + result.stderr
+        self.assertNotIn(secret, out)
+        self.assertNotIn('owner@example.com', out)
+        for name in ('CT_OWNER_EMAIL', 'CT_OWNER_PASSWORD', 'CT_GUEST_TOKEN', 'CT_ADMIN_PASSWORD'):
+            self.assertIn(name, out)
+        self.assertIn('CT_OWNER_PASSWORD (set)', out)
+        self.assertIn('CT_GUEST_TOKEN (unset)', out)
+        self.assertEqual(out.count('hint withheld'), 2)
+        for pid in ('P1', 'P2', 'P3', 'P4'):
+            self.assertIn(pid, out)
+
+    def test_personas_does_not_need_a_runnable_target(self):
+        self.write(target={'confirmed_by': ''}, personas=[{'id': 'P1', 'name': 'Owner', 'auth': 'seeded'}])
+        result = self.ct('personas')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('P1', result.stdout)
+
+
+if __name__ == '__main__':
+    unittest.main()

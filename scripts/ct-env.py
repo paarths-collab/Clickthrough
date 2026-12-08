@@ -1,0 +1,541 @@
+#!/usr/bin/env python3
+"""Run the local test environment declared in the `run:` block of flows.yaml.
+
+  up        install if needed, boot as a managed process group, wait for each service
+  seed      run run.seed
+  reset     run run.reset (fails if none is declared)
+  down      stop what `up` started, and nothing else
+  status    JSON: is it up and healthy
+  personas  persona ids and how to become them (environment-variable NAMES only)
+
+Only a local target with `confirmed_by` and `data: writable-test` is operated on.
+Children get a minimal environment plus the names listed in `run.env`.
+"""
+import argparse
+import errno
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import socket
+import ssl
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from urllib.parse import urlparse
+import yaml
+from ct_core import atomic_json, redact
+
+LOOPBACK = ('localhost', '127.0.0.1', '::1')
+BASE_ENV = ('PATH', 'HOME', 'USER', 'LANG', 'LC_ALL', 'TMPDIR', 'TERM')
+STEP_TIMEOUT = {'install': 600, 'seed': 120, 'reset': 120, 'stop': 30}
+VAR = re.compile(r'[A-Za-z_][A-Za-z0-9_]*')
+SAFE = re.compile(r'[A-Za-z0-9_-]+')
+CREDENTIAL = re.compile(r'(?i)\b(?:pass(?:word|wd)?|pwd|secret|token|api[-_ ]?key)\b\s*(?:is|=|:)?\s*(\S+)')
+FILLER = {'from', 'in', 'via', 'stored', 'env', 'set', 'seeded', 'see', 'the', 'as', 'a', 'an',
+          'with', 'and', 'or', 'of', 'for', 'to', 'at', 'reset', 'file', 'variable', 'is', 'comes'}
+
+
+class EnvError(ValueError):
+    pass
+
+
+def say(text):
+    print(text, flush=True)
+
+
+# ---- registry and safety gate -------------------------------------------------
+
+def read_registry(root):
+    path = root / '.clickthrough/flows.yaml'
+    try:
+        data = yaml.safe_load(path.read_text())
+    except OSError:
+        raise EnvError('no .clickthrough/flows.yaml in ' + str(root))
+    if not isinstance(data, dict):
+        raise EnvError('flows.yaml must be a mapping')
+    return data
+
+
+def loopback_url(value, label):
+    url = urlparse(value) if isinstance(value, str) else None
+    if not url or url.scheme not in ('http', 'https') or not url.hostname:
+        raise EnvError(f'{label} must be an http(s) URL on this machine')
+    if url.hostname not in LOOPBACK:
+        raise EnvError(f'refusing: {label} points at {url.hostname}, not this machine. ct-env only runs a local test stack')
+    return url, url.port or (443 if url.scheme == 'https' else 80)
+
+
+def local_target(registry, name):
+    if not SAFE.fullmatch(name):
+        raise EnvError('target name must be letters, digits, _ or -')
+    if name in ('staging', 'production'):
+        raise EnvError(f'refusing target {name}: ct-env builds and resets a local disposable stack only')
+    entry = next((t for t in registry.get('targets') or [] if isinstance(t, dict) and t.get('name') == name), None)
+    if entry is None:
+        raise EnvError(f'no target named {name} under targets: in flows.yaml')
+    if not entry.get('confirmed_by'):
+        raise EnvError(f'target {name} needs confirmed_by: who or what checked that it is a test target')
+    if entry.get('data') != 'writable-test':
+        raise EnvError(f'target {name} needs data: writable-test; ct-env resets data and will not touch anything else')
+    run = registry.get('run')
+    if not isinstance(run, dict):
+        raise EnvError('flows.yaml has no run: block')
+    url, port = loopback_url(run.get('base_url'), 'run.base_url')
+    if entry.get('url'):
+        _, target_port = loopback_url(entry['url'], f'target {name} url')
+        if target_port != port:
+            raise EnvError(f'target {name} url and run.base_url use different ports')
+    return entry, run, url, port
+
+
+# ---- commands, environment, processes ------------------------------------------
+
+def command_of(run, key):
+    """(argv, via_bash) for run.<key>, or None when it is not declared."""
+    value = run.get(key)
+    if value in (None, '', []):
+        return None
+    if isinstance(value, str):
+        if not shutil.which('bash'):
+            raise EnvError(f'run.{key} is a string and needs bash on PATH; use an argument array instead')
+        return ['bash', '-c', value], True
+    if isinstance(value, list) and all(isinstance(x, str) and x for x in value):
+        return list(value), False
+    raise EnvError(f'run.{key} must be a string or an array of strings')
+
+
+def stop_command(run):
+    """run.stop as a command, or None when it is prose such as "stop the process started by boot"."""
+    value = run.get('stop')
+    if isinstance(value, str):
+        words = value.split()
+        if not words or value.lower().startswith('stop the '):
+            return None
+        if not shutil.which(words[0]) and '/' not in words[0]:
+            return None
+    return command_of(run, 'stop')
+
+
+def child_env(run, base_url):
+    names = run.get('env') or []
+    if not isinstance(names, list) or not all(isinstance(n, str) and VAR.fullmatch(n) for n in names):
+        raise EnvError('run.env must be a list of environment variable NAMES')
+    env = {k: os.environ[k] for k in BASE_ENV if k in os.environ}
+    passed = [n for n in names if n in os.environ]
+    env.update({n: os.environ[n] for n in passed})
+    env['CT_BASE_URL'] = base_url
+    return env, passed, [n for n in names if n not in os.environ]
+
+
+def ps(field, pid):
+    result = subprocess.run(['ps', '-o', field + '=', '-p', str(pid)], capture_output=True, text=True,
+                            env={**os.environ, 'LC_ALL': 'C'})
+    return result.stdout.strip() if result.returncode == 0 else ''
+
+
+def pid_alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return not ps('stat', pid).startswith('Z')
+
+
+def group_state(state):
+    """'ours' only when the recorded process group is provably the one up started."""
+    pid, pgid = state['pid'], state['pgid']
+    if pid_alive(pid):
+        try:
+            same = bool(state.get('proc_start')) and ps('lstart', pid) == state['proc_start'] and os.getpgid(pid) == pgid
+        except ProcessLookupError:
+            return 'gone'
+        return 'ours' if same else 'foreign'
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return 'gone'
+    except PermissionError:
+        return 'foreign'
+    return 'ours'
+
+
+def stop_group(state, grace, proc=None):
+    """SIGTERM, then SIGKILL, the group up started. Never signals a group it cannot prove is its own."""
+    for sig, limit in ((signal.SIGTERM, grace), (signal.SIGKILL, 5)):
+        if group_state(state) != 'ours':
+            return
+        try:
+            os.killpg(state['pgid'], sig)
+        except (ProcessLookupError, PermissionError):
+            return
+        deadline = time.time() + limit
+        while time.time() < deadline:
+            if proc:
+                proc.poll()
+            if group_state(state) != 'ours':
+                return
+            time.sleep(0.1)
+    if proc:
+        proc.poll()
+    if group_state(state) == 'ours':
+        raise EnvError(f'process group {state["pgid"]} did not stop; stop it by hand')
+
+
+def port_open(port):
+    """True if something listens on the port: it accepts a connection, or the address cannot be bound."""
+    for host in ('127.0.0.1', '::1'):
+        try:
+            socket.create_connection((host, port), timeout=0.5).close()
+            return True
+        except OSError:
+            pass
+        try:
+            with socket.socket(socket.AF_INET6 if ':' in host else socket.AF_INET) as probe:
+                probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                probe.bind((host, port))
+        except OSError as exc:
+            if exc.errno == errno.EADDRINUSE:
+                return True
+    return False
+
+
+def tail(path, lines=15):
+    try:
+        return redact('\n'.join(Path(path).read_text(errors='replace').splitlines()[-lines:]))
+    except OSError:
+        return ''
+
+
+# ---- health checks ---------------------------------------------------------------
+
+def check_service(service, base_url, default):
+    """(ok, detail) for one `{name, check}` entry. Checks are `GET /path` or `TCP host:port`, loopback only."""
+    check = str(service.get('check') or '').strip()
+    kind, _, target = check.partition(' ')
+    if kind.upper() == 'TCP':
+        host, _, port = target.strip().rpartition(':')
+        if host not in LOOPBACK or not port.isdigit():
+            raise EnvError(f'service {service.get("name")}: TCP check needs localhost:PORT')
+        try:
+            socket.create_connection((host, int(port)), timeout=2).close()
+            return True, 'connected'
+        except OSError as exc:
+            return False, str(exc)
+    if kind.upper() == 'GET':
+        path = target.strip()
+    elif check.startswith('/'):
+        path = check
+    else:
+        path = ''
+    if not path:
+        raise EnvError(f'service {service.get("name")}: check must be "GET /path" or "TCP localhost:PORT"')
+    if path.startswith('/'):
+        url = base_url.rstrip('/') + path
+    else:
+        loopback_url(path, f'service {service.get("name")} check')
+        url = path
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(context=ssl._create_unverified_context()))
+    try:
+        code = opener.open(url, timeout=2).status
+    except urllib.error.HTTPError as exc:
+        code = exc.code
+    except (OSError, ValueError) as exc:
+        return False, str(exc)
+    return (code < 500 if default else 200 <= code < 400), f'HTTP {code}'
+
+
+class Stack:
+    def __init__(self, root, name):
+        self.root, self.name = root, name
+        self.registry = read_registry(root)
+        _, self.run, _, self.port = local_target(self.registry, name)
+        self.base_url = self.run['base_url']
+        self.dir = root / '.clickthrough/runs/env'
+        self.state_path = self.dir / (name + '.json')
+
+    def prepare(self):
+        self.dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(self.dir, 0o700)
+
+    def log(self, key):
+        return self.dir / f'{self.name}-{key}.log'
+
+    def rel(self, path):
+        return str(path.relative_to(self.root))
+
+    def read_state(self):
+        try:
+            state = json.loads(self.state_path.read_text())
+            int(state['pid']), int(state['pgid'])
+            return state
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
+
+    def lock(self):
+        self.prepare()
+        handle = open(self.dir / (self.name + '.lock'), 'a')
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise EnvError('another ct-env command is running for this target')
+        return handle
+
+    def services(self):
+        services = self.run.get('services') or []
+        if not isinstance(services, list) or not all(isinstance(s, dict) and s.get('check') for s in services):
+            raise EnvError('each run.services entry needs a check, for example {name: api, check: "GET /health"}')
+        return services or [{'name': 'base_url', 'check': 'GET /'}], not services
+
+    def checks(self):
+        services, default = self.services()
+        out = []
+        for s in services:
+            ok, detail = check_service(s, self.base_url, default)
+            out.append({'name': s.get('name') or s['check'], 'check': s['check'], 'ok': ok, 'detail': detail})
+        return out
+
+    def spawn(self, key, argv, via_bash, env, stdout):
+        if via_bash:
+            say(f'note: run.{key} is a string, so it runs through bash -c')
+        try:
+            return subprocess.Popen(argv, cwd=self.root, env=env, stdin=subprocess.DEVNULL, stdout=stdout,
+                                    stderr=subprocess.STDOUT, start_new_session=True)
+        except OSError as exc:
+            raise EnvError(f'run.{key} could not start ({exc})')
+
+    def step(self, key, timeout):
+        cmd = command_of(self.run, key)
+        if cmd is None:
+            raise EnvError(f'run.{key} is not declared in flows.yaml; ct-env will not skip it. Declare a command'
+                           + (' (or have every flow create its own fresh data and say so in the report)' if key == 'reset' else ''))
+        env, _, _ = child_env(self.run, self.base_url)
+        timeout = timeout or STEP_TIMEOUT[key]
+        log = self.log(key)
+        fd = os.open(log, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, 'wb') as stream:
+            proc = self.spawn(key, *cmd, env, stream)
+            try:
+                code = proc.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                os.killpg(proc.pid, signal.SIGKILL)
+                proc.wait()
+                raise EnvError(f'run.{key} exceeded {timeout}s and its process group was stopped; log: {self.rel(log)}')
+        if code:
+            raise EnvError(f'run.{key} exited {code}; log: {self.rel(log)}\n{tail(log)}')
+        say(f'{key}: ok (log: {self.rel(log)})')
+
+    def status(self):
+        state = self.read_state()
+        base = {'target': self.name, 'base_url': self.base_url}
+        if not state:
+            return {**base, 'up': False, 'healthy': False,
+                    'note': 'up has not started anything' + ('; port is in use by a process this tool did not start' if port_open(self.port) else '')}
+        owner = group_state(state)
+        checks = self.checks()
+        return {**base, 'up': True, 'pid': state['pid'], 'process': 'running' if owner == 'ours' else 'exited',
+                'log': state['log'], 'started_at': state['started_at'], 'services': checks,
+                'healthy': all(c['ok'] for c in checks)}
+
+
+# ---- subcommands -------------------------------------------------------------------
+
+def cmd_up(stack, args):
+    state = stack.read_state()
+    if state:
+        current = stack.status()
+        if current['healthy']:
+            say(f'already up (started by ct-env, pid {state["pid"]}); nothing to do')
+            return 0
+        raise EnvError('an earlier up left a record but the stack is not healthy; run down first')
+    boot = command_of(stack.run, 'boot')
+    if boot is None:
+        raise EnvError('run.boot is not declared in flows.yaml')
+    if port_open(stack.port):
+        raise EnvError(f'port {stack.port} is already in use by a process ct-env did not start; it will not adopt or stop it. '
+                       'Stop it yourself or change run.base_url')
+    env, passed, missing = child_env(stack.run, stack.base_url)
+    say('child environment: minimal + ' + (', '.join(passed) or 'no allow-listed variables')
+        + ('; allow-listed but not set in this shell: ' + ', '.join(missing) if missing else ''))
+    install = command_of(stack.run, 'install')
+    if install:
+        marker = stack.dir / (stack.name + '-installed.json')
+        digest = hashlib.sha256(json.dumps(install).encode()).hexdigest()
+        done = None
+        try:
+            done = json.loads(marker.read_text()).get('install_sha256')
+        except (OSError, ValueError, AttributeError):
+            pass
+        if done == digest and not args.reinstall:
+            say('install: skipped, already run for this command (use --reinstall to run again)')
+        else:
+            stack.step('install', args.timeout)
+            atomic_json(marker, {'install_sha256': digest})
+    log = stack.log('boot')
+    fd = os.open(log, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, 'wb') as stream:
+        proc = stack.spawn('boot', *boot, env, stream)
+    state = {'target': stack.name, 'pid': proc.pid, 'pgid': proc.pid, 'proc_start': ps('lstart', proc.pid),
+             'started_at': time.strftime('%Y-%m-%dT%H:%M:%S%z'), 'log': stack.rel(log), 'base_url': stack.base_url,
+             'via_bash': boot[1]}
+    atomic_json(stack.state_path, state)
+    try:
+        wait_healthy(stack, proc, args.wait)
+    except BaseException:
+        stop_group(state, 10, proc)
+        stack.state_path.unlink()
+        raise
+    say(f'up: healthy at {stack.base_url} (pid {proc.pid}, log {state["log"]})')
+    return 0
+
+
+def wait_healthy(stack, proc, wait):
+    deadline = time.time() + wait
+    failing = []
+    while True:
+        code = proc.poll()
+        if code:
+            raise EnvError(f'run.boot exited {code} before the stack was ready; log: {stack.rel(stack.log("boot"))}\n{tail(stack.log("boot"))}')
+        failing = [c for c in stack.checks() if not c['ok']]
+        if not failing:
+            return
+        if time.time() >= deadline:
+            what = '; '.join(f'{c["name"]} ({c["check"]}): {c["detail"]}' for c in failing)
+            raise EnvError(f'not healthy after {wait}s: {what}. Boot log: {stack.rel(stack.log("boot"))}\n{tail(stack.log("boot"))}')
+        time.sleep(0.25)
+
+
+def cmd_down(stack, args):
+    state = stack.read_state()
+    if not state:
+        say(f'nothing to stop: ct-env has not started anything for target {stack.name}')
+        return 0
+    owner = group_state(state)
+    if owner == 'ours':
+        stop_group(state, args.timeout or 10)
+        say(f'stopped process group {state["pgid"]}')
+    elif owner == 'foreign':
+        say(f'recorded pid {state["pid"]} now belongs to a process ct-env did not start; leaving it alone')
+    else:
+        say('the process up started has already exited')
+    stop = stop_command(stack.run)
+    if stop:
+        stack.step('stop', args.timeout)
+    elif stack.run.get('stop'):
+        say('run.stop is prose, not a command; down stopped the process group up started')
+    stack.state_path.unlink()
+    if port_open(stack.port):
+        raise EnvError(f'stopped, but port {stack.port} still answers: something left the process group (a daemon?). '
+                       'Declare run.stop as a command that stops it')
+    say('down: stopped, port is free')
+    return 0
+
+
+def cmd_status(stack, args):
+    result = stack.status()
+    say(json.dumps(result, indent=2))
+    return 0 if result['healthy'] else 1
+
+
+def cmd_step(key):
+    def run(stack, args):
+        stack.step(key, args.timeout)
+        if key == 'reset' and stack.read_state():
+            bad = [c for c in stack.checks() if not c['ok']]
+            if bad:
+                raise EnvError('reset ran but the stack is not healthy afterwards: ' + ', '.join(c['name'] for c in bad))
+        return 0
+    return run
+
+
+def names_in(text):
+    found = re.findall(r'\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?', text) + re.findall(r'\b[A-Z][A-Z0-9]*_[A-Z0-9_]+\b', text)
+    return list(dict.fromkeys(found))
+
+
+def cmd_personas(root, name):
+    registry = read_registry(root)
+    run = registry.get('run') if isinstance(registry.get('run'), dict) else {}
+    target = next((t for t in registry.get('targets') or [] if isinstance(t, dict) and t.get('name') == name), {})
+    accounts = target.get('accounts') if isinstance(target.get('accounts'), dict) else {}
+    personas = registry.get('personas') or []
+    if not personas:
+        say('no personas declared in flows.yaml')
+        return 0
+    say('Environment variable NAMES only; values are never printed. "set" means present in this shell.')
+    for p in personas:
+        if not isinstance(p, dict):
+            continue
+        hint = str(p.get('auth') or '')
+        names = list(p.get('env') or []) if isinstance(p.get('env'), list) else []
+        names += names_in(hint)
+        for role in (str(p.get('name', '')).lower(), str(p.get('id', '')).lower()):
+            if role in accounts and isinstance(accounts[role], str) and VAR.fullmatch(accounts[role]):
+                names.append(accounts[role])
+        names = [n for n in dict.fromkeys(names) if isinstance(n, str) and VAR.fullmatch(n)]
+        say(f'{p.get("id")}  {p.get("name", "")}  goal: {p.get("goal", "")}')
+        say('    auth: ' + hint_text(hint, names + [str(n) for n in run.get('env') or [] if isinstance(n, str)]))
+        if names:
+            say('    env:  ' + ', '.join(f'{n} ({"set" if n in os.environ else "unset"})' for n in names))
+    return 0
+
+
+def hint_text(hint, names):
+    """The auth hint, unless it looks like it carries a credential."""
+    if not hint:
+        return '(none declared)'
+    for n in names:
+        value = os.environ.get(n, '')
+        if len(value) >= 4:
+            hint = hint.replace(value, f'<value of {n}>')
+    risky = redact(hint) != hint
+    for match in CREDENTIAL.finditer(hint):
+        word = match.group(1).strip('.,;')
+        if not (word.startswith('$') or VAR.fullmatch(word) and (word.isupper() and '_' in word or word.lower() in FILLER)):
+            risky = True
+    if risky:
+        return '(hint withheld: it looks like it contains a credential; name the environment variable that holds it instead)'
+    return hint
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('--project', default='.')
+    parser.add_argument('--target', default='local')
+    parser.add_argument('--timeout', type=float, help='seconds allowed for the step (defaults: install 600, seed 120, reset 120, stop 30)')
+    subs = parser.add_subparsers(dest='action', required=True)
+    up = subs.add_parser('up')
+    up.add_argument('--wait', type=float, default=60, help='seconds to wait for every service check (default 60)')
+    up.add_argument('--reinstall', action='store_true', help='run run.install even if it already ran')
+    for name in ('seed', 'reset', 'down', 'status', 'personas'):
+        subs.add_parser(name)
+    args = parser.parse_args()
+    if (args.timeout is not None and args.timeout <= 0) or (args.action == 'up' and args.wait <= 0):
+        raise EnvError('timeouts must be positive')
+    root = Path(args.project).resolve()
+    if args.action == 'personas':
+        return cmd_personas(root, args.target)
+    stack = Stack(root, args.target)
+    if args.action == 'status':
+        return cmd_status(stack, args)
+    handlers = {'up': cmd_up, 'down': cmd_down, 'seed': cmd_step('seed'), 'reset': cmd_step('reset')}
+    lock = stack.lock()
+    try:
+        return handlers[args.action](stack, args)
+    finally:
+        lock.close()
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main())
+    except (EnvError, ValueError, OSError, yaml.YAMLError) as exc:
+        sys.exit('Clickthrough ct-env: ' + str(exc))
