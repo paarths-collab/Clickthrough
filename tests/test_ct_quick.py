@@ -748,6 +748,43 @@ class MultiUserConfigTests(unittest.TestCase):
                 quick.run_browser = original
 
 
+    def test_a_wrong_type_anywhere_in_the_config_is_a_config_error_never_a_traceback(self):
+        import os
+        good_flow = {'id': 'F001', 'title': 't', 'steps': [GOTO, TITLE]}
+        base = {'version': 1, 'base_url': 'http://127.0.0.1:4319', 'start': ['python3', 'app.py'], 'flows': [good_flow]}
+        top = [('sandbox_files', v) for v in (5, [5], [None], [''], {'a': 1}, 'app.py', [['app.py']])]
+        top += [(key, v) for key in ('isolation', 'sessions', 'version', 'base_url', 'start', 'flows')
+                for v in (5, None, [5], {'a': 1}, 'x', [None], True)]
+        flow_fields = [(key, v) for key in ('viewports', 'signed_in', 'actors', 'steps', 'id')
+                       for v in (5, None, [5], {'a': 1}, 'x', [None], True)]
+        cases = [dict(base, **{k: v}) for k, v in top]
+        cases += [dict(base, flows=[dict(good_flow, **{k: v})]) for k, v in flow_fields]
+        cases += [[], 'flows', dict(base, flows=[5]), dict(base, flows=[dict(good_flow, steps=[GOTO, 5])])]
+        started = []
+        original, cwd = quick.run_browser, Path.cwd()
+        quick.run_browser = lambda *a: started.append(a)
+        try:
+            for config in cases:
+                with self.subTest(config=config), tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp).resolve()
+                    (root / 'app.py').write_text('')
+                    (root / 'clickthrough.json').write_text(json.dumps(config))
+                    os.chdir(root)
+                    stderr = io.StringIO()
+                    with contextlib.redirect_stderr(stderr):
+                        code = quick.main(['check', '--mode', 'local', '--output', str(root / 'out')])
+                    os.chdir(cwd)
+                    if started:     # accepted: then it must have been a valid configuration
+                        started.clear()
+                        quick.read_config(root / 'clickthrough.json')
+                        continue
+                    self.assertEqual(code, 2, stderr.getvalue())
+                    self.assertIn('Clickthrough: ', stderr.getvalue())
+        finally:
+            os.chdir(cwd)
+            quick.run_browser = original
+
+
 class ClockBookkeepingTests(unittest.TestCase):
     def test_assertion_after_advance_and_a_server_request_is_flagged_browser_clock_only(self):
         clocks = quick.Clocks()

@@ -544,6 +544,8 @@ def read_config(path):
         raise ValueError('isolation must be "run" (one app process for the whole run, the default) or "per_flow" '
                          '(a fresh app process and data folder for each journey)')
     declared = data.get('sandbox_files', [])
+    if not isinstance(declared, list) or not all(isinstance(name, str) and name.strip() for name in declared):
+        raise ValueError('sandbox_files must be a list of project-relative file paths, such as ["app.py"]')
     for flow in data['flows']:
         for step in flow['steps']:
             for file in step.get('files', []) if step.get('action') == 'upload' else []:
