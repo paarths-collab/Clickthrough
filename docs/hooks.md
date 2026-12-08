@@ -14,9 +14,9 @@ output).
 
 ## Enable it
 
-1. The hook script must be in the project: `.clickthrough/bin/ct-hook.py`
-   (see "Shipping" below if your installed copy does not have it yet; copy
-   `scripts/ct-hook.py` from this pack next to `ct-check.py`).
+1. The hook script must be in the project: `.clickthrough/bin/ct-hook.py`.
+   `install.sh` copies it there with the other scripts; for a project installed
+   before that, copy `scripts/ct-hook.py` from this pack next to `ct-check.py`.
 2. Merge the contents of `hooks/claude-code-stop-hook.example.json` into
    `.claude/settings.json` (shared with the team) or `.claude/settings.local.json`
    (just you). If you already have a `hooks` object, add the `Stop` entry to it:
@@ -43,6 +43,34 @@ output).
 `args` makes this the documented "exec form" (no shell, no quoting problems
 with the project path). `timeout` is in seconds.
 
+## Which project it checks
+
+The hook checks the tree Claude is working in. Claude Code documents that in a
+git worktree `${CLAUDE_PROJECT_DIR}` "stays put" at the project root where the
+session started, while the `cwd` field of the hook input is the worktree root
+once Claude enters a worktree and follows later `cd` commands
+(<https://code.claude.com/docs/en/hooks>, the worktree note under the hook
+input fields). So the root is resolved in this order:
+
+1. the nearest directory at or above the event `cwd` that has
+   `.clickthrough/flows.yaml`. When `cwd` is inside a git work tree the search
+   stops at that work tree's top level, so a worktree nested inside the main
+   checkout (as under `.claude/worktrees/`) never resolves to the main
+   checkout's registry. If that work tree has no registry the result is "no
+   project", and steps 2 and 3 are skipped (falling back to
+   `${CLAUDE_PROJECT_DIR}` would check the original checkout again);
+2. outside any git work tree, or when `cwd` is missing: the same search from
+   `${CLAUDE_PROJECT_DIR}`;
+3. otherwise the same search from the hook process's own working directory.
+
+If none has a registry, the hook allows. It fingerprints that project, writes
+`.clickthrough/runs/hook-state.json` there and nowhere else, and runs that
+project's own `.clickthrough/bin/ct-check.py` when it exists, so a worktree on a
+newer pack version is checked by its own checker. A project without an
+installed checker falls back to the one next to the hook script. The hook
+script itself is still the one named in your settings (normally the original
+checkout's `${CLAUDE_PROJECT_DIR}/.clickthrough/bin/ct-hook.py`).
+
 ## What it checks
 
 On every `Stop` event it reads the hook JSON from stdin and decides:
@@ -50,7 +78,7 @@ On every `Stop` event it reads the hook JSON from stdin and decides:
 | Situation | Result |
 | :- | :- |
 | `stop_hook_active` is `true` (a stop hook is already continuing the turn) | allow |
-| No `.clickthrough/flows.yaml` in the project | allow |
+| No `.clickthrough/flows.yaml` found (see "Which project it checks") | allow |
 | State equals the one last evaluated as clear or blocked | allow, checker not run |
 | State changed; `ct-check.py --json` finds stale or failing flows | block once: the agent gets the flow IDs and `python3 .clickthrough/bin/ct.py recheck` |
 | Checker timed out, crashed, printed non-JSON, or the audit data itself is invalid | allow, and a message says the changes are **unverified**; not remembered, so the next stop checks again |
@@ -115,12 +143,10 @@ pre-commit step is the enforcement.
 
 ## Shipping it as an option (maintainers)
 
-- `install.sh` copies a fixed list of scripts into `.clickthrough/bin/`
-  (line with `ct-check.py ct-inventory.py ct-double.py ...`). Add
-  `scripts/ct-hook.py` to that list so the script is installed, and keep
-  installation from touching `.claude/settings.json` hooks: enabling stays a
-  manual step (or a separate explicit flag such as `--with-hook` that merges the
-  snippet while preserving existing settings, as `enable_plugin` does).
+- `install.sh` already copies `ct-hook.py` into `.clickthrough/bin/` and keeps
+  installation away from `.claude/settings.json`: enabling stays a manual step
+  (or a separate explicit flag such as `--with-hook` that merges the snippet while
+  preserving existing settings, as `enable_plugin` does).
 - Plugin install: a plugin may ship `hooks/hooks.json`, but that enables the hook
   for everyone who enables the plugin, so do not put this hook there. The plugin
   manifest needs no change for the opt-in example. If a plugin-level opt-in is

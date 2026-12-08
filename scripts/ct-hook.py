@@ -30,13 +30,46 @@ def allow(message=None):
     print(json.dumps({'systemMessage': message}) if message else '{}')
 
 
-def find_root(start):
-    for base in (os.environ.get('CLAUDE_PROJECT_DIR'), start):
+def git_toplevel(path):
+    """Root of the git work tree containing path, or None outside one (or without git)."""
+    try:
+        run = subprocess.run(['git', 'rev-parse', '--show-toplevel'], cwd=path, capture_output=True,
+                             text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    top = run.stdout.strip()
+    return Path(top).resolve() if run.returncode == 0 and top else None
+
+
+def search_up(base, stop=None):
+    path = Path(base).resolve()
+    for candidate in (path, *path.parents):
+        if (candidate / '.clickthrough/flows.yaml').is_file():
+            return candidate
+        if candidate == stop:
+            break
+    return None
+
+
+def find_root(cwd):
+    """Nearest project at or above the event cwd, then CLAUDE_PROJECT_DIR, then the process cwd.
+
+    In a git worktree CLAUDE_PROJECT_DIR still names the original checkout while the event
+    cwd follows Claude, so the cwd must win or the wrong tree is checked. Inside a git work
+    tree the search stops at its top level, so a worktree nested in the main checkout never
+    resolves to the main checkout's registry; with no registry there, the answer is no
+    project, not CLAUDE_PROJECT_DIR.
+    """
+    if cwd:
+        existing = next((p for p in (Path(cwd), *Path(cwd).parents) if p.is_dir()), None)
+        top = git_toplevel(existing) if existing else None
+        if top is not None:
+            return search_up(cwd, stop=top)
+    for base in (cwd, os.environ.get('CLAUDE_PROJECT_DIR'), os.getcwd()):
         if base:
-            path = Path(base).resolve()
-            for candidate in (path, *path.parents):
-                if (candidate / '.clickthrough/flows.yaml').is_file():
-                    return candidate
+            found = search_up(base)
+            if found:
+                return found
     return None
 
 
@@ -74,9 +107,11 @@ def audit_inputs(root):
 def evaluate(root, here):
     """Return ('clear'|'blocked'|'unverified', text)."""
     timeout = TIMEOUT
+    installed = root / '.clickthrough/bin/ct-check.py'  # the checked tree's own pack version
+    checker = installed if installed.is_file() else here / 'ct-check.py'
     try:
         timeout = float(os.environ.get('CT_HOOK_TIMEOUT', TIMEOUT))
-        run = subprocess.run([sys.executable, str(here / 'ct-check.py'), '--json'], cwd=root,
+        run = subprocess.run([sys.executable, str(checker), '--json'], cwd=root,
                              capture_output=True, text=True, timeout=timeout)
         report = json.loads(run.stdout)
         if run.returncode not in (0, 1, 2) or not isinstance(report, dict):
@@ -114,7 +149,8 @@ def main():
     event = event if isinstance(event, dict) else {}
     if event.get('stop_hook_active'):
         return allow()
-    root = find_root(event.get('cwd') or os.getcwd())
+    cwd = event.get('cwd')
+    root = find_root(cwd if isinstance(cwd, str) and cwd else None)
     if root is None:
         return allow()
     here = Path(__file__).resolve().parent
