@@ -34,7 +34,8 @@ limit of the agent that runs this, or run the tool in the background.
 
 Flows with the same `serial_group` in flows.yaml never run at the same time
 (use it for flows that change the same data, account or service). Flows without
-a test_file are not run.
+a test_file are not run, nor are flows whose `target:` is not --target (`ct.py
+run` would refuse them); both are reported as `not_run` with the reason.
 
 Prints a JSON summary. The summary is a schedule log, not evidence: it never
 changes a flow's result, and it says nothing about speed.
@@ -43,7 +44,8 @@ Exit codes (the worst flow outcome wins):
     0    every selected flow ran and passed (or none were selected); --gate
          changes this only with --require-ready
     1    at least one flow ran and failed (its receipt says why)
-    2    a flow was not run, the --deadline was reached, or the runner refused or crashed without a receipt,
+    2    a flow was not run (except a flow declared for another target that
+         --all, --affected-since or --needs-run selected), the --deadline was reached, or the runner refused or crashed without a receipt,
          or the arguments or selection were invalid, or ct-parallel itself hit an
          error (it then stops every running flow and still prints the summary),
          or (with --gate --require-ready) the release gate is not READY
@@ -231,6 +233,17 @@ def change_check(jobs, known, result, skipped):
             'not_reverified': not_reverified, 'statement': text}
 
 
+def not_runnable(flow, target):
+    """Why a flow is not run on this target (it is then `not_run`, not an error), or None."""
+    if not isinstance(flow.get('test_file'), str) or not flow['test_file']:
+        return 'flow has no test_file (blocked or not written yet)'
+    declared = flow.get('target')
+    if declared is not None and declared != target:
+        # `ct.py run` refuses it; saying so here keeps it from reading as a failed run.
+        return f'declared for target {declared}, not {target}'
+    return None
+
+
 def launch(job, args, root, folder, command):
     """Start one flow. Its command is built from flows.yaml as read now, not at
     startup, and `ct.py run` refuses if the flow changes after this read, so the
@@ -246,8 +259,8 @@ def launch(job, args, root, folder, command):
         job['outcome'], job['reason'] = 'error', f'flow {fid} is no longer in flows.yaml exactly once'
         return False
     flow = current[0]
-    if not isinstance(flow.get('test_file'), str) or not flow['test_file']:
-        job['reason'] = 'flow has no test_file (blocked or not written yet)'
+    job['reason'] = not_runnable(flow, args.target)
+    if job['reason']:
         return False
     job['flow'] = flow
     argv = [arg.replace('{flow_id}', fid).replace('{test_file}', flow['test_file']) for arg in command]
@@ -391,8 +404,7 @@ def main():
     jobs = [{'flow': flows[fid], 'outcome': 'not_run', 'exit_code': None, 'status': None, 'duration': None,
              'started': None, 'ended': None, 'result': None, 'log': None, 'reason': None} for fid in ids]
     for job in jobs:
-        if not job['flow'].get('test_file'):
-            job['reason'] = 'flow has no test_file (blocked or not written yet)'
+        job['reason'] = not_runnable(job['flow'], args.target)
     folder = root / '.clickthrough/runs' / args.run_id / 'parallel'
     folder.mkdir(mode=0o700, exist_ok=True)
     pending = [job for job in jobs if job['reason'] is None]
@@ -449,7 +461,11 @@ def main():
         for job in pending:
             job['reason'] = why + ' before it started'
 
-    worst = max([RANK[job['outcome']] for job in jobs] or [0])
+    # A flow declared for another target is reported, but it fails the batch only when
+    # it was asked for by id: --all, --affected-since and --needs-run take every target's flows.
+    named = selection['by'] in ('ids', 'stdin')
+    worst = max([RANK[job['outcome']] for job in jobs
+                 if named or not (job['reason'] or '').startswith('declared for target ')] or [0])
     code = 130 if interrupted else (2 if error or deadline_reached else worst)
     extra = {}
     if args.gate:

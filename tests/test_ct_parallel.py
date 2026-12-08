@@ -661,6 +661,35 @@ class ParallelSafetyTest(unittest.TestCase):
             self.assertNotIn('clickthrough-tests/F.py', receipt['command'])
 
 
+class DeclaredTargetTest(unittest.TestCase):
+    def test_flow_declared_for_another_target_is_not_run_not_an_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run_id = make_project(tmp, [('F1', {}), ('F2', {'target': 'local'}), ('F3', {'target': 'staging'}),
+                                        ('F4', {'target': 'code'})])
+            path = Path(tmp) / '.clickthrough/flows.yaml'
+            data = yaml.safe_load(path.read_text())
+            data['targets'].append({'name': 'staging', 'data': 'writable-test', 'confirmed_by': 'fixture'})
+            path.write_text(yaml.safe_dump(data, sort_keys=False))
+            base = [sys.executable, PARALLEL, '--project', tmp, '--run-id', run_id, '--target', 'local',
+                    '--environment', 'local fixture', '--update']
+            command = ['--', sys.executable, '{test_file}', '{flow_id}']
+            out = call(tmp, *base, '--all', *command)
+            self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+            outcomes = {f['id']: f for f in json.loads(out.stdout)['flows']}
+            self.assertEqual([outcomes[f]['outcome'] for f in ('F1', 'F2')], ['pass', 'pass'])
+            for fid, declared in (('F3', 'staging'), ('F4', 'code')):
+                self.assertEqual((outcomes[fid]['outcome'], outcomes[fid]['exit_code'], outcomes[fid]['log']),
+                                 ('not_run', None, None))
+                self.assertEqual(outcomes[fid]['reason'], f'declared for target {declared}, not local')
+            self.assertEqual({f['id']: f['status'] for f in registry(tmp)['flows']},
+                             {'F1': 'pass', 'F2': 'pass', 'F3': 'untested', 'F4': 'untested'})
+            # Asked for by id, it is still not run, and the batch says it could not do what was asked.
+            out = call(tmp, *base, 'F1', 'F3', *command)
+            self.assertEqual(out.returncode, 2, out.stdout + out.stderr)
+            item = next(f for f in json.loads(out.stdout)['flows'] if f['id'] == 'F3')
+            self.assertEqual((item['outcome'], item['reason']), ('not_run', 'declared for target staging, not local'))
+
+
 class DeadlineTest(unittest.TestCase):
     """--deadline limits the whole batch. (SIGHUP: ParallelTest.test_sigterm_and_sighup_stop_every_running_flow.)"""
 

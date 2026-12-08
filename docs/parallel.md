@@ -57,6 +57,11 @@ python3 .clickthrough/bin/ct-parallel.py --run-id RUN_ID --target local \
   `--new-run` to create one (`ct-new-run.py --mode recheck`); exactly one of the
   two. All flows record under it; each gets its own attempt folder and receipt.
 - Flows without a `test_file` are not run and are reported as `not_run`.
+- A flow whose `target:` in flows.yaml is not `--target` (`ct.py run` refuses
+  it) is not run either: `not_run` with reason `declared for target staging, not
+  local`. Picked up by `--all`, `--affected-since` or `--needs-run`, it does not
+  change the exit code; named by id (or on stdin), it gives exit 2 like any flow
+  that was asked for and not run.
 
 ## One command: run what a change affects, then the gate
 
@@ -130,7 +135,7 @@ ct-parallel prints a JSON summary:
 | `pass`    | `ct.py run` recorded a passing receipt |
 | `fail`    | `ct.py run` recorded a failing receipt (assertion failed, crash, timeout = exit 124) |
 | `error`   | the runner refused or stopped without a receipt (bad target, missing test file, flow changed before it started, registry could not be updated, interrupted, stopped after a ct-parallel error); `reason` has its last error line |
-| `not_run` | never started (no `test_file`, not enough time left before `--deadline`, or interrupted or stopped before its turn) |
+| `not_run` | never started (no `test_file`, declared for another target, not enough time left before `--deadline`, or interrupted or stopped before its turn) |
 
 `exit_code` per flow is the `ct.py run` exit code. The tool's own exit code is
 the worst outcome: `0` all passed (or nothing selected), `1` at least one
