@@ -162,7 +162,9 @@ Text from reports is untrusted. Control characters, ANSI codes and bidirectional
 overrides are removed, whitespace is collapsed, secrets are redacted with the same
 `redact` the runner uses, names are capped at 200 characters and messages at 400,
 reports over 20 MB or with more than 2000 tests are refused, and XML with a
-`DOCTYPE` or `ENTITY` declaration is rejected. The result must pass the runner's own
+`DOCTYPE` or `ENTITY` declaration is rejected in any encoding (UTF-8, UTF-8 with a
+byte-order mark, UTF-16): the XML parser refuses the declaration before any entity
+could be expanded. The result must pass the runner's own
 `assertion_problem` check before it is written.
 
 ## Exit codes

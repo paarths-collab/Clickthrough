@@ -546,6 +546,28 @@ class ConvertTest(TempProject):
                 self.assertNotIn('Traceback', result.stderr)
                 self.assertIsNone(data)
 
+    def test_entity_declarations_are_refused_in_every_encoding(self):
+        hostile = ('<!DOCTYPE x [<!ENTITY ok "passed">]><testsuite><testcase name="&ok;"/></testsuite>')
+        cases = {'utf-16-le': b'\xff\xfe' + ('<?xml version="1.0" encoding="UTF-16"?>' + hostile).encode('utf-16-le'),
+                 'utf-16-be': b'\xfe\xff' + ('<?xml version="1.0" encoding="UTF-16"?>' + hostile).encode('utf-16-be'),
+                 'utf-8 bom': b'\xef\xbb\xbf' + ('<?xml version="1.0"?>' + hostile).encode('utf-8')}
+        for label, data in cases.items():
+            with self.subTest(label):
+                path = self.root / 'report.xml'
+                path.write_bytes(data)
+                (self.root / 'assertions.json').unlink(missing_ok=True)
+                result, out = self.convert(path)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn('DOCTYPE or ENTITY', result.stderr)
+                self.assertIsNone(out)
+                with self.assertRaises(adopt.BadInput):
+                    adopt.junit_results(data)
+        # The same encodings without a declaration are still read.
+        plain = '<testsuite><testcase name="a"/></testsuite>'
+        for data in (b'\xff\xfe' + ('<?xml version="1.0" encoding="UTF-16"?>' + plain).encode('utf-16-le'),
+                     b'\xef\xbb\xbf' + plain.encode('utf-8')):
+            self.assertEqual([r['name'] for r in adopt.junit_results(data)], ['a'])
+
     def test_missing_report_and_bad_since(self):
         result, _ = self.convert(self.root / 'nope.xml')
         self.assertEqual(result.returncode, 1)

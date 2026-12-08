@@ -42,6 +42,7 @@ import shlex
 import sys
 import unicodedata
 import xml.etree.ElementTree as ET
+from xml.parsers import expat
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -510,9 +511,31 @@ def load_report(path, since):
     return path.read_bytes()
 
 
-def junit_results(data):
-    if re.search(rb'<!(?:DOCTYPE|ENTITY)', data, re.I):
+class _Declaration(Exception):
+    pass
+
+
+def refuse_declarations(data):
+    """Parse once with expat, refusing any DOCTYPE or entity declaration in whatever encoding the document uses
+    (UTF-8, UTF-8 with a byte-order mark, UTF-16 LE or BE), before ElementTree could expand an entity."""
+    def refuse(*_):
+        raise _Declaration()
+    parser = expat.ParserCreate()
+    parser.SetParamEntityParsing(expat.XML_PARAM_ENTITY_PARSING_NEVER)
+    parser.StartDoctypeDeclHandler = refuse
+    parser.EntityDeclHandler = refuse
+    parser.UnparsedEntityDeclHandler = refuse
+    parser.ExternalEntityRefHandler = refuse
+    try:
+        parser.Parse(data, True)
+    except _Declaration:
         raise BadInput('report contains a DOCTYPE or ENTITY declaration; not accepted')
+    except expat.ExpatError as error:
+        raise BadInput('report is not valid XML: ' + sanitize(error, 120))
+
+
+def junit_results(data):
+    refuse_declarations(data)
     try:
         root = ET.fromstring(data)
     except ET.ParseError as error:
