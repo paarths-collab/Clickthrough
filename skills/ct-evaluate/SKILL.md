@@ -18,6 +18,14 @@ Follow `.clickthrough/guide.md`. Log each step in `decisions.md`.
   only after a failure, to say where it breaks.
 - A fresh context is best. If this session built the product or wrote the
   flow tests long ago in a crowded context, say so in the report.
+- Before the verdict, get the evidence reviewed by a session that is not
+  this one: `.clickthrough/bin/ct-review.py packet --kind evidence --out
+  .clickthrough/runs/<run>/review/evidence`, then `ct-review.py launch
+  --packet <dir>` and `ct-review.py record` (see `docs/fresh-review.md`).
+  `ct-check.py` blocks READY while a critical or high review finding is open,
+  and says "no current independent review on record" when there is none for
+  this product and `flows.yaml`. Report the reviewer as self-reported; never
+  write "independently verified".
 - Expect the product to be broken. Your job is to find out how, not to
   confirm that it is fine.
 

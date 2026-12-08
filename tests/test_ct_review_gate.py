@@ -1,0 +1,222 @@
+"""Tests for the fresh-session review records in the ct-check.py readiness gate."""
+import json
+import os
+import subprocess
+import sys
+import unittest
+
+import yaml
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+sys.path.insert(0, HERE)
+sys.path.insert(0, os.path.join(ROOT, "scripts"))
+import test_ct_check  # noqa: E402  (its fixture builds a registry that is READY)
+from ct_core import digest, identity, review_record_hash  # noqa: E402
+
+BASE = test_ct_check.BASE
+REVIEW = os.path.join(ROOT, "scripts", "ct-review.py")
+NOTICE = "no current independent review on record"
+
+
+def finding(fid="R1", severity="high", state="open", by=None, reason=None):
+    history = [{"state": "open", "at": "2026-01-01T00:00:00Z"}]
+    if state == "accepted":
+        history.append({"state": "accepted", "at": "2026-01-02T00:00:00Z", "by": by, "reason": reason})
+    elif state == "resolved":
+        history.append({"state": "resolved", "at": "2026-01-02T00:00:00Z", "change": "added a check"})
+    return {"id": fid, "target": "F1", "kind": "unsupported_pass", "statement": "The pass has no observation.",
+            "severity": severity, "state": state, "history": history}
+
+
+def write_review(root, findings=(), kind="evidence", product=None, registry=None, run="r1", review_id=None):
+    """A review record shaped and sealed the way ct-review.py stores one."""
+    review_id = review_id or f"{kind}-20260101T000000Z-0000000{len(list((root / '.clickthrough/runs').rglob('reviews/*.json')))}"
+    record = {"version": 2, "review_id": review_id, "kind": kind, "run_id": run, "recorded_at": "2026-01-01T00:00:00Z",
+              "packet": {"path": f".clickthrough/runs/{run}/review/{kind}", "sha256": "0" * 64,
+                         "created_at": "2026-01-01T00:00:00Z", "product": product or identity(root),
+                         "registry_sha256": registry or digest(root / ".clickthrough/flows.yaml")},
+              "reviewer": {"harness": "fixture harness", "model": "fixture model", "fresh_session": True,
+                           "self_reported": True},
+              "adapter": None, "independence": "self-reported", "findings": list(findings)}
+    record["record_sha256"] = review_record_hash(record)
+    path = root / ".clickthrough/runs" / run / "reviews" / (review_id + ".json")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(record, indent=2))
+    return path
+
+
+class ReviewGateTest(unittest.TestCase):
+    run_check = test_ct_check.CheckTest.run_check
+    verdict = test_ct_check.CheckTest.verdict
+
+    def check_json(self, mutate=None, extra=()):
+        code, out = self.run_check(BASE, mutate=mutate, extra_args=["--json", "--require-ready", *extra])
+        return code, json.loads(out)
+
+    def test_no_review_keeps_ready_but_says_so(self):
+        code, out = self.run_check(BASE, extra_args=["--require-ready"])
+        self.assertEqual((code, self.verdict(out)), (0, "READY"), out)
+        self.assertIn("Independent review: " + NOTICE, out)
+        code, result = self.check_json()
+        self.assertEqual((code, result["verdict"]), (0, "READY"))
+        self.assertEqual(result["reviews"]["status"], "none")
+        self.assertFalse(result["reviews"]["required"])
+        self.assertIn(NOTICE, result["reviews"]["notice"])
+        self.assertIn("cannot prove", result["reviews"]["limit"])
+        self.assertTrue(any(NOTICE in w for w in result["warnings"]))
+
+    def test_require_review_blocks_without_a_review(self):
+        code, out = self.run_check(BASE, extra_args=["--require-ready", "--require-review"])
+        self.assertEqual(code, 2, out)
+        self.assertIn(NOTICE, self.verdict(out))
+        self.assertIn("CANNOT TELL", self.verdict(out))
+
+    def test_require_review_needs_evaluate_stage(self):
+        code, out = self.run_check(BASE, stage="flows", extra_args=["--require-review"])
+        self.assertEqual(code, 2, out)
+        self.assertIn("--require-review requires --stage evaluate", out)
+
+    def test_current_review_without_findings_satisfies_require_review(self):
+        code, result = self.check_json(lambda r: write_review(r, review_id="evidence-ok"), ["--require-review"])
+        self.assertEqual((code, result["verdict"]), (0, "READY"), result)
+        self.assertEqual(result["reviews"]["status"], "current")
+        self.assertEqual(result["reviews"]["current_evidence_reviews"], ["evidence-ok"])
+        self.assertNotIn(NOTICE, result["reviews"]["notice"])
+        record = result["reviews"]["records"][0]
+        self.assertEqual(record["reviewer"], {"harness": "fixture harness", "model": "fixture model", "fresh_session": True})
+        self.assertTrue(record["self_reported"])
+
+    def test_open_high_or_critical_finding_blocks_ready(self):
+        for severity in ("high", "critical", None):  # a missing severity is not read as minor
+            def mutate(root, severity=severity):
+                write_review(root, [finding("R1", severity)], review_id="evidence-a")
+            code, out = self.run_check(BASE, mutate=mutate, extra_args=["--require-ready"])
+            self.assertEqual(code, 2, out)
+            self.assertEqual(self.verdict(out), "CANNOT TELL (independent review findings open: evidence-a:R1)")
+            self.assertIn("Open review finding evidence-a:R1", out)
+            code, result = self.check_json(mutate)
+            self.assertEqual([f["finding"] for f in result["reviews"]["open_blocking"]], ["evidence-a:R1"])
+
+    def test_open_finding_in_a_stale_review_still_blocks(self):
+        stale = {"commit": "none", "product_sha256": "1" * 64}
+        code, result = self.check_json(lambda r: write_review(r, [finding()], product=stale, review_id="evidence-old"))
+        self.assertEqual(code, 2)
+        self.assertIn("independent review findings open: evidence-old:R1", result["verdict"])
+
+    def test_open_medium_finding_does_not_block(self):
+        code, result = self.check_json(lambda r: write_review(r, [finding("R2", "medium")]))
+        self.assertEqual((code, result["verdict"]), (0, "READY"), result)
+        self.assertEqual([f["severity"] for f in result["reviews"]["open_other"]], ["medium"])
+        self.assertEqual(result["reviews"]["open_blocking"], [])
+
+    def test_accepted_and_resolved_findings_do_not_block_and_accepted_ones_are_reported(self):
+        def mutate(root):
+            write_review(root, [finding("R1", "critical", "accepted", by="product owner", reason="billing ships later"),
+                                finding("R2", "high", "resolved")], review_id="evidence-b")
+        code, result = self.check_json(mutate, ["--require-review"])
+        self.assertEqual((code, result["verdict"]), (0, "READY"), result)
+        self.assertEqual(result["reviews"]["accepted"][0]["finding"], "evidence-b:R1")
+        self.assertEqual(result["reviews"]["accepted"][0]["accepted_by"], "product owner")
+        self.assertEqual(result["reviews"]["accepted"][0]["reason"], "billing ships later")
+        self.assertEqual(result["reviews"]["records"][0]["findings"], {"accepted": 1, "resolved": 1})
+        code, out = self.run_check(BASE, mutate=mutate)
+        self.assertIn("evidence-b:R1 (critical) accepted by product owner: billing ships later", out)
+
+    def test_tampered_record_is_an_error(self):
+        def mutate(root):
+            path = write_review(root, [finding("R1", "high")], review_id="evidence-t")
+            record = json.loads(path.read_text())
+            record["findings"][0]["state"] = "resolved"  # hand edit that would hide the finding
+            record["findings"][0]["history"].append({"state": "resolved", "at": "x", "change": "nothing"})
+            path.write_text(json.dumps(record))
+        code, result = self.check_json(mutate)
+        self.assertEqual(code, 1)
+        self.assertEqual(result["verdict"], "CANNOT TELL (fix the errors above first)")
+        self.assertTrue(any("evidence-t.json is invalid or tampered" in e for e in result["errors"]), result["errors"])
+        self.assertEqual(result["reviews"]["invalid"][0]["problem"], "edited outside ct-review since it was recorded")
+        self.assertEqual(result["reviews"]["records"], [])
+
+    def test_malformed_or_unreadable_record_is_an_error(self):
+        for body in ('{"review_id": "x", "findings": "none"}', "not json"):
+            def mutate(root, body=body):
+                path = root / ".clickthrough/runs/r1/reviews/bad.json"
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(body)
+            code, result = self.check_json(mutate)
+            self.assertEqual(code, 1, result)
+            self.assertTrue(any("bad.json is invalid or tampered" in e for e in result["errors"]))
+
+    def test_review_of_an_older_product_is_stale(self):
+        old = {"commit": "none", "product_sha256": "1" * 64}
+        mutate = lambda r: write_review(r, product=old, review_id="evidence-old")  # noqa: E731
+        code, result = self.check_json(mutate)
+        self.assertEqual((code, result["verdict"]), (0, "READY"))
+        self.assertEqual(result["reviews"]["status"], "stale")
+        self.assertFalse(result["reviews"]["records"][0]["product_current"])
+        self.assertIn("older product", result["reviews"]["notice"])
+        self.assertIn(NOTICE, result["reviews"]["notice"])
+        code, result = self.check_json(mutate, ["--require-review"])
+        self.assertEqual(code, 2)
+        self.assertIn(NOTICE, result["verdict"])
+
+    def test_review_of_an_older_flows_yaml_is_stale(self):
+        code, result = self.check_json(lambda r: write_review(r, registry="2" * 64), ["--require-review"])
+        self.assertEqual(code, 2)
+        self.assertEqual(result["reviews"]["status"], "stale")
+        self.assertTrue(result["reviews"]["records"][0]["product_current"])
+        self.assertFalse(result["reviews"]["records"][0]["registry_current"])
+
+    def test_plan_review_is_not_an_evidence_review(self):
+        code, result = self.check_json(lambda r: write_review(r, kind="plan"), ["--require-review"])
+        self.assertEqual(code, 2)
+        self.assertEqual(result["reviews"]["status"], "none")
+
+    def test_reviews_of_the_current_run_are_read(self):
+        def mutate(root):
+            (root / ".clickthrough/runs/r2").mkdir(parents=True)
+            (root / ".clickthrough/runs/CURRENT").write_text("r2\n")
+            write_review(root, [finding()], run="r2", review_id="evidence-r2")
+        code, result = self.check_json(mutate)
+        self.assertEqual(result["reviews"]["runs"], ["r1", "r2"])
+        self.assertIn("evidence-r2:R1", result["verdict"])
+
+    def test_end_to_end_with_ct_review(self):
+        """A review recorded and accepted with ct-review.py itself reaches the gate."""
+        def review(root, *args):
+            out = subprocess.run([sys.executable, REVIEW, "--project", str(root), *args], capture_output=True, text=True)
+            self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+            return out.stdout
+
+        seen = {}
+
+        def mutate(root):
+            packet = root / ".clickthrough/runs/r1/review/evidence"
+            review(root, "packet", "--kind", "evidence", "--run-id", "r1", "--out", str(packet))
+            manifest = json.loads((packet / "manifest.json").read_text())
+            findings = root / "findings.yaml"
+            findings.write_text(yaml.safe_dump({"harness": "fixture harness", "model": "fixture model",
+                                                "fresh_session": True, "packet_sha256": manifest["packet_sha256"],
+                                                "findings": [{"id": "R1", "target": "F1", "kind": "unsupported_pass",
+                                                              "statement": "No observation of the saved row.",
+                                                              "severity": "high"}]}))
+            review(root, "record", "--packet", str(packet), "--findings", str(findings))
+            findings.unlink()  # a product file would change the fingerprint
+            seen["review_id"] = next((root / ".clickthrough/runs/r1/reviews").glob("*.json")).stem
+            out = subprocess.run([sys.executable, test_ct_check.CHECK, "--json", "--require-ready", "--require-review"],
+                                 cwd=root, capture_output=True, text=True)
+            seen["open"] = (out.returncode, json.loads(out.stdout))
+            review(root, "accept", "--run-id", "r1", "--finding", seen["review_id"] + ":R1",
+                   "--by", "release owner", "--reason", "covered by a manual check")
+
+        code, result = self.check_json(mutate, ["--require-review"])
+        open_code, open_result = seen["open"]
+        self.assertEqual(open_code, 2, open_result)
+        self.assertEqual(open_result["verdict"], f"CANNOT TELL (independent review findings open: {seen['review_id']}:R1)")
+        self.assertEqual(open_result["reviews"]["status"], "current")
+        self.assertEqual((code, result["verdict"]), (0, "READY"), result)
+        self.assertEqual(result["reviews"]["accepted"][0]["accepted_by"], "release owner")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -143,26 +143,48 @@ review. The stored records are plain files with a keyless hash: `status`
 detects careless edits, not a forger who recomputes the hash, and cannot
 detect a deleted review file.
 
-## Integration notes (not implemented)
+## In the readiness gate
 
-For `ct-check.py --require-ready` to require reviews before READY it would
-need to:
+`ct-check.py` (stage `evaluate`, so also `--require-ready`) reads the review
+records of every run named by a flow's `last_run.run_id`, plus the run in
+`.clickthrough/runs/CURRENT`:
 
-1. Read `.clickthrough/runs/<run>/reviews/*.json` for the run named by the
-   passing receipts (or `CURRENT`).
-2. Require at least one `evidence` review whose `packet.product.product_sha256`
-   equals the current fingerprint and whose `packet.registry_sha256` equals
-   the current `flows.yaml` hash, so a review of older evidence does not count.
-   Optionally require a `plan` review for the same registry version of the
-   flows (plan fields only, for example via `flow_digest`).
-3. Recompute `record_sha256` and refuse a review that was edited (keyless:
-   this catches careless edits only).
-4. Treat any `open` finding with severity `critical` or `high` as blocking
-   (verdict `CANNOT TELL (independent review findings open)`), and list
-   `accepted` ones with who accepted them in the report.
-5. Report the self-reported reviewer harness and model and the limit above,
-   never "independently verified".
+- **Integrity.** It recomputes each record's `record_sha256` with the same
+  code `ct-review` uses (`ct_core.load_review`). A record that is unreadable,
+  malformed or no longer matches its hash is an **error** (exit 1, verdict
+  `CANNOT TELL (fix the errors above first)`); its findings are not used.
+  Restore the file or record the review again.
+- **Open findings.** Any `open` finding with severity `critical` or `high`
+  (or a missing or unknown severity), in any of those records, blocks READY:
+  `CANNOT TELL (independent review findings open: <review>:<id>, ...)`. This
+  holds for a review of an older product too: a finding is closed with
+  `resolve` or `accept`, not by changing the product. Open `medium` and `low`
+  findings are listed but do not block.
+- **Accepted findings** are reported as warnings with who accepted them and
+  why, and listed in `--json` under `reviews.accepted`.
+- **A current review.** An `evidence` review is current when its packet's
+  `product.product_sha256` equals the current product fingerprint and its
+  `registry_sha256` equals the hash of the `flows.yaml` being checked. A
+  `plan` review never counts as one. Without a current evidence review the
+  check warns, prints `Independent review: no current independent review on
+  record` under the verdict, and says the same in `--json`
+  (`reviews.status` is `none` or `stale`, `reviews.notice`). The verdict
+  itself stays as it is, so existing audits do not all turn into CANNOT TELL.
+- **`--require-review`** (off by default) makes a missing or stale evidence
+  review block READY: `CANNOT TELL (no current independent review on record;
+  ...)`. Use it in CI once your team records reviews.
 
-`install.sh` would also need to copy `scripts/ct-review.py` into
-`.clickthrough/bin/`, and `ct-run` / `ct-evaluate` would point to this tool
-where they now say "use a fresh session".
+`--json` carries a `reviews` block: `status` (`current`, `stale` or `none`),
+`required`, `notice`, `runs` read, `records` (review id, run, kind, the
+self-reported reviewer harness, model and `fresh_session`, whether product
+and `flows.yaml` are current, finding counts by state),
+`current_evidence_reviews`, `open_blocking`, `open_other`, `accepted`,
+`invalid`, and `limit`.
+
+What the gate cannot do: it cannot prove the reviewer ran in a separate
+session or did not read the builder's conversation; harness, model and
+`fresh_session` are what the reviewer said. The seal is keyless: anyone who
+can rewrite a record can recompute its hash, and deleting a review file
+leaves no trace the gate can see. So READY with a current review means "a
+review packet for this product and `flows.yaml` was recorded and none of its
+serious findings is open", never "independently verified".

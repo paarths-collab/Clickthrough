@@ -125,6 +125,15 @@ One policy applies to reports and CI:
   and traced flows are reported separately, never counted as executed.
 - All required coverage checks must pass (or be explicitly not applicable).
   Lower-priority failures remain visible even if they do not block the gate.
+- Fresh-session review records (`ct-review.py`, see `docs/fresh-review.md`)
+  are read for the runs the receipts name and `CURRENT`. An edited or
+  malformed record is invalid data. An open critical/high review finding
+  blocks READY until it is resolved or a person accepts it; accepted findings
+  are reported with who accepted them and why. Without an evidence review of
+  the current product and `flows.yaml` the output says "no current
+  independent review on record"; add `--require-review` to make that block
+  READY. The gate cannot prove the reviewer was a separate session, and the
+  record seal is keyless.
 - Exit 1: invalid audit data. Exit 2 with `--require-ready`: valid data but not
   READY. Exit 0 without the flag means validation succeeded, not release approval.
 

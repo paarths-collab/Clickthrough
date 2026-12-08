@@ -23,7 +23,8 @@ import subprocess
 import sys
 import uuid
 import yaml
-from ct_core import SECRET_KEY, atomic_json, digest, identity, local_file, redact
+from ct_core import (SECRET_KEY, atomic_json, digest, identity, load_review, local_file, redact,
+                     review_record_hash, review_shape_problem)
 
 HERE = Path(__file__).resolve().parent
 SEVERITIES = ('critical', 'high', 'medium', 'low')
@@ -457,49 +458,8 @@ def core(finding):
     return {k: finding.get(k) for k in ('id', 'target', 'kind', 'statement', 'severity')}
 
 
-def record_hash(record):
-    """Hash of the whole stored review (findings, their state and history included).
-
-    Keyless: it detects an edit made without ct-review, not one by someone who also
-    recomputes the hash. Anyone who can rewrite the file can do that."""
-    body = {k: v for k, v in record.items() if k != 'record_sha256'}
-    return hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()
-
-
-STATES = {'open': (), 'resolved': ('change',), 'accepted': ('by', 'reason')}
-
-
-def shape_problem(record):
-    if not isinstance(record, dict):
-        return 'not a JSON object'
-    packet, reviewer, findings = record.get('packet'), record.get('reviewer'), record.get('findings')
-    if not isinstance(packet, dict) or not isinstance(packet.get('product'), dict) or not isinstance(reviewer, dict) \
-            or not isinstance(findings, list) or not isinstance(record.get('review_id'), str):
-        return 'malformed record'
-    for f in findings:
-        history = f.get('history') if isinstance(f, dict) else None
-        if not isinstance(history, list) or not history or not all(isinstance(h, dict) for h in history) \
-                or not isinstance(f.get('id'), str) or f.get('state') not in STATES \
-                or history[-1].get('state') != f['state'] \
-                or any(not isinstance(history[-1].get(k), str) for k in STATES[f['state']]):
-            return 'malformed finding or history'
-    return None
-
-
-def load_review(path):
-    """(record, problem). problem is None only for a well-formed record whose hash still matches."""
-    try:
-        record = json.loads(path.read_text())
-    except (OSError, ValueError) as exc:
-        return None, f'unreadable: {exc}'
-    problem = shape_problem(record)
-    if problem:
-        return (record if isinstance(record, dict) else None), problem
-    if not isinstance(record.get('record_sha256'), str):
-        return record, 'no integrity hash (record_sha256)'
-    if record_hash(record) != record['record_sha256']:
-        return record, 'edited outside ct-review since it was recorded'
-    return record, None
+# The record hash and its checks live in ct_core so ct-check.py's readiness gate uses the same ones.
+record_hash, shape_problem = review_record_hash, review_shape_problem
 
 
 def store(root, directory, manifest, data, adapter=None):
