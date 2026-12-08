@@ -82,6 +82,82 @@ plus a `release verdict` case: a flow that is neither passed nor failed is
 `skipped`, and a CANNOT TELL verdict is a failure of type `CANNOT_TELL`, so no CI
 system shows it green.
 
+## Protected paths
+
+A pull request can change the things that judge it: rewrite a flow test so it
+passes, edit `.clickthrough/approvals.yaml` after running `ct-approve.py`
+itself, or edit the gate in `.clickthrough/bin/`. The template's second job,
+`protected-paths`, makes those changes visible. It runs on pull requests only.
+
+What it does:
+
+1. Checks out with full history (`fetch-depth: 0`) so the base commit is there.
+2. Takes the guard from the base revision,
+   `git show "$BASE_SHA:.clickthrough/bin/ct-guard.py"`, into `$RUNNER_TEMP`
+   and runs that copy. A pull request that rewrites its own
+   `.clickthrough/bin/ct-guard.py` is still checked by the old one.
+3. Compares the default protected set against the base commit:
+   `.clickthrough/approvals.yaml`, `.clickthrough/bin`, `clickthrough-tests`,
+   `userflow-tests` (legacy name) and `.github/workflows`. Changed, added and
+   deleted files are all listed. Add more with `CT_GUARD_PATHS`, one literal
+   path per line (for example `.clickthrough/baselines`).
+
+`CT_GUARD_MODE` in the step's `env:` picks what a change does:
+
+| Guard result | `warn` (default) | `fail` |
+| --- | --- | --- |
+| Protected paths match the base | job passes | job passes |
+| A protected path changed | warning annotation, job summary "Independent review required" with the paths, job passes | the same summary, error annotation, job fails |
+| Could not verify (base commit missing or malformed, no guard, guard crashed, a `CT_GUARD_PATHS` entry that exists nowhere) | job fails | job fails |
+
+Any value other than `warn` behaves as `fail`. A pull request that adds a test
+is flagged like one that weakens a test: the job does not guess which is which.
+With `fail`, every pull request that touches these paths fails this job,
+including one that only adds a test. Use it only when someone who may merge past
+a failed check handles those pull requests.
+
+When the base revision has no usable guard (the pull request that installs
+Clickthrough, or a base with a guard from before the default set), the job runs
+the pull request's own copy and says so in a warning titled "Guard taken from
+the pull request". That one run proves less: read the changes to
+`.clickthrough/bin/` yourself.
+
+**What this does not enforce.** For a `pull_request` run GitHub uses the
+workflow file from the pull request's merge commit, so the pull request can
+delete this job or switch it to `warn`. The job tells an honest reviewer what to
+read; it does not stop a dishonest author. Enforcement needs settings a pull
+request cannot change:
+
+- A `CODEOWNERS` file on the base branch. GitHub takes it from there: "pull
+  requests use the version of `CODEOWNERS` from the base branch of the pull
+  request." Put it in `.github/`, and give the file itself an owner:
+
+  ```
+  /.clickthrough/approvals.yaml  @your-org/test-reviewers
+  /.clickthrough/bin/            @your-org/test-reviewers
+  /clickthrough-tests/           @your-org/test-reviewers
+  /.github/workflows/            @your-org/test-reviewers
+  /.github/CODEOWNERS            @your-org/test-reviewers
+  ```
+
+  Owners need write access to the repository. With several owners, approval
+  from any one of them is enough.
+- Branch protection or a ruleset on the target branch that requires review from
+  code owners. Without that setting CODEOWNERS only requests a review.
+
+Locally the same guard is `python3 .clickthrough/bin/ct-guard.py --base
+BASE_COMMIT`. There it also lists new files that are not yet tracked by Git
+(marked `??`); files Git ignores are not listed. Exit status: 0 match, 1
+changed, 2 could not verify.
+
+Not tested on GitHub: the job's script is executed in
+`tests/test_ci_guard_template.py` against a local repository, with the base
+commit id supplied by the test. That the event's
+`github.event.pull_request.base.sha` is present and fetched by the checkout has
+not been run on GitHub from this template. If the base branch moved after the
+pull request was last updated, the comparison may also list changes that came
+from the base branch; that errs towards more review, not less.
+
 ## Using the script directly
 
 ```bash
@@ -139,5 +215,17 @@ commit it points to (not a fork's), and update both the SHA and the comment.
   https://docs.github.com/en/rest/checks/runs
 - Pinning, least privilege, `pull_request_target`, untrusted input via `env:`:
   https://docs.github.com/en/actions/reference/security/secure-use
+- Code owners: file location, base-branch version, owners need write access,
+  owning the CODEOWNERS file itself:
+  https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/about-code-owners
+- Requiring review from code owners (branch protection; rulesets):
+  https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-protected-branches/about-protected-branches
+  and
+  https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/available-rules-for-rulesets
+- `pull_request` runs on the merge commit ("`GITHUB_SHA` is the SHA of the merge
+  commit on the merge branch"):
+  https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows
+- `base.sha` in the pull request object:
+  https://docs.github.com/en/rest/pulls/pulls
 - `upload-artifact` inputs (`path`, `if-no-files-found`, `retention-days`,
   `include-hidden-files`): https://github.com/actions/upload-artifact

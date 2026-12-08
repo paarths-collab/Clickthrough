@@ -72,7 +72,7 @@ with a screenshot of the broken page makes every comparison pass. Add the folder
 to the protected paths in CI:
 
 ```bash
-python3 .clickthrough/bin/ct-guard.py --base "$BASE_SHA" --path .clickthrough/baselines
+git show "$BASE_SHA:.clickthrough/bin/ct-guard.py" > "$RUNNER_TEMP/ct-guard.py" && python3 "$RUNNER_TEMP/ct-guard.py" --base "$BASE_SHA" --path .clickthrough/baselines
 ```
 
 The index also makes a hand edit visible without CI:

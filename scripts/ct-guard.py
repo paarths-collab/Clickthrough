@@ -12,6 +12,9 @@ revision) these are protected by default:
 .clickthrough/approvals.yaml, .clickthrough/bin, clickthrough-tests,
 userflow-tests (legacy) and .github/workflows. `--path` adds to them and
 `--only` uses just the given paths.
+
+A new file under a protected path counts as a change even before it is tracked
+by Git: it is listed with `??`. Files that Git ignores are not listed.
 """
 import argparse
 import os
@@ -83,6 +86,10 @@ def run(args):
     if not checked:
         raise Unverified('none of the default protected paths exist, so nothing was checked')
     changed = git(top, 'diff', '--name-status', base, '--', *checked).stdout
+    # git diff compares tracked files only. A new test or policy file that was never
+    # `git add`ed is still in the tree the candidate runs, so it is reported too.
+    untracked = git(top, 'ls-files', '--others', '--exclude-standard', '--', *checked).stdout
+    changed += ''.join('??\t%s\n' % line for line in untracked.splitlines())
     if changed:
         print('Protected tests or policy changed. Independent review required; do not waive automatically.\n' + changed)
         return CHANGED

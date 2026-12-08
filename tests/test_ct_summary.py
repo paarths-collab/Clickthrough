@@ -442,7 +442,7 @@ class TemplateTests(unittest.TestCase):
 
     def test_every_action_is_pinned_by_full_sha_with_a_version_comment(self):
         uses = [line for line in self.text.splitlines() if re.match(r"\s*(- )?uses:", line)]
-        self.assertEqual(len(uses), 3)
+        self.assertEqual(len(uses), 5)   # three in the flows job, two in protected-paths
         for line in uses:
             self.assertRegex(line, r"uses: [\w.-]+/[\w.-]+@[0-9a-f]{40} # v\d+\.\d+\.\d+$")
 

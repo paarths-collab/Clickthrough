@@ -79,6 +79,34 @@ class ExitCodeTests(GuardTestCase):
         self.assertEqual(self.guard('--base', 'HEAD', '--only').returncode, 2)
 
 
+class UntrackedFileTests(GuardTestCase):
+    def test_new_untracked_file_under_a_protected_path_is_reported(self):
+        self.installed_project()
+        self.assertEqual(self.guard('--base', 'HEAD').returncode, 0)
+        write(self.root, 'clickthrough-tests/F2.py', 'assert True\n')
+        write(self.root, '.clickthrough/bin/sitecustomize.py', 'pass\n')
+        result = self.guard('--base', 'HEAD')
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn('??\tclickthrough-tests/F2.py', result.stdout)
+        self.assertIn('??\t.clickthrough/bin/sitecustomize.py', result.stdout)
+
+    def test_untracked_file_outside_protected_paths_and_ignored_files_are_not_reported(self):
+        self.installed_project()
+        write(self.root, '.gitignore', '__pycache__/\n')
+        self.commit()
+        write(self.root, 'src/new.py')
+        write(self.root, 'clickthrough-tests/__pycache__/F1.pyc')
+        result = self.guard('--base', 'HEAD')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_new_protected_directory_that_is_untracked_is_reported(self):
+        self.installed_project()
+        write(self.root, '.github/workflows/ci.yml', 'on: push\n')
+        result = self.guard('--base', 'HEAD')
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn('??\t.github/workflows/ci.yml', result.stdout)
+
+
 class LiteralPathTests(GuardTestCase):
     def test_pathspec_magic_is_refused(self):
         self.installed_project()
