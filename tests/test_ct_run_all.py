@@ -222,6 +222,96 @@ class FailureTests(RunAllTestCase):
         self.assertTrue(listening(self.port(root)))
 
 
+SECRET = 'fixture-secret-value-93417'
+NEEDS_KEY = (
+    "import json, os\nfrom pathlib import Path\nvalue = Path('value.txt').read_text()\n"
+    "ok = value == 'correct' and bool(os.environ.get('CT_FIXTURE_KEY'))\n"
+    "Path(os.environ['CT_ASSERTIONS_FILE']).write_text(json.dumps([{'expected': 'saved value is correct', "
+    "'observed': value, 'passed': ok, 'case_ids': ['S1-C1', 'G1-C1']}]))\n")
+
+
+def needs_key(registry):
+    registry['run']['env'] = ['CT_FIXTURE_KEY']
+
+
+class MissingCredentialTests(RunAllTestCase):
+    def keyed_project(self, edit=needs_key):
+        root = self.project(registry_edit=edit)
+        test = root / 'clickthrough-tests/F1.py'
+        test.write_text(NEEDS_KEY)
+        return root
+
+    def summary(self, root):
+        return subprocess.run([sys.executable, str(ROOT / 'scripts/ct-summary.py'), '--run', '--project', str(root),
+                               '--markdown', '-'], text=True, capture_output=True, env=self.clean_env())
+
+    def test_missing_key_runs_nothing_and_the_gate_cannot_tell(self):
+        root = self.keyed_project()
+        done = self.run_all(root)
+        self.assertEqual(done.returncode, 2, done.stderr)
+        schedule = json.loads(done.stdout)
+        self.assertEqual(schedule['missing_env'], ['CT_FIXTURE_KEY'])
+        self.assertEqual(schedule['flows'], [])
+        self.assertEqual(schedule['not_run'], [{'id': 'F1', 'reason': 'credentials not available: CT_FIXTURE_KEY'}])
+        self.assertIsNone(schedule['run_id'])
+        self.assertFalse((root / '.clickthrough/runs').exists())      # nothing booted, seeded or recorded
+        self.assertEqual(self.registry(root)['flows'][0]['status'], 'untested')
+        self.assertNotIn('::warning', done.stdout + done.stderr)       # not under Actions
+        gate = self.summary(root)
+        self.assertEqual(gate.returncode, 2, gate.stderr)
+        self.assertTrue(gate.stdout.startswith('## Clickthrough: CANNOT TELL'), gate.stdout)
+        self.assertNotIn('NOT READY', gate.stdout)
+
+    def test_running_anyway_records_the_failure_the_old_loop_blamed_on_the_product(self):
+        root = self.keyed_project()
+        done = self.run_all(root, '--allow-missing-env')
+        self.assertEqual(done.returncode, 0, done.stderr)
+        schedule = json.loads(done.stdout)
+        self.assertEqual(schedule['missing_env'], ['CT_FIXTURE_KEY'])
+        self.assertEqual(schedule['flows'][0]['outcome'], 'fail')
+        self.assertEqual(self.registry(root)['flows'][0]['status'], 'fail')
+
+    def test_key_set_reaches_ready(self):
+        root = self.keyed_project()
+        done = self.run_all(root, env=self.clean_env(CT_FIXTURE_KEY=SECRET))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        schedule = json.loads(done.stdout)
+        self.assertEqual(schedule['missing_env'], [])
+        self.assertEqual(schedule['flows'][0]['outcome'], 'pass')
+        code, checked = self.verdict(root)
+        self.assertEqual(code, 0, checked)
+        self.assertNotIn(SECRET, done.stdout + done.stderr)
+
+    def test_actions_gets_one_warning_with_names_and_no_values(self):
+        def edit(registry):
+            needs_key(registry)
+            registry['targets'][0]['accounts'] = {'owner': 'CT_OWNER_PASSWORD', 'note': 'seeded by fixtures.sql'}
+            registry['targets'][0]['inbox'] = 'CT_INBOX_API_KEY'
+            registry['personas'][0]['env'] = ['CT_P1_TOKEN']
+        root = self.keyed_project(edit)
+        env = self.clean_env(GITHUB_ACTIONS='true', CT_OWNER_PASSWORD=SECRET, CT_UNRELATED=SECRET)
+        done = self.run_all(root, env=env)
+        self.assertEqual(done.returncode, 2, done.stderr)
+        output = done.stdout + done.stderr
+        warnings = [line for line in output.splitlines() if line.startswith('::warning')]
+        self.assertEqual(len(warnings), 1, output)
+        self.assertIn('CT_FIXTURE_KEY, CT_INBOX_API_KEY, CT_P1_TOKEN', warnings[0])
+        self.assertIn('This is not a product failure.', warnings[0])
+        self.assertNotIn('CT_OWNER_PASSWORD', warnings[0])               # that one is set
+        self.assertNotIn(SECRET, output)
+        self.assertEqual(json.loads(done.stdout)['missing_env'], ['CT_FIXTURE_KEY', 'CT_INBOX_API_KEY', 'CT_P1_TOKEN'])
+        self.assertFalse([line for line in output.splitlines() if line.startswith('::error')])
+
+    def test_no_selected_flow_means_no_credential_is_needed(self):
+        def edit(registry):
+            needs_key(registry)
+            registry['flows'][0]['target'] = 'staging'
+        root = self.keyed_project(edit)
+        done = self.run_all(root)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(json.loads(done.stdout)['missing_env'], [])
+
+
 class InterruptTests(RunAllTestCase):
     def test_sigterm_during_a_flow_stops_the_test_and_takes_the_stack_down(self):
         root = self.project(registry_edit=second_flow())

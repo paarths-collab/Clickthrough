@@ -66,7 +66,9 @@ jobs:
       # gate below reports it. The step fails (exit 2) when the stack could not
       # start or a flow could not be run. Flows for other targets (staging,
       # production) are not run here and stay unverified, so the verdict cannot be
-      # READY until they are covered. The same command works in a pre-push hook or
+      # READY until they are covered. When a credential named in the registry is not
+      # set (a pull request from a fork gets no secrets), no flow is run: the step
+      # exits 2 with a warning and the gate reports CANNOT TELL, not a product failure. The same command works in a pre-push hook or
       # on your own machine: see docs/github-checks.md.
       - name: Run every flow
         env:

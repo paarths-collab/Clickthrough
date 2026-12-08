@@ -191,8 +191,20 @@ Usage mistakes exit 1, never 2.
   is built with an XML library after control characters are removed.
 - `pull_request`, never `pull_request_target`; `permissions: contents: read`;
   checkout without persisted credentials; actions pinned by full commit SHA.
-  A fork's pull request gets no secrets, so flows that need provider credentials
-  stay unverified there.
+- **A fork's pull request gets no secrets.** GitHub does not pass them: "secrets
+  are not passed to the runner when a workflow is triggered from a forked
+  repository." `ct-run-all.py` therefore checks first that every environment
+  variable the registry names is set: `run.env`, the local target's `accounts`
+  and `inbox`, and each persona's `env` list. If one is missing it boots nothing
+  and runs no flow, lists the missing names (never values), exits 2 and prints
+  one warning annotation: "Not run: credentials ... are not available to this
+  job (for example a pull request from a fork). This is not a product failure."
+  The gate then has no receipts and reports CANNOT TELL, not NOT READY. The job
+  is still red: nothing was verified. A maintainer can rerun the flows from a
+  branch in the base repository, or locally and post with `ct-github.py`. If
+  your tests stub those services and do not need the values, add
+  `--allow-missing-env` to the `ct-run-all.py` line; the flows then run and a
+  test that does need a missing key fails like any other.
 - Nothing from the event or registry is interpolated into a `run:` script: values
   go through `env:` and argument lists, and `ct-run-all.py` never passes registry
   text to a shell.
@@ -231,6 +243,8 @@ commit it points to (not a fork's), and update both the SHA and the comment.
   https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/available-rules-for-rulesets
 - `pull_request` runs on the merge commit ("`GITHUB_SHA` is the SHA of the merge
   commit on the merge branch"):
+  https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows
+- Forks: secrets are not passed, and `GITHUB_TOKEN` is read-only:
   https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows
 - `base.sha` in the pull request object:
   https://docs.github.com/en/rest/pulls/pulls

@@ -42,6 +42,13 @@ SIGTERM. A stack that was already up when the command started is used and left
 running. Flows for `staging` or `production` and flows without a `test_file`
 are listed as not run.
 
+Before anything starts it checks that the environment variables the registry
+names are set (`run.env`, the target's `accounts` and `inbox`, each persona's
+`env` list). If one is missing, nothing is booted and no flow is run, the
+missing names are listed and the exit code is 2: a test that fails for want of
+a key would otherwise be recorded as the product failing. `--allow-missing-env`
+runs the flows anyway, for tests that stub those services.
+
 It never gates and never posts. Standard output is a JSON schedule (run id,
 each flow's outcome, what was not run and why); it is a log, not evidence.
 
@@ -49,7 +56,7 @@ each flow's outcome, what was not run and why); it is a log, not evidence.
 | --- | --- |
 | 0 | every selected flow ran, pass or fail; ask the gate for the verdict |
 | 1 | usage error |
-| 2 | the stack could not start or seed, or a selected flow could not be run |
+| 2 | named credentials are missing, the stack could not start or seed, or a selected flow could not be run |
 | 130 | interrupted; the running flow was stopped and the stack taken down |
 
 ### Pre-push hook

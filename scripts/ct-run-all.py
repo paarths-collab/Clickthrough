@@ -21,6 +21,16 @@ with neither gets the test file appended (`-- node` runs `node <test_file>`).
 `--runner` takes the same command as one string, split like a shell would split
 it but never run by a shell. Nothing from flows.yaml is parsed as a command.
 
+Credentials: before anything starts, the environment variable names the run
+needs are collected from `run.env`, the target's `accounts` and `inbox`, and
+each persona's `env` list. If any is unset (for example in a pull request from a
+fork, which gets no secrets), nothing is booted and no flow is run: a test that
+fails for want of a key would be recorded as the product failing. The missing
+NAMES are reported, never values, the exit code is 2, and under GitHub Actions
+one warning annotation says so. The gate then has no receipts and answers
+CANNOT TELL. `--allow-missing-env` runs the flows anyway, for projects whose
+tests stub those services; the schedule still lists the missing names.
+
 It never gates and never posts: run `ct-check.py --require-ready` (or
 `ct-summary.py --run`) afterwards. A failing flow is a result, not an error here.
 
@@ -31,7 +41,8 @@ schedule log, not evidence; the receipts are. Everything else goes to standard e
 Exit codes:
     0    every selected flow ran (pass or fail; the gate decides)
     1    usage error
-    2    the stack could not start or seed, or a selected flow could not be run
+    2    named credentials are missing, the stack could not start or seed, or a
+         selected flow could not be run
     130  interrupted; the running flow was stopped and the stack taken down
 
 Needs PyYAML.
@@ -41,6 +52,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import shlex
 import signal
 import subprocess
@@ -53,6 +65,8 @@ HERE = Path(__file__).resolve().parent
 NOTE = ('Schedule log, not evidence: each flow that ran has its own receipt from ct.py run. '
         'This command does not gate; run ct-check.py --require-ready for the verdict.')
 STOP_GRACE = 15
+VAR = re.compile(r'[A-Za-z_][A-Za-z0-9_]*')
+UPPER_VAR = re.compile(r'[A-Z_][A-Z0-9_]*')   # accounts/inbox may hold other text; only NAMES_LIKE_THIS count
 
 
 class Parser(argparse.ArgumentParser):
@@ -106,6 +120,23 @@ class Children:
                 return
             except subprocess.TimeoutExpired:
                 continue
+
+
+def needed_env(registry, target):
+    """Environment variable NAMES the run declares it needs, in a stable order."""
+    names = []
+    run = registry.get('run') if isinstance(registry.get('run'), dict) else {}
+    if isinstance(run.get('env'), list):
+        names += [n for n in run['env'] if isinstance(n, str) and VAR.fullmatch(n)]
+    entry = next((t for t in registry.get('targets') or [] if isinstance(t, dict) and t.get('name') == target), {})
+    accounts = entry.get('accounts') if isinstance(entry.get('accounts'), dict) else {}
+    for value in list(accounts.values()) + [entry.get('inbox')]:
+        if isinstance(value, str) and UPPER_VAR.fullmatch(value):
+            names.append(value)
+    for persona in registry.get('personas') or []:
+        if isinstance(persona, dict) and isinstance(persona.get('env'), list):
+            names += [n for n in persona['env'] if isinstance(n, str) and VAR.fullmatch(n)]
+    return list(dict.fromkeys(names))
 
 
 def tool(name):
@@ -169,6 +200,8 @@ def main(argv=None):
     parser.add_argument('--environment', default='%s %s, ct-run-all' % (platform.system(), platform.machine()),
                         help='non-secret environment/version description recorded on each receipt')
     parser.add_argument('--timeout', type=float, default=300, help='per-flow timeout in seconds, passed to ct.py run')
+    parser.add_argument('--allow-missing-env', action='store_true',
+                        help='run the flows even when named credentials are unset (the tests stub those services)')
     parser.add_argument('--runner', help='the test command as one string, instead of giving it after --')
     args = parser.parse_args(argv)
     if args.runner is not None and command:
@@ -191,8 +224,27 @@ def main(argv=None):
     chosen, skipped = select(registry, args.target)
 
     schedule = {'version': 1, 'run_id': None, 'target': args.target, 'harness': args.harness,
-                'flows': [], 'not_run': skipped, 'stack': {'started_here': False, 'stopped': None},
+                'flows': [], 'not_run': skipped, 'missing_env': [],
+                'stack': {'started_here': False, 'stopped': None},
                 'error': None, 'interrupted': False, 'exit_code': None, 'note': NOTE}
+    missing = [n for n in needed_env(registry, args.target) if n not in os.environ] if chosen else []
+    schedule['missing_env'] = missing
+    if missing and not args.allow_missing_env:
+        names = ', '.join(missing)   # names only; each matched VAR, so nothing here can forge an annotation
+        schedule['error'] = 'credentials not available: ' + names
+        schedule['not_run'] += [{'id': f['id'], 'reason': 'credentials not available: ' + names} for f in chosen]
+        schedule['exit_code'] = 2
+        say('not run: %s %s not set in this environment. Nothing was booted and no flow was run, so this is not '
+            'a product failure. Set the names, or pass --allow-missing-env if the tests stub those services.'
+            % (names, 'is' if len(missing) == 1 else 'are'))
+        if os.environ.get('GITHUB_ACTIONS') == 'true':
+            print('::warning title=Clickthrough flows not run::Not run: credentials %s are not available to this job '
+                  '(for example a pull request from a fork). This is not a product failure.' % names,
+                  file=sys.stderr, flush=True)
+        print(json.dumps(schedule, indent=2))
+        return 2
+    if missing:
+        say('running with credentials unset (--allow-missing-env): ' + ', '.join(missing))
     children = Children()
     env_tool = tool('ct-env.py') + ['--project', str(root), '--target', args.target]
     state_file = root / '.clickthrough/runs/env' / (args.target + '.json')

@@ -63,10 +63,10 @@ class CiTemplateExecutionTests(unittest.TestCase):
     def call(self, root, *args):
         return subprocess.run(list(args), cwd=root, text=True, capture_output=True)
 
-    def make_project(self, root, value, known_bug=False):
-        make_project(root, value, known_bug)
+    def make_project(self, root, value, known_bug=False, registry_edit=None):
+        make_project(root, value, known_bug, registry_edit)
 
-    def execute(self, root, test_runner, overrides=None):
+    def execute(self, root, test_runner, overrides=None, runner_env=None):
         """Run every `run:` step like GitHub does. Returns {step name: (returncode, output)}, skipped labels, summary."""
         bindir = root.parent / 'bin'
         bindir.mkdir()
@@ -89,6 +89,7 @@ class CiTemplateExecutionTests(unittest.TestCase):
             env = {k: v for k, v in os.environ.items() if not k.startswith(('CT_', 'GITHUB_'))}
             env.update({k: expand(v) for k, v in (step.get('env') or {}).items()})
             env.update({'PATH': str(bindir) + os.pathsep + os.environ['PATH'], 'GITHUB_STEP_SUMMARY': str(summary)})
+            env.update(runner_env or {})   # what the runner itself sets, for example GITHUB_ACTIONS
             if 'CT_TEST_RUNNER' in env:
                 env['CT_TEST_RUNNER'] = test_runner
             script.write_text((overrides or {}).get(step['name'], step['run']))
@@ -98,14 +99,14 @@ class CiTemplateExecutionTests(unittest.TestCase):
             failed = failed or done.returncode != 0
         return results, skipped, (summary.read_text() if summary.exists() else '')
 
-    def run_case(self, value, test_runner=None, known_bug=False, overrides=None):
+    def run_case(self, value, test_runner=None, known_bug=False, overrides=None, registry_edit=None, runner_env=None):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name) / 'project'
         root.mkdir()
-        self.make_project(root, value, known_bug)
+        self.make_project(root, value, known_bug, registry_edit)
         started = time.time()
-        results, skipped, summary = self.execute(root, test_runner or shlex.quote(sys.executable), overrides)
+        results, skipped, summary = self.execute(root, test_runner or shlex.quote(sys.executable), overrides, runner_env)
         self.assertLess(time.time() - started, 60)
         return root, results, skipped, summary
 
@@ -142,6 +143,24 @@ class CiTemplateExecutionTests(unittest.TestCase):
         self.assertEqual(results['Gate and summarize'][0], 2, results['Gate and summarize'][1])
         self.assertTrue(summary.startswith('## Clickthrough: CANNOT TELL'), summary)
         self.assertIn('Flow F1 failed', results['Gate and summarize'][1])
+        self.assertTrue((root / '.clickthrough/runs/junit.xml').is_file())
+
+    def test_fork_pull_request_without_the_named_secret_cannot_tell_and_never_blames_the_product(self):
+        # A fork's job gets no secrets. The flow's test would fail without the key; it must not be run.
+        def edit(registry):
+            registry['run']['env'] = ['CT_FIXTURE_KEY']
+        root, results, _, summary = self.run_case('correct', registry_edit=edit, runner_env={'GITHUB_ACTIONS': 'true'})
+        run_step = results['Run every flow']
+        self.assertEqual(run_step[0], 2, run_step[1])
+        warnings = [line for line in run_step[1].splitlines() if line.startswith('::warning')]
+        self.assertEqual(len(warnings), 1, run_step[1])
+        self.assertIn('CT_FIXTURE_KEY', warnings[0])
+        self.assertIn('This is not a product failure.', warnings[0])
+        gate = results['Gate and summarize']
+        self.assertEqual(gate[0], 2, gate[1])
+        self.assertTrue(summary.startswith('## Clickthrough: CANNOT TELL'), summary)
+        self.assertNotIn('NOT READY', summary + gate[1])
+        self.assertNotIn('Flow F1 failed', gate[1])
         self.assertTrue((root / '.clickthrough/runs/junit.xml').is_file())
 
     def test_failed_early_step_still_leaves_summary_and_junit_in_a_fresh_checkout(self):
