@@ -41,7 +41,8 @@ the process group afterward. Use `CT_DATA_DIR` for disposable runtime storage.
 The app receives a minimal environment, without inherited API/database credentials.
 Local mode still has host filesystem/network access: use only trusted code.
 
-Each flow has a unique `id`, a `title`, an optional `viewport`, and `steps`:
+Each flow has a unique `id`, a `title`, an optional `viewport` (or `viewports`,
+see [breakpoints](#breakpoints-and-sideways-scrolling)), and `steps`:
 
 | Action | Fields | What it does |
 |---|---|---|
@@ -59,6 +60,7 @@ Each flow has a unique `id`, a `title`, an optional `viewport`, and `steps`:
 | `usable` | `selector` | Check visibility, stability and pointer actionability without clicking |
 | `press` | `key`, optional `times` (1 to 50) | Press a named key: `Tab`, `Shift+Tab`, `Enter`, `Space`, `Escape`, an arrow key, `Home`, `End`, `PageUp`, `PageDown`, `Backspace`, `Delete`, or one letter or digit, optionally with `Shift+`, `Control+`, `Alt+` or `Meta+` |
 | `focused` | `selector` | Assert keyboard focus is on that element |
+| `fits` | none | Assert the page is no wider than the viewport, so it does not scroll sideways |
 | `submit_twice` | `selector`, optional `expect_status` (400-599) | Click the control twice, back to back, as a double click. A later `text` or `count` step decides whether the duplicate was applied |
 | `accessibility` | optional `impact` (`minor`, `moderate`, `serious` default, `critical`) | Run axe-core on the page as it is now and fail on violations at or above that impact |
 | `offline` | optional `expect_errors` | Take the browser offline until `online` |
@@ -80,7 +82,7 @@ a redirect may follow a write the app accepted, and a 404 or 405 from a mistyped
 path looks like a denial, so a denied `POST`, `PUT`, `PATCH` or `DELETE` with no
 later `text` or `count` check is flagged with a warning.
 
-Every flow must contain an assertion (`text`, `count`, `usable`, `focused`,
+Every flow must contain an assertion (`text`, `count`, `usable`, `focused`, `fits`,
 `accessibility` or `denied`). Each flow, and each actor in it, gets a fresh browser context. Browser
 isolation does not reset your app's data. By default every journey in a run uses
 the same app process and the same `CT_DATA_DIR`, so a count such as "exactly one
@@ -111,6 +113,39 @@ folder is not reset, and your app must isolate that data itself. Screenshots
 are saved after each completed step and on failure, with video, trace and error
 events. `usable` detects obstruction; it is not a general visual-AI or
 accessibility audit. Inspect screenshots yourself.
+
+## Breakpoints and sideways scrolling
+
+To run one journey at several screen sizes, give the flow `viewports` (1 to 4)
+instead of `viewport`:
+
+```json
+{"id": "F001", "title": "The note list works on a phone and on a desktop",
+ "viewports": [{"name": "phone", "width": 390, "height": 844, "mobile": true},
+               {"name": "desktop", "width": 1280, "height": 800}],
+ "steps": [
+   {"action": "goto", "path": "/"},
+   {"action": "usable", "selector": "#save"},
+   {"action": "fits"}]}
+```
+
+The journey runs once per entry. Each run is its own result, `F001@phone` and
+`F001@desktop`, with its own folder, evidence and step log; `--compare` treats
+them as separate IDs, and `verify` requires every declared viewport to have a
+result. `--flow F001` runs all of them, and under `ct.py run` the one receipt for
+F001 carries the assertions of every viewport, each labelled `[phone]` or
+`[desktop]`, so the flow passes only if all of them do. `"mobile": true` turns on
+Playwright's mobile emulation for that run: touch input and mobile viewport
+rules (`is_mobile`, `has_touch`). It is Chromium emulating a phone, not a real
+device or a real mobile browser.
+
+`fits` fails when the document is wider than the viewport, naming both widths.
+It is the check for the commonest responsive defect, a page that scrolls
+sideways; it says nothing about overlap, clipped text or touch-target size
+(`usable` checks that one element can be reached). On a `mobile` viewport a page
+without `<meta name="viewport" content="width=device-width">` is laid out about
+980 pixels wide and then scaled down, so `fits` can pass on a page that is
+unreadable on a phone.
 
 ## Keyboard, duplicate submit and signed-in sessions
 

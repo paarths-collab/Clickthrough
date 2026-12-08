@@ -867,6 +867,14 @@ class FakePage:
     def wait_for_load_state(self, state):
         self.app.waited.append(state)
 
+    def evaluate(self, expression, arg=None):
+        """The page width, as the app's content width against this context's viewport."""
+        assert expression == quick.FITS_SCRIPT, expression
+        if self.app.content_width is None:
+            raise RuntimeError('Execution context was destroyed')
+        return {'content': self.app.content_width(self.context.options['viewport']['width']),
+                'viewport': self.context.options['viewport']['width']}
+
     def press(self, key):
         """Tab and Shift+Tab move through the app's tab order; Enter clicks the focused control."""
         self.keys.append(key)
@@ -964,6 +972,7 @@ class FakeApp:
         self.hops, self.xhr, self.fetch_bodies = {}, {}, {}
         self.tab_order, self.after_click, self.history = [], {}, {}
         self.selected, self.uploads = [], []
+        self.content_width = lambda viewport: viewport      # the page fits unless a test says otherwise
 
     def fetch(self, context, url, **kw):
         self.fetches.append((context.index, url, kw))
@@ -2024,6 +2033,133 @@ class IsolationTests(unittest.TestCase):
         report, _, _, _, app = self.run_browser('run', {'admin': session}, 'admin')
         self.assertEqual(len([r for r in app.requests if r[1].endswith('/login')]), 1)
         self.assertEqual([x['id'] for x in report['sessions']], ['session.admin'])
+
+
+class ViewportTests(unittest.TestCase):
+    PHONE = {'name': 'phone', 'width': 390, 'height': 844, 'mobile': True}
+    DESKTOP = {'name': 'desktop', 'width': 1280, 'height': 800}
+    STEPS = [GOTO, TITLE, {'action': 'fits'}]
+
+    def flow(self, fid='F001', **extra):
+        return {'id': fid, 'title': 't', 'steps': self.STEPS, **extra}
+
+    def app(self, min_width=0):
+        app = FakeApp({'/': (200, '/', {'h1': 'Notes'})})
+        app.content_width = lambda viewport: max(viewport, min_width)    # a fixed-width element of min_width px
+        return app
+
+    def test_viewports_expand_into_variant_results_with_their_own_evidence(self):
+        flows = [self.flow(viewports=[self.PHONE, self.DESKTOP]), self.flow('F002')]
+        report, code, _ = run_main_with_fakes(self, flows, app=self.app())
+        self.assertEqual((code, report['status']), (0, 'pass'))
+        self.assertEqual([f['id'] for f in report['flows']], ['F001@phone', 'F001@desktop', 'F002'])
+        self.assertEqual((report['configured_flows'], report['selected_flows']), (3, 3))
+        phone, desktop, plain = report['flows']
+        self.assertEqual(phone['viewport'], {'name': 'phone', 'width': 390, 'height': 844, 'mobile': True})
+        self.assertEqual((phone['journey'], phone['journey_viewports']), ('F001', ['phone', 'desktop']))
+        self.assertNotIn('viewport', plain)
+        out = Path(report['_out'])
+        for variant in ('F001@phone', 'F001@desktop'):
+            for name in ('trace.zip', 'steps.json', 'events.json', 'step-3.png'):
+                self.assertTrue((out / variant / name).is_file(), (variant, name))
+        self.assertTrue(all(p.startswith('F001@phone/') for p in phone['artifacts']))
+        self.assertEqual(len(phone['step_log']), 3)
+        self.assertIn('Viewport phone: 390×844, mobile emulation', (out / 'report.html').read_text())
+        quick.verify(out)
+        # A missing variant result is not a verified run.
+        summary = json.loads((out / 'summary.json').read_text())
+        summary['flows'] = [f for f in summary['flows'] if f['id'] != 'F001@desktop']
+        summary['selected_flows'] = 2
+        (out / 'summary.json').write_text(json.dumps(summary))
+        with self.assertRaises(ValueError) as caught:
+            quick.verify(out)
+        self.assertIn('F001 at viewport desktop', str(caught.exception))
+        # compare treats variants as separate IDs.
+        changes = quick.compare(report, {'flows': [{'id': 'F001', 'status': 'pass'}, {'id': 'F002', 'status': 'fail'}]})
+        self.assertIn({'id': 'F001@phone', 'before': 'not_run', 'after': 'pass'}, changes)
+        self.assertIn({'id': 'F001', 'before': 'pass', 'after': 'removed'}, changes)
+
+    def test_each_variant_context_gets_its_size_and_mobile_emulation(self):
+        flow = self.flow(viewports=[self.PHONE, self.DESKTOP])
+        options = []
+        for variant in quick.expand_viewports([flow]):
+            result, _, browser, tmp = run_fake(variant, self.app())
+            self.addCleanup(tmp.cleanup)
+            self.assertEqual(result['status'], 'pass', result.get('error'))
+            options.append(browser.contexts[0].options)
+        self.assertEqual(options[0]['viewport'], {'width': 390, 'height': 844})
+        self.assertEqual((options[0].get('is_mobile'), options[0].get('has_touch')), (True, True))
+        self.assertEqual(options[1]['viewport'], {'width': 1280, 'height': 800})
+        self.assertNotIn('is_mobile', options[1])
+        self.assertNotIn('has_touch', options[1])
+
+    def test_viewport_and_viewports_together_rejected(self):
+        ok = dict(config_with([]), flows=[self.flow(viewports=[self.PHONE])])
+        with tempfile.TemporaryDirectory() as tmp:
+            file = Path(tmp) / 'config.json'
+            file.write_text(json.dumps(ok))
+            quick.read_config(file)
+            for extra, message in (
+                    ({'viewport': {'width': 390, 'height': 844}, 'viewports': [self.PHONE]}, 'not both'),
+                    ({'viewports': []}, 'viewports must be a list of 1 to 4'),
+                    ({'viewports': [self.PHONE] * 5}, 'viewports must be a list of 1 to 4'),
+                    ({'viewports': [self.PHONE, dict(self.DESKTOP, name='phone')]}, 'names must be unique'),
+                    ({'viewports': [dict(self.PHONE, name='Phone@1')]}, 'each viewport is'),
+                    ({'viewports': [dict(self.PHONE, width=50)]}, 'each viewport is'),
+                    ({'viewports': [dict(self.PHONE, mobile='yes')]}, 'each viewport is'),
+                    ({'viewports': [dict(self.PHONE, device='iPhone')]}, 'each viewport is'),
+                    ({'viewports': [{'name': 'phone', 'width': 390}]}, 'each viewport is')):
+                with self.subTest(extra=extra), self.assertRaises(ValueError) as caught:
+                    file.write_text(json.dumps(dict(ok, flows=[self.flow(**extra)])))
+                    quick.read_config(file)
+                self.assertIn(message, str(caught.exception))
+            for bad in ({'action': 'fits', 'selector': 'body'}, {'action': 'fits', 'value': 1}):
+                with self.assertRaises(ValueError):
+                    read_steps([GOTO, bad])
+        read_steps([GOTO, {'action': 'fits'}])      # fits is an outcome assertion
+
+    def test_fits_fails_on_horizontal_overflow(self):
+        # A 600px element: fits a desktop viewport, overflows the phone.
+        flows = [self.flow(viewports=[self.PHONE, self.DESKTOP])]
+        report, code, _ = run_main_with_fakes(self, flows, app=self.app(min_width=600))
+        self.assertEqual((code, report['status']), (1, 'fail'))
+        phone, desktop = report['flows']
+        self.assertEqual((phone['status'], desktop['status']), ('fail', 'pass'))
+        self.assertIn('fits: the page is 600px wide but the viewport is 390px wide, so it scrolls sideways', phone['error'])
+        self.assertEqual(phone['step_log'][2]['status'], 'failed')
+        events = json.loads((Path(report['_out']) / 'F001@phone/events.json').read_text())
+        self.assertIn({'kind': 'fits', 'step': 3, 'actor': 'user', 'content_width': 600, 'viewport_width': 390}, events)
+        # A width that cannot be read is not a pass.
+        app = self.app()
+        app.content_width = None
+        result, _, _, tmp = run_fake(self.flow(), app)
+        self.addCleanup(tmp.cleanup)
+        self.assertEqual(result['status'], 'not_checked')
+        self.assertIn('fits: not checked: the page width could not be read', result['error'])
+
+    def test_flow_option_runs_every_variant(self):
+        flows = [self.flow(viewports=[self.PHONE, self.DESKTOP]), self.flow('F002')]
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp).resolve() / 'assertions.json'
+            env = {'CT_ASSERTIONS_FILE': str(target), 'CT_FLOW_ID': 'F001'}
+            report, code, _ = run_main_with_fakes(self, flows, app=self.app(min_width=600), args=['--flow', 'F001'], env=env)
+            self.assertEqual(code, 1)
+            self.assertEqual([f['id'] for f in report['flows']], ['F001@phone', 'F001@desktop'])
+            self.assertEqual((report['configured_flows'], report['selected_flows']), (3, 2))
+            entries = json.loads(target.read_text())
+        # One receipt for the journey carries both viewports; the phone overflow fails it.
+        self.assertEqual([(e['expected'], e['passed']) for e in entries], [
+            ('[phone] Confirm h1 displays “Notes”', True),
+            ('[phone] Confirm the page is no wider than the viewport (no sideways scrolling)', False),
+            ('[desktop] Confirm h1 displays “Notes”', True),
+            ('[desktop] Confirm the page is no wider than the viewport (no sideways scrolling)', True)])
+        self.assertIsNone(ct_core.assertion_problem(entries))
+        with contextlib.redirect_stderr(io.StringIO()):       # a variant is not selectable by itself
+            _, code, _ = run_main_with_fakes(self, flows, app=self.app(), args=['--flow', 'F001@phone'])
+        self.assertEqual(code, 2)
+        # A variant with no result is reported on the receipt as not run.
+        entries = quick.flow_assertions({'status': 'fail', 'flows': report['flows'][:1]}, 'F001')
+        self.assertEqual((entries[-1]['expected'], entries[-1]['passed']), ('configured journey F001 runs at viewport desktop', False))
 
 
 SIGN_IN = {'steps': [{'action': 'goto', 'path': '/login'}, {'action': 'fill', 'selector': '#name', 'value': 'admin'},
