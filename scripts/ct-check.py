@@ -20,8 +20,8 @@ and log a tool gap.
 """
 import argparse
 import builtins
-from ct_core import (AGENT_REPORTED, CATEGORIES, digest, identity, evidence_errors, item_pattern, load_review,
-                     local_file, receipt_source, surface_patterns)
+from ct_core import (AGENT_REPORTED, CATEGORIES, EXECUTED, digest, identity, evidence_errors, executed_failures,
+                     flow_digest, item_pattern, load_review, local_file, receipt_source, surface_patterns)
 import hashlib
 import json
 import os
@@ -480,6 +480,7 @@ def main():
     # ---- results ----------------------------------------------------------
     sources = {}  # flow id -> executed | agent_reported, for flows with a receipt
     unprobed = {}  # flow id -> why its declared probes do not back its pass
+    overridden = {}  # flow id -> executed failing receipts on this product behind its agent-reported pass
     if stage >= 3:
         current = identity(root)
         for f in flows:
@@ -515,6 +516,29 @@ def main():
                     err(f"{fid}: {status} needs a failure_class from {sorted(CLASSES)}")
                 if not f.get("finding"):
                     err(f"{fid}: {status} needs a one-line `finding`")
+        # An agent's walk must not paper over an executed failure: a pass recorded with ct.py record
+        # does not count when a test of the same flow definition failed on this same product, even
+        # if that run was since pruned (the ct-history ledger keeps it). Matched by content, not time.
+        passing = [f for f in flows if f.get("status") == "pass" and sources.get(f.get("id")) in (EXECUTED, AGENT_REPORTED)]
+        if passing:
+            try:
+                failures = executed_failures(root)
+            except ValueError as exc:
+                err(f"cannot read the run history to compare passes with executed failures: {exc}")
+                failures = []
+            for f in passing:
+                fid, definition = f.get("id"), flow_digest(f)
+                same = [x["key"] for x in failures if x["flow_id"] == fid
+                        and x["product_sha256"] == current["product_sha256"] and x["flow_sha256"] in (None, definition)]
+                if not same:
+                    continue
+                if sources[fid] == AGENT_REPORTED:
+                    overridden[fid] = same
+                    warn(f"{fid}: agent-reported pass, but an executed test of this flow failed on the same product "
+                         f"({', '.join(same[:3])}); the pass does not count. Fix the product or the test and rerun it")
+                else:
+                    warn(f"{fid}: passed after failing on the same product ({', '.join(same[:3])}): "
+                         "rerun with ct-repeat to tell a flaky test from a fix")
 
     # ---- priority discipline --------------------------------------------
     if stage >= 1 and len(flows) >= 20:
@@ -955,7 +979,12 @@ def main():
             verdict = "CANNOT TELL (P0 flows not verified)"
         ready = verdict == "READY"
         reported = [f["id"] for f in flows if f.get("status") == "pass" and sources.get(f["id"]) == AGENT_REPORTED]
-        if ready and reported:
+        if ready and overridden:
+            ready = False
+            listing = sorted(str(k) for k in overridden)
+            verdict = ("CANNOT TELL (agent-reported pass after an executed failure on the same product: "
+                       + ", ".join(listing[:10]) + (" ..." if len(listing) > 10 else "") + ")")
+        elif ready and reported:
             passes = sum(1 for f in flows if f.get("status") == "pass")
             if args.accept_agent_reported:
                 verdict = (f"READY ({len(reported)} of {passes} passes agent-reported, not executed by a test; "
@@ -979,6 +1008,7 @@ def main():
             "flows": [{"id": f["id"], "status": f.get("status"), "finding": f.get("finding", ""),
                        "evidence_source": sources.get(f["id"])} for f in flows],
             "probes_not_verified": unprobed,
+            "agent_reported_over_executed_failure": overridden,
             "evidence_sources": {src: [fid for fid, s in sources.items() if s == src] for src in ("executed", AGENT_REPORTED)},
             "approvals": {"unapproved_cases": unapproved, "unapproved_p0_cases": unapproved_p0,
                           "plan": plan_state, "plan_gaps": plan_gaps},

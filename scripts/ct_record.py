@@ -9,8 +9,9 @@ import json
 from pathlib import Path
 import uuid
 import contextlib
-from ct_core import (AGENT_REPORTED, ARTIFACT_TYPES, assertion_problem, atomic_json, capture_problem, flow_digest,
-                     hash_artifacts, interrupts_held, local_file, read_registry, redact, registry_lock, result_fields,
+import sys
+from ct_core import (AGENT_REPORTED, ARTIFACT_TYPES, assertion_problem, atomic_json, capture_problem, executed_failures,
+                     flow_digest, hash_artifacts, interrupts_held, local_file, read_registry, redact, registry_lock, result_fields,
                      run_guard, run_inputs, save_result_in_place)
 
 
@@ -29,6 +30,22 @@ def read_observations(root, relative):
     if problem:
         raise ValueError(problem)
     return data
+
+
+def warn_executed_failure(root, flow, product_sha256):
+    """Say at record time what the gate will say: a walk does not outweigh a test that failed on this product."""
+    try:
+        failures = executed_failures(root)
+    except ValueError as exc:
+        print(f'Clickthrough: warning: could not read the run history ({exc}); the gate will check it', file=sys.stderr)
+        return
+    definition = flow_digest(flow)
+    same = [x['key'] for x in failures if x['flow_id'] == flow.get('id') and x['product_sha256'] == product_sha256
+            and x['flow_sha256'] in (None, definition)]
+    if same:
+        print(f"Clickthrough: warning: {flow.get('id')} failed in an executed test on the same product "
+              f"({', '.join(same[:3])}); this agent-reported pass will not count toward READY, even with "
+              '--accept-agent-reported. Fix the product or the test and rerun it', file=sys.stderr)
 
 
 def record(root, args):
@@ -50,6 +67,8 @@ def record(root, args):
         raise ValueError('an agent-reported pass needs --artifact with a capture of the product (a screenshot or '
                          f'video saved under .clickthrough/runs/{args.run_id}/); observations alone are not evidence'
                          + ''.join('; ' + p for p in problems))
+    if status == 'pass':
+        warn_executed_failure(root, flow, source['product_sha256'])
     attempt = root / '.clickthrough/runs' / args.run_id / 'evidence' / uuid.uuid4().hex
     attempt.mkdir(mode=0o700)
     copy = attempt / 'observations.json'

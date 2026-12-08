@@ -419,6 +419,34 @@ def receipt_source(root, flow):
     return receipt.get('evidence_source', EXECUTED) if isinstance(receipt, dict) else None
 
 
+def executed_failures(root):
+    """Executed failing receipts on record: live receipts plus the ct-history ledger, so a failure removed by
+    ct-prune.py still counts. Each is {key, flow_id, product_sha256, flow_sha256}; flow_sha256 is None when only
+    the ledger knows the receipt (the ledger does not keep it). Receipts ct-history rejects are not counted.
+    Raises ValueError when the ledger cannot be read."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location('ct_history', str(Path(__file__).with_name('ct-history.py')))
+    history = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(history)
+    try:
+        facts = history.merged_history(Path(root))[0]
+    except history.Invalid as exc:
+        raise ValueError(str(exc))
+    found = []
+    for key, fact in sorted(facts.items()):
+        if fact['status'] != 'fail' or fact['evidence_source'] != EXECUTED:
+            continue
+        flow_sha256 = None
+        if fact['source'] != 'ledger':
+            try:
+                flow_sha256 = json.loads(local_file(root, key).read_text()).get('flow_sha256')
+            except (OSError, ValueError, AttributeError):
+                pass
+        found.append({'key': key, 'flow_id': fact['flow_id'], 'product_sha256': fact['product_sha256'],
+                      'flow_sha256': flow_sha256})
+    return found
+
+
 def evidence_errors(root, flow, current):
     """Verify a receipt. Detects drift, not dishonest assertions."""
     errors = []

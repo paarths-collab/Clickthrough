@@ -259,6 +259,85 @@ class RecordTest(unittest.TestCase):
             self.assertNotEqual(out.returncode, 0)
             self.assertIn('confirmed_by', out.stderr)
 
+    # ---- an agent's walk against an executed failure on the same product ----
+
+    def new_run(self, root):
+        out = self.call(root, 'bash', str(ROOT / 'scripts/new-run.sh'), '--project', str(root), '--mode', 'continue')
+        self.assertEqual(out.returncode, 0, out.stderr)
+        return Path(out.stdout.strip()).name
+
+    def execute(self, root, run_id, passing):
+        """Run the flow's test with ct.py run --update. Only the test file changes, never the product."""
+        (root / 'clickthrough-tests/F1.py').write_text(TEST if passing else TEST.replace("value=='correct'", 'False'))
+        out = self.call(root, sys.executable, RUNNER, '--project', str(root), 'run', '--flow', 'F1', '--run-id', run_id,
+                        '--target', 'local', '--environment', 'local fixture v1', '--update', '--',
+                        sys.executable, 'clickthrough-tests/F1.py')
+        self.assertEqual(out.returncode, 0 if passing else 1, out.stdout + out.stderr)
+        self.assertEqual(self.flow(root)['status'], 'pass' if passing else 'fail')
+
+    def test_walked_pass_does_not_override_an_executed_failure_on_the_same_product(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            run_id = self.project(root, test_file=True)
+            self.execute(root, run_id, passing=False)
+            out = self.record(root, run_id, *self.walk(root, run_id))
+            self.assertEqual(out.returncode, 0, out.stderr)
+            code, result = self.gate(root, '--require-ready', '--accept-agent-reported')
+            self.assertEqual(code, 2, result)
+            self.assertEqual(result['verdict'],
+                             'CANNOT TELL (agent-reported pass after an executed failure on the same product: F1)')
+            self.assertEqual(list(result['agent_reported_over_executed_failure']), ['F1'])
+            self.assertIn('failed in an executed test on the same product', out.stderr)
+
+    def test_walked_pass_counts_once_the_product_changed_after_the_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            run_id = self.project(root, test_file=True)
+            self.execute(root, run_id, passing=False)
+            (root / 'fix.txt').write_text('the fix')
+            source = identity(root)
+            ct = root / '.clickthrough'
+            registry = yaml.safe_load((ct / 'flows.yaml').read_text())
+            registry['inventory_review'].update(source)
+            (ct / 'flows.yaml').write_text(yaml.safe_dump(registry))
+            inventory = json.loads((ct / 'inventory.json').read_text())
+            (ct / 'inventory.json').write_text(json.dumps({**inventory, **source}))
+            run_id = self.new_run(root)
+            out = self.record(root, run_id, *self.walk(root, run_id))
+            self.assertEqual(out.returncode, 0, out.stderr)
+            self.assertNotIn('failed in an executed test', out.stderr)
+            code, result = self.gate(root, '--require-ready', '--accept-agent-reported')
+            self.assertEqual(code, 0, result)
+            self.assertTrue(result['verdict'].startswith('READY (1 of 1 passes agent-reported'), result['verdict'])
+
+    def test_executed_pass_after_executed_failure_on_the_same_product_only_warns(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            run_id = self.project(root, test_file=True)
+            self.execute(root, run_id, passing=False)
+            self.execute(root, run_id, passing=True)
+            code, result = self.gate(root, '--require-ready')
+            self.assertEqual((code, result['verdict']), (0, 'READY'), result)
+            self.assertTrue(any('passed after failing on the same product' in w and 'ct-repeat' in w
+                                for w in result['warnings']), result['warnings'])
+
+    def test_pruned_executed_failure_still_blocks_through_the_ledger(self):
+        import shutil
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            failed_run = self.project(root, test_file=True)
+            self.execute(root, failed_run, passing=False)
+            out = self.call(root, sys.executable, str(ROOT / 'scripts/ct-history.py'), 'snapshot', '--json')
+            self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+            self.assertEqual(json.loads(out.stdout)['appended'], 1)
+            run_id = self.new_run(root)
+            out = self.record(root, run_id, *self.walk(root, run_id))
+            self.assertEqual(out.returncode, 0, out.stderr)
+            shutil.rmtree(root / '.clickthrough/runs' / failed_run)  # what ct-prune.py does to an old run
+            code, result = self.gate(root, '--require-ready', '--accept-agent-reported')
+            self.assertEqual(code, 2, result)
+            self.assertIn('agent-reported pass after an executed failure on the same product: F1', result['verdict'])
+
     def test_update_edits_only_this_flows_result_in_place(self):
         # Comments and other changes made while the walk was recorded survive;
         # the old whole-file rewrite dropped the comments and refused any change.

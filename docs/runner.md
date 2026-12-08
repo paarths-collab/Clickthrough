@@ -147,6 +147,13 @@ One policy applies to reports and CI:
   (even with `--accept-agent-reported`), give `CANNOT TELL (runner probes did
   not run or did not pass: ...)`. A probe that passed with its before-check
   turned off is a warning. P0 claims no probe backs are warned about.
+- An agent-reported pass (`ct.py record`) does not count, even with
+  `--accept-agent-reported`, when an executed test of the same flow failed on
+  the same product fingerprint and flow definition: `CANNOT TELL
+  (agent-reported pass after an executed failure on the same product: ...)`.
+  Live receipts and the `ct-history.py` ledger are both read, so pruning the
+  failed run does not hide it. An executed pass after such a failure is a
+  warning: rerun with ct-repeat.
 - Fresh-session review records (`ct-review.py`, see `docs/fresh-review.md`)
   are read from every run folder, not only the current run. An edited or
   malformed record is invalid data. An open critical/high review finding
