@@ -108,7 +108,7 @@ class TestDiscoveryGaps(unittest.TestCase):
     def test_runtime_schema_and_limits_are_recorded(self):
         with tempfile.TemporaryDirectory() as tmp:
             with open(os.path.join(tmp, 'api.json'), 'w') as stream:
-                json.dump({'paths': {'/mounted/orders': {'post': {}}}}, stream)
+                json.dump({'openapi': '3.0.0', 'paths': {'/mounted/orders': {'post': {}}}}, stream)
             out = subprocess.run([sys.executable, SCRIPT, tmp, '--json', '--runtime', os.path.join(tmp, 'api.json')], capture_output=True, text=True, check=True)
             data = json.loads(out.stdout)
             self.assertTrue(any(i['what'] == 'POST /mounted/orders' and i['source'] == 'runtime' for i in data['items']))
@@ -360,7 +360,127 @@ class TestOtherProjectsUnchanged(unittest.TestCase):
             ("route", "POST /api/orders", "server/express.js:2"),
             ("route", "POST /login", "py/app.py:1"),
         ])
-        self.assertEqual(data["diagnostics"], [{"path": "package.json", "reason": "no static adapter for this file; reconcile with runtime/docs"}])
+        self.assertEqual(data["diagnostics"], [])
+
+
+class TestApiSurfaces(unittest.TestCase):
+    def test_graphql_sdl_file(self):
+        items, _ = scan_project({"schema.graphql": (
+            '# the schema\ntype Query {\n  "one user"\n  user(id: ID!, role: Role = ADMIN): User\n  users: [User!]!\n}\n'
+            'type Mutation {\n  createUser(name: String!): User @deprecated(reason: "x")\n}\n'
+            'extend type Subscription {\n  userAdded: User\n}\ntype User {\n  id: ID!\n}\n')})
+        self.assertEqual({w for k, w in items if k == "route"}, {
+            "GRAPHQL query user", "GRAPHQL query users", "GRAPHQL mutation createUser", "GRAPHQL subscription userAdded"})
+
+    def test_graphql_gql_file_and_schema_block(self):
+        items, _ = scan_project({"api/root.gql": "schema { query: RootQ mutation: RootM }\n"
+                                 "type RootQ { me: User }\ntype RootM { logout: Boolean }\ntype Query { ignored: Int }\n"})
+        self.assertEqual({w for k, w in items if k == "route"}, {"GRAPHQL query me", "GRAPHQL mutation logout"})
+
+    def test_graphql_tagged_template_and_client_document(self):
+        items, _ = scan_project({"src/typedefs.ts": (
+            "export const typeDefs = gql`\n  type Mutation {\n    createUser(name: String): User\n  }\n`;\n"
+            "export const doc = gql`mutation { createUser { id } }`;\n"
+            "export const q = gql`query GetUser { user { id } }`;\n")})
+        self.assertEqual({w for k, w in items if k == "route"}, {"GRAPHQL mutation createUser"})
+
+    def test_graphql_nestjs_resolver(self):
+        items, notes = scan_project({"src/user.resolver.ts": (
+            "import { Resolver, Mutation, Query } from '@nestjs/graphql';\n@Resolver()\nexport class R {\n"
+            "  @Mutation(() => User)\n  async createUser(@Args('name') name: string) {}\n\n"
+            "  @Query(() => Author, { name: 'author' })\n  findOne() {}\n\n"
+            "  @Query('posts')\n  getPosts() {}\n\n"
+            "  @Query(() => [User], { name: NAME })\n  computed() {}\n}\n"),
+            "src/rest.controller.ts": "import { Controller, Query } from '@nestjs/common';\nclass C {\n  list(\n    @Query() q: Dto) {}\n}\n"})
+        self.assertEqual({w for k, w in items if k == "route"}, {
+            "GRAPHQL mutation createUser", "GRAPHQL query author", "GRAPHQL query posts"})
+        self.assertEqual([n["path"] for n in notes], ["src/user.resolver.ts:13"])
+        self.assertIn("GraphQL field name is computed", notes[0]["reason"])
+
+    def test_graphql_resolver_map(self):
+        items, notes = scan_project({
+            "src/resolvers.js": ("const resolvers = {\n  Query: { users: () => [], async me(_, a) { return { a: 1 } }, 'posts': p },\n"
+                                 "  Mutation: { createUser(_, args) {}, remove, ...extra },\n};\n"),
+            "src/other.js": "const x = { Query: { notAResolver: 1 } };\n"})
+        self.assertEqual({w for k, w in items if k == "route"}, {
+            "GRAPHQL query users", "GRAPHQL query me", "GRAPHQL query posts",
+            "GRAPHQL mutation createUser", "GRAPHQL mutation remove"})
+        self.assertEqual([n["path"] for n in notes], ["src/resolvers.js:3"])
+        self.assertIn("spread", notes[0]["reason"])
+
+    def test_graphql_commented_out_resolvers_are_ignored(self):
+        items, _ = scan_project({"src/r.js": "// const resolvers = { Query: { users() {} } }\n/* gql`type Query { a: Int }` */\n"})
+        self.assertEqual({w for k, w in items if k == "route"}, set())
+
+    def test_trpc_procedures(self):
+        items, _ = scan_project({"src/router.ts": (
+            "import { router, publicProcedure, protectedProcedure } from './trpc';\nexport const appRouter = router({\n"
+            "  greeting: publicProcedure.query(() => 'hi'),\n"
+            "  create: protectedProcedure\n    .input(z.object({ title: z.string() }))\n    .mutation(async ({ input }) => {}),\n"
+            "  onAdd: t.procedure.subscription(() => observable()),\n"
+            "  nested: { list: publicProcedure.query(() => []) },\n"
+            "  helper: someProcedure,\n  other: { create: someProcedure },\n});\n")})
+        self.assertEqual({w for k, w in items if k == "route"}, {
+            "TRPC query greeting", "TRPC mutation create", "TRPC subscription onAdd", "TRPC query list"})
+
+    def test_trpc_needs_the_word_trpc(self):
+        items, _ = scan_project({"src/x.ts": "const o = { create: publicProcedure.mutation(() => 1) };\n"})
+        self.assertEqual({w for k, w in items if k == "route"}, set())
+
+    def test_server_actions(self):
+        items, notes = scan_project({
+            "src/actions.ts": ("'use server'\n\nexport async function createPost(data: FormData) {}\n"
+                               "export const removePost = async (id: string) => {};\nexport function notAsync() {}\n"
+                               "export { other } from './other';\n"),
+            "src/Page.tsx": ("export default function Page() {\n  async function save(data: FormData): Promise<{ ok: boolean }> {\n"
+                             "    'use server';\n    await db.save(data);\n  }\n  const rename = async (x) => {\n    \"use server\"\n  };\n"
+                             "  async function plain() { return 1; }\n  return null;\n}\n"),
+            "src/lib.ts": "export async function notAnAction() {}\n"})
+        self.assertEqual({w for k, w in items if k == "route"}, {
+            "ACTION createPost", "ACTION removePost", "ACTION save", "ACTION rename"})
+        self.assertEqual([n["path"] for n in notes], ["src/actions.ts:6"])
+
+    def test_socket_io_handlers(self):
+        items, notes = scan_project({
+            "server/io.ts": ("import { Server } from 'socket.io';\nconst io = new Server();\n"
+                             "io.on('connection', (socket) => {\n  socket.on('send', (m) => {});\n"
+                             "  socket.on('disconnect', () => {});\n  socket.once(`join`, () => {});\n  socket.on(name, () => {});\n});\n"
+                             "io.of('/admin').on('kick', () => {});\n"),
+            "server/gateway.ts": ("import { SubscribeMessage } from '@nestjs/websockets';\nclass G {\n"
+                                  "  @SubscribeMessage('events')\n  handle() {}\n}\n"),
+            "server/ws.js": "const WebSocket = require('ws');\nwss.on('connection', (ws) => { ws.on('message', () => {}); ws.on('close', () => {}); });\n",
+            "web/client.ts": "import { io } from 'socket.io-client';\nconst socket = io();\nsocket.on('data', () => {});\n",
+            "server/net.js": "const net = require('net');\nnet.createServer((socket) => { socket.on('data', () => {}); });\n"})
+        self.assertEqual({w for k, w in items if k == "route"}, {
+            "WS send", "WS join", "WS kick", "WS events", "WS message"})
+        self.assertEqual([n["path"] for n in notes], ["server/io.ts:7"])
+
+    def test_scan_limits_only_for_files_that_can_declare_entry_points(self):
+        files = {f"locales/{i}.json": json.dumps({"hello": "world"}) for i in range(100)}
+        files.update({"package.json": package("react"), "tsconfig.json": "{}", "openapi.yaml": "openapi: 3.0.0\npaths: {}\n"})
+        with tempfile.TemporaryDirectory() as tmp:
+            build(tmp, files)
+            data = json.loads(subprocess.run([sys.executable, SCRIPT, tmp, "--json"], capture_output=True, text=True, check=True).stdout)
+        self.assertEqual(data["diagnostics"], [{"path": "openapi.yaml", "reason": "no static adapter for this file; reconcile with runtime/docs"}])
+
+    def test_scan_limit_candidates(self):
+        files = {"swagger.json": '{\n  "swagger": "2.0"\n}', "other.json": '{"info": 1}',
+                 "min.json": '{"info":{"title":"x"},"openapi":"3.1.0","paths":{}}', "nested.json": '{"x": {"openapi": 1}}',"serverless.yml": "service: x\n",
+                 "schema/a.proto": "syntax = 'proto3';", ".github/workflows/cron.yml": "on:\n  schedule:\n    - cron: '0 0 * * *'\n",
+                 ".github/workflows/ci.yml": "on: push\n", "app.yaml": "runtime: x\n", "config.toml": "a = 1\n", "run.sh": "echo\n"}
+        with tempfile.TemporaryDirectory() as tmp:
+            build(tmp, files)
+            data = json.loads(subprocess.run([sys.executable, SCRIPT, tmp, "--json"], capture_output=True, text=True, check=True).stdout)
+        self.assertEqual(sorted(d["path"] for d in data["diagnostics"]), sorted(
+            ["swagger.json", "min.json", "serverless.yml", "schema/a.proto", ".github/workflows/cron.yml", "app.yaml"]))
+
+    def test_markdown_lists_at_most_fifty_scan_limits(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            build(tmp, {f"proto/{i:02d}.proto": "syntax = 'proto3';" for i in range(60)})
+            out = subprocess.run([sys.executable, SCRIPT, tmp], capture_output=True, text=True, check=True).stdout
+        section = out.split("## Scan limits requiring review (60)\n", 1)[1].strip().splitlines()
+        self.assertEqual(len(section), 51)
+        self.assertEqual(section[-1], "- ... 10 more (use --json for all)")
 
 
 if __name__ == "__main__":

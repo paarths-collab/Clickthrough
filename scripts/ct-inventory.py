@@ -6,7 +6,8 @@ Usage:
 
 Walks the source tree and lists, with file:line:
     page        UI routes and screens (see "Pages from client-side routers" below)
-    route       HTTP / RPC endpoints (method + path)
+    route       HTTP / RPC endpoints (method + path), GraphQL fields, tRPC procedures,
+                server actions, real-time message handlers
     cli         command-line commands and subcommands
     mcp_tool    tools an AI agent can call
     job         scheduled jobs, queues, workers, cron
@@ -45,6 +46,43 @@ Remix / React Router v7 also `loader` = GET and `action` = POST route items):
               Remix nested-folder (v1) routes, remix.config.js overrides, Expo
               +api and +not-found files, Vue / Nuxt auto-routes outside pages/,
               and any other router.
+
+API surfaces beyond plain HTTP routes (static text analysis, route items):
+    GRAPHQL query|mutation|subscription <field>
+              Detected  fields of `type Query/Mutation/Subscription` (also
+                        `extend type`, and the root names a `schema { }` block
+                        gives) in .graphql / .gql files and in gql`...` /
+                        graphql`...` templates; NestJS @Query / @Mutation /
+                        @Subscription methods in files importing @nestjs/graphql
+                        (name option, then a literal first argument, then the
+                        method name); `Query: {` / `Mutation: {` /
+                        `Subscription: {` resolver maps in files that mention
+                        resolvers, typeDefs, graphql or apollo.
+              Could not determine: a NestJS `name` option that is not a string
+                        literal, resolvers spread in from another object,
+                        computed resolver names.
+    TRPC query|mutation|subscription <key>
+              Detected  `key: <...>procedure.input(...).query|mutation|
+                        subscription(...)` call chains in files that mention
+                        trpc. Only the leaf key is used: nested router prefixes
+                        are not composed.
+    ACTION <function>
+              Detected  exported async functions of a file that starts with
+                        'use server', and async functions whose first statement
+                        is 'use server'.
+              Could not determine: re-exports and unnamed default exports in a
+                        'use server' file.
+    WS <event>
+              Detected  .on / .once handlers on socket / io / ws / wss / client /
+                        nsp / *Socket receivers and @SubscribeMessage handlers
+                        in files that import socket.io, ws or @nestjs/websockets
+                        (or create a WebSocketServer). Lifecycle events
+                        (connection, disconnect, error, close, ...) are skipped.
+              Could not determine: event names that are not string literals.
+
+Scan limits: a file is reported as "no static adapter" only when it can declare
+entry points that nothing here reads: OpenAPI / Swagger documents, serverless.yml,
+.proto files, GitHub workflows with a schedule, and routes.yml, cron.yaml, app.yaml.
 """
 import argparse
 import ast
@@ -336,14 +374,14 @@ def frame_base(frame, named, depth):
     return "" if ancestor is None else frame_path(ancestor, named, depth + 1)
 
 
-def match_brace(text, j, limit):
-    """Index just past the } that closes the { at text[j]."""
+def match_brace(text, j, limit, pair="{}"):
+    """Index just past the closing bracket that matches the opening one at text[j]."""
     depth = 0
     while j < limit:
         if text[j] in "'\"`":
             j = skip_string(text, j)
             continue
-        depth += 1 if text[j] == "{" else -1 if text[j] == "}" else 0
+        depth += 1 if text[j] == pair[0] else -1 if text[j] == pair[1] else 0
         j += 1
         if depth == 0:
             return j
@@ -610,6 +648,288 @@ def add_client_routes(client, found, seen, diagnostics):
                 diagnostics.append(entry)
 
 
+# ---- GraphQL, tRPC, server actions and real-time handlers ------------------
+# Each reader returns (items, notes): items are (what, offset), notes are
+# (offset, reason) for what the text does not settle.
+SPACE = re.compile(r"\s*")
+SDL_EXT = {".graphql", ".gql"}
+JS_EXT = CLIENT_EXT | {".svelte"}
+GQL_KINDS = {"Query": "query", "Mutation": "mutation", "Subscription": "subscription"}
+RESOLVER_KEY = re.compile(r"""(?:async\s+)?\*?\s*(?:([A-Za-z_$][\w$]*)|'([^'\\\n]*)'|"([^"\\\n]*)")\s*(?=[(:,}])""")
+TRPC_KEY = re.compile(r"""(?:([A-Za-z_$][\w$]*)|'([^'\\\n]*)'|"([^"\\\n]*)")\s*:\s*"""
+                      r"""(?:[A-Za-z_$][\w$]*\s*\.\s*)*[\w$]*[Pp]rocedure(?![\w$])""")
+WS_IMPORT = re.compile(r"""(?:\bfrom\s*|\brequire\s*\(\s*|\bimport\s*)['"](?:socket\.io|ws|@nestjs/websockets)['"]|"""
+                       r"""\bnew\s+WebSocketServer\b|\bWebSocket\.Server\b""")
+WS_RECEIVER = re.compile(r"(?:\b(?:socket|io|ws|wss|client|nsp)\b|\b[\w$]*[sS]ocket\b|\bio\s*\.\s*of\s*\([^()]*\))"
+                         r"\s*\.\s*(?:on|once)\s*\(\s*")
+WS_LIFECYCLE = {"connection", "connect", "disconnect", "disconnecting", "error", "close", "open", "ping", "pong",
+                "upgrade", "headers", "listening", "new_namespace", "connect_error", "newListener",
+                "removeListener", "wsClientError", "redirect", "unexpected-response"}
+ADAPTER_FILES = {"serverless.yml", "serverless.yaml", "routes.yml", "routes.yaml", "cron.yaml", "app.yaml"}
+OPENAPI_YAML = re.compile(r"""^["']?(?:openapi|swagger)["']?\s*:""", re.M)
+
+
+def sdl_mask(text):
+    """GraphQL SDL with # comments and string descriptions replaced by spaces; line numbers stay valid."""
+    out, i, n = list(text), 0, len(text)
+    while i < n:
+        if text.startswith('"""', i):
+            j = text.find('"""', i + 3)
+            j = n if j < 0 else j + 3
+        elif text[i] == '"':
+            j = skip_string(text, i)
+        elif text[i] == "#":
+            j = text.find("\n", i)
+            j = n if j < 0 else j
+        else:
+            i += 1
+            continue
+        for k in range(i, j):
+            if out[k] != "\n":
+                out[k] = " "
+        i = j
+    return "".join(out)
+
+
+def sdl_fields(text):
+    """(what, offset) for each field of the Query / Mutation / Subscription types of GraphQL SDL text."""
+    text = sdl_mask(text)
+    n = len(text)
+    roots = {}
+    for m in re.finditer(r"\bschema\s*\{", text):  # a schema block names the root types and replaces the defaults
+        body = text[m.end():match_brace(text, m.end() - 1, n)]
+        roots.update({name: kind for kind, name in re.findall(r"\b(query|mutation|subscription)\s*:\s*(\w+)", body)})
+    roots = roots or GQL_KINDS
+    items = []
+    for m in re.finditer(r"\btype\s+(\w+)(?:(?!\btype\b)[^{}])*\{", text):
+        kind = roots.get(m.group(1))
+        if not kind:
+            continue
+        end, i, braces, parens = match_brace(text, m.end() - 1, n), m.end(), 0, 0
+        while i < end - 1:
+            word = IDENT.match(text, i)
+            if word:  # a field is a name followed by ( or : at the top of the block; arguments and directives are not
+                if not braces and not parens and text[i - 1] != "@" and re.compile(r"\s*[(:]").match(text, word.end()):
+                    items.append((f"GRAPHQL {kind} {word.group()}", i))
+                i = word.end()
+                continue
+            braces += 1 if text[i] == "{" else -1 if text[i] == "}" else 0
+            parens += 1 if text[i] == "(" else -1 if text[i] == ")" else 0
+            i += 1
+    return items
+
+
+def nest_method(text, i):
+    """Name of the method declared after the decorator that ends at text[i], or None (a parameter decorator)."""
+    while True:
+        i = SPACE.match(text, i).end()
+        decorator = re.compile(r"@[\w$.]+").match(text, i)
+        if not decorator:
+            break
+        i = decorator.end()
+        if text.startswith("(", i):
+            i = match_brace(text, i, len(text), "()")
+    m = re.compile(r"(?:(?:public|private|protected|static|async|override)\s+)*([A-Za-z_$][\w$]*)\s*[(<]").match(text, i)
+    return m.group(1) if m else None
+
+
+def resolver_map_fields(text, brace, kind):
+    """(items, notes) for the top-level keys of the resolver object whose { is at text[brace]."""
+    items, notes = [], []
+    end, i, depth = match_brace(text, brace, len(text)), brace + 1, 0
+    while i < end - 1:
+        c = text[i]
+        if depth == 0 and not c.isspace() and prev_significant(text, i) in ("{", ","):
+            key = RESOLVER_KEY.match(text, i)
+            if key:
+                items.append((f"GRAPHQL {kind} " + next(g for g in key.groups() if g is not None), i))
+                i = key.end()
+                continue
+            if text.startswith("...", i):
+                notes.append((i, "resolvers are spread in from another object"))
+                i += 3
+                continue
+            if c == "[":
+                notes.append((i, "resolver field name is computed"))
+        if c in "'\"`":
+            i = skip_string(text, i)
+            continue
+        depth += 1 if c in "({[" else -1 if c in ")}]" else 0
+        i += 1
+    return items, notes
+
+
+def graphql_items(text):
+    items, notes, n = [], [], len(text)
+    for m in re.finditer(r"\b(?:gql|graphql)\s*`", text):
+        end = skip_string(text, m.end() - 1)
+        items += [(what, m.end() + offset) for what, offset in sdl_fields(text[m.end():end - 1])]
+    if "@nestjs/graphql" in text:
+        for m in re.finditer(r"^[ \t]*@(Query|Mutation|Subscription)\s*\(", text, re.M):
+            close = match_brace(text, m.end() - 1, n, "()")
+            method, args, at = nest_method(text, close), text[m.end():close - 1], m.start(1) - 1
+            if method is None:
+                continue  # @Query() as a parameter decorator, not a resolver
+            option = re.search(r"\bname\s*:\s*", args)
+            first = SPACE.match(args, 0).end()
+            if option:
+                name = literal_string(args, option.end())
+            elif args[first:first + 1] in ("'", '"', "`"):
+                name = literal_string(args, first)
+            else:
+                name = method
+            if name is None:
+                notes.append((at, "GraphQL field name is computed"))
+            else:
+                items.append((f"GRAPHQL {GQL_KINDS[m.group(1)]} {name}", at))
+    if re.search(r"resolvers|typedefs|graphql|apollo", text, re.I):
+        for m in re.finditer(r"\b(Query|Mutation|Subscription)\s*:\s*\{", text):
+            if prev_significant(text, m.start()) in ("{", ","):
+                found, found_notes = resolver_map_fields(text, m.end() - 1, GQL_KINDS[m.group(1)])
+                items += found
+                notes += found_notes
+    return items, notes
+
+
+def trpc_kind(text, i):
+    """query, mutation or subscription: where the call chain that continues at text[i] ends, or None."""
+    while True:
+        i = SPACE.match(text, i).end()
+        if not text.startswith(".", i):
+            return None
+        step = IDENT.match(text, SPACE.match(text, i + 1).end())
+        if not step:
+            return None
+        i = SPACE.match(text, step.end()).end()
+        if text.startswith("(", i):
+            if step.group() in ("query", "mutation", "subscription"):
+                return step.group()
+            i = match_brace(text, i, len(text), "()")
+
+
+def trpc_items(text):
+    items = []
+    if "trpc" in text.lower():
+        for m in TRPC_KEY.finditer(text):
+            kind = trpc_kind(text, m.end()) if prev_significant(text, m.start()) in ("{", ",") else None
+            if kind:
+                items.append((f"TRPC {kind} " + next(g for g in m.groups() if g is not None), m.start()))
+    return items, []
+
+
+def has_use_server_body(text, i):
+    """True when the function whose parameter list ends at text[i] starts with a 'use server' statement."""
+    i = SPACE.match(text, i).end()
+    if text.startswith(":", i):  # TypeScript return type: the body is the first { outside <...>
+        angle = 0
+        while i < len(text) and not (text[i] == "{" and angle <= 0):
+            angle += 1 if text[i] == "<" else -1 if text[i] == ">" and text[i - 1] != "=" else 0
+            i += 1
+    i = SPACE.match(text, i).end()
+    if text.startswith("=>", i):
+        i = SPACE.match(text, i + 2).end()
+    return bool(re.compile(r"""\{\s*(['"])use server\1""").match(text, i))
+
+
+def action_items(text):
+    items, notes, names = [], [], set()
+    if not re.search(r"""(['"])use server\1""", text):
+        return items, notes
+    n = len(text)
+
+    def add(name, offset):
+        if name not in names:
+            names.add(name)
+            items.append((f"ACTION {name}", offset))
+
+    if re.match(r"""\s*(['"])use server\1\s*;?""", text):
+        unnamed = "server action exported without a name here"
+        for m in re.finditer(r"^[ \t]*export\s+(?:default\s+)?async\s+function\s*\*?\s*([A-Za-z_$][\w$]*)?\s*[(<]", text, re.M):
+            if m.group(1):
+                add(m.group(1), m.start())
+            else:
+                notes.append((m.start(), unnamed))
+        for m in re.finditer(r"^[ \t]*export\s+(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=]+)?=\s*async\b", text, re.M):
+            add(m.group(1), m.start())
+        for m in re.finditer(r"^[ \t]*export\s+default\s+async\b(?!\s*function\b)|^[ \t]*export\s*[{*]", text, re.M):
+            notes.append((m.start(), unnamed))
+    for m in re.finditer(r"\basync\s+function\s*\*?\s*([A-Za-z_$][\w$]*)\s*(?:<[^()]*>)?\s*\(", text):
+        if has_use_server_body(text, match_brace(text, m.end() - 1, n, "()")):
+            add(m.group(1), m.start())
+    for m in re.finditer(r"\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=]+)?=\s*async\s*(?:(\()|[A-Za-z_$][\w$]*(?=\s*=>))", text):
+        if has_use_server_body(text, match_brace(text, m.end() - 1, n, "()") if m.group(2) else m.end()):
+            add(m.group(1), m.start())
+    return items, notes
+
+
+def ws_items(text):
+    items, notes = [], []
+    if not WS_IMPORT.search(text):
+        return items, notes
+    for m in WS_RECEIVER.finditer(text):
+        event = literal_string(text, m.end())
+        if event is None:
+            notes.append((m.start(), "event name is computed"))
+        elif event not in WS_LIFECYCLE:
+            items.append((f"WS {event}", m.start()))
+    for m in re.finditer(r"@SubscribeMessage\s*\(\s*", text):
+        event = literal_string(text, m.end())
+        if event is None:
+            notes.append((m.start(), "event name is computed"))
+        else:
+            items.append((f"WS {event}", m.start()))
+    return items, notes
+
+
+def add_api_items(found, seen, diagnostics, rel, is_test, text, readers):
+    """Record what the readers find in one comment-free file as route items and diagnostics."""
+    line = lambda offset: text.count("\n", 0, offset) + 1
+    for reader in readers:
+        items, notes = reader(text)
+        for what, offset in items:
+            key = ("route", what, rel, line(offset))
+            if key not in seen:
+                seen.add(key)
+                found.append({"kind": "route", "what": what, "where": f"{rel}:{key[3]}", "test": is_test})
+        for offset, reason in notes:
+            entry = {"path": f"{rel}:{line(offset)}", "reason": "could not determine: " + reason}
+            if not is_test and entry not in diagnostics:
+                diagnostics.append(entry)
+
+
+def needs_adapter(path, rel, ext):
+    """True for a file that can declare entry points but has no reader here; reads at most 64 KB of it."""
+    if ext == ".proto" or os.path.basename(rel).lower() in ADAPTER_FILES:
+        return True
+    with open(path, encoding="utf-8", errors="replace") as handle:
+        head = handle.read(65536)
+    if ext == ".json":
+        if '"openapi"' not in head and '"swagger"' not in head or os.path.getsize(path) > MAX_BYTES:
+            return False
+        try:  # only a top-level key counts
+            with open(path, encoding="utf-8") as handle:
+                data = json.load(handle)
+        except (OSError, ValueError):
+            return False
+        return isinstance(data, dict) and bool({"openapi", "swagger"} & set(data))
+    if re.search(r"(?:^|/)\.github/workflows/[^/]+$", rel.replace(os.sep, "/")):
+        return "schedule:" in head
+    return bool(OPENAPI_YAML.search(head))
+
+
+def read_lines(path, rel, diagnostics):
+    """The file's lines, or None (with a diagnostic) when it is too large or unreadable."""
+    try:
+        if os.path.getsize(path) > MAX_BYTES:
+            diagnostics.append({"path": rel, "reason": "file exceeds scan size limit"})
+            return None
+        with open(path, encoding="utf-8", errors="replace") as handle:
+            return handle.readlines()
+    except OSError:
+        diagnostics.append({"path": rel, "reason": "unreadable file"})
+        return None
+
+
 def scan(root, diagnostics=None):
     diagnostics = diagnostics if diagnostics is not None else []
     found = []
@@ -622,27 +942,33 @@ def scan(root, diagnostics=None):
             rel = os.path.relpath(path, root)
             ext = os.path.splitext(name)[1].lower()
             if ext not in CODE_EXT and name not in ("vercel.json", "crontab"):
-                if ext in (".yaml", ".yml", ".toml", ".json", ".sh", ".graphql", ".proto"):
-                    diagnostics.append({"path": rel, "reason": "no static adapter for this file; reconcile with runtime/docs"})
+                if ext in SDL_EXT:
+                    lines = read_lines(path, rel, diagnostics)
+                    if lines is not None:
+                        add_api_items(found, seen, diagnostics, rel, is_test_path(rel), "".join(lines),
+                                      [lambda t: (sdl_fields(t), [])])
+                elif ext in (".yaml", ".yml", ".json", ".proto"):
+                    try:
+                        flagged = needs_adapter(path, rel, ext)
+                    except OSError:
+                        diagnostics.append({"path": rel, "reason": "unreadable file"})
+                        continue
+                    if flagged:
+                        diagnostics.append({"path": rel, "reason": "no static adapter for this file; reconcile with runtime/docs"})
                 continue
             is_test = is_test_path(rel)
             page = page_from_path(rel)
             if page and not is_test:
                 found.append({"kind": "page", "what": page or "/", "where": f"{rel}:1", "test": False})
             api_path = api_from_path(rel)
-            try:
-                if os.path.getsize(path) > MAX_BYTES:
-                    diagnostics.append({"path": rel, "reason": "file exceeds scan size limit"})
-                    continue
-                with open(path, encoding="utf-8", errors="replace") as handle:
-                    lines = handle.readlines()
-            except OSError:
-                diagnostics.append({"path": rel, "reason": "unreadable file"})
+            lines = read_lines(path, rel, diagnostics)
+            if lines is None:
                 continue
             text = "".join(lines)
-            if ext in CLIENT_EXT:
+            if ext in JS_EXT:
                 masked = blank_comments(text)
-                if ROUTER_IMPORT.search(masked) or NAVIGATION_IMPORT.search(masked):
+                add_api_items(found, seen, diagnostics, rel, is_test, masked, [graphql_items, trpc_items, action_items, ws_items])
+                if ext in CLIENT_EXT and (ROUTER_IMPORT.search(masked) or NAVIGATION_IMPORT.search(masked)):
                     client[rel.replace(os.sep, "/")] = (is_test, masked) + client_routes(masked)
             if ext in FILE_ROUTE_EXT and not is_test:
                 for kind, what, number in file_routes(root, rel, text, diagnostics, package_cache):
@@ -779,7 +1105,10 @@ def main():
                 out.append(f"- `{i['what']}`  {i['where']}")
             if len(rows) > 400:
                 out.append(f"- ... {len(rows) - 400} more (use --json for all)")
-        out += ["", "## Scan limits requiring review"] + [f"- {d['path']}: {d['reason']}" for d in diagnostics]
+        out += ["", f"## Scan limits requiring review ({len(diagnostics)})"]
+        out += [f"- {d['path']}: {d['reason']}" for d in diagnostics[:50]]
+        if len(diagnostics) > 50:
+            out.append(f"- ... {len(diagnostics) - 50} more (use --json for all)")
         text = "\n".join(out) + "\n"
     if args.out:
         with open(args.out, "w", encoding="utf-8") as handle:
