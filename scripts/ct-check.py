@@ -20,8 +20,9 @@ and log a tool gap.
 """
 import argparse
 import builtins
-from ct_core import (AGENT_REPORTED, CATEGORIES, EXECUTED, digest, identity, evidence_errors, executed_failures,
-                     item_pattern, load_review, local_file, receipt_source, surface_patterns)
+from ct_core import (AGENT_REPORTED, BROWSER_CLOCK_ONLY, CATEGORIES, EXECUTED, digest, identity, evidence_errors,
+                     executed_failures, item_pattern, load_review, local_file, not_checked_reasons, observation,
+                     read_receipt, receipt_source, surface_patterns)
 import hashlib
 import json
 import os
@@ -564,10 +565,26 @@ def main():
     sources = {}  # flow id -> executed | agent_reported, for flows with a receipt
     unprobed = {}  # flow id -> why its declared probes do not back its pass
     overridden = {}  # flow id -> executed failing receipts on this product behind its agent-reported pass
+    not_checked = {}  # flow id -> what its unchecked steps recorded: status fail, but nothing was observed to fail
+    clock_only = {}  # case or coverage check id -> the flow that observed it with the browser clock only
     if stage >= 3:
         current = identity(root)
         for f in flows:
             fid, status = f.get("id"), f.get("status")
+            receipt = read_receipt(root, f) if status in ("pass", "fail") else None
+            if status == "fail" and not_checked_reasons(receipt) is not None:
+                # A step that could not run is not an observed failure (docs/quickstart.md): the flow is
+                # reported as not checked, needs no bug, and can never count as a pass.
+                not_checked[fid] = not_checked_reasons(receipt)
+                warn(f"{fid}: not checked, not failed: {'; '.join(not_checked[fid][:3])}. Nothing about the product "
+                     "was observed; rerun it once the step can run")
+            if status == "pass" and receipt:
+                flagged = [a for a in receipt.get("assertions") or [] if isinstance(a, dict)
+                           and a.get("passed") is True and a.get("flag") == BROWSER_CLOCK_ONLY]
+                if flagged:
+                    warn(f"{fid}: {len(flagged)} passing observation(s) are flagged \"{BROWSER_CLOCK_ONLY}\": the server "
+                         "clock was not moved, so a server-enforced outcome was not tested; they do not cover a case "
+                         "or coverage check")
             if status in ("pass", "fail"):
                 errors.extend(evidence_errors(root, f, current))
                 sources[fid] = receipt_source(root, f)
@@ -594,7 +611,7 @@ def main():
                 err(f"{fid}: {status} without last_run.commit")
             if status == "likely_broken" and f.get("confidence") not in CONFIDENCE:
                 err(f"{fid}: likely_broken needs `confidence: high | medium | low`")
-            if status in ("fail", "blocked", "likely_broken"):
+            if status in ("fail", "blocked", "likely_broken") and fid not in not_checked:
                 if f.get("failure_class") not in CLASSES:
                     err(f"{fid}: {status} needs a failure_class from {sorted(CLASSES)}")
                 if not f.get("finding"):
@@ -641,7 +658,7 @@ def main():
     bugs_path = os.path.join(root, ".clickthrough", "bugs.yaml")
     bug_list = []
     if stage >= 3:
-        failing = [f for f in flows if f.get("status") in ("fail", "likely_broken")]
+        failing = [f for f in flows if f.get("status") in ("fail", "likely_broken") and f.get("id") not in not_checked]
         if os.path.exists(bugs_path):
             try:
                 bug_list = (yaml.safe_load(open(bugs_path, encoding="utf-8")) or {}).get("bugs") or []
@@ -825,7 +842,10 @@ def main():
                     elif status == "pass":
                         for fid in refs:
                             receipt = json.loads(local_file(root, (by_id[fid].get("last_run") or {}).get("result")).read_text())
-                            if not any(cid in a.get("check_ids", []) and a.get("passed") is True for a in receipt.get("assertions", [])):
+                            seen = observation(receipt.get("assertions"), "check_ids", cid)
+                            if seen == "clock":
+                                clock_only[cid] = fid
+                            elif not seen:
                                 err(f"{cid}: {fid} has no passing observation for this coverage check")
                     elif status == "fail" and not any(by_id[f]["status"] == "fail" for f in refs):
                         err(f"{cid}: coverage failure has no failed flow")
@@ -856,7 +876,10 @@ def main():
                         matrix_open.append(case["id"])
                     else:
                         receipt = json.loads(local_file(root, (f.get("last_run") or {}).get("result")).read_text())
-                        if not any(case["id"] in a.get("case_ids", []) and a.get("passed") is True for a in receipt.get("assertions", [])):
+                        seen = observation(receipt.get("assertions"), "case_ids", case["id"])
+                        if seen == "clock":
+                            clock_only[case["id"]] = f["id"]
+                        elif not seen:
                             err(f"{entity['id']}: case {case['id']} has no passing observation in its flow receipt")
             except (OSError, ValueError, TypeError, AttributeError, yaml.YAMLError) as exc:
                 err(f"{entity['id']}: invalid case card: {exc}")
@@ -976,13 +999,15 @@ def main():
                                 for f in fl if f.get("variant") in ("normal", "alternate"))
             print(f"  goal {goal} has more than one route: {listing}")
         for priority in sorted(PRIORITIES):
-            counts = Counter(f.get("status") for f in flows if f.get("priority") == priority)
+            counts = Counter("not checked" if f.get("id") in not_checked else f.get("status")
+                             for f in flows if f.get("priority") == priority)
             total = sum(counts.values())
             if total:
                 detail = ", ".join(f"{k} {v}" for k, v in sorted(counts.items()))
                 print(f"  {priority}: {total} flows ({detail})")
     tested_statuses = {"pass", "fail"}
-    untested = [f for f in flows if f.get("status") not in tested_statuses]
+    # A flow whose steps could not run was not tested, whatever status the runner had to write.
+    untested = [f for f in flows if f.get("status") not in tested_statuses or f.get("id") in not_checked]
     if stage >= 3 and untested:
         by_priority = Counter(f.get("priority") for f in untested)
         warn(f"{len(untested)} flows not tested yet ("
@@ -1031,8 +1056,12 @@ def main():
             verdict = "CANNOT TELL, likely NOT READY (unresolved critical/high findings)"
         elif not p0:
             verdict = "CANNOT TELL (no P0 flows defined)"
-        elif any(f.get("status") == "fail" for f in p0):
+        elif any(f.get("status") == "fail" and f.get("id") not in not_checked for f in p0):
             verdict = "NOT READY"
+        elif any(f.get("id") in not_checked for f in p0):
+            listing = [str(f.get("id")) for f in p0 if f.get("id") in not_checked]
+            verdict = ("CANNOT TELL (P0 flows not checked: " + ", ".join(listing[:10]) + (" ..." if len(listing) > 10 else "")
+                       + "; a step could not run, so they neither passed nor failed)")
         elif any(f.get("status") == "likely_broken" for f in p0):
             n = sum(1 for f in p0 if f.get("status") == "likely_broken")
             verdict = (f"CANNOT TELL, likely NOT READY ({n} P0 flow(s) look broken "
@@ -1049,6 +1078,10 @@ def main():
                 verdict = ("CANNOT TELL (runner probes did not run or did not pass: " + ", ".join(listing[:10])
                            + (" ..." if len(listing) > 10 else "") + "; a pass whose declared probes did not all "
                            "pass is not verified)")
+            elif clock_only:
+                listing = [f"{k} ({v})" for k, v in sorted(clock_only.items())]
+                verdict = (f"CANNOT TELL (observed with the {BROWSER_CLOCK_ONLY}, so the server-enforced outcome was not "
+                           "tested: " + ", ".join(listing[:10]) + (" ..." if len(listing) > 10 else "") + ")")
             elif untested:
                 verdict = (f"CANNOT TELL (every P0 flow passed, but tested only "
                            f"{len(flows) - len(untested)} of {len(flows)} flows)")
@@ -1069,10 +1102,10 @@ def main():
                 else:
                     verdict = (f"CANNOT TELL (expectations not approved by a person, and flow priorities are not "
                                f"settled because the plan is {plan_state}: {listing})")
-            elif plan_state != "approved" and any(f.get("status") == "fail" for f in flows):
+            elif plan_state != "approved" and any(f.get("status") == "fail" and f.get("id") not in not_checked for f in flows):
                 # Only a current plan approval settles priorities, so without one a failing
                 # flow may be a P0 flow relabelled to get past the gate.
-                listing = [str(f.get("id")) for f in flows if f.get("status") == "fail"]
+                listing = [str(f.get("id")) for f in flows if f.get("status") == "fail" and f.get("id") not in not_checked]
                 verdict = (f"CANNOT TELL ({len(listing)} flows fail and flow priorities are not settled by a "
                            "current plan approval: " + ", ".join(listing[:10]) + (" ..." if len(listing) > 10 else "")
                            + ")")
@@ -1117,7 +1150,10 @@ def main():
                          "agent_reported": sum(sources.get(f["id"]) == AGENT_REPORTED for f in flows),
                          **dict(Counter(f.get("status") for f in flows))},
             "flows": [{"id": f["id"], "status": f.get("status"), "finding": f.get("finding", ""),
-                       "evidence_source": sources.get(f["id"])} for f in flows],
+                       "evidence_source": sources.get(f["id"]),
+                       **({"outcome": "not_checked"} if f["id"] in not_checked else {})} for f in flows],
+            "not_checked": not_checked,
+            "browser_clock_only": clock_only,
             "probes_not_verified": unprobed,
             "agent_reported_over_executed_failure": overridden,
             "evidence_sources": {src: [fid for fid, s in sources.items() if s == src] for src in ("executed", AGENT_REPORTED)},

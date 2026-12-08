@@ -183,6 +183,57 @@ def assertion_problem(assertions):
     return None
 
 
+# Written by ct_quick.py on an assertion made after the browser clock was advanced and the app contacted,
+# when the journey does not declare how server time was moved (docs/quickstart.md).
+BROWSER_CLOCK_ONLY = 'browser clock only'
+NOT_CHECKED = 'not_checked'
+
+
+def plain_pass(assertion):
+    """Whether an assertion is an unqualified passing observation: passed, not flagged
+    "browser clock only", and not marked as a step that could not run."""
+    return (isinstance(assertion, dict) and assertion.get('passed') is True
+            and assertion.get('flag') != BROWSER_CLOCK_ONLY and assertion.get('outcome') != NOT_CHECKED)
+
+
+def observation(assertions, field, ident):
+    """How a receipt's assertions observed a case or coverage check id: 'pass' when a plain passing
+    assertion names it in `field`, 'clock' when only "browser clock only" passes do, else None."""
+    found = None
+    for a in assertions if isinstance(assertions, list) else []:
+        if not isinstance(a, dict) or a.get('passed') is not True or a.get('outcome') == NOT_CHECKED:
+            continue
+        if not isinstance(a.get(field), list) or ident not in a[field]:
+            continue
+        if plain_pass(a):
+            return 'pass'
+        found = 'clock'
+    return found
+
+
+def not_checked_reasons(receipt):
+    """For a failing receipt in which nothing was observed to fail: what each unchecked assertion
+    recorded. That is the case when every assertion that did not pass carries outcome "not_checked"
+    (a step that could not run). Returns None for any other receipt, so one observed failure keeps
+    the receipt a failure."""
+    assertions = receipt.get('assertions') if isinstance(receipt, dict) else None
+    if not isinstance(assertions, list) or any(not isinstance(a, dict) for a in assertions):
+        return None
+    failed = [a for a in assertions if a.get('passed') is not True]
+    if receipt.get('status') != 'fail' or not failed or any(a.get('outcome') != NOT_CHECKED for a in failed):
+        return None
+    return [str(a.get('observed')) for a in failed]
+
+
+def read_receipt(root, flow):
+    """The receipt a flow's last_run names, or None when it cannot be read as a JSON object."""
+    try:
+        receipt = json.loads(local_file(root, (flow.get('last_run') or {}).get('result')).read_text(encoding='utf-8'))
+    except (OSError, ValueError, TypeError, AttributeError):
+        return None
+    return receipt if isinstance(receipt, dict) else None
+
+
 def capture_problem(root, run_id, relative):
     """Why a file does not count as a capture for this run, or None.
 

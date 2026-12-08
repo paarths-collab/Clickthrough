@@ -917,3 +917,118 @@ class ProbeGateTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def edit_receipt(root, flow_id, change):
+    """Rewrite one fixture receipt in place (fixture receipts are named after their flow)."""
+    path = root / f".clickthrough/runs/r1/evidence/{flow_id}.json"
+    receipt = json.loads(path.read_text())
+    change(receipt)
+    path.write_text(json.dumps(receipt))
+
+
+P1_FLOW = {"id": "F2", "goal": "G1", "persona": "P1", "priority": "P1", "variant": "wrong_input", "route": "sidebar",
+           "surfaces": ["S1"], "start": "login", "steps": [{"do": "x", "see": "y"}], "test_file": "t/F2.test.js",
+           "status": "pass", "last_run": {"commit": "none", "run_id": "r1", "evidence": [".clickthrough/runs/r1/evidence/F2.txt"]}}
+TWO_TESTS = ("README.md", "t/F1.test.js", "t/F2.test.js")
+
+
+class QualifiedObservationTest(unittest.TestCase):
+    """Assertions ct_quick.py qualifies: flag "browser clock only", and outcome "not_checked"."""
+    run_check, verdict = CheckTest.run_check, CheckTest.verdict
+
+    def flag_all(self, root):
+        edit_receipt(root, "F1", lambda r: [a.update(flag="browser clock only") for a in r["assertions"]])
+
+    def test_a_case_observed_with_the_browser_clock_only_is_not_a_plain_pass(self):
+        code, out = self.run_check(BASE, mutate=self.flag_all, extra_args=("--require-ready",))
+        self.assertEqual(code, 2, out)
+        verdict = self.verdict(out)
+        self.assertTrue(verdict.startswith("CANNOT TELL (observed with the browser clock only"), verdict)
+        self.assertIn("S1-C1 (F1)", verdict)
+        code, out = self.run_check(BASE, mutate=self.flag_all, extra_args=("--json",))
+        data = json.loads(out)
+        self.assertEqual(data["browser_clock_only"], {"S1-C1": "F1", "G1-C1": "F1"})
+        self.assertEqual(data["errors"], [])
+
+    def test_a_plain_observation_of_the_same_case_still_counts(self):
+        def mutate(root):
+            def change(r):
+                r["assertions"].append({**r["assertions"][0], "flag": "browser clock only"})
+            edit_receipt(root, "F1", change)
+        code, out = self.run_check(BASE, mutate=mutate)
+        self.assertEqual(self.verdict(out), "READY", out)
+        self.assertIn('1 passing observation(s) are flagged "browser clock only"', out)
+
+    def test_a_coverage_check_observed_with_the_browser_clock_only_is_not_a_plain_pass(self):
+        def mutate(root, flag=True):
+            path = root / ".clickthrough/coverage.yaml"
+            matrix = yaml.safe_load(path.read_text())
+            matrix["checks"][0].update(status="pass", flows=["F1"], expected="session expires after 30 minutes")
+            matrix["checks"][0].pop("reason")
+            path.write_text(yaml.safe_dump(matrix))
+            def change(r):
+                r["assertions"].append({"expected": "session expires", "observed": "done", "passed": True,
+                                        "check_ids": [CATEGORIES[0]], **({"flag": "browser clock only"} if flag else {})})
+            edit_receipt(root, "F1", change)
+            approve_fixture(root, yaml.safe_load((root / ".clickthrough/flows.yaml").read_text()))
+        code, out = self.run_check(BASE, mutate=mutate)
+        self.assertEqual(code, 0, out)
+        self.assertIn("CANNOT TELL (observed with the browser clock only", self.verdict(out))
+        self.assertIn(f"{CATEGORIES[0]} (F1)", self.verdict(out))
+        code, out = self.run_check(BASE, mutate=lambda root: mutate(root, flag=False))
+        self.assertEqual(self.verdict(out), "READY", out)
+
+    def not_checked_registry(self, priority="P0"):
+        reg = copy.deepcopy(BASE)
+        if priority != "P0":
+            reg["flows"].append(copy.deepcopy(P1_FLOW))
+        reg["flows"][-1]["status"] = "fail"
+        return reg, reg["flows"][-1]["id"]
+
+    @staticmethod
+    def unchecked(fid, also_failed=False):
+        def mutate(root):
+            def change(r):
+                r["assertions"] = [{"expected": "the page shows the invoice", "passed": False, "outcome": "not_checked",
+                                    "observed": "not run: step 2 not checked"}]
+                if also_failed:
+                    r["assertions"].append({"expected": "the total is 10", "observed": "12", "passed": False})
+            edit_receipt(root, fid, change)
+        return mutate
+
+    def test_a_p0_flow_that_could_not_be_checked_is_not_reported_as_a_failure(self):
+        reg, fid = self.not_checked_registry()
+        code, out = self.run_check(reg, bugs=[], mutate=self.unchecked(fid), extra_args=("--require-ready",))
+        self.assertEqual(code, 2, out)
+        self.assertTrue(self.verdict(out).startswith("CANNOT TELL (P0 flows not checked: F1"), out)
+        self.assertIn("F1: not checked, not failed: not run: step 2 not checked", out)
+        self.assertIn("P0: 1 flows (not checked 1)", out)
+        self.assertNotIn("names no bug", out)
+        code, out = self.run_check(reg, bugs=[], mutate=self.unchecked(fid), extra_args=("--json",))
+        data = json.loads(out)
+        self.assertEqual(data["not_checked"], {"F1": ["not run: step 2 not checked"]})
+        self.assertEqual(data["flows"][0]["outcome"], "not_checked")
+        self.assertEqual(data["errors"], [])
+
+    def test_one_observed_failure_keeps_the_flow_a_failure(self):
+        reg, fid = self.not_checked_registry()
+        reg["flows"][0].update(failure_class="FLOW_BROKEN", finding="total is wrong")
+        code, out = self.run_check(reg, mutate=self.unchecked(fid, also_failed=True))
+        self.assertEqual(self.verdict(out), "NOT READY", out)
+        self.assertNotIn("not checked, not failed", out)
+        code, out = self.run_check(reg, bugs=[], mutate=self.unchecked(fid, also_failed=True))
+        self.assertEqual(code, 1, out)
+        self.assertIn("F1: fail but names no bug", out)
+
+    def test_a_lower_priority_flow_that_could_not_be_checked_counts_as_not_tested(self):
+        reg, fid = self.not_checked_registry("P1")
+        code, out = self.run_check(reg, bugs=[], files=TWO_TESTS, mutate=self.unchecked(fid))
+        self.assertEqual(code, 0, out)
+        self.assertIn("CANNOT TELL (every P0 flow passed, but tested only 1 of 2 flows)", self.verdict(out))
+
+    def test_a_not_checked_mark_on_a_passing_assertion_does_not_cover_its_case(self):
+        mutate = lambda root: edit_receipt(root, "F1", lambda r: [a.update(outcome="not_checked") for a in r["assertions"]])
+        code, out = self.run_check(BASE, mutate=mutate)
+        self.assertEqual(code, 1, out)
+        self.assertIn("case S1-C1 has no passing observation", out)

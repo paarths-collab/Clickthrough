@@ -160,6 +160,18 @@ One policy applies to reports and CI:
   failing P0 flow does not reach READY.
 - All required coverage checks must pass (or be explicitly not applicable).
   Lower-priority failures remain visible even if they do not block the gate.
+- An observation `ct_quick.py` flagged `browser clock only` (the browser clock
+  was moved, the server clock was not) does not cover a case or a coverage
+  check. When it is the only passing observation of one, the verdict is
+  `CANNOT TELL (observed with the browser clock only, so the server-enforced
+  outcome was not tested: ...)`; `--json` lists them in `browser_clock_only`.
+  Flagged observations that cover nothing are a warning.
+- A flow whose receipt failed only because steps could not run (every
+  assertion that did not pass carries `outcome: not_checked`) is reported as
+  not checked, not as a failure: it needs no bug, failure class or finding,
+  a P0 one gives `CANNOT TELL (P0 flows not checked: ...)` and any other
+  counts as not tested. One observed failure in the same receipt keeps the
+  flow a failure. `--json` lists them in `not_checked`.
 - A passing flow that declares `probes` counts toward READY only when its
   receipt was executed by `ct.py run` and records a `pass` for every declared
   probe. Skipped, missing, failed or erroring probes, or an agent-reported pass
