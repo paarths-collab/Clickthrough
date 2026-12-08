@@ -510,7 +510,7 @@ class MultiUserConfigTests(unittest.TestCase):
     def test_example_journeys_are_valid_and_existing_journeys_are_unchanged(self):
         for variant in ('broken', 'fixed'):
             flows = quick.read_config(ROOT / f'examples/multi-user/{variant}.json')['flows']
-            self.assertEqual([f['id'] for f in flows], ['F001', 'F002', 'F003', 'F004'])
+            self.assertEqual([f['id'] for f in flows], ['F001', 'F002', 'F003', 'F004', 'F005'])
         flow = quick.read_config(ROOT / 'examples/quickstart/broken.json')['flows'][0]
         self.assertEqual(quick.flow_actors(flow), [quick.DEFAULT_ACTOR])
         self.assertEqual(quick.step_actors(flow, flow['steps'][0]), [quick.DEFAULT_ACTOR])
@@ -836,6 +836,7 @@ class FakePage:
         route = FakeRoute(url)
         self.context.route_handler(route)
         self.app.requests.append((self.context.index, url, route.outcome))
+        self.app.history.setdefault(self.actor, []).append(url)
         status, final, dom, *raw = self.app.pages.get(urlparse(url).path, (200, urlparse(url).path, {}))
         previous = None
         for hop_path, hop_status in self.app.hops.get(urlparse(url).path, []):   # redirect hops, body unreadable
@@ -873,6 +874,20 @@ class FakePage:
     def reload(self):
         return self.goto(self.url)
 
+    def go_back(self):
+        return self.travel(-1)
+
+    def go_forward(self):
+        return self.travel(1)
+
+    def travel(self, by):
+        history = self.app.history.setdefault(self.actor, [])
+        at = history.index(self.url) if self.url in history else len(history) - 1
+        if not 0 <= at + by < len(history):
+            return None
+        self.url = history[at + by]
+        return FakeResponse(self.url, 200)
+
     def content(self):
         return ' '.join(self.dom.values())
 
@@ -887,6 +902,9 @@ class FakeContext:
     def __init__(self, app, options, index):
         self.app, self.options, self.index = app, options, index
         self.clock = FakeClock()
+        self.calls = []
+        self.jar = [{'name': 'sid', 'value': f'secret-cookie-{index}', 'domain': '127.0.0.1', 'path': '/'},
+                    {'name': 'theme', 'value': 'dark', 'domain': '127.0.0.1', 'path': '/'}]
         self.video = Path(options['record_video_dir']) / f'random-{index}.webm'
         self.tracing = type('Tracing', (), {'start': lambda *a, **k: None,
                                             'stop': lambda _, path: Path(path).write_bytes(b'zip')})()
@@ -894,6 +912,17 @@ class FakeContext:
 
     def set_default_timeout(self, ms):
         pass
+
+    def cookies(self):
+        return [dict(c) for c in self.jar]
+
+    def clear_cookies(self, name=None):
+        self.calls.append(('clear_cookies', name))
+        self.jar = [c for c in self.jar if name is not None and c['name'] != name]
+
+    def add_cookies(self, cookies):
+        self.calls.append(('add_cookies', cookies))
+        self.jar += [dict(c) for c in cookies]
 
     def storage_state(self):
         return {'cookies': [{'name': 'sid', 'value': f'secret-cookie-{self.index}', 'domain': '127.0.0.1', 'path': '/'}],
@@ -927,7 +956,7 @@ class FakeApp:
         self.pages, self.fetch_status = pages or {}, fetch_status
         self.requests, self.clicks, self.fetches, self.waited = [], [], [], []
         self.hops, self.xhr, self.fetch_bodies = {}, {}, {}
-        self.tab_order, self.after_click = [], {}
+        self.tab_order, self.after_click, self.history = [], {}, {}
 
     def fetch(self, context, url, **kw):
         self.fetches.append((context.index, url, kw))
@@ -1704,6 +1733,80 @@ class KeyboardAndDuplicateSubmitTests(unittest.TestCase):
         flow, _, _, tmp = run_fake(self.submit_flow(TITLE), app)
         self.addCleanup(tmp.cleanup)
         self.assertEqual(flow['status'], 'fail')
+
+
+class HistoryAndCookieTests(unittest.TestCase):
+    def test_back_forward_and_cookie_steps_validate(self):
+        read_steps([GOTO, {'action': 'back'}, {'action': 'forward'}, {'action': 'clear_cookies'},
+                    {'action': 'clear_cookies', 'name': 'sid'}, {'action': 'save_cookies'}, {'action': 'restore_cookies'},
+                    {'action': 'save_cookies', 'label': 'signed-in'}, {'action': 'restore_cookies', 'label': 'signed-in'}, TITLE])
+        read_flow(multi_flow([{'actor': 'bob', 'action': 'save_cookies'}, {'actor': 'bob', 'action': 'back'},
+                              {'actor': 'bob', 'action': 'restore_cookies'}, ALICE_TEXT]))
+        for bad, message in (
+                ([{'action': 'back', 'times': 2}], 'unsupported fields'),
+                ([{'action': 'forward', 'selector': '#x'}], 'unsupported fields'),
+                ([{'action': 'clear_cookies', 'name': 'a b;c'}], 'name must be one cookie name'),
+                ([{'action': 'clear_cookies', 'label': 'x'}], 'unsupported fields'),
+                ([{'action': 'save_cookies', 'label': 'Not OK'}], 'label must be lowercase'),
+                ([{'action': 'save_cookies', 'value': 'sid=1'}], 'unsupported fields'),
+                ([{'action': 'restore_cookies'}], 'needs an earlier save_cookies'),
+                ([{'action': 'save_cookies', 'label': 'a'}, {'action': 'restore_cookies', 'label': 'b'}], 'needs an earlier save_cookies'),
+                ([{'action': 'restore_cookies'}, {'action': 'save_cookies'}], 'needs an earlier save_cookies')):
+            with self.subTest(bad=bad), self.assertRaises(ValueError) as caught:
+                read_steps([GOTO, *bad, TITLE])
+            self.assertIn(message, str(caught.exception))
+        with self.assertRaises(ValueError) as caught:      # a snapshot belongs to the actor that saved it
+            read_flow(multi_flow([{'actor': 'alice', 'action': 'save_cookies'}, {'actor': 'bob', 'action': 'restore_cookies'}, ALICE_TEXT]))
+        self.assertIn('needs an earlier save_cookies by bob', str(caught.exception))
+
+    def run_steps(self, steps, app=None):
+        flow, out, browser, tmp = run_fake({'id': 'F001', 'title': 't', 'steps': steps},
+                                           app or FakeApp({'/': (200, '/', {'h1': 'Notes'}), '/a': (200, '/a', {'h1': 'A'})}))
+        self.addCleanup(tmp.cleanup)
+        return flow, out, browser
+
+    def test_restore_cookies_replays_the_snapshot_into_the_same_actor_context(self):
+        flow, out, browser = self.run_steps([GOTO, {'action': 'save_cookies'}, {'action': 'clear_cookies'},
+                                             {'action': 'restore_cookies'}, TITLE])
+        self.assertEqual(flow['status'], 'pass', flow.get('error'))
+        context = browser.contexts[0]
+        saved = [{'name': 'sid', 'value': 'secret-cookie-0', 'domain': '127.0.0.1', 'path': '/'},
+                 {'name': 'theme', 'value': 'dark', 'domain': '127.0.0.1', 'path': '/'}]
+        self.assertEqual(context.calls, [('clear_cookies', None), ('clear_cookies', None), ('add_cookies', saved)])
+        self.assertEqual(context.cookies(), saved)
+        # One named cookie can be removed, leaving the rest.
+        flow, out, browser = self.run_steps([GOTO, {'action': 'clear_cookies', 'name': 'sid'}, TITLE])
+        self.assertEqual([c['name'] for c in browser.contexts[0].cookies()], ['theme'])
+        self.assertEqual(flow['step_log'][1]['description'], 'Remove the browser cookie sid (the server-side session is unchanged)')
+        self.assertIn('the server-side session is unchanged', flow['notes'][0])
+        self.assertIn('simulates the browser losing its session', (out / 'report.html').read_text())
+
+    def test_cookie_values_are_not_written_to_events_or_summary(self):
+        flow, out, _ = self.run_steps([GOTO, {'action': 'save_cookies', 'label': 'signed-in'}, {'action': 'clear_cookies'},
+                                       {'action': 'restore_cookies', 'label': 'signed-in'}, TITLE])
+        self.assertEqual(flow['status'], 'pass', flow.get('error'))
+        for file in out.rglob('*'):
+            if file.is_file():
+                self.assertNotIn(b'secret-cookie', file.read_bytes(), file)
+        events = [e for e in json.loads((out / 'F001/events.json').read_text()) if e['kind'] == 'cookies']
+        self.assertEqual(events, [
+            {'kind': 'cookies', 'step': 2, 'actor': 'user', 'action': 'save_cookies', 'label': 'signed-in', 'count': 2},
+            {'kind': 'cookies', 'step': 3, 'actor': 'user', 'action': 'clear_cookies', 'removed': 'all'},
+            {'kind': 'cookies', 'step': 4, 'actor': 'user', 'action': 'restore_cookies', 'label': 'signed-in', 'count': 2}])
+
+    def test_back_and_forward_move_through_the_actor_history(self):
+        flow, _, browser = self.run_steps([GOTO, {'action': 'goto', 'path': '/a'}, {'action': 'back'},
+                                           {'action': 'forward'}, {'action': 'text', 'selector': 'h1', 'value': 'A'}])
+        self.assertEqual(flow['status'], 'pass', flow.get('error'))
+        self.assertEqual(browser.contexts[0].page.url, FakeApp.origin + '/a')
+
+    def test_back_without_history_is_not_checked(self):
+        for action in ('back', 'forward'):
+            with self.subTest(action=action):
+                flow, _, _ = self.run_steps([GOTO, {'action': action}, TITLE])
+                self.assertEqual(flow['status'], 'not_checked')
+                self.assertIn(f'{action}: not checked: there is no page to go {action} to', flow['error'])
+                self.assertEqual([e['status'] for e in flow['step_log']], ['done', 'not checked', 'not run'])
 
 
 SIGN_IN = {'steps': [{'action': 'goto', 'path': '/login'}, {'action': 'fill', 'selector': '#name', 'value': 'admin'},

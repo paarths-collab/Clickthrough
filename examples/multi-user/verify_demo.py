@@ -11,8 +11,8 @@ output = Path(tempfile.mkdtemp(prefix='clickthrough-multi-user-'))
 mode = os.environ.get('CT_DEMO_MODE', 'local')
 image = os.environ.get('CT_DEMO_IMAGE')
 # F002 is a control: it passes in both variants.
-expected = {'broken': {'F001': 'fail', 'F002': 'pass', 'F003': 'fail', 'F004': 'fail'},
-            'fixed': {'F001': 'pass', 'F002': 'pass', 'F003': 'pass', 'F004': 'pass'}}
+expected = {'broken': {'F001': 'fail', 'F002': 'pass', 'F003': 'fail', 'F004': 'fail', 'F005': 'fail'},
+            'fixed': {'F001': 'pass', 'F002': 'pass', 'F003': 'pass', 'F004': 'pass', 'F005': 'pass'}}
 for variant, statuses in expected.items():
     command = [sys.executable, str(root / 'scripts/ct.py'), 'check', '--mode', mode,
                '--config', f'examples/multi-user/{variant}.json', '--output', str(output / variant)]
@@ -35,10 +35,12 @@ for variant, statuses in expected.items():
         assert '[bob]' in flows['F001']['error'] and 'answered 200' in flows['F001']['error'], flows['F001']['error']
         assert 'Actual value: 3' in flows['F003']['error'], flows['F003']['error']   # both saves were accepted
         assert 'Save your work' in flows['F004']['error'], flows['F004']['error']
+        # Signed out, then the saved cookie is put back: the server still serves the note.
+        assert 'Step 12' in flows['F005']['error'] and 'expected a redirect to /login' in flows['F005']['error'], flows['F005']['error']
     else:
         # The last assertion of F004 follows a request made after the browser clock moved; the server's clock never did.
         assert any('browser clock only' in w for w in flows['F004'].get('warnings', [])), flows['F004']
         assert flows['F003']['together'][0]['order'] == ['alice', 'carol'], flows['F003']['together']
-print('Verified: 3/3 seeded multi-user and time defects detected; the control flow passes; all 4 pass after corrections;')
+print('Verified: 4/4 seeded multi-user and time defects detected; the control flow passes; all 5 pass after corrections;')
 print('the session-expiry journey is flagged "browser clock only".')
 print('Reports: ' + str(output))

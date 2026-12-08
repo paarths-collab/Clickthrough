@@ -49,6 +49,9 @@ Each flow has a unique `id`, a `title`, an optional `viewport`, and `steps`:
 | `fill` | `selector`, `value` | Enter text |
 | `click` | `selector` | Activate a control |
 | `reload` | none | Reload the page |
+| `back`, `forward` | none | Go one page back or forward in the browser history. With no page to go to, the step is not checked |
+| `clear_cookies` | optional `name` | Remove all the actor's browser cookies, or the one named. The server-side session is unchanged |
+| `save_cookies`, `restore_cookies` | optional `label` | Remember the actor's cookies in memory, and put them back later in the same journey |
 | `text` | `selector`, `value` | Assert exact text with bounded waiting |
 | `count` | `selector`, integer `value` | Assert matching element count |
 | `usable` | `selector` | Check visibility, stability and pointer actionability without clicking |
@@ -160,6 +163,17 @@ If a sign-in fails, the run fails (exit 1), the session entry shows the failed
 step, and every journey that names it is `not_checked`: it did not run. A journey
 that signs out, or changes the account, ends the shared server session for the
 journeys after it, so give such a journey its own sign-in steps instead.
+
+**Back, forward and lost sessions.** `back` and `forward` test what a page does
+when it is reached through the history, such as a form resubmitted after Back.
+`clear_cookies` makes the browser lose its session in the middle of a journey,
+to test what the app does on the next submit; it does not end the session on the
+server. `save_cookies` and `restore_cookies` test the opposite: whether a session
+the user ended is really gone on the server (the recipe is in
+[multi-user.md](multi-user.md#sign-out-really-ends-the-session)). Saved cookies
+are held in memory for that journey only; `events.json` records the step, the
+label and how many cookies, never a value. `restore_cookies` needs an earlier
+`save_cookies` by the same actor with the same label.
 
 ## Bad-day checks: faults and accessibility
 
@@ -283,14 +297,14 @@ pack: it now contains the vendored axe-core.
 `examples/multi-user/` shows several people in one journey: another team's note
 opened by URL must be a real denial (status and absent content, not a missing
 element), a change becomes visible to a teammate after reload, two simultaneous
-saves must not both win, and a session-expiry warning appears when the browser
-clock is moved forward:
+saves must not both win, a session-expiry warning appears when the browser
+clock is moved forward, and signing out must end the session on the server:
 
 ```bash
 .venv/bin/python examples/multi-user/verify_demo.py
 ```
 
-Expected result: three seeded defects fail and the control passes, then all four
+Expected result: four seeded defects fail and the control passes, then all five
 pass in the corrected variant. Clock steps move the browser clock only; an
 assertion that follows a request made after the clock moved is flagged "browser
 clock only". See [multi-user.md](multi-user.md) for every field and limit.

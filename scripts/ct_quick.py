@@ -39,10 +39,18 @@ MAX_DELAY_MS = 10000
 DEFAULT_ACTOR = 'user'
 MAX_ACTORS = 5
 ACTOR_STEPS = ('goto', 'fill', 'click', 'reload', 'text', 'count', 'usable', 'accessibility', 'denied',
-               'clock_install', 'clock_advance', 'press', 'focused', 'submit_twice')
+               'clock_install', 'clock_advance', 'press', 'focused', 'submit_twice',
+               'back', 'forward', 'clear_cookies', 'save_cookies', 'restore_cookies')
 STEP_FIELDS = {'denied': {'path', 'method', 'status', 'redirect_to', 'selector', 'value', 'absent_text', 'body'},
                'together': {'steps', 'expect_status'}, 'clock_install': {'time'}, 'clock_advance': {'by'},
-               'press': {'key', 'times'}, 'focused': {'selector'}, 'submit_twice': {'selector', 'expect_status'}}
+               'press': {'key', 'times'}, 'focused': {'selector'}, 'submit_twice': {'selector', 'expect_status'},
+               'back': set(), 'forward': set(), 'clear_cookies': {'name'}, 'save_cookies': {'label'},
+               'restore_cookies': {'label'}}
+COOKIE_LABEL = 'default'
+COOKIE_NOTE = ('Cookie steps act on the browser only. clear_cookies simulates the browser losing its session; the '
+               'server-side session is unchanged. restore_cookies puts back cookies saved earlier in the same journey, '
+               'to show whether the server still accepts them. Saved cookies are held in memory and are not written to '
+               'the step log, events or summary; the trace and video of a journey can still show cookies.')
 # Keyboard steps press named keys only; text is entered with fill.
 KEY = (r'((Shift|Control|Alt|Meta)\+){0,3}(Tab|Enter|Space|Escape|ArrowUp|ArrowDown|ArrowLeft|ArrowRight|Home|End|PageUp|'
        r'PageDown|Backspace|Delete|[A-Za-z0-9])')
@@ -170,6 +178,12 @@ def validate_step(step):
         times = step.get('times', 1)
         if isinstance(times, bool) or not isinstance(times, int) or not 1 <= times <= MAX_PRESSES:
             raise ValueError(f'press: times must be an integer from 1 to {MAX_PRESSES}')
+    if action == 'clear_cookies' and 'name' in step and not (
+            isinstance(step['name'], str) and re.fullmatch(r'[A-Za-z0-9_.-]{1,100}', step['name'])):
+        raise ValueError('clear_cookies: name must be one cookie name of letters, digits, _ . or -')
+    if action in ('save_cookies', 'restore_cookies') and not (
+            isinstance(step.get('label', COOKIE_LABEL), str) and re.fullmatch(r'[a-z][a-z0-9_-]{0,19}', step.get('label', COOKIE_LABEL))):
+        raise ValueError(f'{action}: label must be lowercase letters, digits, - or _, such as "signed-in"')
     if action == 'submit_twice' and 'expect_status' in step:
         code = step['expect_status']
         if isinstance(code, bool) or not isinstance(code, int) or not 400 <= code <= 599:
@@ -250,7 +264,7 @@ def validate_actors(flow):
     if 'timezone' in flow and (not isinstance(flow['timezone'], str)
                                or not re.fullmatch(r'UTC|[A-Za-z_]+(/[A-Za-z0-9_+-]+){1,2}', flow['timezone'])):
         raise ValueError(f'{fid}: timezone must be an IANA name such as UTC or Europe/Berlin')
-    installed, navigated, clock_steps = set(), set(), 0
+    installed, navigated, clock_steps, saved = set(), set(), 0, set()
     for number, step in enumerate(flow['steps'], 1):
         action = step['action']
         where = f'{fid} step {number} ({action})'
@@ -278,6 +292,10 @@ def validate_actors(flow):
             if isinstance(code, bool) or not isinstance(code, int) or not 400 <= code <= 599:
                 raise ValueError(f'{where}: expect_status must be a 400-599 status code, such as 409 for a refused conflicting edit')
         for actor in step_actors(flow, step):
+            if action == 'save_cookies':
+                saved.add((actor, step.get('label', COOKIE_LABEL)))
+            elif action == 'restore_cookies' and (actor, step.get('label', COOKIE_LABEL)) not in saved:
+                raise ValueError(f'{where}: needs an earlier save_cookies by {actor} with the same label')
             if action == 'clock_install':
                 clock_steps += 1
                 if actor in installed:
@@ -860,6 +878,11 @@ def describe_step(step):
             'focused': f'Confirm keyboard focus is on {selector}',
             'submit_twice': f'Submit twice: two clicks on {selector}, back to back'
                             + (f'; one refusal with status {step["expect_status"]} is expected' if 'expect_status' in step else ''),
+            'back': 'Go back one page in the browser history', 'forward': 'Go forward one page in the browser history',
+            'clear_cookies': ('Remove the browser cookie ' + step['name'] if step.get('name') else 'Remove all browser cookies')
+                             + ' (the server-side session is unchanged)',
+            'save_cookies': f'Remember the browser cookies as “{step.get("label", COOKIE_LABEL)}” (in memory only)',
+            'restore_cookies': f'Put back the cookies remembered as “{step.get("label", COOKIE_LABEL)}”',
             'goto': f'Open {step.get("path", "")}', 'reload': 'Reload the page',
             'fill': f'Enter “{value}” into {selector}', 'click': f'Click {selector}',
             'text': f'Confirm {selector} displays “{value}”',
@@ -974,7 +997,8 @@ def open_actor(browser, flow, folder, name, faults, clocks, origin, state=None):
     return context, page
 
 
-def run_step(step, index, flow, actors, origin, expect, faults, clocks, folder, axe_source, result, expected):
+def run_step(step, index, flow, actors, origin, expect, faults, clocks, folder, axe_source, result, expected, memory):
+    """memory: state that lives only for this journey and is never written anywhere, such as saved cookies."""
     action = step['action']
     if action == 'together':
         prepared = []
@@ -1004,6 +1028,27 @@ def run_step(step, index, flow, actors, origin, expect, faults, clocks, folder, 
     elif action == 'usable':
         expect(locator).to_be_visible()
         locator.click(trial=True)  # Checks occlusion and actionability without activation.
+    elif action in ('back', 'forward'):
+        before = page.url
+        response = page.go_back() if action == 'back' else page.go_forward()
+        if response is None and page.url == before:
+            raise NotChecked(f'{action}: not checked: there is no page to go {action} to in this actor\'s history')
+    elif action in ('clear_cookies', 'save_cookies', 'restore_cookies'):
+        label = step.get('label', COOKIE_LABEL)
+        event = {'kind': 'cookies', 'step': index, 'actor': actor, 'action': action}
+        if action == 'clear_cookies':
+            event['removed'] = step.get('name', 'all')
+            context.clear_cookies(**({'name': step['name']} if 'name' in step else {}))
+        elif action == 'save_cookies':
+            memory[(actor, label)] = context.cookies()
+            event.update(label=label, count=len(memory[(actor, label)]))
+        else:
+            context.clear_cookies()
+            context.add_cookies(memory[(actor, label)])
+            event.update(label=label, count=len(memory[(actor, label)]))
+        faults.events.append(event)     # names and counts only, never a cookie value
+        if COOKIE_NOTE not in result.setdefault('notes', []):
+            result['notes'].append(COOKIE_NOTE)
     elif action == 'press':
         for _ in range(step.get('times', 1)):
             page.keyboard.press(step['key'])
@@ -1106,7 +1151,7 @@ def run_flow(browser, expect, flow, origin, out, report, axe_source, states=None
     faults = Faults()
     clocks = Clocks(flow.get('server_time'))
     result['accessibility'] = []
-    actors, expected = {}, []
+    actors, expected, memory = {}, [], {}
     try:
         for name in flow_actors(flow):
             actors[name] = open_actor(browser, flow, folder, name, faults, clocks, origin,
@@ -1120,7 +1165,7 @@ def run_flow(browser, expect, flow, origin, out, report, axe_source, states=None
     try:
         for index, step in enumerate(flow['steps'], 1):
             faults.step = index
-            run_step(step, index, flow, actors, origin, expect, faults, clocks, folder, axe_source, result, expected)
+            run_step(step, index, flow, actors, origin, expect, faults, clocks, folder, axe_source, result, expected, memory)
             for name in step_actors(flow, step):
                 actors[name][1].screenshot(path=str(folder / (f'step-{index}-{name}.png' if multi else f'step-{index}.png')), full_page=True)
             done = index

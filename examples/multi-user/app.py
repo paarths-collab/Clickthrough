@@ -7,6 +7,7 @@ Seeded defects in the default (broken) mode:
   1. Tenant isolation: anyone signed in can open and change another team's note by its URL.
   2. Lost update: two people saving the same note at once both "win"; the second silently overwrites the first.
   3. The page never warns that the session is about to expire; it only says so once it has.
+  4. Signing out only removes the browser's cookie; the server keeps accepting the old session.
 """
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import html
@@ -54,8 +55,8 @@ save.onclick = async () => {
 def page(title, body, user=None):
     banner = ''
     if user:
-        banner = (f'<p id="session" role="status">Signed in as {user}</p><a id="signin" href="/login" hidden>Sign in again</a>'
-                  + SESSION_SCRIPT)
+        banner = (f'<p id="session" role="status">Signed in as {user}</p><a id="signout" href="/logout">Sign out</a> '
+                  '<a id="signin" href="/login" hidden>Sign in again</a>' + SESSION_SCRIPT)
     return (f'<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width">'
             f'<title>{html.escape(title)}</title>{STYLE}<main>{body}</main>{banner}</html>')
 
@@ -72,12 +73,17 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data.encode())
 
-    def user(self):
+    def token(self):
         for part in self.headers.get('Cookie', '').split(';'):
             name, _, value = part.strip().partition('=')
-            session = sessions.get(value) if name == 'sid' else None
-            if session and time.time() * 1000 - session['since'] < SESSION_MS:   # the server enforces real time
-                return session['user']
+            if name == 'sid':
+                return value
+        return None
+
+    def user(self):
+        session = sessions.get(self.token())
+        if session and time.time() * 1000 - session['since'] < SESSION_MS:   # the server enforces real time
+            return session['user']
         return None
 
     def note_for(self, user, number):
@@ -98,6 +104,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(302, '', headers=[('Location', '/'), ('Set-Cookie', f'sid={token}; Path=/; HttpOnly; SameSite=Lax')])
             links = ''.join(f'<li><a href="/login?as={n}">{n} ({t})</a></li>' for n, t in TEAMS.items())
             return self.send(200, page('Sign in', f'<h1>Sign in</h1><p>Synthetic demo · no real accounts</p><ul>{links}</ul>'))
+        if url.path == '/logout':
+            if fixed:
+                sessions.pop(self.token(), None)   # broken: the session stays valid for anyone who kept the cookie
+            return self.send(302, '', headers=[('Location', '/login'), ('Set-Cookie', 'sid=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax')])
         user = self.user()
         if not user:
             return self.send(302, '', headers=[('Location', '/login')])

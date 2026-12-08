@@ -293,6 +293,78 @@
           "value": "Sign in"
         }
       ]
+    },
+    {
+      "id": "F005",
+      "title": "Signing out ends the session on the server, not only in the browser",
+      "actors": [
+        "alice"
+      ],
+      "steps": [
+        {
+          "actor": "alice",
+          "action": "goto",
+          "path": "/login?as=alice"
+        },
+        {
+          "actor": "alice",
+          "action": "goto",
+          "path": "/notes/2"
+        },
+        {
+          "actor": "alice",
+          "action": "back"
+        },
+        {
+          "actor": "alice",
+          "action": "text",
+          "selector": "h1",
+          "value": "acme notes"
+        },
+        {
+          "actor": "alice",
+          "action": "forward"
+        },
+        {
+          "actor": "alice",
+          "action": "text",
+          "selector": "h1",
+          "value": "Note 2"
+        },
+        {
+          "actor": "alice",
+          "action": "save_cookies",
+          "label": "signed-in"
+        },
+        {
+          "actor": "alice",
+          "action": "click",
+          "selector": "#signout"
+        },
+        {
+          "actor": "alice",
+          "action": "text",
+          "selector": "h1",
+          "value": "Sign in"
+        },
+        {
+          "actor": "alice",
+          "action": "denied",
+          "path": "/notes/2",
+          "redirect_to": "/login"
+        },
+        {
+          "actor": "alice",
+          "action": "restore_cookies",
+          "label": "signed-in"
+        },
+        {
+          "actor": "alice",
+          "action": "denied",
+          "path": "/notes/2",
+          "redirect_to": "/login"
+        }
+      ]
     }
   ]
 }
