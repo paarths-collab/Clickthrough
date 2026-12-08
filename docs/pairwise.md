@@ -8,6 +8,7 @@ the combinations to test as JSON.
 ```bash
 python3 scripts/ct-pairs.py .clickthrough/cases/S001.yaml          # all-pairs set
 python3 scripts/ct-pairs.py .clickthrough/cases/S001.yaml --all    # every combination
+python3 scripts/ct-pairs.py .clickthrough/cases/S001.yaml --check  # verify the card's cases
 ```
 
 Needs Python 3 and PyYAML (`pip install pyyaml`).
@@ -60,6 +61,58 @@ null, the output carries a `warnings` entry naming it, and the same text goes to
 stderr. The run still succeeds, because genuine booleans such as `[true, false]`
 are legitimate. Check the warning against what you meant, and quote the words if
 they were words.
+
+## Check a card's selection (--check)
+
+A case can name the dimension values it uses in an optional `values` mapping:
+
+```yaml
+dimensions:
+  role: [owner, member]
+  plan: [free, paid]
+selection:
+  possible: 4
+cases:
+  - id: S001-C01
+    values: {role: owner, plan: free}
+  - id: S001-C02
+    values: {role: member, plan: paid}
+```
+
+```bash
+python3 scripts/ct-pairs.py .clickthrough/cases/S001.yaml --check
+python3 scripts/ct-pairs.py .clickthrough/cases/S001.yaml --all --check
+```
+
+`--check` prints the usual output plus a `check` field, and validates:
+
+- Each `values` is a mapping. Every key is a dimension of the card and every
+  value is one of that dimension's values. A YAML `true` is not the string
+  `"true"`. Any violation is an error that names the case, dimension and value.
+- `cases`, when present, is a list of mappings.
+- `selection.possible` equals the product of the value counts. A missing or
+  non-integer `selection.possible` does not match.
+- Every pair is covered by some case. A case covers a pair when its `values`
+  names both. With `--all`, every full combination must be covered, and a case
+  covers one only when its `values` names every dimension. A card with one
+  dimension needs every value covered.
+
+The `check` field has three keys:
+
+- `possible_matches`: `true` when `selection.possible` equals `possible`.
+- `uncovered`: the pairs (or, with `--all`, the combinations) no case covers,
+  each a `{dimension: value}` mapping, in the order of the card's dimensions
+  and values.
+- `cases_without_values`: the ids of cases that have no `values`. They do not
+  fail the check by themselves; the pairs they would have covered show up in
+  `uncovered`.
+
+The exit code is 1 when `uncovered` is not empty or `possible_matches` is
+`false`, and 0 otherwise. Each problem is also printed to stderr. Input errors
+exit 1 with no JSON. Without `--check`, the output is the same as before.
+
+A passing check says the recorded cases name values that cover every pair. It
+does not prove the tests actually exercise those values.
 
 ## What pairwise does not guarantee
 

@@ -2,11 +2,14 @@
 """Choose test combinations from a case card's `dimensions` mapping.
 
 Usage:
-    python3 ct-pairs.py CARD.yaml [--all]
+    python3 ct-pairs.py CARD.yaml [--all] [--check]
 
 Prints JSON: possible (full product), mode, count, warnings, chosen ({dim: value} each).
 Default is a deterministic greedy all-pairs set; --all lists every combination
 and refuses above 10,000. See docs/pairwise.md for what pairwise does not cover.
+--check also reads each case's optional `values` mapping, compares the card's
+selection.possible with the dimensions, lists the pairs (or, with --all, the
+combinations) no case covers, adds a `check` key, and exits 1 on any problem.
 Needs Python 3 and PyYAML.
 """
 import argparse
@@ -33,7 +36,7 @@ def suspect(value):
 
 
 def load_dimensions(path):
-    """Return (list of (name, values), warnings)."""
+    """Return (list of (name, values), warnings, parsed card)."""
     try:
         with open(path, encoding="utf-8") as handle:
             card = yaml.safe_load(handle)
@@ -68,7 +71,7 @@ def load_dimensions(path):
                             f"unquoted on/off/yes/no/true/false/null as booleans or null. If you meant the words, "
                             f'quote them, e.g. ["on", "off"].')
         result.append((text, values))
-    return result, warnings
+    return result, warnings, card
 
 
 def pair_key(dim_a, val_a, dim_b, val_b):
@@ -110,17 +113,87 @@ def pairwise(sizes):
     return rows
 
 
+def case_coverage(card, dims):
+    """Validate every case's `values`. Return (covers, cases_without_values).
+
+    covers has one {dimension index: value index} dict per case that names values.
+    """
+    cases = card.get("cases")
+    if cases is None:
+        return [], []
+    if not isinstance(cases, list):
+        fail("'cases' must be a list")
+    index = {}
+    for d, (name, values) in enumerate(dims):
+        index[name] = (d, {(type(v).__name__, v): i for i, v in enumerate(values)})
+    covers, without = [], []
+    for n, case in enumerate(cases, 1):
+        if not isinstance(case, dict):
+            fail(f"case #{n} is not a mapping")
+        label = str(case.get("id", f"#{n}"))
+        given = case.get("values")
+        if given is not None and not isinstance(given, dict):
+            fail(f"case {label}: 'values' must map dimension names to values")
+        if not given:
+            without.append(label)
+            continue
+        cover = {}
+        for key, value in given.items():
+            if str(key) not in index:
+                fail(f"case {label}: {key} is not a dimension of the card")
+            d, positions = index[str(key)]
+            found = None if isinstance(value, (list, dict)) else positions.get((type(value).__name__, value))
+            if found is None:
+                fail(f"case {label}: {key}={value} is not a value of dimension '{key}'")
+            cover[d] = found
+        covers.append(cover)
+    return covers, without
+
+
+def uncovered_units(dims, covers, every):
+    """Pairs (or full combinations when `every`) no case covers, as {dim: value} mappings."""
+    names = [name for name, _ in dims]
+    value_lists = [values for _, values in dims]
+    sizes = [len(values) for values in value_lists]
+    k = len(dims)
+    if every:
+        seen = {tuple(c[d] for d in range(k)) for c in covers if len(c) == k}
+        return [
+            {name: values[i] for name, values, i in zip(names, value_lists, row)}
+            for row in itertools.product(*(range(s) for s in sizes))
+            if row not in seen
+        ]
+    if k == 1:
+        seen = {c[0] for c in covers}
+        return [{names[0]: value_lists[0][v]} for v in range(sizes[0]) if v not in seen]
+    seen = set()
+    for c in covers:
+        for i, j in itertools.combinations(sorted(c), 2):
+            seen.add(pair_key(i, c[i], j, c[j]))
+    return [
+        {names[i]: value_lists[i][a], names[j]: value_lists[j][b]}
+        for i, j in itertools.combinations(range(k), 2)
+        for a in range(sizes[i])
+        for b in range(sizes[j])
+        if pair_key(i, a, j, b) not in seen
+    ]
+
+
 def main():
     parser = argparse.ArgumentParser(description="Choose test combinations from a case card.")
     parser.add_argument("card")
     parser.add_argument("--all", action="store_true")
+    parser.add_argument("--check", action="store_true",
+                        help="verify the card's cases and selection.possible against its dimensions")
     args = parser.parse_args()
 
-    dims, warnings = load_dimensions(args.card)
+    dims, warnings, card = load_dimensions(args.card)
     names = [name for name, _ in dims]
     value_lists = [values for _, values in dims]
     sizes = [len(values) for values in value_lists]
     possible = math.prod(sizes)
+    if args.check:
+        covers, without = case_coverage(card, dims)
     if args.all:
         if possible > MAX_ALL:
             fail(f"full product is {possible}; --all refuses above {MAX_ALL}, use pairwise mode")
@@ -138,9 +211,26 @@ def main():
         "warnings": warnings,
         "chosen": chosen,
     }
+    problems = []
+    if args.check:
+        selection = card.get("selection")
+        recorded = selection.get("possible") if isinstance(selection, dict) else None
+        matches = isinstance(recorded, int) and not isinstance(recorded, bool) and recorded == possible
+        uncovered = uncovered_units(dims, covers, args.all)
+        report["check"] = {"possible_matches": matches, "uncovered": uncovered, "cases_without_values": without}
+        if not matches:
+            shown = "missing" if recorded is None else repr(recorded)
+            problems.append(f"selection.possible is {shown}, the dimensions give {possible}")
+        if uncovered:
+            unit = "combination(s)" if args.all else "value(s)" if len(dims) == 1 else "pair(s)"
+            problems.append(f"{len(uncovered)} {unit} no case covers")
     for warning in warnings:
         print(f"ct-pairs: warning: {warning}", file=sys.stderr)
     print(json.dumps(report, indent=2, default=str))
+    for problem in problems:
+        print(f"ct-pairs: check: {problem}", file=sys.stderr)
+    if problems:
+        sys.exit(1)
 
 
 if __name__ == "__main__":
