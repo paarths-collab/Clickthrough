@@ -176,7 +176,7 @@ during testing.
 
 ## The words you may use
 
-- **READY**: the authoritative `ct-check.py --require-ready` gate passes: fresh receipts, every flow executed, required coverage checked, P0 expectations and the not-applicable list approved by a person, no blocking serious bugs, and no open critical/high review finding. If the gate says "no current independent review on record", repeat that next to READY; `--require-review` turns it into CANNOT TELL, and a team that records reviews should use it in CI. Passes recorded with `ct.py record` are agent-reported and keep the verdict at CANNOT TELL unless the gate is run with `--accept-agent-reported`: then READY says how many were.
+- **READY**: the authoritative `ct-check.py --require-ready` gate passes: fresh receipts, every flow executed, required coverage checked, P0 expectations and the not-applicable list approved by a person, no blocking serious bugs, and no open critical/high review finding. If the gate says "no current independent review on record", repeat that next to READY; `--require-review` turns it into CANNOT TELL. Use it where the review records are: review records live in the Git-ignored runs folder, so a fresh CI checkout has none and the flag can only give CANNOT TELL there. Passes recorded with `ct.py record` are agent-reported and keep the verdict at CANNOT TELL unless the gate is run with `--accept-agent-reported`: then READY says how many were.
 - **NOT READY**: a P0 flow failed, or a confirmed critical/high bug remains unresolved.
 - **CANNOT TELL**: the product would not run, P0 flows are unverified, or
   part of the list is still untested. Say how much: "tested X of Y".

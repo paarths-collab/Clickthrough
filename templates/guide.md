@@ -102,8 +102,10 @@ whole list. The guides are in the Clickthrough repository's `docs/` folder; only
 | `ct-env.py up\|seed\|reset\|status\|personas\|down` | the local test stack from `run:` | `docs/environments.md` |
 | `ct-double.py` | stand-in for outside services that records what the product sends | `docs/service-doubles.md` |
 | `ct-trace.py check\|convert` | rules over a recorded AI-agent trace | `docs/ai-checks.md` |
+| `ct.py doctor` | first-run check: Python, PyYAML, what to run next; works without PyYAML | `docs/runner.md` |
 | `ct.py run` / `ct.py record` | execute a flow's test / keep a walk made with your own tools (agent-reported) | `docs/runner.md`, `docs/native-evidence.md` |
 | `ct-parallel.py`, `ct-repeat.py` | many flows at once; one flow many times (flaky?) | `docs/parallel.md`, `docs/flaky.md` |
+| `ct-run-all.py` | every local flow with one command (boot, seed, run each, stop): CI, your own machine, a pre-push hook | `docs/github-checks.md` |
 | `ct-affected.py --base REF` | flows a change could affect, or `CANNOT NARROW` (run everything) | `docs/change-aware.md` |
 | `ct-mutate.py` | does a flow's test notice a planted fault? | `docs/test-the-tests.md` |
 | `ct-review.py` | packets, findings and their resolution for a fresh-session review | `docs/fresh-review.md` |
@@ -131,7 +133,9 @@ Test each flow where it can be tested for real and safely:
 
 Destructive and attack flows run on the local copy only, never on staging
 or production. Record in each flow where it was meant to run (`target`)
-and where it did run (`last_run.target`). A flow is `blocked` only when it
+and where it did run (`last_run.target`). `ct.py run` and `ct.py record`
+refuse a `--target` other than the flow's declared `target:`, and a receipt
+from another target is invalid data in `ct-check.py`. A flow is `blocked` only when it
 can run on none of them.
 
 ## Asking the human for what is missing
@@ -317,6 +321,17 @@ finding from a fresh-session review (`ct-review.py`) blocks READY until it is
 resolved or a named person accepts it; without a current evidence review the
 gate prints "no current independent review on record", and `--require-review`
 makes that block READY. Say so next to any READY.
+
+The gate also gives CANNOT TELL when a P0 flow was not checked (every
+unpassed assertion is `outcome: not_checked`), when a case or coverage check
+was seen only with the browser clock moved (`browser clock only`), when
+passes ran against a deployed target (they count only with
+`--accept-deployed-target`), and when a flow is flaky: an executed failure and
+an executed pass on the same product and test. More passes never clear a
+flaky flow; a changed product or test does, or a person's excuse under
+`flaky:` in `.clickthrough/approvals.yaml` (`excused_by`, `excused_on`,
+`reason`, and every failing receipt in `receipts`; `docs/runner.md`). Never
+write that excuse yourself. Report the gate's reason as it prints it.
 
 Critical/high open or wont-fix confirmed bugs block READY regardless of priority;
 unconfirmed serious findings mean CANNOT TELL, likely NOT READY. Every catalogued

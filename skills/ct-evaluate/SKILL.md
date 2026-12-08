@@ -142,7 +142,9 @@ Follow `.clickthrough/guide.md`. Log each step in `decisions.md`.
 - **CANNOT TELL**: the product would not run, or any P0 flow is
   `unverified`, `blocked` or `likely_broken`. If any P0 flow is
   `likely_broken`, say "CANNOT TELL, likely NOT READY" and lead with
-  those flows.
+  those flows. `ct-check.py` also gives CANNOT TELL for a P0 flow not
+  checked, a flaky flow, passes only against a deployed target, and cases
+  seen only with the browser clock moved: report its reason as printed.
 
 Never round up. Nine of ten P0 flows passing is NOT READY. A flow you
 believe works but did not run is not a pass.

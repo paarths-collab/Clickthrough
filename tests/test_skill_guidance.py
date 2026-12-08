@@ -153,5 +153,53 @@ class FailedFlowWalkTests(unittest.TestCase):
         self.assertIn("f'step-{index}.png'", read("scripts/ct_quick.py"))
 
 
+class NewToolWordingTests(unittest.TestCase):
+    def test_test_skill_lists_every_quick_check_step(self):
+        text = read("skills/ct-test/SKILL.md")
+        runner = read("scripts/ct_quick.py")
+        for name in ("press", "focused", "submit_twice", "error_response", "back", "forward",
+                     "clear_cookies", "save_cookies", "restore_cookies", "select", "upload", "fits"):
+            self.assertIn("'%s'" % name, runner)
+            self.assertIn("`%s`" % name, text)
+        for field in ("sessions", "signed_in", "isolation", "viewports", "value_env"):
+            self.assertIn(field, read("scripts/ct_quick.py"))
+            self.assertRegex(text, r"[`\"]%s[`\"]" % field)
+
+    def test_test_skill_gives_the_current_meaning_of_caught(self):
+        text = read("skills/ct-test/SKILL.md")
+        self.assertNotIn("exited non-zero twice, not that it failed", text)
+        for word in ("caught_without_assertion", "--exit-code-only", "CT_ASSERTIONS_FILE"):
+            self.assertIn(word, text)
+            self.assertIn(word, read("scripts/ct-mutate.py"))
+
+    def test_flow_id_and_declared_target(self):
+        self.assertIn("CT_FLOW_ID", read("scripts/ct.py"))
+        self.assertIn("`CT_FLOW_ID`", read("skills/ct-test/SKILL.md"))
+        self.assertIn("refuse a `--target` other than the flow's declared `target:`", read("templates/guide.md"))
+
+    def test_guide_lists_run_all_and_doctor(self):
+        tools = section(read("templates/guide.md"), "Tools")
+        self.assertIn("| `ct-run-all.py` |", tools)
+        self.assertIn("| `ct.py doctor` |", tools)
+
+    def test_guide_names_the_new_cannot_tell_reasons_and_the_flaky_excuse(self):
+        policy = section(read("templates/guide.md"), "Enforced release and evidence policy")
+        check = read("scripts/ct-check.py")
+        for phrase in ("not checked", "browser clock only", "--accept-deployed-target", "flaky"):
+            self.assertIn(phrase, policy)
+            self.assertIn(phrase, check)
+        for key in ("excused_by", "excused_on", "reason", "receipts"):
+            self.assertIn("`%s`" % key, policy)
+            self.assertIn(key, check)
+
+    def test_bug_template_says_fixed_bugs_keep_their_flows(self):
+        text = read("templates/bugs.yaml")
+        self.assertIn("A fixed bug keeps its flows and their tests", text)
+        self.assertIn("not itself a duplicate and is at least as severe", text)
+
+    def test_run_skill_does_not_send_require_review_to_ci(self):
+        self.assertNotIn("should use it in CI", read("skills/ct-run/SKILL.md"))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -121,6 +121,14 @@ write the same scenario in your own test tool.
 | a person must be refused | `denied` with `status`, `redirect_to` or `selector` + `value`, and `absent_text` taken from the protected item | `count` of 0 only shows an element is missing. A 403 from CSRF protection is not an ownership check. |
 | two people act at once | `together` (2 to 5 clicks, one per actor) | Best-effort ordering, not a guaranteed race: repeat it before trusting a result (`ct-repeat.py` runs a registered flow several times). |
 | expiry, countdowns, "expires in N days" | `clock_install`, `clock_advance` | **Browser clock only.** The server's clock does not move, so server-side expiry and server-rendered dates are not tested. Assertions after a request made once the clock moved are flagged "browser clock only". Declare `server_time` only if you really moved server time another way; it is recorded, not verified. |
+| a server error, an automatic retry | `error_response` with `status` (408, 429, 500, 502, 503 or 504); `times` (1 to 10) on it and on the other request faults | The browser answers; the request never reaches the server, so nothing is written there. The body is plain text with no `Retry-After`, so an app that reads either is not exercised. A real 500 from the server still fails the flow. |
+| keyboard use | `press` (`key`, `times`), `focused` | `press` sends named keys only: enter text with `fill`. These show the listed keys reached the listed controls, not that focus is visible, that there is no focus trap, or that a screen reader works. |
+| a double click on submit | `submit_twice` (optional `expect_status` for a refusal such as `409`) | The step decides nothing: follow it with `count` or `text` (exactly one record, after a reload). Timing is whatever the browser did in that run, so a pass shows that run only. |
+| the Back button, a lost or ended session | `back`, `forward`, `clear_cookies`, `save_cookies` then `restore_cookies` | `back` or `forward` with no app page to go to is not checked. `clear_cookies` empties the browser only; the server session stays. `restore_cookies` needs an earlier `save_cookies` by the same actor with the same label, and tests that the server really ended the session. |
+| a dropdown, a file upload | `select`, `upload` (1 to 5 `files`) | A fixture file must be project-relative and listed in `sandbox_files`. A generated file (`name`, `mime`, `bytes`) is repeating text, not a valid PDF or image, so it tests size, name and declared-type handling, not parsing. |
+| a page that scrolls sideways, a phone layout | `fits`; the flow's `viewports` (1 to 4, `"mobile": true` for a phone) | `fits` compares `scrollWidth` with `clientWidth`: it says nothing about overlap, clipped text or touch-target size. On a mobile viewport a page without a `width=device-width` meta viewport is laid out about 980 pixels wide, so `fits` can pass on a page that is unreadable. Mobile is Chromium emulation, not a real device. |
+| signing in once, a password | top-level `sessions` and the flow's `signed_in`; `value_env` on `fill` | Never put a password in `value`. `value_env` names an environment variable (exit 2 if unset) and keeps the secret out of the steps, the report and the trace (the trace stops before that step), but a screenshot or video still shows a secret typed into a plain text field. |
+| data left by earlier journeys | `"isolation": "per_flow"` at the top of the configuration | Restarts the app with an empty `CT_DATA_DIR` for each journey. It resets only what the app keeps under `CT_DATA_DIR`; a database or service outside it is not reset. |
 
 Details: `docs/quickstart.md`, `docs/multi-user.md`. These journeys write their
 own output folder and no receipt, and never touch `flows.yaml`: a pass there
@@ -186,10 +194,15 @@ python3 .clickthrough/bin/ct-mutate.py --faults .clickthrough/faults.yaml \
 ```
 
 It plants each fault in a throwaway copy of the project and runs the test
-there. `caught` means the command exited non-zero twice, not that it failed for
-the right reason; `missed` means the test exited 0 with the product broken,
-so that test is not evidence for the flow: fix the test. `not_applied` is not
-a catch. It covers only the faults you listed, runs only `local` flows, and
+there. `caught` means the command exited non-zero and recorded a failed
+assertion in `CT_ASSERTIONS_FILE`, in two fresh runs. A non-zero exit with no
+failed assertion (a crash, an import error) is `caught_without_assertion` and
+does not count as caught; make the test record what it saw. `not_checked`
+means the test said it could not check (a quick check that exited 2), so it
+is neither caught nor missed. Pass `--exit-code-only` only for a test that
+records no assertions: it counts any non-zero exit as caught. `missed` means
+the test exited 0 with the product broken, so that test is not evidence for
+the flow: fix the test. `not_applied` is not a catch. It covers only the faults you listed, runs only `local` flows, and
 changes no status or receipt. If the test talks to a server started from the
 original project, it cannot see the fault (`docs/test-the-tests.md`).
 
@@ -222,3 +235,7 @@ the registry patch; leave `--update`, which writes the flow's `status`,
 `last_run` and `finding`, to `ct-evaluate`. The evaluation phase
 independently reviews and accepts it.
 A command exiting zero without recorded assertions is not a verified flow.
+`ct.py run` exports the flow id as `CT_FLOW_ID`. A quick-check journey run
+under it must have that same id as the registered flow, or `ct.py check`
+exits 2 and records nothing. `ct.py run` and `ct.py record` also refuse a
+`--target` other than the flow's declared `target:`.
