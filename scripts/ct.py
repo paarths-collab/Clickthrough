@@ -202,8 +202,16 @@ def quick_call(argv):
     return project, (rest if project is not None else argv)
 
 
+DEPLOYED_HELP = ('staging or production only: the revision the deployed target is said to run (a commit or release); '
+                 'recorded in the receipt as stated and never verified')
+
+
 def preflight(root, registry, args):
     """Refusals for run and record that can name the next step. Nothing has run yet."""
+    if getattr(args, 'deployed_revision', None) is not None and (args.target == 'local' or not args.deployed_revision.strip()):
+        raise ValueError('--deployed-revision names what a staging or production target runs; a local run is this '
+                         'checkout, whose content the receipt already records' if args.target == 'local'
+                         else '--deployed-revision needs a value')
     flows = [f for f in registry['flows'] if isinstance(f, dict)]
     flow = next((f for f in flows if f.get('id') == args.flow), None)
     if flow is None:
@@ -249,6 +257,7 @@ def main():
     run.add_argument('--run-id', required=True)
     run.add_argument('--target', required=True, choices=('local', 'staging', 'production'))
     run.add_argument('--environment', required=True, help='non-secret environment/version description')
+    run.add_argument('--deployed-revision', help=DEPLOYED_HELP)
     run.add_argument('--timeout', type=float, default=300)
     run.add_argument('--artifact', action='append', default=[], help='additional project-relative evidence file')
     run.add_argument('--update', action='store_true', help='update the flow; failures still require triage and a bug')
@@ -263,6 +272,7 @@ def main():
     record.add_argument('--run-id', required=True)
     record.add_argument('--target', required=True, choices=('local', 'staging', 'production'))
     record.add_argument('--environment', required=True, help='non-secret environment/version description')
+    record.add_argument('--deployed-revision', help=DEPLOYED_HELP)
     record.add_argument('--observations', required=True, help='project-relative JSON: tool, steps and assertions')
     record.add_argument('--artifact', action='append', default=[], help='project-relative capture (screenshot, video, trace, HAR)')
     record.add_argument('--update', action='store_true', help='update the flow; failures still require triage and a bug')
@@ -496,7 +506,8 @@ def main():
                **({'suite_command': True} if args.suite_command and not names_test else {}),
                'exit_code': code, 'status': status, 'recorded_at': datetime.now(timezone.utc).isoformat(),
                'environment': {'target': args.target, 'description': args.environment, 'stubs': registry.get('run', {}).get('stubs', []),
-                               **({'base_url': declared_url} if declared_url else {})},
+                               **({'base_url': declared_url} if declared_url else {}),
+                               **({'deployed_revision': args.deployed_revision} if args.deployed_revision else {})},
                'assertions': assertions, 'artifacts': artifacts}
     if outcome is not None:
         receipt['outcome_checks'] = outcome

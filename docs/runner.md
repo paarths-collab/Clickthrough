@@ -110,7 +110,12 @@ and `CT_BASE_URL` to the target's `url` (else `run.base_url` for `local`),
 with `$NAME` expanded from the environment, replacing any inherited values;
 with no URL declared, an inherited `CT_BASE_URL` is removed. A URL that names
 an unset variable is refused. The receipt records the URL as declared
-(unexpanded) in `environment.base_url`.
+(unexpanded) in `environment.base_url`. For a staging or production run,
+`run` and `record` accept `--deployed-revision REV`, the revision the
+deployed target is said to run; it is recorded as
+`environment.deployed_revision` exactly as stated, and the gate repeats it
+without verifying it. A local run refuses it: the receipt already binds the
+checkout's content.
 
 The test must write a nonempty JSON array to `CT_ASSERTIONS_FILE`:
 

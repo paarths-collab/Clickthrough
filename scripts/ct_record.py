@@ -55,6 +55,7 @@ def record(root, args):
     # agent may have copied from the screen (tokens, passwords, API keys).
     observations = redact(read_observations(root, args.observations))
     environment = redact(args.environment)
+    revision = getattr(args, 'deployed_revision', None)
     for path in args.artifact:
         if local_file(root, path).suffix.lower() not in ARTIFACT_TYPES:
             raise ValueError(f'unsupported artifact type: {path}')
@@ -75,7 +76,9 @@ def record(root, args):
     receipt = {'version': 1, 'evidence_source': AGENT_REPORTED, 'flow_id': args.flow, 'run_id': args.run_id, **source,
                'flow_sha256': flow_digest(flow), 'tool': observations.get('tool', ''), 'steps': observations['steps'],
                'status': status, 'recorded_at': datetime.now(timezone.utc).isoformat(),
-               'environment': {'target': args.target, 'description': environment, 'stubs': registry.get('run', {}).get('stubs', [])},
+               'environment': {'target': args.target, 'description': environment, 'stubs': registry.get('run', {}).get('stubs', []),
+                               # As the caller stated it; the gate repeats it and never verifies it.
+                               **({'deployed_revision': redact(revision)} if revision else {})},
                'assertions': assertions, 'artifacts': artifacts}
     receipt_path = attempt / 'result.json'
     update = {'status': status, 'last_run': {'commit': source['commit'], 'run_id': args.run_id,

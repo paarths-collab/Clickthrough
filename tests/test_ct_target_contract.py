@@ -117,6 +117,34 @@ class TargetContractTest(unittest.TestCase):
         self.assertEqual(json.loads(receipt['assertions'][0]['observed']), {'CT_TARGET': 'local', 'CT_BASE_URL': None})
         self.assertNotIn('base_url', receipt['environment'])
 
+    def test_a_stated_deployed_revision_is_recorded_and_repeated_by_the_gate(self):
+        self.project([self.local(), {'name': 'staging', 'url': 'https://staging.example.test', 'data': 'writable-test',
+                                     'confirmed_by': 'fixture'}])
+        refused = self.ct('run', '--flow', 'F1', '--run-id', 'R1', '--target', 'local', '--environment', 'fixture',
+                          '--deployed-revision', 'abc123', '--', sys.executable, 'clickthrough-tests/F1.py')
+        self.assert_refused(refused, 'staging or production')
+        for how in ('run', 'record'):
+            with self.subTest(how=how):
+                if how == 'run':
+                    out = self.ct('run', '--flow', 'F1', '--run-id', 'R1', '--target', 'staging', '--environment', 'fixture',
+                                  '--deployed-revision', 'abc123', '--update', '--', sys.executable, 'clickthrough-tests/F1.py')
+                else:
+                    shot = self.root / '.clickthrough/runs/R1/shot.png'
+                    shot.write_bytes(PNG)
+                    (self.root / '.clickthrough/runs/R1/obs.json').write_text(json.dumps({
+                        'tool': 'browser', 'steps': [{'do': 'open', 'saw': 'home'}],
+                        'assertions': [{'expected': 'x', 'observed': 'x', 'passed': True}]}))
+                    out = self.ct('record', '--flow', 'F1', '--run-id', 'R1', '--target', 'staging', '--environment',
+                                  'fixture', '--deployed-revision', 'abc123', '--observations', '.clickthrough/runs/R1/obs.json',
+                                  '--artifact', '.clickthrough/runs/R1/shot.png', '--update')
+                self.assertEqual(out.returncode, 0, out.stderr)
+                receipt = json.loads((self.root / read_registry(self.root)['flows'][0]['last_run']['result']).read_text())
+                self.assertEqual(receipt['environment']['deployed_revision'], 'abc123')
+                gate = subprocess.run([sys.executable, str(ROOT / 'scripts/ct-check.py'), '--file',
+                                       str(self.root / '.clickthrough/flows.yaml'), '--json'], cwd=self.root, text=True,
+                                      capture_output=True, timeout=120)
+                self.assertEqual(json.loads(gate.stdout)['deployed_revisions_stated_by_caller'], {'F1': 'abc123'})
+
     def test_a_direct_caller_of_run_guard_cannot_skip_the_declared_target(self):
         self.project([self.local(), {'name': 'staging', 'data': 'writable-test', 'confirmed_by': 'fixture'}],
                      flow_extra={'target': 'staging'})
