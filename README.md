@@ -154,6 +154,7 @@ Each is a separate script installed into `.clickthrough/bin/`.
 | Per-flow pass and fail history; whether a fix is on record | `ct-history.py` | [history](docs/history.md) |
 | Check what an AI agent inside the product did, from a recorded trace | `ct-trace.py` | [AI checks](docs/ai-checks.md) |
 | Run several flows at once without losing results | `ct-parallel.py` | [parallel runs](docs/parallel.md) |
+| Select, run and gate the flows a change affects in one command | `ct-parallel.py --affected-since REF --new-run --gate` | [parallel runs](docs/parallel.md) |
 | Verdict on the pull request: summary, annotations, JUnit | `ct-summary.py` | [pull requests](docs/pull-requests.md) |
 | Run every local flow with one command: CI, your own machine, a pre-push hook | `ct-run-all.py` | [GitHub checks](docs/github-checks.md) |
 | Post the verdict to a commit or pull request from any machine, no Actions needed | `ct-github.py` | [GitHub checks](docs/github-checks.md) |

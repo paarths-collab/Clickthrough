@@ -158,7 +158,7 @@ After the builder has fixed things:
 3. Rerun every flow that passed before. Fixes break other things, and that
    is exactly what a builder does not check.
 4. For a large product where a full rerun is too slow, rerun all P0 flows
-   plus the flows `python3 .clickthrough/bin/ct-affected.py --base <ref>` lists
+   plus the flows `python3 .clickthrough/bin/ct-affected.py --since-receipts` lists
    (every flow sharing a surface with a changed file), and say so. If it
    prints `CANNOT NARROW` (exit 3), run everything. The flows it does not
    select were not re-verified, and the gate still wants a current receipt for

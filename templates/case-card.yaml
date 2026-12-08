@@ -20,5 +20,6 @@ cases:
     expectation: "The intended item is saved and visible after reload"
     source: "docs/prd.md#saving"   # document path, ticket id, "described by <role>", or assumption
     # when: "signed-in owner"                 # optional condition; ct-intent.py compares cases that share it
+    # values: {role: owner, state: empty}     # dimension values this case uses; ct-pairs.py --check reads them
     # approved_by: "product owner, in chat"   # written by ct-approve.py
     # approved_on: "2026-01-31"               # written by ct-approve.py

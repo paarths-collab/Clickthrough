@@ -56,6 +56,20 @@ A flow whose `surfaces` is empty or names no known surface cannot be mapped to
 code. Every product change selects it (it is listed under "Flows with no
 surfaces" and in `unmapped_flows` in JSON). Add `surfaces` to narrow it.
 
+## One command
+
+`ct-parallel.py` can select, run and gate in one step:
+
+```bash
+python3 .clickthrough/bin/ct-parallel.py --affected-since main --new-run --gate --update \
+  --target local --environment 'local stack v1' -- python3 '{test_file}'
+```
+
+It runs the flows `--base main` selects, or every flow on `CANNOT NARROW`, and
+adds the gate's verdict to its summary. After a change-focused run the gate is
+usually `CANNOT TELL`, because the flows that were not selected hold receipts
+from before the change. See [parallel runs](parallel.md).
+
 ## What it prints
 
 - **Flows affected**, each with the changed file, the surface and the pattern

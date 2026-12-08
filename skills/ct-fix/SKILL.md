@@ -36,8 +36,9 @@ updated registry. Read `.clickthrough/guide.md` first.
 4. **Prove it.** Rerun the flow's test through `ct.py run`: it must now pass
    for real, and check the result, not the message (saved data, other user's
    view, email, audit row). Then run the other routes to the same goal and the
-   flows that share the files you changed (`ct-affected.py --base <commit
-   before the fix>` lists them; `CANNOT NARROW` means run every flow). A test
+   flows that share the files you changed (`ct-affected.py --since-receipts`
+   lists them, comparing against what each flow last ran on; `CANNOT NARROW`
+   means run every flow). A test
    that passes only sometimes is not a fix: `ct-repeat.py` (see `ct-parallel`).
 5. **Keep the test.** The flow test stays in `clickthrough-tests/` so the bug
    cannot come back silently. Add a unit test too if the project has the

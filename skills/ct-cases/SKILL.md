@@ -54,7 +54,9 @@ counts). Testing all of them is rarely possible, so:
   It prints `possible`, `count` and the chosen combinations as JSON, the same
   set every time. Quote words YAML reads as booleans (`"on"`, `"off"`, `"yes"`,
   `"no"`), or the tool tests `true` and `false` (it warns). A pair set can
-  miss a defect that needs three values together (`docs/pairwise.md`).
+  miss a defect that needs three values together (`docs/pairwise.md`). Give
+  each case a `values:` mapping and `ct-pairs.py <card> --check` verifies that
+  the card's cases cover every pair.
 - **Every combination** where the risk is high: permissions, money,
   deletion, data shared between users: `ct-pairs.py <card> --all`. It refuses
   when the full product is above 10,000; then use the pair set and write the

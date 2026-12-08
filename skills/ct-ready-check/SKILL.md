@@ -42,8 +42,9 @@ session with `ct-run`.
 2. **List what you touched, as user goals.** In the user's words: "a
    customer resets their password", not "fixed reset handler". Add every
    other route to the same goal (see `ct-patterns`, section D). If the project
-   has a registry, `python3 .clickthrough/bin/ct-affected.py --base <ref>` lists
-   the registered flows your change could affect; `CANNOT NARROW` means it
+   has a registry, `python3 .clickthrough/bin/ct-affected.py --since-receipts`
+   lists the registered flows changed since they last ran (`--base origin/main`
+   for a pull request); `CANNOT NARROW` means it
    cannot tell, so walk every P0 flow.
 3. **Walk each goal as the user.** Start where they start. Do what they
    do. Then check the result, not the message: come back later (refresh,

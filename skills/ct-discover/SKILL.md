@@ -125,7 +125,8 @@ touch changed surfaces `untested`. Do not rebuild the registry from zero.
 
 Let the tools narrow the work, never the verdict. `ct-intent.py` reports intent
 files that changed since their hashes were recorded.
-`python3 .clickthrough/bin/ct-affected.py --base <ref>` lists the flows a code
+`python3 .clickthrough/bin/ct-affected.py --since-receipts` (or `--base <ref>`)
+lists the flows a code
 change could touch (exit 0), or says `CANNOT NARROW` (exit 3): then treat every
 flow as touched and run them all (`docs/change-aware.md`). Flows it does not
 select were not re-verified.

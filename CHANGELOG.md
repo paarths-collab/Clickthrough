@@ -187,3 +187,20 @@ assertion is not checked rather than failed, a malformed `sandbox_files` is a
 configuration error, and a used-up fault no longer excuses errors after the app
 recovered. The quickstart gains bad-day recipes. With `CI` set, `scripts/verify`
 fails when any step did not run.
+
+Change-aware selection follows imports (JS/TS and Python) from a changed file
+to the surfaces that use it, and `ct-affected.py --since-receipts` compares
+each flow against the product its last receipt ran on instead of a ref you
+pick; `ct-new-run.py` records the uncommitted files of each run for it. A
+`ct-affected.py --json` error now has `verdict: "ERROR"` and `run_all: null`
+instead of `run_all: true`. `ct-parallel.py` gains `--affected-since REF`,
+`--needs-run`, `--new-run`, `--gate`, `--require-ready` and `--deadline`, holds
+the stack lock for the whole batch (so `ct-env.py` refuses `up`, `seed`,
+`reset` and `down` meanwhile), and reports a flow declared for another target
+as not run. `ct-pairs.py --check` verifies that a card's cases cover every
+pair. An empty credential variable now counts as missing in `ct-env.py` and
+`ct-run-all.py`. `ct-summary.py` and `ct-github.py` accept
+`--accept-deployed-target`. The guard now protects `.clickthrough/flows.yaml`
+and `clickthrough.json` by default, so more pull requests are flagged for
+review. A new workflow checks the benchmark app's planted bugs still behave as
+recorded.

@@ -41,7 +41,8 @@ batch starts, the lead creates for it:
 - a unique prefix for every record the helper creates.
 
 Helpers clean up only inside their own tenant. A global reset happens only
-when no helper is running.
+when no helper is running: `ct-env.py` refuses `up`, `seed`, `reset` and `down`
+while a `ct-parallel.py` batch uses that target, so seed before the batch.
 
 ## 3. Start helpers
 
@@ -106,6 +107,8 @@ python3 .clickthrough/bin/ct-parallel.py --run-id RUN_ID --target local \
 `ct-affected.py --base main --json | ct-parallel.py - ...` reruns what a change
 touched. If `ct-affected.py` says `CANNOT NARROW` (exit 3), it lists every
 flow and `ct-parallel.py` refuses until you pass `--all`: run everything.
+`--affected-since REF --new-run --gate` does the selection, the run and the
+gate in one command, and runs every flow itself on `CANNOT NARROW`.
 Flows without a `test_file` are not run (`not_run`). Each flow still gets its own `ct.py run` receipt and the usual
 checks; the JSON summary is a log, not evidence, and never a reason to
 claim the run was faster or better. Flows that change the same data get the
