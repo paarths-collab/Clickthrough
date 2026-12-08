@@ -2,7 +2,7 @@
 """Propose which Clickthrough check categories apply to a repository, and why.
 
 Usage:
-    python3 ct-applicable.py [PROJECT_DIR] [--json]
+    python3 ct-applicable.py [PROJECT_DIR] [--json] [--dry-run]
 
 Reads the repository (and the ct-inventory.py code map), records which signals
 it found with file and line, and maps them to check categories with the rule
@@ -18,15 +18,17 @@ and no form posting to another site. A signal that is merely absent gives
 "cannot tell", which counts as applies until a person decides.
 
 Writes one file, .clickthrough/applicability.yaml: a proposal for a person to
-review. It never edits coverage.yaml or flows.yaml and never approves anything.
+review (--dry-run prints the result and writes nothing). It never edits coverage.yaml or flows.yaml and never approves anything.
 After review, a person copies the entries they accept into coverage.yaml and
 runs ct-approve.py plan. See docs/applicability.md.
 
 Deterministic, no network, no model calls. Pattern-based: it cannot tell what
 the product is for, and it misses what it has no pattern for.
 
-Exit 0: proposal written. 1: invalid input. 3: the existing coverage.yaml marks
-a category not applicable that the signals say applies.
+Exit 0: proposal written (or printed, with --dry-run). 1: invalid input. 2: the
+proposal could not be written (for example a read-only folder); nothing was
+changed. 3: the existing coverage.yaml marks a category not applicable that the
+signals say applies.
 """
 import argparse
 import importlib.util
@@ -838,6 +840,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("project", nargs="?", default=".")
     parser.add_argument("--json", action="store_true", help="print JSON instead of a table")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="print the result and write nothing (for a read-only checkout)")
     args = parser.parse_args(argv)
     root = os.path.abspath(args.project)
     if not os.path.isdir(root):
@@ -864,12 +868,21 @@ def main(argv=None):
                          for r in rows],
         "disagreements_with_coverage": comparison,
     }
-    out_dir = os.path.join(root, ".clickthrough")
-    os.makedirs(out_dir, exist_ok=True)
-    out_path = os.path.join(out_dir, "applicability.yaml")
-    with open(out_path, "w", encoding="utf-8") as handle:
-        handle.write("# Proposal from ct-applicable.py. Review it; it approves nothing. See docs/applicability.md.\n")
-        yaml.safe_dump(proposal, handle, sort_keys=False, width=120, allow_unicode=True)
+    if not args.dry_run:
+        out_dir = os.path.join(root, ".clickthrough")
+        created = not os.path.isdir(out_dir)
+        try:
+            os.makedirs(out_dir, exist_ok=True)
+            with open(os.path.join(out_dir, "applicability.yaml"), "w", encoding="utf-8") as handle:
+                handle.write("# Proposal from ct-applicable.py. Review it; it approves nothing. "
+                             "See docs/applicability.md.\n")
+                yaml.safe_dump(proposal, handle, sort_keys=False, width=120, allow_unicode=True)
+        except OSError as exc:
+            if created and os.path.isdir(out_dir) and not os.listdir(out_dir):
+                os.rmdir(out_dir)
+            print("cannot write .clickthrough/applicability.yaml in %s (%s). Nothing was written; run again with "
+                  "--dry-run to print the result without writing." % (root, exc.strerror or exc), file=sys.stderr)
+            return 2
     contradicted = bool(comparison and comparison["contradictions"])
     if args.json:
         print(json.dumps({"version": 1, "scanned": counts,
@@ -877,7 +890,7 @@ def main(argv=None):
                           "signals": {s: {"found": bool(v), "count": len(v), "evidence": v[:MAX_EVIDENCE]}
                                       for s, v in signals.items()},
                           "categories": rows, "coverage": comparison, "note": CANNOT_TELL_NOTE,
-                          "proposal": ".clickthrough/applicability.yaml"}, indent=2))
+                          "proposal": None if args.dry_run else ".clickthrough/applicability.yaml"}, indent=2))
     else:
         print(table(rows))
         print("\n" + CANNOT_TELL_NOTE)
@@ -887,7 +900,8 @@ def main(argv=None):
                       % (c["check"], c["category"], c["reason"], "; ".join(c["evidence"][:3])))
             for note in comparison["notes"]:
                 print("note: " + note)
-        print("\nWrote .clickthrough/applicability.yaml (a proposal; nothing was approved or edited).")
+        print("\nDry run: nothing was written." if args.dry_run else
+              "\nWrote .clickthrough/applicability.yaml (a proposal; nothing was approved or edited).")
     return 3 if contradicted else 0
 
 

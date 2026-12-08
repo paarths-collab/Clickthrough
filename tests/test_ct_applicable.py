@@ -701,6 +701,35 @@ class TestInvalidInput(unittest.TestCase):
             write(root, dict(CLI_LIBRARY, **{".clickthrough/coverage.yaml": "checks: {a: 1}\n"}))
             self.assertEqual(run(root).returncode, 1)
 
+    def test_dry_run_writes_nothing(self):
+        with tempfile.TemporaryDirectory() as root:
+            write(root, CLI_LIBRARY)
+            before = sorted(os.listdir(root))
+            out = run(root, "--json", "--dry-run")
+            self.assertEqual(out.returncode, 0, out.stderr)
+            self.assertIsNone(json.loads(out.stdout)["proposal"])
+            self.assertEqual(sorted(os.listdir(root)), before)
+            table = run(root, "--dry-run")
+            self.assertIn("Dry run: nothing was written.", table.stdout)
+            self.assertFalse(os.path.exists(os.path.join(root, ".clickthrough")))
+
+    @unittest.skipIf(hasattr(os, "geteuid") and os.geteuid() == 0, "root can write to a read-only folder")
+    def test_a_read_only_folder_is_a_clear_error_not_a_traceback(self):
+        with tempfile.TemporaryDirectory() as root:
+            write(root, CLI_LIBRARY)
+            os.chmod(root, 0o555)
+            try:
+                out = run(root)
+                dry = run(root, "--dry-run")
+            finally:
+                os.chmod(root, 0o755)
+            self.assertEqual(out.returncode, 2)
+            self.assertNotIn("Traceback", out.stderr)
+            self.assertIn("--dry-run", out.stderr)
+            self.assertFalse(os.path.exists(os.path.join(root, ".clickthrough")))
+            self.assertEqual(dry.returncode, 0, dry.stderr)
+            self.assertIn("| CLI command flows | applies |", dry.stdout)
+
     def test_empty_folder_cannot_tell_anything(self):
         with tempfile.TemporaryDirectory() as root:
             data = json.loads(run(root, "--json").stdout)
