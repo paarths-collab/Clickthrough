@@ -155,6 +155,43 @@ class CtPairsTest(unittest.TestCase):
             "dimension 'role' has a non-scalar value",
         )
 
+    def test_names_that_collide_as_text_are_rejected(self):
+        for text in (
+            'dimensions:\n  1: [a, b]\n  "1": [c, d]\n',
+            'dimensions:\n  true: [a, b]\n  "True": [c, d]\n',
+        ):
+            result = self.run_script(text)
+            self.assertNotEqual(result.returncode, 0, text)
+            self.assertIn("same name", result.stderr)
+            self.assertEqual(result.stdout, "")
+
+    def test_distinct_names_have_no_warnings(self):
+        report = self.pairwise(THREE_BY_TWO)
+        self.assertEqual(report["warnings"], [])
+
+    def test_unquoted_on_off_warns_in_output_and_stderr(self):
+        result = self.run_script("dimensions:\n  flag: [on, off]\n  role: [a, b]\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertEqual(len(report["warnings"]), 1)
+        self.assertIn("'flag'", report["warnings"][0])
+        self.assertIn("quote", report["warnings"][0])
+        self.assertIn("warning", result.stderr)
+
+    def test_quoted_on_off_does_not_warn(self):
+        result = self.run_script('dimensions:\n  flag: ["on", "off"]\n  role: [a, b]\n')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertEqual(report["warnings"], [])
+        self.assertEqual({c["flag"] for c in report["chosen"]}, {"on", "off"})
+        self.assertEqual(result.stderr, "")
+
+    def test_null_value_and_boolean_name_warn(self):
+        result = self.run_script("dimensions:\n  on: [a, b]\n  plan: [free, ~]\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        warnings = json.loads(result.stdout)["warnings"]
+        self.assertEqual(len(warnings), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

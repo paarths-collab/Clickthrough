@@ -4,7 +4,7 @@
 Usage:
     python3 ct-pairs.py CARD.yaml [--all]
 
-Prints JSON: possible (full product), mode, count, chosen ({dim: value} each).
+Prints JSON: possible (full product), mode, count, warnings, chosen ({dim: value} each).
 Default is a deterministic greedy all-pairs set; --all lists every combination
 and refuses above 10,000. See docs/pairwise.md for what pairwise does not cover.
 Needs Python 3 and PyYAML.
@@ -27,7 +27,13 @@ def fail(message):
     sys.exit(f"ct-pairs: error: {message}")
 
 
+def suspect(value):
+    """True for values YAML 1.1 produces from unquoted words: on/off/yes/no/true/false and null/~."""
+    return value is None or isinstance(value, bool)
+
+
 def load_dimensions(path):
+    """Return (list of (name, values), warnings)."""
     try:
         with open(path, encoding="utf-8") as handle:
             card = yaml.safe_load(handle)
@@ -38,8 +44,15 @@ def load_dimensions(path):
     dims = card["dimensions"]
     if not isinstance(dims, dict):
         fail("'dimensions' must map each name to a list of values")
-    result = []
+    result, warnings, names = [], [], {}
     for name, values in dims.items():
+        text = str(name)
+        if text in names:
+            fail(f"dimension names {names[text]!r} and {name!r} are the same name once written as text ({text!r}); rename one")
+        names[text] = name
+        if suspect(name):
+            warnings.append(f"dimension name {name!r} is not text: YAML reads unquoted on/off/yes/no/true/false/null as "
+                            f"booleans or null. Quote the name if you meant the word.")
         if not isinstance(values, list) or not values:
             fail(f"dimension '{name}' has no values")
         seen = set()
@@ -50,8 +63,12 @@ def load_dimensions(path):
             if key in seen:
                 fail(f"dimension '{name}' has duplicate value {value!r}")
             seen.add(key)
-        result.append((str(name), values))
-    return result
+        if any(suspect(value) for value in values):
+            warnings.append(f"dimension '{name}' has boolean or null values {[v for v in values if suspect(v)]!r}: YAML reads "
+                            f"unquoted on/off/yes/no/true/false/null as booleans or null. If you meant the words, "
+                            f'quote them, e.g. ["on", "off"].')
+        result.append((text, values))
+    return result, warnings
 
 
 def pair_key(dim_a, val_a, dim_b, val_b):
@@ -99,7 +116,7 @@ def main():
     parser.add_argument("--all", action="store_true")
     args = parser.parse_args()
 
-    dims = load_dimensions(args.card)
+    dims, warnings = load_dimensions(args.card)
     names = [name for name, _ in dims]
     value_lists = [values for _, values in dims]
     sizes = [len(values) for values in value_lists]
@@ -118,8 +135,11 @@ def main():
         "possible": possible,
         "mode": "all" if args.all else "pairwise",
         "count": len(chosen),
+        "warnings": warnings,
         "chosen": chosen,
     }
+    for warning in warnings:
+        print(f"ct-pairs: warning: {warning}", file=sys.stderr)
     print(json.dumps(report, indent=2, default=str))
 
 

@@ -19,8 +19,13 @@ Arguments are the same as `ct.py run`, plus:
 - `--times N`: number of attempts, 2 to 20. Anything else is refused before any
   attempt runs.
 - `--reset-between`: run the registry's `run.reset` command (a shell command)
-  between attempts. If `run.reset` is not declared, or the command fails, the
-  run stops with an error. Without this flag, attempts run back to back.
+  between attempts. If `run.reset` is not declared, or the command fails or times
+  out, the run stops with an error. If `flows.yaml` cannot be parsed, no attempt
+  runs and the report is an `error` with the parse message. Without this flag,
+  attempts run back to back.
+- `--reset-timeout SECONDS`: how long the reset command may run (default 300).
+  When it is exceeded the command and its process group are killed and the run
+  stops with an error.
 
 Each attempt is a normal `ct.py run` without `--update`, so each writes its own
 receipt at `.clickthrough/runs/RUN_ID/evidence/<attempt>/result.json`. Nothing is
@@ -44,6 +49,17 @@ errors that make more attempts meaningless: the runner refusing the target or
 a stale run identity, a missing receipt, a missing or failing reset. These are
 reported as `error` with the attempts so far, never as a product failure. Those
 attempts stay on disk and still count as evidence.
+
+An infrastructure error never hides flakiness already seen. If at least one
+attempt passed and at least one failed before the run stopped, the verdict is
+`flaky` (exit 3) and the report carries the `error` field as well. An error
+before both outcomes were seen stays `error`.
+
+Each `ct.py` call gets `--timeout` plus 120 seconds. If it does not return in
+that time, `ct-repeat.py` kills it and every process group below it, including
+the test command, which `ct.py` runs in a session of its own. If the process
+list cannot be read (`ps` unavailable), only `ct.py` is killed and the error says
+the test may still be running.
 
 The output is JSON: every attempt (number, status, exit code, receipt path), the
 counts, the verdict, `registry_updated` and `next_action`.
