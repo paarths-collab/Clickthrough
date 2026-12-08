@@ -1,14 +1,14 @@
 # Pairwise combinations (`ct-pairs.py`)
 
-`scripts/ct-pairs.py` reads the `dimensions` mapping of a case card and prints
+`ct-pairs.py` (in an installed project, `.clickthrough/bin/ct-pairs.py`) reads the `dimensions` mapping of a case card and prints
 the combinations to test as JSON.
 
 ## Usage
 
 ```bash
-python3 scripts/ct-pairs.py .clickthrough/cases/S001.yaml          # all-pairs set
-python3 scripts/ct-pairs.py .clickthrough/cases/S001.yaml --all    # every combination
-python3 scripts/ct-pairs.py .clickthrough/cases/S001.yaml --check  # verify the card's cases
+python3 .clickthrough/bin/ct-pairs.py .clickthrough/cases/S001.yaml          # all-pairs set
+python3 .clickthrough/bin/ct-pairs.py .clickthrough/cases/S001.yaml --all    # every combination
+python3 .clickthrough/bin/ct-pairs.py .clickthrough/cases/S001.yaml --check  # verify the card's cases
 ```
 
 Needs Python 3 and PyYAML (`pip install pyyaml`).
@@ -80,8 +80,8 @@ cases:
 ```
 
 ```bash
-python3 scripts/ct-pairs.py .clickthrough/cases/S001.yaml --check
-python3 scripts/ct-pairs.py .clickthrough/cases/S001.yaml --all --check
+python3 .clickthrough/bin/ct-pairs.py .clickthrough/cases/S001.yaml --check
+python3 .clickthrough/bin/ct-pairs.py .clickthrough/cases/S001.yaml --all --check
 ```
 
 `--check` prints the usual output plus a `check` field, and validates:

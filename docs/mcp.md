@@ -1,6 +1,6 @@
 # Clickthrough MCP server
 
-`scripts/ct-mcp.py` is a small local [Model Context Protocol](https://modelcontextprotocol.io)
+`ct-mcp.py` (installed as `.clickthrough/bin/ct-mcp.py`; `scripts/ct-mcp.py` in this repository) is a small local [Model Context Protocol](https://modelcontextprotocol.io)
 server. It lets a coding agent ask for audit state through tools instead of
 parsing CLI text: what the verdict is, what blocks it, which flows passed and on
 what kind of evidence, what a code change could affect, how stable each flow is,
@@ -101,8 +101,9 @@ file Claude Code uses for project-scoped servers ("storing configurations in a
   entry therefore points at the installed copy wherever the product is cloned,
   with no machine-specific path in a committed file.
 - **Approval.** Claude Code "prompts for approval in interactive sessions before
-  using project-scoped servers from `.mcp.json` files" (same page). Each person
-  approves `clickthrough` once; `claude mcp reset-project-choices` resets the
+  using project-scoped servers from `.mcp.json` files" (same page). Until a
+  person approves it in an interactive session, Claude Code lists the server as
+  "Pending approval" and does not start it. Each person approves `clickthrough` once; `claude mcp reset-project-choices` resets the
   choice. The same page says `claude -p` runs, Agent SDK sessions and cloud
   sessions outside a project's threads load project servers without asking.
 - **Cloud sessions.** A committed `.mcp.json` is loaded by a cloud session with
@@ -110,7 +111,8 @@ file Claude Code uses for project-scoped servers ("storing configurations in a
   scope or the user scope live in `~/.claude.json` on your machine and are not
   (<https://code.claude.com/docs/en/cloud-environments>, "What carries over from
   your setup"). Commit `.mcp.json` to get the server there.
-- **Python and PyYAML.** The entry runs `python3` from `PATH`. The server imports
+- **Python and PyYAML.** The entry runs `python3` from `PATH`, which must be
+  Python 3.11 or newer. The server imports
   PyYAML when it starts and exits with a one-line message if it is missing, so
   that `python3` needs PyYAML (`python3 .clickthrough/bin/ct.py doctor` checks
   it). If your PyYAML lives in another interpreter, change `command` to it.
@@ -125,6 +127,9 @@ file Claude Code uses for project-scoped servers ("storing configurations in a
 
 Run `/mcp` in a session, or `claude mcp list`, to see whether it connected.
 
+**Register the server before you record runs.** Creating `.mcp.json` changes the
+product fingerprint, so receipts recorded before it become stale.
+
 ### By hand, or in another client
 
 The same entry can be added with the CLI (syntax from
@@ -135,8 +140,11 @@ server command), run from the product root:
 claude mcp add --scope project --transport stdio clickthrough -- python3 .clickthrough/bin/ct-mcp.py --project .
 ```
 
-Without `--scope project` the entry goes to `~/.claude.json` for you alone and
-does not reach cloud sessions. Relative paths resolve against the directory the
+With `--scope project` the CLI writes the same `.mcp.json` entry, and the
+server stays "Pending approval" until a person approves it. Without
+`--scope project` (the default local scope) the entry goes to the user-level
+Claude Code configuration (`~/.claude.json`) for you alone: it connects at
+once, with no approval prompt, and does not reach cloud sessions. Relative paths resolve against the directory the
 client starts the server in, which is not guaranteed to be the product root;
 prefer the `${CLAUDE_PROJECT_DIR:-.}` form above, or absolute paths in a client
 that does not expand `${...}`. `--timeout SECONDS` (default 60) bounds each
@@ -205,7 +213,8 @@ Running a flow is a CLI action (`ct.py run`) so a person can see it.
   and the reason, so the model can correct itself.
 - If the underlying command fails, exits unexpectedly, produces no JSON or
   exceeds the timeout, the tool returns `isError: true` with the command's
-  message. The server keeps running.
+  message. The server keeps running. That message can contain absolute paths on
+  the machine running the server; check it before you paste it anywhere public.
 
 ## Protocol
 
@@ -244,13 +253,20 @@ and exits.
 - It has no network listener and no authentication, because it has no network
   transport. Anyone who can start it on the machine can read what the CLI shows.
 
+## Verified with Claude Code
+
+Claude Code 2.1.337 started the server over stdio and called all eight tools.
+Their results matched the same commands run through the CLI, and checksums of
+the project files taken before and after showed that nothing was written.
+
 ## What is not verified
 
-- **Only one client was driven:** the official MCP Python SDK 2.3.0, over stdio,
-  on Python 3.13 (client) with the server on Python 3.9. Claude Code, other
-  desktop or editor clients, and other SDKs (TypeScript, Go and so on) were not
-  run against it. The Claude Code commands above follow its documentation but
-  were not executed through Claude Code.
+- **With Claude Code:** a session in which a person approved the project-scope
+  server, a call that runs into the timeout, and very large results.
+- **Other clients:** besides Claude Code, only the official MCP Python SDK 2.3.0
+  was driven, over stdio, on Python 3.13 (client) with the server on Python 3.9.
+  Other desktop or editor clients and other SDKs (TypeScript, Go and so on) were
+  not run against it.
 - Handshake versions older than 2025-11-25 and the 2025-03-26 batch path are
   covered by the unit suite with raw JSON-RPC, not by a real client; the SDK
   negotiates only its latest handshake version.

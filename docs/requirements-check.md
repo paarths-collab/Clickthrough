@@ -40,7 +40,7 @@ one rule. A person decides.
 
 ## Conditions on case cards
 
-Case cards (`templates/case-card.yaml`) have no condition field of their own.
+Case cards (`.clickthrough/templates/case-card.yaml`) have no condition field of their own.
 To let this tool compare cases, give a case an optional `when`, either a
 string or a mapping of dimension values:
 

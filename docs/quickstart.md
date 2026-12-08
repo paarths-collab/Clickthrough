@@ -92,7 +92,7 @@ see [breakpoints](#breakpoints-and-sideways-scrolling)), and `steps`:
 | `error_response` | `method`, `path`, `status` (408, 429, 500, 502, 503 or 504), optional `expect_errors`, `times` | Answer matching requests with that status, without contacting the server, until `clear_faults` |
 | `clear_faults` | none | Remove every `fail_request`, `drop_response`, `delay_request` and `error_response` fault |
 | `denied` | `path`, and `status` (400-599), `redirect_to` or `selector` + `value`; optional `method`, `absent_text`, `body` | Assert the actor is really refused, not merely shown a page without the element. Follow a denied write with the owner checking the data is unchanged |
-| `together` | `steps`: 2 to 5 `click` steps, one per actor; optional `expect_status` | Release several actors' prepared clicks back to back (best-effort ordering, not a guaranteed race) |
+| `together` | `steps`: 2 `click` steps up to one per declared actor (at most 5 actors); optional `expect_status` | Release several actors' prepared clicks back to back (best-effort ordering, not a guaranteed race) |
 | `clock_install` | optional `time` (ISO 8601 with offset) | Install a controllable browser clock before the actor opens a page |
 | `clock_advance` | `by` (ms, or `45s`, `30m`, `2h`, `3d`) | Jump the browser clock forward. Browser clock only: the server's clock is not moved |
 
@@ -718,11 +718,16 @@ check overlap, clipped text or touch-target size. See
 
 ## Read and compare results
 
+Without `--output`, each check writes a new folder
+`.clickthrough/runs/browser-<random hex>`. To compare two runs, name the folders:
+
 ```bash
-python .clickthrough/bin/ct.py check --mode local --output .clickthrough/runs/check-2 \
+python3 .clickthrough/bin/ct.py check --mode local --output .clickthrough/runs/check-1
+# ... change the app ...
+python3 .clickthrough/bin/ct.py check --mode local --output .clickthrough/runs/check-2 \
   --compare .clickthrough/runs/check-1/summary.json
-python .clickthrough/bin/ct.py verify --output .clickthrough/runs/check-2
-python -m playwright show-trace .clickthrough/runs/check-2/F001/trace.zip
+python3 .clickthrough/bin/ct.py verify --output .clickthrough/runs/check-2
+python3 -m playwright show-trace .clickthrough/runs/check-2/F001/trace.zip
 ```
 
 Open `report.html` in the output folder. It includes steps, failures, evidence
@@ -734,7 +739,7 @@ configured counts. Reports also bind the configuration and explicitly declared
 Output folders must be empty, so reruns never erase earlier evidence.
 
 `report.html` links screenshots, recordings and traces, so it is not shareable
-as it is. `python .clickthrough/bin/ct.py export --from-browser-run
+as it is. `python3 .clickthrough/bin/ct.py export --from-browser-run
 .clickthrough/runs/check-2 --out .clickthrough/shared/browser-check.md` writes a
 Markdown version from the folder's `summary.json`: status and mode, the note that
 only configured checks ran, and for each journey its status, error, warnings,
@@ -856,7 +861,7 @@ In an installed project the guard is `.clickthrough/bin/ct-guard.py`. It
 protects `.clickthrough/approvals.yaml`, `.clickthrough/flows.yaml`,
 `.clickthrough/bin`, `clickthrough-tests`, `clickthrough.json` and
 `.github/workflows` by default; `--path` adds more.
-The `protected-paths` job of `templates/ci-github.yml` runs the base revision's
+The `protected-paths` job of the CI template (`.clickthrough/templates/ci-github.yml`) runs the base revision's
 copy on every pull request: see "Protected paths" in
 [pull requests](pull-requests.md).
 
