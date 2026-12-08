@@ -21,38 +21,62 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
-      - name: Install PyYAML
+      - name: Install PyYAML and ruff
         run: pip install -r requirements-dev.txt
-      - name: Shell scripts parse
+      - name: Confirm lint can run
+        # scripts/verify skips lint when ruff is missing; CI must never do that.
+        run: ruff --version
+      - name: Verify (shell syntax, skill frontmatter, unit tests, installer smoke test, lint)
+        run: bash scripts/verify
+
+  # Flags changes to the tests and CI policy that judge this pack. The job
+  # warns and writes a job summary; it does not fail when protected paths
+  # changed, because a pull request that legitimately adds tests will always
+  # change them. A person other than the author must review those changes.
+  #
+  # This is a visibility aid, not a hard enforcement boundary: the workflow
+  # and scripts/ct-guard.py both come from the pull request's own checkout,
+  # so a pull request can edit or delete this job. Real enforcement needs
+  # settings the pull request cannot change (required reviewers on these
+  # paths via CODEOWNERS and branch protection, or a guard run from the base
+  # branch). See "Protect reviewed tests" in docs/quickstart.md.
+  protected-paths:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # the base commit must exist locally for git diff
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Flag changes to protected tests and CI policy
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
-          bash -n install.sh
-          bash -n scripts/new-run.sh
-          bash -n scripts/collect-run.sh
-      - name: Skill files have valid frontmatter
-        run: |
-          python - <<'PY'
-          import glob, re, yaml
-          bad = []
-          for path in sorted(glob.glob("skills/*/SKILL.md")):
-              text = open(path, encoding="utf-8").read()
-              meta = yaml.safe_load(text.split("---\n")[1])
-              folder = path.split("/")[1]
-              if meta.get("name") != folder or not re.fullmatch(r"[a-z0-9-]{1,64}", folder):
-                  bad.append(f"{path}: name must equal the folder name")
-              if not meta.get("description") or len(meta["description"]) > 1024:
-                  bad.append(f"{path}: description missing or over 1024 characters")
-          if bad:
-              raise SystemExit("\n".join(bad))
-          print(f"{len(glob.glob('skills/*/SKILL.md'))} skills ok")
-          PY
-      - name: Script tests
-        run: python -m unittest discover -s tests -v
-      - name: Installer installs every skill and script
-        run: |
-          mkdir -p /tmp/ct-target && cd /tmp/ct-target && git init -q
-          bash "$GITHUB_WORKSPACE/install.sh" both /tmp/ct-target
-          bash "$GITHUB_WORKSPACE/install.sh" both /tmp/ct-target
-          test "$(ls /tmp/ct-target/.claude/skills | wc -l)" -eq "$(ls "$GITHUB_WORKSPACE/skills" | wc -l)"
-          test -x /tmp/ct-target/.clickthrough/bin/ct-double.py
-          test -x /tmp/ct-target/.clickthrough/bin/ct-inventory.py
-          grep -q "clickthrough:start" /tmp/ct-target/CLAUDE.md
+          set +e
+          python scripts/ct-guard.py --base "$BASE_SHA" \
+            --path tests --path .github/workflows --path scripts/ct-guard.py \
+            >"$RUNNER_TEMP/guard.out" 2>"$RUNNER_TEMP/guard.err"
+          status=$?
+          set -e
+          if [ "$status" -eq 0 ]; then
+            echo "Protected paths match the base revision." | tee -a "$GITHUB_STEP_SUMMARY"
+          elif [ "$status" -eq 1 ] && grep -q '^Protected tests or policy changed' "$RUNNER_TEMP/guard.out"; then
+            echo "::warning title=Protected tests or policy changed::Independent review is required for changes under tests/, .github/workflows/ and scripts/ct-guard.py. Do not waive it automatically."
+            {
+              echo "## Protected tests or policy changed"
+              echo
+              echo "**Independent review is required.** A reviewer other than the author must read these changes, including legitimate new tests."
+              echo
+              echo '```'
+              tail -n +2 "$RUNNER_TEMP/guard.out"
+              echo '```'
+            } >>"$GITHUB_STEP_SUMMARY"
+          else
+            # The guard could not run (for example the base commit is missing).
+            # Do not let that read as "nothing changed".
+            echo "::error title=Protected paths not verified::scripts/ct-guard.py failed, so the paths were not checked."
+            cat "$RUNNER_TEMP/guard.out" "$RUNNER_TEMP/guard.err"
+            exit 1
+          fi
