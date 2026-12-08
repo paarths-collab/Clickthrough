@@ -176,6 +176,16 @@ class DefaultSetTests(GuardTestCase):
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn('M\t.clickthrough/bugs.yaml', result.stdout)
 
+    def test_approved_baselines_are_protected(self):
+        # Swapping a baseline image (and recomputing its hashes) makes ct-visual report "same" for anything.
+        self.installed_project()
+        write(self.root, '.clickthrough/baselines/index.yaml', 'steps: {}\n')
+        self.commit()
+        write(self.root, '.clickthrough/baselines/1280x800/F1-1.png', 'not the approved image\n')
+        result = self.guard('--base', 'HEAD')
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn('.clickthrough/baselines/1280x800/F1-1.png', result.stdout)
+
     def test_missing_defaults_are_listed_as_not_present(self):
         self.installed_project()
         result = self.guard('--base', 'HEAD')
@@ -183,6 +193,7 @@ class DefaultSetTests(GuardTestCase):
         self.assertIn('userflow-tests (not present)', result.stdout)
         self.assertIn('.github/workflows (not present)', result.stdout)
         self.assertIn('clickthrough.json (not present)', result.stdout)
+        self.assertIn('.clickthrough/baselines (not present)', result.stdout)
         self.assertIn('  clickthrough-tests\n', result.stdout)
 
     def test_path_adds_to_defaults_and_only_replaces_them(self):

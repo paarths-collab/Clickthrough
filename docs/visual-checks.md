@@ -100,16 +100,12 @@ with a screenshot of the broken page makes every comparison pass, and
 
 So `.clickthrough/baselines/` must be a protected path: changes to it reviewed
 by a person (CODEOWNERS and branch protection) and flagged in CI by ct-guard.
-It is **not** in ct-guard's default path set and not in the CI template's
-`CT_GUARD_PATHS`, so it is unprotected until you add it. Treat a baseline
-approval as exactly as trustworthy as the review of that folder: without it, a
-`same` verdict says only that the page matches whatever image is in the folder.
-
-Add the folder to the protected paths in CI:
-
-```bash
-git show "$BASE_SHA:.clickthrough/bin/ct-guard.py" > "$RUNNER_TEMP/ct-guard.py" && python3 "$RUNNER_TEMP/ct-guard.py" --base "$BASE_SHA" --path .clickthrough/baselines
-```
+It is in ct-guard's default path set, so the CI template's `protected-paths`
+job flags any change to it; an older install whose guard predates this needs
+`--path .clickthrough/baselines` (or a `CT_GUARD_PATHS` line) until it is
+reinstalled. Treat a baseline approval as exactly as trustworthy as the review
+of that folder: without it, a `same` verdict says only that the page matches
+whatever image is in the folder.
 
 The index also makes a hand edit visible without CI:
 

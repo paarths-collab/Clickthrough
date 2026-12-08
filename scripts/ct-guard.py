@@ -11,7 +11,8 @@ directory is. No pathspec magic or globs. In an installed project (a
 revision) these are protected by default:
 .clickthrough/approvals.yaml, .clickthrough/flows.yaml (the flow list: a flow
 deleted there is never run), .clickthrough/bugs.yaml (a bug marked fixed or
-removed there is no longer open), .clickthrough/bin, clickthrough-tests,
+removed there is no longer open), .clickthrough/bin, .clickthrough/baselines
+(the approved screenshots ct-visual.py compares with), clickthrough-tests,
 userflow-tests (legacy), clickthrough.json (the quick-check journeys and their
 assertions) and .github/workflows. A team that adds a flow or a journey is
 flagged for review too: the guard does not guess which changes weaken a check.
@@ -40,7 +41,7 @@ import sys
 
 CHANGED, UNVERIFIED = 1, 2
 DEFAULT_PATHS = ('.clickthrough/approvals.yaml', '.clickthrough/flows.yaml', '.clickthrough/bugs.yaml', '.clickthrough/bin',
-                 'clickthrough-tests', 'userflow-tests', 'clickthrough.json', '.github/workflows')
+                 '.clickthrough/baselines', 'clickthrough-tests', 'userflow-tests', 'clickthrough.json', '.github/workflows')
 LEDGER = '.clickthrough/history.jsonl'
 
 

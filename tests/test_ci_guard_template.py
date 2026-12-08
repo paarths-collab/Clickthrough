@@ -277,17 +277,26 @@ class ExecutionTests(unittest.TestCase):
         self.assertNotIn('match the base revision', summary)
 
     def test_extra_paths_are_protected_and_a_typo_is_not_verified(self):
+        self.write('docs/requirements/home.md', 'approved requirement\n')
+        self.install_guard_and_commit_base()
+        self.write('docs/requirements/home.md', 'rewritten requirement\n')
+        self.commit()
+        self.assertEqual(self.run_job('fail')[0], 0)     # not in the default set
+        code, log, summary = self.run_job('fail', extra_paths='docs/requirements\n')
+        self.assertNotEqual(code, 0, log)
+        self.assertIn('docs/requirements/home.md', summary)
+        code, log, _ = self.run_job('warn', extra_paths='docs/requirement\n')
+        self.assertNotEqual(code, 0, log)
+        self.assertIn('::error title=Protected paths not verified::', log)
+
+    def test_baselines_are_protected_by_default(self):
         self.write('.clickthrough/baselines/F1/home.png', 'approved image\n')
         self.install_guard_and_commit_base()
         self.write('.clickthrough/baselines/F1/home.png', 'swapped image\n')
         self.commit()
-        self.assertEqual(self.run_job('fail')[0], 0)     # not in the default set
-        code, log, summary = self.run_job('fail', extra_paths='.clickthrough/baselines\n')
+        code, log, summary = self.run_job('fail')
         self.assertNotEqual(code, 0, log)
         self.assertIn('.clickthrough/baselines/F1/home.png', summary)
-        code, log, _ = self.run_job('warn', extra_paths='.clickthrough/baseline\n')
-        self.assertNotEqual(code, 0, log)
-        self.assertIn('::error title=Protected paths not verified::', log)
 
     def test_hostile_file_name_cannot_forge_an_annotation_or_leave_the_code_block(self):
         self.install_guard_and_commit_base()

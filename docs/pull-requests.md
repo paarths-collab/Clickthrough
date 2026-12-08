@@ -140,10 +140,11 @@ What it does:
    `.clickthrough/approvals.yaml`, `.clickthrough/flows.yaml` (the flow list:
    a flow deleted there is simply never run), `.clickthrough/bugs.yaml` (a bug
    marked fixed or removed there no longer counts as open), `.clickthrough/bin`,
-   `clickthrough-tests`, `userflow-tests` (legacy name), `clickthrough.json`
+   `.clickthrough/baselines` (the approved screenshots `ct-visual.py` compares
+   with), `clickthrough-tests`, `userflow-tests` (legacy name), `clickthrough.json`
    (the quick-check journeys and their assertions) and `.github/workflows`.
    Changed, added and deleted files are all listed. Add more with `CT_GUARD_PATHS`, one literal
-   path per line (for example `.clickthrough/baselines`).
+   path per line (for example `docs/requirements`).
 4. Checks the history ledger, `.clickthrough/history.jsonl`, as append-only.
    It is the only record of a failure whose run folder was pruned or deleted,
    and the gate uses it to refuse a pass that follows such a failure. New lines
