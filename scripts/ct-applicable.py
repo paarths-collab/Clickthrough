@@ -1,0 +1,613 @@
+#!/usr/bin/env python3
+"""Propose which Clickthrough check categories apply to a repository, and why.
+
+Usage:
+    python3 ct-applicable.py [PROJECT_DIR] [--json]
+
+Reads the repository (and the ct-inventory.py code map), records which signals
+it found with file and line, and maps them to check categories with the rule
+table in RULES. Each category is "applies", "does not apply" or "cannot tell".
+"Does not apply" needs a positive reason (for example: no UI files of any kind
+at all). A signal that is merely absent gives "cannot tell", which counts as
+applies until a person decides.
+
+Writes one file, .clickthrough/applicability.yaml: a proposal for a person to
+review. It never edits coverage.yaml or flows.yaml and never approves anything.
+After review, a person copies the entries they accept into coverage.yaml and
+runs ct-approve.py plan. See docs/applicability.md.
+
+Deterministic, no network, no model calls. Pattern-based: it cannot tell what
+the product is for, and it misses what it has no pattern for.
+
+Exit 0: proposal written. 1: invalid input. 3: the existing coverage.yaml marks
+a category not applicable that the signals say applies.
+"""
+import argparse
+import importlib.util
+import json
+import os
+import re
+import sys
+
+try:
+    import yaml
+except ImportError:  # pragma: no cover
+    sys.exit("PyYAML is required: python3 -m pip install pyyaml")
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+_spec = importlib.util.spec_from_file_location("ct_inventory", os.path.join(HERE, "ct-inventory.py"))
+inventory = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(inventory)
+
+# Vendored, dependency and generated folders, on top of ct-inventory's list.
+SKIP_DIRS = set(inventory.SKIP_DIRS) | {"site-packages", "bower_components", "jspm_packages", "_build",
+                                        "generated", "__generated__", "third_party", "third-party"}
+WEB_UI_EXT = {".html", ".htm", ".jsx", ".tsx", ".vue", ".svelte", ".astro", ".erb", ".hbs", ".handlebars",
+              ".jinja", ".jinja2", ".j2", ".ejs", ".twig", ".liquid", ".cshtml", ".razor", ".mustache", ".njk"}
+NATIVE_UI_EXT = {".swift", ".dart", ".xib", ".storyboard"}
+STYLE_EXT = {".css", ".scss", ".sass", ".less"}
+SCRIPT_EXT = {".py", ".js", ".mjs", ".cjs", ".ts", ".jsx", ".tsx", ".go", ".rb", ".rs", ".java", ".kt", ".kts",
+              ".scala", ".cs", ".php", ".ex", ".exs", ".swift", ".dart", ".c", ".cc", ".cpp", ".h", ".hpp",
+              ".sql", ".sh", ".prisma"}
+MANIFESTS = {"package.json", "pyproject.toml", "setup.cfg", "Pipfile", "Gemfile", "go.mod", "Cargo.toml",
+             "composer.json"}
+LOCALE_DIR = re.compile(r"(^|/)(locales?|i18n|translations|lang)/")
+MAX_BYTES = inventory.MAX_BYTES
+MAX_EVIDENCE = 8
+
+# Dependency names (lower case, "_" read as "-") that raise a signal, from
+# manifests and import lines. A name ending in "/" matches a package scope.
+DEPS = {
+    "web_ui": {"react", "react-dom", "vue", "svelte", "@angular/core", "next", "nuxt", "solid-js", "preact",
+               "astro", "@remix-run/react", "gatsby", "ember-source", "alpinejs", "htmx.org", "jquery",
+               "streamlit", "gradio", "dash"},
+    "http_api": {"express", "fastify", "koa", "hono", "@nestjs/core", "flask", "django", "fastapi", "starlette",
+                 "aiohttp", "rails", "sinatra", "gin", "echo", "fiber", "actix-web", "axum", "laravel/framework"},
+    "auth": {"passport", "next-auth", "@auth/core", "flask-login", "flask-security", "django-allauth", "authlib",
+             "python-jose", "pyjwt", "jwt", "jsonwebtoken", "jose", "bcrypt", "bcryptjs", "argon2", "argon2-cffi",
+             "passlib", "devise", "omniauth", "@clerk/", "auth0", "@auth0/", "lucia", "better-auth", "fastapi-users",
+             "golang-jwt"},
+    "roles": {"@casl/ability", "casbin", "pycasbin", "django-guardian", "pundit", "cancancan", "rolify",
+              "accesscontrol", "oso"},
+    "persistence": {"sqlalchemy", "alembic", "prisma", "@prisma/client", "typeorm", "sequelize", "mongoose",
+                    "mongodb", "pymongo", "motor", "knex", "drizzle-orm", "pg", "mysql", "mysql2", "psycopg2",
+                    "psycopg2-binary", "psycopg", "asyncpg", "better-sqlite3", "redis", "ioredis", "peewee",
+                    "tortoise-orm", "sqlmodel", "activerecord", "gorm", "sqlx", "diesel", "@supabase/supabase-js"},
+    "outbound": {"requests", "httpx", "urllib3", "axios", "node-fetch", "got", "ky", "undici", "superagent",
+                 "faraday", "httparty", "reqwest", "boto3", "aws-sdk", "@aws-sdk/", "@google-cloud/", "slack-sdk",
+                 "@slack/"},
+    "payments": {"stripe", "@stripe/", "stripe-go", "braintree", "paypalrestsdk", "@paypal/", "adyen",
+                 "@adyen/", "@paddle/", "razorpay", "mollie", "square"},
+    "messaging": {"twilio", "sendgrid", "@sendgrid/", "mailgun", "mailgun.js", "postmark", "resend", "nodemailer",
+                  "web-push", "onesignal", "vonage", "@vonage/", "plivo", "firebase-admin"},
+    "jobs": {"celery", "rq", "dramatiq", "huey", "apscheduler", "schedule", "bull", "bullmq", "agenda", "node-cron",
+             "cron", "bree", "sidekiq", "resque", "good-job", "delayed-job", "whenever", "temporalio",
+             "@temporalio/", "inngest", "@trigger.dev/"},
+    "llm": {"openai", "anthropic", "@anthropic-ai/", "langchain", "@langchain/", "llama-index", "ai", "@ai-sdk/",
+            "google-generativeai", "google-genai", "@google/generative-ai", "cohere", "cohere-ai", "mistralai",
+            "@mistralai/", "ollama", "groq", "groq-sdk", "litellm", "transformers", "@modelcontextprotocol/",
+            "mcp", "fastmcp", "claude-agent-sdk", "crewai", "autogen", "pydantic-ai", "instructor"},
+    "flags": {"launchdarkly-server-sdk", "launchdarkly-node-server-sdk", "@launchdarkly/",
+              "launchdarkly-js-client-sdk", "unleash-client", "flagsmith", "growthbook", "@growthbook/",
+              "configcat", "@splitsoftware/", "flipper", "django-waffle", "@openfeature/", "openfeature-sdk"},
+    "i18n": {"i18next", "react-i18next", "next-intl", "react-intl", "vue-i18n", "@angular/localize", "flask-babel",
+             "babel", "rails-i18n", "@lingui/", "node-polyglot", "@formatjs/", "django-modeltranslation"},
+    "upload": {"multer", "formidable", "busboy", "express-fileupload", "python-multipart", "django-storages",
+               "carrierwave", "shrine", "uploadthing", "@uppy/", "react-dropzone", "filepond"},
+    "cli": {"click", "typer", "commander", "yargs", "cobra", "clap", "thor", "oclif", "@oclif/"},
+}
+
+# Code patterns, one line at a time, in script and template files (not test code).
+CODE_PATTERNS = {
+    "auth": re.compile(r"\b(login_required|LoginManager|getServerSession|useSession|current_user|currentUser|"
+                       r"check_password|verify_password|OAuth2PasswordBearer|has_secure_password|"
+                       r"authenticate_user|requireAuth|require_auth)\b"),
+    "roles": re.compile(r"\b(is_admin|isAdmin|is_staff|has_role|hasRole|has_permission|hasPermission|"
+                        r"permission_required|roles_required|require_role|requireRole|tenant_id|tenantId|org_id|"
+                        r"orgId|organization_id|organizationId|workspace_id|workspaceId|ROLE_[A-Z]+)\b|"
+                        r"\b(?:user|current_user|currentUser|member|account)\.role\b|\brole\s*(?:==|===|!=|!==)"),
+    "persistence": re.compile(r"(\bCREATE TABLE\b|\bINSERT INTO\b|\bmodels\.Model\b|\bdb\.Column\(|@Entity\b|"
+                              r"\.objects\.(?:create|filter|get)\(|\bsqlite3\.connect\()"),
+    "payments": re.compile(r"(\bstripe\.\w|\bStripe\(|\bpaypal\.\w|\bbraintree\.\w|\bPaymentIntent\b|"
+                           r"\bcheckout\.sessions\b)"),
+    "expiry": re.compile(r"\b(expires_at|expiresAt|expires_in|expiresIn|expiry|expiration|valid_until|validUntil|"
+                         r"ttl|TTL|max_age|maxAge|token_lifetime|[A-Z_]*EXPIRE[A-Z_]*|trial_ends?_at|trialEndsAt)\b"),
+    "upload": re.compile(r"(multipart/form-data|type=[\"']file[\"']|\brequest\.files\b|\bUploadFile\b|"
+                         r"\bFileField\b|\bImageField\b|\bupload\.(?:single|array|fields)\(|has_(?:one|many)_attached)"),
+    "llm": re.compile(r"(\binput_schema\b|\btool_choice\b|\bmessages\.create\(|\bchat\.completions\.create\(|"
+                      r"\bgenerateText\(|\bstreamText\(|\bChatOpenAI\b|\bChatAnthropic\b|api\.openai\.com|"
+                      r"api\.anthropic\.com)"),
+    "flags": re.compile(r"\b(feature_flags?|featureFlags?|isFeatureEnabled|is_feature_enabled|FEATURE_[A-Z0-9_]+)\b"),
+    "i18n": re.compile(r"(\buseTranslation\(|\bFormattedMessage\b|\bI18n\.t\(|\bgettext\(|\bngettext\(|"
+                       r"\{%\s*trans\b|\b_\(\s*['\"]|\bt\(\s*['\"][\w-]+\.[\w.-]+['\"]\s*\))"),
+    "cli": re.compile(r"(\bargparse\.ArgumentParser\(|\btyper\.Typer\(|\bclick\.(?:command|group)\b)"),
+}
+STYLE_PATTERN = re.compile(r"@media\b[^{]*\b(max-width|min-width|orientation|hover|pointer)")
+VIEWPORT = re.compile(r"<meta[^>]+name=[\"']viewport[\"']", re.I)
+CONFIG_ENV = re.compile(r"(ENABLE|DISABLE|MODE|FLAG|FEATURE|PROVIDER|BACKEND|DRIVER|REGION|LOCALE|PLAN|TIER)")
+# ct-inventory item kinds that are evidence for a signal.
+INVENTORY_KINDS = {"page": "web_ui", "route": "http_api", "webhook": "http_api", "cli": "cli", "mcp_tool": "llm",
+                   "job": "jobs", "outbound": "outbound", "email": "messaging", "data_write": "persistence"}
+
+SIGNALS = {
+    "web_ui": "Web UI: pages, routes, templates or a frontend framework",
+    "native_ui": "Native app UI sources (Swift, Dart, Android layouts)",
+    "responsive": "Responsive layout: @media rules, viewport meta, Tailwind",
+    "http_api": "HTTP endpoints, webhooks or a server framework",
+    "cli": "Command-line entry points",
+    "auth": "Sign-in or authentication code",
+    "roles": "More than one role or tenant: role, permission or tenant identifiers, or several personas",
+    "persistence": "Stored data: ORM, database driver, SQL, migrations",
+    "outbound": "Outbound calls to other systems (HTTP clients, cloud SDKs)",
+    "payments": "Payment provider",
+    "messaging": "Email, SMS or push sending",
+    "jobs": "Background jobs, queues, schedules",
+    "expiry": "Expiry, TTL or token lifetimes",
+    "upload": "File upload",
+    "llm": "LLM or agent use: model SDK, tool definitions, MCP",
+    "flags": "Feature flags or configuration dimensions",
+    "i18n": "Translations or locale files",
+}
+
+NO_UI = "no_ui"
+STATIC_ONLY = "static_only"
+
+# The rule table. A category applies when any `applies_if` signal was found.
+# Otherwise it does not apply only when one of its `not_if` facts holds (a
+# positive reason); else the detector cannot tell. Keep it small and explicit.
+RULES = [
+    {"id": "browser_journeys", "label": "Browser journeys", "coverage": None,
+     "applies_if": ["web_ui"], "not_if": [NO_UI],
+     "tool": "ct.py init/check/verify (configured browser journeys)", "doc": "docs/quickstart.md",
+     "needs": ["browser", "running stack"]},
+    {"id": "accessibility", "label": "Accessibility", "coverage": "accessibility",
+     "applies_if": ["web_ui", "native_ui"], "not_if": [NO_UI],
+     "tool": "accessibility steps in browser checks", "doc": "docs/quickstart.md#bad-day-checks-faults-and-accessibility",
+     "needs": ["browser", "running stack"]},
+    {"id": "devices", "label": "Phone size, zoom, touch", "coverage": "devices",
+     "applies_if": ["responsive", "native_ui"], "not_if": [NO_UI],
+     "tool": "browser journeys at phone viewport and zoom", "doc": "skills/ct-patterns/SKILL.md",
+     "needs": ["browser", "running stack"]},
+    {"id": "api_calls", "label": "API endpoint flows", "coverage": None,
+     "applies_if": ["http_api"], "not_if": [STATIC_ONLY],
+     "tool": "ct-catalog endpoint flows run with ct.py run", "doc": "skills/ct-catalog/SKILL.md",
+     "needs": ["running stack"]},
+    {"id": "cli_commands", "label": "CLI command flows", "coverage": None,
+     "applies_if": ["cli"], "not_if": [STATIC_ONLY],
+     "tool": "ct-catalog command flows run with ct.py run", "doc": "skills/ct-catalog/SKILL.md",
+     "needs": ["local process"]},
+    {"id": "network_faults", "label": "Bad-day network faults and recovery", "coverage": "recovery",
+     "applies_if": ["persistence", "http_api"], "not_if": [STATIC_ONLY],
+     "tool": "fault steps (drop_response, fail_request, offline); ct-double.py failure scenarios",
+     "doc": "docs/quickstart.md#bad-day-checks-faults-and-accessibility",
+     "needs": ["browser", "running stack", "writable test data"]},
+    {"id": "concurrency", "label": "Concurrent edits and repeated submits", "coverage": "concurrency",
+     "applies_if": ["persistence"], "not_if": [STATIC_ONLY],
+     "tool": "together steps in browser checks", "doc": "docs/multi-user.md#together-conflicting-edits",
+     "needs": ["browser", "running stack", "writable test data"]},
+    {"id": "background", "label": "Background jobs and schedules", "coverage": "background",
+     "applies_if": ["jobs"], "not_if": [STATIC_ONLY],
+     "tool": "ct-catalog job flows", "doc": "skills/ct-catalog/SKILL.md",
+     "needs": ["running stack with workers", "writable test data"]},
+    {"id": "upgrades", "label": "Existing data after an upgrade", "coverage": "upgrades",
+     "applies_if": ["persistence"], "not_if": [STATIC_ONLY],
+     "tool": "flows seeded with previous-version data (no dedicated tool)", "doc": "skills/ct-patterns/SKILL.md",
+     "needs": ["running stack", "previous-version data"]},
+    {"id": "performance", "label": "Performance limits", "coverage": "performance",
+     "applies_if": ["http_api", "persistence"], "not_if": [],
+     "tool": "none yet: record agreed limits, then measure", "doc": "templates/coverage.yaml",
+     "needs": ["running stack", "representative data volume"]},
+    {"id": "external_services", "label": "External services", "coverage": "external_services",
+     "applies_if": ["outbound", "payments", "messaging"], "not_if": [STATIC_ONLY],
+     "tool": "ct-double.py (contract), provider sandbox (pass)", "doc": "docs/service-doubles.md",
+     "needs": ["running stack", "provider sandbox for a pass"]},
+    {"id": "multi_user", "label": "Multi-user, permissions, tenants", "coverage": None,
+     "applies_if": ["auth", "roles"], "not_if": [STATIC_ONLY],
+     "tool": "actors and denied steps in browser checks", "doc": "docs/multi-user.md",
+     "needs": ["browser", "running stack", "two or more test accounts"]},
+    {"id": "time_clock", "label": "Time and expiry (browser clock)", "coverage": None,
+     "applies_if": ["expiry", "jobs"], "not_if": [STATIC_ONLY],
+     "tool": "clock_install / clock_advance steps", "doc": "docs/multi-user.md#time-clock_install-and-clock_advance",
+     "needs": ["browser", "running stack"]},
+    {"id": "outcome_probes", "label": "Outcome probes (what was saved or sent)", "coverage": None,
+     "applies_if": ["persistence", "messaging", "upload"], "not_if": [STATIC_ONLY],
+     "tool": "probes in flows.yaml run by ct.py run", "doc": "docs/outcome-checks.md",
+     "needs": ["running stack", "writable test data"]},
+    {"id": "ai_agent", "label": "AI-agent trace checks", "coverage": None,
+     "applies_if": ["llm"], "not_if": [STATIC_ONLY],
+     "tool": "ct-trace.py", "doc": "docs/ai-checks.md",
+     "needs": ["recorded agent traces"]},
+    {"id": "pairwise_config", "label": "Configuration combinations (pairwise)", "coverage": None,
+     "applies_if": ["flags"], "not_if": [STATIC_ONLY],
+     "tool": "ct-pairs.py", "doc": "docs/pairwise.md",
+     "needs": ["one run per combination"]},
+    {"id": "security", "label": "Security flows", "coverage": None,
+     "applies_if": ["http_api", "auth", "roles", "upload", "llm"], "not_if": [STATIC_ONLY],
+     "tool": "ct-security skill", "doc": "skills/ct-security/SKILL.md",
+     "needs": ["running stack", "two or more test accounts"]},
+    {"id": "localization", "label": "Localization", "coverage": None,
+     "applies_if": ["i18n"], "not_if": [],
+     "tool": "browser journeys per locale", "doc": "docs/quickstart.md",
+     "needs": ["browser", "running stack"]},
+]
+COVERAGE_IDS = {"accessibility": "Q01", "devices": "Q02", "recovery": "Q03", "concurrency": "Q04",
+                "background": "Q05", "upgrades": "Q06", "performance": "Q07", "external_services": "Q08"}
+EXPECTED = {  # the same starting text as templates/coverage.yaml
+    "accessibility": "P0 journeys complete with keyboard and accessible names; focus and errors announced",
+    "devices": "Named supported browsers, phone viewport, zoom and touch complete the journeys",
+    "recovery": "Disconnect, timeout after write and refresh do not lose or duplicate work",
+    "concurrency": "Concurrent edits, repeated submits and permission revocation preserve invariants",
+    "background": "Duplicate/out-of-order delivery, poison records, restart and retry exhaustion are handled",
+    "upgrades": "Previous-version data, links and sessions survive the upgrade",
+    "performance": "Record agreed latency/queue limits and representative data volumes before testing",
+    "external_services": "Separate double contract checks from provider sandbox verification",
+}
+CANNOT_TELL_NOTE = ("cannot tell = no signal was found, but the detector may have missed it. It counts as applies "
+                    "until a person decides; marking it not applicable is that person's call.")
+
+
+def skipped(rel):
+    parts = rel.replace(os.sep, "/").split("/")[:-1]
+    return any(p in SKIP_DIRS or (p.startswith(".") and p != ".github") for p in parts)
+
+
+def norm(name):
+    return name.strip().lower().replace("_", "-")
+
+
+def dep_signals(name):
+    name = norm(name)
+    hits = []
+    for signal, names in DEPS.items():
+        for dep in names:
+            if name == dep or (dep.endswith("/") and name.startswith(dep)) or \
+                    ("/" in name and not name.startswith("@") and name.rsplit("/", 1)[-1] == dep):
+                hits.append(signal)
+                break
+    return hits
+
+
+PY_IMPORT = re.compile(r"^\s*(?:from|import)\s+([A-Za-z_][\w]*)")
+JS_IMPORT = re.compile(r"(?:require\(\s*|\bfrom\s+|^\s*import\s+)['\"](@[\w.-]+/[\w.-]+|[\w.-]+)")
+RB_IMPORT = re.compile(r"^\s*(?:require|gem)\s+['\"]([\w./-]+)['\"]")
+MANIFEST_LINE = [re.compile(r"^\s*\"(@?[\w./-]+)\"\s*:\s*\""),                    # package.json / composer.json
+                 re.compile(r"^\s*[\"']?([A-Za-z0-9][\w.-]*)\s*(?:[<>=!~;\[\s]|$)"),  # requirements, Pipfile, TOML keys
+                 re.compile(r"[\"']([A-Za-z0-9][\w.-]*)\s*(?:[<>=!~\[;][^\"']*)?[\"']"),  # pyproject lists
+                 re.compile(r"^\s*(?:require\s+)?([\w.-]+\.[\w]+/[\w./-]+)\s+v"),      # go.mod
+                 re.compile(r"^\s*gem\s+['\"]([\w-]+)['\"]")]
+
+
+def json_dependencies(path):
+    """Dependency names declared in package.json or composer.json (not scripts or other keys)."""
+    try:
+        with open(path, encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        return set()
+    if not isinstance(data, dict):
+        return set()
+    names = set()
+    for key in ("dependencies", "devDependencies", "peerDependencies", "optionalDependencies", "require"):
+        if isinstance(data.get(key), dict):
+            names.update(data[key])
+    return names
+
+
+def manifest_names(name, line, declared=()):
+    if name in ("package.json", "composer.json"):
+        m = MANIFEST_LINE[0].match(line)
+        return [m.group(1)] if m and m.group(1) in declared else []
+    if name == "go.mod":
+        m = MANIFEST_LINE[3].match(line)
+        return [m.group(1)] if m else []
+    if name == "Gemfile":
+        m = MANIFEST_LINE[4].match(line)
+        return [m.group(1)] if m else []
+    if line.lstrip().startswith(("#", "-", "[")):
+        return []
+    names = [m.group(1) for m in MANIFEST_LINE[2].finditer(line)]
+    m = MANIFEST_LINE[1].match(line)
+    return names + ([m.group(1)] if m else [])
+
+
+def import_names(ext, line):
+    if ext == ".py":
+        m = PY_IMPORT.match(line)
+        return [m.group(1)] if m else []
+    if ext in (".js", ".mjs", ".cjs", ".ts", ".jsx", ".tsx", ".vue", ".svelte", ".astro"):
+        return [m.group(1) for m in JS_IMPORT.finditer(line)]
+    if ext == ".rb":
+        m = RB_IMPORT.match(line)
+        return [m.group(1)] if m else []
+    return []
+
+
+def gather(root):
+    """Walk the repository once. Returns (signals, facts, counts)."""
+    signals = {s: [] for s in SIGNALS}
+    seen = set()
+
+    def add(signal, path, line, match):
+        key = (signal, path, line)
+        if key not in seen:
+            seen.add(key)
+            signals[signal].append({"path": path, "line": line, "match": match.strip()[:80]})
+
+    counts = {"files": 0, "web_ui": 0, "native_ui": 0, "script": 0, "style": 0}
+    for dirpath, dirnames, filenames in os.walk(root):
+        rel_dir = os.path.relpath(dirpath, root)
+        dirnames[:] = sorted(d for d in dirnames if not skipped(os.path.normpath(os.path.join(rel_dir, d, "x"))))
+        for name in sorted(filenames):
+            path = os.path.join(dirpath, name)
+            rel = os.path.relpath(path, root).replace(os.sep, "/")
+            ext = os.path.splitext(name)[1].lower()
+            if inventory.is_test_path(rel) or name.endswith((".min.js", ".min.css")):
+                continue
+            manifest = name in MANIFESTS or re.match(r"requirements[\w.-]*\.txt$", name)
+            locale_file = LOCALE_DIR.search(rel) and ext in (".json", ".po", ".yml", ".yaml", ".properties", ".ftl")
+            if name == "AndroidManifest.xml" or (ext == ".xml" and "/res/layout" in "/" + rel):
+                counts["native_ui"] += 1
+                add("native_ui", rel, 1, "Android UI file")
+                continue
+            if ext == ".po" or locale_file:
+                add("i18n", rel, 1, "translation file")
+                continue
+            if re.match(r"tailwind\.config\.(js|cjs|mjs|ts)$", name):
+                add("responsive", rel, 1, "Tailwind config (mobile-first breakpoints)")
+            if not (manifest or ext in WEB_UI_EXT or ext in STYLE_EXT or ext in SCRIPT_EXT or ext in NATIVE_UI_EXT):
+                continue
+            counts["files"] += 1
+            if ext in WEB_UI_EXT:
+                counts["web_ui"] += 1
+                add("web_ui", rel, 1, "UI file (%s)" % ext)
+            if ext in NATIVE_UI_EXT:
+                counts["native_ui"] += 1
+                add("native_ui", rel, 1, "native UI source (%s)" % ext)
+            if ext in SCRIPT_EXT:
+                counts["script"] += 1
+            if ext in STYLE_EXT:
+                counts["style"] += 1
+            if ext == ".sql" or ext == ".prisma" or re.search(r"(^|/)(migrations|migrate|alembic)/", rel):
+                if ext in SCRIPT_EXT:
+                    add("persistence", rel, 1, "schema or migration file")
+            try:
+                if os.path.getsize(path) > MAX_BYTES:
+                    continue
+                with open(path, encoding="utf-8", errors="replace") as handle:
+                    lines = handle.readlines()
+            except OSError:
+                continue
+            declared = json_dependencies(path) if name in ("package.json", "composer.json") else ()
+            for number, line in enumerate(lines, 1):
+                if len(line) > 600:
+                    continue
+                if ext in STYLE_EXT or ext in (".html", ".htm", ".vue", ".svelte", ".astro"):
+                    m = STYLE_PATTERN.search(line)
+                    if m:
+                        add("responsive", rel, number, m.group(0))
+                    m = VIEWPORT.search(line)
+                    if m:
+                        add("responsive", rel, number, m.group(0))
+                if ext in STYLE_EXT:
+                    continue
+                if manifest:
+                    names = manifest_names(name, line, declared)
+                    if name == "package.json" and re.match(r'^\s*"bin"\s*:', line):
+                        add("cli", rel, number, line)
+                    if re.match(r"^\s*\[(project\.scripts|tool\.poetry\.scripts)\]|^\s*console_scripts\b", line):
+                        add("cli", rel, number, line)
+                else:
+                    names = import_names(ext, line)
+                for dep in names:
+                    for signal in dep_signals(dep):
+                        add(signal, rel, number, line)
+                if manifest:
+                    continue
+                for signal, pattern in CODE_PATTERNS.items():
+                    m = pattern.search(line)
+                    if m:
+                        add(signal, rel, number, m.group(0))
+
+    diagnostics = []
+    for item in sorted(inventory.scan(root, diagnostics), key=lambda i: i["where"]):
+        path, _, line = item["where"].rpartition(":")
+        if item.get("test") or skipped(path):
+            continue
+        signal = INVENTORY_KINDS.get(item["kind"])
+        if signal:
+            add(signal, path, int(line or 1), "%s: %s" % (item["kind"], item["what"]))
+        elif item["kind"] == "env" and CONFIG_ENV.search(item["what"]):
+            add("flags", path, int(line or 1), "config variable " + item["what"])
+    return signals, counts
+
+
+def read_yaml(path, label):
+    if not os.path.exists(path):
+        return None
+    try:
+        with open(path, encoding="utf-8") as handle:
+            data = yaml.safe_load(handle)
+    except (OSError, yaml.YAMLError) as exc:
+        raise ValueError("%s cannot be read: %s" % (label, exc))
+    if data is None:
+        return {}
+    if not isinstance(data, dict):
+        raise ValueError("%s must be a mapping" % label)
+    return data
+
+
+def personas_evidence(root, signals):
+    path = os.path.join(root, ".clickthrough", "flows.yaml")
+    data = read_yaml(path, ".clickthrough/flows.yaml")
+    if not data:
+        return
+    personas = data.get("personas") or []
+    if not isinstance(personas, list):
+        raise ValueError(".clickthrough/flows.yaml: personas must be a list")
+    named = [p for p in personas if isinstance(p, dict)]
+    if len(named) > 1:
+        with open(path, encoding="utf-8") as handle:
+            number = next((n for n, line in enumerate(handle, 1) if line.startswith("personas:")), 1)
+        ids = ", ".join(str(p.get("id") or p.get("name")) for p in named)
+        signals["roles"].append({"path": ".clickthrough/flows.yaml", "line": number,
+                                 "match": "%d personas in the registry: %s" % (len(named), ids)})
+
+
+def facts_from(counts, signals):
+    ui = counts["web_ui"] or counts["native_ui"] or signals["web_ui"] or signals["native_ui"]
+    no_ui = bool(counts["files"]) and not ui
+    static_only = bool(counts["web_ui"]) and not counts["script"]
+    return {
+        NO_UI: {"holds": no_ui,
+                "reason": "no UI files of any kind (HTML, JSX/TSX, Vue, Svelte, Astro, server templates, native "
+                          "app sources), no pages in the code map and no frontend framework dependency, in %d "
+                          "scanned source files" % counts["files"]},
+        STATIC_ONLY: {"holds": static_only,
+                      "reason": "only static UI files (%d) and styles: no server or script code at all, so nothing "
+                                "stores data, calls out, runs jobs or checks access" % counts["web_ui"]},
+    }
+
+
+def decide(signals, facts):
+    rows = []
+    for rule in RULES:
+        found = [s for s in rule["applies_if"] if signals[s]]
+        holding = [f for f in rule["not_if"] if facts[f]["holds"]]
+        if found:
+            decision = "applies"
+            because = "signals found: " + ", ".join(found)
+        elif holding:
+            decision = "does_not_apply"
+            because = facts[holding[0]]["reason"]
+        else:
+            decision = "cannot_tell"
+            because = "no signal found for: %s; that is not proof of absence" % ", ".join(rule["applies_if"])
+        evidence = [dict(e, signal=s) for s in found for e in signals[s][:MAX_EVIDENCE]]
+        rows.append({"id": rule["id"], "label": rule["label"], "decision": decision, "because": because,
+                     "coverage_category": rule["coverage"], "signals": found, "evidence": evidence,
+                     "tool": rule["tool"], "doc": rule["doc"], "needs": rule["needs"]})
+    return rows
+
+
+def coverage_proposal(rows):
+    out = []
+    for row in rows:
+        if not row["coverage_category"]:
+            continue
+        entry = {"id": COVERAGE_IDS[row["coverage_category"]], "category": row["coverage_category"],
+                 "status": "not_applicable" if row["decision"] == "does_not_apply" else "untested",
+                 "flows": [], "expected": EXPECTED[row["coverage_category"]], "proposed": row["decision"]}
+        if row["decision"] == "does_not_apply":
+            entry["reason"] = "ct-applicable: " + row["because"]
+        else:
+            entry["why"] = row["because"]
+        entry["evidence"] = ["%s:%s %s" % (e["path"], e["line"], e["match"]) for e in row["evidence"][:MAX_EVIDENCE]]
+        out.append(entry)
+    return out
+
+
+def compare(root, rows):
+    data = read_yaml(os.path.join(root, ".clickthrough", "coverage.yaml"), ".clickthrough/coverage.yaml")
+    if data is None:
+        return None
+    checks = data.get("checks", [])
+    if not isinstance(checks, list) or any(not isinstance(c, dict) for c in checks):
+        raise ValueError(".clickthrough/coverage.yaml: checks must be a list of mappings")
+    by_category = {r["coverage_category"]: r for r in rows if r["coverage_category"]}
+    contradictions, notes = [], []
+    for check in checks:
+        row = by_category.get(check.get("category"))
+        if not row:
+            continue
+        cid, status = check.get("id"), check.get("status")
+        if status == "not_applicable" and row["decision"] == "applies":
+            contradictions.append({"check": cid, "category": check.get("category"), "reason": check.get("reason"),
+                                   "signals": row["signals"],
+                                   "evidence": ["%s:%s %s" % (e["path"], e["line"], e["match"])
+                                                for e in row["evidence"][:MAX_EVIDENCE]]})
+        elif status == "not_applicable" and row["decision"] == "cannot_tell":
+            notes.append("%s (%s) is marked not applicable; the detector found no signal either way, so this rests "
+                         "on the person's decision" % (cid, check.get("category")))
+        elif status != "not_applicable" and row["decision"] == "does_not_apply":
+            notes.append("%s (%s) is %s, but the detector found a reason it does not apply: %s"
+                         % (cid, check.get("category"), status, row["because"]))
+    present = {c.get("category") for c in checks}
+    for category in sorted(set(by_category) - present):
+        notes.append("coverage.yaml has no check for category %s (detector: %s)"
+                     % (category, by_category[category]["decision"]))
+    return {"contradictions": contradictions, "notes": notes}
+
+
+def table(rows):
+    marks = {"applies": "applies", "does_not_apply": "does not apply", "cannot_tell": "cannot tell -> applies"}
+    out = ["| Category | Decision | Why | Covered by | Needs |", "|---|---|---|---|---|"]
+    for r in rows:
+        why = r["because"]
+        if r["evidence"]:
+            e = r["evidence"][0]
+            why += " (e.g. %s:%s)" % (e["path"], e["line"])
+        out.append("| %s | %s | %s | %s (%s) | %s |" % (r["label"], marks[r["decision"]], why.replace("|", "/"),
+                                                     r["tool"], r["doc"], ", ".join(r["needs"])))
+    return "\n".join(out)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument("project", nargs="?", default=".")
+    parser.add_argument("--json", action="store_true", help="print JSON instead of a table")
+    args = parser.parse_args(argv)
+    root = os.path.abspath(args.project)
+    if not os.path.isdir(root):
+        print("Not a folder: %s" % root, file=sys.stderr)
+        return 1
+    try:
+        signals, counts = gather(root)
+        personas_evidence(root, signals)
+        facts = facts_from(counts, signals)
+        rows = decide(signals, facts)
+        comparison = compare(root, rows)
+    except ValueError as exc:
+        print("invalid input: %s" % exc, file=sys.stderr)
+        return 1
+    proposal = {
+        "version": 1,
+        "generated_by": "ct-applicable.py",
+        "status": "proposal: not reviewed, not approved",
+        "note": CANNOT_TELL_NOTE,
+        "how_to_accept": "A person reviews each entry, copies the ones they accept into .clickthrough/coverage.yaml "
+                         "(keeping or rewriting expected outcomes), then runs ct-approve.py plan --by \"<who>\".",
+        "coverage_proposal": coverage_proposal(rows),
+        "capabilities": [{k: r[k] for k in ("id", "decision", "because", "tool", "doc", "needs")}
+                         for r in rows],
+        "disagreements_with_coverage": comparison,
+    }
+    out_dir = os.path.join(root, ".clickthrough")
+    os.makedirs(out_dir, exist_ok=True)
+    out_path = os.path.join(out_dir, "applicability.yaml")
+    with open(out_path, "w", encoding="utf-8") as handle:
+        handle.write("# Proposal from ct-applicable.py. Review it; it approves nothing. See docs/applicability.md.\n")
+        yaml.safe_dump(proposal, handle, sort_keys=False, width=120, allow_unicode=True)
+    contradicted = bool(comparison and comparison["contradictions"])
+    if args.json:
+        print(json.dumps({"version": 1, "scanned": counts,
+                          "facts": facts,
+                          "signals": {s: {"found": bool(v), "count": len(v), "evidence": v[:MAX_EVIDENCE]}
+                                      for s, v in signals.items()},
+                          "categories": rows, "coverage": comparison, "note": CANNOT_TELL_NOTE,
+                          "proposal": ".clickthrough/applicability.yaml"}, indent=2))
+    else:
+        print(table(rows))
+        print("\n" + CANNOT_TELL_NOTE)
+        if comparison:
+            for c in comparison["contradictions"]:
+                print("\nCONTRADICTION: %s (%s) is marked not applicable (%s), but signals say it applies: %s"
+                      % (c["check"], c["category"], c["reason"], "; ".join(c["evidence"][:3])))
+            for note in comparison["notes"]:
+                print("note: " + note)
+        print("\nWrote .clickthrough/applicability.yaml (a proposal; nothing was approved or edited).")
+    return 3 if contradicted else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

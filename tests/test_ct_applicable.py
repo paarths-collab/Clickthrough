@@ -1,0 +1,347 @@
+"""Tests for scripts/ct-applicable.py: which check categories apply, and why."""
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+
+import yaml
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SCRIPT = os.path.join(ROOT, "scripts", "ct-applicable.py")
+
+STATIC_SITE = {
+    "index.html": '<!doctype html>\n<html>\n<head>\n<meta name="viewport" content="width=device-width">\n'
+                  '<link rel="stylesheet" href="css/site.css">\n</head>\n<body><h1>Acme</h1></body>\n</html>\n',
+    "about.html": "<!doctype html>\n<html><body><p>About us</p></body></html>\n",
+    "css/site.css": "body { margin: 0 }\n\n@media (max-width: 600px) {\n  h1 { font-size: 1.2rem }\n}\n",
+    # Vendored, dependency and generated folders: none of this may count.
+    "node_modules/stripe/index.js": "const stripe = require('stripe');\nstripe.charges.create({});\n",
+    ".venv/lib/agent.py": "import openai\nopenai.chat.completions.create(model='x')\n",
+    "dist/app.js": "fetch('https://api.example.com/x');\nsetInterval(() => {}, 1000);\n",
+    "build/server.py": "from flask import Flask\napp = Flask(__name__)\n@app.post('/x')\ndef x():\n    pass\n",
+}
+
+API_SERVICE = {
+    "requirements.txt": "flask==3.0\nsqlalchemy>=2\nrequests\n",
+    "app.py": ("from flask import Flask, request\n"
+               "import requests\n"
+               "from sqlalchemy import create_engine\n"
+               "\n"
+               "app = Flask(__name__)\n"
+               "engine = create_engine('sqlite://')\n"
+               "\n"
+               "@app.post('/orders')\n"
+               "def create_order():\n"
+               "    requests.post('https://warehouse.example.com/reserve', json=request.json)\n"
+               "    return {}, 201\n"),
+}
+
+TENANT_APP = {
+    "package.json": json.dumps({"name": "shop", "scripts": {"cron": "node worker/jobs.js"},
+                                "dependencies": {"next": "14.0.0", "react": "18.2.0", "next-auth": "4.0.0",
+                                                 "@prisma/client": "5.0.0", "stripe": "14.0.0",
+                                                 "bullmq": "5.0.0"}}, indent=2) + "\n",
+    "app/dashboard/page.tsx": "export default function Dashboard() {\n  return <main>Orders</main>;\n}\n",
+    "app/api/billing/route.ts": ("import Stripe from 'stripe';\n"
+                                 "const stripe = new Stripe(process.env.STRIPE_KEY);\n"
+                                 "export async function POST() {\n"
+                                 "  return stripe.checkout.sessions.create({});\n"
+                                 "}\n"),
+    "lib/auth.ts": ("export function canManage(user, tenantId) {\n"
+                    "  if (user.role === 'admin') return true;\n"
+                    "  return user.tenantId === tenantId;\n"
+                    "}\n"),
+    "lib/session.ts": "export const session = { expiresAt: Date.now() + 3600 * 1000 };\n",
+    "prisma/schema.prisma": "model Order {\n  id Int @id\n  tenantId String\n}\n",
+    "worker/jobs.ts": ("import { Queue } from 'bullmq';\n"
+                       "export const invoices = new Queue('invoices');\n"),
+    "styles/globals.css": "@media (min-width: 768px) { .grid { display: grid } }\n",
+    ".clickthrough/flows.yaml": ("version: 2\npersonas:\n  - {id: P1, name: Owner}\n"
+                                 "  - {id: P2, name: Member}\n"),
+}
+
+AGENT_APP = {
+    "requirements.txt": "anthropic\nfastapi\n",
+    "agent.py": ("import anthropic\n"
+                 "\n"
+                 "client = anthropic.Anthropic()\n"
+                 "TOOLS = [{'name': 'lookup_order', 'input_schema': {'type': 'object'}}]\n"
+                 "\n"
+                 "def answer(question):\n"
+                 "    return client.messages.create(model='m', tools=TOOLS, messages=[])\n"),
+    "server.py": ("from fastapi import FastAPI\n"
+                  "from agent import answer\n"
+                  "app = FastAPI()\n"
+                  "\n"
+                  "@app.post('/ask')\n"
+                  "def ask(q: str):\n"
+                  "    return answer(q)\n"),
+}
+
+CLI_LIBRARY = {
+    "pyproject.toml": ('[project]\nname = "wordcount"\ndependencies = ["click>=8"]\n\n'
+                       '[project.scripts]\nwordcount = "wordcount.cli:main"\n'),
+    "wordcount/__init__.py": "",
+    "wordcount/core.py": "def count(text):\n    return len(text.split())\n",
+    "wordcount/cli.py": ("import click\n"
+                         "from wordcount.core import count\n"
+                         "\n"
+                         "@click.command()\n"
+                         "@click.argument('path')\n"
+                         "def main(path):\n"
+                         "    click.echo(count(open(path).read()))\n"),
+    # Test code does not count: this would otherwise be a payments signal.
+    "tests/test_cli.py": "import stripe\nstripe.Charge.create()\n",
+}
+
+
+def write(root, files):
+    for rel, text in files.items():
+        path = os.path.join(root, rel)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(text)
+
+
+def run(root, *args):
+    return subprocess.run([sys.executable, SCRIPT, root, *args], capture_output=True, text=True)
+
+
+class Fixture(unittest.TestCase):
+    FILES = {}
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = self.tmp.name
+        write(self.root, self.FILES)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def result(self, expect_exit=0):
+        out = run(self.root, "--json")
+        self.assertEqual(out.returncode, expect_exit, out.stderr)
+        return json.loads(out.stdout)
+
+    def decisions(self, data):
+        return {c["id"]: c["decision"] for c in data["categories"]}
+
+    def evidence(self, data, category):
+        row = next(c for c in data["categories"] if c["id"] == category)
+        return {(e["path"], e["line"]) for e in row["evidence"]}
+
+
+class TestStaticSite(Fixture):
+    FILES = STATIC_SITE
+
+    def test_category_table(self):
+        data = self.result()
+        decided = self.decisions(data)
+        for category in ("browser_journeys", "accessibility", "devices"):
+            self.assertEqual(decided[category], "applies", category)
+        for category in ("api_calls", "cli_commands", "network_faults", "concurrency", "background", "upgrades",
+                         "external_services", "multi_user", "time_clock", "outcome_probes", "ai_agent",
+                         "pairwise_config", "security"):
+            self.assertEqual(decided[category], "does_not_apply", category)
+        # No positive reason either way: left for a person.
+        self.assertEqual(decided["performance"], "cannot_tell")
+        self.assertEqual(decided["localization"], "cannot_tell")
+        self.assertTrue(data["facts"]["static_only"]["holds"])
+
+    def test_evidence_lines(self):
+        data = self.result()
+        self.assertIn(("css/site.css", 3), self.evidence(data, "devices"))
+        self.assertIn(("index.html", 4), self.evidence(data, "devices"))
+
+    def test_vendored_and_generated_folders_give_no_signals(self):
+        data = self.result()
+        paths = {e["path"] for s in data["signals"].values() for e in s["evidence"]}
+        for folder in ("node_modules/", ".venv/", "dist/", "build/"):
+            self.assertFalse([p for p in paths if p.startswith(folder)], folder)
+        for signal in ("payments", "llm", "outbound", "http_api", "jobs"):
+            self.assertFalse(data["signals"][signal]["found"], signal)
+
+    def test_writes_only_the_proposal(self):
+        self.result()
+        self.assertEqual(os.listdir(os.path.join(self.root, ".clickthrough")), ["applicability.yaml"])
+        with open(os.path.join(self.root, ".clickthrough", "applicability.yaml"), encoding="utf-8") as handle:
+            proposal = yaml.safe_load(handle)
+        by_category = {e["category"]: e for e in proposal["coverage_proposal"]}
+        self.assertEqual(by_category["upgrades"]["status"], "not_applicable")
+        self.assertIn("no server or script code", by_category["upgrades"]["reason"])
+        self.assertEqual(by_category["accessibility"]["status"], "untested")
+        self.assertEqual(by_category["performance"]["status"], "untested")  # cannot tell -> applies
+        self.assertEqual(by_category["performance"]["proposed"], "cannot_tell")
+        self.assertIn("not reviewed", proposal["status"])
+        self.assertIsNone(proposal["disagreements_with_coverage"])
+
+    def test_deterministic(self):
+        self.assertEqual(run(self.root, "--json").stdout, run(self.root, "--json").stdout)
+
+
+class TestApiService(Fixture):
+    FILES = API_SERVICE
+
+    def test_category_table(self):
+        data = self.result()
+        decided = self.decisions(data)
+        for category in ("browser_journeys", "accessibility", "devices"):
+            self.assertEqual(decided[category], "does_not_apply", category)
+        for category in ("api_calls", "network_faults", "concurrency", "upgrades", "performance",
+                         "external_services", "outcome_probes", "security"):
+            self.assertEqual(decided[category], "applies", category)
+        for category in ("cli_commands", "background", "multi_user", "time_clock", "ai_agent", "pairwise_config",
+                         "localization"):
+            self.assertEqual(decided[category], "cannot_tell", category)
+        self.assertTrue(data["facts"]["no_ui"]["holds"])
+        self.assertFalse(data["facts"]["static_only"]["holds"])
+
+    def test_evidence_lines(self):
+        data = self.result()
+        self.assertIn(("requirements.txt", 1), self.evidence(data, "api_calls"))
+        self.assertIn(("app.py", 8), self.evidence(data, "api_calls"))
+        self.assertIn(("requirements.txt", 2), self.evidence(data, "upgrades"))
+        self.assertIn(("app.py", 2), self.evidence(data, "external_services"))
+
+    def test_not_applicable_ui_checks_are_not_contradictions(self):
+        write(self.root, {".clickthrough/coverage.yaml": (
+            "version: 1\nchecks:\n"
+            "  - {id: Q01, category: accessibility, status: not_applicable, reason: 'API only', flows: []}\n"
+            "  - {id: Q02, category: devices, status: untested, flows: []}\n"
+            "  - {id: Q05, category: background, status: not_applicable, reason: 'no jobs', flows: []}\n")})
+        data = self.result(expect_exit=0)
+        self.assertEqual(data["coverage"]["contradictions"], [])
+        notes = "\n".join(data["coverage"]["notes"])
+        self.assertIn("Q02 (devices) is untested, but the detector found a reason it does not apply", notes)
+        self.assertIn("Q05 (background) is marked not applicable; the detector found no signal", notes)
+        self.assertIn("no check for category recovery", notes)
+
+
+class TestTenantWebApp(Fixture):
+    FILES = TENANT_APP
+
+    def test_category_table(self):
+        data = self.result()
+        decided = self.decisions(data)
+        for category in ("browser_journeys", "accessibility", "devices", "api_calls", "network_faults",
+                         "concurrency", "background", "upgrades", "performance", "external_services", "multi_user",
+                         "time_clock", "outcome_probes", "security"):
+            self.assertEqual(decided[category], "applies", category)
+        for category in ("cli_commands", "ai_agent", "localization"):
+            self.assertEqual(decided[category], "cannot_tell", category)
+
+    def test_evidence_lines(self):
+        data = self.result()
+        multi = self.evidence(data, "multi_user")
+        self.assertIn(("lib/auth.ts", 2), multi)  # user.role === 'admin'
+        self.assertIn((".clickthrough/flows.yaml", 2), multi)  # two personas
+        self.assertIn(("app/api/billing/route.ts", 4), self.evidence(data, "external_services"))
+        self.assertIn(("worker/jobs.ts", 2), self.evidence(data, "background"))
+        self.assertIn(("lib/session.ts", 1), self.evidence(data, "time_clock"))
+        self.assertIn(("prisma/schema.prisma", 1), self.evidence(data, "upgrades"))
+        # package.json scripts are not dependencies: "cron" there is not a jobs signal.
+        jobs = data["signals"]["jobs"]["evidence"]
+        self.assertFalse([e for e in jobs if e["path"] == "package.json" and "cron" in e["match"]])
+
+    def test_contradiction_exit_code_and_nothing_edited(self):
+        coverage = ("version: 1\nchecks:\n"
+                    "  - {id: Q05, category: background, status: not_applicable, reason: 'no jobs here', flows: []}\n"
+                    "  - {id: Q08, category: external_services, status: untested, flows: []}\n")
+        write(self.root, {".clickthrough/coverage.yaml": coverage})
+        data = self.result(expect_exit=3)
+        [contradiction] = data["coverage"]["contradictions"]
+        self.assertEqual(contradiction["check"], "Q05")
+        self.assertEqual(contradiction["category"], "background")
+        self.assertTrue(any(e.startswith("worker/jobs.ts:2") for e in contradiction["evidence"]))
+        with open(os.path.join(self.root, ".clickthrough", "coverage.yaml"), encoding="utf-8") as handle:
+            self.assertEqual(handle.read(), coverage)
+        with open(os.path.join(self.root, ".clickthrough", "flows.yaml"), encoding="utf-8") as handle:
+            self.assertEqual(handle.read(), TENANT_APP[".clickthrough/flows.yaml"])
+        self.assertFalse(os.path.exists(os.path.join(self.root, ".clickthrough", "approvals.yaml")))
+        table = run(self.root)
+        self.assertEqual(table.returncode, 3)
+        self.assertIn("CONTRADICTION: Q05 (background)", table.stdout)
+
+
+class TestAgentApp(Fixture):
+    FILES = AGENT_APP
+
+    def test_category_table_and_evidence(self):
+        data = self.result()
+        decided = self.decisions(data)
+        self.assertEqual(decided["ai_agent"], "applies")
+        self.assertEqual(decided["security"], "applies")
+        self.assertEqual(decided["api_calls"], "applies")
+        self.assertEqual(decided["browser_journeys"], "does_not_apply")
+        evidence = self.evidence(data, "ai_agent")
+        self.assertIn(("requirements.txt", 1), evidence)
+        self.assertIn(("agent.py", 1), evidence)  # import anthropic
+        self.assertIn(("agent.py", 4), evidence)  # tool definition with input_schema
+        self.assertIn(("agent.py", 7), evidence)  # messages.create
+
+
+class TestCliLibrary(Fixture):
+    FILES = CLI_LIBRARY
+
+    def test_category_table(self):
+        data = self.result()
+        decided = self.decisions(data)
+        self.assertEqual(decided["cli_commands"], "applies")
+        for category in ("browser_journeys", "accessibility", "devices"):
+            self.assertEqual(decided[category], "does_not_apply", category)
+        for category in ("api_calls", "network_faults", "concurrency", "background", "upgrades", "performance",
+                         "external_services", "multi_user", "time_clock", "outcome_probes", "ai_agent",
+                         "pairwise_config", "security", "localization"):
+            self.assertEqual(decided[category], "cannot_tell", category)
+
+    def test_evidence_lines_and_test_code_ignored(self):
+        data = self.result()
+        evidence = self.evidence(data, "cli_commands")
+        self.assertIn(("pyproject.toml", 3), evidence)  # click dependency
+        self.assertIn(("pyproject.toml", 5), evidence)  # [project.scripts]
+        self.assertIn(("wordcount/cli.py", 1), evidence)
+        self.assertFalse(data["signals"]["payments"]["found"])
+
+    def test_table_says_cannot_tell_means_applies(self):
+        out = run(self.root)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn("| CLI command flows | applies |", out.stdout)
+        self.assertIn("cannot tell -> applies", out.stdout)
+        self.assertIn("counts as applies until a person decides", out.stdout)
+
+
+class TestInvalidInput(unittest.TestCase):
+    def test_not_a_folder(self):
+        with tempfile.TemporaryDirectory() as root:
+            self.assertEqual(run(os.path.join(root, "missing")).returncode, 1)
+
+    def test_malformed_coverage(self):
+        with tempfile.TemporaryDirectory() as root:
+            write(root, dict(CLI_LIBRARY, **{".clickthrough/coverage.yaml": "checks: [unclosed\n"}))
+            out = run(root)
+            self.assertEqual(out.returncode, 1)
+            self.assertIn("coverage.yaml", out.stderr)
+
+    def test_malformed_flows_writes_nothing(self):
+        with tempfile.TemporaryDirectory() as root:
+            write(root, dict(CLI_LIBRARY, **{".clickthrough/flows.yaml": "personas: {P1: x}\n"}))
+            out = run(root)
+            self.assertEqual(out.returncode, 1)
+            self.assertIn("flows.yaml", out.stderr)
+            self.assertFalse(os.path.exists(os.path.join(root, ".clickthrough", "applicability.yaml")))
+
+    def test_coverage_checks_not_a_list(self):
+        with tempfile.TemporaryDirectory() as root:
+            write(root, dict(CLI_LIBRARY, **{".clickthrough/coverage.yaml": "checks: {a: 1}\n"}))
+            self.assertEqual(run(root).returncode, 1)
+
+    def test_empty_folder_cannot_tell_anything(self):
+        with tempfile.TemporaryDirectory() as root:
+            data = json.loads(run(root, "--json").stdout)
+            self.assertEqual({c["decision"] for c in data["categories"]}, {"cannot_tell"})
+
+
+if __name__ == "__main__":
+    unittest.main()
