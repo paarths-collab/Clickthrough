@@ -573,7 +573,11 @@ def refuse_declarations(data):
         raise BadInput('report declares an XML encoding that cannot be read: ' + sanitize(error, 120))
 
 
-ANSI_BYTES = re.compile(rb'(?:\x1b|&#0*27;|&#[xX]0*1[bB];)\[[0-9;?]*[ -/]*[@-~]')
+# A colour or cursor code: ESC (raw or as a reference), "[", digits and semicolons, then one letter. Only
+# letters end it, so a code cut off before its letter can never take a "]", ">" or "-" of the markup after it.
+ANSI_BYTES = re.compile(rb'(?:\x1b|&#0*27;|&#[xX]0*1[bB];)\[[0-9;]*[A-Za-z]')
+# What the markup is made of. Cleaning must leave each count unchanged, or the report is refused.
+DELIMITERS = (b'<', b'>', b']]>', b'-->', b'<!--', b'<![CDATA[')
 FORBIDDEN_BYTES = re.compile(rb'[\x00-\x08\x0b\x0c\x0e-\x1f]')
 FORBIDDEN_REFS = re.compile(rb'&#(?:[xX]0*(?:[0-8bBcC]|1[0-9a-fA-F]|[eEfF])|0*(?:[0-8]|1[124-9]|2[0-9]|3[01]));')
 ASCII_COMPATIBLE = re.compile(rb'(?:utf-?8|us-ascii|ascii|iso[-_]?8859[-_]?\d+|latin[-_]?\d|(?:windows|cp)-?125\d)$', re.I)
@@ -585,10 +589,12 @@ def clean_xml(data):
     Reporters copy a coloured assertion message into the XML as is, and one such character makes the whole
     report unreadable.
 
-    A space, never nothing: deleting would join the bytes on either side, so `-<BEL>->` in a comment or
-    `]]<ESC>[0m>` in CDATA would become `-->` or `]]>` and close the section early, letting test-controlled
-    text turn what follows (a failing test case) into comment. No XML delimiter contains a space, so a space
-    can only break a token (and the report is then refused) or add whitespace to text.
+    Test-controlled text must never change the markup around it, or a failing test case could turn into
+    comment or CDATA text and vanish. So: a space, never nothing, because deleting would join the bytes on
+    either side (`-<BEL>->` in a comment, `]]<ESC>[0m>` in CDATA would become `-->` or `]]>`); a colour code
+    ends only at a letter, so a cut-off one cannot swallow a following `]` or `>`; and, whatever the patterns
+    match, the counts of `<`, `>`, `]]>`, `-->`, `<!--` and `<![CDATA[` must be the same after cleaning as
+    before, or the report is refused.
 
     Only in documents whose encoding keeps those bytes as those characters: no UTF-16 or UTF-32 byte-order
     mark or NUL in the first bytes, and no declared encoding other than UTF-8, ASCII or an 8-bit Latin one.
@@ -599,10 +605,13 @@ def clean_xml(data):
     declared = re.match(rb'(?:\xef\xbb\xbf)?\s*<\?xml[^>]*?encoding\s*=\s*["\']([^"\']*)["\']', data[:200])
     if declared and not ASCII_COMPATIBLE.match(declared.group(1).strip()):
         return data, 0
-    removed = 0
+    removed, original = 0, data
     for pattern in (ANSI_BYTES, FORBIDDEN_BYTES, FORBIDDEN_REFS):
         data, count = pattern.subn(b' ', data)
         removed += count
+    if removed and any(original.count(d) != data.count(d) for d in DELIMITERS):
+        raise BadInput('report contains control characters that XML does not allow, and removing them would '
+                       'change its markup; not accepted')
     return data, removed
 
 

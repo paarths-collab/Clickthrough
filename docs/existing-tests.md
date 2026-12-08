@@ -238,10 +238,15 @@ byte-order mark, UTF-16): the XML parser refuses the declaration before any enti
 could be expanded. Characters XML forbids (control characters other than tab and
 line breaks), raw or as `&#27;`-style references, are replaced by a space in a
 UTF-8, ASCII or 8-bit Latin JUnit report before it is read, together with the
-terminal colour code they start (a space, so the text around them can never join
-into a `-->` or `]]>` that would hide the test cases after it): Node's JUnit reporter and jest-junit copy a coloured assertion
-message into the XML as is, and one such character would make the whole report
-unreadable. stderr then says how many were removed. Declarations are refused
+terminal colour code they start (`ESC[`, digits and semicolons, a letter): Node's
+JUnit reporter and jest-junit copy a coloured assertion message into the XML as
+is, and one such character would make the whole report unreadable. stderr then
+says how many were removed. Text from a test must never change the markup around
+it, or a failing test case could become comment or CDATA text and vanish: so each
+is replaced by a space rather than deleted (deleting could join `-` and `->` into
+`-->`), a colour code ends only at a letter (a code cut off before it cannot take
+the `]` of a `]]>`), and if the counts of `<`, `>`, `]]>`, `-->`, `<!--` or
+`<![CDATA[` would differ after cleaning, the report is refused. Declarations are refused
 after that exactly as before. The result must pass the runner's own
 `assertion_problem` check before it is written.
 

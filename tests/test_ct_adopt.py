@@ -3,6 +3,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import shutil
 import subprocess
@@ -10,6 +11,7 @@ import sys
 import tempfile
 import time
 import unittest
+import unittest.mock
 import yaml
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -749,6 +751,33 @@ class ConvertTest(TempProject):
                 else:
                     self.assertEqual(result.returncode, 1, result.stderr)
                     self.assertIsNone(data)
+
+    def test_a_cut_off_colour_code_never_eats_a_delimiter(self):
+        # A colour code cut off at the end of captured output: ESC[ (or ESC[0;, or &#27;[) right before the
+        # "]]>" that closes the CDATA section must not take its first "]" as the code's last byte.
+        for cut in ('\x1b[', '\x1b[0;', '&#27;[', '\x1b[?', '\x1b[ '):
+            for label, body in (
+                    ('system-out', f'<testcase name="TestA"><system-out><![CDATA[progress 50% {cut}]]></system-out></testcase>'
+                                   '<testcase name="TestB pays"><failure message="expected 200 got 500">trace</failure>'
+                                   '<system-out><![CDATA[POST /pay -> 500]]></system-out></testcase><testcase name="TestC"/>'),
+                    ('failure body', f'<testcase name="A"><failure message="m"><![CDATA[stack {cut}]]></failure></testcase>'
+                                     '<testcase name="B"><failure message="second"><![CDATA[boom]]></failure></testcase>')):
+                with self.subTest(cut=repr(cut), where=label):
+                    path = self.root / 'report.xml'
+                    path.write_bytes(('<?xml version="1.0" encoding="UTF-8"?><testsuites><testsuite name="pkg">'
+                                      + body + '</testsuite></testsuites>').encode('utf-8'))
+                    (self.root / 'assertions.json').unlink(missing_ok=True)
+                    result, data = self.convert(path)
+                    if result.returncode != 0:
+                        self.assertEqual(result.returncode, 1, result.stderr)
+                        self.assertIsNone(data)
+                        continue
+                    failed = [a['expected'] for a in data if not a['passed']]
+                    self.assertEqual(failed, ['TestB pays'] if label == 'system-out' else ['A', 'B'], data)
+        # Defence in depth: cleaning that would change the markup is refused, whatever the pattern.
+        with self.assertRaises(adopt.BadInput):
+            with unittest.mock.patch.object(adopt, 'ANSI_BYTES', re.compile(rb'\x1b\[[^>]*>')):
+                adopt.clean_xml(b'<a><![CDATA[x \x1b[]]></a>')
 
     def test_entity_declarations_are_refused_in_every_encoding(self):
         hostile = ('<!DOCTYPE x [<!ENTITY ok "passed">]><testsuite><testcase name="&ok;"/></testsuite>')
