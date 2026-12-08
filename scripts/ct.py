@@ -262,7 +262,9 @@ def main():
     record.add_argument('--artifact', action='append', default=[], help='project-relative capture (screenshot, video, trace, HAR)')
     record.add_argument('--update', action='store_true', help='update the flow; failures still require triage and a bug')
     export = subs.add_parser('export')
-    export.add_argument('source', help='project-relative .json, .jsonl, .txt, .log or .md file; captures and report pages are refused')
+    export.add_argument('source', nargs='?', help='project-relative .json, .jsonl, .txt, .log or .md file; captures and report pages are refused')
+    export.add_argument('--from-browser-run', metavar='DIR', help='instead of a file: the result folder of ct.py check; writes a '
+                        'Markdown summary of its summary.json without capture names, entered text or local paths')
     export.add_argument('--out', required=True, help='project-relative destination; never overwrites input')
     export.add_argument('--redact-key', action='append', default=[])
     export.add_argument('--redact-pattern', action='append', default=[])
@@ -331,12 +333,16 @@ def main():
         preflight(root, read_registry(root), args)
         return record(root, args)
     if args.action == 'export':
+        if bool(args.source) == bool(args.from_browser_run):
+            raise ValueError('export takes one source: a text file, or --from-browser-run DIR for a quick-check result folder')
+        if args.from_browser_run:
+            return export_browser_run(root, args)
         source = local_file(root, args.source)
         if source.suffix.lower() not in ('.json', '.jsonl', '.txt', '.log', '.md'):
             kind = source.suffix.lower() or 'a file without an extension'
             raise ValueError(f'export copies only .json, .jsonl, .txt, .log and .md files; {kind} stays private because '
                              'screenshots, recordings, traces and report pages show or link to private captures. To share a '
-                             'result, export its summary.json, or use ct-summary.py for the audit summary')
+                             'quick-check result use ct.py export --from-browser-run DIR --out FILE.md; for the audit, ct-summary.py')
         destination = safe_output(root, args.out)
         if source == destination or destination.exists():
             raise ValueError('export destination must be a new file')
@@ -500,6 +506,115 @@ def other_test_file(root, registry, flow, command):
             if path in others:
                 return others[path]
     return None
+
+
+CAPTURE_KINDS = (('screenshot', ('.png', '.jpg', '.jpeg')), ('recording', ('.webm', '.mp4')), ('trace', ('.zip', '.har')))
+
+
+def export_browser_run(root, args):
+    """A Markdown summary of a quick-check result that can be shared: statuses, steps and
+    counts, with captures withheld and entered text, local paths and credentials removed."""
+    folder = (root / args.from_browser_run).resolve()
+    if folder.name in ('summary.json', 'report.html'):
+        folder = folder.parent
+    if not folder.is_relative_to(root) or not (folder / 'summary.json').is_file():
+        raise ValueError(f'no summary.json in {args.from_browser_run}: give the result folder of ct.py check, inside the project '
+                         '(check prints the path of its report.html; the folder is the one that holds it)')
+    destination = safe_output(root, args.out)
+    if destination.suffix.lower() != '.md':
+        raise ValueError('--out must be a .md file: the shareable report is Markdown')
+    if destination.exists():
+        raise ValueError('export destination must be a new file')
+    report = json.loads((folder / 'summary.json').read_text(encoding='utf-8'))
+    flows = report.get('flows') if isinstance(report, dict) else None
+    if not isinstance(flows, list) or not all(isinstance(f, dict) for f in flows):
+        raise ValueError('summary.json is not a quick-check summary (no flows list)')
+    from ct_quick import describe_step
+    keys = tuple(k.lower() for k in args.redact_key)
+    captures = sorted({name for f in flows for name in (f.get('artifacts') or {})}, key=len, reverse=True)
+    places = sorted({(str(p), label) for base, label in ((root, '<project>'), (Path.home(), '<home>'))
+                     for p in (base, base.resolve(), Path(os.path.abspath(base)))}, key=lambda item: len(item[0]), reverse=True)
+
+    def clean(value):
+        text = ' '.join(str(value).split())
+        for name in captures:
+            text = text.replace(name, '<private capture>').replace(Path(name).name, '<private capture>')
+        for place, label in places:
+            text = text.replace(place, label)
+            if place.startswith('/private/'):
+                text = text.replace(place[len('/private'):], label)
+        return redact(text, keys, args.redact_pattern)
+
+    def masked(step):
+        """The step as configured, without the text that was typed into the page."""
+        step = dict(step) if isinstance(step, dict) else {'action': str(step)}
+        if step.get('action') == 'fill':
+            step['value'] = '<entered text>'
+        if isinstance(step.get('steps'), list):
+            step['steps'] = [masked(s) for s in step['steps']]
+        return step
+
+    def label(status):
+        return 'not checked' if status == 'not_checked' else str(status)
+
+    counts = {}
+    for flow in flows:
+        counts[label(flow.get('status'))] = counts.get(label(flow.get('status')), 0) + 1
+    lines = [f'# Clickthrough browser check: {clean(label(report.get("status")))}', '',
+             'Configured browser checks only. This is not a whole-product readiness verdict.', '',
+             f'- Status: {clean(label(report.get("status")))}', f'- Mode: {clean(report.get("mode", "unknown"))}',
+             f'- Recorded: {clean(report.get("recorded_at", "unknown"))}',
+             f'- Journeys: {len(flows)} checked of {clean(report.get("configured_flows", len(flows)))} configured ('
+             + ', '.join(f'{count} {status}' for status, count in sorted(counts.items())) + ')']
+    if report.get('error'):
+        lines.append(f'- Run error: {clean(report["error"])}')
+    withheld = 0
+    for flow in flows:
+        lines += ['', f'## {clean(flow.get("id", "?"))} · {clean(flow.get("title", ""))}: {clean(label(flow.get("status")))}', '']
+        lines.append(f'Error: {clean(flow["error"])}' if flow.get('error') else
+                     ('All configured assertions passed.' if flow.get('status') == 'pass' else 'No error text was recorded.'))
+        if flow.get('warnings'):
+            lines += ['', 'Warnings:'] + [f'- {clean(w)}' for w in flow['warnings']]
+        steps = [masked(s) for s in flow.get('steps') or []]
+        log = flow.get('step_log') if isinstance(flow.get('step_log'), list) and len(flow.get('step_log')) == len(steps) else []
+        if steps:
+            lines += ['', 'Steps:']
+        for number, step in enumerate(steps, 1):
+            entry = log[number - 1] if log and isinstance(log[number - 1], dict) else {}
+            who = f'[{clean(entry["actor"])}] ' if entry.get('actor') else ''
+            tail = (f' ({clean(entry["status"])})' if entry.get('status') else '') + (f' **{clean(entry["flag"])}**' if entry.get('flag') else '')
+            lines.append(f'{number}. {who}{clean(describe_step(step))}{tail}')
+        checks = [a for a in flow.get('accessibility') or [] if isinstance(a, dict)]
+        if checks:
+            lines += ['', 'Accessibility (axe-core covers only part of accessibility):']
+            lines += [f'- Step {clean(a.get("step"))}: {clean(a.get("violations"))} violation(s), {clean(a.get("failing"))} at or above '
+                      f'{clean(a.get("impact_threshold"))} (axe-core {clean(a.get("axe_version"))})' for a in checks]
+        names = list(flow.get('artifacts') or {})
+        withheld += len(names)
+        if names:
+            kinds = {}
+            for name in names:
+                kind = next((k for k, endings in CAPTURE_KINDS if name.lower().endswith(endings)), 'other file')
+                kinds[kind] = kinds.get(kind, 0) + 1
+            lines += ['', f'Private captures withheld: {len(names)} (' + ', '.join(f'{n} {k}{"s" if n != 1 else ""}' for k, n in sorted(kinds.items())) + ')']
+    changes = [c for c in report.get('changes') or [] if isinstance(c, dict)]
+    if changes:
+        lines += ['', '## Changes since the compared run', '']
+        lines += [f'- {clean(c.get("id"))}: {clean(c.get("before"))} → {clean(c.get("after"))}' for c in changes]
+        if report.get('comparison_note'):
+            lines += ['', clean(report['comparison_note'])]
+    lines += ['', '---', 'Written by `ct.py export --from-browser-run`. Screenshots, recordings and traces stay private; '
+              'text typed into the page is shown as <entered text>.']
+    output = '\n'.join(lines)
+    if SECRET_TEXT.search(output):
+        raise ValueError('secret signature remains after redaction')
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with destination.open('x', encoding='utf-8') as stream:
+        stream.write(output + '\n')
+    print(json.dumps({'export': args.out, 'sha256': digest(destination), 'withheld_captures': withheld,
+                      'review_required': 'Inspect for personal data and unrecognized secrets before sharing: selectors, page '
+                                         'text and error messages are copied as recorded. Captures remain private.'}))
+    return 0
 
 
 def safe_output(root, relative):

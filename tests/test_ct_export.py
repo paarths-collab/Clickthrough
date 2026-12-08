@@ -1,0 +1,165 @@
+"""`ct.py export --from-browser-run`: a quick-check report that can be shared without its captures."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parent.parent
+CT = str(ROOT / 'scripts/ct.py')
+TOKEN = 'Bearer abcdef0123456789abcdef'
+
+
+def export(root, *args, cwd=None):
+    return subprocess.run([sys.executable, CT, '--project', str(root), 'export', *args], cwd=cwd or root, text=True,
+                          capture_output=True, timeout=60)
+
+
+def summary(root):
+    """What ct.py check writes, with every kind of private detail a real one can hold."""
+    root = Path(root).resolve()
+    return {
+        'run_id': 'a' * 32, 'recorded_at': '2026-01-02T03:04:05+00:00', 'version': 1, 'status': 'fail', 'mode': 'local',
+        'source_files': {'clickthrough.json': 'b' * 64}, 'config_sha256': 'b' * 64, 'configured_flows': 3, 'selected_flows': 2,
+        'duration_seconds': 4.2,
+        'flows': [
+            {'id': 'F001', 'title': 'Sign in', 'status': 'fail',
+             'steps': [{'action': 'goto', 'path': '/login'},
+                       {'action': 'fill', 'selector': '#password', 'value': 'hunter2-secret'},
+                       {'action': 'click', 'selector': 'button[type=submit]'},
+                       {'action': 'text', 'selector': 'h1', 'value': 'Welcome back'},
+                       {'action': 'accessibility', 'impact': 'serious'}],
+             'step_log': [{'description': 'Open /login', 'status': 'passed'},
+                          {'description': 'Enter “hunter2-secret” into #password', 'status': 'passed'},
+                          {'description': 'Click button[type=submit]', 'status': 'passed'},
+                          {'description': 'Confirm h1 displays “Welcome back”', 'status': 'failed', 'flag': 'failed here'},
+                          {'description': 'Run axe-core', 'status': 'not run'}],
+             'error': f'Step 4: h1 not found; see {root}/.clickthrough/runs/browser-1/F001/trace.zip and '
+                      f'{Path.home()}/notes.txt; request sent Authorization: {TOKEN}',
+             'warnings': ['console error: token=abc123def456 was rejected'],
+             'accessibility': [{'step': 5, 'violations': 2, 'failing': 1, 'impact_threshold': 'serious', 'axe_version': '4.10.2',
+                                'artifact': 'F001/axe-5.json'}],
+             'artifacts': {'F001/trace.zip': 'c' * 64, 'F001/failure.png': 'd' * 64, 'F001/video.webm': 'e' * 64,
+                           'F001/axe-5.json': 'f' * 64}},
+            {'id': 'F002', 'title': 'Homepage loads', 'status': 'pass',
+             'steps': [{'action': 'goto', 'path': '/'}, {'action': 'text', 'selector': 'h1', 'value': 'Hello'}],
+             'artifacts': {'F002/step-2.png': '1' * 64}},
+        ],
+        'changes': [{'id': 'F001', 'before': 'pass', 'after': 'fail'}, {'id': 'F009', 'before': 'pass', 'after': 'removed'}],
+        'comparison_note': 'Statuses only; changed requirements or environments can explain differences.',
+    }
+
+
+class BrowserRunExportTest(unittest.TestCase):
+    def project(self, tmp, data=None):
+        run = Path(tmp) / '.clickthrough/runs/browser-1'
+        run.mkdir(parents=True)
+        (run / 'summary.json').write_text(json.dumps(data or summary(tmp)))
+        (run / 'report.html').write_text('<a href="F001/trace.zip">trace</a>')
+        return '.clickthrough/runs/browser-1'
+
+    def test_report_has_the_results_and_none_of_the_private_details(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = self.project(tmp)
+            out = export(tmp, '--from-browser-run', folder, '--out', 'shared/check.md')
+            self.assertEqual(out.returncode, 0, out.stderr)
+            text = (Path(tmp) / 'shared/check.md').read_text()
+            for wanted in ('F001', 'F002', 'Sign in', 'fail', 'pass', 'Mode: local', 'not a whole-product readiness verdict',
+                           '2 checked of 3 configured', 'Open /login', '<entered text>', '#password', 'Welcome back',
+                           'failed here', '2 violation(s), 1 at or above serious', 'h1 not found',
+                           'Private captures withheld: 4', 'Private captures withheld: 1', 'F001: pass → fail', 'F009: pass → removed',
+                           'Statuses only'):
+                self.assertIn(wanted, text)
+            for private in ('hunter2-secret', 'trace.zip', 'failure.png', 'video.webm', 'axe-5.json', 'step-2.png',
+                            str(Path(tmp).resolve()), tmp, str(Path.home()), TOKEN, 'abcdef0123456789abcdef', 'abc123def456'):
+                self.assertNotIn(private, text)
+            self.assertIn('<project>', text)
+            self.assertIn('<home>', text)
+            printed = json.loads(out.stdout)
+            self.assertEqual(printed['export'], 'shared/check.md')
+            self.assertEqual(printed['withheld_captures'], 5)
+            self.assertIn('review_required', printed)
+            # The source is untouched.
+            self.assertEqual(json.loads((Path(tmp) / folder / 'summary.json').read_text()), summary(tmp))
+
+    def test_existing_destination_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = self.project(tmp)
+            (Path(tmp) / 'check.md').write_text('mine')
+            out = export(tmp, '--from-browser-run', folder, '--out', 'check.md')
+            self.assertEqual(out.returncode, 1)
+            self.assertIn('new file', out.stderr)
+            self.assertEqual((Path(tmp) / 'check.md').read_text(), 'mine')
+
+    def test_bad_sources_and_destinations_are_refused_with_the_reason(self):
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as outside:
+            folder = self.project(tmp)
+            (Path(outside) / 'summary.json').write_text(json.dumps(summary(tmp)))
+            (Path(tmp) / 'input.json').write_text('{}')
+            for args, word in ((['--from-browser-run', 'no-such-folder', '--out', 'a.md'], 'summary.json'),
+                               (['--from-browser-run', outside, '--out', 'a.md'], 'inside the project'),
+                               (['--from-browser-run', folder, '--out', 'a.html'], '.md'),
+                               (['--from-browser-run', folder, '--out', '../a.md'], 'inside the project'),
+                               (['input.json', '--from-browser-run', folder, '--out', 'a.md'], 'one source'),
+                               (['--out', 'a.md'], 'one source')):
+                with self.subTest(args=args):
+                    out = export(tmp, *args)
+                    self.assertEqual(out.returncode, 1, out.stdout)
+                    self.assertIn(word, out.stderr)
+                    self.assertNotIn('Traceback', out.stderr)
+            self.assertEqual(sorted(p.name for p in Path(tmp).iterdir()), ['.clickthrough', 'input.json'])
+
+    def test_known_secret_signatures_and_extra_patterns_are_masked(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data = summary(tmp)
+            data['flows'][1]['title'] = 'Key ' + 'AKIA' + 'ABCDEFGHIJKLMNOP' + ' pasted in a title for customer-4711'
+            folder = self.project(tmp, data)
+            out = export(tmp, '--from-browser-run', folder, '--out', 'a.md', '--redact-pattern', r'customer-\d+')
+            self.assertEqual(out.returncode, 0, out.stderr)
+            text = (Path(tmp) / 'a.md').read_text()
+            self.assertNotIn('AKIAABCDEFGHIJKLMNOP', text)
+            self.assertNotIn('customer-4711', text)
+            self.assertIn('Key <redacted> pasted in a title for <redacted>', text)
+
+    def test_the_folder_can_be_named_by_its_report_and_from_another_folder(self):
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as elsewhere:
+            folder = self.project(tmp)
+            absolute = str(Path(tmp).resolve() / folder / 'report.html')
+            out = export(tmp, '--from-browser-run', absolute, '--out', 'a.md', cwd=elsewhere)
+            self.assertEqual(out.returncode, 0, out.stderr)
+            self.assertIn('F001', (Path(tmp) / 'a.md').read_text())
+            self.assertEqual(os.listdir(elsewhere), [])
+
+    def test_a_real_step_description_never_carries_the_typed_text(self):
+        # Every action ct_quick can describe, each with a fill beside it.
+        sys.path.insert(0, str(ROOT / 'scripts'))
+        from ct_quick import ASSERTIONS, FAULT_FIELDS
+        with tempfile.TemporaryDirectory() as tmp:
+            data = summary(tmp)
+            steps = [{'action': 'fill', 'selector': '#a', 'value': 'hunter2-secret'}]
+            steps += [{'action': name, 'selector': '#b', 'value': 'shown text', 'path': '/p', 'method': 'GET'}
+                      for name in sorted({*ASSERTIONS, *FAULT_FIELDS, 'goto', 'click', 'reload'})]
+            steps.append({'action': 'together', 'steps': [{'actor': 'ann', 'action': 'fill', 'selector': '#c', 'value': 'hunter2-secret'}]})
+            data['flows'] = [{'id': 'F001', 'title': 't', 'status': 'pass', 'steps': steps}]
+            folder = self.project(tmp, data)
+            out = export(tmp, '--from-browser-run', folder, '--out', 'a.md')
+            self.assertEqual(out.returncode, 0, out.stderr)
+            text = (Path(tmp) / 'a.md').read_text()
+            self.assertNotIn('hunter2-secret', text)
+            self.assertIn(f'{len(steps)}. ', text)
+
+    def test_plain_json_export_is_unchanged(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            original = {'password': 'fake-password', 'note': 'kept', 'list': [{'api_key': 'fake-key'}]}
+            (Path(tmp) / 'input.json').write_text(json.dumps(original))
+            out = export(tmp, 'input.json', '--out', 'out.json')
+            self.assertEqual(out.returncode, 0, out.stderr)
+            self.assertEqual(json.loads((Path(tmp) / 'out.json').read_text()),
+                             {'password': '<redacted>', 'note': 'kept', 'list': [{'api_key': '<redacted>'}]})
+            self.assertEqual(set(json.loads(out.stdout)), {'export', 'sha256', 'review_required'})
+
+
+if __name__ == '__main__':
+    unittest.main()
