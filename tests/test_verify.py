@@ -45,6 +45,7 @@ class Runs:
     def run_verify(self, tmp, *args, **env):
         merged = dict(os.environ, TMPDIR=str(tmp))
         merged.pop("CT_LOADED", None)
+        merged.pop("CI", None)  # CI itself sets CI=true; tests that want it pass it
         merged.update(env)
         return subprocess.run(["bash", str(VERIFY), *args], cwd=str(tmp), env=merged,
                               text=True, capture_output=True)
@@ -93,6 +94,52 @@ class VerifyTests(Runs, unittest.TestCase):
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertIn("frontmatter: FAILED", r.stdout)
         self.assertEqual(leftovers, [])
+
+
+class CITests(Runs, unittest.TestCase):
+    """With CI set, a step that did not run fails verify instead of being reported."""
+    FAILED_LINE = "verify: FAILED: CI is set and some steps did not run"
+
+    def test_a_skipped_step_fails_when_ci_is_set(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = stub_tests(tmp, {"test_quick": ("fast", PASSING)})
+            r = self.run_tests(tmp, folder, CI="true")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn(self.FAILED_LINE, r.stdout)
+        self.assertNotIn("verify: OK", r.stdout)
+        self.assertEqual(self.summary(r, "passed"), "unittest")
+
+    def test_the_same_run_is_ok_without_ci_or_with_ci_empty(self):
+        for env in ({}, {"CI": ""}):
+            with self.subTest(env=env), tempfile.TemporaryDirectory() as tmp:
+                folder = stub_tests(tmp, {"test_quick": ("fast", PASSING)})
+                r = self.run_tests(tmp, folder, **env)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertIn("verify: OK, but some steps did not run", r.stdout)
+                self.assertNotIn("FAILED", r.stdout)
+
+    def test_missing_ruff_fails_when_ci_is_set(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = self.run_verify(tmp, CI="true", CT_VERIFY_SKIP=ONLY_LINT, CT_VERIFY_RUFF="ct-no-such-ruff")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("ruff not installed, lint skipped", r.stdout)
+        self.assertIn(self.FAILED_LINE, r.stdout)
+
+    def test_the_tier_that_was_not_run_fails_when_ci_is_set(self):
+        for flag in ("--fast", "--slow"):
+            with self.subTest(flag), tempfile.TemporaryDirectory() as tmp:
+                folder = stub_tests(tmp, {"test_quick": ("fast", PASSING), "test_long": ("slow", PASSING)})
+                r = self.run_tests(tmp, folder, flag, CI="true")
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertIn("tier not run", r.stdout)
+                self.assertIn(self.FAILED_LINE, r.stdout)
+
+    def test_a_failed_step_still_reports_its_own_failure_under_ci(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = stub_tests(tmp, {"test_bad": ("fast", FAILING)})
+            r = self.run_tests(tmp, folder, CI="true")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("unittest: FAILED", r.stdout)
 
 
 class TierTests(Runs, unittest.TestCase):

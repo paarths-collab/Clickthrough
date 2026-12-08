@@ -2,7 +2,7 @@
 # Run every check CI runs, locally: shell syntax, skill frontmatter, unit
 # tests, an installer smoke test into a temporary project, and lint when ruff
 # is installed. Exits non-zero if any step fails. A step that did not run is
-# reported as skipped, never as passed.
+# reported as skipped, never as passed; with CI set, a skipped step fails the run.
 #
 #   scripts/verify [--fast | --slow] [--timings] [--jobs N]
 #
@@ -22,6 +22,10 @@
 #   CT_VERIFY_SKIP    space-separated steps not to run: shell frontmatter
 #                     unittest installer lint
 #   CT_VERIFY_TESTS   folder holding test_*.py and tiers.txt (default: tests)
+#   CI                when set and not empty (CI systems set it), a skipped step
+#                     fails verify: it exits 1 instead of reporting "OK, but some
+#                     steps did not run". Skipped steps are CT_VERIFY_SKIP, ruff
+#                     not installed, and the tier --fast or --slow leaves out.
 #   CT_LOADED=1       the machine is busy: tests wait three times as long before
 #                     they give up (sets CT_TEST_TIMEOUT_SCALE=3 unless it is
 #                     already set). A process that never stops still fails.
@@ -212,6 +216,10 @@ if [ "${#failed[@]}" -gt 0 ]; then
   exit 1
 fi
 if [ "${#skipped[@]}" -gt 0 ]; then
+  if [ -n "${CI:-}" ]; then
+    echo "verify: FAILED: CI is set and some steps did not run (see skipped above)"
+    exit 1
+  fi
   echo "verify: OK, but some steps did not run (see skipped above)"
 else
   echo "verify: OK"
