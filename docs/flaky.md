@@ -1,0 +1,65 @@
+# Finding flaky flows
+
+A flow that passes sometimes is a failing flow. Users hit the failure too.
+`ct-repeat.py` runs one flow several times through `ct.py run` and reports one
+verdict over all attempts. An earlier failure is never discarded because a later
+attempt passed: every attempt keeps its own receipt, and the report lists all of
+them in order.
+
+## Usage
+
+```bash
+python3 .clickthrough/bin/ct-repeat.py --times 5 --flow F001 --run-id RUN_ID \
+  --target local --environment 'local stack v1, seeded tenant A' \
+  --timeout 300 --reset-between -- python3 clickthrough-tests/F001.py
+```
+
+Arguments are the same as `ct.py run`, plus:
+
+- `--times N`: number of attempts, 2 to 20. Anything else is refused before any
+  attempt runs.
+- `--reset-between`: run the registry's `run.reset` command (a shell command)
+  between attempts. If `run.reset` is not declared, or the command fails, the
+  run stops with an error. Without this flag, attempts run back to back.
+
+Each attempt is a normal `ct.py run` without `--update`, so each writes its own
+receipt at `.clickthrough/runs/RUN_ID/evidence/<attempt>/result.json`. Nothing is
+deleted or overwritten. The test command must not change the product tree
+(counters, caches and logs belong outside it), or the runner rejects later
+attempts as stale and the run ends with an error.
+
+## Verdict and exit codes
+
+| Verdict | Meaning | Exit code |
+|---|---|---|
+| `stable_pass` | every attempt passed | 0 |
+| `flaky` | some passed, some failed | 3 |
+| `stable_fail` | every attempt failed | 4 |
+| `error` | infrastructure problem, no product verdict | 1 |
+
+Usage errors (such as `--times 1`) exit 2. Only `stable_pass` exits 0.
+
+The run never stops at the first pass. It stops early only on infrastructure
+errors that make more attempts meaningless: the runner refusing the target or
+a stale run identity, a missing receipt, a missing or failing reset. These are
+reported as `error` with the attempts so far, never as a product failure. Those
+attempts stay on disk and still count as evidence.
+
+The output is JSON: every attempt (number, status, exit code, receipt path), the
+counts, the verdict, `registry_updated` and `next_action`.
+
+## Recording the result
+
+`ct-repeat.py` never writes the registry (`--update` is refused). It prints the
+registry change that was not made.
+
+- `stable_pass` or `stable_fail`: the report includes `registry_patch`, the
+  fields `ct.py run --update` would have written for the last attempt. Merge it
+  into the flow in `.clickthrough/flows.yaml` by hand. Do not rerun with
+  `--update` to record it: that is one more attempt, and for a flaky flow it
+  could contradict the verdict.
+- `flaky`: do not record a pass, and do not keep only the passing receipt.
+  Register the instability as a finding: set the flow to `fail` with a
+  `failure_class` (`SOFTWARE_BUG`, or `TEST_DEFECT` if the test itself is racy),
+  a `finding` naming the passing and the failing receipts, `last_run.result`
+  pointing at a failing receipt, and a `bugs.yaml` entry.
