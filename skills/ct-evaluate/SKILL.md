@@ -47,22 +47,34 @@ Follow `.clickthrough/guide.md`. Log each step in `decisions.md`.
    output, and gives each attempt its own folder under
    `.clickthrough/runs/<run-id>/evidence/`. Reset data between flows
    (`ct-env.py reset`) if the tests do not do it themselves.
-3. **Rerun each failure once, on its own**, after a reset, through
-   `ct.py run` again: the new attempt keeps the first one's evidence. Same
-   result: real failure. Different result: record it as flaky, and treat flaky
+3. **Rerun each failure once, on its own, with a capture of every step**,
+   after a reset, through `ct.py run` again: the new attempt keeps the first
+   one's evidence. Turn on the per-step capture for this rerun: for a
+   Playwright test, `trace: 'on'` (the trace keeps a screenshot of each
+   action; add `video: 'on'` when the failure needs proof, see `ct-parallel`);
+   the quick check (`ct.py check`) saves `step-<n>.png` for every step
+   anyway; with other tools, save a screenshot or the output of each step
+   under `CT_EVIDENCE_DIR`. Same result: real failure. Different result: record it as flaky, and treat flaky
    as a failure, because users hit it too. To be sure which, use
    `python3 .clickthrough/bin/ct-repeat.py --times 5 --flow <id> ...`
    (`ct-parallel` shows the full command); `flaky` exits 3 and is never
    recorded as a pass (`docs/flaky.md`).
-4. **Walk every P0 flow by hand**, and every failed flow, through the
-   user's door, in a way that lets you see what they see (a browser or
-   screenshots for a UI; the real output for a CLI, API or library).
-   Follow the flow's steps as written. You
+4. **Walk every P0 flow by hand**, through the user's door, as its own
+   pass separate from its test, in a way that lets you see what they see (a
+   browser or screenshots for a UI; the real output for a CLI, API or
+   library). Follow the flow's steps as written. You
    are checking what tests miss: the page looks broken, the message is
    confusing or absent, the button is there but off-screen, the user is
    left with no idea what happened. Save what you saw in `evidence/walk/`.
    If you have no way to see the screen, log a tool gap and say the walk
    was not done.
+   **A failed flow that is not P0** may be walked from the per-step
+   captures of its step-3 rerun instead of being run a third time. Look at
+   every captured image or output, step by step against the flow's steps;
+   reading the step text or the test log is not a walk. If the rerun has no
+   per-step capture, or the captures do not show what the user saw, walk it
+   by hand. In `report.md`, under "Seen on the walk", list the flows walked
+   from captures and where the captures are.
    A flow you can only walk with your own browser or computer tools, not
    with a test, can be kept with `ct.py record --flow <id> --run-id <run-id>
    --target local --environment '<stack>' --observations <file>.json

@@ -113,5 +113,45 @@ class FixRecordTests(unittest.TestCase):
         self.assertIn("`ct-check.py` reports a fixed bug", text)
 
 
+class FailedFlowWalkTests(unittest.TestCase):
+    """A failed flow is rerun once with a capture of every step; that capture can be its walk.
+
+    The cut removes only the third execution: each failure keeps an independent
+    rerun through the runner (a receipt the gate reads), every P0 flow keeps a
+    walk of its own, and the report says which walks came from captures.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        steps = section(read("skills/ct-evaluate/SKILL.md"), "Steps")
+        cls.rerun = steps[steps.index("3. **"):steps.index("4. **")]
+        cls.walk = steps[steps.index("4. **"):steps.index("5. **")]
+
+    def test_rerun_goes_through_the_runner_with_a_per_step_capture(self):
+        self.assertIn("`ct.py run`", self.rerun)
+        self.assertIn("capture of every step", self.rerun)
+        self.assertIn("`trace: 'on'`", self.rerun)
+        self.assertIn("`step-<n>.png`", self.rerun)
+        self.assertIn("ct-repeat.py", self.rerun)
+
+    def test_p0_flows_keep_a_separate_walk(self):
+        self.assertIn("Walk every P0 flow by hand", self.walk)
+        self.assertIn("separate from its test", self.walk)
+
+    def test_non_p0_failures_may_be_walked_from_captures_that_were_looked_at(self):
+        self.assertIn("not P0", self.walk)
+        self.assertIn("per-step\n   captures", self.walk)
+        self.assertIn("Look at\n   every captured image", self.walk)
+        self.assertIn("is not a walk", self.walk)
+
+    def test_report_lists_flows_walked_from_captures(self):
+        self.assertIn("`report.md`", self.walk)
+        self.assertIn("flows walked\n   from captures", self.walk)
+        self.assertIn("## Seen on the walk", read("templates/report.md"))
+
+    def test_quick_check_really_saves_a_screenshot_per_step(self):
+        self.assertIn("f'step-{index}.png'", read("scripts/ct_quick.py"))
+
+
 if __name__ == "__main__":
     unittest.main()
