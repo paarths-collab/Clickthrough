@@ -162,8 +162,10 @@ One policy applies to reports and CI:
   turned off is a warning. P0 claims no probe backs are warned about.
 - An agent-reported pass (`ct.py record`) does not count, even with
   `--accept-agent-reported`, when an executed test of the same flow failed on
-  the same product fingerprint and flow definition: `CANNOT TELL
+  the same product fingerprint: `CANNOT TELL
   (agent-reported pass after an executed failure on the same product: ...)`.
+  The match is on flow id and product only, not the flow definition, so
+  editing a flow's preconditions or steps after the failure does not free it.
   Live receipts and the `ct-history.py` ledger are both read, so pruning the
   failed run does not hide it. A failing receipt that no longer validates (a
   changed artifact, a deleted `run.json`) still counts, as does a ledger record

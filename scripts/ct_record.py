@@ -39,9 +39,7 @@ def warn_executed_failure(root, flow, product_sha256):
     except ValueError as exc:
         print(f'Clickthrough: warning: could not read the run history ({exc}); the gate will check it', file=sys.stderr)
         return
-    definition = flow_digest(flow)
-    same = [x['key'] for x in failures if x['flow_id'] == flow.get('id') and x['product_sha256'] == product_sha256
-            and x['flow_sha256'] in (None, definition)]
+    same = [x['key'] for x in failures if x['flow_id'] == flow.get('id') and x['product_sha256'] == product_sha256]
     if same:
         print(f"Clickthrough: warning: {flow.get('id')} failed in an executed test on the same product "
               f"({', '.join(same[:3])}); this agent-reported pass will not count toward READY, even with "

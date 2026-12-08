@@ -461,8 +461,8 @@ def _reads_as_executed_failure(receipt):
 def executed_failures(root):
     """Executed failing receipts on record, for the readiness gate and ct.py record: live receipts plus the
     ct-history ledger, so a failure removed by ct-prune.py still counts. Each is
-    {key, flow_id, product_sha256, flow_sha256, problems}; flow_sha256 is None when only the ledger knows the
-    receipt (the ledger does not keep it); problems is [] for a receipt that validates.
+    {key, flow_id, product_sha256, problems}; problems is [] for a receipt that validates. The flow definition
+    is not compared: no approval pins it, so editing it must not free a pass.
 
     Unlike ct-history's own reports, a failure is never dropped because its receipt stopped validating:
     a ledger record of an executed failure counts whatever the live receipt now says, and a live receipt
@@ -480,29 +480,23 @@ def executed_failures(root):
         raise ValueError(str(exc))
     found = {}
 
-    def add(key, flow_id, product_sha256, problems=(), receipt=None):
+    def add(key, flow_id, product_sha256, problems=()):
         if not isinstance(flow_id, str) or not isinstance(product_sha256, str):
             return
-        flow_sha256 = receipt.get('flow_sha256') if isinstance(receipt, dict) else None
         entry = found.setdefault((key, flow_id, product_sha256), {
-            'key': key, 'flow_id': flow_id, 'product_sha256': product_sha256,
-            'flow_sha256': flow_sha256 if isinstance(flow_sha256, str) else None, 'problems': []})
+            'key': key, 'flow_id': flow_id, 'product_sha256': product_sha256, 'problems': []})
         entry['problems'].extend(p for p in problems if p not in entry['problems'])
 
     for key, fact in live.items():
         if fact['status'] == 'fail' and fact['evidence_source'] == EXECUTED:
-            try:
-                receipt = json.loads(local_file(root, key).read_text(encoding='utf-8'))
-            except (OSError, ValueError):
-                receipt = None
-            add(key, fact['flow_id'], fact['product_sha256'], receipt=receipt)
+            add(key, fact['flow_id'], fact['product_sha256'])
     for bad in invalid:
         try:
             receipt = json.loads(local_file(root, bad['path']).read_text(encoding='utf-8'))
         except (OSError, ValueError):
             receipt = None
         if _reads_as_executed_failure(receipt):
-            add(bad['path'], receipt.get('flow_id'), receipt.get('product_sha256'), bad['problems'], receipt)
+            add(bad['path'], receipt.get('flow_id'), receipt.get('product_sha256'), bad['problems'])
     problems_by_key = {bad['path']: bad['problems'] for bad in invalid}
     for key, fact in ledger.items():
         if fact['status'] != 'fail' or fact['evidence_source'] != EXECUTED:

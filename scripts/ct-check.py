@@ -21,7 +21,7 @@ and log a tool gap.
 import argparse
 import builtins
 from ct_core import (AGENT_REPORTED, CATEGORIES, EXECUTED, digest, identity, evidence_errors, executed_failures,
-                     flow_digest, item_pattern, load_review, local_file, receipt_source, surface_patterns)
+                     item_pattern, load_review, local_file, receipt_source, surface_patterns)
 import hashlib
 import json
 import os
@@ -540,8 +540,10 @@ def main():
                 if not f.get("finding"):
                     err(f"{fid}: {status} needs a one-line `finding`")
         # An agent's walk must not paper over an executed failure: a pass recorded with ct.py record
-        # does not count when a test of the same flow definition failed on this same product, even
-        # if that run was since pruned (the ct-history ledger keeps it). Matched by content, not time.
+        # does not count when a test of the same flow failed on this same product, even if that run
+        # was since pruned (the ct-history ledger keeps it). Matched by flow id and product content,
+        # not time and not the flow definition: no approval pins preconditions or steps, so editing
+        # them must not free the pass.
         passing = [f for f in flows if f.get("status") == "pass" and sources.get(f.get("id")) in (EXECUTED, AGENT_REPORTED)]
         if passing:
             try:
@@ -550,9 +552,8 @@ def main():
                 err(f"cannot read the run history to compare passes with executed failures: {exc}")
                 failures = []
             for f in passing:
-                fid, definition = f.get("id"), flow_digest(f)
-                matched = [x for x in failures if x["flow_id"] == fid
-                           and x["product_sha256"] == current["product_sha256"] and x["flow_sha256"] in (None, definition)]
+                fid = f.get("id")
+                matched = [x for x in failures if x["flow_id"] == fid and x["product_sha256"] == current["product_sha256"]]
                 if not matched:
                     continue
                 same = [x["key"] for x in matched]

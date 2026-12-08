@@ -449,6 +449,24 @@ class RecordTest(unittest.TestCase):
             self.assertTrue(any('no longer matches its ct-history ledger record' in w for w in result['warnings']),
                             result['warnings'])
 
+    def test_changing_the_flow_definition_after_an_executed_failure_does_not_free_a_walked_pass(self):
+        # Preconditions, steps and start are in the flow digest but pinned by no approval: editing them
+        # after a failure must not make a walked pass on the same product count.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            run_id = self.project(root, test_file=True)
+            self.execute(root, run_id, passing=False)
+            path = root / '.clickthrough/flows.yaml'
+            registry = yaml.safe_load(path.read_text())
+            registry['flows'][0]['preconditions'] = ['a saved value exists']
+            path.write_text(yaml.safe_dump(registry))
+            out = self.record(root, run_id, *self.walk(root, run_id))
+            self.assertEqual(out.returncode, 0, out.stderr)
+            self.assertIn('failed in an executed test on the same product', out.stderr)
+            code, result = self.gate(root, '--require-ready', '--accept-agent-reported')
+            self.assertEqual(code, 2, result)
+            self.assertIn('agent-reported pass after an executed failure on the same product: F1', result['verdict'])
+
     def test_update_edits_only_this_flows_result_in_place(self):
         # Comments and other changes made while the walk was recorded survive;
         # the old whole-file rewrite dropped the comments and refused any change.

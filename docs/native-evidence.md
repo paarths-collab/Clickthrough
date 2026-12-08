@@ -158,14 +158,15 @@ count toward READY: the verdict is CANNOT TELL and names the flows. Add
 `READY (N of M passes agent-reported, ...)` so the reader knows.
 
 A walk never outweighs a test. If an executed test of the same flow failed on
-the same product fingerprint and flow definition, an agent-reported pass does
+the same product fingerprint, an agent-reported pass does
 not count even with `--accept-agent-reported`: the verdict is
 `CANNOT TELL (agent-reported pass after an executed failure on the same
 product: ...)` and `--json` lists the failing receipts under
 `agent_reported_over_executed_failure`. The gate reads the live receipts and
 the `ct-history.py snapshot` ledger, so pruning the failed run does not hide it;
-a ledger record keeps no flow digest, so it matches on product and flow alone.
-Editing the failed run does not hide it either: a failing receipt that no
+The match is on flow id and product fingerprint only, whatever the flow
+definition says now: no approval pins preconditions, steps or start, so
+editing them after the failure does not make a walk count. Editing the failed run does not hide it either: a failing receipt that no
 longer validates (a changed artifact, a deleted `run.json`) still counts, as
 does a ledger record whatever the receipt on disk now says, and the gate warns
 that the receipt was changed. `ct.py record` prints the same warning when it records such a pass. Fix the
