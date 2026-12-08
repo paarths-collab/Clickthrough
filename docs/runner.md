@@ -142,9 +142,13 @@ One policy applies to reports and CI:
 - Confirmed open critical/high bugs block readiness regardless of flow priority.
   `wont_fix` does not waive a critical/high finding. Unconfirmed serious findings
   produce CANNOT TELL, likely NOT READY. A critical/high bug marked `fixed` is
-  invalid data unless it lists at least one flow and `fixed_in.run` names a run
-  on record (a readable `.clickthrough/runs/<run>/run.json`, or a receipt of
-  that run in the `ct-history.py` ledger once the folder is pruned). A bug only
+  invalid data unless it lists at least one flow and `fixed_in.run` holds a
+  valid executed pass of one of those flows (a live receipt `ct-history.py`
+  accepts, or that receipt in its ledger once the folder is pruned). A
+  `run.json` alone, the run that found the bug, or a pass on a product
+  fingerprint where an executed test of the flow failed does not prove the
+  fix, and `ct-history.py bugs` must not read the flow as regressed, unstable
+  or proven only by agent-reported results. A bug only
   traced or read is closed by adding the flow that proves the fix and running it.
 - P0 failures mean NOT READY. Every catalogued flow must actually run; blocked
   and traced flows are reported separately, never counted as executed.

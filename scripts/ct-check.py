@@ -248,26 +248,56 @@ def probe_outcome(root, flow):
     return ("probe " + ", ".join(problems)) if problems else None, warnings
 
 
-def run_on_record(root, run_id):
-    """Whether run_id names a run that happened: a readable .clickthrough/runs/<run>/run.json of that run, or
-    a receipt of that run in the ct-history ledger (the folder may have been pruned)."""
+NOT_ON_RECORD = ("is not a run on record (no .clickthrough/runs/<run>/run.json and no ct-history ledger entry); "
+                 "name the run that proved the fix")
+# ct-history.py bugs verdicts under which an executed pass in fixed_in.run closes a serious bug: verified,
+# or nothing failed before the fix (a bug only traced or read). fix_agent_reported_only is accepted only
+# when no executed test failed before the fix (only a walk did); see fix_proof_problem.
+FIX_ACCEPTED = ("fix_verified", "no_failing_run_before_fix", "fix_agent_reported_only")
+
+
+def fix_proof_problem(root, bug_flows, run_id):
+    """Why fixed_in.run does not prove a serious bug's fix, or None when it does.
+
+    The run must hold, for one of the bug's flows, a receipt that ct-history.py accepts (live and valid, or in
+    its ledger) of an executed pass; no executed failure of that flow may share that pass's product fingerprint
+    (the run that found the bug, a flaky rerun); and ct-history.py bugs, anchored on that run, must not read the
+    flow as regressed, unstable, unproven or proven only by agent-reported results. A run.json alone is not proof."""
     if not isinstance(run_id, str) or not run_id or "/" in run_id or "\\" in run_id or run_id in (".", ".."):
-        return False
-    try:
-        meta = json.loads(local_file(root, f".clickthrough/runs/{run_id}/run.json").read_text(encoding="utf-8"))
-        if isinstance(meta, dict) and meta.get("run_id") == run_id:
-            return True
-    except (OSError, ValueError):
-        pass
+        return NOT_ON_RECORD
     import importlib.util
     spec = importlib.util.spec_from_file_location("ct_history", os.path.join(os.path.dirname(os.path.abspath(__file__)), "ct-history.py"))
     history = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(history)
     try:
-        ledger = history.read_ledger(Path(root))[0]
-    except history.Invalid:
-        return False
-    return any(fact["run_id"] == run_id for fact in ledger.values())
+        facts = list(history.merged_history(Path(root))[0].values())
+    except history.Invalid as exc:
+        return f"cannot be checked: {exc}"
+    if not any(f["run_id"] == run_id for f in facts) and not os.path.isfile(
+            os.path.join(root, ".clickthrough", "runs", run_id, "run.json")):
+        return NOT_ON_RECORD
+    reasons = [] if bug_flows else ["the bug lists no flow"]
+    for fid in bug_flows:
+        seq = sorted((f for f in facts if f["flow_id"] == fid), key=history.order)
+        passes = [f for f in seq if f["run_id"] == run_id and f["status"] == "pass" and f["evidence_source"] == EXECUTED]
+        failed_on = {f["product_sha256"] for f in seq if f["status"] == "fail" and f["evidence_source"] == EXECUTED}
+        if not passes:
+            reasons.append(f"{fid}: the run holds no valid executed pass of this flow")
+            continue
+        if all(p["product_sha256"] in failed_on for p in passes):
+            reasons.append(f"{fid}: an executed test of this flow also failed on the product that passed")
+            continue
+        verdict = history.assess_flow_fix(seq, run_id, None)["verdict"]
+        if verdict == "fix_agent_reported_only":
+            fix_at = min(history.order(f) for f in seq if f["run_id"] == run_id)
+            if any(f["status"] == "fail" and f["evidence_source"] == EXECUTED and f["run_id"] != run_id
+                   and history.order(f) < fix_at for f in seq):
+                reasons.append(f"{fid}: {history.BUG_TEXT[verdict]}")
+                continue
+        if verdict in FIX_ACCEPTED:
+            return None
+        reasons.append(f"{fid}: {history.BUG_TEXT[verdict]}")
+    return "does not prove the fix (" + "; ".join(reasons) + "); run a flow that shows the fix and name that run"
 
 
 def main():
@@ -616,16 +646,15 @@ def main():
                     if not isinstance(fixed, dict) or not fixed.get("commit") or not fixed.get("run"):
                         err(f"bug {b.get('id')}: fixed needs fixed_in (commit and the run that proved it)")
                     elif b.get("severity") in ("critical", "high"):
-                        # A serious bug is closed by a run that exists, of a flow that shows the fix,
-                        # not by declaration (D2-6). The run may be pruned if the ledger kept it.
+                        # A serious bug is closed by an executed pass of a flow that shows the fix, in the
+                        # named run, not by declaration (D2-6). The run may be pruned if the ledger kept it.
                         if not (b.get("flows") or []):
                             err(f"bug {b.get('id')}: a {b.get('severity')} bug marked fixed lists no flow; add the "
                                 "flow that proves the fix to flows.yaml and to the bug's `flows`, run it, and "
                                 "name that run in fixed_in.run")
-                        if not run_on_record(root, fixed.get("run")):
-                            err(f"bug {b.get('id')}: fixed_in.run {fixed.get('run')!r} is not a run on record (no "
-                                ".clickthrough/runs/<run>/run.json and no ct-history ledger entry); name the run "
-                                "that proved the fix")
+                        problem = fix_proof_problem(root, b.get("flows") or [], fixed.get("run"))
+                        if problem:
+                            err(f"bug {b.get('id')}: fixed_in.run {fixed.get('run')!r} {problem}")
                 if b.get("status") == "duplicate" and (b.get("duplicate_of") not in bug_ids or b.get("duplicate_of") == b.get("id")):
                     err(f"bug {b.get('id')}: duplicate needs a different registered duplicate_of")
                 for fid in b.get("flows") or []:
