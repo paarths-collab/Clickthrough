@@ -17,13 +17,30 @@ products before generalizing from the bundled web demos.
 python3 scripts/ct-benchmark.py experiment/scorecard.csv
 ```
 
-The summarizer groups exact product commit/harness/model/audit-index cohorts and
-reports medians, cost per confirmed issue (tokens and minutes per found or extra
-real issue) and, for repeat audits, totals of regressions caught and missed,
-false alarms and wrong verdicts. First audits (`audit_index` 1 or blank) and
-repeat audits are listed separately and never pooled. It labels cohorts with
-fewer than two runs per condition, or with unequal budgets, instead of claiming
-a comparison; only comparison-ready repeat cohorts go into the per-model totals.
+The summarizer groups exact product commit/harness/model/audit-index cohorts
+and, for the skills condition, pack revision (the `pack_revision` column; the
+baseline has no pack). Skills runs of different pack revisions are separate
+cohorts and are never pooled. A blank revision, as in every row recorded before
+the column existed, is reported as "pack revision unknown" and is not
+comparable. It reports medians, cost per confirmed issue (tokens and minutes
+per found or extra real issue) and, for repeat audits, totals of regressions
+caught and missed, false alarms and wrong verdicts. First audits (`audit_index`
+1 or blank) and repeat audits are listed separately and never pooled.
+
+It labels a cohort as not comparison-ready, and says why, when it has fewer than
+two runs per condition, unequal or (for repeat audits) unrecorded budgets,
+unequal or missing `prior_run` (both conditions must get the same prior report),
+or an unknown pack revision. Repeat cohorts are marked `measurement: true` only
+when their change set is listed as held-out in
+`experiment/answer-key/change-sets.md`. Dev sets and sets missing from that file
+are still summarized but marked `measurement: false` and never pooled. Only
+comparison-ready, measurement cohorts go into the per-model, per-pack-revision
+totals.
+
+A scorecard row that contradicts itself stops the summary with exit code 2 and
+the run id: `found` above `truth_total`, `missed` other than `truth_total -
+found`, `found_with_evidence` above `found`, `wrong_ready` not yes or no, or
+`condition` not baseline or skills. Blank numbers stay unknown, not zero.
 
 ## Repeat audits
 
