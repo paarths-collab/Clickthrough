@@ -45,6 +45,7 @@ SURFACE_TYPES = {"nav", "page", "form", "action", "message", "empty_state",
                  "endpoint", "mcp_tool", "cli", "job", "notification", "data"}
 SOURCES = {"intent", "code", "both"}
 PRIORITIES = {"P0", "P1", "P2"}
+SEVERITIES = ("critical", "high", "medium", "low")  # most severe first
 VARIANTS = {"normal", "alternate", "wrong_input", "not_allowed", "abuse", "interrupted",
             "empty", "return_visit", "handoff"}
 STATUSES = {"untested", "pass", "fail", "unverified", "blocked", "likely_broken"}
@@ -730,6 +731,28 @@ def main():
                             err(f"bug {b.get('id')}: fixed_in.run {fixed.get('run')!r} {problem}")
                 if b.get("status") == "duplicate" and (b.get("duplicate_of") not in bug_ids or b.get("duplicate_of") == b.get("id")):
                     err(f"bug {b.get('id')}: duplicate needs a different registered duplicate_of")
+                elif b.get("status") == "duplicate":
+                    # A duplicate leaves the verdict, so it must point at a bug that stays in it and is
+                    # at least as severe: otherwise marking bugs duplicate removes them with no run behind it.
+                    other = next(x for x in bug_list if x.get("id") == b["duplicate_of"])
+                    if other.get("status") == "duplicate":
+                        end, seen = other, {b.get("id")}
+                        while end is not None and end.get("status") == "duplicate" and end.get("id") not in seen:
+                            seen.add(end.get("id"))
+                            end = next((x for x in bug_list if x.get("id") == end.get("duplicate_of")), None)
+                        loop = end is None or end.get("status") == "duplicate"
+                        err(f"bug {b.get('id')}: duplicate_of {other.get('id')} is itself marked duplicate; "
+                            + ("the duplicates point at each other, so none of them is left open"
+                               if loop else f"name the bug it duplicates ({end.get('id')})"))
+                    elif (b.get("severity") in SEVERITIES and other.get("severity") in SEVERITIES
+                          and SEVERITIES.index(b["severity"]) < SEVERITIES.index(other["severity"])):
+                        err(f"bug {b.get('id')}: a {b['severity']} bug cannot be a duplicate of {other['severity']} bug "
+                            f"{other.get('id')}; raise the severity of {other.get('id')} instead")
+                listed = [f for f in flows if f.get("id") in (b.get("flows") or [])]
+                if b.get("status") == "open" and listed and len(listed) == len(set(b["flows"])) \
+                        and all(f.get("status") == "pass" for f in listed):
+                    warn(f"bug {b.get('id')}: open, but every flow it lists passes ({', '.join(sorted(set(b['flows'])))}): "
+                         "record the fix (fixed_in) or list a flow that reproduces it")
                 for fid in b.get("flows") or []:
                     if fid not in flow_ids:
                         err(f"bug {b.get('id')}: flow {fid} is not in flows.yaml")

@@ -1111,3 +1111,56 @@ class DeployedTargetTest(unittest.TestCase):
         self.assertEqual(self.verdict(out), "READY (1 of 1 passes agent-reported, not executed by a test; accepted with "
                          "--accept-agent-reported; 1 of 1 passes ran against a deployed target whose build was not "
                          "checked against this checkout; accepted with --accept-deployed-target)")
+
+
+def bug(ident, severity="critical", status="open", **fields):
+    return {"id": ident, "title": "Other tenants' invoices visible", "severity": severity, "status": status,
+            "how_known": "read", "where": "app.py:1", "confidence": "high", **fields}
+
+
+class BugRegisterEditTest(unittest.TestCase):
+    """A serious bug must not leave the gate through an edit to bugs.yaml alone."""
+    run_check, verdict = CheckTest.run_check, CheckTest.verdict
+
+    def test_two_critical_bugs_marked_duplicates_of_each_other_are_an_error(self):
+        bugs = [bug("B1", status="duplicate", duplicate_of="B2"), bug("B2", status="duplicate", duplicate_of="B1")]
+        code, out = self.run_check(BASE, bugs=bugs, extra_args=("--require-ready",))
+        self.assertEqual(code, 1, out)
+        self.assertIn("ERROR bug B1: duplicate_of B2 is itself marked duplicate", out)
+        self.assertIn("ERROR bug B2: duplicate_of B1 is itself marked duplicate", out)
+        self.assertNotEqual(self.verdict(out), "READY")
+
+    def test_a_duplicate_of_a_duplicate_is_an_error_even_without_a_loop(self):
+        bugs = [bug("B1"), bug("B2", status="duplicate", duplicate_of="B1"), bug("B3", status="duplicate", duplicate_of="B2")]
+        code, out = self.run_check(BASE, bugs=bugs)
+        self.assertEqual(code, 1, out)
+        self.assertIn("ERROR bug B3: duplicate_of B2 is itself marked duplicate; name the bug it duplicates (B1)", out)
+        self.assertNotIn("bug B2: duplicate_of", out)
+
+    def test_a_critical_bug_cannot_be_filed_as_a_duplicate_of_a_low_one(self):
+        bugs = [bug("B1", severity="low"), bug("B2", status="duplicate", duplicate_of="B1")]
+        code, out = self.run_check(BASE, bugs=bugs, extra_args=("--require-ready",))
+        self.assertEqual(code, 1, out)
+        self.assertIn("ERROR bug B2: a critical bug cannot be a duplicate of low bug B1; raise the severity of B1 instead", out)
+
+    def test_a_duplicate_of_an_open_bug_of_the_same_severity_is_valid_and_the_open_bug_still_blocks(self):
+        bugs = [bug("B1"), bug("B2", status="duplicate", duplicate_of="B1"), bug("B3", severity="low", status="duplicate", duplicate_of="B1")]
+        code, out = self.run_check(BASE, bugs=bugs)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.verdict(out), "CANNOT TELL, likely NOT READY (unresolved critical/high findings)")
+
+    def test_a_fixed_critical_bug_with_no_flow_does_not_reach_ready(self):
+        # Already enforced before this change (as an error); kept here so the ticket's case stays covered.
+        bugs = [bug("B1", status="fixed", flows=[], fixed_in={"commit": "x", "run": "r1"})]
+        code, out = self.run_check(BASE, bugs=bugs, extra_args=("--require-ready",))
+        self.assertEqual(code, 1, out)
+        self.assertIn("bug B1: a critical bug marked fixed lists no flow", out)
+
+    def test_an_open_bug_whose_flows_all_pass_is_warned_about(self):
+        bugs = [bug("B1", severity="low", flows=["F1"])]
+        code, out = self.run_check(BASE, bugs=bugs)
+        self.assertEqual((code, self.verdict(out)), (0, "READY"), out)
+        self.assertIn("WARN  bug B1: open, but every flow it lists passes (F1): record the fix (fixed_in) or list a "
+                      "flow that reproduces it", out)
+        code, out = self.run_check(BASE, bugs=[bug("B1", severity="low")])
+        self.assertNotIn("every flow it lists passes", out)

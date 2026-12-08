@@ -152,6 +152,11 @@ One policy applies to reports and CI:
   executed test failed before it), the fix counts only with
   `--accept-agent-reported`, and the gate warns that it did. A bug only
   traced or read is closed by adding the flow that proves the fix and running it.
+- A bug marked `duplicate` leaves the verdict, so its `duplicate_of` must
+  name a bug that is not itself a duplicate (two bugs that point at each
+  other are invalid data) and that is at least as severe: a critical bug
+  cannot be a duplicate of a low one. An open bug whose listed flows all pass
+  is a warning: record the fix, or list a flow that reproduces it.
 - P0 failures mean NOT READY. Every catalogued flow must actually run; blocked
   and traced flows are reported separately, never counted as executed.
   Without a current plan approval, which is what settles flow priorities, a
