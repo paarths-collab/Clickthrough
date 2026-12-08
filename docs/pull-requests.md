@@ -33,6 +33,17 @@ gate could never reach READY. Flows for `staging` or `production` targets, flows
 without a `test_file`, and anything else not run in CI stay unverified, and the
 verdict says so.
 
+**What is tested, and what is not.** `tests/test_ci_template.py` runs the
+template's `run:` steps in order with `bash -e` in a fixture project (a ready
+flow, a failing flow, an unconfigured `CT_TEST_RUNNER` and a failing early
+step), with no network, Docker or GitHub. That proves the shell, the embedded
+Python and `ct-summary.py` work together on one machine. It does not prove the
+workflow works on GitHub: the `uses:` steps (checkout, setup-python, artifact
+upload) are skipped, and nothing there checks that the pinned actions accept
+these inputs, that the summary renders as intended, that annotations appear on
+the pull request, or that the artifact uploads. Run the template once in your
+own repository before you rely on it as a required check.
+
 ## What you see
 
 Four outcomes, never blurred:
@@ -81,8 +92,9 @@ python3 .clickthrough/bin/ct-summary.py --input check.json --exit-code "$code"
 
 Options: `--markdown FILE` (`-` for standard output; default `$GITHUB_STEP_SUMMARY`
 when set, appended, else standard output), `--annotations`, `--junit FILE`,
-`--accept-agent-reported` (with `--run`, passed to the checker). Passing
-`--exit-code` lets the script catch a checker that crashed after printing READY.
+`--accept-agent-reported` (with `--run`, passed to the checker). Missing parent
+folders of the `--junit` file are created, so the JUnit file exists even when an
+early step failed in a fresh checkout. Passing `--exit-code` lets the script catch a checker that crashed after printing READY.
 Usage mistakes exit 1, never 2.
 
 ## Safety choices

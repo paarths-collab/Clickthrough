@@ -485,11 +485,13 @@ class Parser(argparse.ArgumentParser):
         sys.exit(1)
 
 
-def write(path, text, append):
+def write(path, text, append, make_parents=False):
     if path == "-":
         sys.stdout.write(text)
         sys.stdout.flush()
         return
+    if make_parents:
+        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     with open(path, "a" if append else "w", encoding="utf-8", errors="replace") as handle:
         handle.write(text)
 
@@ -518,7 +520,8 @@ def main(argv=None):
     try:
         write(md_path, render_markdown(result), append=(md_path == summary_env))
         if args.junit:
-            write(args.junit, render_junit(result), append=False)
+            # The runs folder is Git-ignored, so a fresh checkout has none when an early step failed.
+            write(args.junit, render_junit(result), append=False, make_parents=True)
     except OSError as exc:
         sys.stderr.write("ct-summary: cannot write output: %s\n" % exc)
         failed = True
