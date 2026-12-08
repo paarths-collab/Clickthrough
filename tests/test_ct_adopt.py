@@ -842,6 +842,20 @@ class ConvertTest(TempProject):
         _, data = self.convert(self.report(xml))
         self.assertEqual([a['passed'] for a in data], [True, False])
 
+    def test_unknown_encoding_and_deep_nesting_are_clean_refusals(self):
+        cases = (('enc.xml', 'from-junit', '<?xml version="1.0" encoding="x-no-such-encoding"?><testsuite><testcase name="a"/></testsuite>',
+                  'encoding'),
+                 ('deep.json', 'from-json', '[' * 100000 + ']' * 100000, 'nested too deeply'),
+                 ('deep-obj.json', 'from-json', '{"testResults": ' + '[' * 100000 + ']' * 100000 + '}', 'nested too deeply'))
+        for name, kind, text, needle in cases:
+            with self.subTest(name):
+                result, data = self.convert(self.report(text, name), kind)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertNotIn('Traceback', result.stderr)
+                self.assertIn('ct-adopt: error:', result.stderr)
+                self.assertIn(needle, result.stderr)
+                self.assertIsNone(data)
+
     def test_json_that_is_not_a_known_report_or_has_no_tests(self):
         for label, text, code in (('unknown shape', '{"hello": 1}', 1), ('garbage', 'not json at all', 1),
                                   ('jest none', '{"testResults": []}', 3), ('rspec none', '{"examples": []}', 3),

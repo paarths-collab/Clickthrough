@@ -569,6 +569,8 @@ def refuse_declarations(data):
         raise BadInput('report contains a DOCTYPE or ENTITY declaration; not accepted')
     except expat.ExpatError as error:
         raise BadInput('report is not valid XML: ' + sanitize(error, 120))
+    except (LookupError, ValueError) as error:
+        raise BadInput('report declares an XML encoding that cannot be read: ' + sanitize(error, 120))
 
 
 ANSI_BYTES = re.compile(rb'(?:\x1b|&#0*27;|&#[xX]0*1[bB];)\[[0-9;?]*[ -/]*[@-~]')
@@ -608,6 +610,8 @@ def junit_results(data, since=None, notes=None):
         root = ET.fromstring(data)
     except ET.ParseError as error:
         raise BadInput('report is not valid XML: ' + sanitize(error, 120))
+    except (LookupError, ValueError) as error:
+        raise BadInput('report declares an XML encoding that cannot be read: ' + sanitize(error, 120))
     if root.tag not in ('testsuites', 'testsuite'):
         raise BadInput(f'not a JUnit report: root element is <{sanitize(root.tag, 40)}>')
     if since is not None:
@@ -675,6 +679,8 @@ def json_results(data, since):
     text = data.decode('utf-8', errors='replace')
     try:
         doc = json.loads(text)
+    except RecursionError:
+        raise BadInput('report is nested too deeply to read')
     except ValueError:
         doc = None
         events = []
@@ -684,7 +690,7 @@ def json_results(data, since):
                 continue
             try:
                 item = json.loads(line)
-            except ValueError:
+            except (ValueError, RecursionError):
                 continue
             if isinstance(item, dict) and 'Action' in item:
                 events.append(item)
@@ -883,7 +889,10 @@ def convert(args, kind):
     since = parse_since(args.since)
     data = load_report(args.report, since)
     notes = []
-    results = junit_results(data, since, notes) if kind == 'junit' else json_results(data, since)
+    try:
+        results = junit_results(data, since, notes) if kind == 'junit' else json_results(data, since)
+    except RecursionError:
+        raise BadInput('report is nested too deeply to read')
     assertions, skipped = to_assertions(results, args.allow_skips, args.case_id, args.check_id)
     for note in notes:
         print('ct-adopt: note: ' + note, file=sys.stderr)
