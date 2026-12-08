@@ -117,24 +117,41 @@ def tree_of(project, sha):
 # ---- does the verdict belong to this commit? -----------------------------------------
 
 def uncommitted_product_changes(project):
-    """Paths that differ from HEAD (staged, unstaged or untracked, not ignored), leaving out what the
-    product fingerprint leaves out (ct_core.left_out_of_product): Clickthrough's own folders at the root
-    only, .mcp.json at the root and untracked tool caches. A nested src/.agents/ file is product."""
+    """Paths that differ from HEAD (staged, unstaged or untracked, not ignored) inside the project, relative
+    to it, leaving out what the product fingerprint leaves out (ct_core.left_out_of_product): Clickthrough's
+    own folders at the root only, .mcp.json at the root and untracked tool caches. A nested src/.agents/
+    file is product. git status names paths from the repository root, so the project's prefix is taken off
+    first. A rename or copy counts when either side is product, and when it crosses the project's edge."""
+    code, prefix = git(project, "rev-parse", "--show-prefix")
+    if code != 0:
+        raise Refusal("`git rev-parse` failed, so it is unknown whether the tree matches HEAD.")
+    prefix = prefix.strip()
     code, out = git(project, "status", "--porcelain=v1", "-z", "--untracked-files=all")
     if code != 0:
         raise Refusal("`git status` failed, so it is unknown whether the tree matches HEAD.")
     entries, paths, left_out = out.split("\0"), [], left_out_of_product(project)
+
+    def inside(path):
+        """The project-relative path, or None for a path outside the project."""
+        return path[len(prefix):] if path.startswith(prefix) else None
+
     i = 0
     while i < len(entries):
         entry = entries[i]
         i += 1
         if len(entry) < 4:
             continue
-        if entry[0] in "RC":
-            i += 1  # the original path follows a rename or copy
-        path = entry[3:]
-        if not left_out(path):
-            paths.append(path)
+        sides = [entry[3:]]
+        if entry[0] in "RC" or entry[1] in "RC":
+            sides.append(entries[i] if i < len(entries) else "")  # the original path follows a rename or copy
+            i += 1
+        mine = [inside(side) for side in sides if side]
+        if all(rel is None for rel in mine):
+            continue  # entirely outside the project
+        crosses = any(rel is None for rel in mine)
+        product = [rel for rel in mine if rel is not None and not left_out(rel)]
+        if product or crosses:
+            paths.append(product[0] if product else next(rel for rel in mine if rel is not None))
     return paths
 
 
