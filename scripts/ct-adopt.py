@@ -642,14 +642,16 @@ def junit_results(data, since=None, notes=None):
             if tag in kids:
                 outcome = label
                 message = element_message(kids[tag])
-                if tag == 'skipped' and kids[tag].get('type') == 'pytest.xfail' \
-                        and not (kids[tag].get('message') or '').lstrip().startswith('[NOTRUN]'):
+                if tag == 'skipped' and kids[tag].get('type') == 'pytest.xfail':
                     # pytest writes an expected failure as <skipped type="pytest.xfail">: a test that failed
                     # under an xfail marker, or that called pytest.xfail() part-way. xfail(run=False) is
-                    # written the same way with a "[NOTRUN]" message: it never ran, so it stays a skip.
-                    # A non-strict xpass is written as a plain pass and a strict one as a <failure>, so
-                    # those keep pytest's own result.
-                    outcome = 'xfail'
+                    # written the same way with a message starting "[NOTRUN]", but so is an xfail that ran
+                    # whose author's reason starts with that text: nothing in the file tells them apart.
+                    # Unsure, it is never treated as a skip (which --allow-skips would drop): it is an
+                    # expected failure that may not have run, not passed. A non-strict xpass is written as a
+                    # plain pass and a strict one as a <failure>, so those keep pytest's own result.
+                    outcome = 'xfail-notrun' if (kids[tag].get('message') or '').lstrip().startswith('[NOTRUN]') \
+                        else 'xfail'
                 break
         results.append({'name': case.get('name') or '(unnamed test)', 'group': case.get('classname') or '',
                         'outcome': outcome, 'message': message})
@@ -911,10 +913,12 @@ def to_assertions(results, allow_skips, case_ids, check_ids):
             if allow_skips:
                 continue
             observed, passed = 'skipped: the test did not run', False
-        elif r['outcome'] == 'xfail':
+        elif r['outcome'] in ('xfail', 'xfail-notrun'):
             # Never a pass of the flow, and not a skip either, so --allow-skips does not drop it.
             message = sanitize(r['message'], MESSAGE_CAP)
             observed = ('expected failure (xfail): pytest reports it as expected to fail, not as passed'
+                        + ('; it may not have run ("[NOTRUN]" is written both for xfail(run=False) and for a '
+                           'reason that starts with it)' if r['outcome'] == 'xfail-notrun' else '')
                         + (': ' + message if message else ''))
             passed = False
         else:
@@ -947,7 +951,7 @@ def convert(args, kind):
     out = args.out or os.environ.get('CT_ASSERTIONS_FILE')
     failing = sum(1 for a in assertions if not a['passed'])
     summary = f'{len(assertions)} assertions, {failing} not passed, {skipped} skipped' + (' (omitted by --allow-skips)' if args.allow_skips and skipped else '')
-    expected_failures = sum(1 for r in results if r['outcome'] == 'xfail')
+    expected_failures = sum(1 for r in results if r['outcome'] in ('xfail', 'xfail-notrun'))
     if expected_failures:
         summary += f', {expected_failures} expected failure(s) (xfail), counted as not passed'
     if out:

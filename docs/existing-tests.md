@@ -183,9 +183,11 @@ ct-adopt.py from-json  report.json --since 2026-01-05T10:00:00Z
   runner keeps in `output.txt`.
 - A pytest expected failure (`xfail`, written as `<skipped type="pytest.xfail">`)
   is recorded as "expected failure (xfail)" with `passed: false`: it is not
-  evidence that the flow works, and `--allow-skips` does not leave it out. An
-  xfail that never ran (`xfail(run=False)`, message `[NOTRUN] ...`) is a skip like
-  any other. An unexpected pass keeps pytest's own result: a
+  evidence that the flow works, and `--allow-skips` does not leave it out. pytest
+  writes `xfail(run=False)` with a message starting `[NOTRUN]`, but an xfail that
+  ran and whose reason starts with that text is written identically, so the report
+  cannot say whether it ran: such a test is recorded the same way (not passed,
+  never left out) with "it may not have run". An unexpected pass keeps pytest's own result: a
   non-strict `xpass` is written as a plain pass and counts as passed; with
   `xfail_strict` it is a failure.
 - JUnit `failure` and `error` and the other runners' failed states are `passed:

@@ -560,27 +560,36 @@ class ConvertTest(TempProject):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual([a['passed'] for a in data], [False])
 
-    def test_pytest_xfail_that_never_ran_is_a_skip(self):
-        # @pytest.mark.xfail(run=False) and an imperative pytest.xfail() call, as pytest --junitxml writes them.
+    def test_pytest_xfail_marked_notrun_is_never_dropped_and_claims_neither_way(self):
+        # pytest writes xfail(run=False) as message="[NOTRUN] <reason>", but an xfail that ran and failed with
+        # a reason the author began with "[NOTRUN]" is written byte for byte the same. Unsure whether it ran,
+        # so it stays not passed, says it may not have run, and --allow-skips never drops it.
         xml = junit('<testcase classname="t" name="test_ok"/>',
                     '<testcase classname="t" name="test_never_run"><skipped type="pytest.xfail" '
                     'message="[NOTRUN] crashes the interpreter, bug 12" /></testcase>',
+                    '<testcase classname="t" name="test_ran_with_that_reason"><skipped type="pytest.xfail" '
+                    'message="[NOTRUN] on CI only, see bug 14" /></testcase>',
                     '<testcase classname="t" name="test_imperative"><skipped type="pytest.xfail" '
                     'message="backend not deployed" /></testcase>')
-        result, data = self.convert(self.report(xml))
-        self.assertEqual(result.returncode, 0, result.stderr)
-        by = {a['expected']: a for a in data}
-        self.assertEqual((by['test_never_run']['passed'], by['test_never_run']['observed']),
-                         (False, 'skipped: the test did not run'))
-        self.assertFalse(by['test_imperative']['passed'])
-        self.assertNotIn('ran and failed', by['test_imperative']['observed'])  # no claim it ran to a failure
-        self.assertIn('expected failure (xfail)', by['test_imperative']['observed'])
-        result, data = self.convert(self.report(xml), 'from-junit', None, '--allow-skips')
-        self.assertEqual([a['expected'] for a in data], ['test_ok', 'test_imperative'])
-        # Only never-run xfails: nothing was executed, as before.
+        for extra in ((), ('--allow-skips',)):
+            with self.subTest(extra):
+                result, data = self.convert(self.report(xml), 'from-junit', None, *extra)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                by = {a['expected']: a for a in data}
+                self.assertEqual(sorted(by), ['test_imperative', 'test_never_run', 'test_ok', 'test_ran_with_that_reason'])
+                for name in ('test_never_run', 'test_ran_with_that_reason'):
+                    observed = by[name]['observed']
+                    self.assertFalse(by[name]['passed'])
+                    self.assertNotIn('did not run', observed)
+                    self.assertNotIn('ran and failed', observed)
+                    self.assertIn('may not have run', observed)
+                self.assertFalse(by['test_imperative']['passed'])
+                self.assertNotIn('ran and failed', by['test_imperative']['observed'])
+                self.assertIn('expected failure (xfail)', by['test_imperative']['observed'])
+        # A report of only such tests is converted, all not passed, rather than refused as all skipped.
         result, data = self.convert(self.report(junit('<testcase name="a"><skipped type="pytest.xfail" message="[NOTRUN] x"/></testcase>')))
-        self.assertEqual(result.returncode, 3)
-        self.assertIn('skipped', result.stderr)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([a['passed'] for a in data], [False])
 
     def test_stale_report_is_refused(self):
         xml = junit('<testcase name="a"/>')
