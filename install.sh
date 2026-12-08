@@ -196,7 +196,7 @@ done
 
 ignore="$project/.gitignore"
 # Run logs can contain secrets; .results/ is the test tool's scratch output.
-for line in '.clickthrough/runs/' '.clickthrough/proof/' '.clickthrough-backups/' '.ct-install.lock' 'clickthrough-tests/.results/'; do
+for line in '.clickthrough/runs/' '.clickthrough/proof/' '.clickthrough/complaints/' '.clickthrough-backups/' '.ct-install.lock' 'clickthrough-tests/.results/'; do
   if [ -f "$ignore" ] && grep -qxF "$line" "$ignore"; then
     echo "ignore   -> .gitignore already has $line"
   else
