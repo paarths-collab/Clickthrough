@@ -41,10 +41,11 @@ the inventory review, each with the same current / not current answer.
 `inventory` records the reconciliation of .clickthrough/inventory.json as
 `inventory_review` in flows.yaml: reviewer, date, notes, and the inventory's
 `items_sha256` and `items_count` (plus its `product_sha256`). It prints the
-entries per kind; run it only after the reviewer went through that list, the
-scan limits and the runtime and docs. The review stays current while the
-entries stay the same, and goes stale when one is added, removed or renamed.
-The inventory must be current (regenerate it first); only the
+number of entries per kind; run it only after the reviewer went through the
+inventory, its scan limits and the runtime and docs. `items_sha256` and
+`items_count` record exactly which entries the reviewer saw (any entry added,
+removed or renamed gives a different digest); `list` compares them with the
+current inventory. The inventory must be current (regenerate it first); only the
 `inventory_review` value in flows.yaml changes.
 
 Exit 1 if any case was refused (the others are still recorded), or if the
