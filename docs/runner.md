@@ -227,7 +227,33 @@ One policy applies to reports and CI:
   the gate can see. A failing receipt that no longer validates (a
   changed artifact, a deleted `run.json`) still counts, as does a ledger record
   whatever the receipt on disk now says; the gate warns that it was changed.
-  An executed pass after such a failure is a warning: rerun with ct-repeat.
+  An executed pass after such a failure, once the test file changed, is a
+  warning: rerun with ct-repeat.
+- A flow whose registry entry is an executed pass, but for which an executed
+  failure with the same product fingerprint and the same test hash is on
+  record (live receipts and the `ct-history.py` ledger), is flaky. For a P0
+  flow, and for any flow while no current plan approval settles priorities,
+  the verdict is `CANNOT TELL (flaky on this product and test: F001 failed in
+  <receipt>, passed in <receipt>; see docs/flaky.md)`; otherwise it is a
+  warning. `--json` lists them in `flaky`. More passes never clear it. It
+  clears when the product or the test file changes, or when a person records
+  an excuse in `.clickthrough/approvals.yaml` (guard it with `ct-guard.py`):
+
+  ```yaml
+  flaky:
+    F001:
+      excused_by: Dana Lee
+      excused_on: 2026-12-08
+      reason: the CI runner lost its network during that run
+      receipts:
+        - .clickthrough/runs/RUN_ID/evidence/ATTEMPT/result.json
+  ```
+
+  The excuse must name who, why and every failing receipt, so a failure
+  recorded later brings the finding back. READY then names the person and the
+  reason. The gate cannot prove a person wrote it. A failing receipt whose
+  unpassed assertions are all `outcome: not_checked` observed nothing and is
+  not counted; a failing receipt with no known test hash is counted.
 - Fresh-session review records (`ct-review.py`, see `docs/fresh-review.md`)
   are read from every run folder, not only the current run. An edited or
   malformed record, an unreadable `reviews` folder, and a `reviews` folder

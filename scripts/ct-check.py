@@ -110,9 +110,24 @@ def load_approvals(root):
         return {}
     with open(path, encoding="utf-8") as handle:
         data = yaml.safe_load(handle) or {}
-    if not isinstance(data, dict) or any(not isinstance(data.get(k) or {}, dict) for k in ("cases", "plan")):
-        raise ValueError("expected an object with `cases` and `plan` mappings")
+    if not isinstance(data, dict) or any(not isinstance(data.get(k) or {}, dict) for k in ("cases", "plan", "flaky")):
+        raise ValueError("expected an object with `cases` and `plan` mappings (and an optional `flaky` mapping)")
     return data
+
+
+def flaky_excuse(entry, failed_in):
+    """The excuse a person recorded in APPROVALS under `flaky: {flow id: ...}` if it covers these failing
+    receipts, else None. It must name who (`excused_by`), why (`reason`) and every failing receipt
+    (`receipts`): a failure recorded later is not covered, so the finding comes back. More passes never
+    clear a flaky finding; only this, or changed product or test content, does."""
+    if not isinstance(entry, dict):
+        return None
+    by, reason, receipts = entry.get("excused_by"), entry.get("reason"), entry.get("receipts")
+    if not isinstance(by, str) or not by.strip() or not isinstance(reason, str) or not reason.strip():
+        return None
+    if not isinstance(receipts, list) or not set(failed_in) <= {str(x) for x in receipts}:
+        return None
+    return {"excused_by": by.strip(), "reason": reason.strip(), "excused_on": str(entry.get("excused_on") or "")}
 
 
 def read_coverage_checks(root):
@@ -576,6 +591,7 @@ def main():
     targets = {}  # flow id -> environment.target of its receipt, for flows with a result
     stated_revisions = {}  # flow id -> environment.deployed_revision, as the caller of ct.py stated it; never verified
     unbound = []  # flows whose executed receipt does not record the test helpers it ran with
+    flaky = []  # executed passes of a flow that also failed on the same product and test (docs/flaky.md)
     if stage >= 3:
         current = identity(root)
         support = support_digest(root, data)
@@ -675,6 +691,25 @@ def main():
                     overridden[fid] = same
                     warn(f"{fid}: agent-reported pass, but an executed test of this flow failed on the same product "
                          f"({', '.join(same[:3])}); the pass does not count. Fix the product or the test and rerun it")
+                    continue
+                # Same product and same test, two outcomes: flaky. A failing receipt that only says a step
+                # could not run observed nothing, so it is not one of the outcomes; one whose test hash is
+                # unknown is treated as the same test.
+                test_hash = (read_receipt(root, f) or {}).get("test_sha256")
+                failed_in = []
+                for x in matched:
+                    if test_hash not in x["test_sha256s"] and None not in x["test_sha256s"]:
+                        continue
+                    try:
+                        live = json.loads(local_file(root, x["key"]).read_text(encoding="utf-8"))
+                    except (OSError, ValueError):
+                        live = None
+                    if not x["problems"] and not_checked_reasons(live) is not None:
+                        continue
+                    failed_in.append(x["key"])
+                if failed_in:
+                    flaky.append({"flow": fid, "priority": f.get("priority"), "failed_in": failed_in,
+                                  "passed_in": (f.get("last_run") or {}).get("result")})
                 else:
                     warn(f"{fid}: passed after failing on the same product ({', '.join(same[:3])}): "
                          "rerun with ct-repeat to tell a flaky test from a fix")
@@ -1058,6 +1093,25 @@ def main():
         unapproved_p0 = [cid for cid in unapproved
                          if flow_priority.get(unapproved_flows[cid]) == "P0" or plan_state != "approved"]
 
+    # ---- flaky flows: failed and passed on the same product and test -------
+    # Blocks READY for a P0 flow, and for any flow while no current plan approval settles priorities.
+    flaky_blocking, flaky_excused = [], []
+    for item in flaky:
+        excuse = flaky_excuse((approvals.get("flaky") or {}).get(item["flow"]), item["failed_in"])
+        where = f"failed in {', '.join(item['failed_in'][:3])}, passed in {item['passed_in']}"
+        if excuse:
+            item.update(excuse)
+            flaky_excused.append(item)
+            warn(f"{item['flow']}: flaky on this product and test ({where}); excused by {excuse['excused_by']}"
+                 + (f" on {excuse['excused_on']}" if excuse["excused_on"] else "") + f": {excuse['reason']}")
+            continue
+        item["blocks_ready"] = item["priority"] == "P0" or plan_state != "approved"
+        if item["blocks_ready"]:
+            flaky_blocking.append(item)
+        warn(f"{item['flow']}: flaky on this product and test: {where}. A flow that passes sometimes is a failing "
+             "flow (docs/flaky.md); more passes do not clear this, only a changed product or test, or an excuse a "
+             f"person records in {APPROVALS}")
+
     # ---- fresh-session reviews (ct-review.py, docs/fresh-review.md) ------
     # Open critical/high findings block READY. A missing or stale evidence review
     # blocks only with --require-review; otherwise the output says it is missing.
@@ -1231,6 +1285,16 @@ def main():
                            + "; rerun them as tests, or accept them with --accept-agent-reported)")
         # A pass against staging or production says what the deployed build did. Nothing ties that build to
         # this checkout, so such a pass counts only when a person accepts that, and READY then says so.
+        if ready and flaky_blocking:
+            ready = False
+            verdict = ("CANNOT TELL (flaky on this product and test: "
+                       + "; ".join(f"{i['flow']} failed in {i['failed_in'][0]}, passed in {i['passed_in']}"
+                                   for i in flaky_blocking[:5])
+                       + (" ..." if len(flaky_blocking) > 5 else "") + "; see docs/flaky.md)")
+        elif ready and flaky_excused:
+            qualifiers.append(f"{len(flaky_excused)} flow(s) failed and passed on the same product and test, excused: "
+                              + ", ".join(f"{i['flow']} by {i['excused_by']} ({i['reason']})" for i in flaky_excused[:5])
+                              + (" ..." if len(flaky_excused) > 5 else ""))
         deployed = [f["id"] for f in flows if f.get("status") == "pass" and targets.get(f["id"], "local") != "local"]
         if ready and deployed:
             passes = sum(1 for f in flows if f.get("status") == "pass")
@@ -1261,6 +1325,7 @@ def main():
                        **({"outcome": "not_checked"} if f["id"] in not_checked else {})} for f in flows],
             "not_checked": not_checked,
             "unmatched_covers": stale_covers,
+            "flaky": flaky,
             "test_support_sha256": support if stage >= 3 else None,
             "test_support_unbound": unbound,
             "evidence_targets": {t: [fid for fid, ran_on in targets.items() if ran_on == t] for t in sorted(set(targets.values()))},

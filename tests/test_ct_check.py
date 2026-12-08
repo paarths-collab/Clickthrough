@@ -1250,3 +1250,138 @@ class StaleCoversTest(unittest.TestCase):
                 (root / rel).parent.mkdir(parents=True, exist_ok=True)
                 (root / rel).write_text("x\n")
             self.assertEqual(ct_core.product_files(root), ["src/a.py"])
+
+
+FAILED_ASSERTIONS = [{"expected": "home visible", "observed": "error", "passed": False, "case_ids": ["S1-C1", "G1-C1"]}]
+FAILED_IN = ".clickthrough/runs/r0/evidence/a1/result.json"
+
+
+def history_registry(*extra_flows):
+    """BASE with receipts where ct-history.py finds them: runs/<run>/evidence/<attempt>/result.json."""
+    reg = copy.deepcopy(BASE)
+    reg["flows"] += [copy.deepcopy(f) for f in extra_flows]
+    for f in reg["flows"]:
+        f["last_run"]["result"] = f".clickthrough/runs/r1/evidence/{f['id']}/result.json"
+    return reg
+
+
+def earlier_failure(flow_id="F1", run_id="r0", attempt="a1", **changes):
+    """A mutate hook: an executed failing receipt of the flow in another run, on the same product and test."""
+    def mutate(root):
+        ct = root / ".clickthrough/runs"
+        atomic_json(ct / run_id / "run.json", dict(json.loads((ct / "r1/run.json").read_text()), run_id=run_id))
+        receipt = json.loads((ct / f"r1/evidence/{flow_id}/result.json").read_text())
+        receipt.update(run_id=run_id, status="fail", exit_code=1, recorded_at="2025-12-31T00:00:00Z",
+                       assertions=copy.deepcopy(FAILED_ASSERTIONS))
+        receipt.update(changes)
+        atomic_json(ct / run_id / f"evidence/{attempt}/result.json", receipt)
+    return mutate
+
+
+def excuse(**entry):
+    def mutate(root):
+        path = root / CT.APPROVALS
+        approvals = yaml.safe_load(path.read_text())
+        approvals["flaky"] = {"F1": entry}
+        path.write_text(yaml.safe_dump(approvals))
+    return mutate
+
+
+def both(*hooks):
+    return lambda root: [hook(root) for hook in hooks]
+
+
+class FlakyGateTest(unittest.TestCase):
+    """A flow that failed and passed on the same product and test is flaky, however the registry reads now."""
+    run_check, verdict = CheckTest.run_check, CheckTest.verdict
+
+    def check(self, reg, mutate, *extra, **kwargs):
+        code, out = self.run_check(reg, mutate=mutate, extra_args=("--json", "--require-ready", *extra), **kwargs)
+        return code, json.loads(out)
+
+    def test_a_p0_flow_that_failed_then_passed_on_the_same_product_and_test_is_not_ready(self):
+        code, data = self.check(history_registry(), earlier_failure())
+        self.assertEqual(code, 2, data)
+        self.assertEqual(data["verdict"], f"CANNOT TELL (flaky on this product and test: F1 failed in {FAILED_IN}, "
+                         "passed in .clickthrough/runs/r1/evidence/F1/result.json; see docs/flaky.md)")
+        self.assertEqual(data["flaky"], [{"flow": "F1", "priority": "P0", "failed_in": [FAILED_IN], "blocks_ready": True,
+                                          "passed_in": ".clickthrough/runs/r1/evidence/F1/result.json"}])
+        self.assertEqual(data["errors"], [])
+
+    def test_more_passes_do_not_clear_it(self):
+        def passed_again(root):
+            ct = root / ".clickthrough/runs"
+            atomic_json(ct / "r2/run.json", dict(json.loads((ct / "r1/run.json").read_text()), run_id="r2"))
+            for attempt in ("a1", "a2", "a3"):
+                receipt = json.loads((ct / "r1/evidence/F1/result.json").read_text())
+                atomic_json(ct / f"r2/evidence/{attempt}/result.json", dict(receipt, run_id="r2"))
+        code, data = self.check(history_registry(), both(earlier_failure(), passed_again))
+        self.assertEqual(code, 2, data)
+        self.assertTrue(data["verdict"].startswith("CANNOT TELL (flaky"), data["verdict"])
+
+    def test_a_p1_flow_in_the_same_state_is_a_warning_under_a_current_plan_approval(self):
+        code, data = self.check(history_registry(P1_FLOW), earlier_failure("F2"), files=TWO_TESTS)
+        self.assertEqual((code, data["verdict"]), (0, "READY"), data)
+        self.assertEqual([(i["flow"], i["blocks_ready"]) for i in data["flaky"]], [("F2", False)])
+        self.assertTrue(any(w.startswith("F2: flaky on this product and test: failed in " + FAILED_IN)
+                            for w in data["warnings"]), data["warnings"])
+
+    def test_without_a_plan_approval_a_p1_flow_blocks_too(self):
+        def no_plan(root):
+            approvals = yaml.safe_load((root / CT.APPROVALS).read_text())
+            approvals["plan"] = {}
+            (root / CT.APPROVALS).write_text(yaml.safe_dump(approvals))
+        code, data = self.check(history_registry(P1_FLOW), both(earlier_failure("F2"), no_plan), files=TWO_TESTS)
+        self.assertEqual([(i["flow"], i["blocks_ready"]) for i in data["flaky"]], [("F2", True)])
+        self.assertNotEqual(data["verdict"], "READY")
+
+    def test_a_failure_of_an_older_test_file_is_not_flaky(self):
+        code, data = self.check(history_registry(), earlier_failure(test_sha256="0" * 64))
+        self.assertEqual((code, data["verdict"], data["flaky"]), (0, "READY", []), data)
+        self.assertTrue(any("F1: passed after failing on the same product" in w for w in data["warnings"]))
+
+    def test_a_failure_on_an_older_product_is_not_flaky(self):
+        def older(root):
+            earlier_failure(product_sha256="0" * 64)(root)
+            run = root / ".clickthrough/runs/r0/run.json"
+            atomic_json(run, dict(json.loads(run.read_text()), product_sha256="0" * 64))
+        code, data = self.check(history_registry(), older)
+        self.assertEqual((code, data["verdict"], data["flaky"]), (0, "READY", []), data)
+
+    def test_a_run_whose_steps_could_not_run_is_not_one_of_the_two_outcomes(self):
+        unchecked = [{"expected": "home visible", "observed": "not run", "passed": False, "outcome": "not_checked"}]
+        code, data = self.check(history_registry(), earlier_failure(assertions=unchecked))
+        self.assertEqual((code, data["verdict"], data["flaky"]), (0, "READY", []), data)
+
+    def test_a_pruned_failure_kept_by_the_ledger_still_counts(self):
+        def ledger(root):
+            receipt = json.loads((root / ".clickthrough/runs/r1/evidence/F1/result.json").read_text())
+            (root / ".clickthrough/history.jsonl").write_text(json.dumps({
+                "key": FAILED_IN, "flow_id": "F1", "run_id": "r0", "attempt": "a1",
+                "recorded_at": "2025-12-31T00:00:00+00:00", "status": "fail", "evidence_source": "executed",
+                "product_sha256": receipt["product_sha256"], "test_sha256": receipt["test_sha256"], "commit": "x"}) + "\n")
+        code, data = self.check(history_registry(), ledger)
+        self.assertEqual(code, 2, data)
+        self.assertTrue(data["verdict"].startswith("CANNOT TELL (flaky"), data["verdict"])
+
+    def test_an_excuse_naming_a_person_and_the_failing_receipt_clears_it_and_is_printed(self):
+        entry = {"excused_by": "Dana Lee", "excused_on": "2026-01-02", "reason": "CI runner lost its network",
+                 "receipts": [FAILED_IN]}
+        code, out = self.run_check(history_registry(), mutate=both(earlier_failure(), excuse(**entry)),
+                                   extra_args=("--require-ready",))
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.verdict(out), "READY (1 flow(s) failed and passed on the same product and test, excused: "
+                                            "F1 by Dana Lee (CI runner lost its network))")
+        self.assertIn("excused by Dana Lee on 2026-01-02: CI runner lost its network", out)
+        code, data = self.check(history_registry(), both(earlier_failure(), excuse(**entry)))
+        self.assertEqual((data["flaky"][0]["excused_by"], data["flaky"][0]["reason"]), ("Dana Lee", "CI runner lost its network"))
+
+    def test_an_excuse_does_not_cover_a_failure_it_does_not_list_or_one_with_no_name(self):
+        entry = {"excused_by": "Dana Lee", "reason": "CI runner lost its network", "receipts": [FAILED_IN]}
+        later = earlier_failure(attempt="a2", recorded_at="2025-12-31T01:00:00Z")
+        code, data = self.check(history_registry(), both(earlier_failure(), later, excuse(**entry)))
+        self.assertEqual(code, 2, data)
+        self.assertTrue(data["verdict"].startswith("CANNOT TELL (flaky"), data["verdict"])
+        for broken in ({**entry, "excused_by": " "}, {**entry, "reason": ""}, {**entry, "receipts": "all"}):
+            code, data = self.check(history_registry(), both(earlier_failure(), excuse(**broken)))
+            self.assertEqual(code, 2, (broken, data))
