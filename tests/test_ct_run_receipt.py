@@ -89,6 +89,36 @@ class RealReceiptTest(unittest.TestCase):
         self.assertEqual(code, 1, data)
         self.assertIn('F1: test helpers changed since execution', data['errors'])
 
+    def unchecked_test(self, code, summary=None):
+        """Replace F1's test: it fails its assertion, labels it not_checked, and exits with `code`."""
+        lines = ["import json, os, sys", "from pathlib import Path",
+                 "Path(os.environ['CT_ASSERTIONS_FILE']).write_text(json.dumps([{'expected': 'saved value is correct', "
+                 "'observed': 'wrong', 'passed': False, 'outcome': 'not_checked', 'case_ids': ['S1-C1', 'G1-C1']}]))"]
+        if summary:
+            lines += ["(Path(os.environ['CT_EVIDENCE_DIR']) / 'browser').mkdir()",
+                      f"(Path(os.environ['CT_EVIDENCE_DIR']) / 'browser/summary.json').write_text(json.dumps({summary!r}))"]
+        (self.root / 'clickthrough-tests/F1.py').write_text('\n'.join(lines + [f'sys.exit({code})']) + '\n')
+
+    def test_a_test_cannot_turn_its_own_failure_into_not_checked(self):
+        self.unchecked_test(1)
+        out = self.run_flow()
+        self.assertEqual(out.returncode, 1, out.stderr)
+        self.assertIn('they are recorded as failures', out.stderr)
+        self.assertNotIn('outcome', self.receipt()['assertions'][0])
+        code, data = self.gate()
+        # An observed failure: it needs triage and a bug, and is never "not checked".
+        self.assertEqual((code, data['not_checked']), (1, {}), data)
+        self.assertIn('F1: fail but names no bug; add it to .clickthrough/bugs.yaml', data['errors'])
+        self.assertNotIn('not checked', data['verdict'])
+
+    def test_the_quick_checks_own_not_checked_result_is_kept(self):
+        self.unchecked_test(2, {'status': 'not_checked'})
+        out = self.run_flow()
+        self.assertEqual(out.returncode, 2, out.stderr)
+        self.assertEqual(self.receipt()['assertions'][0]['outcome'], 'not_checked')
+        code, data = self.gate()
+        self.assertEqual(list(data['not_checked']), ['F1'], data)
+
     def test_stubs_recorded_by_a_real_run_are_compared(self):
         self.edit_registry(lambda d: d['run'].update(stubs=[{'name': 'payments', 'port': 4010}]))
         out = self.run_flow()

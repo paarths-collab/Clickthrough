@@ -21,7 +21,7 @@ except ImportError:  # doctor and --help must still run, to say that PyYAML is m
 try:
     from ct_core import (atomic_json, digest, identity, flow_digest, local_file, redact, SECRET_TEXT, ARTIFACT_TYPES,
                          EXECUTED, evidence_errors, read_registry, run_guard, assertion_problem, hash_artifacts, run_inputs, result_fields,
-                         registry_lock, interrupts_held, unblock_interrupts, save_result_in_place, support_digest)
+                         registry_lock, interrupts_held, unblock_interrupts, save_result_in_place, support_digest, NOT_CHECKED)
     CORE_ERROR = None
 except (ImportError, SyntaxError) as exc:  # a damaged install: doctor reports it instead of a traceback
     CORE_ERROR = exc
@@ -447,6 +447,13 @@ def main():
         problem = 'test assertions may not claim source "runner"; only the runner writes those'
     if problem:
         assertions = [{'expected': 'test records its observed assertions', 'observed': f'{problem}; exit {code}', 'passed': False}]
+    elif any(a.get('outcome') == NOT_CHECKED for a in assertions) and not quick_check_not_checked(attempt, code):
+        # "Could not run" takes a failure out of the verdict and needs no bug, so only the browser quick
+        # check's own not-checked result may say it; from any other test it stays an observed failure.
+        print('Clickthrough: warning: the test marked assertions outcome "not_checked", but ct.py check did not report '
+              'a step that could not run (exit 2 and status not_checked in CT_EVIDENCE_DIR/browser/summary.json); '
+              'they are recorded as failures', file=sys.stderr)
+        assertions = [{k: v for k, v in a.items() if not (k == 'outcome' and v == NOT_CHECKED)} for a in assertions]
     outcome = None
     if probes and (probes['probes'] or probes['claims']):
         # Runner-observed: a failing or proved-nothing probe fails the flow even if the test passed.
@@ -489,6 +496,17 @@ def main():
         print(json.dumps(update, indent=2))
         sys.stdout.flush()
     return code if code else (0 if status == 'pass' else 1)
+
+
+def quick_check_not_checked(attempt, code):
+    """Whether the command was the browser quick check reporting a step that could not run: its exit code for
+    that (2) and status not_checked in the summary it writes under CT_EVIDENCE_DIR/browser/ when ct.py runs it.
+    A test can still forge both; this keeps an ordinary test or helper from relabelling a failure by mistake."""
+    try:
+        summary = json.loads((attempt / 'browser' / 'summary.json').read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return False
+    return code == 2 and isinstance(summary, dict) and summary.get('status') == NOT_CHECKED
 
 
 def other_test_file(root, registry, flow, command):

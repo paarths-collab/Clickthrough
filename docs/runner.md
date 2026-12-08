@@ -223,7 +223,10 @@ One policy applies to reports and CI:
   not checked, not as a failure: it needs no bug, failure class or finding,
   a P0 one gives `CANNOT TELL (P0 flows not checked: ...)` and any other
   counts as not tested. One observed failure in the same receipt keeps the
-  flow a failure. `--json` lists them in `not_checked`.
+  flow a failure. `--json` lists them in `not_checked`. `ct.py run` keeps
+  `outcome: not_checked` only from the browser quick check's own result
+  (exit 2 and status `not_checked` in `CT_EVIDENCE_DIR/browser/summary.json`);
+  from any other test it removes the label, warns, and records a failure.
 - A receipt is bound to the fingerprint of the local checkout, but a pass
   recorded with `--target staging` or `production` says what the deployed
   build did, and nothing ties that build to this checkout. Such a pass does
