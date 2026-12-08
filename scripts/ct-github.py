@@ -32,7 +32,7 @@ import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-from ct_core import OWN, identity, local_file, read_registry, redact  # noqa: E402
+from ct_core import identity, left_out_of_product, local_file, read_registry, redact  # noqa: E402
 
 _spec = importlib.util.spec_from_file_location("ct_summary", os.path.join(HERE, "ct-summary.py"))
 CS = importlib.util.module_from_spec(_spec)
@@ -117,12 +117,13 @@ def tree_of(project, sha):
 # ---- does the verdict belong to this commit? -----------------------------------------
 
 def uncommitted_product_changes(project):
-    """Paths that differ from HEAD (staged, unstaged or untracked, not ignored), leaving out
-    Clickthrough's own directories, which the product fingerprint also leaves out."""
+    """Paths that differ from HEAD (staged, unstaged or untracked, not ignored), leaving out what the
+    product fingerprint leaves out (ct_core.left_out_of_product): Clickthrough's own folders at the root
+    only, .mcp.json at the root and untracked tool caches. A nested src/.agents/ file is product."""
     code, out = git(project, "status", "--porcelain=v1", "-z", "--untracked-files=all")
     if code != 0:
         raise Refusal("`git status` failed, so it is unknown whether the tree matches HEAD.")
-    entries, paths = out.split("\0"), []
+    entries, paths, left_out = out.split("\0"), [], left_out_of_product(project)
     i = 0
     while i < len(entries):
         entry = entries[i]
@@ -132,7 +133,7 @@ def uncommitted_product_changes(project):
         if entry[0] in "RC":
             i += 1  # the original path follows a rename or copy
         path = entry[3:]
-        if not set(path.split("/")) & OWN:
+        if not left_out(path):
             paths.append(path)
     return paths
 

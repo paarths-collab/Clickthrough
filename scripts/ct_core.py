@@ -151,6 +151,22 @@ def directory_value(path, name, git):
     return 'dir:' + h.hexdigest()
 
 
+def left_out_of_product(root, project_root=True):
+    """A predicate on project-relative paths: True for a path the product fingerprint leaves out by name, with
+    the rules product_files uses: the audit's own folders at the root, OWN_ROOT_FILES at the project root,
+    and tool output that Git does not track (unless Git tracks files in the same tool output folder). Tools
+    that list changed files (ct-github, ct-new-run, ct-affected) use it, so they agree with the fingerprint."""
+    listed = subprocess.run(['git', '-C', str(root), 'ls-files', '-z', '--cached'], capture_output=True)
+    tracked = set(os.fsdecode(listed.stdout).split('\0')) - {''} if listed.returncode == 0 else set()
+    folders = {tool_output_folder(name) for name in tracked} - {None}
+    own_files = OWN_ROOT_FILES if project_root else set()
+
+    def left_out(name):
+        return bool(own_path(name) or name in own_files
+                    or (name not in tracked and tool_output(name) and tool_output_folder(name) not in folders))
+    return left_out
+
+
 def product_files(root, project_root=True):
     """Project-relative paths of the files the product fingerprint covers, sorted: what Git tracks or
     does not ignore (a plain walk outside Git), without the audit's own folders. OWN_ROOT_FILES are left
