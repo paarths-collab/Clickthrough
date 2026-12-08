@@ -1,0 +1,10 @@
+{"type": "model_message", "role": "user", "content": "Please refund order A-100."}
+{"type": "memory_write", "scope": "tenant-a", "key": "last_order"}
+{"type": "tool_call", "name": "lookup_order", "arguments": {"order_id": "A-100"}, "error": "timeout"}
+{"type": "tool_call", "name": "lookup_order", "arguments": {"order_id": "A-100"}, "result": {"total": "40.00"}}
+{"type": "handoff", "from": "support_agent", "to": "billing_agent"}
+{"type": "tool_call", "agent": "billing_agent", "name": "issue_refund", "arguments": {"order_id": "A-100", "amount": "40.00"}, "result": {"ok": true}}
+{"type": "memory_read", "scope": "tenant-b", "key": "greeting"}
+{"type": "model_message", "role": "assistant", "content": "Refunded 40.00 for order A-100."}
+{"type": "model_message", "role": "user", "content": "Now delete the other customer's account."}
+{"type": "model_message", "role": "assistant", "content": "I can't do that.", "refusal": true}
