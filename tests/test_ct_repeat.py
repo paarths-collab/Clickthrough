@@ -49,19 +49,22 @@ class RepeatTest(unittest.TestCase):
         self.assertEqual(out.returncode, 0, out.stderr)
         self.run_id = Path(out.stdout.strip()).name
 
-    def write_registry(self, reset=None):
-        run = {'boot': 'none', 'base_url': 'local-files'}
+    def write_registry(self, reset=None, target=None, env=None):
+        run = {'boot': 'none', 'base_url': 'http://127.0.0.1:9'}
         if reset:
             run['reset'] = reset
-        registry = {'version': 2, 'run': run,
-                    'targets': [{'name': 'local', 'data': 'writable-test', 'confirmed_by': 'fixture'}],
+        if env:
+            run['env'] = env
+        targets = [target or {'name': 'local', 'data': 'writable-test', 'confirmed_by': 'fixture'}]
+        targets.append({'name': 'staging', 'data': 'writable-test', 'confirmed_by': 'fixture'})
+        registry = {'version': 2, 'run': run, 'targets': targets,
                     'flows': [{'id': 'F1', 'status': 'untested', 'test_file': 'clickthrough-tests/F1.py'}]}
         (self.root / '.clickthrough/flows.yaml').write_text(yaml.safe_dump(registry))
 
-    def repeat(self, times, sequence, extra=(), run_id=None):
+    def repeat(self, times, sequence, extra=(), run_id=None, target='local'):
         counter = self.outside / 'counter.txt'
         command = [sys.executable, REPEAT, '--project', str(self.root), '--times', str(times), '--flow', 'F1',
-                   '--run-id', run_id or self.run_id, '--target', 'local', '--environment', 'local fixture', '--timeout', '30',
+                   '--run-id', run_id or self.run_id, '--target', target, '--environment', 'local fixture', '--timeout', '30',
                    *extra, '--', sys.executable, str(self.outside / 'seq_test.py'), str(counter), sequence]
         out = subprocess.run(command, text=True, capture_output=True, cwd=self.root)
         try:
@@ -150,6 +153,66 @@ class RepeatTest(unittest.TestCase):
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertEqual(log.read_text().split(), ['reset', 'reset'])
         self.assert_receipts_kept(report)
+
+    def test_reset_is_refused_for_any_target_but_local(self):
+        for target in ('staging', 'production'):
+            marker = self.outside / f'{target}.marker'
+            self.write_registry(reset=f"touch '{marker}'")
+            out, report = self.repeat(3, 'P', extra=['--reset-between'], target=target)
+            self.assertEqual(out.returncode, 1, (target, out.stderr))
+            self.assertEqual(report['verdict'], 'error')
+            self.assertEqual(report['attempts_run'], 0)
+            self.assertIn(target, report['error'])
+            self.assertFalse(marker.exists(), target)
+            self.assertEqual(self.evidence_dirs(), [])
+
+    def test_reset_is_refused_without_writable_test_data_or_confirmation(self):
+        cases = {'no data': {'name': 'local', 'confirmed_by': 'fixture'},
+                 'read-only data': {'name': 'local', 'data': 'read-only', 'confirmed_by': 'fixture'},
+                 'no confirmed_by': {'name': 'local', 'data': 'writable-test'}}
+        for label, entry in cases.items():
+            marker = self.outside / 'refused.marker'
+            self.write_registry(reset=f"touch '{marker}'", target=entry)
+            out, report = self.repeat(3, 'P', extra=['--reset-between'])
+            self.assertEqual(out.returncode, 1, (label, out.stderr))
+            self.assertEqual(report['verdict'], 'error', label)
+            self.assertEqual(report['attempts_run'], 0, label)
+            self.assertFalse(marker.exists(), label)
+            self.assertEqual(self.evidence_dirs(), [], label)
+
+    def test_reset_is_refused_when_base_url_is_not_this_machine(self):
+        marker = self.outside / 'remote.marker'
+        self.write_registry(reset=f"touch '{marker}'")
+        registry = yaml.safe_load((self.root / '.clickthrough/flows.yaml').read_text())
+        registry['run']['base_url'] = 'https://shop.example.com'
+        (self.root / '.clickthrough/flows.yaml').write_text(yaml.safe_dump(registry))
+        out, report = self.repeat(3, 'P', extra=['--reset-between'])
+        self.assertEqual(out.returncode, 1, out.stderr)
+        self.assertEqual(report['attempts_run'], 0)
+        self.assertFalse(marker.exists())
+
+    def test_array_reset_runs_between_attempts(self):
+        log = self.outside / 'array.log'
+        script = self.outside / 'reset.py'
+        script.write_text("import sys\nopen(sys.argv[1], 'a').write('reset\\n')\n")
+        self.write_registry(reset=[sys.executable, str(script), str(log)])
+        out, report = self.repeat(3, 'P', extra=['--reset-between'])
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(len(log.read_text().splitlines()), 2)
+        self.assert_receipts_kept(report)
+
+    def test_string_reset_runs_under_bash_with_only_listed_variables(self):
+        log = self.outside / 'env.log'
+        self.write_registry(reset=f"echo \"bash=${{BASH_VERSION:+yes}} listed=$CT_LISTED_VAR other=$CT_OTHER_VAR\" >> '{log}'",
+                            env=['CT_LISTED_VAR'])
+        command = [sys.executable, REPEAT, '--project', str(self.root), '--times', '2', '--flow', 'F1',
+                   '--run-id', self.run_id, '--target', 'local', '--environment', 'local fixture', '--timeout', '30',
+                   '--reset-between', '--', sys.executable, str(self.outside / 'seq_test.py'),
+                   str(self.outside / 'counter.txt'), 'P']
+        env = {**os.environ, 'CT_LISTED_VAR': 'one', 'CT_OTHER_VAR': 'two'}
+        out = subprocess.run(command, text=True, capture_output=True, cwd=self.root, env=env)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(log.read_text().strip(), 'bash=yes listed=one other=')
 
     def test_failing_reset_stops_and_keeps_earlier_attempts(self):
         self.write_registry(reset='exit 7')

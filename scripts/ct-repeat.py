@@ -9,6 +9,7 @@ Exit codes: 0 stable_pass, 1 infrastructure error, 2 usage error,
 3 flaky, 4 stable_fail. Only stable_pass exits 0.
 """
 import argparse
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -30,19 +31,39 @@ def times(value):
     return number
 
 
-def declared_reset(root):
-    """Return (reset command or None, problem or None). A problem means flows.yaml cannot be read."""
+def _ct_env():
+    spec = importlib.util.spec_from_file_location('ct_env', HERE / 'ct-env.py')
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def reset_plan(root, target):
+    """Return ((argv, env) or None, problem or None) for --reset-between.
+
+    Applies the rules ct-env uses before a reset: only the `local` target, which must carry
+    `confirmed_by` and `data: writable-test` and a loopback run.base_url. The command comes from
+    ct-env's command_of (a string runs under bash, an array runs as given) and gets ct-env's
+    minimal environment plus the names listed in run.env. None with no problem: no reset declared.
+    """
+    if target != 'local':
+        return None, f'refusing --reset-between for target {target}: a reset runs on the local disposable stack only'
+    ct_env = _ct_env()
     try:
-        registry = yaml.safe_load((root / '.clickthrough/flows.yaml').read_text())
+        registry = ct_env.read_registry(root)
     except yaml.YAMLError as exc:
         return None, f'cannot parse .clickthrough/flows.yaml: {exc}'
-    except (OSError, ValueError):
-        return None, None
+    except ct_env.EnvError as exc:
+        return None, str(exc)
     try:
-        reset = registry['run']['reset']
-    except (KeyError, TypeError):
-        return None, None
-    return (reset.strip() if isinstance(reset, str) and reset.strip() else None), None
+        _, run, _, _ = ct_env.local_target(registry, target)
+        command = ct_env.command_of(run, 'reset')
+        if command is None:
+            return None, None
+        env, _, _ = ct_env.child_env(run, run['base_url'])
+    except ct_env.EnvError as exc:
+        return None, str(exc)
+    return (command[0], env), None
 
 
 def tail(text):
@@ -146,21 +167,21 @@ def main():
     if not command:
         parser.error('supply the test command after --')
     root = Path(args.project).resolve()
-    reset, problem = declared_reset(root) if args.reset_between else (None, None)
+    plan, problem = reset_plan(root, args.target) if args.reset_between else (None, None)
     if problem:
         print(json.dumps({'flow': args.flow, 'run_id': args.run_id, 'times_requested': args.times, 'attempts_run': 0,
                           'attempts': [], 'passed': 0, 'failed': 0, 'verdict': 'error', 'registry_updated': False,
-                          'error': problem, 'next_action': 'Fix flows.yaml and repeat the run. No attempt was run.'}, indent=2))
+                          'error': problem, 'next_action': 'Fix the cause and repeat the run. No attempt was run.'}, indent=2))
         print(f'Clickthrough: {problem}. No attempt was run.', file=sys.stderr)
         return EXIT['error']
-    if args.reset_between and not reset:
+    if args.reset_between and not plan:
         print('Clickthrough: --reset-between needs run.reset in .clickthrough/flows.yaml; none is declared. No attempt was run.', file=sys.stderr)
         return EXIT['error']
 
     attempts, seen, patch, error = [], set(), None, None
     for number in range(1, args.times + 1):
-        if reset and number > 1:
-            done, _ = run_group(reset, args.reset_timeout, shell=True, cwd=root)
+        if plan and number > 1:
+            done, _ = run_group(plan[0], args.reset_timeout, cwd=root, env=plan[1])
             if done is None:
                 error = f'reset command timed out after {args.reset_timeout:g}s before attempt {number} and was killed'
                 break
