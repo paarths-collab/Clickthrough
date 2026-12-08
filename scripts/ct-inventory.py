@@ -2037,11 +2037,24 @@ def read_lines(path, rel, diagnostics):
         return None
 
 
-def scan(root, diagnostics=None):
+def scan(root, diagnostics=None, state=None, step=None):
+    """The code map of root.
+
+    A caller may pass `state` (a dict) to keep what was found across calls, so a scan that stopped part-way
+    (ct-applicable.py bounds each file in time) can go on without losing earlier files. Per file it holds the items
+    (`found`), the per-file tables the joining steps read (`client`, `pyfiles`, `csfiles`) and the dedupe keys
+    (`seen`); `phases` names the joining steps that finished and `skip` the ones the caller gave up on. `step`, when
+    given, is called with a step's name before each joining step runs.
+    """
     diagnostics = diagnostics if diagnostics is not None else []
-    found = []
-    seen = set()
-    client, package_cache, pyfiles, csfiles = {}, {}, {}, {}
+    state = state if state is not None else {}
+    found = state.setdefault("found", [])
+    seen = state.setdefault("seen", set())
+    client = state.setdefault("client", {})
+    package_cache = state.setdefault("package_cache", {})
+    pyfiles = state.setdefault("pyfiles", {})
+    csfiles = state.setdefault("csfiles", {})
+    phases, skip = state.setdefault("phases", set()), state.setdefault("skip", set())
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS and not d.startswith(".") or d in (".github",))
         for name in sorted(filenames):
@@ -2160,13 +2173,23 @@ def scan(root, diagnostics=None):
                                       "where": f"{rel}:1", "test": False})
                 except (ValueError, OSError):
                     pass
-    add_python_routes(pyfiles, found, seen, diagnostics)
-    add_client_routes(client, found, seen, diagnostics)
-    bases = {}  # a controller without a route of its own may take the one of its base class, which can be in any file
-    for _, _, classes in csfiles.values():
-        bases.update({c["name"]: c for c in classes if c["name"] not in bases or c["route"]})
-    for rel, (is_test, masked, classes) in sorted(csfiles.items()):
-        add_api_items(found, seen, diagnostics, rel, is_test, masked, [lambda _: aspnet_items(classes, bases)])
+    def aspnet_routes():
+        bases = {}  # a controller without a route of its own may take the one of its base class, in any file
+        for _, _, classes in csfiles.values():
+            bases.update({c["name"]: c for c in classes if c["name"] not in bases or c["route"]})
+        for rel, (is_test, masked, classes) in sorted(csfiles.items()):
+            add_api_items(found, seen, diagnostics, rel, is_test, masked, [lambda _: aspnet_items(classes, bases)])
+
+    # The joining steps read every file's results, so they run after the walk, each once.
+    for phase, run in (("python routes", lambda: add_python_routes(pyfiles, found, seen, diagnostics)),
+                       ("client routes", lambda: add_client_routes(client, found, seen, diagnostics)),
+                       ("aspnet routes", aspnet_routes)):
+        if phase in phases or phase in skip:
+            continue
+        if step:
+            step(phase)
+        run()
+        phases.add(phase)
     return found
 
 
