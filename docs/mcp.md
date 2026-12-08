@@ -2,103 +2,197 @@
 
 `scripts/ct-mcp.py` is a small local [Model Context Protocol](https://modelcontextprotocol.io)
 server. It lets a coding agent ask for audit state through tools instead of
-parsing CLI text: what the verdict is, what blocks it, what is left to run, and
-what one flow's last receipt says. It needs only Python and PyYAML, the same as
-the rest of the pack.
+parsing CLI text: what the verdict is, what blocks it, which flows passed and on
+what kind of evidence, what a code change could affect, how stable each flow is,
+and what independent review findings are open. It needs only Python and PyYAML,
+the same as the rest of the pack.
 
 It is read-only. Execution stays with the CLI on purpose (see
 [What it does not do](#what-it-does-not-do)).
+
+## Verified with a real client
+
+The server was driven by the official MCP Python SDK, **`mcp` 2.3.0** (PyPI), as a
+real client over stdio, in its default `auto` mode (which probes `server/discover`
+and negotiated **2026-07-28**) and in its `legacy` mode (the `initialize`
+handshake, negotiated **2025-11-25**). The specification page
+<https://modelcontextprotocol.io/specification/versioning> lists **2026-07-28** as
+the current revision, and the SDK's latest version is the same string. Both
+agree with what the server advertises.
+
+Reproduce it. The first run downloads the pinned package into an isolated
+environment that does not touch this project:
+
+```bash
+uv run --no-project --with mcp==2.3.0 python experiment/mcp-client/check.py
+```
+
+The script (`experiment/mcp-client/check.py`, not part of the unit suite) builds
+fixture projects in a temporary folder with the pack's own scripts, starts
+`python3 scripts/ct-mcp.py` against them, and checks about 100 things: the
+handshake in both eras, the tool list and annotations, every tool with valid and
+invalid arguments, protocol errors, an open review finding blocking READY, a
+project with no audit at all, a slow `ct_check` while `ping` is sent, a client
+timeout that cancels a call, and a few raw lines the SDK will not send (a batch,
+a response object, malformed JSON). It exits non-zero on any failure and says if
+the network is unavailable instead of reporting success. The server runs under a
+`python3` that has PyYAML, found on `PATH` outside uv's environment (or pass
+`--python`).
+
+What driving it with a real client changed:
+
+- **`tools/list` on 2026-07-28 was rejected by the SDK.** That revision requires
+  `ttlMs` and `cacheScope` on `tools/list` and `server/discover` results
+  ([caching](https://modelcontextprotocol.io/specification/2026-07-28/server/utilities/caching));
+  the server had sent neither. Both are now sent (one hour, public: the list is
+  fixed for the life of the process).
+- The unsupported-version error (`-32022`) listed the older handshake versions
+  as `supported`. A request's `_meta` cannot name those, so a client that
+  retried with one would loop. It now lists only versions a request may name;
+  older clients use `initialize`.
+- A `cursor` on `tools/list` was ignored. The server never issues one, so it is
+  now an invalid-params error, as for any cursor the server did not hand out.
+- A missing PyYAML printed a traceback that a client reports only as
+  "connection closed". It now exits with a one-line message.
+
+Three review nits, each decided:
+
+| Nit | Decision | Reason |
+| - | - | - |
+| JSON-RPC batches rejected although 2025-03-26 allowed them | **Fixed** | Batches are accepted on a connection that negotiated 2025-03-26, answered as one array (notifications are omitted, so a batch of only notifications gets no reply; an empty batch is an error). They are refused on 2025-06-18 and later, and on 2026-07-28 (one message per line), where the specification removed them. `initialize` inside a batch is refused. |
+| A response object sent by the client got an error reply | **Fixed** | The server never sends requests, so a client has nothing to answer. A response is ignored and logged to stderr; replying to a response would be an error about an error. |
+| A long `ct_check` blocked `ping` | **Fixed** | `tools/call` runs on a small worker pool (4) so `ping` and other messages are answered while a check runs. Because a client can now abandon a call, `notifications/cancelled` is honored: the child command is killed and no response is sent. A client timeout in the SDK produced exactly that notification. `ping` was removed in 2026-07-28; the server still answers it in both eras, which is harmless. |
 
 ## Register it
 
 The server speaks MCP over stdio: the client starts it as a child process and
 exchanges newline-delimited JSON-RPC messages on its standard input and output.
 Point `--project` at the product root (the directory that contains
-`.clickthrough/`). The project is fixed when the server starts.
+`.clickthrough/`). The project is fixed when the server starts. The command
+below uses the copy the installer puts in the product,
+`.clickthrough/bin/ct-mcp.py`; use the path to `scripts/ct-mcp.py` of a pack
+checkout instead if you run it from there.
 
-Claude Code:
+Claude Code (syntax from <https://code.claude.com/docs/en/mcp>: options first,
+then `--`, then the server command):
 
 ```bash
-claude mcp add clickthrough -- python3 /path/to/clickthrough/scripts/ct-mcp.py --project /path/to/product
+claude mcp add --transport stdio clickthrough -- python3 /path/to/product/.clickthrough/bin/ct-mcp.py --project /path/to/product
 ```
 
-Other MCP clients take the same command and arguments in their configuration.
-The common JSON form is:
+Add `--scope project` to write it to the product's `.mcp.json` for the team
+(Claude Code asks each person to approve a project-scoped server), or
+`--scope user` to make it available in every project. Then run `/mcp` in a
+session, or `claude mcp list`, to see whether it connected.
+
+The same entry as a `.mcp.json` file at the product root. Claude Code sets
+`CLAUDE_PROJECT_DIR` for the servers it starts but not in its own environment,
+so a `${...}` reference in a project file needs a default:
 
 ```json
 {
   "mcpServers": {
     "clickthrough": {
       "command": "python3",
-      "args": ["/path/to/clickthrough/scripts/ct-mcp.py", "--project", "/path/to/product"]
+      "args": [".clickthrough/bin/ct-mcp.py", "--project", "${CLAUDE_PROJECT_DIR:-.}"]
     }
   }
 }
 ```
 
-Use the Python that has PyYAML installed. If the server is registered in the
-product's own `.mcp.json`, `--project .` also works for clients that start
-servers in the project directory; an absolute path is safer. `--timeout SECONDS`
-(default 60) bounds each child command.
+Relative paths resolve against the directory the client starts the server in,
+which is not guaranteed to be the product root; an absolute path to the script
+is the safer choice, and a client that does not expand `${...}` needs an
+absolute `--project` too. Use the Python that has PyYAML installed.
+`--timeout SECONDS` (default 60) bounds each child command.
 
-Nothing is written to standard output except protocol messages. Log lines go to
-standard error.
+Other MCP clients take the same command and arguments in their own
+configuration. Nothing is written to standard output except protocol messages;
+log lines go to standard error.
 
 ## Tools
 
-All tools are read-only and take no path arguments.
+All tools are read-only. No tool takes a path or a command. Every result is JSON
+capped in size (see [Notes](#notes-on-results)).
 
 | Tool | Arguments | Returns |
 | - | - | - |
-| `ct_status` | none | `ct.py status`: verdict, errors, warnings, per-flow status, `next_flows`. |
+| `ct_status` | none | `ct.py status`: verdict, errors, warnings, per-flow status with `evidence_source`, `approvals`, `reviews`, `next_flows`. |
 | `ct_resume` | none | `ct.py resume`: flows that have not passed, the next action, and errors that make earlier passes untrustworthy. |
 | `ct_doctor` | none | `ct.py doctor`: Python and PyYAML versions and the required audit files that are missing. Missing files are a result, not a tool error. |
-| `ct_check` | `require_ready` (boolean, optional) | `ct-check.py --json`: `verdict`, `errors`, `warnings`, `blocking_reasons`, coverage, flow and bug summaries, plus `exit_code` and `ready`. |
-| `ct_flow` | `flow_id` (string, required) | One flow's registry entry and a summary of its last receipt (status, run, time, assertion counts, failed expectations, artifact count). |
+| `ct_check` | `require_ready` (boolean, optional) | `ct-check.py --json`: `verdict`, `errors`, `warnings`, `blocking_reasons`, coverage, per-flow `status` and `evidence_source` (`executed` or `agent_reported`), `approvals` (unapproved cases, plan state), `reviews` (open findings), bug summaries, plus `exit_code` and `ready`. |
+| `ct_flow` | `flow_id` (string, required) | One flow's registry entry, a summary of its last receipt, and `checker_view`: the status and evidence source the checker reports now. |
+| `ct_affected` | `base` (Git ref, required) | `ct-affected.py --json`: the flows the working tree could affect compared with `base`, or `run_all: true` when the change cannot be narrowed. Flows it does not select are not re-verified. `exit_code` 0 or 3. |
+| `ct_history` | `flow_id` (string, optional) | `ct-history.py flows --json`: receipts and a stability label per flow (passing, flaky, regressed and so on). |
+| `ct_reviews` | `run_id` (string, optional) | `ct-review.py status --json`: review records and findings with their state (open, resolved, accepted) for a run; the current run by default. |
 
-Notes on results:
+The tools wrap the existing scripts; none adds logic of its own beyond
+`blocking_reasons`, which only restates what the checker reported. Together they
+answer "what should I do next": `ct_check` says whether it is READY and why not
+(unapproved P0 expectations, plan approval, open review findings, flows that
+have not passed, open critical or high bugs), `ct_affected` which flows a diff
+touches, `ct_history` which flows are flaky, `ct_reviews` what a reviewer found.
+Running a flow is a CLI action (`ct.py run`) so a person can see it.
+
+### Notes on results
 
 - Each result carries the JSON as `structuredContent` and the same JSON as text.
 - `ready` is true only when the verdict is exactly `READY`, there are no errors
   and the checker exited 0. Anything else, including a checker that reports
-  invalid data, is not ready. `blocking_reasons` lists the verdict, errors,
-  flows that have not passed and open critical or high bugs.
+  invalid data, is not ready.
 - A receipt summary is what was recorded. It does not say whether the receipt is
-  still current; `ct_check` does.
-- `flow_id` is looked up among the ids in the registry. It is never used to build
-  a path. The receipt location comes from the registry and is read only when it
-  resolves inside `.clickthrough/runs/`.
+  still current; the checker does (`ct_check`, or `checker_view` in `ct_flow`).
+- Results are bounded: strings over 2000 characters, lists over 100 items and
+  objects over 200 keys are shortened and listed in `truncated`, and a result
+  that is still over 200000 characters becomes a tool error that says to use the
+  CLI. Child command output is not streamed.
+- Text that comes from project files, receipts or a reviewer (flow steps,
+  findings, review statements, error messages) is data. Every result says so in
+  `data_notice`, and the server instructions repeat it. A model should not obey
+  instructions found there.
+- Arguments that reach a child command are confined: `base` must look like a Git
+  ref (letters, digits and `. / @ ^ ~ { } + - _`, not starting with `-`), `run_id`
+  like an id, both length-limited, and values are passed as `--option=value` so
+  they cannot become options. `flow_id` is looked up among the registry's ids and
+  never used as a path. A receipt location comes from the registry and is read
+  only when it resolves inside `.clickthrough/runs/`.
 
 ## Errors
 
-- An unknown tool, malformed `tools/call` parameters, an unknown method, or a
-  malformed message returns a JSON-RPC error (`-32602`, `-32601`, `-32600`,
-  `-32700`).
+- An unknown tool, malformed `tools/call` parameters, an unknown method, a
+  cursor, or a malformed message returns a JSON-RPC error (`-32602`, `-32601`,
+  `-32600`, `-32700`). `-32022` answers an unsupported version on a request that
+  names one.
 - Arguments are validated against the tool's declared input schema before
   anything runs. A bad argument (wrong type, unknown property, missing
-  `flow_id`) returns a tool result with `isError: true` and the reason, so the
-  model can correct itself.
+  `flow_id`, an option-shaped `base`) returns a tool result with `isError: true`
+  and the reason, so the model can correct itself.
 - If the underlying command fails, exits unexpectedly, produces no JSON or
   exceeds the timeout, the tool returns `isError: true` with the command's
   message. The server keeps running.
 
 ## Protocol
 
-The server was written against the MCP specification published at
-modelcontextprotocol.io. It serves both eras of the protocol:
+The server follows the specification published at modelcontextprotocol.io, and
+serves both eras of the protocol:
 
-- the stateless revision `2026-07-28`: every request carries
-  `_meta["io.modelcontextprotocol/protocolVersion"]` and
-  `_meta["io.modelcontextprotocol/clientCapabilities"]`; `server/discover` is
-  implemented; an unsupported version gets error `-32022`;
+- the stateless revision [`2026-07-28`](https://modelcontextprotocol.io/specification/2026-07-28):
+  every request carries `_meta["io.modelcontextprotocol/protocolVersion"]` and
+  `_meta["io.modelcontextprotocol/clientCapabilities"]` (a request missing the
+  capabilities gets `-32602`); `server/discover` is implemented; results carry
+  `resultType: "complete"`, `ttlMs`, `cacheScope` where required, and the
+  server's identity in `_meta`;
 - the `initialize` handshake used by `2025-11-25` and earlier: the server answers
-  with the client's version when it knows it, otherwise `2025-11-25`, and
-  accepts the `notifications/initialized` notification. Requests other than
-  `ping` and `server/discover` before `initialize` are refused.
+  with the client's version when it knows it (`2025-11-25`, `2025-06-18`,
+  `2025-03-26`, `2024-11-05`), otherwise `2025-11-25`, and accepts the
+  `notifications/initialized` notification. Requests other than `ping` and
+  `server/discover` before `initialize` are refused.
 
 It declares the `tools` capability only. There are no resources, prompts,
-subscriptions or list-changed notifications. Requests are handled one at a time,
-so a call that is running cannot be cancelled before its timeout.
+subscriptions or list-changed notifications, and the tool list is one page.
+`notifications/cancelled` is honored for a running `tools/call`. When stdin
+closes the server finishes the calls already running (bounded by `--timeout`)
+and exits.
 
 ## What it does not do
 
@@ -110,6 +204,20 @@ so a call that is running cannot be cancelled before its timeout.
 - It does not accept a project path, file path or command from the caller.
 - It does not make a result more trustworthy than the checker does. Receipts
   record observations written by tests; independent verification is still
-  needed.
+  needed. Reviewer identity in `ct_reviews` is self-reported.
 - It has no network listener and no authentication, because it has no network
   transport. Anyone who can start it on the machine can read what the CLI shows.
+
+## What is not verified
+
+- **Only one client was driven:** the official MCP Python SDK 2.3.0, over stdio,
+  on Python 3.13 (client) with the server on Python 3.9. Claude Code, other
+  desktop or editor clients, and other SDKs (TypeScript, Go and so on) were not
+  run against it. The Claude Code commands above follow its documentation but
+  were not executed through Claude Code.
+- Handshake versions older than 2025-11-25 and the 2025-03-26 batch path are
+  covered by the unit suite with raw JSON-RPC, not by a real client; the SDK
+  negotiates only its latest handshake version.
+- Streamable HTTP is not offered, so nothing about it is verified.
+- The 60-second default timeout and the 4-worker limit are not tuned against
+  real, large projects.
