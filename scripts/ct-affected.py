@@ -22,7 +22,8 @@ changed).
 Exit codes:
     0  every changed file is explained; run the selected flows (may be none)
     3  CANNOT NARROW: some change cannot be attributed; run every flow
-    2  error (bad base ref, not a Git repository, unreadable registry)
+    2  error (bad base ref, not a Git repository, unreadable registry): no
+       selection was made; JSON has verdict ERROR, run_all and flows_to_run null
 
 Needs PyYAML.
 """
@@ -904,10 +905,13 @@ def main():
         else:
             report = analyse(args.project, args.base, args.file)
     except Failure as exc:
+        # No selection was made. `run_all` and `flows_to_run` are null, not "every flow":
+        # an error (often a bad ref) is not a CANNOT NARROW answer, and a script that reads
+        # `flows_to_run` without checking the verdict fails instead of running a guess.
         if args.json:
-            print(json.dumps({"version": 1, "verdict": "ERROR", "run_all": True, "error": str(exc)}))
-        else:
-            print(f"ERROR {exc}", file=sys.stderr)
+            print(json.dumps({"version": 1, "verdict": "ERROR", "run_all": None, "flows_to_run": None,
+                              "error": str(exc)}))
+        print(f"ERROR {exc} (no selection was made; fix this and run again)", file=sys.stderr)
         sys.exit(EXIT_ERROR)
     print(json.dumps(report, indent=2) if args.json else render(report))
     sys.exit(EXIT_RUN_ALL if report["run_all"] else EXIT_SELECTED)

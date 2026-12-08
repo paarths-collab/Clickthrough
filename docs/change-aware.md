@@ -76,6 +76,16 @@ surfaces" and in `unmapped_flows` in JSON). Add `surfaces` to narrow it.
 In JSON, `flows_to_run` is always the safe list: every flow when `run_all` is
 true.
 
+An error is not a selection. With `--json` it prints only
+
+```json
+{"version": 1, "verdict": "ERROR", "run_all": null, "flows_to_run": null, "error": "base ref `x` is not a commit in this repository (...)"}
+```
+
+and exits 2. `run_all` and `flows_to_run` are `null`, never "every flow": a
+mistyped ref must be fixed, not answered by running everything. Check the
+exit code or `verdict` before reading `flows_to_run`.
+
 ## When it refuses to narrow
 
 The verdict is `CANNOT NARROW` if any changed product file:

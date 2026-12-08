@@ -233,8 +233,18 @@ class AffectedTest(Fixture):
             handle.write(yaml.safe_dump(REGISTRY))
         env = dict(os.environ, GIT_CEILING_DIRECTORIES=os.path.dirname(os.path.realpath(plain)))
         code, report = self.run_tool(project=plain, env=env)
-        self.assertEqual((code, report["verdict"], report["run_all"]), (2, "ERROR", True))
+        # An error is not "run every flow": no selection was made.
+        self.assertEqual((code, report["verdict"], report["run_all"], report["flows_to_run"]),
+                         (2, "ERROR", None, None))
         self.assertIn("not a Git repository", report["error"])
+
+    def test_error_json_is_not_a_selection(self):
+        code, report = self.run_tool(base="no-such-ref")
+        self.assertEqual(code, 2)
+        self.assertEqual(set(report), {"version", "verdict", "run_all", "flows_to_run", "error"})
+        self.assertEqual((report["version"], report["verdict"], report["run_all"], report["flows_to_run"]),
+                         (1, "ERROR", None, None))
+        self.assertIn("base ref `no-such-ref`", report["error"])
 
     def test_change_outside_project_folder_cannot_narrow(self):
         # The project is src/; the registry is passed explicitly; docs/ is outside it.
