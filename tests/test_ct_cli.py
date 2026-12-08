@@ -208,7 +208,8 @@ class DeclaredTargetTest(unittest.TestCase):
             statuses = {f['id']: f['status'] for f in registry(tmp)['flows']}
             self.assertEqual((statuses['LOCAL'], statuses['STAGING']), ('pass', 'untested'))
             self.assertEqual(len(receipts(tmp)), 1)
-            self.assertIn("declared for target 'staging'", out.stdout + out.stderr)
+            staging = [f for f in json.loads(out.stdout)['flows'] if f['id'] == 'STAGING'][0]
+            self.assertEqual((staging['outcome'], staging['reason']), ('not_run', 'declared for target staging, not local'))
 
 
 def alive(pid):
