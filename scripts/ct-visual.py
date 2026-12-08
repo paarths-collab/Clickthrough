@@ -45,6 +45,9 @@ MAX_PIXELS = 16 * 1024 * 1024  # e.g. 1280 x 13107: a long full-page screenshot
 MAX_FILE_BYTES = 128 * 1024 * 1024   # checked before reading: an uncompressed 16-bit RGBA PNG at MAX_PIXELS fits
 CHANNELS = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}
 NAME = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.-]*$')
+# A flow id, or JOURNEY@VIEWPORT as a flow with `viewports` names its variants (long@desktop). One folder name:
+# no slash, no backslash, no "..", so the id can never point outside the run or the baselines folder.
+FLOW = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.-]*(@[A-Za-z0-9][A-Za-z0-9_.-]*)?$')
 STEP = re.compile(r'^[0-9]+(?:-[A-Za-z0-9_.-]+)?$')
 SHOT = re.compile(r'^step-([0-9]+(?:-[A-Za-z0-9_.-]+)?)\.png$')
 VIEWPORT = re.compile(r'^([1-9][0-9]{0,4})x([1-9][0-9]{0,4})$')
@@ -429,7 +432,7 @@ def load_index(root):
         if not all(isinstance(e[k], str) for k in ('flow', 'step', 'viewport', 'file', 'sha256', 'approved_by',
                                                     'approved_on', 'record_sha256')):
             raise InputError(f'{where}: flow, step, viewport, file, hashes, approver and date must be strings')
-        if not NAME.match(e['flow']) or not STEP.match(e['step']) or not VIEWPORT.match(e['viewport']):
+        if not valid_flow(e['flow']) or not STEP.match(e['step']) or not VIEWPORT.match(e['viewport']):
             raise InputError(f'{where}: invalid flow, step or viewport')
         if e['file'] != baseline_file(e['flow'], e['step'], e['viewport']):
             raise InputError(f'{where}: file must be {baseline_file(e["flow"], e["step"], e["viewport"])}')
@@ -442,6 +445,14 @@ def load_index(root):
             raise InputError(f'{where}: duplicate baseline for flow {key[0]} step {key[1]} at {key[2]}')
         seen.add(key)
     return data['baselines']
+
+
+FLOW_RULE = ('--flow must be a flow id (letters, digits, _ . -), or JOURNEY@VIEWPORT as a flow with viewports '
+             'names its variants, e.g. checkout@phone')
+
+
+def valid_flow(flow):
+    return bool(FLOW.match(flow)) and '..' not in flow
 
 
 def baseline_file(flow, step, viewport):
@@ -470,8 +481,8 @@ def parse_viewport(text):
 
 
 def approve(root, args):
-    if not NAME.match(args.flow) or '..' in args.flow:
-        raise InputError('--flow must be a flow id (letters, digits, _ . -)')
+    if not valid_flow(args.flow):
+        raise InputError(FLOW_RULE)
     if not STEP.match(args.step):
         raise InputError('--step must be a step number, optionally with an actor: 3 or 3-alice')
     viewport = parse_viewport(args.viewport)
@@ -567,8 +578,8 @@ def load_baseline(root, entry, max_ignored):
 
 
 def compare(root, args):
-    if not NAME.match(args.flow) or '..' in args.flow:
-        raise InputError('--flow must be a flow id (letters, digits, _ . -)')
+    if not valid_flow(args.flow):
+        raise InputError(FLOW_RULE)
     if not NAME.match(args.run) or '..' in args.run:
         raise InputError('--run must be a run id: a folder name under .clickthrough/runs/')
     viewport = parse_viewport(args.viewport)

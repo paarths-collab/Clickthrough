@@ -318,6 +318,27 @@ class CompareTests(Project):
         code, report, _ = self.compare("--step", "7")
         self.assertEqual((code, report["steps"][0]["verdict"]), (4, "no baseline"))
 
+    def test_flow_ids_of_viewport_variants_are_accepted(self):
+        # A flow with `viewports` runs as JOURNEY@NAME, with screenshots in that folder.
+        rows = page(64, 48, block=(4, 4, 10, 6))
+        self.write(".clickthrough/runs/browser-1/long@phone/step-1.png", encode(64, 48, rows))
+        base = self.write("shots/base.png", encode(64, 48, rows))
+        code, out, err = run(["baseline", "approve", "--flow", "long@phone", "--step", "1", "--image", base,
+                              "--by", "product owner", "--viewport", "390x844"], self.root)
+        self.assertEqual(code, 0, err)
+        self.assertTrue(Path(self.root, ".clickthrough/baselines/long@phone/1-390x844.png").is_file())
+        code, out, err = run(["compare", "--flow", "long@phone", "--run", "browser-1", "--viewport", "390x844"], self.root)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out)["steps"][0]["verdict"], "same")
+        # The id still cannot name another folder.
+        for flow in ("long@../x", "../x@phone", "long@ph/one", "long@", "@phone", "a@b@c", "long@ph\\one", "long@.."):
+            for args in (["compare", "--flow", flow, "--run", "browser-1"],
+                         ["baseline", "approve", "--flow", flow, "--step", "1", "--image", base, "--by", "x"]):
+                with self.subTest(flow=flow, command=args[0]):
+                    code, _, err = run(args, self.root)
+                    self.assertEqual(code, 1, err)
+                    self.assertIn("JOURNEY@VIEWPORT", err)
+
     def test_invalid_input_exit_one(self):
         self.assertEqual(run(["compare", "--flow", "checkout", "--run", "missing"], self.root)[0], 1)
         self.assertEqual(run(["compare", "--flow", "../x", "--run", "browser-1"], self.root)[0], 1)

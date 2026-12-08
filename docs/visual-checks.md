@@ -62,6 +62,21 @@ Rules:
   more than 25% of the image are refused (`--max-ignored`).
 - To change ignore regions, approve again with `--replace`.
 
+A flow that declares `viewports` runs once per viewport, and each run is a
+flow of its own with the id `JOURNEY@NAME` (screenshots in
+`.clickthrough/runs/<run>/checkout@phone/`). Use that id with `--flow`, and the
+variant's size with `--viewport`, both when approving and when comparing:
+
+```bash
+python3 .clickthrough/bin/ct-visual.py baseline approve --flow checkout@phone --viewport 390x844 \
+  --step 3 --image .clickthrough/runs/browser-<id>/checkout@phone/step-3.png --by "product owner, in chat"
+python3 .clickthrough/bin/ct-visual.py compare --flow checkout@phone --viewport 390x844 --run browser-<id>
+```
+
+A flow id is one folder name: letters, digits, `_ . -`, and at most one `@`
+between two such names. A slash, a backslash or `..` is refused, so an id
+cannot point outside the run or baselines folder.
+
 Commit `.clickthrough/baselines/`. Unlike `.clickthrough/runs/` it is not
 Git-ignored: baselines are expectations, like approved case cards.
 
