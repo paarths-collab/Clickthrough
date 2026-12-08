@@ -20,11 +20,12 @@ and log a tool gap.
 """
 import argparse
 import builtins
-from ct_core import AGENT_REPORTED, CATEGORIES, identity, evidence_errors, local_file, receipt_source
-import fnmatch
+from ct_core import (AGENT_REPORTED, CATEGORIES, digest, identity, evidence_errors, item_pattern, load_review,
+                     local_file, receipt_source, surface_patterns)
 import hashlib
 import json
 import os
+import re
 import sys
 from collections import Counter, defaultdict
 
@@ -134,6 +135,73 @@ def plan_scope(registry, checks):
     }
 
 
+REVIEW_MINOR = ("medium", "low")  # open review findings of any other severity block READY
+NO_CURRENT_REVIEW = "no current independent review on record"
+REVIEW_LIMIT = ("This gate cannot prove a reviewer ran in a separate session: harness, model and fresh_session "
+                "are self-reported. The record seal is keyless: it catches an edit made without ct-review, not "
+                "one by someone who recomputes the hash, and it cannot detect a deleted review file.")
+
+
+def review_runs(root, flows):
+    """Runs whose review records count: every run named by a flow's last_run, and CURRENT."""
+    ids = {(f.get("last_run") or {}).get("run_id") for f in flows if isinstance(f.get("last_run"), dict)}
+    try:
+        with open(os.path.join(root, ".clickthrough", "runs", "CURRENT"), encoding="utf-8") as handle:
+            ids.add(handle.read().strip())
+    except OSError:
+        pass
+    return sorted(r for r in ids if isinstance(r, str) and re.fullmatch(r"[\w.\-]+", r) and r not in (".", ".."))
+
+
+def read_reviews(root, run_ids, product_sha256, registry_sha256):
+    """Fresh-session review records (ct-review.py) for these runs, as the gate sees them.
+
+    Returns (block, problems). problems are records that are unreadable, malformed or
+    edited since ct-review sealed them; their findings are not used. An evidence review
+    is current when its packet was built from this product fingerprint and this flows.yaml."""
+    block = {"status": "none", "current_evidence_reviews": [], "records": [], "open_blocking": [],
+             "open_other": [], "accepted": [], "invalid": [], "runs": run_ids, "limit": REVIEW_LIMIT}
+    problems = []
+    for run_id in run_ids:
+        folder = os.path.join(root, ".clickthrough", "runs", run_id, "reviews")
+        names = sorted(n for n in os.listdir(folder) if n.endswith(".json")) if os.path.isdir(folder) else []
+        for name in names:
+            record, problem = load_review(os.path.join(folder, name))
+            if problem:
+                block["invalid"].append({"run_id": run_id, "file": name, "problem": problem})
+                problems.append(f"review record {run_id}/reviews/{name} is invalid or tampered ({problem}); "
+                                "its findings cannot be trusted. Restore it, or record the review again")
+                continue
+            packet, reviewer = record["packet"], record["reviewer"]
+            product_current = packet["product"].get("product_sha256") == product_sha256
+            registry_current = packet.get("registry_sha256") == registry_sha256
+            current = record.get("kind") == "evidence" and product_current and registry_current
+            rid = record["review_id"]
+            block["records"].append({
+                "review_id": rid, "run_id": run_id, "kind": record.get("kind"),
+                "reviewer": {k: reviewer.get(k) for k in ("harness", "model", "fresh_session")},
+                "self_reported": True, "product_current": product_current, "registry_current": registry_current,
+                "current_evidence_review": current,
+                "findings": dict(Counter(f["state"] for f in record["findings"]))})
+            if current:
+                block["current_evidence_reviews"].append(rid)
+            for f in record["findings"]:
+                entry = {"finding": f"{rid}:{f['id']}", "severity": f.get("severity"), "kind": f.get("kind"),
+                         "target": f.get("target"), "statement": f.get("statement")}
+                if f["state"] == "open":
+                    # Only a stated medium or low does not block: a missing or unknown severity does.
+                    block["open_other" if f.get("severity") in REVIEW_MINOR else "open_blocking"].append(entry)
+                elif f["state"] == "accepted":
+                    last = f["history"][-1]
+                    block["accepted"].append({**entry, "accepted_by": last["by"], "reason": last["reason"],
+                                              "at": last.get("at")})
+    if block["current_evidence_reviews"]:
+        block["status"] = "current"
+    elif any(r["kind"] == "evidence" for r in block["records"]):
+        block["status"] = "stale"
+    return block, problems
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--stage", choices=STAGES, default="evaluate")
@@ -142,9 +210,13 @@ def main():
     parser.add_argument("--require-ready", action="store_true", help="exit 2 unless the release verdict is READY")
     parser.add_argument("--accept-agent-reported", action="store_true",
                         help="let passes an agent recorded with its own tools (ct.py record) count toward READY")
+    parser.add_argument("--require-review", action="store_true",
+                        help="READY also needs a recorded evidence review (ct-review.py) of this product and flows.yaml")
     args = parser.parse_args()
     if args.require_ready and args.stage != "evaluate":
         parser.error("--require-ready requires --stage evaluate")
+    if args.require_review and args.stage != "evaluate":
+        parser.error("--require-review requires --stage evaluate")
     def print(*values):
         if not args.json:
             builtins.print(*values)
@@ -497,26 +569,14 @@ def main():
             err(f".clickthrough/inventory.json could not be read: {exc}")
         patterns = []
         for s in surfaces:
-            for value in [s.get("location")] + list(s.get("covers") or []):
-                if value:
-                    if str(value).strip() in ("*", "**", "/*", "**/*"):
-                        err(f"{s.get('id')}: blanket covers pattern is not coverage: {value}")
-                        continue
-                    patterns.append(str(value).strip().rstrip("/") or "/")
-
-        def covered(item):
-            what = str(item.get("what", "")).strip()
-            path_part = what.split(" ", 1)[1] if " " in what else what
-            where = str(item.get("where", "")).rsplit(":", 1)[0]
-            for pat in patterns:
-                for candidate in (what, path_part.rstrip("/") or "/", where):
-                    if candidate == pat or fnmatch.fnmatchcase(candidate, pat):
-                        return True
-            return False
+            blanket = []
+            patterns += surface_patterns(s, blanket)
+            for value in blanket:
+                err(f"{s.get('id')}: blanket covers pattern is not coverage: {value}")
 
         kinds = {"page", "route", "cli", "mcp_tool", "job", "webhook"}
         for item in inventory:
-            if item.get("kind") in kinds and not item.get("test") and not covered(item):
+            if item.get("kind") in kinds and not item.get("test") and not item_pattern(item, patterns):
                 uncovered.append(item)
         if uncovered:
             by_kind = Counter(i["kind"] for i in uncovered)
@@ -689,8 +749,27 @@ def main():
         unapproved_p0 = [cid for cid in unapproved
                          if flow_priority.get(unapproved_flows[cid]) == "P0" or plan_state != "approved"]
 
+    # ---- fresh-session reviews (ct-review.py, docs/fresh-review.md) ------
+    # Open critical/high findings block READY. A missing or stale evidence review
+    # blocks only with --require-review; otherwise the output says it is missing.
+    reviews = None
+    if stage >= 3:
+        reviews, problems = read_reviews(root, review_runs(root, flows), current["product_sha256"], digest(args.file))
+        reviews["required"] = args.require_review
+        errors.extend(problems)
+        if reviews["status"] != "current":
+            reviews["notice"] = (NO_CURRENT_REVIEW + ": " + (
+                "the evidence reviews on record were made for an older product or flows.yaml" if reviews["status"] == "stale"
+                else "no evidence review was recorded") + " (ct-review.py packet --kind evidence)")
+            warn(reviews["notice"])
+        else:
+            reviews["notice"] = ("current evidence review on record: " + ", ".join(reviews["current_evidence_reviews"])
+                                 + " (reviewer self-reported; see limit)")
+        for f in reviews["accepted"]:
+            warn(f"review finding {f['finding']} ({f['severity']}) accepted by {f['accepted_by']}: {f['reason']}")
+
     # ---- summary ----------------------------------------------------------
-    print(f"{args.file}: {len(persona_ids)} personas, {len(surface_ids)} surfaces, "
+    print(f"{args.file}:{len(persona_ids)} personas, {len(surface_ids)} surfaces, "
           f"{len(goal_ids)} goals, {len(flow_ids)} flows  (stage: {args.stage})")
     if stage >= 1 and flows:
         multi = {g: fl for g, fl in routes.items()
@@ -732,8 +811,11 @@ def main():
         sev = Counter(b.get("severity") for b in open_bugs)
         order = ["critical", "high", "medium", "low"]
         print(f"  Bugs: {len(open_bugs)} open ("
-              + ", ".join(f"{k} {sev[k]}" for k in order if sev[k]) + f"), "
+              + ", ".join(f"{k} {sev[k]}" for k in order if sev[k]) + "), "
               + f"{sum(1 for b in bug_list if isinstance(b, dict) and b.get('status') == 'fixed')} fixed")
+    if reviews:
+        for f in reviews["open_blocking"]:
+            print(f"  Open review finding {f['finding']} [{f['severity']}] {f['kind']} {f['target']}: {f['statement']}")
     for line in warnings:
         print(f"WARN  {line}")
     for line in errors:
@@ -761,7 +843,11 @@ def main():
         elif all(f.get("status") == "pass" for f in p0):
             open_areas = [a.get("id") for a in items("areas")
                           if a.get("status") not in ("mapped", "tested", "excluded")]
-            if untested:
+            if reviews["open_blocking"]:
+                listing = [f["finding"] for f in reviews["open_blocking"]]
+                verdict = ("CANNOT TELL (independent review findings open: " + ", ".join(listing[:10])
+                           + (" ..." if len(listing) > 10 else "") + ")")
+            elif untested:
                 verdict = (f"CANNOT TELL (every P0 flow passed, but tested only "
                            f"{len(flows) - len(untested)} of {len(flows)} flows)")
             elif matrix_open:
@@ -787,6 +873,8 @@ def main():
             elif plan_state == "stale":
                 verdict = ("CANNOT TELL (plan stale: flows, priorities or coverage checks changed since a person "
                            "approved the plan; re-approve it)")
+            elif args.require_review and reviews["status"] != "current":
+                verdict = f"CANNOT TELL ({NO_CURRENT_REVIEW}; --require-review needs an evidence review of this product and flows.yaml)"
             else:
                 verdict = "READY"
         else:
@@ -804,6 +892,8 @@ def main():
                            + ", ".join(reported[:10]) + (" ..." if len(reported) > 10 else "")
                            + "; rerun them as tests, or accept them with --accept-agent-reported)")
         print(f"Verdict from the registry: {verdict}")
+        # Said next to the verdict, so nobody reads READY as independently reviewed.
+        print(f"Independent review: {reviews['notice']}")
 
     print(f"{len(errors)} error(s), {len(warnings)} warning(s)")
     if args.json:
@@ -817,7 +907,8 @@ def main():
             "evidence_sources": {src: [fid for fid, s in sources.items() if s == src] for src in ("executed", AGENT_REPORTED)},
             "approvals": {"unapproved_cases": unapproved, "unapproved_p0_cases": unapproved_p0,
                           "plan": plan_state, "plan_gaps": plan_gaps},
-            "bugs": [{"id": b.get("id"), "status": b.get("status"), "severity": b.get("severity")} for b in bug_list]}))
+            "bugs": [{"id": b.get("id"), "status": b.get("status"), "severity": b.get("severity")} for b in bug_list],
+            "reviews": reviews}))
     sys.exit(1 if errors else (2 if args.require_ready and not ready else 0))
 
 

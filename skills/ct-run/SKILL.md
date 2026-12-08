@@ -18,7 +18,10 @@ Read `.clickthrough/guide.md` now. Its rules apply to everything below.
    build, not what a user meets. Say so to the human and recommend a fresh
    session. If they want you to continue anyway, continue and start the run
    with `--independent no`. If you did not build it, use `--independent yes`.
-   Say which in the report.
+   Say which in the report. Either way, hand the plan and the evidence to a
+   fresh session with `.clickthrough/bin/ct-review.py` (`packet`, `launch`,
+   `record`; see `docs/fresh-review.md`): its open critical or high findings
+   block READY in `ct-check.py`.
 2. **Pick the mode** from the request:
    - `review` (default): stop for the human after discovery and after the
      flow list. The stop after the flow list is the plan sign-off (see
@@ -32,7 +35,8 @@ Read `.clickthrough/guide.md` now. Its rules apply to everything below.
    - `fix`: the request says "fix", "resolve" or "repair". Run the audit
      first if there is no report for this commit, then follow `ct-fix`.
      Fixing is builder work: say that a fresh session should run
-     `ct-run recheck` before anyone calls it ready.
+     `ct-run recheck` before anyone calls it ready, and that the new
+     evidence needs a new `ct-review.py packet --kind evidence` review.
    - `update`: the product changed since the registry was written. Run
      `ct-discover` in update mode, then carry on from there.
    - `discover`: the request says "discover", "map" or "list first". Run
@@ -155,7 +159,7 @@ during testing.
 
 ## The words you may use
 
-- **READY**: the authoritative `ct-check.py --require-ready` gate passes: fresh receipts, every flow executed, required coverage checked, P0 expectations and the not-applicable list approved by a person, and no blocking serious bugs.
+- **READY**: the authoritative `ct-check.py --require-ready` gate passes: fresh receipts, every flow executed, required coverage checked, P0 expectations and the not-applicable list approved by a person, no blocking serious bugs, and no open critical/high review finding. If the gate says "no current independent review on record", repeat that next to READY.
 - **NOT READY**: a P0 flow failed, or a confirmed critical/high bug remains unresolved.
 - **CANNOT TELL**: the product would not run, P0 flows are unverified, or
   part of the list is still untested. Say how much: "tested X of Y".

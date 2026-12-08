@@ -1,4 +1,5 @@
 """Shared local artifact, identity and privacy helpers. No network calls."""
+import fnmatch
 import hashlib
 import json
 import os
@@ -278,3 +279,91 @@ def evidence_errors(root, flow, current):
     except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
         errors.append(f'{fid}: invalid execution result: {exc}')
     return errors
+
+
+# ---- surfaces and the code they cover (ct-check.py, ct-affected.py) ----------
+# A pattern this broad claims everything, so it explains nothing.
+BLANKET_PATTERNS = ('*', '**', '/*', '**/*')
+
+
+def surface_patterns(surface, blanket=None):
+    """The `location` and `covers` patterns a surface claims, stripped and without a
+    trailing slash. Blanket patterns are left out; pass a list as `blanket` to collect them."""
+    patterns = []
+    for value in [surface.get('location')] + list(surface.get('covers') or []):
+        if not value:
+            continue
+        value = str(value).strip()
+        if value in BLANKET_PATTERNS:
+            if blanket is not None:
+                blanket.append(value)
+            continue
+        patterns.append(value.rstrip('/') or '/')
+    return patterns
+
+
+def match_pattern(candidate, patterns):
+    """The first pattern equal to or glob-matching `candidate`, or None."""
+    for pat in patterns:
+        if candidate == pat or fnmatch.fnmatchcase(candidate, pat):
+            return pat
+    return None
+
+
+def item_pattern(item, patterns):
+    """The pattern that covers a code-map (inventory) item, or None. The item is tried as
+    its whole `what` ("GET /x"), the path part of `what`, and its `where` file without the line."""
+    what = str(item.get('what', '')).strip()
+    path_part = what.split(' ', 1)[1] if ' ' in what else what
+    where = str(item.get('where', '')).rsplit(':', 1)[0]
+    for candidate in (what, path_part.rstrip('/') or '/', where):
+        pat = match_pattern(candidate, patterns)
+        if pat:
+            return pat
+    return None
+
+
+# ---- fresh-session review records (ct-review.py writes them, ct-check.py reads them) ----
+REVIEW_STATES = {'open': (), 'resolved': ('change',), 'accepted': ('by', 'reason')}
+
+
+def review_record_hash(record):
+    """Hash of the whole stored review (findings, their state and history included).
+
+    Keyless: it detects an edit made without ct-review, not one by someone who also
+    recomputes the hash. Anyone who can rewrite the file can do that."""
+    body = {k: v for k, v in record.items() if k != 'record_sha256'}
+    return hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()
+
+
+def review_shape_problem(record):
+    if not isinstance(record, dict):
+        return 'not a JSON object'
+    packet, reviewer, findings = record.get('packet'), record.get('reviewer'), record.get('findings')
+    if not isinstance(packet, dict) or not isinstance(packet.get('product'), dict) or not isinstance(reviewer, dict) \
+            or not isinstance(findings, list) or not isinstance(record.get('review_id'), str):
+        return 'malformed record'
+    for f in findings:
+        history = f.get('history') if isinstance(f, dict) else None
+        if not isinstance(history, list) or not history or not all(isinstance(h, dict) for h in history) \
+                or not isinstance(f.get('id'), str) or f.get('state') not in REVIEW_STATES \
+                or history[-1].get('state') != f['state'] \
+                or any(not isinstance(history[-1].get(k), str) for k in REVIEW_STATES[f['state']]):
+            return 'malformed finding or history'
+    return None
+
+
+def load_review(path):
+    """(record, problem). problem is None only for a well-formed record whose hash still matches."""
+    try:
+        record = json.loads(Path(path).read_text())
+    except (OSError, ValueError) as exc:
+        return None, f'unreadable: {exc}'
+    problem = review_shape_problem(record)
+    if problem:
+        return (record if isinstance(record, dict) else None), problem
+    if not isinstance(record.get('record_sha256'), str):
+        return record, 'no integrity hash (record_sha256)'
+    if review_record_hash(record) != record['record_sha256']:
+        return record, 'edited outside ct-review since it was recorded'
+    return record, None

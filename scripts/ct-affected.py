@@ -31,7 +31,8 @@ import subprocess
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from ct_core import OWN  # noqa: E402
+# Surface matching is shared with ct-check.py, so both read `location` and `covers` alike.
+from ct_core import OWN, item_pattern, match_pattern, surface_patterns  # noqa: E402
 
 try:
     import yaml
@@ -49,7 +50,6 @@ RESULT_FIELDS = {"status", "last_run", "finding"}
 # A file attributed to more surfaces than this is treated as shared code: a
 # glob that broad is a sign the map does not know who really depends on it.
 SHARED_SURFACES = 3
-BLANKET = ("*", "**", "/*", "**/*")
 INVENTORY_KINDS = {"page", "route", "cli", "mcp_tool", "job", "webhook"}
 
 # Files that change the whole product at once. A change to any of them can
@@ -124,38 +124,6 @@ def changed_files(project, base):
         except ValueError:
             result.append("../" + name)  # outside the project folder
     return top, result
-
-
-def surface_patterns(surface):
-    """Patterns a surface claims, normalised the way ct-check.py does."""
-    patterns = []
-    for value in [surface.get("location")] + list(surface.get("covers") or []):
-        if not value:
-            continue
-        value = str(value).strip()
-        if value in BLANKET:
-            continue  # ct-check rejects these; they explain nothing
-        patterns.append(value.rstrip("/") or "/")
-    return patterns
-
-
-def matches(candidate, patterns):
-    for pat in patterns:
-        if candidate == pat or fnmatch.fnmatchcase(candidate, pat):
-            return pat
-    return None
-
-
-def item_pattern(item, patterns):
-    """The pattern an inventory item is covered by, using ct-check.py's candidates."""
-    what = str(item.get("what", "")).strip()
-    path_part = what.split(" ", 1)[1] if " " in what else what
-    where = str(item.get("where", "")).rsplit(":", 1)[0]
-    for candidate in (what, path_part.rstrip("/") or "/", where):
-        pat = matches(candidate, patterns)
-        if pat:
-            return pat
-    return None
 
 
 def load_inventory_items(project):
@@ -306,7 +274,7 @@ def analyse(project, base, registry_path=None):
             continue
         hits = {}
         for sid, pats in patterns.items():
-            pat = matches(path, pats)
+            pat = match_pattern(path, pats)
             if pat:
                 hits[sid] = f"covers {pat}"
                 continue

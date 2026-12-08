@@ -4,8 +4,3 @@ target-version = "py39"
 
 [lint]
 select = ["E9", "F"]
-
-[lint.per-file-ignores]
-# Existing finding, silenced so lint can land without editing scripts that other
-# branches are changing. Fix the line, then delete this entry.
-"scripts/ct-check.py" = ["F541"]  # line 558: f-string without placeholders
