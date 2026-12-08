@@ -49,6 +49,7 @@ slow test_ci_guard_template
 slow test_ci_template
 slow test_ct_adopt
 slow test_ct_affected
+slow test_ct_affected_gate
 slow test_ct_affected_receipts
 slow test_ct_benchmark
 slow test_ct_check
