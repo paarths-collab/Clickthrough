@@ -80,6 +80,15 @@ install_skills() { # $1 = skills folder inside the project
 }
 
 add_rules() { # $1 = instructions file inside the project
+  local name="$1" rel
+  if [ -L "$project/$1" ]; then
+    # Edit the file the link points at, so the link stays a link. ct-install.py
+    # has already refused links that dangle or leave the project.
+    rel=$(python3 -c 'import os, sys; r = os.path.realpath(sys.argv[1]); print(os.path.relpath(os.path.realpath(os.path.join(r, sys.argv[2])), r))' "$project" "$1")
+    case "$rel" in ../*|/*) echo "rules    -> $1 links outside the project; not changed" >&2; exit 1 ;; esac
+    set -- "$rel"
+    name="$name (link to $rel)"
+  fi
   local file="$project/$1"
   if [ -f "$file" ] && grep -qE '(clickthrough|user-flow-qa):start' "$file"; then
     # user-flow-qa is the block marker from before the rename to Clickthrough.
@@ -93,17 +102,17 @@ add_rules() { # $1 = instructions file inside the project
     ' "$file" > "$tmp"
     if cmp -s "$tmp" "$file"; then
       rm -f "$tmp"
-      echo "rules    -> $1 already up to date"
+      echo "rules    -> $name already up to date"
     else
       mv "$tmp" "$file"
-      echo "rules    -> updated the Clickthrough block in $1"
+      echo "rules    -> updated the Clickthrough block in $name"
       touch_path "$1"
     fi
     return
   fi
   if [ -s "$file" ]; then printf '\n' >> "$file"; fi
   cat "$pack/templates/rules-snippet.md" >> "$file"
-  echo "rules    -> appended to $1"
+  echo "rules    -> appended to $name"
   touch_path "$1"
 }
 
