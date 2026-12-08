@@ -22,6 +22,7 @@ import argparse
 import builtins
 from ct_core import AGENT_REPORTED, CATEGORIES, identity, evidence_errors, local_file, receipt_source
 import fnmatch
+import hashlib
 import json
 import os
 import sys
@@ -45,6 +46,77 @@ CLASSES = {"FLOW_BROKEN", "SOFTWARE_BUG", "INTEGRATION", "MISSING_FEATURE",
            "ENV_BLOCKED", "TEST_DEFECT", "TOOL_GAP"}
 # Surfaces a user reaches by clicking, so they need a stated way in.
 NEEDS_REACH = {"page", "form", "action"}
+# Human approvals pinned by ct-approve.py (docs/approved-rules.md). Protect it with ct-guard.py.
+APPROVALS = ".clickthrough/approvals.yaml"
+
+
+def fingerprint(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
+
+
+def case_pin(case):
+    """Hash of what a person approved: the expectation, its source, the approver and the date."""
+    return fingerprint({k: None if case.get(k) is None else str(case.get(k))
+                        for k in ("expectation", "source", "approved_by", "approved_on")})
+
+
+def load_cards(root, registry):
+    """(path, card) for every readable YAML case card named by a surface or goal.
+
+    Unreadable cards are skipped here; the evaluate stage reports them for P0 work."""
+    cards, seen = [], set()
+    for key in ("surfaces", "goals"):
+        entities = registry.get(key) if isinstance(registry.get(key), list) else []
+        for entity in entities:
+            path = entity.get("cases") if isinstance(entity, dict) else None
+            if not isinstance(path, str) or not path.endswith((".yaml", ".yml")) or path in seen:
+                continue
+            seen.add(path)
+            try:
+                card = yaml.safe_load(local_file(root, path).read_text(encoding="utf-8"))
+            except (OSError, ValueError, yaml.YAMLError):
+                continue
+            if isinstance(card, dict) and isinstance(card.get("cases"), list):
+                cards.append((path, card))
+    return cards
+
+
+def load_approvals(root):
+    path = os.path.join(root, APPROVALS)
+    if not os.path.exists(path):
+        return {}
+    with open(path, encoding="utf-8") as handle:
+        data = yaml.safe_load(handle) or {}
+    if not isinstance(data, dict) or any(not isinstance(data.get(k) or {}, dict) for k in ("cases", "plan")):
+        raise ValueError("expected an object with `cases` and `plan` mappings")
+    return data
+
+
+def read_coverage_checks(root):
+    """Coverage checks for the plan scope; [] if the file is absent or unreadable (evaluate reports why)."""
+    try:
+        with open(os.path.join(root, ".clickthrough", "coverage.yaml"), encoding="utf-8") as handle:
+            checks = (yaml.safe_load(handle) or {}).get("checks")
+    except (OSError, yaml.YAMLError, AttributeError):
+        return []
+    return [c for c in checks if isinstance(c, dict)] if isinstance(checks, list) else []
+
+
+def plan_scope(registry, checks):
+    """What a plan approval covers: which flows run, and what is skipped and why.
+
+    Statuses and results are left out, so routine runs do not stale the approval."""
+    def listed(key):
+        value = registry.get(key)
+        return [v for v in value if isinstance(v, dict)] if isinstance(value, list) else []
+    return {
+        "flows": sorted(str(f.get("id")) for f in listed("flows")),
+        "not_applicable": sorted(f"{c.get('id')} ({c.get('category')}): {c.get('reason')}"
+                                 for c in checks if c.get("status") == "not_applicable"),
+        "excluded": sorted([f"surface {s.get('id')}: {s.get('excluded')}" for s in listed("surfaces") if s.get("excluded")]
+                           + [f"area {a.get('id')}: {a.get('note') or a.get('name')}" for a in listed("areas")
+                              if a.get("status") == "excluded"]),
+    }
 
 
 def main():
@@ -518,6 +590,73 @@ def main():
             except (OSError, ValueError, TypeError, AttributeError, yaml.YAMLError) as exc:
                 err(f"{entity['id']}: invalid case card: {exc}")
 
+    # ---- approved expectations (docs/approved-rules.md) ------------------
+    # An expectation counts as approved only when its pin in APPROVALS matches.
+    # This check never writes: approving is ct-approve.py, run for a named person.
+    unapproved, unapproved_p0 = [], []
+    approvals = {}
+    if stage >= 1:
+        try:
+            approvals = load_approvals(root)
+        except (OSError, ValueError, yaml.YAMLError) as exc:
+            err(f"{APPROVALS} cannot be read: {exc}")
+        pins = approvals.get("cases") or {}
+        priority = {f.get("id"): f.get("priority") for f in flows}
+        found = set()
+        for path, card in load_cards(root, data):
+            for case in card["cases"]:
+                if not isinstance(case, dict) or not isinstance(case.get("id"), str):
+                    continue  # the card check reports malformed cases
+                cid = case["id"]
+                found.add(cid)
+                pin = pins.get(cid)
+                if pin is not None:
+                    if not isinstance(pin, dict) or pin.get("sha256") != case_pin(case):
+                        who = pin.get("approved_by") if isinstance(pin, dict) else None
+                        when = pin.get("approved_on") if isinstance(pin, dict) else None
+                        err(f"case {cid} ({path}): expectation, source or approval changed since {who} approved it "
+                            f"on {when}; restore the approved text, or have a person re-approve it (ct-approve.py)")
+                    continue
+                if case.get("approved_by"):
+                    err(f"case {cid} ({path}): names approver `{case.get('approved_by')}` but has no pin in "
+                        f"{APPROVALS}; record approvals with ct-approve.py")
+                unapproved.append(cid)
+                if priority.get(case.get("flow")) == "P0":
+                    unapproved_p0.append(cid)
+        for cid in sorted(str(c) for c in set(pins) - found):
+            err(f"approved case {cid} is in no readable case card; restore it, or remove its approval "
+                f"(ct-approve.py cases --by WHO {cid})")
+        if unapproved:
+            warn(f"{len(unapproved)} case expectation(s) not approved by a person (no approval, or source is "
+                 f"an assumption): " + ", ".join(unapproved[:15]) + (" ..." if len(unapproved) > 15 else ""))
+
+    # ---- plan approval: what runs and what is skipped ---------------------
+    plan_state, plan_gaps = None, []
+    if stage >= 1:
+        scope = plan_scope(data, read_coverage_checks(root))
+        plan = approvals.get("plan") or {}
+        if plan.get("sha256") == fingerprint(scope):
+            plan_state = "approved"
+        else:
+            plan_state = "stale" if plan else "not human-approved"
+            if plan:
+                old = plan.get("scope") if isinstance(plan.get("scope"), dict) else {}
+                changes = []
+                for key in ("flows", "not_applicable", "excluded"):
+                    before = {str(x) for x in old.get(key) or []} if isinstance(old.get(key) or [], list) else set()
+                    after = set(scope[key])
+                    for label, diff in (("added", after - before), ("removed", before - after)):
+                        if diff:
+                            changes.append(f"{key} {label}: " + ", ".join(sorted(diff)[:10]))
+                warn(f"plan approval by {plan.get('approved_by')} on {plan.get('approved_on')} is stale; the scope "
+                     f"changed ({'; '.join(changes) or 'approved scope not recorded'}). Ask the human once to re-approve")
+            else:
+                warn("plan not human-approved: no plan approval in " + APPROVALS)
+            plan_gaps = scope["not_applicable"] + scope["excluded"]
+            if plan_gaps:
+                warn(f"{len(plan_gaps)} not-applicable or excluded entries have no current human approval: "
+                     + "; ".join(plan_gaps[:10]) + (" ..." if len(plan_gaps) > 10 else ""))
+
     # ---- summary ----------------------------------------------------------
     print(f"{args.file}: {len(persona_ids)} personas, {len(surface_ids)} surfaces, "
           f"{len(goal_ids)} goals, {len(flow_ids)} flows  (stage: {args.stage})")
@@ -603,6 +742,12 @@ def main():
             elif open_areas:
                 verdict = ("CANNOT TELL (every P0 flow written passed, but areas not covered: "
                            + ", ".join(str(a) for a in open_areas) + ")")
+            elif unapproved_p0:
+                verdict = ("CANNOT TELL (P0 expectations not approved by a person: "
+                           + ", ".join(unapproved_p0[:10]) + (" ..." if len(unapproved_p0) > 10 else "") + ")")
+            elif plan_gaps:
+                verdict = (f"CANNOT TELL (plan {plan_state}: {len(plan_gaps)} not-applicable or excluded "
+                           "entries need a person's approval)")
             else:
                 verdict = "READY"
         else:
@@ -631,6 +776,8 @@ def main():
             "flows": [{"id": f["id"], "status": f.get("status"), "finding": f.get("finding", ""),
                        "evidence_source": sources.get(f["id"])} for f in flows],
             "evidence_sources": {src: [fid for fid, s in sources.items() if s == src] for src in ("executed", AGENT_REPORTED)},
+            "approvals": {"unapproved_cases": unapproved, "unapproved_p0_cases": unapproved_p0,
+                          "plan": plan_state, "plan_gaps": plan_gaps},
             "bugs": [{"id": b.get("id"), "status": b.get("status"), "severity": b.get("severity")} for b in bug_list]}))
     sys.exit(1 if errors else (2 if args.require_ready and not ready else 0))
 

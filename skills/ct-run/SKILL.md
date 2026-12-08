@@ -21,9 +21,12 @@ Read `.clickthrough/guide.md` now. Its rules apply to everything below.
    Say which in the report.
 2. **Pick the mode** from the request:
    - `review` (default): stop for the human after discovery and after the
-     flow list.
+     flow list. The stop after the flow list is the plan sign-off (see
+     "Plan sign-off" below).
    - `auto`: the request says "auto", "unattended" or "don't stop". Do not
-     stop for review. Record that the map and flows were not human-checked.
+     stop for review and do not approve anything. Record that the map and
+     flows were not human-checked; the report says "plan not human-approved"
+     and lists the unapproved not-applicable and excluded entries.
    - `recheck`: fixes were made after an earlier report. Go straight to
      `ct-evaluate` in recheck mode.
    - `fix`: the request says "fix", "resolve" or "repair". Run the audit
@@ -96,6 +99,30 @@ After installing test tooling, regenerate/reconcile inventory and start a fresh
 testing run if the product fingerprint changed since preflight. Keep the discovery
 run as history. Do not reuse stale receipts.
 
+### Plan sign-off
+
+"Run only what applies" is safe only when a person agreed to what is
+skipped. After phase 3, show the human, in one message: how many flows
+there are, every `not_applicable` coverage check with its reason, and every
+excluded surface and area with its reason. When they agree, run
+`python3 .clickthrough/bin/ct-approve.py plan --by "<who, where>"` (and
+`ct-approve.py cases` for the P0 expectations they approved, see `ct-cases`).
+
+- **Ask once at first setup**, and again only on a significant scope change:
+  `ct-check.py` warns "plan approval ... is stale" when flows were added or
+  removed or a not-applicable or excluded entry was added, removed or
+  re-worded. Gather such changes and ask once, at the end of the session,
+  not as they happen.
+- **Never ask per routine run.** Running flows and recording results does not
+  stale the approval.
+- Never run `ct-approve.py` without the human's agreement in this
+  conversation, and never in `auto` mode.
+- Anything else you are unsure about does not become a question: put it in
+  the report as unverified.
+
+READY needs a current plan approval whenever anything is not applicable or
+excluded (docs/approved-rules.md).
+
 Do not test before the list is complete, and do not stop testing because
 the P0 flows are done: P0 decides the order, not the scope. If the session
 cannot finish, follow `ct-parallel` section 5 (save a checkpoint, `next.md`, tell the
@@ -128,7 +155,7 @@ during testing.
 
 ## The words you may use
 
-- **READY**: the authoritative `ct-check.py --require-ready` gate passes: fresh receipts, every flow executed, required coverage checked, and no blocking serious bugs.
+- **READY**: the authoritative `ct-check.py --require-ready` gate passes: fresh receipts, every flow executed, required coverage checked, P0 expectations and the not-applicable list approved by a person, and no blocking serious bugs.
 - **NOT READY**: a P0 flow failed, or a confirmed critical/high bug remains unresolved.
 - **CANNOT TELL**: the product would not run, P0 flows are unverified, or
   part of the list is still untested. Say how much: "tested X of Y".

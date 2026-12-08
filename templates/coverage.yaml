@@ -2,6 +2,9 @@
 # product. A pass/fail requires registered flow ids and an expected outcome.
 # external_services pass also needs verification: sandbox | real (double is insufficient).
 # not_applicable requires a reason; blocked/untested never count as executed.
+# READY also needs a person to approve the not_applicable list with the plan:
+#   python3 .clickthrough/bin/ct-approve.py plan --by "<who, where>"
+# A new or changed not_applicable entry makes that approval stale (docs/approved-rules.md).
 version: 1
 checks:
   - {id: Q01, category: accessibility, status: untested, flows: [], expected: "P0 journeys complete with keyboard and accessible names; focus and errors announced"}

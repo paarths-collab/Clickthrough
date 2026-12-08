@@ -1,5 +1,10 @@
 # Keep narrative design notes beside this file if useful. `cases` in a P0
 # surface/goal points to this structured card, never an arbitrary Markdown file.
+# Each expectation says where it comes from (`source`). A person approves it
+# with ct-approve.py, which fills approved_by/approved_on and pins the text in
+# .clickthrough/approvals.yaml. Never write those two fields by hand; editing an
+# approved expectation is an error until a person approves it again.
+# READY needs every P0 case approved (docs/approved-rules.md).
 id: S001
 purpose: "What this component or workflow does"
 dimensions:
@@ -13,3 +18,6 @@ cases:
   - id: S001-C01
     flow: F001
     expectation: "The intended item is saved and visible after reload"
+    source: "docs/prd.md#saving"   # document path, ticket id, "described by <role>", or assumption
+    # approved_by: "product owner, in chat"   # written by ct-approve.py
+    # approved_on: "2026-01-31"               # written by ct-approve.py
