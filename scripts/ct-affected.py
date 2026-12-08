@@ -43,7 +43,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 # Surface matching is shared with ct-check.py, so both read `location` and `covers` alike.
-from ct_core import own_path, item_pattern, match_pattern, surface_patterns  # noqa: E402
+from ct_core import OWN, OWN_ROOT_FILES, own_path, item_pattern, match_pattern, surface_patterns  # noqa: E402
 
 try:
     import yaml
@@ -1197,7 +1197,7 @@ def analyse(project, base, registry_path=None, changed=None, cache=None):
         parts = PurePosixPath(path).parts
         if path.startswith("../"):
             unmatched.append({"file": path[3:], "reason": "outside the project folder"})
-        elif path in test_files or own_path(path):
+        elif path in test_files or own_path(path) or path in OWN_ROOT_FILES:
             audit.append(path)  # tests, records and tooling: reported below, never dropped
         else:
             product_files.append(path)

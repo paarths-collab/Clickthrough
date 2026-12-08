@@ -352,6 +352,12 @@ class AffectedTest(Fixture):
         code, report = self.run_tool()
         self.assertEqual((code, report["verdict"], report["flows_to_run"]), (0, "NONE SELECTED", []))
 
+    def test_a_root_file_the_fingerprint_leaves_out_selects_nothing(self):
+        # .mcp.json at the project root is the pack's own (ct_core.OWN_ROOT_FILES): not product.
+        self.write(".mcp.json", '{"mcpServers": {}}\n')
+        code, report = self.run_tool()
+        self.assertEqual((code, report["verdict"], report["flows_to_run"]), (0, "NONE SELECTED", []), report)
+
     def test_excluded_surface_explains_change_without_selecting(self):
         self.write("docs/guide.md", "more\n", "a")
         code, report = self.run_tool()
