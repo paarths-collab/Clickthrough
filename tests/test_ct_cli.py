@@ -2,19 +2,24 @@
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 import yaml
 
 ROOT = Path(__file__).resolve().parent.parent
 CT = str(ROOT / 'scripts/ct.py')
 
-# Records what the runner told it, then passes.
+# Records what the runner told it, then passes. With CT_FIXTURE_HANG it writes its pid and hangs.
 FIXTURE_TEST = '''
-import json, os, sys
+import json, os, sys, time
 from pathlib import Path
+if os.environ.get('CT_FIXTURE_HANG'):
+    Path('clickthrough-tests/hang.pid').write_text(str(os.getpid()))
+    time.sleep(60)
 seen = {name: os.environ.get(name) for name in ('CT_FLOW_ID',)}
 Path(os.environ['CT_ASSERTIONS_FILE']).write_text(json.dumps(
     [{'expected': 'fixture ran', 'observed': json.dumps(seen, sort_keys=True), 'passed': True}]))
@@ -204,6 +209,52 @@ class DeclaredTargetTest(unittest.TestCase):
             self.assertEqual((statuses['LOCAL'], statuses['STAGING']), ('pass', 'untested'))
             self.assertEqual(len(receipts(tmp)), 1)
             self.assertIn("declared for target 'staging'", out.stdout + out.stderr)
+
+
+def alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+@unittest.skipUnless(hasattr(signal, 'SIGHUP'), 'no SIGHUP on this platform')
+class HangupTest(unittest.TestCase):
+    def test_a_closed_terminal_stops_the_test_and_records_nothing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run_id = make_project(tmp, [('F001', {})])
+            pid_file = Path(tmp) / 'clickthrough-tests/hang.pid'
+            process = subprocess.Popen([sys.executable, CT, 'run', '--flow', 'F001', '--run-id', run_id, '--target', 'local',
+                                        '--environment', 'fixture', '--update', '--', sys.executable, 'clickthrough-tests/F.py'],
+                                       cwd=tmp, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                       env={**os.environ, 'CT_FIXTURE_HANG': '1'})
+            pid = None
+            try:
+                deadline = time.time() + 30
+                while not (pid_file.exists() and pid_file.read_text()) and time.time() < deadline:
+                    time.sleep(0.05)
+                pid = int(pid_file.read_text())
+                self.assertTrue(alive(pid))
+                process.send_signal(signal.SIGHUP)
+                stdout, stderr = process.communicate(timeout=30)
+                self.assertEqual(process.returncode, 130, stderr)
+                self.assertIn('no result recorded', stderr)
+                self.assertEqual(stdout, '')
+                deadline = time.time() + 5
+                while alive(pid) and time.time() < deadline:
+                    time.sleep(0.05)
+                self.assertFalse(alive(pid), 'the test process survived the runner being hung up')
+                self.assertEqual(receipts(tmp), [])
+                self.assertEqual(registry(tmp)['flows'][0]['status'], 'untested')
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                    process.communicate()
+                if pid and alive(pid):   # the old runner died alone and left this behind
+                    os.kill(pid, signal.SIGKILL)
 
 
 if __name__ == '__main__':

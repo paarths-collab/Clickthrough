@@ -143,6 +143,8 @@ content. Git-ignored runtime data is not part of the product fingerprint;
 describe the dataset, services and stubs in the environment. A run that times
 out, crashes or writes no valid assertions is recorded as a failure, and with
 `--update` it replaces any earlier pass.
+Ctrl-C, SIGTERM or a closed terminal (SIGHUP) stops the test's whole process
+group, exits 130 and records no result.
 These records detect drift and missing evidence; they cannot certify the truth
 of assertions written by an agent. Secrets and binary recordings remain private.
 

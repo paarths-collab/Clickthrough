@@ -514,7 +514,11 @@ def stop(signum, frame):
 
 
 if __name__ == '__main__':
-    signal.signal(signal.SIGTERM, stop)
+    # A closed terminal (SIGHUP) stops the run the way Ctrl-C and SIGTERM do. Left to
+    # its default it would kill only this runner: the test runs in its own session.
+    for name in ('SIGTERM', 'SIGHUP'):
+        if hasattr(signal, name):
+            signal.signal(getattr(signal, name), stop)
     try:
         sys.exit(main())
     except KeyboardInterrupt:
