@@ -18,6 +18,8 @@ Arguments are the same as `ct.py run`, plus:
 
 - `--times N`: number of attempts, 2 to 20. Anything else is refused before any
   attempt runs.
+- `--record`: once the attempts are done, write the verdict to
+  `.clickthrough/flows.yaml` (see "Recording the result").
 - `--reset-between`: run `ct-env.py reset` between attempts, so the reset goes
   through every check `ct-env reset` makes (see `docs/environments.md`):
   `--target` must be `local`, and that target must have `confirmed_by`,
@@ -72,21 +74,89 @@ the test command, which `ct.py` runs in a session of its own. If the process
 list cannot be read (`ps` unavailable), only `ct.py` is killed and the error says
 the test may still be running.
 
+Ctrl-C, SIGTERM and SIGHUP (a closed terminal) stop the run cleanly: the
+attempt in progress is stopped with its whole process tree, as above, and
+leaves no receipt. The report is still printed with the attempts already run
+and `error: "interrupted"`; its verdict follows the same rule (`flaky` if both
+outcomes were seen, otherwise `error`), and the exit code is 130.
+
 The output is JSON: every attempt (number, status, exit code, receipt path), the
 counts, the verdict, `registry_updated` and `next_action`.
 
 ## Recording the result
 
-`ct-repeat.py` never writes the registry (`--update` is refused). It prints the
-registry change that was not made.
+Run with `--record` and `ct-repeat.py` writes the verdict over all attempts to
+the flow in `.clickthrough/flows.yaml`. It writes the way `ct.py run --update`
+does: under the registry lock, changing only the flow's `status`, `last_run`
+and `finding`, so comments, layout and other flows stay as they are.
+`--update` is refused: it would record each attempt on its own, and a later
+pass would replace an earlier failure.
 
-- `stable_pass` or `stable_fail`: the report includes `registry_patch`, the
-  fields `ct.py run --update` would have written for the last attempt. Merge it
-  into the flow in `.clickthrough/flows.yaml` by hand. Do not rerun with
-  `--update` to record it: that is one more attempt, and for a flaky flow it
-  could contradict the verdict.
-- `flaky`: do not record a pass, and do not keep only the passing receipt.
-  Register the instability as a finding: set the flow to `fail` with a
-  `failure_class` (`SOFTWARE_BUG`, or `TEST_DEFECT` if the test itself is racy),
-  a `finding` naming the passing and the failing receipts, `last_run.result`
-  pointing at a failing receipt, and a `bugs.yaml` entry.
+- `stable_pass`: the last attempt's pass.
+- `stable_fail`: the last failing attempt, with the usual finding.
+- `flaky`: `status: fail`, `last_run` pointing at the newest failing receipt,
+  and a `finding` that names every passing and every failing receipt. A pass is
+  never recorded for a flaky flow, and no receipt is deleted.
+- `error`: nothing is written.
+
+The report says what happened in `registry_updated` and, when it wrote,
+`recorded`. `--record` never sets `failure_class` or a bug: for a failure or a
+flaky flow, set `failure_class` (`SOFTWARE_BUG`, or `TEST_DEFECT` if the test
+itself is racy) and add a `bugs.yaml` entry; the gate keeps asking for them.
+
+The flow, its target and the stubs are read before the first attempt. If any
+of them changed by the time the attempts are done, nothing is written, the
+report gives `record_error` naming the receipt (as `ct.py run --update` does)
+and the fields it would have written in `registry_patch`, and the exit code is
+1. Repeat the run against the current `flows.yaml`.
+
+Without `--record` the registry is never written. For `stable_pass` and
+`stable_fail` the report includes `registry_patch`, the fields `ct.py run
+--update` would have written for the last attempt. Do not rerun with
+`--update` to record it: that is one more attempt, and could differ.
+
+## What the readiness gate does
+
+Rerunning a flow until it passes does not hide a failure from the gate.
+`ct-check.py` treats a flow as flaky when its registry entry is an executed
+pass and an executed failure of the same flow is on record with the same
+product fingerprint and the same test hash. It reads both the live receipts
+and the `ct-history.py` ledger, so a failing run removed by `ct-prune.py` still
+counts. Receipts from `ct-repeat.py` and from single `ct.py run` calls count
+alike: a `stable_pass` recorded after an earlier failure on the same product
+and test is still flaky.
+
+- A P0 flow that is flaky, and any flaky flow while no current plan approval
+  settles priorities, turns a READY verdict into
+  `CANNOT TELL (flaky on this product and test: F001 failed in <receipt>,
+  passed in <receipt>; see docs/flaky.md)`. Otherwise it is a warning.
+- `ct-check.py --json` lists every flaky flow under `flaky`.
+- More passes never clear it. It clears when the product or the test file
+  changes, so the failing receipt no longer matches, or when a person records
+  an excuse.
+- A failing receipt whose unpassed assertions are all `outcome: not_checked`
+  observed nothing and is not counted. A failing receipt with no known test hash is
+  counted as the same test.
+
+### Excusing a failure caused by the environment
+
+When a failure was caused by something outside the product and the test (the
+CI runner lost its network, for example), a person can record an excuse under
+`flaky` in `.clickthrough/approvals.yaml`:
+
+```yaml
+flaky:
+  F001:
+    excused_by: Dana Lee
+    excused_on: 2026-12-08
+    reason: the CI runner lost its network during that run
+    receipts:
+      - .clickthrough/runs/RUN_ID/evidence/ATTEMPT/result.json
+```
+
+The excuse must name a person (`excused_by`), a reason, and every failing
+receipt of that flow on this product and test under `receipts`. A failure
+recorded later is not in the list, so the finding comes back. `excused_on` is
+optional. An excused flow no longer blocks: the gate warns, and READY names
+the person and the reason. The gate cannot prove a person wrote the excuse, so
+protect `approvals.yaml` with `ct-guard.py` and code review.

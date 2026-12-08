@@ -2,7 +2,7 @@
 # Run every check CI runs, locally: shell syntax, skill frontmatter, unit
 # tests, an installer smoke test into a temporary project, and lint when ruff
 # is installed. Exits non-zero if any step fails. A step that did not run is
-# reported as skipped, never as passed.
+# reported as skipped, never as passed; with CI set, a skipped step fails the run.
 #
 #   scripts/verify [--fast | --slow] [--timings] [--jobs N]
 #
@@ -21,7 +21,11 @@
 #   CT_VERIFY_RUFF    ruff command to look for (default: ruff)
 #   CT_VERIFY_SKIP    space-separated steps not to run: shell frontmatter
 #                     unittest installer lint
-#   CT_VERIFY_TESTS   folder holding test_*.py and tiers.txt (default: tests)
+#   CT_VERIFY_TESTS   folder holding test*.py and tiers.txt (default: tests)
+#   CI                when set and not empty (CI systems set it), a skipped step
+#                     fails verify: it exits 1 instead of reporting "OK, but some
+#                     steps did not run". Skipped steps are CT_VERIFY_SKIP, ruff
+#                     not installed, and the tier --fast or --slow leaves out.
 #   CT_LOADED=1       the machine is busy: tests wait three times as long before
 #                     they give up (sets CT_TEST_TIMEOUT_SCALE=3 unless it is
 #                     already set). A process that never stops still fails.
@@ -108,7 +112,8 @@ step_unittest() {
   "$PYTHON" - "$tests_dir" "$tier" "$timings" "$jobs" <<'PY'
 import concurrent.futures, pathlib, re, subprocess, sys, time
 folder, tier, timings, jobs = pathlib.Path(sys.argv[1]), sys.argv[2], sys.argv[3] == "1", int(sys.argv[4])
-modules = sorted(p.stem for p in folder.glob("test_*.py"))
+# The same pattern `unittest discover` uses in the plain mode, so no test file runs in one mode only.
+modules = sorted(p.stem for p in folder.glob("test*.py"))
 tiers, bad = {}, []
 try:
     lines = (folder / "tiers.txt").read_text(encoding="utf-8").splitlines()
@@ -174,6 +179,7 @@ step_installer() {
   fi
   test -x "$target/.clickthrough/bin/ct-double.py" || { echo "ct-double.py not installed executable"; return 1; }
   test -x "$target/.clickthrough/bin/ct-inventory.py" || { echo "ct-inventory.py not installed executable"; return 1; }
+  test -x "$target/.clickthrough/bin/ct-run-all.py" || { echo "ct-run-all.py not installed executable"; return 1; }
   grep -q "clickthrough:start" "$target/CLAUDE.md" || { echo "CLAUDE.md block missing"; return 1; }
 }
 
@@ -211,6 +217,10 @@ if [ "${#failed[@]}" -gt 0 ]; then
   exit 1
 fi
 if [ "${#skipped[@]}" -gt 0 ]; then
+  if [ -n "${CI:-}" ]; then
+    echo "verify: FAILED: CI is set and some steps did not run (see skipped above)"
+    exit 1
+  fi
   echo "verify: OK, but some steps did not run (see skipped above)"
 else
   echo "verify: OK"

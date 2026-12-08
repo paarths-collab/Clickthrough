@@ -12,6 +12,9 @@ import time
 import unittest
 import yaml
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _support import default_sigint, pid_alive, read_ints, scaled, wait_for  # noqa: E402
+
 ROOT = Path(__file__).resolve().parent.parent
 REPEAT = str(ROOT / 'scripts/ct-repeat.py')
 
@@ -24,6 +27,23 @@ counter, sequence = Path(sys.argv[1]), sys.argv[2]
 k = int(counter.read_text()) if counter.exists() else 0
 counter.write_text(str(k + 1))
 ok = sequence[k % len(sequence)] == 'P'
+Path(os.environ['CT_ASSERTIONS_FILE']).write_text(json.dumps(
+    [{'expected': 'value is correct', 'observed': 'attempt %d' % k, 'passed': ok}]))
+sys.exit(0 if ok else 1)
+"""
+
+# Like SEQUENCE_TEST, but once the sequence is used up the attempt writes its pid
+# and hangs, so a test can stop ct-repeat in the middle of that attempt.
+HANGING_TEST = """import json, os, sys, time
+from pathlib import Path
+counter, sequence, pidfile = Path(sys.argv[1]), sys.argv[2], Path(sys.argv[3])
+k = int(counter.read_text()) if counter.exists() else 0
+counter.write_text(str(k + 1))
+if k >= len(sequence):
+    pidfile.with_name('pid.tmp').write_text(str(os.getpid()))
+    os.replace(pidfile.with_name('pid.tmp'), pidfile)
+    time.sleep(60)
+ok = sequence[k] == 'P'
 Path(os.environ['CT_ASSERTIONS_FILE']).write_text(json.dumps(
     [{'expected': 'value is correct', 'observed': 'attempt %d' % k, 'passed': ok}]))
 sys.exit(0 if ok else 1)
@@ -310,6 +330,163 @@ class RepeatTest(unittest.TestCase):
         self.assertEqual(report['verdict'], 'error')
         self.assertEqual(report['attempts_run'], 0)
         self.assertIn('flows.yaml', report['error'])
+        self.assertEqual(self.evidence_dirs(), [])
+
+    def interrupt(self, sequence, signum):
+        """Run --times 4 with the given outcomes first, stop ct-repeat with signum while the next
+        attempt hangs, and return (exit code, report, pid of the hanging test)."""
+        (self.outside / 'hang_test.py').write_text(HANGING_TEST)
+        pidfile = self.outside / 'test.pid'
+        command = [sys.executable, REPEAT, '--project', str(self.root), '--times', '4', '--flow', 'F1',
+                   '--run-id', self.run_id, '--target', 'local', '--environment', 'local fixture', '--timeout', '120',
+                   '--', sys.executable, str(self.outside / 'hang_test.py'), str(self.outside / 'counter.txt'),
+                   sequence, str(pidfile)]
+
+        def terminal_defaults():
+            # Start it the way a terminal does, even when this suite runs as a background job or under nohup.
+            default_sigint()
+            signal.signal(signal.SIGHUP, signal.SIG_DFL)
+        process = subprocess.Popen(command, cwd=self.root, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                   preexec_fn=terminal_defaults)
+        try:
+            pid = wait_for(lambda: (read_ints(pidfile) or [None])[0], 'the hanging attempt to write its pid', timeout=60)
+            process.send_signal(signum)
+            out, err = process.communicate(timeout=scaled(15))
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.communicate()
+        try:
+            wait_for(lambda: not pid_alive(pid), f'test process {pid} to be stopped', timeout=15)
+        except AssertionError:
+            os.kill(pid, signal.SIGKILL)
+            raise
+        try:
+            report = json.loads(out)
+        except ValueError:
+            self.fail(f'no JSON report on stdout: {out!r} {err!r}')
+        return process.returncode, report, err
+
+    def test_sigterm_stops_the_test_and_still_reports_the_attempts_so_far(self):
+        code, report, err = self.interrupt('P', signal.SIGTERM)
+        self.assertEqual(code, 130, err)
+        self.assertEqual(report['attempts_run'], 1)
+        self.assertEqual(report['error'], 'interrupted')
+        self.assertEqual(report['verdict'], 'error')
+        self.assertNotIn('registry_patch', report)
+        self.assert_interrupted_attempt_left_no_receipt(report)
+
+    def test_ctrl_c_stops_the_test_and_still_reports(self):
+        code, report, err = self.interrupt('P', signal.SIGINT)
+        self.assertEqual(code, 130, err)
+        self.assertEqual(report['attempts_run'], 1)
+        self.assertEqual(report['error'], 'interrupted')
+
+    @unittest.skipUnless(hasattr(signal, 'SIGHUP'), 'no SIGHUP on this platform')
+    def test_sighup_stops_the_test_and_still_reports(self):
+        code, report, err = self.interrupt('F', signal.SIGHUP)
+        self.assertEqual(code, 130, err)
+        self.assertEqual(report['attempts_run'], 1)
+        self.assertEqual(report['verdict'], 'error')
+
+    def test_pass_fail_then_interrupt_is_flaky(self):
+        code, report, err = self.interrupt('PF', signal.SIGTERM)
+        self.assertEqual(code, 130, err)
+        self.assertEqual(report['verdict'], 'flaky')
+        self.assertEqual(report['error'], 'interrupted')
+        self.assertEqual([a['status'] for a in report['attempts']], ['pass', 'fail'])
+        self.assert_interrupted_attempt_left_no_receipt(report)
+
+    def assert_interrupted_attempt_left_no_receipt(self, report):
+        """Every reported attempt keeps its receipt; the stopped one keeps its folder but has none."""
+        receipts = sorted(str(p.relative_to(self.root)) for d in self.evidence_dirs() for p in d.glob('result.json'))
+        self.assertEqual(receipts, sorted(a['receipt'] for a in report['attempts']))
+        self.assertEqual(len(self.evidence_dirs()), len(receipts) + 1)
+
+    def check_errors(self):
+        """ct-check's errors for this fixture, as --json reports them."""
+        out = subprocess.run([sys.executable, str(ROOT / 'scripts/ct-check.py'), '--json'], cwd=self.root,
+                             text=True, capture_output=True)
+        return json.loads(out.stdout)['errors']
+
+    def flow(self):
+        return yaml.safe_load((self.root / '.clickthrough/flows.yaml').read_text())['flows'][0]
+
+    def test_record_writes_a_flaky_flow_as_a_failure_naming_every_receipt(self):
+        out, report = self.repeat(4, 'FP', extra=['--record'])
+        self.assertEqual(out.returncode, 3, out.stderr)
+        self.assertEqual(report['verdict'], 'flaky')
+        self.assertTrue(report['registry_updated'])
+        flow = self.flow()
+        failing = [a['receipt'] for a in report['attempts'] if a['status'] == 'fail']
+        passing = [a['receipt'] for a in report['attempts'] if a['status'] == 'pass']
+        self.assertEqual(flow['status'], 'fail')
+        self.assertEqual(flow['last_run']['result'], failing[-1])
+        self.assertEqual(flow['last_run']['run_id'], self.run_id)
+        for receipt in failing + passing:
+            self.assertIn(receipt, flow['finding'])
+        self.assertNotIn('failure_class', flow)
+        errors = self.check_errors()
+        self.assertFalse([e for e in errors if 'does not match registry' in e], errors)
+        self.assertTrue([e for e in errors if 'F1' in e and 'failure_class' in e], errors)
+
+    def test_record_writes_a_stable_pass_and_keeps_comments(self):
+        path = self.root / '.clickthrough/flows.yaml'
+        path.write_text('# kept: a comment the user wrote\n' + path.read_text())
+        out, report = self.repeat(3, 'P', extra=['--record'])
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertTrue(report['registry_updated'])
+        self.assertNotIn('registry_patch', report)
+        self.assertIn('# kept: a comment the user wrote', path.read_text())
+        flow = self.flow()
+        self.assertEqual(flow['status'], 'pass')
+        self.assertEqual(flow['last_run']['result'], report['attempts'][-1]['receipt'])
+        # The fixture's flow is not fully mapped; only errors about its result and evidence matter here.
+        errors = [e for e in self.check_errors() if any(w in e for w in ('result', 'evidence', 'receipt', 'last_run', 'commit'))]
+        self.assertEqual(errors, [])
+
+    def test_record_writes_a_stable_fail_with_the_last_failing_receipt(self):
+        out, report = self.repeat(2, 'F', extra=['--record'])
+        self.assertEqual(out.returncode, 4, out.stderr)
+        flow = self.flow()
+        self.assertEqual((flow['status'], flow['last_run']['result']), ('fail', report['attempts'][-1]['receipt']))
+        self.assertTrue(flow['finding'])
+
+    def test_record_writes_nothing_for_an_error(self):
+        self.write_registry(reset='exit 7')
+        out, report = self.repeat(3, 'P', extra=['--reset-between', '--record'])
+        self.assertEqual(out.returncode, 1, out.stderr)
+        self.assertEqual(report['verdict'], 'error')
+        self.assertFalse(report['registry_updated'])
+        self.assertEqual(self.registry_status(), 'untested')
+
+    def test_record_is_refused_when_the_flow_changed_between_attempts(self):
+        # The first attempt edits the flow's goal in flows.yaml, as a person might while the run goes on.
+        editor = self.outside / 'edit_then_pass.py'
+        editor.write_text(SEQUENCE_TEST.replace(
+            "counter.write_text(str(k + 1))",
+            "counter.write_text(str(k + 1))\n"
+            "import yaml\n"
+            "if k == 0:\n"
+            "    reg = Path(os.environ['CT_EVIDENCE_DIR']).parents[3] / 'flows.yaml'\n"
+            "    data = yaml.safe_load(reg.read_text())\n"
+            "    data['flows'][0]['goal'] = 'changed during the run'\n"
+            "    reg.write_text(yaml.safe_dump(data))"))
+        (self.outside / 'seq_test.py').write_text(editor.read_text())
+        out, report = self.repeat(2, 'P', extra=['--record'])
+        self.assertEqual(out.returncode, 1, out.stderr)
+        self.assertEqual(report['verdict'], 'stable_pass')
+        self.assertFalse(report['registry_updated'])
+        self.assertIn('flow definition changed', report['record_error'])
+        self.assertIn(report['attempts'][-1]['receipt'], report['record_error'])
+        self.assertIn('NOT updated', report['next_action'])
+        flow = self.flow()
+        self.assertEqual((flow['status'], flow['goal']), ('untested', 'changed during the run'))
+
+    def test_update_and_record_together_are_still_refused(self):
+        out, _ = self.repeat(2, 'P', extra=['--record', '--update'])
+        self.assertEqual(out.returncode, 2)
+        self.assertIn('--record', out.stderr)
         self.assertEqual(self.evidence_dirs(), [])
 
     def assert_gone(self, pid):

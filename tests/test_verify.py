@@ -45,6 +45,7 @@ class Runs:
     def run_verify(self, tmp, *args, **env):
         merged = dict(os.environ, TMPDIR=str(tmp))
         merged.pop("CT_LOADED", None)
+        merged.pop("CI", None)  # CI itself sets CI=true; tests that want it pass it
         merged.update(env)
         return subprocess.run(["bash", str(VERIFY), *args], cwd=str(tmp), env=merged,
                               text=True, capture_output=True)
@@ -95,6 +96,52 @@ class VerifyTests(Runs, unittest.TestCase):
         self.assertEqual(leftovers, [])
 
 
+class CITests(Runs, unittest.TestCase):
+    """With CI set, a step that did not run fails verify instead of being reported."""
+    FAILED_LINE = "verify: FAILED: CI is set and some steps did not run"
+
+    def test_a_skipped_step_fails_when_ci_is_set(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = stub_tests(tmp, {"test_quick": ("fast", PASSING)})
+            r = self.run_tests(tmp, folder, CI="true")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn(self.FAILED_LINE, r.stdout)
+        self.assertNotIn("verify: OK", r.stdout)
+        self.assertEqual(self.summary(r, "passed"), "unittest")
+
+    def test_the_same_run_is_ok_without_ci_or_with_ci_empty(self):
+        for env in ({}, {"CI": ""}):
+            with self.subTest(env=env), tempfile.TemporaryDirectory() as tmp:
+                folder = stub_tests(tmp, {"test_quick": ("fast", PASSING)})
+                r = self.run_tests(tmp, folder, **env)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertIn("verify: OK, but some steps did not run", r.stdout)
+                self.assertNotIn("FAILED", r.stdout)
+
+    def test_missing_ruff_fails_when_ci_is_set(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            r = self.run_verify(tmp, CI="true", CT_VERIFY_SKIP=ONLY_LINT, CT_VERIFY_RUFF="ct-no-such-ruff")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("ruff not installed, lint skipped", r.stdout)
+        self.assertIn(self.FAILED_LINE, r.stdout)
+
+    def test_the_tier_that_was_not_run_fails_when_ci_is_set(self):
+        for flag in ("--fast", "--slow"):
+            with self.subTest(flag), tempfile.TemporaryDirectory() as tmp:
+                folder = stub_tests(tmp, {"test_quick": ("fast", PASSING), "test_long": ("slow", PASSING)})
+                r = self.run_tests(tmp, folder, flag, CI="true")
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertIn("tier not run", r.stdout)
+                self.assertIn(self.FAILED_LINE, r.stdout)
+
+    def test_a_failed_step_still_reports_its_own_failure_under_ci(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = stub_tests(tmp, {"test_bad": ("fast", FAILING)})
+            r = self.run_tests(tmp, folder, CI="true")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("unittest: FAILED", r.stdout)
+
+
 class TierTests(Runs, unittest.TestCase):
     def test_every_test_module_is_in_exactly_one_tier(self):
         listed = []
@@ -105,7 +152,7 @@ class TierTests(Runs, unittest.TestCase):
                 self.assertIn(parts[0], ("fast", "slow"), line)
                 listed.append(parts[1])
         self.assertEqual(sorted(set(listed)), sorted(listed), "a module is listed twice")
-        self.assertEqual(sorted(listed), sorted(p.stem for p in (ROOT / "tests").glob("test_*.py")))
+        self.assertEqual(sorted(listed), sorted(p.stem for p in (ROOT / "tests").glob("test*.py")))
 
     def test_default_runs_every_module_in_both_tiers(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -199,6 +246,16 @@ class TierTests(Runs, unittest.TestCase):
                 self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
                 self.assertIn(message, r.stderr)
                 self.assertIn("unittest (fast tier): FAILED", r.stdout)
+
+    def test_a_test_file_the_plain_mode_runs_cannot_be_left_out_of_a_tier(self):
+        # `unittest discover` runs test*.py; a tier run must not quietly drop one, failing or not.
+        for args in (["--fast"], ["--jobs", "2"]):
+            with self.subTest(args=args), tempfile.TemporaryDirectory() as tmp:
+                folder = stub_tests(tmp, {"test_quick": ("fast", PASSING)})
+                (folder / "testextra.py").write_text(FAILING)
+                r = self.run_tests(tmp, folder, *args)
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertIn("testextra.py is not listed", r.stderr)
 
     def test_bad_options_are_usage_errors_and_run_nothing(self):
         for args in (["--quick"], ["--jobs"], ["--jobs", "0"], ["--jobs", "many"], ["--fast", "--slow"]):
