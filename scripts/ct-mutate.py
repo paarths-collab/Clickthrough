@@ -9,17 +9,27 @@ listed faults; they are a report, not a test-quality score, and nothing is writt
 to flows.yaml or receipts. JSON goes to stdout, a short summary to stderr.
 
 The control run on the unmodified copy must exit 0 and record no failed
-assertion (as `ct.py run` would call it a pass). A fault counts as caught only
-when the test recorded a failed assertion in CT_ASSERTIONS_FILE (the file
-`ct.py run` reads), twice, whatever its exit code (`ct.py run` fails such a run
-too), and that assertion is one the control run also recorded: a placeholder
-such as "did not finish", written before the test crashed, is not a check that
-saw the wrong outcome. A
-failed run (a non-zero exit, or only failed assertions the control never
-recorded) with no such failed assertion (the fault stopped the code loading,
-the app did not start, the test crashed) is reported as caught_without_assertion
-and does not count as caught. `--exit-code-only` is for tests that record no
-assertions: any non-zero exit then counts as caught, and the report says so.
+assertion, as `ct.py run` requires of a pass. Each run with a fault planted is
+judged the way `ct.py run` judges a run: it failed when the command exited
+non-zero or recorded a failed assertion. Results:
+
+- caught: in two fresh runs the test recorded a failed assertion in
+  CT_ASSERTIONS_FILE whose `expected` the control run also recorded, whatever
+  the exit code.
+- caught_without_assertion: the runs failed, but at least one recorded no such
+  assertion (a non-zero exit only, or only failed assertions the control never
+  recorded, such as a "did not finish" placeholder): the fault stopped the code
+  loading, the app did not start, or the test crashed. Not counted as caught.
+- missed: the test exited 0 and recorded no failed assertion.
+- not_checked: the test said it could not check (a quick check that exited 2,
+  or every failed assertion marked outcome: not_checked).
+
+Entries without a non-empty `expected`, an `observed` and a boolean `passed`
+are not assertions (`ct.py run` rejects them) and are not counted.
+
+--exit-code-only is for tests that record no assertions: the recorded
+assertions are not read at all, a non-zero exit counts as caught and an exit
+of 0 as missed (even if a failed assertion was recorded). The report says so.
 """
 import argparse
 import json
@@ -37,19 +47,21 @@ from ct_core import digest, identity
 
 SCOPE = ('Results cover only the listed faults in this file. They are not a general '
          'test-quality score and do not show that other breakages would be noticed.')
-CAUGHT_MEANS = ('caught means that in two fresh runs with the fault planted the test command recorded at least one '
-                'failed assertion in CT_ASSERTIONS_FILE that the control run (no fault, exit 0, no failed assertion) also '
-                'recorded, whatever its exit code (ct.py run fails such a run too). A failed run (a non-zero exit, or '
-                'only failed assertions the control never recorded, such as a "did not finish" placeholder) with no '
-                'such failed assertion (the fault stopped the code loading or building, the app did not start, the '
-                'test crashed) is caught_without_assertion: the test did not show that it saw the wrong outcome, so it does not '
-                'count as caught. not_checked means the test said it could not check (a quick-check run that exited '
-                '2, or only not-checked assertions); it is neither caught nor missed. A fault that failed once and '
-                'passed on the repeat is unrepeatable.')
-CAUGHT_MEANS_EXIT_ONLY = ('--exit-code-only: caught means only that the test command exited non-zero in two fresh runs '
-                          'with the fault planted. The reason is not checked: a fault that stops the code loading or '
-                          'building, a crash, or an unrelated failure also counts. A quick-check run that exited 2 is '
-                          'not_checked. A fault that failed once and passed on the repeat is unrepeatable.')
+CAUGHT_MEANS = ('caught means that in two fresh runs with the fault planted the test recorded at least one failed '
+                'assertion in CT_ASSERTIONS_FILE whose expected the control run (exit 0, no failed assertion) also recorded, '
+                'whatever the exit code: like ct.py run, a run fails on a non-zero exit or a recorded failed assertion. '
+                'caught_without_assertion means the runs failed but at least one recorded no such assertion (a '
+                'non-zero exit only, or only failed assertions the control never recorded, such as a "did not '
+                'finish" placeholder): the fault stopped the code loading or building, the app did not start or the '
+                'test crashed, so the test did not show that it saw the wrong outcome; it does not count as caught. '
+                'missed means the test exited 0 and recorded no failed assertion. not_checked means the test said it '
+                'could not check (a quick-check run that exited 2, or every failed assertion marked not checked); it '
+                'is neither caught nor missed. A fault that failed once and passed on the repeat is unrepeatable.')
+CAUGHT_MEANS_EXIT_ONLY = ('--exit-code-only: recorded assertions are not read. caught means only that the test command '
+                          'exited non-zero in two fresh runs with the fault planted, and missed that it exited 0, even '
+                          'if it recorded a failed assertion. The reason is not checked: a fault that stops the code '
+                          'loading or building, a crash, or an unrelated failure also counts. A quick-check run that '
+                          'exited 2 is not_checked. A fault that failed once and passed on the repeat is unrepeatable.')
 # Results of a fault run that failed; one of these is run again in a fresh copy.
 FAILED_RUN = ('caught', 'caught_without_assertion')
 LINK_WARNING = ('Dependency folders were linked from the original project, not copied. Anything the test or '
@@ -292,13 +304,30 @@ def execute(command, cwd, env, log, timeout):
     return code, timed_out
 
 
+def usable(entry):
+    """An entry `ct.py run` accepts as an observation: a non-empty `expected`, an `observed`, a boolean `passed`."""
+    return (isinstance(entry, dict) and isinstance(entry.get('expected'), str) and entry['expected'].strip() != ''
+            and 'observed' in entry and type(entry.get('passed')) is bool)
+
+
+def read_list(path):
+    """Every entry of the list in CT_ASSERTIONS_FILE, or [] when there is no readable list."""
+    try:
+        data = json.loads(path.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return []
+    return data if isinstance(data, list) else []
+
+
 def read_assertions(path):
-    """The assertions a run left in CT_ASSERTIONS_FILE, or None when there is no readable list."""
+    """The usable assertions a run left in CT_ASSERTIONS_FILE, or None when there is no readable list.
+    Entries `ct.py run` would not accept (no `expected`, for one) are left out: they are not observations,
+    and two of them must not match each other."""
     try:
         data = json.loads(path.read_text(encoding='utf-8'))
     except (OSError, ValueError):
         return None
-    return [a for a in data if isinstance(a, dict)] if isinstance(data, list) else None
+    return [a for a in data if usable(a)] if isinstance(data, list) else None
 
 
 def assertion_key(entry):
@@ -306,16 +335,19 @@ def assertion_key(entry):
 
 
 def failed_assertions(path, reference):
-    """(failed assertions, how many of them say "not checked", failed ones not counted), or None when
-    the test left no readable list of assertions. An entry counts as failed only when it says
-    passed: false and the control run recorded the same `expected`: one the control never wrote
-    (a "did not finish" placeholder left by a crash) is not counted."""
+    """(counted failed assertions, failed ones the control never recorded, whether every failed one says
+    "not checked"), or None when the test left no readable list of assertions. A failed assertion counts
+    only when it says passed: false, is not marked not checked, and the control run recorded the same
+    `expected`: one the control never wrote (a "did not finish" placeholder left by a crash) is not
+    counted."""
     data = read_assertions(path)
     if data is None:
         return None
-    failed = [a for a in data if a.get('passed') is False]
-    counted = [a for a in failed if assertion_key(a) in reference]
-    return len(counted), sum(a.get('outcome') == 'not_checked' for a in counted), len(failed) - len(counted)
+    failed = [a for a in data if a['passed'] is False]
+    unchecked = [a for a in failed if a.get('outcome') == 'not_checked']
+    checked = [a for a in failed if a.get('outcome') != 'not_checked']
+    counted = [a for a in checked if assertion_key(a) in reference]
+    return len(counted), len(checked) - len(counted), bool(failed) and len(unchecked) == len(failed)
 
 
 def is_quick_check(argv):
@@ -348,10 +380,10 @@ def fault_result(code, argv, assertions, exit_code_only):
         return 'not_checked'
     if exit_code_only:
         return 'caught' if code else 'missed'
-    failed, unchecked, not_in_control = assertions or (0, 0, 0)
-    if failed and failed == unchecked:
+    counted, not_in_control, only_unchecked = assertions or (0, 0, False)
+    if only_unchecked:
         return 'not_checked'
-    if failed:
+    if counted:
         return 'caught'
     return 'caught_without_assertion' if code or not_in_control else 'missed'
 
@@ -385,7 +417,8 @@ def run_once(root, base, label, flow, command, reset, timeout, link, fault=None,
         return {'result': 'timed_out', 'exit_code': code}
     if fault is None:
         recorded = read_assertions(work / 'assertions.json') or []
-        failed = sum(a.get('passed') is False for a in recorded)
+        # Any entry that says passed: false fails the control, usable or not: ct.py run would not pass it.
+        failed = sum(isinstance(a, dict) and a.get('passed') is False for a in read_list(work / 'assertions.json'))
         result = {'result': 'passed' if code == 0 and not failed else 'failed', 'exit_code': code,
                   'reference': frozenset(assertion_key(a) for a in recorded)}
         if failed:
@@ -394,8 +427,8 @@ def run_once(root, base, label, flow, command, reset, timeout, link, fault=None,
     assertions = failed_assertions(work / 'assertions.json', reference)
     result = {'result': fault_result(code, argv, assertions, exit_code_only), 'exit_code': code,
               'failed_assertions': assertions[0] if assertions else None}
-    if assertions and assertions[2]:
-        result['failed_assertions_not_in_control'] = assertions[2]
+    if assertions and assertions[1]:
+        result['failed_assertions_not_in_control'] = assertions[1]
     return result
 
 
@@ -433,7 +466,8 @@ def summary_text(report):
         parts = []
         for r in fault['results']:
             mark = ' <- expected to catch' if r['expected'] and r['result'] != 'caught' else ''
-            note = ', no failed assertion recorded' if r['result'] == 'caught_without_assertion' else ''
+            note = (', no failed assertion the control also recorded' if r['result'] == 'caught_without_assertion'
+                    else '')
             parts.append(f'{r["flow"]} {r["result"].replace("_", " ")} (exit {r["exit_code"]}{note}){mark}')
         lines.append(f'{fault["id"]} "{fault["description"]}": ' + '; '.join(parts))
         if fault.get('reason'):
