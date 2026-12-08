@@ -149,6 +149,26 @@ class ReceiptsTest(Fixture):
         self.assertEqual(len(report["per_run"]), 2)
         self.assertEqual((len(built), len(scans)), (1, 1))
 
+    def test_a_later_run_does_not_reuse_an_earlier_runs_deleted_files(self):
+        # Run 1 still sees util.js (deleted since), run 2 only util.ts. Sharing run 1's import
+        # graph resolved `../projects/util` to the deleted util.js, so run 2's change to
+        # util.ts had no importers and F003 was left out.
+        self.write("src/projects/util.js", "export const u = 1;\n")
+        self.write("src/settings/page.js", "import { u } from '../projects/util';\n")
+        self.commit_base()
+        first = self.new_run()
+        self.record(first, ["F001", "F002", "F004"])
+        self.git("mv", "src/projects/util.js", "src/projects/util.ts")
+        self.commit_base()
+        second = self.new_run()
+        self.record(second, ["F003"])
+        self.write("src/projects/util.ts", "// edited\n", "a")
+        code, report = self.receipts()
+        self.assertEqual(code, 0, report)
+        self.assertIn("F003", report["flows_to_run"])
+        run2 = [p for p in report["per_run"] if p["run_id"] == second][0]
+        self.assertEqual(run2["selected"], ["F003"])
+
     def test_base_and_since_receipts_are_exclusive(self):
         result = subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "ct-affected.py"), "--base", "HEAD",
                                  "--since-receipts", "--project", self.dir], capture_output=True, text=True)

@@ -462,9 +462,41 @@ class AffectedTest(Fixture):
 
     def test_import_in_a_comment_line_is_not_a_computed_import(self):
         self.imported_helper("src/settings/page.js", "// Dynamic import (SSR-safe)\n/* require (x) */\n"
-                             " * import (something)\nimport { fmt } from '../projects/format';\n")
+                             "/* Loads lazily with import (below)\nimport { fmt } from '../projects/format';\n")
         code, report = self.run_tool()
         self.assertEqual((code, report["flows_to_run"]), (0, ["F001", "F003"]), report["whole_product_files"])
+
+    def test_code_after_a_closed_block_comment_still_counts(self):
+        # `/* istanbul ignore next */ require(x)` is code: the computed load must widen.
+        self.imported_helper("src/settings/page.js", "/* istanbul ignore next */ const p = require(process.env.P);\n")
+        code, report = self.run_tool()
+        self.assertEqual(code, 3, report["flows_to_run"])
+        # A folder import after a closed comment still selects its importer.
+        self.imported_helper("src/settings/page.js", "/* c8 ignore next */ const l = (n) => import(`../projects/${n}.js`);\n")
+        code, report = self.run_tool()
+        self.assertEqual((code, report["flows_to_run"]), (0, ["F001", "F003"]))
+
+    def test_star_line_and_minified_banner_still_count(self):
+        for text in ("  * require(name).k\n", "/*! lib v1 | MIT */!function(e){var t=require(e)}(n);\n"):
+            self.imported_helper("src/settings/page.js", text)
+            code, report = self.run_tool()
+            self.assertEqual(code, 3, (text, report["flows_to_run"]))
+
+    def test_dynamic_import_right_after_a_quote_or_dash_counts(self):
+        self.imported_helper("src/settings/Panel.vue",
+                             "<button @click=\"import('../projects/format').then(m => m.fmt)\">go</button>\n")
+        code, report = self.run_tool()
+        self.assertEqual((code, report["flows_to_run"]), (0, ["F001", "F003"]))
+        self.imported_helper("src/settings/page.js", "const x = -require('../projects/format');\n")
+        code, report = self.run_tool()
+        self.assertEqual((code, report["flows_to_run"]), (0, ["F001", "F003"]))
+
+    def test_flow_test_file_under_a_tooling_folder_is_still_read(self):
+        self.write_registry(lambda r: r["flows"][2].update(test_file=".clickthrough/tests/F003.test.js"))
+        self.imported_helper(".clickthrough/tests/F003.test.js",
+                             "const { fmt } = require('../../src/projects/format');\n")
+        code, report = self.run_tool()
+        self.assertEqual((code, report["flows_to_run"]), (0, ["F001", "F003"]))
 
     def test_python_import_module_in_a_comment_is_not_computed(self):
         self.write_registry(lambda r: r["surfaces"][0]["covers"].append("app/util.py"))

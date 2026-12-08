@@ -109,7 +109,10 @@ NODE_BUILTINS = {
 JS_FROM = re.compile(r"""(?<![\w$.'"`-])(?:import|export)\b[^'"`;]*?\bfrom\s*(['"])([^'"\s,][^'"\n]*)\1""")
 JS_SIDE_EFFECT = re.compile(r"""(?<![\w$.'"`-])import\s*(['"])([^'"\s,][^'"\n]*)\1""")
 # require(...) / import(...): a whole literal, or a literal or template that a computed part follows.
-JS_CALL = re.compile(r"""(?<![\w$.'"`-])(?:require|import)\s*\(\s*"""
+# Unlike the two patterns above, a call right after a quote or dash still counts: it can be code
+# in a template attribute (`@click="import('./x')"`) or after a unary minus. Reading too many
+# calls only widens the selection.
+JS_CALL = re.compile(r"""(?<![\w$.])(?:require|import)\s*\(\s*"""
                      r"""(?:(['"])([^'"\n]*)\1(\s*[),])?|`([^`]*)`(\s*[),])?|(?=[^\s)]))""")
 PY_DYNAMIC = re.compile(r"""\b(?:import_module|__import__)\s*\(\s*(?:(['"])([\w.]+)\1)?""")
 PY_IMPORT_LINE = re.compile(r"^\s*(?:from\s+(\.*)([\w.]*)\s+import\s+([\w\s,*()]+)|import\s+([\w.\s,]+))", re.M)
@@ -211,9 +214,15 @@ def python_dotted_suffixes(path):
 
 
 def in_comment_line(text, position, markers):
-    """True when the line holding `position` is a comment from its start (after indentation)."""
+    """True only when `position` is certainly inside a comment that starts its line.
+
+    `#` and `//` comment out the rest of the line. A line starting with `/*` is a comment up
+    to its first `*/`: code after a closed comment (`/* c8 ignore next */ require(x)`) counts.
+    Anything less certain, such as a line starting with `*`, is treated as code."""
     line = text[text.rfind("\n", 0, position) + 1:position].lstrip()
-    return line.startswith(markers)
+    if line.startswith("/*") and "/*" in markers:
+        return "*/" not in line
+    return line.startswith(tuple(m for m in markers if m != "/*"))
 
 
 def statements(tree):
@@ -259,6 +268,14 @@ def python_imports(text):
     return found, dynamic
 
 
+def listed_files(project):
+    """Project-relative files Git tracks or does not ignore, outside node_modules."""
+    result = subprocess.run(["git", "-C", str(project), "ls-files", "-z", "--cached", "--others",
+                             "--exclude-standard"], capture_output=True)
+    names = set(os.fsdecode(result.stdout).split("\0")) if result.returncode == 0 else set()
+    return {norm(n) for n in names if n and "node_modules" not in PurePosixPath(n).parts}
+
+
 class ImportGraph:
     """Who imports whom, from static imports read with a regex (JS family) or `ast` (Python).
 
@@ -266,13 +283,11 @@ class ImportGraph:
     recorded so that the caller widens instead of narrowing.
     """
 
-    def __init__(self, project, changed, is_test_path):
+    def __init__(self, project, changed, is_test_path, test_files=(), names=None):
         self.project = project
-        result = subprocess.run(["git", "-C", str(project), "ls-files", "-z", "--cached", "--others",
-                                 "--exclude-standard"], capture_output=True)
-        names = set(os.fsdecode(result.stdout).split("\0")) if result.returncode == 0 else set()
-        names = {norm(n) for n in names if n and "node_modules" not in PurePosixPath(n).parts}
-        self.files = names | {p for p in changed if not p.startswith("../")}
+        self.files = (listed_files(project) if names is None else names) | {
+            p for p in changed if not p.startswith("../")}
+        self.test_files = set(test_files)
         self.is_test_path = is_test_path
         self.by_path, self.by_stem, self.by_name, self.by_dir = {}, {}, {}, {}
         self.bare = []          # [(importer, specifier)] for non-relative JS specifiers
@@ -281,8 +296,8 @@ class ImportGraph:
         self.packages, self.dependencies, self.alias_files = {}, set(), []
         self.read_config()
         for path in sorted(self.files):
-            if set(PurePosixPath(path).parts) & (OWN - TEST_DIRS):
-                continue  # the pack's own tooling and records never import product code
+            if set(PurePosixPath(path).parts) & (OWN - TEST_DIRS) and path not in self.test_files:
+                continue  # the pack's own tooling and records never import product code; flow tests do
             if path.endswith(JS_HOSTS):
                 self.read_js(path)
             elif path.endswith(".py"):
@@ -331,7 +346,7 @@ class ImportGraph:
             literal = m.group(2) if m.group(1) else m.group(4)
             if literal and (m.group(3) or m.group(5)) and "${" not in literal:
                 specs.append(literal)
-            elif in_comment_line(text, m.start(), ("//", "/*", "*")):
+            elif in_comment_line(text, m.start(), ("//", "/*")):
                 continue  # prose such as "// Dynamic import (SSR-safe)"; a trailing comment still counts
             else:
                 prefix = (literal or "").split("${", 1)[0]
@@ -511,8 +526,8 @@ def analyse(project, base, registry_path=None, changed=None, cache=None):
     `changed` = (git top, [project-relative paths]) when the caller worked them out.
 
     `cache` (a dict) lets several calls on one working tree share the code-map scan and
-    the import graph. The graph is rebuilt when a call's changed files include one it
-    has not seen (a deleted file), so every call resolves imports of its own changes."""
+    the import graph. A graph is shared only by calls whose changed paths that Git no longer
+    lists (deleted files) are the same, so every call resolves imports against its own files."""
     cache = {} if cache is None else cache
     project = Path(project).resolve()
     registry_path = Path(registry_path) if registry_path else project / ".clickthrough" / "flows.yaml"
@@ -639,11 +654,17 @@ def analyse(project, base, registry_path=None, changed=None, cache=None):
             continue
         # About to narrow: first find every file that imports this one.
         if graph is None:
-            # A deleted file is resolved only if the graph knows it: rebuild when this
-            # call's changes name a path the shared graph has not seen.
-            if "graph" not in cache or not {p for p in files if not p.startswith("../")} <= cache["graph"].files:
-                cache["graph"] = ImportGraph(project, files, module.is_test_path)
-            graph = cache["graph"]
+            # The graph depends on the files on record plus this call's changed paths that are
+            # not on record (deleted ones). Calls share a graph only when those extra paths are
+            # exactly the same: an earlier run's deleted file must never resolve a later run's
+            # import (`./util` to a deleted util.js instead of the changed util.ts).
+            if "names" not in cache:
+                cache["names"] = listed_files(project)
+            extra = frozenset(p for p in files if not p.startswith("../")) - cache["names"]
+            graphs = cache.setdefault("graphs", {})
+            if extra not in graphs:
+                graphs[extra] = ImportGraph(project, files, module.is_test_path, tests_of, cache["names"])
+            graph = graphs[extra]
         problem, entries, tests = follow(path)
         if problem:
             (whole if problem[0] == "whole" else unmatched).append({"file": path, "reason": problem[1]})
