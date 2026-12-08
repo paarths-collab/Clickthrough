@@ -96,8 +96,21 @@ automatically proven claim of completeness. Catch-all coverage globs are refused
 Declare a reviewed target in flows.yaml, including `name`, `data` and
 `confirmed_by`. Target checks are procedural guards, not network isolation:
 verify the product's database, email and storage settings before running it.
-Production additionally requires `data: read-only` and `read_only: true` on the
-flow. Security/attack variants are local-only.
+`data` must be `writable-test` (the test may write test data there) or
+`read-only`. The rules follow the data, not the name: on any target with
+`data: read-only` only a flow that declares `read_only: true` runs, and
+production must be `data: read-only`. The target named `local` means this
+machine: when its `url` (else `run.base_url`) is an http(s) URL, its host
+must be `localhost`, `127.0.0.1` or `::1`. Security/attack variants are
+local-only. `run` and `record` refuse all of these before anything runs, and
+so does a direct caller of `ct_record.record`.
+
+The test is told where it runs: `ct.py run` sets `CT_TARGET` to `--target`
+and `CT_BASE_URL` to the target's `url` (else `run.base_url` for `local`),
+with `$NAME` expanded from the environment, replacing any inherited values;
+with no URL declared, an inherited `CT_BASE_URL` is removed. A URL that names
+an unset variable is refused. The receipt records the URL as declared
+(unexpanded) in `environment.base_url`.
 
 The test must write a nonempty JSON array to `CT_ASSERTIONS_FILE`:
 

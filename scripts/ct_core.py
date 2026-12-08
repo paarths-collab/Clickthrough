@@ -198,8 +198,28 @@ def read_registry(root):
     return data
 
 
+# What a target's `data:` may say: the test may write test data there, or must not write at all.
+DATA_RULES = ('writable-test', 'read-only')
+LOOPBACK_HOSTS = ('localhost', '127.0.0.1', '::1')  # the same list as ct-env.py
+
+
+def target_url(registry, target):
+    """(declared, expanded) base URL of a target: its `url`, else `run.base_url` for the target named local.
+
+    declared is the value as written (None when there is none); expanded replaces $NAME and ${NAME} from the
+    environment, and is None when a variable it names is not set."""
+    declared = target.get('url') if isinstance(target, dict) else None
+    if not declared and isinstance(target, dict) and target.get('name') == 'local':
+        declared = (registry.get('run') or {}).get('base_url')
+    if not isinstance(declared, str) or not declared:
+        return None, None
+    expanded = os.path.expandvars(declared)
+    return declared, (None if re.search(r'\$\{?[A-Za-z_]', expanded) else expanded)
+
+
 def run_guard(root, registry, flow_id, target_name, run_id):
-    """Checks shared by every receipt writer. Returns (flow, product identity)."""
+    """Checks shared by every receipt writer (ct.py run and record, and anything that imports ct_record).
+    Returns (flow, product identity). The rules read the target's properties, not only its name."""
     flow = next((f for f in registry['flows'] if f.get('id') == flow_id), None)
     if flow is None:
         raise ValueError('supply a registered flow')
@@ -207,8 +227,31 @@ def run_guard(root, registry, flow_id, target_name, run_id):
     target = next((t for t in registry.get('targets', []) if t.get('name') == target_name), None)
     if not target or not target.get('confirmed_by') or not target.get('data'):
         raise ValueError('target needs confirmed_by and data rules in flows.yaml')
+    if target['data'] not in DATA_RULES:
+        raise ValueError(f'target {target_name} has data: {target["data"]!r}; it must be one of {", ".join(DATA_RULES)}')
+    declared = flow.get('target')
+    if declared is not None and declared != target_name:
+        raise ValueError(f'flow {flow_id} is declared for target {declared!r}, not {target_name}; no receipt was written')
     if target_name == 'production' and (target['data'] != 'read-only' or flow.get('read_only') is not True):
         raise ValueError('production requires a read-only target and explicitly read_only flow')
+    if target['data'] == 'read-only' and flow.get('read_only') is not True:
+        raise ValueError(f'target {target_name} has data: read-only, so flow {flow_id} must declare read_only: true '
+                         '(a flow that writes must run on a target with data: writable-test)')
+    if target_name == 'local':
+        declared_url, url = target_url(registry, target)
+        if declared_url and url is None:
+            raise ValueError(f'target local has url {declared_url!r}, but a variable it names is not set; '
+                             'set it, so the URL can be checked to be on this machine')
+        if url and url.startswith(('http://', 'https://')):
+            from urllib.parse import urlparse
+            try:
+                host = urlparse(url).hostname
+            except ValueError:
+                host = None
+            if host not in LOOPBACK_HOSTS:
+                raise ValueError(f'target local has base URL host {host or url}, which is not this machine '
+                                 f'({", ".join(LOOPBACK_HOSTS)}); local means this machine: give it a loopback URL, '
+                                 'or declare that host as a staging target')
     if flow.get('variant') in ('abuse', 'not_allowed') and target_name != 'local':
         raise ValueError('security/attack checks run locally only')
     source = identity(root)

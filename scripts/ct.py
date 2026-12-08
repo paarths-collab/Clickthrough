@@ -23,7 +23,7 @@ try:
     from ct_core import (atomic_json, digest, identity, flow_digest, local_file, redact, SECRET_TEXT, ARTIFACT_TYPES,
                          EXECUTED, evidence_errors, read_registry, run_guard, assertion_problem, hash_artifacts, run_inputs, result_fields,
                          registry_lock, interrupts_held, unblock_interrupts, save_result_in_place, support_digest, NOT_CHECKED,
-                         command_runs_test_file)
+                         command_runs_test_file, target_url)
     CORE_ERROR = None
 except (ImportError, SyntaxError) as exc:  # a damaged install: doctor reports it instead of a traceback
     CORE_ERROR = exc
@@ -379,6 +379,11 @@ def main():
     if args.expect_flow_sha256 and flow_digest(flow) != args.expect_flow_sha256:
         raise ValueError(f'flow {args.flow} changed after the command was built (test_file or another field); '
                          'nothing was run, build the command again from the current flows.yaml')
+    target = next(t for t in registry.get('targets') or [] if isinstance(t, dict) and t.get('name') == args.target)
+    declared_url, base_url = target_url(registry, target)
+    if declared_url and base_url is None:
+        raise ValueError(f'target {args.target} has url {declared_url!r}, but a variable it names is not set; set it '
+                         'before running, so the test is told where it runs (CT_BASE_URL)')
     other = other_test_file(root, registry, flow, command)
     if other:
         raise ValueError(f'the command runs {other}, the test file of another flow, but flow {args.flow} has test_file '
@@ -408,7 +413,11 @@ def main():
     # CT_FLOW_ID names the flow this receipt is for, so a test that covers several
     # journeys (ct.py check --flow) can refuse to record one under another's id.
     env = {**os.environ, 'CT_ASSERTIONS_FILE': str(assertion_path), 'CT_EVIDENCE_DIR': str(attempt), 'CT_RECORD': '1',
-           'CT_FLOW_ID': args.flow}
+           'CT_FLOW_ID': args.flow, 'CT_TARGET': args.target}
+    # The test is told where it runs: the target's URL, never one inherited from the shell.
+    env.pop('CT_BASE_URL', None)
+    if base_url:
+        env['CT_BASE_URL'] = base_url
     # Before the test: each probe's expected state must be absent, or it proves nothing.
     before = ct_probe.run_phase(root, probes, 'before') if probes else {}
     output = attempt / 'output.txt'
@@ -486,7 +495,8 @@ def main():
                'test_support_sha256': support_hash, 'command': command, 'test_file_in_command': names_test,
                **({'suite_command': True} if args.suite_command and not names_test else {}),
                'exit_code': code, 'status': status, 'recorded_at': datetime.now(timezone.utc).isoformat(),
-               'environment': {'target': args.target, 'description': args.environment, 'stubs': registry.get('run', {}).get('stubs', [])},
+               'environment': {'target': args.target, 'description': args.environment, 'stubs': registry.get('run', {}).get('stubs', []),
+                               **({'base_url': declared_url} if declared_url else {})},
                'assertions': assertions, 'artifacts': artifacts}
     if outcome is not None:
         receipt['outcome_checks'] = outcome
