@@ -60,6 +60,20 @@ class RealReceiptTest(unittest.TestCase):
         self.assertEqual((code, data['verdict'], data['test_support_unbound'], data['evidence_targets']),
                          (0, 'READY', [], {'local': ['F1']}), data)
 
+    def test_run_json_lists_each_attempt_so_a_deleted_receipt_is_noticed(self):
+        first = self.flow()['last_run']['result']
+        self.assertEqual(self.run_flow().returncode, 0)
+        second = self.flow()['last_run']['result']
+        run_json = json.loads((self.root / f'.clickthrough/runs/{self.run_id}/run.json').read_text())
+        self.assertEqual(run_json['attempts'], [Path(first).parent.name, Path(second).parent.name])
+        self.assertEqual(self.gate()[0], 0)
+        import shutil
+        shutil.rmtree((self.root / first).parent)
+        code, data = self.gate()
+        self.assertEqual(code, 2, data)
+        self.assertTrue(data['verdict'].startswith('CANNOT TELL (receipts that run.json lists are gone and not in the '
+                                                   'ledger: ' + first), data['verdict'])
+
     def test_editing_a_shared_helper_after_a_real_run_stales_it(self):
         (self.root / 'clickthrough-tests/helpers.py').write_text('X = 2  # now always passes\n')
         code, data = self.gate()

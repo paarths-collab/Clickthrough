@@ -458,12 +458,23 @@ class RecordTest(unittest.TestCase):
             self.assertEqual(code, 0, result)
             self.assertTrue(result['verdict'].startswith('READY (1 of 1 passes agent-reported'), result['verdict'])
 
-    def test_executed_pass_after_executed_failure_on_the_same_product_only_warns(self):
+    def test_executed_pass_after_failure_with_an_edited_test_needs_approval_then_only_warns(self):
+        # Only the test file changed between the failure and the pass, so a person has to approve the new
+        # test content first; once approved, the pass after a failure on the same product only warns.
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             run_id = self.project(root, test_file=True)
             self.execute(root, run_id, passing=False)
             self.execute(root, run_id, passing=True)
+            code, result = self.gate(root, '--require-ready')
+            self.assertEqual((code, result['verdict']),
+                             (2, 'CANNOT TELL (test changed since its flow failed, not approved by a person: '
+                                 'F1 clickthrough-tests/F1.py)'), result)
+            self.assertTrue(any('ct-approve.py test F1 --by WHO' in w and f'(last in run {run_id})' in w
+                                for w in result['warnings']), result['warnings'])
+            out = self.call(root, sys.executable, str(ROOT / 'scripts/ct-approve.py'), 'test', 'F1',
+                            '--by', 'fixture approver')
+            self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
             code, result = self.gate(root, '--require-ready')
             self.assertEqual((code, result['verdict']), (0, 'READY'), result)
             self.assertTrue(any('passed after failing on the same product' in w and 'ct-repeat' in w

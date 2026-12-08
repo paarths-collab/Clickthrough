@@ -538,6 +538,7 @@ def main():
         # one always reports it (and its registry update) instead of claiming none.
         stack.enter_context(interrupts_held(drop=True))
         atomic_json(receipt_path, receipt)
+        record_attempt(root / '.clickthrough/runs' / args.run_id, attempt.name)
         if outcome is not None:
             # stderr: stdout is the registry patch that callers parse and merge.
             for line in ct_probe.summary_lines(outcome):
@@ -548,6 +549,23 @@ def main():
         print(json.dumps(update, indent=2))
         sys.stdout.flush()
     return code if code else (0 if status == 'pass' else 1)
+
+
+def record_attempt(run_dir, attempt):
+    """List the attempt in run.json `attempts`, so the gate notices a receipt deleted before ct-history.py
+    snapshot kept it (a run folder is not in Git). Locked: parallel flows of one run write here together."""
+    import fcntl
+    with open(run_dir / '.run.lock', 'a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            meta = json.loads((run_dir / 'run.json').read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            return  # a run.json the gate cannot read is reported there
+        if not isinstance(meta, dict):
+            return
+        attempts = meta.get('attempts') if isinstance(meta.get('attempts'), list) else []
+        if attempt not in attempts:
+            atomic_json(run_dir / 'run.json', {**meta, 'attempts': attempts + [attempt]})
 
 
 def quick_check_not_checked(attempt, code):

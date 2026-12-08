@@ -236,7 +236,12 @@ def approve_test(root, registry, approvals, flow_id, by, on):
     # The shared helpers too: a regression test can be weakened through a helper it calls.
     pin = {"test_file": test_file, "test_sha256": check.digest(path),
            "test_support_sha256": check.support_digest(root, registry), "approved_by": by, "approved_on": on}
-    approvals.setdefault("tests", {})[flow_id] = pin
+    tests = approvals.get("tests")
+    if tests is None:
+        tests = approvals["tests"] = {}
+    elif not isinstance(tests, dict):
+        return f"`tests` in {check.APPROVALS} is not a mapping of flow ids; fix or remove it, then approve again"
+    tests[flow_id] = pin
     print(f"test of {flow_id} approved by {by} on {on}: {test_file} sha256 {pin['test_sha256']}")
     print("  This records that a person reviewed this test content; the gate cannot judge whether its assertions are sound.")
     return None
