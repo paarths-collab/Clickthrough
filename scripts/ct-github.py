@@ -9,8 +9,10 @@ Nothing is sent unless --send is given; without it the exact requests are printe
 the token redacted. The verdict comes from running ct-check.py here (or from a supplied
 `--json` output whose exit status is given and checked), is read by ct-summary.py's
 rules, and is attached only to the commit whose tree it describes: uncommitted product
-changes, receipts made for another tree, or a --sha with a different tree stop the post
-unless --allow-mismatch is given, and then the posted status says so and is never a pass.
+changes, a supplied `--json` output whose product fingerprint is missing or names another
+tree, receipts made for another tree or that cannot be read, or a --sha with a different
+tree stop the post unless --allow-mismatch is given, and then the posted status says so
+and is never a pass. Secrets in findings and errors are masked before anything is posted.
 
 The token is read only from the environment (or `gh auth token`), never from an argument,
 and never printed. Requests go over HTTPS to api.github.com, or to the GitHub Enterprise
@@ -30,7 +32,7 @@ import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-from ct_core import OWN, identity, local_file, read_registry  # noqa: E402
+from ct_core import OWN, identity, local_file, read_registry, redact  # noqa: E402
 
 _spec = importlib.util.spec_from_file_location("ct_summary", os.path.join(HERE, "ct-summary.py"))
 CS = importlib.util.module_from_spec(_spec)
@@ -136,12 +138,12 @@ def uncommitted_product_changes(project):
 
 
 def receipt_fingerprints(project):
-    """Product fingerprints the registry's receipts were recorded against."""
+    """(product fingerprints the registry's receipts were recorded against, receipts that could not be read)."""
     try:
         flows = read_registry(project).get("flows") or []
     except Exception:  # the checker reports an unreadable registry itself
-        return set()
-    found = set()
+        return set(), 0
+    found, unreadable = set(), 0
     for flow in flows:
         result = (flow.get("last_run") or {}).get("result") if isinstance(flow, dict) else None
         if not result:
@@ -150,11 +152,13 @@ def receipt_fingerprints(project):
             receipt = json.loads(local_file(project, result).read_text())
             found.add(receipt.get("product_sha256"))
         except (OSError, ValueError, TypeError, AttributeError):
-            continue
-    return found
+            unreadable += 1
+    return found, unreadable
 
 
-def mismatches(project, sha, before, after):
+def mismatches(project, sha, before, after, reported=None):
+    """Reasons the verdict is not for this commit. `reported` is the --input JSON object, whose
+    product_sha256 must name the current tree; None when the checker ran here."""
     reasons = []
     changed = uncommitted_product_changes(project)
     if changed:
@@ -162,13 +166,49 @@ def mismatches(project, sha, before, after):
                        % (len(changed), "" if len(changed) == 1 else "s", CS.clean(changed[0], 80)))
     if before != after:
         reasons.append("product files changed while the checker ran")
-    stale = {f for f in receipt_fingerprints(project) if f != after}
+    if isinstance(reported, dict):
+        fingerprint = reported.get("product_sha256")
+        if not isinstance(fingerprint, str) or not fingerprint:
+            reasons.append("the checker output carries no product fingerprint, so the tree it describes is unknown")
+        elif fingerprint != after:
+            reasons.append("the checker output was made for a different product tree")
+    found, unreadable = receipt_fingerprints(project)
+    stale = {f for f in found if f != after}
     if stale:
         reasons.append("%d receipt fingerprint%s for a different tree" % (len(stale), "" if len(stale) == 1 else "s"))
+    if unreadable:
+        reasons.append("%d receipt%s could not be read, so the tree %s unknown"
+                       % (unreadable, "" if unreadable == 1 else "s", "it describes is" if unreadable == 1 else "they describe is"))
     head = head_sha(project)
     if sha != head and tree_of(project, sha) != tree_of(project, head):
         reasons.append("--sha names a commit whose tree differs from HEAD (or is not in this clone)")
     return reasons
+
+
+def load_input(path, exit_code):
+    """(result, the JSON object or None) for --input, read once so both come from the same bytes."""
+    try:
+        if path == "-":
+            text = sys.stdin.read()
+        else:
+            with open(path, encoding="utf-8", errors="replace") as handle:
+                text = handle.read()
+    except OSError as exc:
+        return CS.interpret("", exit_code, "Cannot read the checker output: %s" % exc.strerror), None
+    try:
+        data = json.loads(text)
+    except (ValueError, RecursionError):
+        data = None
+    return CS.interpret(text, exit_code), data if isinstance(data, dict) else None
+
+
+def redacted(result):
+    """The result with secrets in its free text (verdict, problems, errors, findings, reviews) masked."""
+    out = dict(result)
+    for key in ("verdict", "problems", "errors", "warnings", "flows", "bugs", "reviews", "stderr"):
+        if key in out:
+            out[key] = redact(out[key])
+    return out
 
 
 # ---- what to say ---------------------------------------------------------------------------
@@ -408,12 +448,14 @@ def main(argv=None, _api_base=None):
         repo = valid_repo(args.repo) if args.repo else repo_from_remote(project, args.host)
         sha = args.sha or head_sha(project)
         before = identity(project)["product_sha256"]
+        reported = None
         if args.input:
-            result = CS.load_file(args.input, args.exit_code)
+            result, reported = load_input(args.input, args.exit_code)
         else:
             result = CS.run_checker(project, args.accept_agent_reported)
+        result = redacted(result)
         after = identity(project)["product_sha256"]
-        mismatch = mismatches(project, sha, before, after)
+        mismatch = mismatches(project, sha, before, after, reported)
         sys.stderr.write("Clickthrough: %s\n" % result["kind"])
         if mismatch and not args.allow_mismatch:
             raise Refusal("Not posting: the verdict is not for commit %s: %s. Commit or discard the changes and "

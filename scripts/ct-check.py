@@ -1054,7 +1054,8 @@ def main():
             "approvals": {"unapproved_cases": unapproved, "unapproved_p0_cases": unapproved_p0,
                           "plan": plan_state, "plan_gaps": plan_gaps},
             "bugs": [{"id": b.get("id"), "status": b.get("status"), "severity": b.get("severity")} for b in bug_list],
-            "reviews": reviews}))
+            "reviews": reviews,
+            **identity(root)}))  # product_sha256 and commit: the tree this verdict describes
     sys.exit(1 if errors else (2 if args.require_ready and not ready else 0))
 
 

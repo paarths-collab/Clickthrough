@@ -89,7 +89,9 @@ posted on. The script refuses (exit 1, nothing sent) when:
   Clickthrough's own directories (`.clickthrough/` and the others the product
   fingerprint leaves out) do not count;
 - any receipt in `.clickthrough/flows.yaml` was recorded for a different product
-  fingerprint;
+  fingerprint, or cannot be read (its tree is then unknown);
+- with `--input`, the supplied checker output has no `product_sha256`, or names
+  a different product tree than the one checked out;
 - product files changed while the checker ran;
 - `--sha` names a commit whose tree is not HEAD's tree (or is not in this clone).
 
@@ -100,8 +102,14 @@ or comment says the same at the top.
 The verdict comes from running `ct-check.py --json --require-ready` here. With
 `--input FILE` you can supply that output instead, but then `--exit-code` is
 required and checked against it the way `ct-summary.py` does (a READY with a
-non-zero exit is an ERROR). Keep that file outside the repository, or in
-`.clickthrough/`, so it does not count as an uncommitted change.
+non-zero exit is an ERROR). `ct-check.py --json` records the tree it checked as
+`product_sha256` (and `commit`); output from another tree, or from an older
+checker without that key, is refused as above. Keep that file outside the
+repository, or in `.clickthrough/`, so it does not count as an uncommitted change.
+
+Secrets in the verdict, errors, warnings, findings and review text (passwords,
+tokens, API keys, bearer values) are masked with `ct_core.redact` before they go
+into a status, check run or comment.
 
 ## Where it posts
 
