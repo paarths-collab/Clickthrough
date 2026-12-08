@@ -1952,6 +1952,24 @@ class HistoryAndCookieTests(unittest.TestCase):
                 self.assertIn(f'{action}: not checked: there is no page of the app to go {action} to', flow['error'])
                 self.assertEqual([e['status'] for e in flow['step_log']], ['done', 'not checked', 'not run'])
 
+    def test_a_journey_stopped_on_a_step_that_is_not_an_assertion_reads_as_not_checked_at_the_gate(self):
+        # `back` is not an assertion step, so the journey-level entry is the one that carries the stop.
+        for steps in ([GOTO, {'action': 'back'}, TITLE], [GOTO, {'action': 'back'}]):
+            with self.subTest(steps=len(steps)):
+                flow, _, _ = self.run_steps(steps)
+                self.assertEqual(flow['status'], 'not_checked')
+                entries = quick.flow_assertions({'status': 'not_checked', 'flows': [flow]}, 'F001')
+                failed = [e for e in entries if not e['passed']]
+                self.assertTrue(any(e['expected'].startswith('journey F001 runs to the end') for e in failed))
+                self.assertEqual([e.get('outcome') for e in failed], ['not_checked'] * len(failed))
+                receipt = {'status': 'fail', 'assertions': entries}
+                self.assertIsNotNone(ct_core.not_checked_reasons(receipt))   # the gate: not checked, not failed
+        # A journey that failed outside an assertion step stays an observed failure.
+        flow, _, _ = self.run_steps([GOTO, TITLE], FakeApp({'/': (500, '/', {'h1': 'Notes'})}))
+        entries = quick.flow_assertions({'status': 'fail', 'flows': [flow]}, 'F001')
+        self.assertNotIn('outcome', entries[-1])
+        self.assertIsNone(ct_core.not_checked_reasons({'status': 'fail', 'assertions': entries}))
+
 
 class SelectAndUploadTests(unittest.TestCase):
     GENERATED = {'name': 'résumé 文書.pdf', 'mime': 'application/pdf', 'bytes': 1000}

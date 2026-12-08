@@ -1659,8 +1659,11 @@ def one_flow_assertions(flow):
         item.update({k: step[k] for k in ID_FIELDS if k in step})
         out.append(item)
     if flow['status'] != 'pass' and not any(not a['passed'] and a['observed'] == flow.get('error') for a in out):
+        # A journey that stopped on a step that could not run (a click, a back with no history) is unverified, not a
+        # product failure: the gate reads outcome, and without it this entry would count as an observed failure.
         out.append({'expected': f'journey {flow["id"]} runs to the end with no unexpected browser error and every injected '
-                                'fault triggered', 'observed': flow.get('error') or flow['status'], 'passed': False})
+                                'fault triggered', 'observed': flow.get('error') or flow['status'], 'passed': False,
+                    **({'outcome': 'not_checked'} if flow['status'] == 'not_checked' else {})})
     # Recorded, not failed: clock flags stay on their assertion, unchecked frames on the accessibility assertion.
     flags = {f.get('message') for f in (flow.get('clock') or {}).get('flags', [])} \
         | {frame_warning(a) for a in flow.get('accessibility', [])}
