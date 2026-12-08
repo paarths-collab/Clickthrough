@@ -664,6 +664,53 @@ class ConvertTest(TempProject):
         self.assertFalse(data[0]['passed'])
         self.assertIn('undefined: nope', data[0]['observed'])
 
+    def test_go_package_that_fails_while_its_tests_pass_is_recorded(self):
+        # TestMain calling os.Exit(1) after m.Run(): every test passes, the package fails.
+        events = [{'Action': 'run', 'Package': 'p', 'Test': 'TestA'},
+                  {'Action': 'pass', 'Package': 'p', 'Test': 'TestA'},
+                  {'Action': 'output', 'Package': 'p', 'Output': 'FAIL\tp\t0.01s\n'},
+                  {'Action': 'fail', 'Package': 'p'}]
+        _, data = self.convert(self.report('\n'.join(json.dumps(e) for e in events), 'go.json'), 'from-json')
+        self.assertEqual([(a['expected'], a['passed']) for a in data],
+                         [('TestA', True), ('package p passes as a whole', False)])
+        self.assertIn('none of its tests did', data[1]['observed'])
+
+    def test_rspec_errors_outside_of_examples_are_recorded(self):
+        doc = {'messages': ['An error occurred in a `before(:suite)` hook.'],
+               'examples': [{'full_description': 'Cart is empty', 'status': 'passed'}],
+               'summary': {'example_count': 1, 'failure_count': 0, 'errors_outside_of_examples_count': 1}}
+        _, data = self.convert(self.report(json.dumps(doc), 'r.json'), 'from-json')
+        self.assertEqual([a['passed'] for a in data], [True, False])
+        self.assertIn('before(:suite)', data[1]['observed'])
+
+    def test_jest_failures_outside_tests_are_recorded(self):
+        doc = {'startTime': time.time() * 1000, 'numRuntimeErrorTestSuites': 2, 'testResults': [
+            {'name': 'a.test.js', 'status': 'failed', 'message': 'afterAll hook: connection refused',
+             'assertionResults': [{'fullName': 'Cart adds', 'status': 'passed'}]}]}
+        _, data = self.convert(self.report(json.dumps(doc), 'r.json'), 'from-json')
+        self.assertEqual([a['passed'] for a in data], [True, False, False])
+        self.assertIn('afterAll hook', data[1]['observed'])
+        self.assertIn('numRuntimeErrorTestSuites is 2', data[2]['observed'])
+
+    def test_playwright_global_errors_are_recorded(self):
+        doc = {'suites': [{'title': 'p.spec.ts', 'file': 'p.spec.ts',
+                           'specs': [{'title': 'top', 'tests': [{'status': 'expected', 'results': []}]}]}],
+               'errors': [{'message': 'Error: globalSetup failed'}]}
+        _, data = self.convert(self.report(json.dumps(doc), 'pw.json'), 'from-json')
+        self.assertEqual([a['passed'] for a in data], [True, False])
+        self.assertIn('globalSetup failed', data[1]['observed'])
+
+    def test_junit_suite_level_errors_are_recorded(self):
+        element = '<testsuite name="api"><testcase name="a"/><error message="fixture setup failed"/></testsuite>'
+        counted = '<testsuite name="db" errors="1" failures="0" tests="1"><testcase name="b"/></testsuite>'
+        for label, xml, needle in (('element', '<?xml version="1.0"?>' + element, 'fixture setup failed'),
+                                   ('attribute', '<?xml version="1.0"?><testsuites>' + counted + '</testsuites>',
+                                    'reports 1 errors and failures but only 0')):
+            with self.subTest(label):
+                _, data = self.convert(self.report(xml))
+                self.assertEqual([a['passed'] for a in data], [True, False])
+                self.assertIn(needle, data[1]['observed'])
+
     def test_json_that_is_not_a_known_report_or_has_no_tests(self):
         for label, text, code in (('unknown shape', '{"hello": 1}', 1), ('garbage', 'not json at all', 1),
                                   ('jest none', '{"testResults": []}', 3), ('rspec none', '{"examples": []}', 3),

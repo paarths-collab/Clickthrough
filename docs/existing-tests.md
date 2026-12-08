@@ -156,6 +156,13 @@ ct-adopt.py from-json  report.json --since 2026-01-05T10:00:00Z
 - Duplicate test names are prefixed with their class or package.
 - A suite that cannot run (a Jest syntax error, a Go build failure, a Playwright
   global error) becomes a failed observation rather than disappearing.
+- So does a failure outside any test case, even when every test passed: a Go
+  package that fails while its tests pass (for example `TestMain` exiting 1), RSpec
+  `summary.errors_outside_of_examples_count` above zero, a Jest/Vitest test file
+  whose `status` is `failed` with no failed test, or a `numRuntimeErrorTestSuites`
+  larger than the suite errors already recorded, Playwright top-level `errors`, and
+  a JUnit `<error>` or `<failure>` directly under a `<testsuite>` or `errors` plus
+  `failures` attributes that count more than the failing test cases in it.
 - `--case-id` and `--check-id` attach those ids to every assertion.
 
 Text from reports is untrusted. Control characters, ANSI codes and bidirectional

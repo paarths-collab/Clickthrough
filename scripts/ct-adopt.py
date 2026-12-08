@@ -553,7 +553,38 @@ def junit_results(data):
                 break
         results.append({'name': case.get('name') or '(unnamed test)', 'group': case.get('classname') or '',
                         'outcome': outcome, 'message': message})
+    results.extend(junit_suite_errors(root))
     return results
+
+
+def count_attr(element, name):
+    try:
+        return max(0, int(element.get(name) or 0))
+    except ValueError:
+        return 0
+
+
+def junit_suite_errors(root):
+    """Failures a testsuite reports outside its test cases: an <error> or <failure> element directly under the
+    testsuite, or errors/failures attributes that count more than the failing test cases it contains."""
+    found = []
+    suites = [root] if root.tag == 'testsuite' else []
+    suites += [s for s in root.iter('testsuite') if s is not root]
+    for suite in suites:
+        label = suite.get('name') or '(unnamed suite)'
+        for child in suite:
+            if child.tag in ('error', 'failure'):
+                found.append({'name': f'suite {label} runs without errors outside its test cases', 'group': '',
+                              'outcome': 'error',
+                              'message': child.get('message') or (child.text or '') or f'<{child.tag}> on the suite'})
+        declared = count_attr(suite, 'errors') + count_attr(suite, 'failures')
+        failing = sum(1 for case in suite.iter('testcase') if any(c.tag in ('error', 'failure') for c in case))
+        if declared > failing:
+            found.append({'name': f'suite {label} has no failures outside its test cases', 'group': '',
+                          'outcome': 'error',
+                          'message': f'the suite reports {declared} errors and failures but only {failing} '
+                                     'test cases failed'})
+    return found
 
 
 def json_results(data, since):
@@ -604,9 +635,19 @@ def jest_results(doc, since):
             messages = item.get('failureMessages')
             results.append({'name': item.get('fullName') or item.get('title') or '(unnamed test)', 'group': '',
                             'outcome': outcome, 'message': ' '.join(str(m) for m in messages) if isinstance(messages, list) else ''})
+        message = suite.get('message') or suite.get('failureMessage') or ''
         if not items and suite.get('status') == 'failed':
             results.append({'name': f'test file runs: {suite.get("name", "?")}', 'group': '', 'outcome': 'error',
-                            'message': suite.get('message') or 'test suite failed to run'})
+                            'message': message or 'test suite failed to run'})
+        elif suite.get('status') == 'failed' and not any(r.get('status') == 'failed' for r in items):
+            results.append({'name': f'test file runs without errors outside its tests: {suite.get("name", "?")}',
+                            'group': '', 'outcome': 'error',
+                            'message': message or 'the test file failed although none of its tests did'})
+    runtime = doc.get('numRuntimeErrorTestSuites')
+    reported = sum(1 for r in results if r['outcome'] == 'error')
+    if isinstance(runtime, int) and runtime > reported:
+        results.append({'name': 'every test file runs', 'group': '', 'outcome': 'error',
+                        'message': f'numRuntimeErrorTestSuites is {runtime}: test files failed to run'})
     return results
 
 
@@ -663,6 +704,12 @@ def rspec_results(doc):
         results.append({'name': item.get('full_description') or item.get('description') or '(unnamed example)', 'group': '',
                         'outcome': 'passed' if status == 'passed' else ('failed' if status == 'failed' else 'skipped'),
                         'message': exc.get('message') or ''})
+    summary = doc.get('summary') if isinstance(doc.get('summary'), dict) else {}
+    outside = summary.get('errors_outside_of_examples_count')
+    if isinstance(outside, int) and outside > 0:
+        messages = [str(m) for m in doc.get('messages') or [] if isinstance(m, str)]
+        results.append({'name': 'RSpec run has no errors outside of examples', 'group': '', 'outcome': 'error',
+                        'message': f'{outside} error(s) occurred outside of examples. ' + ' '.join(messages)})
     return results
 
 
@@ -700,6 +747,12 @@ def go_results(events):
         if pkg not in packages_with_tests:
             results.append({'name': f'package {pkg} builds and its tests run', 'group': '', 'outcome': 'error',
                             'message': ''.join(output.get((pkg, None), []))})
+        elif not any(final.get(key) != 'pass' and final.get(key) != 'skip' for key in order if key[0] == pkg):
+            # every test passed or was skipped, yet the package failed: TestMain, a panic after the tests,
+            # or a failure in package-level code
+            results.append({'name': f'package {pkg} passes as a whole', 'group': '', 'outcome': 'error',
+                            'message': 'the package failed although none of its tests did. '
+                                       + ''.join(output.get((pkg, None), []))})
     return results
 
 
