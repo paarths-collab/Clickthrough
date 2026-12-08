@@ -27,6 +27,8 @@ FAULT_FIELDS = {'offline': {'expect_errors'}, 'online': set(), 'clear_faults': s
                 'delay_request': {'method', 'path', 'ms'}, 'accessibility': {'impact'}}
 ASSERTIONS = ('text', 'count', 'usable', 'accessibility', 'denied')
 ERROR_KINDS = ('pageerror', 'console', 'network', 'http')
+# Optional on assertion steps: passed through to CT_ASSERTIONS_FILE so a receipt can cover cases and checks.
+ID_FIELDS = ('case_ids', 'check_ids')
 MAX_DELAY_MS = 10000
 # Multi-user journeys: each named actor gets its own browser context (cookies, storage, clock).
 DEFAULT_ACTOR = 'user'
@@ -115,8 +117,17 @@ def validate_step(step):
         raise ValueError('unsupported step action')
     if action == 'goto' and (not step.get('path', '').startswith('/') or step['path'].startswith('//')):
         raise ValueError('goto needs a local absolute path')
+    for field in ID_FIELDS:
+        if field not in step:
+            continue
+        if action not in ASSERTIONS:
+            raise ValueError(f'{action}: {field} only applies to assertion steps ({", ".join(ASSERTIONS)})')
+        ids = step[field]
+        if not isinstance(ids, list) or not 1 <= len(ids) <= 20 \
+                or not all(isinstance(x, str) and x.strip() and len(x) <= 100 for x in ids):
+            raise ValueError(f'{action}: {field} must be a list of 1 to 20 nonempty strings')
     if action in STEP_FIELDS:
-        extra = set(step) - {'action', 'actor'} - STEP_FIELDS[action]
+        extra = set(step) - {'action', 'actor', *ID_FIELDS} - STEP_FIELDS[action]
         if extra:
             raise ValueError(f'{action}: unsupported fields {sorted(extra)}')
     if action == 'denied':
@@ -127,7 +138,7 @@ def validate_step(step):
         parse_duration(step.get('by'))
     if action not in FAULT_FIELDS:
         return
-    extra = set(step) - {'action', *(('actor',) if action == 'accessibility' else ())} - FAULT_FIELDS[action]
+    extra = set(step) - {'action', *(('actor', *ID_FIELDS) if action == 'accessibility' else ())} - FAULT_FIELDS[action]
     if extra:
         raise ValueError(f'{action}: unsupported fields {sorted(extra)}')
     if action in REQUEST_FAULTS:
@@ -959,6 +970,72 @@ def verify(out):
                 raise ValueError('missing or altered evidence: ' + name)
 
 
+def flow_assertions(report, flow_id):
+    """Observed assertions for one configured journey, in the form ct.py run expects in CT_ASSERTIONS_FILE.
+
+    One per assertion step (passed only when the step was done), one for a flow that failed outside an assertion
+    step (unexpected browser errors, a fault that never fired, a step that is not an assertion), one failing entry
+    per warning other than a "browser clock only" flag (a declared scenario that was not exercised must not pass),
+    and one for a run that ended in an error. A flagged step carries flag: "browser clock only"."""
+    flow = next((f for f in report.get('flows', []) if f.get('id') == flow_id), None)
+    if flow is None or not flow.get('step_log'):
+        return [{'expected': f'configured journey {flow_id} runs', 'passed': False,
+                 'observed': 'not run: ' + (report.get('error') or 'no result was recorded')}]
+    log = flow['step_log']
+    stopped = next((e for e in log if e['status'] in ('failed', 'not checked')), None)
+    out = []
+    for entry, step in zip(log, flow['steps']):
+        if step['action'] not in ASSERTIONS:
+            continue
+        item = {'expected': describe_step(step), 'step': entry['step'], 'passed': entry['status'] == 'done'}
+        if entry['status'] == 'done':
+            item['observed'] = 'done'
+        elif entry['status'] in ('failed', 'not checked'):
+            item['observed'] = flow.get('error') or entry['status']
+        else:
+            item['observed'] = f'not run: step {stopped["step"]} {stopped["status"]}' if stopped else 'not run'
+        if (stopped and stopped['status'] == 'not checked' and entry['status'] in ('not checked', 'not run')):
+            item['outcome'] = 'not_checked'
+        if entry.get('flag'):
+            item['flag'] = entry['flag']
+        item.update({k: step[k] for k in ID_FIELDS if k in step})
+        out.append(item)
+    if flow['status'] != 'pass' and not any(not a['passed'] and a['observed'] == flow.get('error') for a in out):
+        out.append({'expected': f'journey {flow_id} runs to the end with no unexpected browser error and every injected '
+                                'fault triggered', 'observed': flow.get('error') or flow['status'], 'passed': False})
+    flags = {f.get('message') for f in (flow.get('clock') or {}).get('flags', [])}
+    out += [{'expected': 'every declared scenario is exercised and checked', 'observed': 'warning: ' + w, 'passed': False}
+            for w in flow.get('warnings', []) if w not in flags]
+    if report.get('status') == 'error':
+        out.append({'expected': 'the configured run completes', 'observed': 'error: ' + str(report.get('error')), 'passed': False})
+    return out
+
+
+def append_assertions(path, items):
+    """Add to the runner's assertions file without losing what an earlier command wrote; refuse an invalid file."""
+    import fcntl
+    path = Path(path)
+    with open(str(path) + '.lock', 'a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        existing = []
+        if path.exists() and path.read_text(encoding='utf-8').strip():
+            try:
+                existing = json.loads(path.read_text(encoding='utf-8'))
+            except ValueError:
+                raise ValueError('CT_ASSERTIONS_FILE holds invalid JSON; refusing to overwrite it')
+            if not isinstance(existing, list) or not all(isinstance(a, dict) and a.get('expected') and 'observed' in a
+                                                         and type(a.get('passed')) is bool for a in existing):
+                raise ValueError('CT_ASSERTIONS_FILE is not a list of assertions; refusing to overwrite it')
+        fd, tmp = tempfile.mkstemp(dir=path.parent, prefix='.ct-')
+        try:
+            with os.fdopen(fd, 'w', encoding='utf-8') as stream:
+                json.dump(existing + items, stream, indent=2)
+            os.replace(tmp, path)
+        except BaseException:
+            Path(tmp).unlink(missing_ok=True)
+            raise
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('action', choices=['init', 'check', 'verify'])
@@ -971,6 +1048,15 @@ def main(argv=None):
     args = parser.parse_args(argv)
     root = Path.cwd().resolve()
     path = Path(args.config).resolve()
+    # Under `ct.py run`: one configured journey per receipt, evidence inside the attempt folder.
+    assertions_file = os.environ.get('CT_ASSERTIONS_FILE') if args.action == 'check' else None
+    if assertions_file:
+        if not args.flow:
+            print('Clickthrough: CT_ASSERTIONS_FILE is set (a ct.py run receipt), so check needs --flow: one configured '
+                  'journey per receipt. Nothing was run.', file=sys.stderr)
+            return 2
+        if not args.output and os.environ.get('CT_EVIDENCE_DIR'):
+            args.output = str(Path(os.environ['CT_EVIDENCE_DIR']) / 'browser')
     if args.action == 'init':
         with path.open('x') as stream:
             json.dump({'version': 1, 'base_url': 'http://127.0.0.1:4318', 'start': ['python3', 'app.py'],
@@ -1052,6 +1138,8 @@ def main(argv=None):
     save_report(out, report)
     if report['status'] == 'pass':
         verify(out)
+    if assertions_file:
+        append_assertions(assertions_file, flow_assertions(report, args.flow))
     print(str(out / 'report.html'))
     # 1 is an observed failure; a run with a step that could not run (not_checked) or an error is 2.
     return 0 if report['status'] == 'pass' else (1 if report['status'] == 'fail' else 2)

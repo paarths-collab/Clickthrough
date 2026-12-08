@@ -122,7 +122,9 @@ the first each release happened.
 **This is best-effort ordering, not a guaranteed race.** The releases leave one
 driver connection one after another; the server may receive and handle them in
 either order or one at a time, so a pass shows what happened in this run only.
-Repeat the flow (`ct-repeat.py`) before trusting a timing-sensitive result. The
+Repeat the flow (`ct-repeat.py`) before trusting a timing-sensitive result;
+it repeats `ct.py run` receipts, so first make the journey the flow's test as in
+[Count a journey as flow evidence](quickstart.md#count-a-journey-as-flow-evidence). The
 release is a synthetic DOM click (`isTrusted` is false), so a page that ignores
 untrusted events will not react.
 

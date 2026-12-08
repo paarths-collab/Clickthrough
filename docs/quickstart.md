@@ -235,6 +235,59 @@ Raw screenshots/traces/video/logs can contain sensitive information. Keep the ru
 folder private and ignored; never publish it automatically. Redaction/retention
 for binary artifacts and independent AI reviewers are not provided by this CLI.
 
+## Count a journey as flow evidence
+
+A configured journey can be the test of a registered flow, so its result counts
+toward the release gate and toward the flow's `case_ids` and `check_ids`. Point
+the flow at the configuration in `.clickthrough/flows.yaml`:
+
+```yaml
+- id: F001
+  test_file: clickthrough.json
+```
+
+Then run that one journey through the runner:
+
+```bash
+python3 .clickthrough/bin/ct.py run --flow F001 --run-id RUN_ID \
+  --target local --environment 'local stack, seeded test data' --update \
+  -- python .clickthrough/bin/ct.py check --mode local --flow F001
+```
+
+Under `ct.py run`, `check` writes its observations to the runner's
+`CT_ASSERTIONS_FILE`, adding to anything already there (an invalid existing file
+is refused, never overwritten):
+
+- one assertion per `text`, `count`, `usable`, `accessibility` and `denied` step:
+  `expected` is the step's description, `observed` is `done`, the error, `not run:
+  step N failed` or the not-checked reason, and `passed` is true only for a step
+  that was done. A step that could not run, and the assertions it kept from
+  running, also carry `"outcome": "not_checked"`;
+- one failing assertion when the journey failed outside an assertion step, such as
+  an unexpected browser error or an injected fault that never fired;
+- one failing assertion per warning, such as an offline window in which no
+  request was made, or a denied write with no later check: a scenario that was
+  declared but not exercised does not pass;
+- an assertion made after the browser clock moved and the app was contacted keeps
+  `"flag": "browser clock only"`. The flag is recorded; it does not fail the
+  assertion by itself.
+
+Add `case_ids` and `check_ids` (lists of strings) to an assertion step in
+`clickthrough.json` to have them copied onto its assertion. A journey in this mode
+needs `--flow` (one journey per receipt; without it the command exits 2 and runs
+nothing). Without `--output`, evidence goes to `browser/` inside the runner's
+`CT_EVIDENCE_DIR`, so the runner hashes it into the receipt.
+
+Things to know:
+
+- The whole `clickthrough.json` is the flow's test file, hashed into the receipt.
+  Editing any journey in it makes every receipt that uses it stale.
+- `ct.py run` stops the command after 300 seconds by default; a container run
+  may take up to 600. Pass `--timeout 600` with `--mode docker`.
+- Outcome probes declared on the flow run outside the browser check. The app gets
+  a fresh `CT_DATA_DIR` inside the evidence folder on every run, so a probe sees
+  the app's data only if the app also writes it somewhere outside that folder.
+
 ## Protect reviewed tests
 
 ```bash
