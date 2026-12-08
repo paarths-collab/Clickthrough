@@ -119,7 +119,7 @@ capped in size (see [Notes](#notes-on-results)).
 | - | - | - |
 | `ct_status` | none | `ct.py status`: verdict, errors, warnings, per-flow status with `evidence_source`, `approvals`, `reviews`, `next_flows`. |
 | `ct_resume` | none | `ct.py resume`: flows that have not passed, the next action, and errors that make earlier passes untrustworthy. |
-| `ct_doctor` | none | `ct.py doctor`: Python and PyYAML versions and the required audit files that are missing. Missing files are a result, not a tool error. |
+| `ct_doctor` | none | `ct.py doctor`: the first-run `checks` (Python, PyYAML, the install, `.gitignore`, the registry, browser prerequisites), each with the `fix` for a failing one, and `next_action`. A failing check is a result, not a tool error. |
 | `ct_check` | `require_ready` (boolean, optional) | `ct-check.py --json`: `verdict`, `errors`, `warnings`, `blocking_reasons`, coverage, per-flow `status` and `evidence_source` (`executed` or `agent_reported`), `approvals` (unapproved cases, plan state), `reviews` (open findings), bug summaries, plus `exit_code` and `ready`. |
 | `ct_flow` | `flow_id` (string, required) | One flow's registry entry, a summary of its last receipt, and `checker_view`: the status and evidence source the checker reports now. |
 | `ct_affected` | `base` (Git ref, required) | `ct-affected.py --json`: the flows the working tree could affect compared with `base`, or `run_all: true` when the change cannot be narrowed. Flows it does not select are not re-verified. `exit_code` 0 or 3. |

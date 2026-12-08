@@ -303,7 +303,8 @@ TOOLS = {
     'ct_resume': (tool_resume, 'What is left to run',
                   'Flows that have not passed yet (next_flows), the next action, and any errors that make prior passes untrustworthy.', NO_ARGS),
     'ct_doctor': (tool_doctor, 'Environment and setup check',
-                  'Python and PyYAML versions and which required audit files are missing.', NO_ARGS),
+                  'First-run checks (Python, PyYAML, the install, .gitignore, the registry, browser prerequisites), each with the fix '
+                  'for a failing one, and the next action.', NO_ARGS),
     'ct_check': (tool_check, 'Readiness check',
                  'Run the Clickthrough checker. Returns verdict, errors, warnings, blocking_reasons, coverage, per-flow status and '
                  'evidence_source, approvals (unapproved cases, plan state), reviews (open findings) and bug summaries. '

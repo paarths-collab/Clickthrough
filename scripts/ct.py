@@ -14,16 +14,39 @@ from pathlib import Path
 import subprocess
 import sys
 import uuid
-import yaml
-from ct_core import (atomic_json, digest, identity, flow_digest, local_file, redact, SECRET_TEXT, ARTIFACT_TYPES,
-                     EXECUTED, evidence_errors, read_registry, run_guard, assertion_problem, hash_artifacts, run_inputs, result_fields,
-                     registry_lock, interrupts_held, unblock_interrupts, save_result_in_place)
+try:
+    import yaml
+except ImportError:  # doctor and --help must still run, to say that PyYAML is missing
+    yaml = None
+try:
+    from ct_core import (atomic_json, digest, identity, flow_digest, local_file, redact, SECRET_TEXT, ARTIFACT_TYPES,
+                         EXECUTED, evidence_errors, read_registry, run_guard, assertion_problem, hash_artifacts, run_inputs, result_fields,
+                         registry_lock, interrupts_held, unblock_interrupts, save_result_in_place)
+    CORE_ERROR = None
+except (ImportError, SyntaxError) as exc:  # a damaged install: doctor reports it instead of a traceback
+    CORE_ERROR = exc
 try:
     import ct_probe
 except ImportError:  # an install that predates outcome probes copied no ct_probe.py
     ct_probe = None
 
 HERE = Path(__file__).resolve().parent
+QUICK = ('init', 'check', 'verify')
+PYYAML_FIX = "python3 -m pip install 'PyYAML>=6,<7'"
+INSTALL_FIX = ('git clone --depth 1 https://github.com/paarths-collab/Clickthrough.git /tmp/clickthrough '
+               '&& bash /tmp/clickthrough/install.sh both .')
+# Lines install.sh adds to .gitignore: run logs, proof and complaints can hold private data.
+PRIVATE_PATHS = ('.clickthrough/runs/', '.clickthrough/proof/', '.clickthrough/complaints/', '.clickthrough-backups/')
+BROWSER_PIN = '1.58.0'  # the Playwright version of ct_quick's default image tag
+EPILOG = """browser quick check (its own options: ct.py check --help):
+  init      write a starter clickthrough.json
+  check     run the journeys in clickthrough.json in a real browser
+  verify    recheck the hashes of a quick-check result folder
+--project works with these too: ct.py --project DIR check runs in DIR.
+
+Every other tool (ct-check.py, ct-inventory.py, ct-summary.py, ...) is listed
+in the tool table of .clickthrough/guide.md. Start with: ct.py doctor
+"""
 
 
 def check(root):
@@ -35,14 +58,136 @@ def check(root):
         raise ValueError(result.stderr.strip() or result.stdout.strip() or 'checker returned no result')
 
 
+def ignored(root, line):
+    """Whether .gitignore covers this private folder: the installer's own line, or any rule git applies."""
+    path = root / '.gitignore'
+    if path.is_file() and line in path.read_text(errors='replace').splitlines():
+        return True
+    try:
+        probe = subprocess.run(['git', '-C', str(root), 'check-ignore', '-q', line + 'probe'], capture_output=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return probe.returncode == 0
+
+
+def browser_cache():
+    """Where Playwright keeps downloaded browsers (its documented defaults)."""
+    custom = os.environ.get('PLAYWRIGHT_BROWSERS_PATH')
+    if custom and custom != '0':
+        return Path(custom)
+    if sys.platform == 'darwin':
+        return Path.home() / 'Library/Caches/ms-playwright'
+    if sys.platform == 'win32':
+        return Path(os.environ.get('LOCALAPPDATA', str(Path.home()))) / 'ms-playwright'
+    return Path.home() / '.cache/ms-playwright'
+
+
+def doctor(root):
+    """First-run check. Returns (report, exit code): 1 when a required check fails.
+
+    Uses nothing outside the standard library until a check needs it, so it
+    still reports when PyYAML, ct_core.py or the whole install is missing."""
+    checks = []
+
+    def add(name, ok, detail, fix='', required=True):
+        checks.append({'id': name, 'ok': bool(ok), 'required': required, 'detail': detail, 'fix': '' if ok else fix})
+
+    version = '.'.join(str(part) for part in tuple(sys.version_info)[:3])
+    add('python', tuple(sys.version_info)[:2] >= (3, 10), f'Python {version} ({sys.executable})',
+        'Clickthrough needs Python 3.10 or newer: install it, then run this command with that python3')
+    add('pyyaml', yaml is not None, f'PyYAML {yaml.__version__}' if yaml else 'PyYAML is not installed in this Python', PYYAML_FIX)
+    ct = root / '.clickthrough'
+    rules = [name for name in ('CLAUDE.md', 'AGENTS.md')
+             if (root / name).is_file() and '<!-- clickthrough:start -->' in (root / name).read_text(errors='replace')]
+    absent = [p for p in ('.clickthrough/bin/ct-check.py', '.clickthrough/bin/ct_core.py', '.clickthrough/guide.md')
+              if not (root / p).is_file()]
+    if not rules:
+        absent.append('the Clickthrough rules block in CLAUDE.md or AGENTS.md')
+    if CORE_ERROR and not absent:
+        absent.append(f'a ct_core.py this Python can load ({CORE_ERROR})')
+    add('install', not absent, 'missing: ' + ', '.join(absent) if absent else 'tools, guide and rules block (' + ', '.join(rules) + ')',
+        'Install Clickthrough into this project, from its root: ' + INSTALL_FIX)
+    unignored = [line for line in PRIVATE_PATHS if not ignored(root, line)]
+    add('gitignore', not unignored, 'not ignored by git: ' + ', '.join(unignored) if unignored else 'private run folders are ignored',
+        "printf '%s\\n' " + ' '.join(unignored) + ' >> .gitignore')
+    registry = ct / 'flows.yaml'
+    if not registry.is_file():
+        add('registry', False, 'no .clickthrough/flows.yaml', 'Install Clickthrough (it creates the registry): ' + INSTALL_FIX)
+    elif yaml is None:
+        add('registry', False, 'cannot read .clickthrough/flows.yaml without PyYAML', PYYAML_FIX)
+    else:
+        try:
+            data = yaml.safe_load(registry.read_text())
+            problem = None if isinstance(data, dict) and isinstance(data.get('flows'), list) else 'it must be an object with a flows list'
+        except (yaml.YAMLError, OSError, ValueError) as exc:
+            problem = ' '.join(str(exc).split())
+        add('registry', not problem, f'.clickthrough/flows.yaml does not parse: {problem}' if problem
+            else f'.clickthrough/flows.yaml parses ({len(data["flows"])} flow(s))',
+            'Correct the YAML at the place named, then: python3 .clickthrough/bin/ct-check.py --stage discover')
+    # Stages of the audit: reported, never a failure. A fresh install has not reached them.
+    add('inventory', (ct / 'inventory.json').is_file(), '.clickthrough/inventory.json ' +
+        ('exists' if (ct / 'inventory.json').is_file() else 'is not generated yet (discovery does it)'),
+        'python3 .clickthrough/bin/ct-inventory.py --json --out .clickthrough/inventory.json', required=False)
+    add('coverage', (ct / 'coverage.yaml').is_file(), '.clickthrough/coverage.yaml ' +
+        ('exists' if (ct / 'coverage.yaml').is_file() else 'is missing'),
+        'Reinstall to restore the template, then fill it in: ' + INSTALL_FIX, required=False)
+    # The browser quick check (ct.py check) is optional; the audit runs without it.
+    browser_fix = f'python3 -m pip install playwright=={BROWSER_PIN} && python3 -m playwright install chromium'
+    try:
+        from importlib import metadata
+        found = metadata.version('playwright')
+    except Exception:  # not installed, or its metadata is unreadable
+        found = None
+    add('playwright', found == BROWSER_PIN, f'Playwright {found}' + ('' if found == BROWSER_PIN else f'; the quick check is pinned to {BROWSER_PIN}')
+        if found else 'Playwright is not installed in this Python (only ct.py check --mode local needs it)', browser_fix, required=False)
+    cache = browser_cache()
+    builds = sorted(p.name for p in cache.glob('chromium*') if p.is_dir()) if cache.is_dir() else []
+    add('chromium', builds, 'downloaded browser builds: ' + ', '.join(builds) + ' (not launched, and not matched to the Playwright version)'
+        if builds else f'no Chromium build in {cache}', 'python3 -m playwright install chromium', required=False)
+    image = 'clickthrough-browser:' + BROWSER_PIN
+    image_fix = (f'From a Clickthrough clone: docker build -f sandbox/Dockerfile -t {image} . '
+                 '(or run ct.py check --mode local, for trusted code only)')
+    try:
+        inspected = subprocess.run(['docker', 'image', 'inspect', image], capture_output=True, timeout=20)
+        add('docker', inspected.returncode == 0, f'image {image} is built' if inspected.returncode == 0
+            else f'image {image} is not built, or Docker is not running', image_fix, required=False)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        add('docker', False, 'Docker did not answer in 20 seconds' if isinstance(exc, subprocess.TimeoutExpired)
+            else 'Docker is not installed or not on PATH', 'Start Docker, then: ' + image_fix, required=False)
+    config = root / 'clickthrough.json'
+    if not config.is_file():
+        add('clickthrough.json', False, 'no clickthrough.json (only the browser quick check needs one)',
+            'python3 .clickthrough/bin/ct.py init', required=False)
+    else:
+        try:
+            from ct_quick import read_config
+            read_config(config)
+            add('clickthrough.json', True, 'clickthrough.json is valid', required=False)
+        except Exception as exc:  # any reason it cannot be read is the finding
+            add('clickthrough.json', False, 'clickthrough.json is not usable: ' + ' '.join(str(exc).split()),
+                'Correct clickthrough.json (docs/quickstart.md lists the fields)', required=False)
+    failing = [c for c in checks if c['required'] and not c['ok']]
+    stage = next((c for c in checks if c['id'] in ('inventory', 'coverage') and not c['ok']), None)
+    if failing:
+        next_action = failing[0]['fix']
+    elif stage:
+        next_action = 'Setup is complete. Next stage, ' + stage['id'] + ': ' + stage['fix']
+    else:
+        next_action = 'Run status: python3 .clickthrough/bin/ct.py status'
+    report = {'python': version, 'pyyaml': yaml.__version__ if yaml else None,
+              'missing': [p for p in ('.clickthrough/flows.yaml', '.clickthrough/coverage.yaml') if not (root / p).is_file()],
+              'checks': checks, 'next_action': next_action}
+    return report, 1 if failing else 0
+
+
 def main():
-    if len(sys.argv) > 1 and sys.argv[1] in ('init', 'check', 'verify'):
+    if len(sys.argv) > 1 and sys.argv[1] in QUICK:
         from ct_quick import main as quick_main
         return quick_main(sys.argv[1:])
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, epilog=EPILOG, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--project', default='.')
     subs = parser.add_subparsers(dest='action', required=True)
-    subs.add_parser('doctor')
+    subs.add_parser('doctor', help='first-run check: Python, PyYAML, the install, .gitignore, the registry, browser prerequisites')
     for name in ('status', 'resume', 'recheck'):
         sub = subs.add_parser(name)
         sub.add_argument('--compare', help='previous summary JSON for status changes')
@@ -74,11 +219,15 @@ def main():
     args = parser.parse_args()
     root = Path(args.project).resolve()
     if args.action == 'doctor':
-        needed = ['.clickthrough/flows.yaml', '.clickthrough/coverage.yaml', '.clickthrough/inventory.json']
-        missing = [p for p in needed if not (root / p).is_file()]
-        print(json.dumps({'python': sys.version.split()[0], 'pyyaml': yaml.__version__,
-                          'missing': missing, 'next_action': 'Install, generate inventory and fill coverage' if missing else 'Run status'}, indent=2))
-        return 1 if missing else 0
+        report, code = doctor(root)
+        print(json.dumps(report, indent=2))
+        return code
+    if yaml is None:
+        print('Clickthrough: PyYAML is missing: ' + PYYAML_FIX, file=sys.stderr)
+        return 2
+    if CORE_ERROR:
+        print(f'Clickthrough: ct_core.py could not be loaded ({CORE_ERROR}); run ct.py doctor', file=sys.stderr)
+        return 2
     if args.action in ('status', 'resume', 'recheck'):
         summary = check(root)
         registry = read_registry(root)
@@ -307,5 +456,5 @@ if __name__ == '__main__':
     except KeyboardInterrupt:
         print('Clickthrough: interrupted; no result recorded', file=sys.stderr)
         sys.exit(130)
-    except (ValueError, OSError, KeyError, TypeError, yaml.YAMLError) as exc:
+    except (ValueError, OSError, KeyError, TypeError, *((yaml.YAMLError,) if yaml else ())) as exc:
         sys.exit('Clickthrough: ' + str(exc))

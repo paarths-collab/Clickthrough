@@ -36,6 +36,27 @@ python3 .clickthrough/bin/ct.py resume
 python3 .clickthrough/bin/ct.py recheck
 ```
 
+`doctor` is the first-run check. It needs only Python, so it still answers
+when PyYAML or the install is missing. It prints JSON with a `checks` list,
+each entry `{id, ok, required, detail, fix}`, where `fix` is the command or
+sentence that puts a failing check right:
+
+- Required, exit 1 when one fails: `python` (3.10 or newer), `pyyaml`,
+  `install` (the tools, the guide and the rules block in `CLAUDE.md` or
+  `AGENTS.md`), `gitignore` (the private run folders are ignored) and
+  `registry` (`flows.yaml` parses).
+- Audit stages, reported but never a failure: `inventory` and `coverage`. A
+  fresh install has no inventory yet; `next_action` then names the command
+  that generates it.
+- Browser quick check, optional: `playwright` (the pinned version), `chromium`
+  (a downloaded build exists; it is not launched), `docker` (the sandbox image
+  is built) and `clickthrough.json` (valid, when present).
+
+`next_action` is the `fix` of the first failing required check, otherwise the
+next stage. Every other `ct.py` command exits 2 with the install command when
+PyYAML is missing. `ct.py --help` also lists the quick-check commands `init`,
+`check` and `verify`.
+
 Keep the printed run ID: `CURRENT` is only a convenience for interactive use.
 All seven modes are accepted: review, auto, discover, continue, update, fix,
 recheck. Starting a run never executes tests or changes the product.
