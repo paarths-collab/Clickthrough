@@ -64,7 +64,8 @@ requires a positive sign of refusal:
 
 At least one of `status`, `redirect_to` or `selector` + `value` is required.
 Use `absent_text` whenever the item has distinctive content: a 404 page that still
-embeds the data fails. A `GET` with no response fails as **not checked**.
+embeds the data fails. A `GET` with no response ends the flow as **not checked**
+(status `not_checked`, exit code 2): no denial was observed, and no defect either.
 The expected status of the denied page, and the browser's own "Failed to load
 resource" console message for it, are marked `expected_by` in `events.json`;
 other errors still fail the flow.

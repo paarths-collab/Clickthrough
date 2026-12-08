@@ -749,6 +749,48 @@ def run_fake(flow, app):
     return report['flows'][0], out, browser, tmp
 
 
+class NoClockBrowser(FakeBrowser):
+    """Contexts without a clock API, as in a Playwright release before 1.45."""
+    def new_context(self, **options):
+        context = FakeContext(self.app, options, len(self.contexts))
+        del context.clock
+        self.contexts.append(context)
+        return context
+
+
+def run_main_with_fakes(test, flows, browser_cls=FakeBrowser, app=None, args=(), env=None):
+    """Run quick.main('check') in a temporary project with run_browser replaced by fakes. Returns (summary, exit, root)."""
+    import os
+    tmp = tempfile.TemporaryDirectory()
+    test.addCleanup(tmp.cleanup)
+    root = Path(tmp.name).resolve()
+    config = root / 'clickthrough.json'
+    config.write_text(json.dumps({'version': 1, 'base_url': 'http://127.0.0.1:4319', 'start': ['python3', 'app.py'], 'flows': flows}))
+    app = app or FakeApp()
+
+    def fake_run_browser(config_data, project, out, report):
+        for flow in config_data['flows']:
+            quick.run_flow(browser_cls(app), fake_expect, flow, app.origin, out, report, None)
+    original, cwd, saved_env = quick.run_browser, Path.cwd(), dict(os.environ)
+    quick.run_browser = fake_run_browser
+    try:
+        os.chdir(root)
+        os.environ.update(env or {})
+        out = list(args)
+        if '--output' not in out and not (env or {}).get('CT_EVIDENCE_DIR'):
+            out += ['--output', str(root / 'out')]
+        code = quick.main(['check', '--mode', 'local', '--config', str(config), *out])
+    finally:
+        os.chdir(cwd)
+        os.environ.clear()
+        os.environ.update(saved_env)
+        quick.run_browser = original
+    summary_dir = Path(out[out.index('--output') + 1]) if '--output' in out else Path(env['CT_EVIDENCE_DIR']) / 'browser'
+    report = json.loads((summary_dir / 'summary.json').read_text())
+    report['_out'] = str(summary_dir)
+    return report, code, root
+
+
 class MultiUserRunTests(unittest.TestCase):
     ISOLATION = multi_flow([
         {'actor': 'alice', 'action': 'goto', 'path': '/notes/1'},
@@ -904,9 +946,51 @@ class MultiUserRunTests(unittest.TestCase):
                                                        {'action': 'count', 'selector': 'li', 'value': 1}]}
         quick.run_flow(OldBrowser(app), fake_expect, flow, app.origin, Path(tmp.name), report, None)
         result = report['flows'][0]
-        self.assertEqual(result['status'], 'fail')
+        # A step that could not run is not a defect the check found.
+        self.assertEqual(result['status'], 'not_checked')
         self.assertIn('not checked', result['error'])
-        self.assertEqual(result['step_log'][0]['status'], 'failed')
+        self.assertEqual(result['step_log'][0]['status'], 'not checked')
+        self.assertEqual(result['step_log'][1]['status'], 'not run')
+
+    def test_not_checked_run_exits_2_and_real_failure_exits_1(self):
+        not_checked = {'id': 'F001', 'title': 'no clock', 'steps': [
+            {'action': 'clock_install'}, {'action': 'goto', 'path': '/'}, {'action': 'count', 'selector': 'li', 'value': 1}]}
+        failing = {'id': 'F002', 'title': 'wrong text', 'steps': [
+            {'action': 'goto', 'path': '/'}, {'action': 'text', 'selector': 'h1', 'value': 'nope'}]}
+        for flows, status, code in (([not_checked, failing], 'fail', 1), ([not_checked], 'not_checked', 2)):
+            with self.subTest(status=status):
+                report, returned, _ = run_main_with_fakes(self, flows, NoClockBrowser)
+                self.assertEqual(report['status'], status)
+                self.assertEqual(returned, code)
+                self.assertEqual([f['status'] for f in report['flows']][:1], ['not_checked'])
+                with self.assertRaises(ValueError):    # verify still accepts only a pass
+                    quick.verify(Path(report['_out']))
+
+    def test_not_checked_after_an_unexpected_browser_error_is_still_a_failure(self):
+        app = FakeApp({'/': (500, '/', {'h1': 'Server error'})})
+        flow = {'id': 'F001', 'title': 't', 'steps': [{'action': 'goto', 'path': '/'}, {'action': 'denied', 'path': '/x', 'status': 403}]}
+        original = FakePage.goto
+        self.addCleanup(setattr, FakePage, 'goto', original)
+        FakePage.goto = lambda page, url: original(page, url) if urlparse(url).path == '/' else None   # no response
+        result, _, _, tmp = run_fake(flow, app)
+        self.addCleanup(tmp.cleanup)
+        self.assertIn('not checked', result['error'])
+        self.assertEqual(result['status'], 'fail')   # the 500 at step 1 is an observed failure
+
+    def test_report_html_says_not_checked(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            flow = {'id': 'F001', 'title': 't', 'status': 'not_checked', 'error': 'Step 1: clock_install: not checked: no clock API',
+                    'steps': [], 'step_log': [{'step': 1, 'actor': 'user', 'action': 'clock_install', 'description': 'Install',
+                                               'status': 'not checked'}]}
+            report = {'status': 'not_checked', 'mode': 'local', 'flows': [flow]}
+            report['changes'] = quick.compare(report, {'flows': [{'id': 'F001', 'status': 'pass'}]})
+            self.assertEqual(report['changes'][0], {'id': 'F001', 'before': 'pass', 'after': 'not_checked'})
+            quick.save_report(Path(tmp), report)
+            page = (Path(tmp) / 'report.html').read_text()
+            self.assertIn('<h1>Clickthrough · not checked</h1>', page)
+            self.assertIn('F001 · t — not checked</h2>', page)
+            self.assertIn('Install · not checked', page)
+            self.assertNotIn('— fail', page)
 
     def test_verify_requires_trace_and_video_for_every_actor(self):
         with tempfile.TemporaryDirectory() as tmp:

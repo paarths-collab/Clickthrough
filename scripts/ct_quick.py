@@ -49,6 +49,10 @@ AXE_SHA256 = '880970c081707360e64f34cea25ff91892f5bc95675b0776925b9709dd8a68bb'
 AXE_NOTE = 'Automated checks cover only part of accessibility. A clean result does not mean the page is accessible.'
 
 
+class NotChecked(AssertionError):
+    """A step could not run, so nothing about the product was observed. Never a pass, and never a found defect."""
+
+
 def local_path(value):
     return isinstance(value, str) and value.startswith('/') and not value.startswith('//') and '\\' not in value \
         and len(value) <= 500 and not any(c.isspace() for c in value)
@@ -451,7 +455,7 @@ def judge_denial(step, status, path, content):
     a redirect alone is what many apps answer after a write they ACCEPTED."""
     method = step.get('method', 'GET')
     if status is None:
-        raise AssertionError(f'denied: not checked: no response was received for {method} {step["path"]}')
+        raise NotChecked(f'denied: not checked: no response was received for {method} {step["path"]}')
     if 'status' in step:
         codes = step['status'] if isinstance(step['status'], list) else [step['status']]
         if status not in codes or status < 400:
@@ -519,13 +523,14 @@ def expect_status_events(events, step, status, limit=1, later=False, label=None)
     return counts['http']
 
 
-def step_log(flow, done, failed_at=None, flags=(), warnings=None):
-    """One entry per configured step, labelled with the actor(s) who performed it. warnings: {step number: text}."""
+def step_log(flow, done, failed_at=None, flags=(), warnings=None, failed_as='failed'):
+    """One entry per configured step, labelled with the actor(s) who performed it. warnings: {step number: text}.
+    failed_as: the status of the step at failed_at, 'failed' or 'not checked' (the step could not run)."""
     flagged = {f['step']: f['flag'] for f in flags}
     warnings = warnings or {}
     log = []
     for number, step in enumerate(flow['steps'], 1):
-        status = 'done' if number <= done else ('failed' if number == failed_at else 'not run')
+        status = 'done' if number <= done else (failed_as if number == failed_at else 'not run')
         entry = {'step': number, 'actor': ', '.join(step_actors(flow, step)), 'action': step['action'],
                  'description': describe_step(step), 'status': status}
         if number in flagged:
@@ -574,7 +579,7 @@ def axe_script(source):
 def run_axe(page, source, folder, index, impact, results):
     raw = page.evaluate(axe_script(source), AXE_VERSION)
     if raw.get('error') or raw.get('version') != AXE_VERSION:
-        raise AssertionError('accessibility: not checked: ' + str(raw.get('error') or 'axe-core reported a different version'))
+        raise NotChecked('accessibility: not checked: ' + str(raw.get('error') or 'axe-core reported a different version'))
     artifact = axe_artifact(raw, impact, page.url)
     failing = failing_violations(artifact['violations'], impact)
     name = f'step-{index}-axe.json'
@@ -644,6 +649,16 @@ def describe_step(step):
             'usable': f'Confirm {selector} is visible and unobstructed'}.get(action, str(step))
 
 
+def status_label(status):
+    return 'not checked' if status == 'not_checked' else status
+
+
+def run_status(flows):
+    """fail if any flow failed, else not_checked if any flow could not be checked, else pass."""
+    statuses = {f['status'] for f in flows}
+    return 'fail' if 'fail' in statuses else ('not_checked' if 'not_checked' in statuses else 'pass')
+
+
 def save_report(out, report):
     (out / 'summary.json').write_text(json.dumps(report, indent=2))
     esc = lambda x: html.escape(str(x))
@@ -670,10 +685,10 @@ def save_report(out, report):
         axe = f'<p>Accessibility checks. {esc(AXE_NOTE)}</p><ul>{axe}</ul>' if axe else ''
         warnings = ''.join(f'<li>{esc(w)}</li>' for w in flow.get('warnings', []))
         warnings = f'<p><strong>Warnings</strong></p><ul>{warnings}</ul>' if warnings else ''
-        cards.append(f'<article><h2>{esc(flow["id"])} · {esc(flow["title"])} — {esc(flow["status"])}</h2><p>{esc(flow.get("error", "All configured assertions passed."))}</p>{warnings}{actors}{clock}<ol>{steps}</ol>{together}{faults}{axe}<p>{evidence}</p>{visual}</article>')
+        cards.append(f'<article><h2>{esc(flow["id"])} · {esc(flow["title"])} — {esc(status_label(flow["status"]))}</h2><p>{esc(flow.get("error", "All configured assertions passed."))}</p>{warnings}{actors}{clock}<ol>{steps}</ol>{together}{faults}{axe}<p>{evidence}</p>{visual}</article>')
     changes = ''.join(f'<li>{esc(c["id"])}: {esc(c["before"])} → {esc(c["after"])}</li>' for c in report.get('changes', []))
     (out / 'report.html').write_text('''<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Clickthrough evidence</title><style>body{font:16px system-ui;max-width:960px;margin:40px auto;padding:0 20px;color:#172535;background:#f4f6fa}article{background:white;border:1px solid #ccd5e0;border-radius:12px;padding:20px;margin:20px 0}h1{font-size:36px}a{color:#145cc2}li{margin:8px 0}code{overflow-wrap:anywhere}</style>'''
-        + f'<h1>Clickthrough · {esc(report["status"])}</h1><p>Configured browser checks only. This is not a whole-product readiness verdict.</p><p>Mode: {esc(report["mode"])}</p><p>{esc(report.get("error", ""))}</p><p>Private evidence: traces and recordings may contain sensitive data. Review before sharing.</p><p>{len(report["flows"])} journeys checked · {sum(f["status"] == "pass" for f in report["flows"])} passed</p><h2>Changes since previous run</h2><ul>{changes or "<li>No previous run supplied.</li>"}</ul>' + ''.join(cards) + '</html>')
+        + f'<h1>Clickthrough · {esc(status_label(report["status"]))}</h1><p>Configured browser checks only. This is not a whole-product readiness verdict.</p><p>Mode: {esc(report["mode"])}</p><p>{esc(report.get("error", ""))}</p><p>Private evidence: traces and recordings may contain sensitive data. Review before sharing.</p><p>{len(report["flows"])} journeys checked · {sum(f["status"] == "pass" for f in report["flows"])} passed</p><h2>Changes since previous run</h2><ul>{changes or "<li>No previous run supplied.</li>"}</ul>' + ''.join(cards) + '</html>')
 
 
 def open_actor(browser, flow, folder, name, faults, clocks, origin):
@@ -731,7 +746,7 @@ def run_step(step, index, flow, actors, origin, expect, faults, clocks, folder, 
             locator.click(trial=True)   # every control must be actionable before anything is released
             handle = locator.element_handle()
             if handle is None:
-                raise AssertionError(f'together: not checked: {sub["selector"]} for {sub["actor"]} could not be prepared')
+                raise NotChecked(f'together: not checked: {sub["selector"]} for {sub["actor"]} could not be prepared')
             prepared.append((sub['actor'], sub['selector'], lambda h=handle: h.evaluate('el => el.click()')))
         record = dict(release_together(prepared), step=index)
         result.setdefault('together', []).append(record)
@@ -767,7 +782,7 @@ def run_step(step, index, flow, actors, origin, expect, faults, clocks, folder, 
     elif action == 'clock_install':
         clock = getattr(context, 'clock', None)
         if clock is None:
-            raise AssertionError('clock_install: not checked: this Playwright has no clock API (added in 1.45)')
+            raise NotChecked('clock_install: not checked: this Playwright has no clock API (added in 1.45)')
         if 'time' in step:
             clock.install(time=parse_time(step['time']))
         else:
@@ -837,6 +852,12 @@ def run_flow(browser, expect, flow, origin, out, report, axe_source):
             raise AssertionError('An injected fault never triggered, so its scenario was not exercised: ' + describe_step(unused[0]) + f' (declared at step {unused[0]["start"]})')
     except Exception as exc:
         result['status'] = 'fail'
+        if isinstance(exc, NotChecked):
+            # Errors seen before the step that could not run are still real findings.
+            for step_number, status, limit, later, label in expected:
+                expect_status_events(faults.events, step_number, status, limit, later, label)
+            if not faults.resolve()[0]:
+                result['status'] = 'not_checked'
         failed_at = index if index > done else None
         who = f' [{", ".join(step_actors(flow, flow["steps"][index - 1]))}]' if multi and failed_at else ''
         result['error'] = f'Step {index}{who}: {exc}'
@@ -860,7 +881,8 @@ def run_flow(browser, expect, flow, origin, out, report, axe_source):
             result['warnings'] = warnings
         if any(s['action'] in ('clock_install', 'clock_advance') for s in flow['steps']):
             result['clock'] = clocks.summary()
-        result['step_log'] = step_log(flow, done, failed_at, clocks.flags, unchecked)
+        result['step_log'] = step_log(flow, done, failed_at, clocks.flags, unchecked,
+                                      'not checked' if result['status'] == 'not_checked' else 'failed')
         (folder / 'events.json').write_text(json.dumps(faults.events, indent=2))
         (folder / 'steps.json').write_text(json.dumps(result['step_log'], indent=2))
         result['artifacts'] = {str(p.relative_to(out)): hashlib.sha256(p.read_bytes()).hexdigest() for p in folder.iterdir() if p.is_file()}
@@ -1016,7 +1038,7 @@ def main(argv=None):
         print('LOCAL MODE: executes trusted project code on this host; no OS network isolation.', flush=True)
         try:
             run_browser(config, root, out, report)
-            report['status'] = 'pass' if all(f['status'] == 'pass' for f in report['flows']) else 'fail'
+            report['status'] = run_status(report['flows'])
         except Exception as exc:
             report.update(status='error', error=str(exc))
     report['duration_seconds'] = round(time.monotonic() - started, 2)
@@ -1031,6 +1053,7 @@ def main(argv=None):
     if report['status'] == 'pass':
         verify(out)
     print(str(out / 'report.html'))
+    # 1 is an observed failure; a run with a step that could not run (not_checked) or an error is 2.
     return 0 if report['status'] == 'pass' else (1 if report['status'] == 'fail' else 2)
 
 
