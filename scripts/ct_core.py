@@ -19,13 +19,13 @@ OWN = {'.clickthrough-backups', '.ct-install.lock', '.git', '.clickthrough', '.u
 # or un-ignored file under one of these names is product code.
 GENERATED = {'node_modules', '__pycache__', '.venv', 'venv', 'dist', 'build', '.next', 'coverage'}
 IGNORED = OWN | GENERATED
-ARTIFACT_TYPES = {'.png', '.jpg', '.jpeg', '.webm', '.mp4', '.mov', '.zip',
+ARTIFACT_TYPES = {'.png', '.jpg', '.jpeg', '.gif', '.webm', '.mp4', '.mov', '.zip',
                   '.txt', '.log', '.json', '.jsonl', '.har', '.cast'}
 # Captures that can stand for "the agent looked at the product": images and videos
 # whose leading bytes match their type. Text formats (.txt, .json, and also .har and
 # .cast, which are JSON) and archives (.zip) do not count: an agent can write or
 # pack those without looking. They are still accepted as supporting artifacts.
-CAPTURE_TYPES = {'.png', '.jpg', '.jpeg', '.webm', '.mp4', '.mov'}
+CAPTURE_TYPES = {'.png', '.jpg', '.jpeg', '.gif', '.webm', '.mp4', '.mov'}
 _MP4_BOXES = (b'ftyp', b'moov', b'mdat', b'wide', b'free', b'skip', b'pnot')
 # Every receipt says where its observations came from. Receipts without the
 # label were written by `ct.py run` and are read as executed.
@@ -181,6 +181,7 @@ def capture_problem(root, run_id, relative):
         return f'{relative}: {exc}'
     ok = {'.png': head.startswith(b'\x89PNG\r\n\x1a\n'),
           '.jpg': head.startswith(b'\xff\xd8\xff'), '.jpeg': head.startswith(b'\xff\xd8\xff'),
+          '.gif': head[:6] in (b'GIF87a', b'GIF89a'),
           '.webm': head.startswith(b'\x1a\x45\xdf\xa3'),
           '.mp4': head[4:8] in _MP4_BOXES, '.mov': head[4:8] in _MP4_BOXES}[suffix]
     return None if ok else f'{relative}: content is not a {suffix[1:]} file'

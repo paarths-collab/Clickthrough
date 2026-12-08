@@ -215,6 +215,63 @@ class RecordTest(unittest.TestCase):
                 self.assertIn(reason, out.stderr)
                 self.assertEqual(self.flow(root)['status'], 'untested')
 
+    def gif(self, root, run_id, header=b'GIF89a', name='checkout.gif'):
+        path = f'.clickthrough/runs/{run_id}/walk/{name}'
+        (root / path).write_bytes(header + b'\x01\x00\x01\x00\x00\x00\x00;')
+        return path
+
+    def test_a_gif_recording_is_a_capture(self):
+        for header in (b'GIF89a', b'GIF87a'):
+            with self.subTest(header=header), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                run_id = self.project(root)
+                args = self.walk(root, run_id, capture=None)
+                out = self.record(root, run_id, *args, '--artifact', self.gif(root, run_id, header))
+                self.assertEqual(out.returncode, 0, out.stderr)
+                receipt = json.loads(self.receipt_path(root).read_text())
+                self.assertEqual(receipt['status'], 'pass')
+                self.assertEqual(receipt['evidence_source'], 'agent_reported')
+                self.assertTrue(any(a['path'].endswith('.gif') for a in receipt['artifacts']))
+                code, result = self.gate(root, '--accept-agent-reported')
+                self.assertEqual(code, 0, result)
+                self.assertEqual(result['evidence_sources']['agent_reported'], ['F1'])
+
+    def test_a_gif_can_support_a_screenshot(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            run_id = self.project(root)
+            args = self.walk(root, run_id)
+            out = self.record(root, run_id, *args, '--artifact', self.gif(root, run_id))
+            self.assertEqual(out.returncode, 0, out.stderr)
+
+    def test_a_text_file_named_gif_is_not_a_capture(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            run_id = self.project(root)
+            args = self.walk(root, run_id, capture=None)
+            fake = f'.clickthrough/runs/{run_id}/walk/fake.gif'
+            (root / fake).write_text('I saw the checkout page')
+            out = self.record(root, run_id, *args, '--artifact', fake)
+            self.assertNotEqual(out.returncode, 0, out.stdout)
+            self.assertIn('content is not a gif file', out.stderr)
+            self.assertEqual(self.flow(root)['status'], 'untested')
+
+    def test_gate_rejects_a_gif_replaced_by_text(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            run_id = self.project(root)
+            args = self.walk(root, run_id, capture=None)
+            self.assertEqual(self.record(root, run_id, *args, '--artifact', self.gif(root, run_id)).returncode, 0)
+            path = self.receipt_path(root)
+            receipt = json.loads(path.read_text())
+            capture = next(a for a in receipt['artifacts'] if a['path'].endswith('.gif'))
+            (root / capture['path']).write_text('not really a recording')
+            capture['sha256'] = digest(root / capture['path'])
+            path.write_text(json.dumps(receipt))
+            code, result = self.gate(root, '--accept-agent-reported')
+            self.assertEqual(code, 1)
+            self.assertTrue(any('needs a captured image' in e for e in result['errors']), result)
+
     def test_gate_rejects_a_capture_replaced_by_text(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

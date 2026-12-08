@@ -40,7 +40,9 @@ not executed.
 2. Walk the flow with your own tools, following the flow's steps as written.
    Save captures that show the product under the run folder, for example
    `.clickthrough/runs/RUN_ID/walk/`. Keep them out of the product tree, or
-   the product fingerprint changes and the run goes stale.
+   the product fingerprint changes and the run goes stale. Whether your tools
+   can produce a file at all is covered in
+   [Getting a capture file](#getting-a-capture-file).
 3. Write the observations file next to them.
 4. Record it:
 
@@ -87,7 +89,7 @@ passes only if every assertion passed.
 ## Captures
 
 A recorded pass needs at least one `--artifact` that shows the product: an image
-(`.png`, `.jpg`, `.jpeg`) or a video (`.webm`, `.mp4`, `.mov`), saved under
+(`.png`, `.jpg`, `.jpeg`, `.gif`) or a video (`.webm`, `.mp4`, `.mov`), saved under
 `.clickthrough/runs/RUN_ID/` for the run being recorded. The file's first bytes
 must match its extension, so a renamed note does not count. Text and JSON notes
 do not count, because an agent can write them without looking. For the same
@@ -108,6 +110,43 @@ The runner copies the observations into the run's evidence folder and writes a
 version-1 receipt bound to the product fingerprint, the flow's digest, the run,
 the environment and the hash of every artifact. A flow recorded this way needs
 no `test_file`. A flow whose receipt says `executed` still does.
+
+## Getting a capture file
+
+`--artifact` takes a project-relative path to a file inside
+`.clickthrough/runs/RUN_ID/`. A tool that only shows you an image gives the
+runner nothing to hash, so check what your tool actually writes before you walk
+a flow you intend to record as a pass. Never create a placeholder image: the
+runner checks the file's leading bytes, not what it shows, so a fake passes the
+check and is still a forged observation.
+
+What follows is the one place this page makes claims about specific tools. It is
+accurate "at the time of writing" and may be out of date; confirm with your own
+tool's output.
+
+| Tool | Produces a file? | What to do |
+|---|---|---|
+| Claude in Chrome, screenshot | Yes, when asked to save it | Ask for the screenshot to be saved to disk (the documented prompt is "Take a screenshot of the checkout page and save it to disk"); Claude reports the file path. Copy that file into `.clickthrough/runs/RUN_ID/walk/` and pass the copy. |
+| Claude in Chrome, GIF recording | Yes | Ask for a GIF recording; Claude saves it as a GIF file. Move the file from where it was saved into `.clickthrough/runs/RUN_ID/walk/` and pass it as `--artifact`. A GIF counts as a capture if it really starts with `GIF87a` or `GIF89a`. It records everything visible in the browser, so review it for account details before sharing. |
+| Playwright MCP screenshot to a file | Unverified | Not covered by Claude Code's documentation. If your Playwright MCP server can write a screenshot to a path, write it under the run folder; otherwise treat it as returning no file. |
+| Desktop app built-in browser pane, computer use | Not documented | The documentation describes these as screenshots the model sees; it does not say a file is written. If you find no file on disk, treat it as returning none. |
+
+Sources: [Claude in Chrome](https://code.claude.com/docs/en/chrome) ("Record a
+demo GIF", "Save screenshots to disk"; the page does not say where either file
+is saved, so use the path Claude reports or look in your browser's download
+folder), [computer use](https://code.claude.com/docs/en/computer-use) and the
+[desktop app](https://code.claude.com/docs/en/desktop) (neither mentions
+files). The `save_to_disk` option on the Chrome screenshot action is named in
+the tool's own schema, not in these pages; treat it as unverified.
+
+When your tool returns no file, you cannot record a pass. Do this instead:
+
+- If the walk failed, record it as a failure. A failure is accepted without a
+  capture.
+- If the walk passed, do not call `record`, and do not write a placeholder. Leave
+  the flow `unverified` and say why in your report ("walked with a tool that
+  produces no capture file; observed, not recorded"). Rerun it with a tool that
+  produces a file, or write a test.
 
 ## The gate
 
