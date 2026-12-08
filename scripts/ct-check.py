@@ -53,6 +53,8 @@ CLASSES = {"FLOW_BROKEN", "SOFTWARE_BUG", "INTEGRATION", "MISSING_FEATURE",
            "ENV_BLOCKED", "TEST_DEFECT", "TOOL_GAP"}
 # Surfaces a user reaches by clicking, so they need a stated way in.
 NEEDS_REACH = {"page", "form", "action"}
+# Where ct.py run and record accept a flow being run. Only `local` is this checkout.
+RUN_TARGETS = ("local", "staging", "production")
 # Human approvals pinned by ct-approve.py (docs/approved-rules.md). Protect it with ct-guard.py.
 APPROVALS = ".clickthrough/approvals.yaml"
 
@@ -339,6 +341,9 @@ def main():
     parser.add_argument("--require-ready", action="store_true", help="exit 2 unless the release verdict is READY")
     parser.add_argument("--accept-agent-reported", action="store_true",
                         help="let passes an agent recorded with its own tools (ct.py record) count toward READY")
+    parser.add_argument("--accept-deployed-target", action="store_true",
+                        help="let passes that ran against staging or production count toward READY; the gate does not "
+                             "check which build answered there")
     parser.add_argument("--require-review", action="store_true",
                         help="READY also needs a recorded evidence review (ct-review.py) of this product and flows.yaml")
     args = parser.parse_args()
@@ -567,6 +572,8 @@ def main():
     overridden = {}  # flow id -> executed failing receipts on this product behind its agent-reported pass
     not_checked = {}  # flow id -> what its unchecked steps recorded: status fail, but nothing was observed to fail
     clock_only = {}  # case or coverage check id -> the flow that observed it with the browser clock only
+    targets = {}  # flow id -> environment.target of its receipt, for flows with a result
+    stated_revisions = {}  # flow id -> environment.deployed_revision, as the caller of ct.py stated it; never verified
     if stage >= 3:
         current = identity(root)
         for f in flows:
@@ -578,6 +585,22 @@ def main():
                 not_checked[fid] = not_checked_reasons(receipt)
                 warn(f"{fid}: not checked, not failed: {'; '.join(not_checked[fid][:3])}. Nothing about the product "
                      "was observed; rerun it once the step can run")
+            environment = receipt.get("environment") if receipt else None
+            if isinstance(environment, dict) and isinstance(environment.get("target"), str) and environment["target"]:
+                # The receipt is bound to the fingerprint of this checkout, but only a local run is known to
+                # have exercised it: a deployed target answers with whatever build is deployed there.
+                ran_on = targets[fid] = environment["target"]
+                if environment.get("deployed_revision"):
+                    stated_revisions[fid] = str(environment["deployed_revision"])
+                if f.get("target") in RUN_TARGETS and f["target"] != ran_on:
+                    err(f"{fid}: ran against {ran_on}, but the flow declares target: {f['target']}")
+                if (f.get("last_run") or {}).get("target") not in (None, ran_on):
+                    err(f"{fid}: result target does not match registry")
+                if status == "pass" and ran_on != "local":
+                    warn(f"{fid}: pass ran against {ran_on}, not this checkout"
+                         + (f" (deployed revision {stated_revisions[fid]!r} as stated by whoever ran it; not verified)"
+                            if fid in stated_revisions else "")
+                         + ": the gate does not check which build answered there")
             if status == "pass" and receipt:
                 flagged = [a for a in receipt.get("assertions") or [] if isinstance(a, dict)
                            and a.get("passed") is True and a.get("flag") == BROWSER_CLOCK_ONLY]
@@ -1123,6 +1146,7 @@ def main():
             verdict = "CANNOT TELL (P0 flows not verified)"
         ready = verdict == "READY"
         reported = [f["id"] for f in flows if f.get("status") == "pass" and sources.get(f["id"]) == AGENT_REPORTED]
+        qualifiers = []  # what a READY rests on that the gate did not check itself
         if ready and overridden:
             ready = False
             listing = sorted(str(k) for k in overridden)
@@ -1131,13 +1155,29 @@ def main():
         elif ready and reported:
             passes = sum(1 for f in flows if f.get("status") == "pass")
             if args.accept_agent_reported:
-                verdict = (f"READY ({len(reported)} of {passes} passes agent-reported, not executed by a test; "
-                           "accepted with --accept-agent-reported)")
+                qualifiers.append(f"{len(reported)} of {passes} passes agent-reported, not executed by a test; "
+                                  "accepted with --accept-agent-reported")
             else:
                 ready = False
                 verdict = (f"CANNOT TELL ({len(reported)} of {passes} passes are agent-reported, not executed by a test: "
                            + ", ".join(reported[:10]) + (" ..." if len(reported) > 10 else "")
                            + "; rerun them as tests, or accept them with --accept-agent-reported)")
+        # A pass against staging or production says what the deployed build did. Nothing ties that build to
+        # this checkout, so such a pass counts only when a person accepts that, and READY then says so.
+        deployed = [f["id"] for f in flows if f.get("status") == "pass" and targets.get(f["id"], "local") != "local"]
+        if ready and deployed:
+            passes = sum(1 for f in flows if f.get("status") == "pass")
+            if args.accept_deployed_target:
+                qualifiers.append(f"{len(deployed)} of {passes} passes ran against a deployed target whose build was not "
+                                  "checked against this checkout; accepted with --accept-deployed-target")
+            else:
+                ready = False
+                verdict = (f"CANNOT TELL ({len(deployed)} of {passes} passes ran against a deployed target whose build "
+                           "was not checked against this checkout: "
+                           + ", ".join(f"{fid} ({targets[fid]})" for fid in deployed[:10]) + (" ..." if len(deployed) > 10 else "")
+                           + "; rerun them with --target local, or accept them with --accept-deployed-target)")
+        if ready and qualifiers:
+            verdict = "READY (" + "; ".join(qualifiers) + ")"
         print(f"Verdict from the registry: {verdict}")
         # Said next to the verdict, so nobody reads READY as independently reviewed.
         print(f"Independent review: {reviews['notice']}")
@@ -1153,6 +1193,8 @@ def main():
                        "evidence_source": sources.get(f["id"]),
                        **({"outcome": "not_checked"} if f["id"] in not_checked else {})} for f in flows],
             "not_checked": not_checked,
+            "evidence_targets": {t: [fid for fid, ran_on in targets.items() if ran_on == t] for t in sorted(set(targets.values()))},
+            "deployed_revisions_stated_by_caller": stated_revisions,
             "browser_clock_only": clock_only,
             "probes_not_verified": unprobed,
             "agent_reported_over_executed_failure": overridden,

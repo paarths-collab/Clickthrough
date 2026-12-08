@@ -172,6 +172,17 @@ One policy applies to reports and CI:
   a P0 one gives `CANNOT TELL (P0 flows not checked: ...)` and any other
   counts as not tested. One observed failure in the same receipt keeps the
   flow a failure. `--json` lists them in `not_checked`.
+- A receipt is bound to the fingerprint of the local checkout, but a pass
+  recorded with `--target staging` or `production` says what the deployed
+  build did, and nothing ties that build to this checkout. Such a pass does
+  not count toward READY: `CANNOT TELL (N of M passes ran against a deployed
+  target whose build was not checked against this checkout: ...)`. With
+  `--accept-deployed-target` it counts and READY carries that sentence. A
+  receipt whose target differs from the flow's declared `target`, or from
+  `last_run.target`, is invalid data. `--json` reports `evidence_targets`,
+  and `deployed_revisions_stated_by_caller` for receipts that carry
+  `environment.deployed_revision`: the gate repeats that value and never
+  verifies it.
 - A passing flow that declares `probes` counts toward READY only when its
   receipt was executed by `ct.py run` and records a `pass` for every declared
   probe. Skipped, missing, failed or erroring probes, or an agent-reported pass

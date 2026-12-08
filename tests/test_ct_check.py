@@ -1032,3 +1032,82 @@ class QualifiedObservationTest(unittest.TestCase):
         code, out = self.run_check(BASE, mutate=mutate)
         self.assertEqual(code, 1, out)
         self.assertIn("case S1-C1 has no passing observation", out)
+
+
+class DeployedTargetTest(unittest.TestCase):
+    """A pass against staging or production is not evidence about this checkout unless a person accepts it."""
+    run_check, verdict = CheckTest.run_check, CheckTest.verdict
+
+    @staticmethod
+    def ran_on(target, revision=None):
+        def mutate(root):
+            def change(r):
+                r["environment"] = {"target": target, **({"deployed_revision": revision} if revision else {})}
+            edit_receipt(root, "F1", change)
+        return mutate
+
+    def test_a_p0_pass_against_staging_does_not_reach_ready(self):
+        code, out = self.run_check(BASE, mutate=self.ran_on("staging"), extra_args=("--require-ready",))
+        self.assertEqual(code, 2, out)
+        verdict = self.verdict(out)
+        self.assertTrue(verdict.startswith("CANNOT TELL (1 of 1 passes ran against a deployed target"), verdict)
+        self.assertIn("F1 (staging)", verdict)
+        self.assertIn("--accept-deployed-target", verdict)
+
+    def test_accepting_a_deployed_target_is_said_in_the_ready_verdict(self):
+        code, out = self.run_check(BASE, mutate=self.ran_on("production"),
+                                   extra_args=("--require-ready", "--accept-deployed-target"))
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.verdict(out), "READY (1 of 1 passes ran against a deployed target whose build was not "
+                                            "checked against this checkout; accepted with --accept-deployed-target)")
+        self.assertIn("WARN  F1: pass ran against production, not this checkout", out)
+
+    def test_local_passes_are_unaffected_and_targets_are_reported(self):
+        code, out = self.run_check(BASE, extra_args=("--json", "--require-ready"))
+        data = json.loads(out)
+        self.assertEqual((code, data["verdict"]), (0, "READY"))
+        self.assertEqual(data["evidence_targets"], {"local": ["F1"]})
+        self.assertEqual(data["deployed_revisions_stated_by_caller"], {})
+
+    def test_a_receipt_from_another_target_than_the_flow_declares_is_an_error(self):
+        reg = copy.deepcopy(BASE)
+        reg["flows"][0]["target"] = "local"
+        code, out = self.run_check(reg, mutate=self.ran_on("staging"), extra_args=("--accept-deployed-target",))
+        self.assertEqual(code, 1, out)
+        self.assertIn("ERROR F1: ran against staging, but the flow declares target: local", out)
+        code, out = self.run_check(reg)
+        self.assertEqual((code, self.verdict(out)), (0, "READY"), out)
+
+    def test_a_receipt_from_another_target_than_the_registry_records_is_an_error(self):
+        reg = copy.deepcopy(BASE)
+        reg["flows"][0]["last_run"]["target"] = "local"
+        code, out = self.run_check(reg, mutate=self.ran_on("staging"), extra_args=("--accept-deployed-target",))
+        self.assertEqual(code, 1, out)
+        self.assertIn("ERROR F1: result target does not match registry", out)
+
+    def test_a_stated_deployed_revision_is_reported_as_stated_not_verified(self):
+        args = ("--json", "--accept-deployed-target")
+        code, out = self.run_check(BASE, mutate=self.ran_on("staging", "abc123"), extra_args=args)
+        data = json.loads(out)
+        self.assertEqual(data["deployed_revisions_stated_by_caller"], {"F1": "abc123"})
+        self.assertEqual(data["evidence_targets"], {"staging": ["F1"]})
+        self.assertTrue(any("deployed revision 'abc123' as stated by whoever ran it; not verified" in w
+                            for w in data["warnings"]), data["warnings"])
+
+    def test_agent_reported_and_deployed_qualifiers_are_both_stated(self):
+        def mutate(root):
+            def change(r):
+                r["environment"] = {"target": "staging"}
+                r["evidence_source"] = "agent_reported"
+                r["steps"] = [{"do": "open home"}]
+                for key in ("command", "exit_code", "test_file", "test_sha256"):
+                    r.pop(key, None)
+                shot = root / ".clickthrough/runs/r1/shot.png"
+                shot.write_bytes(b"\x89PNG\r\n\x1a\n" + b"0" * 16)
+                r["artifacts"].append({"path": ".clickthrough/runs/r1/shot.png", "sha256": digest(shot)})
+            edit_receipt(root, "F1", change)
+        code, out = self.run_check(BASE, mutate=mutate, extra_args=("--accept-deployed-target", "--accept-agent-reported"))
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.verdict(out), "READY (1 of 1 passes agent-reported, not executed by a test; accepted with "
+                         "--accept-agent-reported; 1 of 1 passes ran against a deployed target whose build was not "
+                         "checked against this checkout; accepted with --accept-deployed-target)")
