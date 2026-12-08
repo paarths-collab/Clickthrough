@@ -30,8 +30,13 @@ def allow(message=None):
     print(json.dumps({'systemMessage': message}) if message else '{}')
 
 
-def find_root(start):
-    for base in (os.environ.get('CLAUDE_PROJECT_DIR'), start):
+def find_root(cwd):
+    """Nearest project at or above the event cwd, then CLAUDE_PROJECT_DIR, then the process cwd.
+
+    In a git worktree CLAUDE_PROJECT_DIR still names the original checkout while the event
+    cwd follows Claude, so the cwd must win or the wrong tree is checked.
+    """
+    for base in (cwd, os.environ.get('CLAUDE_PROJECT_DIR'), os.getcwd()):
         if base:
             path = Path(base).resolve()
             for candidate in (path, *path.parents):
@@ -74,9 +79,11 @@ def audit_inputs(root):
 def evaluate(root, here):
     """Return ('clear'|'blocked'|'unverified', text)."""
     timeout = TIMEOUT
+    installed = root / '.clickthrough/bin/ct-check.py'  # the checked tree's own pack version
+    checker = installed if installed.is_file() else here / 'ct-check.py'
     try:
         timeout = float(os.environ.get('CT_HOOK_TIMEOUT', TIMEOUT))
-        run = subprocess.run([sys.executable, str(here / 'ct-check.py'), '--json'], cwd=root,
+        run = subprocess.run([sys.executable, str(checker), '--json'], cwd=root,
                              capture_output=True, text=True, timeout=timeout)
         report = json.loads(run.stdout)
         if run.returncode not in (0, 1, 2) or not isinstance(report, dict):
@@ -114,7 +121,8 @@ def main():
     event = event if isinstance(event, dict) else {}
     if event.get('stop_hook_active'):
         return allow()
-    root = find_root(event.get('cwd') or os.getcwd())
+    cwd = event.get('cwd')
+    root = find_root(cwd if isinstance(cwd, str) and cwd else None)
     if root is None:
         return allow()
     here = Path(__file__).resolve().parent

@@ -54,7 +54,7 @@ class HookTest(unittest.TestCase):
         self.assertEqual(out.returncode, 0, out.stderr)
         out = self.call(root, sys.executable, str(ct / 'bin/ct-check.py'), '--json', '--require-ready')
         self.assertEqual(json.loads(out.stdout)['verdict'], 'READY', out.stdout)
-        # The installer does not ship the hook yet; place it next to the other scripts.
+        # Use the pack's current script, whatever the installer copied.
         shutil.copy2(ROOT / 'scripts/ct-hook.py', ct / 'bin/ct-hook.py')
         return ct
 
@@ -161,6 +161,84 @@ class HookTest(unittest.TestCase):
         hook = config['hooks']['Stop'][0]['hooks'][0]
         self.assertEqual(hook['type'], 'command')
         self.assertTrue(hook['args'][0].endswith('.clickthrough/bin/ct-hook.py'))
+
+
+def stub_checker(errors=(), flows=()):
+    """A checker script that prints a fixed report, so the test can tell which copy ran."""
+    report = {'version': 1, 'verdict': 'NOT READY', 'errors': list(errors), 'flows': list(flows)}
+    return 'import json\nprint(json.dumps(%r))\nraise SystemExit(1)\n' % report
+
+
+class HookWorktreeTest(unittest.TestCase):
+    """CLAUDE_PROJECT_DIR keeps naming the original checkout in a worktree; the event cwd follows Claude."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(tmp.name)
+
+    def project(self, name, checker=None):
+        root = self.base / name
+        (root / '.clickthrough/bin').mkdir(parents=True)
+        (root / 'app.py').write_text('print(1)\n')
+        flow = {'id': 'F' + name, 'status': 'pass'}
+        (root / '.clickthrough/flows.yaml').write_text(yaml.safe_dump({'version': 2, 'flows': [flow]}))
+        shutil.copy2(ROOT / 'scripts/ct_core.py', root / '.clickthrough/bin/ct_core.py')
+        if checker is not None:
+            (root / '.clickthrough/bin/ct-check.py').write_text(checker)
+        return root
+
+    def hook(self, script_root, cwd, project_dir=None):
+        """Run script_root's installed hook, as settings.json does with ${CLAUDE_PROJECT_DIR}."""
+        shutil.copy2(ROOT / 'scripts/ct-hook.py', script_root / '.clickthrough/bin/ct-hook.py')
+        payload = {'session_id': 's1', 'cwd': str(cwd), 'hook_event_name': 'Stop', 'stop_hook_active': False}
+        env = {k: v for k, v in os.environ.items() if k != 'CLAUDE_PROJECT_DIR'}
+        if project_dir is not None:
+            env['CLAUDE_PROJECT_DIR'] = str(project_dir)
+        out = subprocess.run([sys.executable, str(script_root / '.clickthrough/bin/ct-hook.py')], cwd=script_root,
+                             text=True, capture_output=True, env=env, input=json.dumps(payload))
+        self.assertEqual(out.returncode, 0, out.stderr)
+        return json.loads(out.stdout)
+
+    def test_event_cwd_beats_claude_project_dir(self):
+        a = self.project('A', stub_checker())  # the original checkout: clean
+        b = self.project('B', stub_checker(errors=['FB: stale result; product content changed']))  # the worktree
+        result = self.hook(a, cwd=b, project_dir=a)
+        self.assertEqual(result.get('decision'), 'block', result)
+        self.assertIn('FB', result['reason'])
+        self.assertNotIn('FA', result['reason'])
+        self.assertTrue((b / '.clickthrough/runs/hook-state.json').is_file())
+        self.assertFalse((a / '.clickthrough/runs').exists())  # nothing written in the other tree
+
+    def test_cwd_inside_the_worktree_finds_its_registry(self):
+        a = self.project('A', stub_checker())
+        b = self.project('B', stub_checker(errors=['FB: stale result; product content changed']))
+        (b / 'src').mkdir()
+        self.assertEqual(self.hook(a, cwd=b / 'src', project_dir=a).get('decision'), 'block')
+        self.assertFalse((a / '.clickthrough/runs').exists())
+
+    def test_cwd_outside_any_project_falls_back_to_claude_project_dir(self):
+        a = self.project('A', stub_checker(errors=['FA: stale result; product content changed']))
+        elsewhere = self.base / 'elsewhere'
+        elsewhere.mkdir()
+        result = self.hook(a, cwd=elsewhere, project_dir=a)
+        self.assertEqual(result.get('decision'), 'block', result)
+        self.assertIn('FA', result['reason'])
+        self.assertTrue((a / '.clickthrough/runs/hook-state.json').is_file())
+
+    def test_resolved_projects_installed_checker_is_the_one_that_runs(self):
+        a = self.project('A', stub_checker())  # holds the hook script and says "clean"
+        b = self.project('B', stub_checker(flows=[{'id': 'FB', 'status': 'fail'}]))
+        result = self.hook(a, cwd=b)
+        self.assertEqual(result.get('decision'), 'block', result)
+        self.assertIn('failing: FB', result['reason'])
+
+    def test_project_without_an_installed_checker_uses_the_one_next_to_the_hook(self):
+        a = self.project('A', stub_checker(flows=[{'id': 'FX', 'status': 'fail'}]))
+        b = self.project('B')  # no .clickthrough/bin/ct-check.py
+        result = self.hook(a, cwd=b)
+        self.assertEqual(result.get('decision'), 'block', result)
+        self.assertIn('failing: FX', result['reason'])
 
 
 FAKE_CHECKER = '''import json, os
