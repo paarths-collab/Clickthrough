@@ -387,6 +387,23 @@ class StackTests(RunAllTestCase):
         self.assertNotIn('Sentry flush', error)
         self.assertIn('Sentry flush: done', done.stderr)          # the full output is still shown
 
+    def test_install_without_a_stack_is_refused_not_recorded_as_a_product_failure(self):
+        # ct-env.py runs run.install only when it starts a stack; skipping it would make the
+        # tests fail for want of their dependencies, and that would read as the product failing.
+        def edit(registry):
+            registry['run'] = {'install': [sys.executable, '-c', "open('built_dep.py', 'w').write('OK = 1')"]}
+        root = self.project(registry_edit=edit)
+        (root / 'clickthrough-tests/F1.py').write_text(
+            'import built_dep\n' + (root / 'clickthrough-tests/F1.py').read_text())
+        done = self.run_all(root)
+        self.assertEqual(done.returncode, 2, done.stderr)
+        schedule = json.loads(done.stdout)
+        self.assertEqual(schedule['flows'], [])
+        self.assertIn('run.install', schedule['error'])
+        self.assertEqual(schedule['not_run'][0]['id'], 'F1')
+        self.assertEqual(self.registry(root)['flows'][0]['status'], 'untested')
+        self.assertFalse((root / '.clickthrough/runs').exists())
+
 
 class InterruptTests(RunAllTestCase):
     def test_sigterm_during_a_flow_stops_the_test_and_takes_the_stack_down(self):

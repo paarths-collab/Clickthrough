@@ -18,7 +18,8 @@ One command for CI, a self-hosted machine and a pre-push hook. It does, in order
 
 A project that declares no stack (neither `run.boot` nor `run.base_url`, for
 example a command-line tool) has steps 1 and 4 skipped, and says so; `stack` is
-null in the schedule. When a
+null in the schedule. `run.install` and `run.services` run only as part of
+starting a stack, so with no stack they are refused, and no flow runs. When a
 step of `ct-env.py` fails, its own last message (not the product's log) is part
 of the error.
 
@@ -290,6 +291,14 @@ def main(argv=None):
             if code != 0:
                 raise RuntimeError(failed('the test stack did not start', 'up', code, reason))
         else:
+            unrun = [key for key in ('install', 'services') if run_block.get(key)]
+            if unrun:
+                # ct-env.py does these only while it starts a stack. Skipping them would make the
+                # tests fail for want of their setup, and that would read as the product failing.
+                raise RuntimeError('%s declared, but no stack is (no run.boot or run.base_url), and ct-env.py does '
+                                   'them only when it starts one. No flow was run, so this is not a product '
+                                   'failure. Prepare them before ct-run-all.py and remove them from flows.yaml, '
+                                   'or declare the stack' % ' and '.join('run.' + k for k in unrun))
             say('no stack is declared (no run.boot or run.base_url in flows.yaml): running the flows without '
                 'starting one')
         if run_block.get('seed'):

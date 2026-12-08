@@ -25,7 +25,9 @@ The `flows` job does what you would do by hand:
    declared). Each flow gets a receipt from the test's own assertions. The stack
    is stopped at the end, also after an error. A project that declares no stack
    (neither `run.boot` nor `run.base_url`, for example a command-line tool) runs
-   its flows without one, and the log says so. When a declared stack does not start, the
+   its flows without one, and the log says so. It refuses, running no flow, when
+   such a project declares `run.install` or `run.services`, which `ct-env.py`
+   runs only while starting a stack. When a declared stack does not start, the
    error carries `ct-env.py`'s own message; the product's log follows in the job
    log. The step fails only when the
    stack could not start or a flow could not be run; a failing flow is left for
