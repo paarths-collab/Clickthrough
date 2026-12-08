@@ -83,8 +83,8 @@ class HookTest(unittest.TestCase):
             root = Path(tmp)
             ct = self.ready_project(root)
             self.assertEqual(self.hook(root), {})  # first call records READY as the baseline
-            # Break the checker: were it run, the answer would say "unverified".
-            (ct / 'bin/ct-check.py').write_text('raise SystemExit(5)\n')
+            # Break the runner: were it run, the answer would say "unverified".
+            (ct / 'bin/ct.py').write_text('raise SystemExit(5)\n')
             self.assertEqual(self.hook(root), {})
 
     def test_changed_product_with_stale_evidence_blocks_once_naming_the_flow(self):
@@ -98,7 +98,8 @@ class HookTest(unittest.TestCase):
             self.assertEqual(result['decision'], 'block')
             self.assertIn('F1', result['reason'])
             self.assertIn('stale', result['reason'])
-            self.assertIn('python3 .clickthrough/bin/ct.py recheck', result['reason'])
+            self.assertIn('python3 .clickthrough/bin/ct-parallel.py --needs-run --new-run --gate', result['reason'])
+            self.assertNotIn('re-run each listed flow', result['reason'])
             self.assertEqual(self.hook(root), {})  # same fingerprint: never block twice
             self.assertEqual((ct / 'flows.yaml').read_text(), registry)  # the hook only reads
             (root / 'value.txt').write_text('broken again')
@@ -117,7 +118,7 @@ class HookTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             ct = self.ready_project(root)
-            (ct / 'bin/ct-check.py').write_text('import time\ntime.sleep(60)\n')
+            (ct / 'bin/ct.py').write_text('import time\ntime.sleep(60)\n')
             (root / 'value.txt').write_text('changed')
             result = self.hook(root, CT_HOOK_TIMEOUT='1')
             self.assertNotIn('decision', result)
@@ -129,7 +130,7 @@ class HookTest(unittest.TestCase):
             with self.subTest(body=body), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 ct = self.ready_project(root)
-                (ct / 'bin/ct-check.py').write_text(body)
+                (ct / 'bin/ct.py').write_text(body)
                 (root / 'value.txt').write_text('changed')
                 result = self.hook(root)
                 self.assertNotIn('decision', result)
@@ -171,10 +172,11 @@ class HookTest(unittest.TestCase):
         self.assertTrue(hook['args'][0].endswith('.clickthrough/bin/ct-hook.py'))
 
 
-def stub_checker(errors=(), flows=()):
-    """A checker script that prints a fixed report, so the test can tell which copy ran."""
-    report = {'version': 1, 'verdict': 'NOT READY', 'errors': list(errors), 'flows': list(flows)}
-    return 'import json\nprint(json.dumps(%r))\nraise SystemExit(1)\n' % report
+def stub_runner(errors=(), flows=(), stale=()):
+    """A `ct.py` that prints a fixed `resume` report, so the test can tell which copy ran."""
+    report = {'version': 1, 'verdict': 'NOT READY', 'errors': list(errors), 'flows': list(flows),
+              'stale_flows': list(stale)}
+    return 'import json\nprint(json.dumps(%r))\n' % report
 
 
 class HookWorktreeTest(unittest.TestCase):
@@ -193,7 +195,7 @@ class HookWorktreeTest(unittest.TestCase):
         (root / '.clickthrough/flows.yaml').write_text(yaml.safe_dump({'version': 2, 'flows': [flow]}))
         shutil.copy2(ROOT / 'scripts/ct_core.py', root / '.clickthrough/bin/ct_core.py')
         if checker is not None:
-            (root / '.clickthrough/bin/ct-check.py').write_text(checker)
+            (root / '.clickthrough/bin/ct.py').write_text(checker)
         return root
 
     def hook(self, script_root, cwd, project_dir=None):
@@ -209,8 +211,8 @@ class HookWorktreeTest(unittest.TestCase):
         return json.loads(out.stdout)
 
     def test_event_cwd_beats_claude_project_dir(self):
-        a = self.project('A', stub_checker())  # the original checkout: clean
-        b = self.project('B', stub_checker(errors=['FB: stale result; product content changed']))  # the worktree
+        a = self.project('A', stub_runner())  # the original checkout: clean
+        b = self.project('B', stub_runner(stale=['FB']))  # the worktree
         result = self.hook(a, cwd=b, project_dir=a)
         self.assertEqual(result.get('decision'), 'block', result)
         self.assertIn('FB', result['reason'])
@@ -219,14 +221,14 @@ class HookWorktreeTest(unittest.TestCase):
         self.assertFalse((a / '.clickthrough/runs').exists())  # nothing written in the other tree
 
     def test_cwd_inside_the_worktree_finds_its_registry(self):
-        a = self.project('A', stub_checker())
-        b = self.project('B', stub_checker(errors=['FB: stale result; product content changed']))
+        a = self.project('A', stub_runner())
+        b = self.project('B', stub_runner(stale=['FB']))
         (b / 'src').mkdir()
         self.assertEqual(self.hook(a, cwd=b / 'src', project_dir=a).get('decision'), 'block')
         self.assertFalse((a / '.clickthrough/runs').exists())
 
     def test_cwd_outside_any_project_falls_back_to_claude_project_dir(self):
-        a = self.project('A', stub_checker(errors=['FA: stale result; product content changed']))
+        a = self.project('A', stub_runner(stale=['FA']))
         elsewhere = self.base / 'elsewhere'
         elsewhere.mkdir()
         result = self.hook(a, cwd=elsewhere, project_dir=a)
@@ -235,15 +237,15 @@ class HookWorktreeTest(unittest.TestCase):
         self.assertTrue((a / '.clickthrough/runs/hook-state.json').is_file())
 
     def test_resolved_projects_installed_checker_is_the_one_that_runs(self):
-        a = self.project('A', stub_checker())  # holds the hook script and says "clean"
-        b = self.project('B', stub_checker(flows=[{'id': 'FB', 'status': 'fail'}]))
+        a = self.project('A', stub_runner())  # holds the hook script and says "clean"
+        b = self.project('B', stub_runner(flows=[{'id': 'FB', 'status': 'fail'}]))
         result = self.hook(a, cwd=b)
         self.assertEqual(result.get('decision'), 'block', result)
         self.assertIn('failing: FB', result['reason'])
 
     def test_project_without_an_installed_checker_uses_the_one_next_to_the_hook(self):
-        a = self.project('A', stub_checker(flows=[{'id': 'FX', 'status': 'fail'}]))
-        b = self.project('B')  # no .clickthrough/bin/ct-check.py
+        a = self.project('A', stub_runner(flows=[{'id': 'FX', 'status': 'fail'}]))
+        b = self.project('B')  # no .clickthrough/bin/ct.py
         result = self.hook(a, cwd=b)
         self.assertEqual(result.get('decision'), 'block', result)
         self.assertIn('failing: FX', result['reason'])
@@ -255,7 +257,7 @@ class HookWorktreeTest(unittest.TestCase):
         self.assertEqual(out.returncode, 0, out.stderr)
 
     def test_nested_worktree_without_a_registry_does_not_resolve_to_the_main_checkout(self):
-        a = self.project('A', stub_checker(errors=['FA: stale result; product content changed']))
+        a = self.project('A', stub_runner(stale=['FA']))
         self.git(a, 'init', '-q')
         self.git(a, 'add', 'app.py')
         self.git(a, 'commit', '-q', '-m', 'init')  # the registry stays untracked, so a worktree lacks it
@@ -276,7 +278,7 @@ class HookWorktreeTest(unittest.TestCase):
     def test_nested_separate_repository_resolves_to_the_enclosing_project(self):
         for project_is_git in (True, False):
             with self.subTest(project_is_git=project_is_git):
-                a = self.project('A' if project_is_git else 'N', stub_checker(errors=['FA: stale result; product content changed']))
+                a = self.project('A' if project_is_git else 'N', stub_runner(stale=['FA']))
                 if project_is_git:
                     self.commit_all(a)
                 lib = a / 'vendor/lib'
@@ -292,7 +294,7 @@ class HookWorktreeTest(unittest.TestCase):
         upstream.mkdir()
         (upstream / 'lib.py').write_text('x = 1\n')
         self.commit_all(upstream)
-        a = self.project('A', stub_checker(errors=['FA: stale result; product content changed']))
+        a = self.project('A', stub_runner(stale=['FA']))
         self.commit_all(a)
         self.git(a, '-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', str(upstream), 'vendor/lib')
         self.assertTrue((a / 'vendor/lib/.git').is_file())  # a gitfile, like a linked worktree's
@@ -317,8 +319,7 @@ class HookSessionStartTest(unittest.TestCase):
             (root / '.clickthrough/flows.yaml').write_text(yaml.safe_dump({'version': 2, 'flows': [{'id': 'F1', 'status': 'untested'}]}))
         shutil.copy2(ROOT / 'scripts/ct-hook.py', root / '.clickthrough/bin/ct-hook.py')
         shutil.copy2(ROOT / 'scripts/ct_core.py', root / '.clickthrough/bin/ct_core.py')
-        (root / '.clickthrough/bin/ct-check.py').write_text(checker)
-        (root / '.clickthrough/bin/ct.py').write_text('print("stub")\n')
+        (root / '.clickthrough/bin/ct.py').write_text(checker)
         return root
 
     def hook(self, **env):
@@ -331,7 +332,7 @@ class HookSessionStartTest(unittest.TestCase):
         return json.loads(out.stdout)
 
     def audit(self):
-        return stub_checker(errors=['F3: stale result; product content changed'],
+        return stub_runner(stale=['F3'],
                             flows=[{'id': 'F1', 'status': 'untested'}, {'id': 'F2', 'status': 'untested'},
                                    {'id': 'F3', 'status': 'pass'}])
 
@@ -349,8 +350,16 @@ class HookSessionStartTest(unittest.TestCase):
     def test_without_an_installed_runner_the_command_points_next_to_the_hook(self):
         root = self.project(self.audit())
         (root / '.clickthrough/bin/ct.py').unlink()
-        text = self.hook()['hookSpecificOutput']['additionalContext']
-        self.assertIn(str(Path(self.root / '.clickthrough/bin').resolve() / 'ct.py') + ' resume', text)
+        pack = root / 'pack-scripts'  # the hook from a pack checkout, with its own ct.py
+        pack.mkdir()
+        for name in ('ct-hook.py', 'ct_core.py'):
+            shutil.copy2(ROOT / 'scripts' / name, pack / name)
+        (pack / 'ct.py').write_text(self.audit())
+        payload = {'session_id': 's1', 'cwd': str(root), 'hook_event_name': 'SessionStart', 'source': 'startup'}
+        out = subprocess.run([sys.executable, str(pack / 'ct-hook.py')], cwd=root, text=True, capture_output=True,
+                             input=json.dumps(payload), env={k: v for k, v in os.environ.items() if k != 'CLAUDE_PROJECT_DIR'})
+        text = json.loads(out.stdout)['hookSpecificOutput']['additionalContext']
+        self.assertIn(str(pack.resolve() / 'ct.py') + ' resume', text)
 
     def test_next_notes_are_mentioned_only_when_the_file_exists(self):
         root = self.project(self.audit())
@@ -363,13 +372,13 @@ class HookSessionStartTest(unittest.TestCase):
     def test_no_registry_or_nothing_to_do_prints_empty_object(self):
         self.project(self.audit(), registry=False)
         self.assertEqual(self.hook(), {})
-        (self.root / '.clickthrough/bin/ct-check.py').write_text(stub_checker(flows=[{'id': 'F1', 'status': 'pass'}]))
+        (self.root / '.clickthrough/bin/ct.py').write_text(stub_runner(flows=[{'id': 'F1', 'status': 'pass'}]))
         (self.root / '.clickthrough/flows.yaml').write_text(yaml.safe_dump({'version': 2, 'flows': [{'id': 'F1', 'status': 'pass'}]}))
         self.assertEqual(self.hook(), {})
 
     def test_checker_crash_garbage_and_timeout_print_empty_object(self):
         root = self.project('raise SystemExit(5)\n')
-        checker = root / '.clickthrough/bin/ct-check.py'
+        checker = root / '.clickthrough/bin/ct.py'
         for body, env in (('raise SystemExit(5)\n', {}), ('print("not json")\n', {}),
                           ('import time\ntime.sleep(60)\n', {'CT_HOOK_TIMEOUT': '1'})):
             with self.subTest(body=body):
@@ -383,7 +392,7 @@ class HookSessionStartTest(unittest.TestCase):
 
     def test_many_flows_stay_within_the_cap_and_list_five_ids(self):
         flows = [{'id': f'FLOW-{n:03d}-' + 'x' * 80, 'status': 'untested'} for n in range(300)]
-        self.project(stub_checker(flows=flows))
+        self.project(stub_runner(flows=flows))
         text = self.hook()['hookSpecificOutput']['additionalContext']
         self.assertLessEqual(len(text), 1500)
         self.assertIn('300 untested', text)
@@ -391,7 +400,7 @@ class HookSessionStartTest(unittest.TestCase):
         self.assertNotIn('x' * 41, text)  # each id is cut to 40 characters
 
 
-FAKE_CHECKER = '''import json, os
+FAKE_RUNNER = '''import json, os
 from pathlib import Path
 here = Path(__file__).resolve().parent
 with open(here / 'calls.log', 'a') as log:
@@ -400,12 +409,11 @@ report = here / 'report.json'
 if not report.is_file():
     raise SystemExit(5)
 print(report.read_text())
-raise SystemExit(1)
 '''
 
 
 class HookStateTest(unittest.TestCase):
-    """The hook's cache, with a scripted checker so no READY fixture is needed."""
+    """The hook's cache, with a scripted `ct.py resume` so no READY fixture is needed."""
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -419,15 +427,15 @@ class HookStateTest(unittest.TestCase):
         self.registry({'status': 'pass'})
         shutil.copy2(ROOT / 'scripts/ct-hook.py', self.bin / 'ct-hook.py')
         shutil.copy2(ROOT / 'scripts/ct_core.py', self.bin / 'ct_core.py')
-        (self.bin / 'ct-check.py').write_text(FAKE_CHECKER)
+        (self.bin / 'ct.py').write_text(FAKE_RUNNER)
 
     def registry(self, flow):
         flow = {'id': 'F1', 'test_file': 'clickthrough-tests/F1.py', **flow}
         (self.root / '.clickthrough/flows.yaml').write_text(yaml.safe_dump({'version': 2, 'flows': [flow]}))
 
-    def report(self, errors=(), flows=()):
-        (self.bin / 'report.json').write_text(json.dumps({'version': 1, 'verdict': 'NOT READY',
-                                                          'errors': list(errors), 'flows': list(flows)}))
+    def report(self, errors=(), flows=(), stale=()):
+        (self.bin / 'report.json').write_text(json.dumps({'version': 1, 'verdict': 'NOT READY', 'errors': list(errors),
+                                                          'flows': list(flows), 'stale_flows': list(stale)}))
 
     def calls(self):
         log = self.bin / 'calls.log'
@@ -447,7 +455,7 @@ class HookStateTest(unittest.TestCase):
         self.assertEqual(self.calls(), 1)
         # clickthrough-tests/ is outside the product fingerprint, but the checker reads it.
         (self.root / 'clickthrough-tests/F1.py').write_text('print("test v2")\n')
-        self.report(errors=['F1: test changed since execution'])
+        self.report(errors=['F1: test changed since execution'], stale=['F1'])
         result = self.hook()
         self.assertEqual(self.calls(), 2)
         self.assertEqual(result.get('decision'), 'block', result)
@@ -458,7 +466,7 @@ class HookStateTest(unittest.TestCase):
         self.report()
         self.assertEqual(self.hook(), {})
         (self.root / 'app.py').write_text('print(2)\n')
-        self.report(errors=['F1: stale result; product content changed'])
+        self.report(stale=['F1'])
         self.assertEqual(self.hook()['decision'], 'block')
         # The agent re-runs F1 inside the continuation; it fails and the registry records it.
         self.registry({'status': 'fail'})
@@ -468,6 +476,24 @@ class HookStateTest(unittest.TestCase):
         self.assertEqual(result.get('decision'), 'block', result)
         self.assertIn('failing: F1', result['reason'])
         self.assertEqual(self.hook(), {})  # same state: never twice
+
+    def test_stale_flows_come_from_the_runner_not_from_error_text(self):
+        self.report()
+        self.assertEqual(self.hook(), {})
+        (self.root / 'app.py').write_text('print(2)\n')
+        self.report(errors=['F1: stale result; product content changed'])  # text only; stale_flows is empty
+        result = self.hook()
+        self.assertNotIn('decision', result)
+        self.assertIn('unverified', result['systemMessage'])
+
+    def test_a_runner_that_lists_no_stale_flows_is_unverified(self):
+        self.report()
+        self.assertEqual(self.hook(), {})
+        (self.root / 'app.py').write_text('print(2)\n')
+        (self.bin / 'report.json').write_text(json.dumps({'errors': [], 'flows': [{'id': 'F1', 'status': 'fail'}]}))
+        result = self.hook()
+        self.assertNotIn('decision', result)
+        self.assertIn('reinstall Clickthrough', result['systemMessage'])
 
     def test_unverified_outcome_is_not_cached(self):
         self.report()

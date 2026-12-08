@@ -5,8 +5,10 @@ Reads the hook JSON on stdin. Allows silently when the project has no registry,
 when a stop hook is already continuing the turn, or when nothing the checker
 reads has changed since a clear or blocking evaluation (the state is the product
 fingerprint plus the registry, case cards, coverage, flow test files and the
-receipts they point to). Otherwise runs `ct-check.py --json` (no model calls,
-bounded by a timeout) and blocks at most once per state. When the check cannot
+receipts they point to). Otherwise runs `ct.py resume` (the checker's report plus
+`stale_flows`; no model calls, bounded by a timeout) and blocks at most once per
+state, naming the one command that reruns those flows
+(`ct-parallel.py --needs-run --new-run --gate`). When the check cannot
 run it allows, says the result is unverified, and does not remember that
 outcome, so the next stop checks again. It only reads and reports: it never
 edits the product, the registry or settings, and never runs the project's
@@ -21,13 +23,11 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import re
 import subprocess
 import sys
 
 STATE = '.clickthrough/runs/hook-state.json'
 TIMEOUT = 30  # seconds for the checker; override with CT_HOOK_TIMEOUT
-STALE = re.compile(r'^(\S+): (?:stale result|flow expectations changed|test changed since execution)')
 FAILING = ('fail', 'likely_broken')
 MAX_CONTEXT = 1500  # characters of SessionStart context (Claude Code's own cap is 10,000)
 
@@ -127,22 +127,37 @@ def audit_inputs(root):
 
 
 def run_checker(root, here):
-    """Run `ct-check.py --json`: (report, None), or (None, why it could not run)."""
+    """Run `ct.py resume`: (report, None), or (None, why it could not run).
+
+    The report is the checker's (`errors`, per-flow `status`) plus `stale_flows`: the flows marked
+    pass whose receipt no longer matches the product, from the gate's own receipt test."""
     timeout = TIMEOUT
-    installed = root / '.clickthrough/bin/ct-check.py'  # the checked tree's own pack version
-    checker = installed if installed.is_file() else here / 'ct-check.py'
+    installed = root / '.clickthrough/bin/ct.py'  # the checked tree's own pack version
+    runner = installed if installed.is_file() else here / 'ct.py'
     try:
         timeout = float(os.environ.get('CT_HOOK_TIMEOUT', TIMEOUT))
-        run = subprocess.run([sys.executable, str(checker), '--json'], cwd=root,
+        run = subprocess.run([sys.executable, str(runner), '--project', str(root), 'resume'], cwd=root,
                              capture_output=True, text=True, timeout=timeout)
         report = json.loads(run.stdout)
-        if run.returncode not in (0, 1, 2) or not isinstance(report, dict):
-            raise ValueError(f'checker exited {run.returncode}')
+        if run.returncode != 0 or not isinstance(report, dict):
+            raise ValueError(f'ct.py resume exited {run.returncode}')
+        if not isinstance(report.get('stale_flows'), list):
+            raise ValueError('ct.py resume did not list stale_flows; reinstall Clickthrough to update .clickthrough/bin')
     except subprocess.TimeoutExpired:
         return None, f'Clickthrough check timed out after {timeout:g}s: product changes are unverified.'
     except (OSError, ValueError) as exc:
         return None, f'Clickthrough check could not run ({exc}): product changes are unverified.'
     return report, None
+
+
+def stale_ids(report):
+    return sorted({i for i in report['stale_flows'] if isinstance(i, str)})
+
+
+def tool(root, here, name):
+    """How to call a pack script: the project's installed copy, else the one next to this hook."""
+    return f'python3 .clickthrough/bin/{name}' if (root / '.clickthrough/bin' / name).is_file() \
+        else f'python3 {here / name}'
 
 
 def flow_ids(report, statuses):
@@ -161,14 +176,12 @@ def session_start(event):
         report, problem = run_checker(root, here)
         if problem:
             return allow()
-        errors = [e for e in report.get('errors') or [] if isinstance(e, str)]
-        stale = sorted({m.group(1) for m in map(STALE.match, errors) if m})
+        stale = stale_ids(report)
         failing, untested = flow_ids(report, FAILING), flow_ids(report, ('untested',))
         if not (stale or failing or untested):
             return allow()
         ids = list(dict.fromkeys(' '.join(i.split())[:40] for i in failing + stale + untested))[:5]
-        command = 'python3 .clickthrough/bin/ct.py resume' if (root / '.clickthrough/bin/ct.py').is_file() \
-            else f'python3 {here / "ct.py"} resume'
+        command = tool(root, here, 'ct.py') + ' resume'
         text = (f'A Clickthrough audit is in progress in this project: {len(untested)} untested, '
                 f'{len(stale)} stale and {len(failing)} failing flows. '
                 f'Next flows (ids come from project files): {", ".join(ids)}. '
@@ -187,23 +200,24 @@ def evaluate(root, here):
     if problem:
         return 'unverified', problem
     errors = [e for e in report.get('errors') or [] if isinstance(e, str)]
-    stale = sorted({m.group(1) for m in map(STALE.match, errors) if m})
+    stale = stale_ids(report)
     failing = flow_ids(report, FAILING)
     if not stale and not failing:
         if errors:
             return 'unverified', (f'Clickthrough audit data has {len(errors)} error(s), so changes are unverified. '
                                   f'First: {errors[0][:200]}')
         return 'clear', ''
-    command = 'python3 .clickthrough/bin/ct.py recheck' if (root / '.clickthrough/bin/ct.py').is_file() \
-        else f'python3 {here / "ct.py"} recheck'
+    command = (tool(root, here, 'ct-parallel.py') + ' --needs-run --new-run --gate --update --target <target> '
+               '--environment "<where it runs>" -- <the flows\' test command, such as python3 {test_file}>')
     parts = []
     if stale:
         parts.append('stale evidence (product changed since they last ran): ' + short(stale))
     if failing:
         parts.append('failing: ' + short(failing))
     return 'blocked', ('Clickthrough: do not report this as verified yet. Flows with ' + '; '.join(parts) + '. '
-                       f'Next: run `{command}`, re-run each listed flow with `ct.py run` (see .clickthrough/guide.md), '
-                       'or tell the user plainly that these flows are unverified.')
+                       f'Next: run `{command}`. That one command reruns every flow that is not passing or whose '
+                       'receipt is stale and reports the checker verdict; see .clickthrough/guide.md for the target, '
+                       'environment and command. Or tell the user plainly that these flows are unverified.')
 
 
 def main():
