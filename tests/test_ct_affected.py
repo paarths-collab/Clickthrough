@@ -1,0 +1,206 @@
+"""Tests for scripts/ct-affected.py: change-aware flow selection."""
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+import yaml
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SCRIPT = os.path.join(ROOT, "scripts", "ct-affected.py")
+
+REGISTRY = {
+    "version": 2,
+    "product": {"name": "Fixture", "purpose": "Fixture product"},
+    "personas": [{"id": "P1", "name": "Owner"}],
+    "surfaces": [
+        {"id": "S001", "type": "page", "name": "Projects", "location": "/projects",
+         "source": "code", "reach": "sidebar", "covers": ["src/projects/*", "src/core/*"]},
+        {"id": "S002", "type": "endpoint", "name": "Billing API", "location": "/api/billing",
+         "source": "code", "covers": ["GET /api/billing*", "src/core/*"]},
+        {"id": "S003", "type": "page", "name": "Settings", "location": "/settings",
+         "source": "code", "reach": "menu", "covers": ["src/settings/*", "src/core/*"]},
+        {"id": "S004", "type": "page", "name": "Reports", "location": "/reports",
+         "source": "code", "reach": "menu", "covers": ["src/reports/*", "src/core/*"]},
+        {"id": "S009", "type": "data", "name": "Docs", "source": "code",
+         "excluded": "documentation, not used by the product", "covers": ["docs/**"]},
+    ],
+    "goals": [{"id": "G01", "title": "Work"}],
+    "flows": [
+        {"id": "F001", "goal": "G01", "title": "Open projects", "priority": "P0", "surfaces": ["S001"],
+         "steps": [{"do": "open", "see": "list"}], "test_file": "clickthrough-tests/F001.test.js"},
+        {"id": "F002", "goal": "G01", "title": "See billing", "priority": "P1", "surfaces": ["S002"],
+         "steps": [{"do": "call", "see": "bill"}], "test_file": "clickthrough-tests/F002.test.js"},
+        {"id": "F003", "goal": "G01", "title": "Change settings", "priority": "P1", "surfaces": ["S003"],
+         "steps": [{"do": "edit", "see": "saved"}], "test_file": "clickthrough-tests/F003.test.js"},
+        {"id": "F004", "goal": "G01", "title": "Read reports", "priority": "P2", "surfaces": ["S004"],
+         "steps": [{"do": "open", "see": "report"}], "test_file": "clickthrough-tests/F004.test.js"},
+    ],
+}
+
+FILES = {
+    "src/projects/page.js": "export default function Projects() {}\n",
+    "src/billing/api.py": "from flask import Flask\napp = Flask(__name__)\n\n@app.get('/api/billing')\ndef bill():\n    return 'ok'\n",
+    "src/settings/page.js": "export default function Settings() {}\n",
+    "src/reports/page.js": "export default function Reports() {}\n",
+    "src/core/format.js": "export const f = 1;\n",
+    "src/lib/util.js": "export const u = 1;\n",
+    "docs/guide.md": "# Guide\n",
+    "package.json": "{\"name\": \"fixture\"}\n",
+    "clickthrough-tests/F001.test.js": "// F001\n",
+    "clickthrough-tests/F002.test.js": "// F002\n",
+    "clickthrough-tests/F003.test.js": "// F003\n",
+    "clickthrough-tests/F004.test.js": "// F004\n",
+    "clickthrough-tests/helpers.js": "// shared\n",
+    ".gitignore": "ignored/\n",
+}
+
+
+class AffectedTest(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir)
+        for path, text in FILES.items():
+            self.write(path, text)
+        self.write(".clickthrough/flows.yaml", yaml.safe_dump(REGISTRY, sort_keys=False))
+        env = dict(os.environ, GIT_AUTHOR_NAME="Test Fixture", GIT_AUTHOR_EMAIL="fixture@example.com",
+                   GIT_COMMITTER_NAME="Test Fixture", GIT_COMMITTER_EMAIL="fixture@example.com")
+        self.env = env
+        self.git("init", "-q")
+        self.git("add", "-A")
+        self.git("-c", "commit.gpgsign=false", "commit", "-q", "-m", "base")
+        self.git("tag", "base")
+
+    def write(self, path, text, mode="w"):
+        full = os.path.join(self.dir, path)
+        os.makedirs(os.path.dirname(full), exist_ok=True)
+        with open(full, mode, encoding="utf-8") as handle:
+            handle.write(text)
+
+    def git(self, *args):
+        subprocess.run(["git", "-C", self.dir, *args], check=True, capture_output=True, env=self.env)
+
+    def run_tool(self, base="base", json_out=True):
+        args = [sys.executable, SCRIPT, "--base", base, "--project", self.dir] + (["--json"] if json_out else [])
+        result = subprocess.run(args, capture_output=True, text=True)
+        return result.returncode, (json.loads(result.stdout) if json_out and result.stdout else result)
+
+    def test_change_inside_one_surface_selects_only_its_flows(self):
+        self.write("src/projects/page.js", "// edited\n", "a")
+        code, report = self.run_tool()
+        self.assertEqual(code, 0)
+        self.assertEqual(report["verdict"], "SELECTED")
+        self.assertEqual(report["flows_to_run"], ["F001"])
+        self.assertEqual(report["not_affected"], ["F002", "F003", "F004"])
+        self.assertEqual(report["affected"][0]["because"][0]["surface"], "S001")
+        self.assertIn("NOT re-verified", report["notice"])
+        self.assertIn("release verdict still needs every flow", report["notice"])
+
+    def test_route_pattern_maps_through_the_code_map(self):
+        self.write("src/billing/api.py", "# edited\n", "a")
+        code, report = self.run_tool()
+        self.assertEqual(code, 0)
+        self.assertEqual(report["flows_to_run"], ["F002"])
+        self.assertIn("GET /api/billing", report["affected"][0]["because"][0]["via"])
+
+    def test_staged_and_committed_changes_count(self):
+        self.write("src/settings/page.js", "// staged\n", "a")
+        self.git("add", "src/settings/page.js")
+        self.write("src/projects/page.js", "// committed\n", "a")
+        self.git("add", "src/projects/page.js")
+        self.git("-c", "commit.gpgsign=false", "commit", "-q", "-m", "change")
+        code, report = self.run_tool()
+        self.assertEqual(code, 0)
+        self.assertEqual(report["flows_to_run"], ["F001", "F003"])
+
+    def test_unmatched_file_means_run_everything(self):
+        self.write("src/lib/new_helper.js", "export const x = 1;\n")  # untracked, not ignored
+        code, report = self.run_tool()
+        self.assertEqual(code, 3)
+        self.assertEqual(report["verdict"], "CANNOT NARROW")
+        self.assertTrue(report["run_all"])
+        self.assertEqual(report["flows_to_run"], ["F001", "F002", "F003", "F004"])
+        self.assertEqual(report["unmatched_files"][0]["file"], "src/lib/new_helper.js")
+
+    def test_ignored_files_are_not_changes(self):
+        self.write("ignored/cache.js", "x\n")
+        code, report = self.run_tool()
+        self.assertEqual((code, report["changed_files"]), (0, []))
+
+    def test_manifest_change_means_run_everything(self):
+        self.write("package.json", "{\"name\": \"fixture\", \"version\": \"2\"}\n")
+        self.write("src/projects/page.js", "// edited\n", "a")
+        code, report = self.run_tool()
+        self.assertEqual(code, 3)
+        self.assertEqual(report["whole_product_files"][0]["file"], "package.json")
+        self.assertIn("manifest", report["whole_product_files"][0]["reason"])
+
+    def test_migration_change_means_run_everything(self):
+        self.write("db/migrations/002_add.sql", "ALTER TABLE t ADD c int;\n")
+        code, report = self.run_tool()
+        self.assertEqual(code, 3)
+        self.assertIn("migration", report["whole_product_files"][0]["reason"])
+
+    def test_file_shared_by_many_surfaces_means_run_everything(self):
+        self.write("src/core/format.js", "// edited\n", "a")
+        code, report = self.run_tool()
+        self.assertEqual(code, 3)
+        self.assertIn("shared", report["whole_product_files"][0]["reason"])
+
+    def test_test_file_only_change_selects_that_flow(self):
+        self.write("clickthrough-tests/F003.test.js", "// edited\n", "a")
+        code, report = self.run_tool()
+        self.assertEqual(code, 0)
+        self.assertEqual(report["flows_to_run"], ["F003"])
+        self.assertEqual(report["audit_files"][0]["flows"], ["F003"])
+
+    def test_shared_test_helper_means_run_everything(self):
+        self.write("clickthrough-tests/helpers.js", "// edited\n", "a")
+        code, report = self.run_tool()
+        self.assertEqual(code, 3)
+
+    def test_changed_flow_definition_selects_that_flow(self):
+        registry = json.loads(json.dumps(REGISTRY))
+        registry["flows"][1]["steps"].append({"do": "pay", "see": "receipt"})
+        self.write(".clickthrough/flows.yaml", yaml.safe_dump(registry, sort_keys=False))
+        code, report = self.run_tool()
+        self.assertEqual(code, 0)
+        self.assertEqual(report["flows_to_run"], ["F002"])
+
+    def test_audit_records_select_nothing(self):
+        self.write(".clickthrough/runs/r1/run.json", "{}\n")
+        code, report = self.run_tool()
+        self.assertEqual((code, report["verdict"], report["flows_to_run"]), (0, "NONE SELECTED", []))
+
+    def test_excluded_surface_explains_change_without_selecting(self):
+        self.write("docs/guide.md", "more\n", "a")
+        code, report = self.run_tool()
+        self.assertEqual((code, report["verdict"]), (0, "NONE SELECTED"))
+        self.assertEqual(report["explained_without_flows"][0]["surfaces"], ["S009"])
+
+    def test_no_changes_selects_nothing(self):
+        code, report = self.run_tool()
+        self.assertEqual(code, 0)
+        self.assertEqual(report["verdict"], "NONE SELECTED")
+        self.assertEqual(report["flows_to_run"], [])
+        self.assertEqual(report["not_affected"], ["F001", "F002", "F003", "F004"])
+
+    def test_bad_base_ref_errors_clearly(self):
+        code, result = self.run_tool(base="no-such-ref", json_out=False)
+        self.assertEqual(code, 2)
+        self.assertIn("base ref `no-such-ref`", result.stderr)
+
+    def test_text_output_states_the_limits(self):
+        self.write("src/projects/page.js", "// edited\n", "a")
+        code, result = self.run_tool(json_out=False)
+        self.assertEqual(code, 0)
+        self.assertIn("Verdict: SELECTED 1 of 4 flows", result.stdout)
+        self.assertIn("NOT re-verified", result.stdout)
+        self.assertIn("Changed files that match no surface:\n  (none)", result.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()
