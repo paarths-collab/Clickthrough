@@ -12,6 +12,7 @@ import json
 import os
 import re
 from pathlib import Path
+import shlex
 import subprocess
 import sys
 import uuid
@@ -34,7 +35,9 @@ except ImportError:  # an install that predates outcome probes copied no ct_prob
 
 HERE = Path(__file__).resolve().parent
 QUICK = ('init', 'check', 'verify')
-PYYAML_FIX = "python3 -m pip install 'PyYAML>=6,<7'"
+# Install commands name this interpreter: `python3` on PATH can be another one than the one running ct.py.
+PYTHON = shlex.quote(sys.executable or 'python3')
+PYYAML_FIX = PYTHON + " -m pip install 'PyYAML>=6,<7'"
 INSTALL_FIX = ('git clone --depth 1 https://github.com/paarths-collab/Clickthrough.git /tmp/clickthrough '
                '&& bash /tmp/clickthrough/install.sh both .')
 # Lines install.sh adds to .gitignore: run logs, proof and complaints can hold private data.
@@ -134,7 +137,7 @@ def doctor(root):
         ('exists' if (ct / 'coverage.yaml').is_file() else 'is missing'),
         'Reinstall to restore the template, then fill it in: ' + INSTALL_FIX, required=False)
     # The browser quick check (ct.py check) is optional; the audit runs without it.
-    browser_fix = f'python3 -m pip install playwright=={BROWSER_PIN} && python3 -m playwright install chromium'
+    browser_fix = f'{PYTHON} -m pip install playwright=={BROWSER_PIN} && {PYTHON} -m playwright install chromium'
     try:
         from importlib import metadata
         found = metadata.version('playwright')
@@ -145,7 +148,7 @@ def doctor(root):
     cache = browser_cache()
     builds = sorted(p.name for p in cache.glob('chromium*') if p.is_dir()) if cache.is_dir() else []
     add('chromium', builds, 'downloaded browser builds: ' + ', '.join(builds) + ' (not launched, and not matched to the Playwright version)'
-        if builds else f'no Chromium build in {cache}', 'python3 -m playwright install chromium', required=False)
+        if builds else f'no Chromium build in {cache}', PYTHON + ' -m playwright install chromium', required=False)
     image = 'clickthrough-browser:' + BROWSER_PIN
     image_fix = (f'From a Clickthrough clone: docker build -f sandbox/Dockerfile -t {image} . '
                  '(or run ct.py check --mode local, for trusted code only)')

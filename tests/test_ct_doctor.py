@@ -72,6 +72,23 @@ class DoctorTest(unittest.TestCase):
             self.assertIsNone(report['pyyaml'])
             self.assertTrue(found['install']['ok'], found['install'])
 
+    def test_install_commands_name_the_python_that_ran_doctor(self):
+        # `python3 -m pip` can be another interpreter than the one running ct.py (a venv, uv, pyenv);
+        # the fix must install into this one, quoted so a path with a space stays one word.
+        odd = '/opt/my python/bin/python3'
+        quoted = "'/opt/my python/bin/python3'"
+        with tempfile.TemporaryDirectory() as tmp:
+            self.installed(tmp)
+            out = ct(tmp, 'doctor', setup=NO_YAML + f'\nsys.executable = {odd!r}')
+            found = checks(out)
+            self.assertTrue(found['pyyaml']['fix'].startswith(quoted + ' -m pip install '), found['pyyaml'])
+            playwright = found['playwright']
+            if not playwright['ok']:
+                self.assertTrue(playwright['fix'].startswith(quoted + ' -m pip install playwright=='), playwright)
+                self.assertIn(quoted + ' -m playwright install chromium', playwright['fix'])
+            out = ct(tmp, 'status', setup=NO_YAML + f'\nsys.executable = {odd!r}')
+            self.assertIn(quoted + ' -m pip install ', out.stderr)
+
     def test_other_commands_without_pyyaml_exit_2_with_the_install_command(self):
         with tempfile.TemporaryDirectory() as tmp:
             self.installed(tmp)
