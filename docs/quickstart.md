@@ -490,6 +490,18 @@ configured counts. Reports also bind the configuration and explicitly declared
 `sandbox_files` to hashes; this is not a fingerprint of undeclared project files.
 Output folders must be empty, so reruns never erase earlier evidence.
 
+`report.html` links screenshots, recordings and traces, so it is not shareable
+as it is. `python .clickthrough/bin/ct.py export --from-browser-run
+.clickthrough/runs/check-2 --out .clickthrough/shared/browser-check.md` writes a
+Markdown version from the folder's `summary.json`: status and mode, the note that
+only configured checks ran, and for each journey its status, error, warnings,
+steps and accessibility counts, plus the comparison when there is one. Captures
+are counted as withheld, never named or linked; text typed into the page becomes
+`<entered text>`, the project and home folders `<project>` and `<home>`, and
+credential patterns are masked. It never overwrites a file. Review it for personal
+data and unknown secrets before sharing: no pattern-based scanner removes
+everything sensitive. See "Compare reports and share evidence" in [the runner guide](runner.md).
+
 ### Exit codes
 
 `ct.py init`, `check` and `verify` follow one rule: 0 is ok, 1 is a finding about
