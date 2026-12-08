@@ -35,11 +35,8 @@ def make_project(root, value, known_bug=False, registry_edit=None):
     done = call(root, 'bash', str(ROOT / 'install.sh'), 'both', str(root))
     assert done.returncode == 0, done.stdout + done.stderr
     ct = root / '.clickthrough'
-    run_all = ct / 'bin/ct-run-all.py'
-    if not run_all.exists():
-        # install.sh gets its copy line for ct-run-all.py in a separate change. Until then the
-        # fixture places the script where the installer will, so the template can be executed.
-        shutil.copy(ROOT / 'scripts/ct-run-all.py', run_all)
+    # The template runs the installed copy; the installer must have placed it.
+    assert (ct / 'bin/ct-run-all.py').is_file(), 'install.sh did not install ct-run-all.py'
     (root / 'clickthrough-tests').mkdir(exist_ok=True)
     (root / 'clickthrough-tests/F1.py').write_text(
         "import json, os\nfrom pathlib import Path\nvalue = Path('value.txt').read_text()\n"
