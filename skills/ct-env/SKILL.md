@@ -45,12 +45,16 @@ in a README or in your head: put it in the registry, then prove it with the tool
 | `targets` | A `local` entry with `data: writable-test` and `confirmed_by`. The tool refuses anything else and any non-loopback `base_url`. |
 
 Commands are argument arrays (preferred) or strings; a string runs through
-`bash -c`, except `run.stop`, which runs only as an array. Put the real work in scripts under `clickthrough-tests/stack/`
+`bash -c`, except `run.stop`, which runs only as an array: a string there is
+a description and `down` skips it. Put the real work in scripts under `clickthrough-tests/stack/`
 (`seed`, `reset`, optional `up`/`down` wrappers for CI) and point `run:` at them.
 Keep beside them: `env.test` (variable names and local-only values for people
 to export), `accounts.md` (each test account: role, tenant, how to sign in) and
 `README.md` (what runs, every stand-in and what it does not cover, what a fresh
-machine needs). Full reference: `docs/environments.md`.
+machine needs). Global options (`--project`, `--target`, `--timeout`) go before the
+subcommand; `up` also takes `--wait SECONDS` and `--reinstall`. `status` prints
+JSON and exits 0 only when everything is up and healthy. Full reference:
+`docs/environments.md`.
 
 Plus, when the product sends email or messages: a way for tests to read
 every message (a mail catcher for SMTP, the `ct-double` email preset for
@@ -99,7 +103,7 @@ runs are predictable.
    `personas`, and add to `.clickthrough/tool-gaps.md` anything the stack still
    cannot do.
 5. **Prove it from scratch with the tool, not by hand:**
-   `python .clickthrough/bin/ct-env.py down`, then `up` and `seed`; `status`
+   `python3 .clickthrough/bin/ct-env.py down`, then `up` and `seed`; `status`
    says healthy; `personas` lists every role and each variable is set; sign in
    as each role; send one email and read it from the inbox; change some data,
    `reset`, and check it is back; `down` leaves nothing running (the tool

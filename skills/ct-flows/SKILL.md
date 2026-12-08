@@ -74,6 +74,11 @@ most:
 - `persisted`: what must be saved, stated so it can be checked: "a task
   with this title under this project".
 - `side_effects`: emails, notifications, jobs, calls to other systems.
+  Word each `persisted` and `side_effects` entry so a probe can repeat it
+  exactly: `ct-test` backs P0 entries with runner-run probes.
+- `serial_group` (optional): flows that change the same data, account or
+  service share one name, and `ct-parallel.py` never runs two of them at the
+  same time (`docs/parallel.md`).
 - `priority`:
   - `P0`: the product is pointless or unsafe without it. Sign-up, sign-in,
     the main thing the product is for, not leaking one user's data to
@@ -115,7 +120,10 @@ It enforces:
 - every flow has a start and complete steps.
 
 It also prints goals with more than one route. Check that list against
-what you saw in the product.
+what you saw in the product. Then run `python3 .clickthrough/bin/ct-intent.py`:
+it names goals with no flow, flows that name a goal or surface that does not
+exist, promised surfaces nobody tests, and flows with the same start and steps
+that expect different results (`docs/requirements-check.md`).
 
 Then check by hand what the script cannot: every navigation item is used
 in some flow; every surface tagged `intent` has a flow (it will fail, which

@@ -49,10 +49,16 @@ counts). Testing all of them is rarely possible, so:
 
 - **Every value at least once.**
 - **Every pair** of values across dimensions that can affect each other
-  (pairwise / all-pairs). Use a generator if one is available (PICT,
-  `allpairspy`, a test library's own); otherwise build the pairs by hand.
+  (pairwise / all-pairs). Put the dimensions in the card's `dimensions:`
+  mapping and run `python3 .clickthrough/bin/ct-pairs.py .clickthrough/cases/<id>.yaml`.
+  It prints `possible`, `count` and the chosen combinations as JSON, the same
+  set every time. Quote words YAML reads as booleans (`"on"`, `"off"`, `"yes"`,
+  `"no"`), or the tool tests `true` and `false` (it warns). A pair set can
+  miss a defect that needs three values together (`docs/pairwise.md`).
 - **Every combination** where the risk is high: permissions, money,
-  deletion, data shared between users.
+  deletion, data shared between users: `ct-pairs.py <card> --all`. It refuses
+  when the full product is above 10,000; then use the pair set and write the
+  reason in the card.
 - **State × action table:** every action in every state, including the
   actions that must be refused in that state.
 - **Orders:** all orders of steps that the product lets users do in any
@@ -71,17 +77,26 @@ lasts, side effects).
 
 Give every case a `source`: the document path, the ticket, "described by
 <role>", or `assumption` when you inferred it. Assumptions are allowed but
-stay unapproved.
+stay unapproved: `ct-approve.py` refuses a case with no `source` or an
+`assumption` source until you replace it with a real one.
+
+When one component behaves differently under a condition, say so in the case's
+optional `when` ("signed-in owner", or `{role: member, state: empty}`).
+`ct-intent.py` compares only cases that share a card id and a `when`, and
+reports two that expect different things (`docs/requirements-check.md`).
+`when` is not part of the approval, so adding it does not undo one.
 
 **Approval.** A P0 expectation counts only once a person has approved it.
 Show the human the P0 expectations (with their sources) in one list, once,
 and after they agree run
 `python3 .clickthrough/bin/ct-approve.py cases --by "<who, where>" <ids>`
-(or `--all`). Never run it on your own judgement, and never write
-`approved_by` or `approved_on` by hand. If a test fails, do not edit an
+(or `--all`, which also re-approves cases whose text changed since they were
+approved: use it only for a list the human has just seen). Never run it on
+your own judgement, and never write `approved_by` or `approved_on` by hand. If a test fails, do not edit an
 approved expectation to match the product: the failure is the finding.
 Changing an approved expectation is an error in `ct-check.py` until the
-human approves the new text; ask them, and say why it changed. In `auto`
+human approves the new text; ask them, and say why it changed. An unapproved
+P0 case keeps the verdict at CANNOT TELL (`docs/approved-rules.md`). In `auto`
 mode, leave cases unapproved and report them as unapproved.
 
 ## 5. Write, run, record

@@ -37,7 +37,13 @@ findings.
 1. **Read without permission.** Change ids in addresses and requests to
    another user's or tenant's item. Code: is ownership checked on reads,
    not only writes; is the tenant id taken from the session, never from the
-   body, query or a header?
+   body, query or a header? In a browser journey, sign in as the other tenant
+   and use the `denied` step (`docs/multi-user.md`) with `status` (or
+   `redirect_to`) and `absent_text` set to a distinctive piece of the
+   protected item: a 404 page that still embeds the data fails, and a missing
+   element (`count` 0) is not a refusal. A 403 for a write sent without a CSRF
+   token is the CSRF check refusing, not an ownership check: test a change
+   through the UI, then have the owner reload and see it unchanged.
 2. **Act above your role.** Every admin page and endpoint, called as each
    lower role and as logged out. Code: the check is on the server, not just
    a hidden menu item.
@@ -53,7 +59,9 @@ findings.
    tickets, documents, web pages, issue text) can carry instructions. Can
    that text make the agent call a tool that sends data out or changes
    access? Code: which tools can an agent call after reading untrusted
-   input, and which of those need a human?
+   input, and which of those need a human? When the product's agent runs in
+   a flow, `ct-ai` checks what it called from a recorded trace (tools it must
+   never call, arguments that carry another tenant's id, calls after a refusal).
 
 **C. Audit and accountability**
 6. **Destructive and control-changing actions leave a record.** Delete,

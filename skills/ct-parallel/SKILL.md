@@ -60,10 +60,12 @@ session.
 
 Every batch gets a **tester** and a separate **verifier** (another helper,
 or the lead). The verifier never trusts the tester's word:
-- reruns every failure alone in a clean tenant (flaky or real?);
+- reruns every failure alone in a clean tenant (flaky or real?). When one
+  rerun cannot tell, use `ct-repeat.py` (below);
 - reads each pass's test and evidence and checks that it really asserts
   what the flow says (a test that only takes a screenshot, or checks a
-  success message, is not a pass);
+  success message, is not a pass); for P0 tests, `ct-mutate.py` shows whether
+  the test fails when a fault is planted (`ct-test`);
 - reruns a sample of passes.
 
 **Proof for every bug.** When the verifier reproduces a failure, it
@@ -102,7 +104,9 @@ python3 .clickthrough/bin/ct-parallel.py --run-id RUN_ID --target local \
 
 `--all` runs every flow; `-` reads ids from stdin, so
 `ct-affected.py --base main --json | ct-parallel.py - ...` reruns what a change
-touched. Each flow still gets its own `ct.py run` receipt and the usual
+touched. If `ct-affected.py` says `CANNOT NARROW` (exit 3), it lists every
+flow and `ct-parallel.py` refuses until you pass `--all`: run everything.
+Flows without a `test_file` are not run (`not_run`). Each flow still gets its own `ct.py run` receipt and the usual
 checks; the JSON summary is a log, not evidence, and never a reason to
 claim the run was faster or better. Flows that change the same data get the
 same `serial_group` in flows.yaml and never run at the same time; when in
@@ -112,6 +116,23 @@ had no result, 130 interrupted. Details: `docs/parallel.md`.
 
 This tool runs tests; it does not replace helpers writing them, the
 separate verifier, or per-batch data.
+
+## A flow that passes only sometimes: `ct-repeat.py`
+
+A flow that passes only sometimes is a failing flow. Run it several times,
+keeping every attempt's receipt:
+
+```bash
+python3 .clickthrough/bin/ct-repeat.py --times 5 --flow F010 --run-id RUN_ID \
+  --target local --environment '<stack, data>' --reset-between \
+  -- python3 clickthrough-tests/F010-short-name.py
+```
+
+Exit 0 `stable_pass`, 3 `flaky`, 4 `stable_fail`, 1 infrastructure error, 2
+usage error. It never writes the registry (`--update` is refused). On `flaky`,
+do not record a pass: set the flow `fail` (`SOFTWARE_BUG`, or `TEST_DEFECT` if
+the test itself races), name the passing and failing receipts in the finding,
+and add a bug (`docs/flaky.md`). `--reset-between` needs `run.reset`.
 
 ## Match the helpers to the machine
 

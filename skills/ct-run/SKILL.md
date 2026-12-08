@@ -31,14 +31,16 @@ Read `.clickthrough/guide.md` now. Its rules apply to everything below.
      flows were not human-checked; the report says "plan not human-approved"
      and lists the unapproved not-applicable and excluded entries.
    - `recheck`: fixes were made after an earlier report. Go straight to
-     `ct-evaluate` in recheck mode.
+     `ct-evaluate` in recheck mode. `ct.py recheck` lists every flow; a
+     changed product invalidates the old receipts.
    - `fix`: the request says "fix", "resolve" or "repair". Run the audit
      first if there is no report for this commit, then follow `ct-fix`.
      Fixing is builder work: say that a fresh session should run
      `ct-run recheck` before anyone calls it ready, and that the new
      evidence needs a new `ct-review.py packet --kind evidence` review.
    - `update`: the product changed since the registry was written. Run
-     `ct-discover` in update mode, then carry on from there.
+     `ct-discover` in update mode (it uses `ct-intent.py` and
+     `ct-affected.py`), then carry on from there.
    - `discover`: the request says "discover", "map" or "list first". Run
      phases 1 to 3 (preflight, discover, catalog with every workflow
      card), save the registry, the code map and the cards, and stop.
@@ -48,7 +50,8 @@ Read `.clickthrough/guide.md` now. Its rules apply to everything below.
      the tester kit. The human looks at the full list; a later session
      tests it with `continue`.
    - `continue`: an earlier session left `.clickthrough/next.md` (or ran in
-     `discover` mode). Read it and `batches.md`, then, before the next
+     `discover` mode). Read it and `batches.md`; `ct.py resume` lists the
+     flows not yet passing and the stale evidence. Then, before the next
      batches:
      1. **Retry what was blocked.** The skills and tools may be newer than
         the run that wrote the registry. Re-read `ct-env` and
@@ -60,6 +63,8 @@ Read `.clickthrough/guide.md` now. Its rules apply to everything below.
      2. **Do the depth work that is missing** (`ct-cases` files for P0
         components and workflows); it is part of the batches, not optional.
      3. Then carry on testing the next batches (`ct-parallel`).
+   A user's report that something is broken is not a mode: reproduce it first
+   with `ct-repro`.
    If `.clickthrough/bin/new-run.sh` does not exist, the project is not set
    up yet: load `ct-setup` and follow it first.
 3. **Start the run:** `.clickthrough/bin/new-run.sh --harness <claude|codex|cursor|other> --model <your model id> --mode <mode> --independent <yes|no>`.
@@ -149,17 +154,27 @@ during testing.
    for a subagent), note that in `decisions.md` and carry on.
 2. Tell the human, in this order, in plain words first (the report's "In plain words"): the verdict; the worst things a user will
    hit, in plain words; what you could not verify and why; where the report
-   is; which files you added or changed. Do not soften it and do not pad
+   is; which files you added or changed. `python3 .clickthrough/bin/ct-dashboard.py`
+   writes a local page (`.clickthrough/runs/dashboard.html`, private) with the
+   gate's verdict, flow counts, bugs and evidence links; it decides nothing.
+   For a pull request, `ct-summary.py --run` turns the gate's output into a
+   job summary, annotations and JUnit (`docs/pull-requests.md`). Do not soften it and do not pad
    it. Do not commit anything unless asked.
    If your harness will not let you write `report.md` (some subagents
    cannot), put the whole report in your final message and say plainly that
    the file was not written.
 3. Do not fix anything. If the human asks for fixes, that is a builder's
    job, done in another session, followed by `ct-run recheck`.
+4. Old runs hold screenshots, video and logs, and nothing expires them. Only
+   when the human asks: `python3 .clickthrough/bin/ct-history.py snapshot`
+   first (it keeps each receipt's facts after the run is gone), then
+   `ct-prune.py --older-than 90` to list, and `--delete` to remove runs the
+   registry and bug register do not reference (`docs/retention.md`). Facts kept
+   only in that ledger are history, not release evidence.
 
 ## The words you may use
 
-- **READY**: the authoritative `ct-check.py --require-ready` gate passes: fresh receipts, every flow executed, required coverage checked, P0 expectations and the not-applicable list approved by a person, no blocking serious bugs, and no open critical/high review finding. If the gate says "no current independent review on record", repeat that next to READY.
+- **READY**: the authoritative `ct-check.py --require-ready` gate passes: fresh receipts, every flow executed, required coverage checked, P0 expectations and the not-applicable list approved by a person, no blocking serious bugs, and no open critical/high review finding. If the gate says "no current independent review on record", repeat that next to READY; `--require-review` turns it into CANNOT TELL, and a team that records reviews should use it in CI. Passes recorded with `ct.py record` are agent-reported and keep the verdict at CANNOT TELL unless the gate is run with `--accept-agent-reported`: then READY says how many were.
 - **NOT READY**: a P0 flow failed, or a confirmed critical/high bug remains unresolved.
 - **CANNOT TELL**: the product would not run, P0 flows are unverified, or
   part of the list is still untested. Say how much: "tested X of Y".
