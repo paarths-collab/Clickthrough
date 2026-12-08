@@ -1,0 +1,10 @@
+# Clickthrough read-only MCP server for Codex.
+# Put this table in ~/.codex/config.toml (your own machine), or in a trusted
+# project's .codex/config.toml. Replace the two paths with absolute paths: the
+# Codex docs do not describe variable expansion in these fields.
+# Equivalent command:
+#   codex mcp add clickthrough -- python3 /absolute/path/to/project/.clickthrough/bin/ct-mcp.py --project /absolute/path/to/project
+
+[mcp_servers.clickthrough]
+command = "python3"
+args = ["/absolute/path/to/project/.clickthrough/bin/ct-mcp.py", "--project", "/absolute/path/to/project"]

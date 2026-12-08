@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "hooks": {
+    "stop": [
+      {
+        "command": "python3 .clickthrough/bin/ct-cursor-hook.py",
+        "timeout": 60,
+        "loop_limit": 1
+      }
+    ]
+  }
+}

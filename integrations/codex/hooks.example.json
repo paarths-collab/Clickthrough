@@ -1,0 +1,17 @@
+{
+  "description": "Clickthrough: before the agent finishes, report stale or failing evidence",
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"$(git rev-parse --show-toplevel)/.clickthrough/bin/ct-hook.py\"",
+            "timeout": 60,
+            "statusMessage": "Checking Clickthrough evidence"
+          }
+        ]
+      }
+    ]
+  }
+}
