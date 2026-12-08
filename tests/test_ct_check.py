@@ -193,6 +193,22 @@ class CheckTest(unittest.TestCase):
         self.assertIn("Bugs: 1 open (high 1)", out)
         self.assertEqual(self.verdict(out), "NOT READY")
 
+    def test_an_empty_proof_file_is_named_as_empty(self):
+        reg = copy.deepcopy(BASE)
+        reg["flows"][0].update(status="fail", failure_class="FLOW_BROKEN", finding="broken", bug="B001")
+        bug = {"id": "B001", "title": "Home is broken", "severity": "high", "status": "open", "how_known": "ran",
+               "flows": ["F1"], "proof": [".clickthrough/proof/B001/F1.txt"]}
+
+        def empty(root):
+            path = root / ".clickthrough/proof/B001/F1.txt"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("")
+        code, out = self.run_check(reg, bugs=[bug], mutate=empty)
+        self.assertEqual(code, 1, out)
+        self.assertIn("bug B001: proof file is empty: .clickthrough/proof/B001/F1.txt", out)
+        self.assertNotIn("has no proof file", out)
+        self.assertNotIn("ct-history.py snapshot", out)
+
     def test_bug_found_by_running_needs_proof_recording(self):
         reg = copy.deepcopy(BASE)
         reg["flows"][0].update(status="fail", failure_class="FLOW_BROKEN", finding="broken", bug="B001")

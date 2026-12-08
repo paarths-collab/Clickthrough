@@ -242,3 +242,11 @@ pass, and refuses unknown encodings and deeply nested JSON cleanly.
 `ct-inventory.py` opens only regular files (a FIFO named like source code no
 longer hangs it) and reports a Python file its parser cannot handle. The quick
 check's run inside the Docker sandbox says DOCKER MODE instead of LOCAL MODE.
+
+`ct-github.py`, `ct-new-run.py` and `ct-affected.py` now leave out exactly what
+the product fingerprint leaves out: a nested folder named like the pack's own
+(`src/.agents/`) is product, so `ct-github.py` no longer posts a pass for a tree
+with such an uncommitted change, while untracked tool caches and the root
+`.mcp.json` no longer count as changes. `ct.py` accepts `--project` after any
+command. `ct-approve.py list` shows test approvals and the changed tests
+waiting for one. The Stop hook checks again when a shared test helper changes.

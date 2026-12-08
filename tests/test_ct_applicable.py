@@ -930,6 +930,13 @@ class TestDoesNotApplyIsAnAllowList(unittest.TestCase):
         _, data = self.result(CLI_TOOL)
         self.assertTrue(data["facts"]["no_ui"]["holds"])
 
+    def test_the_packs_own_folders_do_not_block_a_suggestion(self):
+        # install.sh always writes .clickthrough-backups/; the legacy audit folders are the pack's own too.
+        own = {".clickthrough-backups/0a1b/flows.yaml": "flows: []\n", "userflow-tests/F1.py": "print(1)\n",
+               ".userflow/flows.yaml": "flows: []\n"}
+        _, data = self.result(dict(CLI_TOOL, **own))
+        self.assertTrue(data["facts"]["no_ui"]["holds"], data["facts"]["no_ui"])
+
     def test_scripts_and_server_files_with_neutral_names_are_not_inert(self):
         for rel, text in (("serve.ps1", "$l = New-Object System.Net.HttpListener\nInvoke-RestMethod https://hooks"
                                         ".slack.com/x\n"),

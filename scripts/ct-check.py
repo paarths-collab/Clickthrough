@@ -1252,27 +1252,33 @@ def main():
                         err(f"bug {b.get('id')}: {b.get('how_known')} needs confidence: high, medium or low")
                 if b.get("how_known") == "ran" and b.get("status") in ("open", "fixed"):
                     proof = [str(x) for x in (b.get("proof") or [])]
-                    present = []
+                    present, empty = [], []
                     for x in proof:
                         try:
                             local_file(root, x)
                             present.append(x)
-                        except ValueError:
-                            pass
+                        except ValueError as exc:
+                            if str(exc).startswith("empty file"):
+                                empty.append(x)
+                    if empty:
+                        err(f"bug {b.get('id')}: proof file is empty: {', '.join(empty)}; record the video, trace or "
+                            "transcript again")
+                    missing = [x for x in proof if x not in present and x not in empty]
                     # .clickthrough/proof/ is Git-ignored (it may hold personal data), so a clone has none of it.
                     # The committed ledger's record of an executed failure of the bug's flow stands in for it.
-                    ledgered = proof and len(present) < len(proof) and ledger_failure_of(b)
+                    ledgered = missing and ledger_failure_of(b)
                     if ledgered:
-                        warn(f"bug {b.get('id')}: its proof files are not in this checkout ({', '.join(x for x in proof if x not in present)}); "
+                        warn(f"bug {b.get('id')}: its proof files are not in this checkout ({', '.join(missing)}); "
                              f"the failing run recorded in {LEDGER} ({ledgered}) stands in for them")
-                    elif not present:
+                    elif empty and not missing:
+                        pass  # reported above
+                    elif not present and not empty:
                         err(f"bug {b.get('id')}: found by running but has no proof file; the verifier records "
                             "a video and trace (screens) or a transcript (API, CLI) in .clickthrough/proof/. That folder "
                             "is not committed, so a clone needs the ledger instead: run ct-history.py snapshot and "
                             f"commit {LEDGER}, whose record of the failing run then stands in for the proof")
-                    elif len(present) < len(proof):
-                        err(f"bug {b.get('id')}: proof file missing: "
-                            + ", ".join(x for x in proof if x not in present))
+                    elif missing:
+                        err(f"bug {b.get('id')}: proof file missing: " + ", ".join(missing))
                     recording = (".webm", ".mp4", ".mov", ".gif", ".cast", ".zip", ".txt", ".har", ".log", ".json")
                     if present and not any(x.lower().endswith(recording) for x in present):
                         warn(f"bug {b.get('id')}: proof has no recording (video, trace or transcript), "

@@ -225,6 +225,12 @@ class ChangeAwareWordingTest(unittest.TestCase):
             self.assertIn(words, run)
         self.assertIn("ct-approve.py inventory", read("skills/ct-discover/SKILL.md"))
 
+    def test_no_doc_tells_users_to_pass_the_ledger_with_path(self):
+        # ct-guard keeps the ledger append-only by default; passed with --path it is compared as a plain file,
+        # so every ct-history.py snapshot append would fail the guard.
+        for rel in ("docs/approved-rules.md", "docs/history.md", "docs/pull-requests.md", "docs/quickstart.md"):
+            self.assertNotIn("--path .clickthrough/history.jsonl", read(rel), rel)
+
     def test_mutate_section_says_it_judges_like_ct_py_run_and_names_the_placeholder_limit(self):
         text = " ".join(section(read("skills/ct-test/SKILL.md"), "Would the test notice? `ct-mutate.py`").split())
         self.assertIn("as `ct.py run` does", text)

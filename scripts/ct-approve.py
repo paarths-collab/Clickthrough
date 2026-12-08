@@ -38,7 +38,8 @@ the scope changes, not when flows are run.
 expectation, source, approver and date, and whether the approval is still
 current (the expectation, source or flow changed, or the cited document
 changed or is gone), then the cases not approved yet, the plan approval and
-the inventory review, each with the same current / not current answer.
+the inventory review and the test approvals, each with the same current / not
+current answer, and the changed tests still waiting for approval.
 
 `inventory` records the reconciliation of .clickthrough/inventory.json as
 `inventory_review` in flows.yaml: reviewer, date, notes, and the inventory's
@@ -377,7 +378,51 @@ def list_approvals(root, registry, approvals):
     else:
         plan = {"status": "not_approved"}
     return {"cases": cases, "not_approved": not_approved, "unreadable_cards": [p for p, _, _ in problems],
-            "plan": plan, "inventory_review": inventory_review_status(root, registry)}
+            "plan": plan, "inventory_review": inventory_review_status(root, registry),
+            "tests": test_approval_status(root, registry, approvals), "tests_waiting": tests_waiting(root, registry, approvals)}
+
+
+def test_approval_status(root, registry, approvals):
+    """Each recorded test approval: flow, test file, approver, date, and whether it still matches the test
+    file and shared helpers as they are now (what the gate compares)."""
+    pins = approvals.get("tests")
+    if not isinstance(pins, dict):
+        return []
+    flows = {f.get("id"): f for f in registry.get("flows") or [] if isinstance(f, dict)}
+    support = support_digest(root, registry)
+    out = []
+    for fid, pin in sorted(pins.items(), key=lambda item: str(item[0])):
+        if not isinstance(pin, dict):
+            continue
+        entry = {"flow": fid, "test_file": pin.get("test_file"), "approved_by": pin.get("approved_by"),
+                 "approved_on": str(pin.get("approved_on") or "")}
+        flow = flows.get(fid)
+        if flow is None:
+            status = "flow_missing"
+        elif flow.get("test_file") != pin.get("test_file"):
+            status = "test_file_changed"
+        else:
+            try:
+                same = content_digest(check.local_file(root, pin.get("test_file"), nonempty=False)) == pin.get("test_sha256")
+            except ValueError:
+                same = None
+            if same is None:
+                status = "test_missing"
+            elif not same:
+                status = "test_changed"
+            else:
+                status = "current" if pin.get("test_support_sha256") == support else "helpers_changed"
+        out.append({**entry, "status": status})
+    return out
+
+
+def tests_waiting(root, registry, approvals):
+    """Flows whose changed test the gate holds until a person approves it, or None when the history cannot
+    be read (then nobody can tell from here)."""
+    try:
+        return changed_tests(root, registry, approvals)
+    except (OSError, ValueError, TypeError, AttributeError, yaml.YAMLError):
+        return None
 
 
 def inventory_review_status(root, registry):
@@ -438,6 +483,22 @@ def print_list(data):
                  "inventory_unreadable": "cannot tell: .clickthrough/inventory.json cannot be read"}[review["status"]]
         print(f"Inventory review: by {review['reviewer']} on {review['reviewed_on'] or 'an unrecorded date'}, "
               f"{review['items_count'] if review['items_count'] is not None else 'an unrecorded number of'} entries; {state}")
+    tests = data["tests"]
+    print("\nTest approvals (a changed test after a recorded failure, read by a person):"
+          + ("" if tests else " none recorded"))
+    for t in tests:
+        state = {"current": "current", "test_changed": "NOT CURRENT: the test file changed since",
+                 "helpers_changed": "NOT CURRENT: the shared test helpers changed since",
+                 "test_file_changed": "NOT CURRENT: the flow names another test file now",
+                 "test_missing": "NOT CURRENT: the test file is gone",
+                 "flow_missing": "NOT CURRENT: the flow is no longer in flows.yaml"}[t["status"]]
+        print(f"  {t['flow']}  {t['test_file']}: approved by {t['approved_by']} on {t['approved_on']}; {state}")
+    waiting = data["tests_waiting"]
+    if waiting is None:
+        print("Changed tests waiting for approval: cannot tell (the run history cannot be read)")
+    elif waiting:
+        print("Changed tests waiting for a person's approval: " + ", ".join(waiting)
+              + " (after the person read the change: ct-approve.py test FLOW... --by ...)")
 def approve_test(root, registry, approvals, flow_id, by, on):
     """Pin the current content of one flow's test file. Returns an error message, or None."""
     flows = [f for f in registry.get("flows") or [] if isinstance(f, dict) and f.get("id") == flow_id]

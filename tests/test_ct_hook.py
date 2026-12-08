@@ -105,6 +105,17 @@ class HookTest(unittest.TestCase):
             (root / 'value.txt').write_text('broken again')
             self.assertEqual(self.hook(root)['decision'], 'block')  # a new change is checked again
 
+    def test_a_changed_shared_helper_is_checked_again(self):
+        # Receipts bind the shared helpers (test_support_sha256); the state key must change with them.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.ready_project(root)
+            self.assertEqual(self.hook(root), {})
+            (root / 'clickthrough-tests' / 'helper.py').write_text('X = 2\n')
+            result = self.hook(root)
+            self.assertEqual(result.get('decision'), 'block', result)
+            self.assertIn('F1', result['reason'])
+
     def test_stop_hook_active_allows_even_when_stale(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

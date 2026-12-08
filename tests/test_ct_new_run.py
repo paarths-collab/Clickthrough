@@ -62,6 +62,14 @@ class NewRunDirtyTest(unittest.TestCase):
             "app/page.js": hashlib.sha256(b"changed\n").hexdigest(),
         })
 
+    def test_files_the_fingerprint_leaves_out_are_not_dirty(self):
+        self.commit()
+        self.write(".pytest_cache/README.md", "cache\n")
+        self.write("app/__pycache__/page.cpython-311.pyc", "x\n")
+        self.write(".mcp.json", "{}\n")
+        self.write("src/.agents/notes.md", "product\n")
+        self.assertEqual(list(self.new_run()["dirty"]), ["src/.agents/notes.md"])
+
     def test_staged_change_is_dirty(self):
         self.commit()
         self.write("app/page.js", "staged\n")
