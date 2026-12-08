@@ -121,7 +121,7 @@ at the viewport, one verdict:
 
 | Verdict | Meaning | Passes |
 |---|---|---|
-| `same` | No more than `--max-changed` of the compared pixels differ by more than `--tolerance` in any channel. | yes |
+| `same` | No more than `--max-changed` of the compared pixels differ by more than `--tolerance` in any channel. When the step is `same` only because `--tolerance` or `--max-changed` was set looser than the defaults, it is labelled: `"loosened": true`, outcome `same_loosened`, and the assertion reads `SAME ONLY WITH LOOSENED SETTINGS` (see below). | yes |
 | `changed` | More pixels changed, or the image size differs (both sizes reported). | no |
 | `cannot compare` | The screenshot or baseline cannot be decoded, is too large, was altered, is missing from the run, or ignore regions exceed `--max-ignored`. | no |
 | `no baseline` | Nobody has approved what this step should look like. | no |
@@ -135,10 +135,34 @@ Options and defaults:
 | Option | Default | Meaning |
 |---|---|---|
 | `--viewport` | `1280x800` | Which baselines to use. |
-| `--tolerance` | `16` | Per-channel difference (0-255) treated as anti-aliasing noise. |
+| `--tolerance` | `2` | Per-channel difference (0-255) not counted as a change. |
 | `--max-changed` | `0` | Fraction of compared pixels allowed to change and still be `same`. The verdict is decided on the exact pixel counts (`changed_pixels > max_changed x compared_pixels`), so with the default one changed pixel in any size of image is `changed`. |
 | `--max-ignored` | `0.25` | Above this ignored fraction the step cannot be compared. |
 | `--max-regions` | `20` | Changed regions listed per step; the total is always reported. |
+
+Every compared step reports the `tolerance` it was compared with and
+`max_changed_pixels`, the most changed pixels it could have and still be
+`same`; the assertion's expected text names both.
+
+Why the default tolerance is 2: five captures of the same pages (two
+viewports, a 1280x3702 page among them) in one browser image were
+bit-identical, with zero changed pixels even at tolerance 0. Rendering in a
+fixed environment has no anti-aliasing noise to absorb, so a higher default
+only hides real changes: at 16, a button whose colour moved by 16/255 per
+channel passed. 2 leaves room for rounding and still counts any change a
+person could see. A different machine or browser build changes far more than
+a few levels (text shifts by whole pixels), so raising the tolerance does not
+make baselines portable; take them in the same environment instead.
+
+Loosening is allowed but never silent. If a step is `same` only because of a
+`--tolerance` above 2 or a nonzero `--max-changed` (it would be `changed` with
+the defaults), the step carries `"loosened": true` and
+`changed_pixels_at_defaults`, the report lists it in `loosened_steps` with a
+`notice`, the notice is printed to stderr, and the assertion's observed text
+starts with `SAME ONLY WITH LOOSENED SETTINGS`. It still passes: the person
+who chose the setting decides, and the result says what they decided.
+`--tolerance 255` makes every image of the right size `same`, so read such a
+result as "not compared".
 
 For each compared step the JSON output reports the changed pixel count and
 fraction (rounded to six decimals for display only; a single changed pixel in a
@@ -157,7 +181,7 @@ run overwrites it.
 The output includes runner assertions:
 
 ```json
-{"expected": "[visual checkout step 3 @1280x800] screenshot matches the baseline approved by product owner, in chat on 2026-12-08 (per-channel tolerance 16, at most 0.0000% of pixels changed)",
+{"expected": "[visual checkout step 3 @1280x800] screenshot matches the baseline approved by product owner, in chat on 2026-12-08 (per-channel tolerance 2, at most 0 changed pixel(s))",
  "observed": "CHANGED: 6000 of 1019520 compared pixels changed (0.5885%) in 2 region(s); 0.4% of the image ignored (1 region(s)); diff .clickthrough/runs/browser-1/visual/checkout/step-3-diff.png",
  "passed": false, "outcome": "changed", "flow": "checkout", "step": "3"}
 ```

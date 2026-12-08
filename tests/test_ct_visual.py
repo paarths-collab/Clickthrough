@@ -205,11 +205,48 @@ class CompareTests(Project):
 
     def test_one_pixel_change_under_tolerance_is_same(self):
         self.approve(1, self.write("shots/base.png", encode(64, 48, page(64, 48))))
-        self.shot(1, page(64, 48, change=(5, 5, (250, 250, 250, 255))))
+        self.shot(1, page(64, 48, change=(5, 5, (253, 253, 253, 255))))
         code, report, _ = self.compare()
         self.assertEqual((code, report["steps"][0]["verdict"]), (0, "same"))
-        code, report, _ = self.compare("--tolerance", "2")
+        self.assertNotIn("loosened", report["steps"][0])
+        code, report, _ = self.compare("--tolerance", "1")
         self.assertEqual((code, report["steps"][0]["verdict"], report["steps"][0]["changed_pixels"]), (4, "changed", 1))
+
+    def test_default_tolerance_counts_a_small_colour_change(self):
+        # A button face changed by 5/255 per channel: identical captures of one page were bit-identical,
+        # so a default that hid this would hide a real change.
+        self.approve(1, self.write("shots/base.png", encode(64, 48, page(64, 48, block=(4, 4, 10, 6)))))
+        cur = [bytearray(r) for r in page(64, 48, block=(4, 4, 10, 6))]
+        for y in range(4, 10):
+            cur[y][4 * 4:14 * 4] = b"\x25\x45\x85\xff" * 10
+        self.shot(1, cur)
+        code, report, _ = self.compare()
+        step = report["steps"][0]
+        self.assertEqual((code, step["verdict"], step["changed_pixels"]), (4, "changed", 60))
+        self.assertEqual((step["tolerance"], step["max_changed_pixels"]), (2, 0))
+        self.assertEqual((report["tolerance"], report["default_tolerance"]), (2, 2))
+        self.assertIn("tolerance 2, at most 0 changed pixel(s)", report["assertions"][0]["expected"])
+
+    def test_a_pass_reached_only_with_loosened_settings_is_labelled(self):
+        self.approve(1, self.write("shots/base.png", encode(64, 48, page(64, 48, block=(4, 4, 10, 6)))))
+        self.shot(1, page(64, 48))   # the block is gone
+        for extra in (("--tolerance", "255"), ("--max-changed", "1")):
+            with self.subTest(extra=extra):
+                code, report, err = self.compare(*extra)
+                step, check = report["steps"][0], report["assertions"][0]
+                self.assertEqual((code, step["verdict"], step["loosened"]), (0, "same", True))
+                self.assertEqual(step["changed_pixels_at_defaults"], 60)
+                self.assertEqual(report["loosened_steps"], ["1"])
+                self.assertEqual(check["outcome"], "same_loosened")
+                self.assertTrue(check["observed"].startswith("SAME ONLY WITH LOOSENED SETTINGS"), check["observed"])
+                self.assertIn("only with loosened settings", err)
+        # Loosened settings on a step that is the same anyway: a plain "same".
+        self.shot(1, page(64, 48, block=(4, 4, 10, 6)))
+        code, report, err = self.compare("--tolerance", "255", "--max-changed", "1")
+        self.assertEqual((code, report["steps"][0]["verdict"]), (0, "same"))
+        self.assertNotIn("loosened", report["steps"][0])
+        self.assertNotIn("loosened_steps", report)
+        self.assertEqual(err, "")
 
     def test_one_changed_pixel_in_a_large_image_is_changed(self):
         # 1280x3000 has 3.84 million pixels: one changed pixel is a fraction that rounds to 0.0 at
@@ -225,6 +262,7 @@ class CompareTests(Project):
         # the threshold is still honoured on the exact counts
         code, report, _ = self.compare("--max-changed", str(1 / (width * height)))
         self.assertEqual((code, report["steps"][0]["verdict"]), (0, "same"))
+        self.assertEqual((report["steps"][0]["max_changed_pixels"], report["steps"][0]["loosened"]), (1, True))
 
     def test_files_over_the_size_limit_are_refused_before_reading(self):
         path = self.write("shots/big.png", encode(64, 48, page(64, 48)))

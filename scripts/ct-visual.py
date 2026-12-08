@@ -12,7 +12,9 @@ pixel by pixel, writes a diff PNG into the run folder and prints JSON with
 runner assertions (expected / observed / passed); when CT_ASSERTIONS_FILE is
 set they are appended to it.
 
-Verdicts: same, changed, cannot compare, no baseline. Only "same" passes.
+Verdicts: same, changed, cannot compare, no baseline. Only "same" passes. A step that is
+"same" only because --tolerance or --max-changed was loosened beyond the defaults is labelled
+loosened (verdict "same", "loosened": true, and the assertion says so), never a plain "same".
 Exit 0: every step is the same. 4: a change, a step that cannot be compared or
 has no baseline. 1: invalid input. Standard library and PyYAML only; PNG is
 decoded here (8-bit greyscale, grey+alpha, RGB, RGBA, palette; not interlaced).
@@ -53,6 +55,9 @@ SHOT = re.compile(r'^step-([0-9]+(?:-[A-Za-z0-9_.-]+)?)\.png$')
 VIEWPORT = re.compile(r'^([1-9][0-9]{0,4})x([1-9][0-9]{0,4})$')
 IGNORE = re.compile(r'^\s*([0-9]+)\s*,\s*([0-9]+)\s*,\s*([0-9]+)\s*,\s*([0-9]+)\s+(\S.*?)\s*$')
 CELL = 16                    # changed pixels are clustered on a 16 px grid
+# Per-channel difference not counted as a change. Repeated captures of the same page in one browser image
+# were bit-identical, so this is only room for rounding; a difference a person could see is counted.
+DEFAULT_TOLERANCE = 2
 DIM = bytes(255 - (255 - v) // 4 for v in range(256))   # faded baseline under the diff marks
 BYTE = (255).__and__
 FLAT = re.compile(b'\\x00{16,}')
@@ -651,16 +656,33 @@ def compare(root, args):
         item.update(found)
         # Decide on the integer counts: changed_fraction is rounded for display and can round a few
         # changed pixels in a large image down to 0.0.
-        over = found['changed_pixels'] > args.max_changed * found['compared_pixels']
-        item['verdict'] = 'changed' if over else 'same'
+        limit = args.max_changed * found['compared_pixels']
+        # For a whole count, "more than limit" is "more than floor(limit)": the most changed pixels still "same".
+        item.update(tolerance=args.tolerance, max_changed_pixels=int(limit))
+        item['verdict'] = 'changed' if found['changed_pixels'] > limit else 'same'
+        if item['verdict'] == 'same' and (args.tolerance > DEFAULT_TOLERANCE or args.max_changed > 0):
+            # Would the defaults have called it changed? Then "same" is only the loosened settings' doing.
+            strict = found['changed_pixels']
+            if args.tolerance != DEFAULT_TOLERANCE:
+                strict = compare_images(base, cur, DEFAULT_TOLERANCE, entry['ignore'], 0)[0]['changed_pixels']
+            if strict:
+                item.update(loosened=True, changed_pixels_at_defaults=strict)
         if found['changed_pixels']:
             out_dir.mkdir(parents=True, exist_ok=True)
             target = out_dir / f'step-{step}-diff.png'
             target.write_bytes(png_bytes(base.width, base.height, diff))
             item['diff'] = str(target.relative_to(root))
         results.append(item)
-    return {'flow': args.flow, 'run': args.run, 'viewport': viewport, 'tolerance': args.tolerance,
-            'max_changed_fraction': args.max_changed, 'max_ignored_fraction': args.max_ignored,
+    loosened = [r['step'] for r in results if r.get('loosened')]
+    report = {'flow': args.flow, 'run': args.run, 'viewport': viewport, 'tolerance': args.tolerance,
+              'default_tolerance': DEFAULT_TOLERANCE, 'max_changed_fraction': args.max_changed,
+              'max_ignored_fraction': args.max_ignored}
+    if loosened:
+        report['loosened_steps'] = loosened
+        report['notice'] = (f'step(s) {", ".join(loosened)} are "same" only with loosened settings (--tolerance '
+                            f'{args.tolerance}, --max-changed {args.max_changed}); with the defaults (tolerance '
+                            f'{DEFAULT_TOLERANCE}, no changed pixel) they are changed')
+    return {**report,
             'steps': results, 'assertions': [assertion(args.flow, r, args) for r in results]}
 
 
@@ -670,20 +692,27 @@ def assertion(flow, r, args):
         expected = f'{label} screenshot matches an approved baseline'
         observed = 'NO BASELINE: ' + r['reason']
     else:
+        allowed = (f'at most {r["max_changed_pixels"]} changed pixel(s)' if 'max_changed_pixels' in r
+                   else f'at most {args.max_changed:.4%} of pixels changed')
         expected = (f'{label} screenshot matches the baseline approved by {r["approved_by"]} on {r["approved_on"]} '
-                    f'(per-channel tolerance {args.tolerance}, at most {args.max_changed:.4%} of pixels changed)')
+                    f'(per-channel tolerance {args.tolerance}, {allowed})')
         if r['verdict'] == 'cannot compare':
             observed = 'CANNOT COMPARE: ' + r['reason']
         elif 'changed_pixels' not in r:
             observed = 'CHANGED: ' + r['reason']
         else:
-            observed = (f'{r["verdict"].upper()}: {r["changed_pixels"]} of {r["compared_pixels"]} compared pixels '
+            verdict = 'SAME ONLY WITH LOOSENED SETTINGS' if r.get('loosened') else r['verdict'].upper()
+            observed = (f'{verdict}: {r["changed_pixels"]} of {r["compared_pixels"]} compared pixels '
                         f'changed ({r["changed_fraction"]:.4%}) in {r["regions_total"]} region(s); '
                         f'{r["ignored_fraction"]:.1%} of the image ignored ({r["ignore_regions"]} region(s))')
+            if r.get('loosened'):
+                observed += (f'; with the defaults (tolerance {DEFAULT_TOLERANCE}, no changed pixel) '
+                             f'{r["changed_pixels_at_defaults"]} pixel(s) changed')
             if r.get('diff'):
                 observed += f'; diff {r["diff"]}'
+    outcome = 'same_loosened' if r.get('loosened') else r['verdict'].replace(' ', '_')
     return {'expected': expected, 'observed': observed, 'passed': r['verdict'] == 'same',
-            'outcome': r['verdict'].replace(' ', '_'), 'flow': flow, 'step': r['step']}
+            'outcome': outcome, 'flow': flow, 'step': r['step']}
 
 
 def append_assertions(path, items):
@@ -725,10 +754,12 @@ def main(argv=None):
     cmp_.add_argument('--step', action='append', help='compare only this step (repeatable)')
     cmp_.add_argument('--image', action='append', metavar='STEP=PATH', help='use this screenshot for STEP (repeatable)')
     cmp_.add_argument('--viewport', default='1280x800', help='viewport of the run (default 1280x800)')
-    cmp_.add_argument('--tolerance', type=int, default=16,
-                      help='per-channel difference (0-255) treated as anti-aliasing noise (default 16)')
+    cmp_.add_argument('--tolerance', type=int, default=DEFAULT_TOLERANCE,
+                      help=f'per-channel difference (0-255) not counted as a change (default {DEFAULT_TOLERANCE}); '
+                           'a step that is "same" only because of a higher value is labelled loosened')
     cmp_.add_argument('--max-changed', type=float, default=0.0,
-                      help='fraction of compared pixels allowed to change and still be "same" (default 0)')
+                      help='fraction of compared pixels allowed to change and still be "same" (default 0); '
+                           'a step that is "same" only because of it is labelled loosened')
     cmp_.add_argument('--max-ignored', type=float, default=0.25,
                       help='cannot compare when ignore regions cover more than this fraction (default 0.25)')
     cmp_.add_argument('--max-regions', type=int, default=20, help='changed regions listed per step (default 20)')
@@ -758,6 +789,8 @@ def main(argv=None):
         print(json.dumps({'error': str(exc)}), file=sys.stderr)
         return 1
     print(json.dumps(report, indent=2))
+    if report.get('notice'):
+        print('Clickthrough: ' + report['notice'], file=sys.stderr)
     return 0 if all(r['verdict'] == 'same' for r in report['steps']) else 4
 
 
