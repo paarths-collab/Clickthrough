@@ -192,11 +192,9 @@ leaves no trace the gate can see. So READY with a current review means "a
 review packet for this product and `flows.yaml` was recorded and none of its
 serious findings is open", never "independently verified".
 
-**Pruning removes review records.** Review records live inside their run
-folder. `ct-prune.py --delete` removes old run folders that `flows.yaml` and
-`bugs.yaml` no longer name, and it does not look at review records, so it can
-delete a run whose review still holds an open critical or high finding. The
-finding then stops blocking READY, and the gate cannot tell it ever existed.
-Before pruning, list the open findings (`ct-check.py --json` gives each one's
-run under `reviews.open_blocking` and `reviews.open_other`), then close them
-with `ct-review.py resolve` or `accept --run-id <run>`, or keep those runs.
+**Pruning keeps review records by default.** Review records live inside their
+run folder. `ct-prune.py` keeps a run whose review holds an open finding or a
+record it cannot verify, and by default also keeps runs whose findings are all
+closed. `--include-reviewed` removes only the latter. See
+[retention](retention.md). Removing a run folder by hand still deletes its
+review records, and the gate cannot tell a deleted finding ever existed.

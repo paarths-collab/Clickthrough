@@ -3,7 +3,8 @@
 `templates/ci-github.yml` runs your flows in GitHub Actions and shows the result
 where reviewers look: the job summary, annotations on the run, and JUnit XML.
 `scripts/ct-summary.py` does the presenting. It posts nothing to any API and
-needs no token.
+needs no token. To post a commit status, check run or comment from a machine
+without Actions, see [GitHub checks](github-checks.md).
 
 ## Set it up
 

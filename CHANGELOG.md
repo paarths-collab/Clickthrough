@@ -64,6 +64,20 @@ runner and not only reported by the test. Quick checks gain several actors per
 journey, a `denied` step, a best-effort simultaneous step and browser-clock
 steps; results after a clock change are marked "browser clock only".
 
+The gate no longer reports READY when a flow's declared probes were skipped,
+missing or failed, when the pass was agent-reported on a flow with probes, or
+when an open review finding sits in an older run. An HTTP probe needs a 2xx
+unless `status` is declared, JSON comparison is type-strict, and a `denied`
+write needs a 400-599 status or an exact `redirect_to`.
+
+`ct-github.py` posts the verdict as a commit status, a check run (GitHub App
+token) or one updatable pull-request comment from any machine. It is a dry run
+unless `--send` is given and refuses to post a pass for a different tree.
+`ct-prune.py` keeps runs that review records, the history ledger or the run
+marker depend on; `--include-reviewed` and `--no-history` lift two of those.
+Skills and the guide now name the tools, and a test checks every script, doc
+and subcommand they reference.
+
 The installer recovers from a stale lock, follows a symlinked rules file inside
 the project, rewrites old test paths during migration, and stops when both old
 and new audit folders exist.
