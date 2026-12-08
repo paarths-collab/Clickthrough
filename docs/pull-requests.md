@@ -1,0 +1,116 @@
+# Results on the pull request
+
+`templates/ci-github.yml` runs your flows in GitHub Actions and shows the result
+where reviewers look: the job summary, annotations on the run, and JUnit XML.
+`scripts/ct-summary.py` does the presenting. It posts nothing to any API and
+needs no token.
+
+## Set it up
+
+1. Copy `templates/ci-github.yml` to `.github/workflows/clickthrough.yml`.
+2. Fill in the two marked places: the toolchain setup, and `CT_TEST_RUNNER`, the
+   command that runs one test file (`node`, `python3`, `npx playwright test`).
+3. Make sure the project passes locally first: `ct-env.py up`, a run, and
+   `ct-check.py --require-ready` (see `docs/runner.md`). CI cannot make an
+   unready project ready.
+
+The job does what you would do by hand:
+
+1. `ct-env.py up` boots the stack as `run.boot` says and waits for the service
+   checks; `ct-env.py seed` follows when `run.seed` is declared.
+2. `ct-new-run.py` starts a run, then `ct.py run --update` executes every local
+   flow that has a `test_file` (with `ct-env.py reset` before each flow when
+   `run.reset` is declared). Each flow gets a receipt from the test's own
+   assertions.
+3. `ct-summary.py --run` runs `ct-check.py --json --require-ready`, writes the
+   summary, annotations and JUnit, and exits non-zero unless the verdict is READY.
+4. The stack is stopped and `.clickthrough/runs/` is uploaded as an artifact.
+
+**Why the job runs the flows.** Receipts live under `.clickthrough/runs/`, which
+the installer Git-ignores. A fresh checkout has none, so a job that only ran the
+gate could never reach READY. Flows for `staging` or `production` targets, flows
+without a `test_file`, and anything else not run in CI stay unverified, and the
+verdict says so.
+
+## What you see
+
+Four outcomes, never blurred:
+
+| Outcome | Meaning | Exit |
+| --- | --- | --- |
+| READY | The checker found every P0 flow passing on current evidence. | 0 |
+| NOT READY | A flow that ran, or a confirmed finding, shows the product failing. | 2 |
+| CANNOT TELL | Evidence is incomplete, stale or invalid. Not a pass, not a confirmed failure. | 2 |
+| ERROR | No trustworthy result: checker missing or crashed, output empty, invalid or self-contradictory. | 1 |
+
+READY is printed only when the JSON says READY, lists no errors, no unverified
+flow and no open critical or high bug, and the checker's exit status (when known)
+is 0. Anything else is an ERROR summary, never a green one.
+
+The job summary leads with the verdict, then what is blocking, a table of flows
+(status, and whether the pass was **executed** by a test or **agent-reported**),
+open critical and high bugs, coverage, approvals outstanding and warnings.
+Annotations (`::error` for blocking items, `::warning` for warnings) are capped at
+10 of each kind, GitHub's per-step display limit. JUnit has one testcase per flow
+plus a `release verdict` case: a flow that is neither passed nor failed is
+`skipped`, and a CANNOT TELL verdict is a failure of type `CANNOT_TELL`, so no CI
+system shows it green.
+
+## Using the script directly
+
+```bash
+python3 .clickthrough/bin/ct-summary.py --run                       # run the checker, summarize
+python3 .clickthrough/bin/ct-check.py --json --require-ready > check.json; code=$?
+python3 .clickthrough/bin/ct-summary.py --input check.json --exit-code "$code"
+```
+
+Options: `--markdown FILE` (`-` for standard output; default `$GITHUB_STEP_SUMMARY`
+when set, appended, else standard output), `--annotations`, `--junit FILE`,
+`--accept-agent-reported` (with `--run`, passed to the checker). Passing
+`--exit-code` lets the script catch a checker that crashed after printing READY.
+Usage mistakes exit 1, never 2.
+
+## Safety choices
+
+- **Strings from the registry are untrusted.** Flow ids, findings, bug ids,
+  warnings and errors are reduced to one line, stripped of control, bidi and
+  zero-width characters, truncated, and escaped: Markdown punctuation is
+  backslash-escaped, `& < >` and `:` and `@` become entities (so no line can start
+  with `::`, nothing autolinks and nothing mentions anyone). Annotation messages
+  escape `%`, CR and LF, and annotation properties also escape `:` and `,`. JUnit
+  is built with an XML library after control characters are removed.
+- `pull_request`, never `pull_request_target`; `permissions: contents: read`;
+  checkout without persisted credentials; actions pinned by full commit SHA.
+  A fork's pull request gets no secrets, so flows that need provider credentials
+  stay unverified there.
+- Nothing from the event or registry is interpolated into a `run:` script: values
+  go through `env:` and argument lists, and registry commands are never parsed by a shell
+  by the loop that runs flows.
+- **The artifact is as public as the repository.** `.clickthrough/runs/` holds
+  raw output, traces and recordings. Read access to the repository is enough to
+  download it. On a public repository, confirm the tests record nothing private
+  or narrow `path` in the upload step. `retention-days` is 14; change it to fit.
+- Runtime files your stack writes inside the project must be Git-ignored, or they
+  change the product fingerprint mid-run and the receipts are refused.
+
+## Updating pinned actions
+
+Each `uses:` line carries the full commit SHA and the version in a comment.
+To move to a new version, find the tag in the action's own repository
+(`actions/checkout`, `actions/setup-python`, `actions/upload-artifact`), copy the
+commit it points to (not a fork's), and update both the SHA and the comment.
+
+## Sources checked
+
+- Step summaries (`GITHUB_STEP_SUMMARY`, 1 MiB per step, append with `>>`),
+  `::error` and `::warning` syntax:
+  https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-commands
+- Escaping of `%`, CR, LF in messages and also `:` and `,` in properties (the
+  rules the official toolkit applies):
+  https://github.com/actions/toolkit/blob/main/packages/core/src/command.ts
+- Ten warning and ten error annotations per step:
+  https://docs.github.com/en/rest/checks/runs
+- Pinning, least privilege, `pull_request_target`, untrusted input via `env:`:
+  https://docs.github.com/en/actions/reference/security/secure-use
+- `upload-artifact` inputs (`path`, `if-no-files-found`, `retention-days`,
+  `include-hidden-files`): https://github.com/actions/upload-artifact

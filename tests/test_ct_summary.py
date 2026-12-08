@@ -1,0 +1,428 @@
+"""Tests for scripts/ct-summary.py (pull-request presentation) and templates/ci-github.yml."""
+import importlib.util
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import unittest
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+import yaml
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SUMMARY = os.path.join(ROOT, "scripts", "ct-summary.py")
+TEMPLATE = os.path.join(ROOT, "templates", "ci-github.yml")
+_spec = importlib.util.spec_from_file_location("ct_summary", SUMMARY)
+CS = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(CS)
+
+HOSTILE = ("Pay | now <script>alert(1)</script> [x](http://evil.example) @octocat `code` **bold** "
+           "::error::forged\n::set-output name=a::b\r\n# heading‮​ %0A")
+
+
+def flow(fid, status="pass", source="executed", finding=""):
+    return {"id": fid, "status": status, "finding": finding, "evidence_source": source}
+
+
+def checker_json(verdict, flows=None, **extra):
+    flows = [flow("F001")] if flows is None else flows
+    data = {"version": 1, "verdict": verdict, "errors": [], "warnings": [],
+            "coverage": {"total": len(flows), "executed": len(flows), "agent_reported": 0, "pass": len(flows)},
+            "flows": flows, "evidence_sources": {}, "approvals": {"plan": "approved", "plan_gaps": [],
+            "unapproved_cases": [], "unapproved_p0_cases": []}, "bugs": []}
+    data.update(extra)
+    return data
+
+
+def summarize(data, exit_code=None):
+    text = data if isinstance(data, str) else json.dumps(data)
+    return CS.interpret(text, exit_code)
+
+
+def cli(*args, env=None, stdin=None):
+    environment = {k: v for k, v in os.environ.items() if k != "GITHUB_STEP_SUMMARY"}
+    environment.update(env or {})
+    return subprocess.run([sys.executable, SUMMARY, *args], capture_output=True, text=True,
+                          env=environment, input=stdin)
+
+
+class VerdictTests(unittest.TestCase):
+    def test_ready_is_ready_only_when_consistent(self):
+        result = summarize(checker_json("READY"), 0)
+        self.assertEqual(result["kind"], CS.READY)
+        markdown = CS.render_markdown(result)
+        self.assertTrue(markdown.startswith("## Clickthrough: READY"))
+        self.assertEqual(CS.EXIT[CS.READY], 0)
+
+    def test_not_ready(self):
+        result = summarize(checker_json("NOT READY", [flow("F001", "fail", finding="Save button does nothing")]), 2)
+        self.assertEqual(result["kind"], CS.NOT_READY)
+        markdown = CS.render_markdown(result)
+        self.assertIn("## Clickthrough: NOT READY", markdown)
+        self.assertIn("Save button does nothing", markdown)
+        self.assertNotIn("Clickthrough: READY", markdown)
+
+    def test_cannot_tell_is_distinct_from_pass_and_fail(self):
+        result = summarize(checker_json("CANNOT TELL (every P0 flow passed, but tested only 1 of 3 flows)",
+                                        [flow("F001"), flow("F002", "untested", None)]), 2)
+        self.assertEqual(result["kind"], CS.CANNOT_TELL)
+        markdown = CS.render_markdown(result)
+        self.assertIn("## Clickthrough: CANNOT TELL", markdown)
+        self.assertIn("not a pass", markdown)
+        self.assertNotIn("## Clickthrough: READY", markdown)
+        self.assertNotIn("## Clickthrough: NOT READY", markdown)
+        self.assertEqual(CS.EXIT[CS.CANNOT_TELL], 2)
+        # In JUnit the gate case is neither a pass nor a plain failure, and the flow is skipped.
+        suite = ET.fromstring(CS.render_junit(result)).find("testsuite")
+        gate = [c for c in suite if c.get("classname") == "clickthrough.gate"][0]
+        self.assertEqual(gate.find("failure").get("type"), "CANNOT_TELL")
+        skipped = [c for c in suite if c.find("skipped") is not None]
+        self.assertEqual([c.get("name") for c in skipped], ["F002"])
+
+    def test_likely_not_ready_stays_cannot_tell(self):
+        result = summarize(checker_json("CANNOT TELL, likely NOT READY (unresolved critical/high findings)"), 2)
+        self.assertEqual(result["kind"], CS.CANNOT_TELL)
+
+    def test_look_alike_verdicts_are_not_ready(self):
+        for verdict in ("READYish", "Ready", "READY-ish (x)", "", "pass", None, 7):
+            result = summarize(checker_json(verdict), 0)
+            self.assertEqual(result["kind"], CS.ERROR, verdict)
+
+    def test_ready_with_accepted_agent_reported_passes_is_marked(self):
+        flows = [flow("F001"), flow("F002", source="agent_reported")]
+        result = summarize(checker_json("READY (1 of 2 passes agent-reported, not executed by a test; accepted)", flows), 0)
+        self.assertEqual(result["kind"], CS.READY)
+        markdown = CS.render_markdown(result)
+        self.assertIn("agent-reported", markdown)
+        self.assertIn("not executed by a test", markdown)
+        gate = ET.fromstring(CS.render_junit(result)).findall(".//testcase")
+        self.assertIsNotNone([c for c in gate if c.get("name") == "F002"][0].find("skipped"))
+        self.assertIn("::warning", "\n".join(CS.render_annotations(result)))
+
+    def test_flow_table_separates_executed_from_agent_reported(self):
+        flows = [flow("F001"), flow("F002", source="agent_reported"), flow("F003", "untested", None)]
+        markdown = CS.render_markdown(summarize(checker_json("CANNOT TELL (x)", flows), 2))
+        self.assertRegex(markdown, r"\| F001 \| pass \| executed \|")
+        self.assertRegex(markdown, r"\| F002 \| pass \| agent-reported \|")
+        self.assertRegex(markdown, r"\| F003 \| untested \| not executed \|")
+
+    def test_sections_for_bugs_coverage_and_approvals(self):
+        data = checker_json("CANNOT TELL (plan not human-approved: 1 not-applicable or excluded entries need a person's approval)",
+                            [flow("F001"), flow("F002", "blocked", None)],
+                            bugs=[{"id": "B1", "status": "open", "severity": "critical"},
+                                  {"id": "B2", "status": "open", "severity": "low"},
+                                  {"id": "B3", "status": "wont_fix", "severity": "high"}],
+                            approvals={"plan": "not human-approved", "plan_gaps": ["surface S9: legacy"],
+                                       "unapproved_p0_cases": ["S1-C1"], "unapproved_cases": []},
+                            coverage={"total": 2, "executed": 1, "agent_reported": 0, "pass": 1, "blocked": 1})
+        markdown = CS.render_markdown(summarize(data, 2))
+        self.assertIn("### Open critical and high bugs", markdown)
+        self.assertRegex(markdown, r"\| B1 \| critical \| open \|")
+        self.assertRegex(markdown, r"\| B3 \| high \| wont\\_fix \|")
+        self.assertNotIn("B2", markdown)
+        self.assertIn("Executed by a test: 1 of 2", markdown)
+        self.assertIn("blocked 1", markdown)
+        self.assertIn("### Approvals outstanding", markdown)
+        self.assertIn("S1\\-C1", markdown)
+
+    def test_ready_that_contradicts_itself_is_an_error(self):
+        cases = {
+            "errors listed": checker_json("READY", errors=["registry broken"]),
+            "unverified flow": checker_json("READY", [flow("F001"), flow("F002", "untested", None)]),
+            "open critical bug": checker_json("READY", bugs=[{"id": "B1", "status": "open", "severity": "critical"}]),
+            "no flows": checker_json("READY", []),
+        }
+        for label, data in cases.items():
+            result = summarize(data, 0)
+            self.assertEqual(result["kind"], CS.ERROR, label)
+            self.assertNotIn("## Clickthrough: READY", CS.render_markdown(result), label)
+
+    def test_checker_exit_status_overrides_a_ready_json(self):
+        for code in (1, 2, 3, 137):
+            result = summarize(checker_json("READY"), code)
+            self.assertEqual(result["kind"], CS.ERROR, code)
+            markdown = CS.render_markdown(result)
+            self.assertNotIn("## Clickthrough: READY", markdown)
+            self.assertIn("## Clickthrough: ERROR", markdown)
+        self.assertEqual(summarize(checker_json("NOT READY"), 3)["kind"], CS.ERROR)
+
+    def test_checker_input_with_its_own_errors_is_cannot_tell(self):
+        # ct-check prints this shape when the registry cannot be read.
+        result = summarize({"verdict": "CANNOT TELL", "errors": ["cannot read .clickthrough/flows.yaml"]}, 1)
+        self.assertEqual(result["kind"], CS.CANNOT_TELL)
+        self.assertIn("cannot read", CS.render_markdown(result))
+
+
+class InvalidInputTests(unittest.TestCase):
+    def assert_error(self, result):
+        self.assertEqual(result["kind"], CS.ERROR)
+        markdown = CS.render_markdown(result)
+        self.assertIn("## Clickthrough: ERROR", markdown)
+        self.assertNotIn("READY\n", markdown.replace("NOT READY", ""))
+        self.assertEqual(CS.EXIT[CS.ERROR], 1)
+
+    def test_empty_invalid_and_wrongly_shaped_json(self):
+        for text in ("", "   \n", "not json", "{", "[1, 2]", "null", '"READY"', "{}", '{"verdict": 3}'):
+            self.assert_error(summarize(text, 0))
+
+    def test_stderr_is_shown_escaped_when_there_is_no_output(self):
+        result = CS.interpret("", 1, "Traceback\n::error::injected\nPyYAML missing")
+        markdown = CS.render_markdown(result)
+        self.assertIn("PyYAML missing", markdown)
+        self.assertFalse([line for line in markdown.splitlines() if line.startswith("::")])
+
+    def test_cli_missing_file_is_exit_1_and_not_green(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            done = cli("--input", os.path.join(tmp, "nope.json"), "--markdown", "-")
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("## Clickthrough: ERROR", done.stdout)
+        self.assertNotIn("## Clickthrough: READY", done.stdout)
+
+    def test_cli_invalid_json_with_every_output(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "r.json"
+            src.write_text("{ truncated")
+            junit = Path(tmp) / "j.xml"
+            done = cli("--input", str(src), "--annotations", "--junit", str(junit), "--markdown", "-")
+            self.assertEqual(done.returncode, 1)
+            self.assertIn("::error title=Clickthrough%3A ERROR::", done.stdout)
+            suite = ET.parse(junit).getroot().find("testsuite")
+            self.assertEqual(suite.get("errors"), "1")
+            self.assertEqual(suite.get("tests"), "1")
+
+    def test_cli_exit_codes_per_verdict(self):
+        cases = [(checker_json("READY"), 0, None), (checker_json("NOT READY", [flow("F1", "fail")]), 2, None),
+                 (checker_json("CANNOT TELL (x)"), 2, None), (checker_json("READY"), 1, "2")]
+        with tempfile.TemporaryDirectory() as tmp:
+            for data, expected, exit_code in cases:
+                src = Path(tmp) / "r.json"
+                src.write_text(json.dumps(data))
+                args = ["--input", str(src), "--markdown", os.path.join(tmp, "out.md")]
+                if exit_code:
+                    args += ["--exit-code", exit_code]
+                self.assertEqual(cli(*args).returncode, expected, (data["verdict"], exit_code))
+
+    def test_cli_input_from_stdin(self):
+        done = cli("--input", "-", "--markdown", "-", stdin=json.dumps(checker_json("READY")))
+        self.assertEqual(done.returncode, 0)
+        self.assertIn("## Clickthrough: READY", done.stdout)
+
+    def test_usage_error_is_not_exit_2(self):
+        # Exit 2 means NOT READY / CANNOT TELL; a usage mistake must not look like one.
+        self.assertEqual(cli().returncode, 1)
+        self.assertEqual(cli("--input", "x", "--run").returncode, 1)
+
+    def test_run_mode_without_a_registry_is_cannot_tell_not_a_pass(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            done = cli("--run", "--project", tmp, "--markdown", "-")
+        self.assertEqual(done.returncode, 2)
+        self.assertIn("## Clickthrough: CANNOT TELL", done.stdout)
+        self.assertNotIn("## Clickthrough: READY", done.stdout)
+
+    def test_step_summary_env_is_appended_to(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "r.json"
+            src.write_text(json.dumps(checker_json("READY")))
+            target = Path(tmp) / "summary.md"
+            target.write_text("earlier step\n")
+            done = cli("--input", str(src), env={"GITHUB_STEP_SUMMARY": str(target)})
+            self.assertEqual(done.returncode, 0)
+            self.assertEqual(done.stdout, "")
+            text = target.read_text()
+            self.assertTrue(text.startswith("earlier step\n"))
+            self.assertIn("## Clickthrough: READY", text)
+
+    def test_unwritable_output_never_reports_success(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "r.json"
+            src.write_text(json.dumps(checker_json("READY")))
+            done = cli("--input", str(src), "--markdown", os.path.join(tmp, "missing-dir", "out.md"))
+        self.assertEqual(done.returncode, 1)
+
+
+class EscapingTests(unittest.TestCase):
+    def hostile_result(self):
+        return summarize(checker_json(
+            "CANNOT TELL (coverage checks not passed: " + HOSTILE + ")",
+            [flow(HOSTILE, "fail", finding=HOSTILE)],
+            errors=[HOSTILE], warnings=[HOSTILE],
+            bugs=[{"id": HOSTILE, "status": "open", "severity": "high"}],
+            approvals={"plan": HOSTILE, "plan_gaps": [HOSTILE], "unapproved_p0_cases": [HOSTILE], "unapproved_cases": []}), 2)
+
+    def test_markdown_has_no_live_markup_from_registry_strings(self):
+        markdown = CS.render_markdown(self.hostile_result())
+        self.assertNotIn("<script", markdown)
+        self.assertNotIn("<", markdown)
+        self.assertNotRegex(markdown, r"(?<!\\)\[x\]")
+        self.assertNotIn("http://evil", markdown)           # the colon is an entity: no autolink
+        self.assertNotIn("@octocat", markdown)
+        self.assertNotIn("::", markdown)
+        self.assertNotIn("‮", markdown)
+        self.assertNotIn("​", markdown)
+        self.assertFalse([line for line in markdown.splitlines() if line.startswith("::")])
+        # Each table row stays on one line and the hostile pipe cannot add a column.
+        rows = [line for line in markdown.splitlines() if line.startswith("| ") and "script" in line]
+        self.assertEqual(len(rows), 2)  # the flow table and the bug table
+        self.assertEqual([len(re.findall(r"(?<!\\)\|", row)) for row in rows], [5, 4])
+
+    def test_newlines_cannot_start_a_new_markdown_line(self):
+        result = summarize(checker_json("CANNOT TELL (x)", [flow("F1", "fail", finding="a\n# Injected heading\n- item")]), 2)
+        markdown = CS.render_markdown(result)
+        self.assertNotIn("\n# Injected", markdown)
+        self.assertFalse([line for line in markdown.splitlines() if line.startswith("- item")])
+
+    def test_long_strings_are_truncated(self):
+        self.assertLessEqual(len(CS.clean("x" * 10000)), CS.MAX_TEXT)
+        self.assertEqual(CS.md("x" * 10000, 50), "x" * 47 + "\\.\\.\\.")
+
+    def test_annotations_are_one_line_each_and_cannot_forge_commands(self):
+        lines = CS.render_annotations(self.hostile_result())
+        self.assertTrue(lines)
+        for line in lines:
+            self.assertEqual(len(line.splitlines()), 1)
+            self.assertRegex(line, r"^::(error|warning) title=[^:,]+::")
+            self.assertNotIn("\r", line)
+            # No second command can start anywhere in the line.
+            self.assertEqual(line.count("::"), 2 + line.split("::", 2)[2].count("::"))
+        joined = "\n".join(lines)
+        self.assertNotIn("\n::error::forged", joined)
+        self.assertNotIn("\n::set-output", joined)
+
+    def test_annotation_escaping_follows_github_rules(self):
+        self.assertEqual(CS.esc_data("50% a\r\nb: c, d"), "50%25 a%0D%0Ab: c, d")
+        self.assertEqual(CS.esc_prop("t: a,b%\r\n"), "t%3A a%2Cb%25%0D%0A")
+        line = CS.annotation("error", "Title: with, comma", "message: with, 100%\nnext")
+        self.assertEqual(line, "::error title=Title%3A with%2C comma::message: with, 100%25 next")
+
+    def test_annotation_count_is_capped_per_kind(self):
+        result = summarize(checker_json("NOT READY", [flow("F%d" % i, "fail", finding="broke") for i in range(40)],
+                                        warnings=["w%d" % i for i in range(40)]), 2)
+        lines = CS.render_annotations(result)
+        self.assertEqual(len([x for x in lines if x.startswith("::error")]), CS.MAX_ANNOTATIONS)
+        self.assertEqual(len([x for x in lines if x.startswith("::warning")]), CS.MAX_ANNOTATIONS)
+        self.assertIn("more", [x for x in lines if x.startswith("::error")][-1])
+
+    def test_cli_stdout_has_only_our_commands_with_hostile_input(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "r.json"
+            src.write_text(json.dumps(checker_json("NOT READY", [flow(HOSTILE, "fail", finding=HOSTILE)],
+                                                   errors=[HOSTILE], warnings=[HOSTILE])))
+            done = cli("--input", str(src), "--annotations", "--markdown", "-")
+        for line in done.stdout.splitlines():
+            if line.startswith("::"):
+                self.assertRegex(line, r"^::(error|warning) title=[A-Za-z%0-9 ]+::")
+        self.assertEqual(done.returncode, 2)
+
+
+class JUnitTests(unittest.TestCase):
+    def test_one_testcase_per_flow_plus_gate_and_well_formed_with_hostile_text(self):
+        flows = [flow("F001"), flow(HOSTILE, "fail", finding=HOSTILE), flow("F3", "blocked", None),
+                 flow("F4", source="agent_reported"), flow("\x00F5\x0b", "untested", None)]
+        result = summarize(checker_json("NOT READY", flows, errors=[HOSTILE]), 2)
+        text = CS.render_junit(result)
+        root = ET.fromstring(text.encode("utf-8"))          # raises when not well formed
+        suite = root.find("testsuite")
+        cases = suite.findall("testcase")
+        self.assertEqual(len(cases), len(flows) + 1)
+        self.assertEqual(suite.get("tests"), str(len(cases)))
+        self.assertEqual(suite.get("failures"), "2")        # the failed flow and the gate
+        self.assertEqual(suite.get("skipped"), "3")
+        self.assertEqual(suite.get("errors"), "0")
+        self.assertEqual(len(re.findall(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", text)), 0)
+        by_name = {c.get("name"): c for c in cases}
+        self.assertEqual(len(by_name["F001"]), 0)
+        self.assertEqual(by_name["F3"].find("skipped").get("message").split(":")[0], "Not verified (blocked)")
+
+    def test_ready_junit_has_no_failure_and_error_junit_has_one_error(self):
+        suite = ET.fromstring(CS.render_junit(summarize(checker_json("READY"), 0))).find("testsuite")
+        self.assertEqual((suite.get("failures"), suite.get("errors"), suite.get("skipped")), ("0", "0", "0"))
+        suite = ET.fromstring(CS.render_junit(summarize("garbage", 0))).find("testsuite")
+        self.assertEqual((suite.get("tests"), suite.get("errors")), ("1", "1"))
+
+    def test_cli_writes_junit_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "r.json"
+            src.write_text(json.dumps(checker_json("NOT READY", [flow("F1", "fail", finding="broke")])))
+            out = Path(tmp) / "nested.xml"
+            cli("--input", str(src), "--junit", str(out), "--markdown", os.path.join(tmp, "o.md"))
+            self.assertEqual(ET.parse(out).getroot().find("testsuite").get("failures"), "2")
+
+
+class TemplateTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.text = Path(TEMPLATE).read_text(encoding="utf-8")
+        cls.doc = yaml.safe_load(cls.text)
+        cls.job = cls.doc["jobs"]["flows"]
+        cls.steps = cls.job["steps"]
+
+    def step_with(self, needle):
+        found = [s for s in self.steps if needle in json.dumps(s)]
+        self.assertTrue(found, needle)
+        return found[0]
+
+    def test_runs_on_pull_request_never_pull_request_target(self):
+        triggers = self.doc.get("on", self.doc.get(True))     # YAML 1.1 reads a bare `on` as True
+        self.assertIn("pull_request", triggers)
+        self.assertNotIn("pull_request_target", self.text.replace("never `pull_request_target`", ""))
+        self.assertNotIn("workflow_run", triggers)
+
+    def test_least_privilege(self):
+        self.assertEqual(self.doc["permissions"], {"contents": "read"})
+        self.assertNotIn("permissions", self.job)
+        self.assertFalse(self.step_with("actions/checkout")["with"]["persist-credentials"])
+
+    def test_every_action_is_pinned_by_full_sha_with_a_version_comment(self):
+        uses = [line for line in self.text.splitlines() if re.match(r"\s*(- )?uses:", line)]
+        self.assertEqual(len(uses), 3)
+        for line in uses:
+            self.assertRegex(line, r"uses: [\w.-]+/[\w.-]+@[0-9a-f]{40} # v\d+\.\d+\.\d+$")
+
+    def test_no_expression_is_interpolated_into_a_run_script(self):
+        for step in self.steps:
+            if "run" in step:
+                self.assertNotIn("${{", step["run"], step.get("name"))
+        env_values = json.dumps([s.get("env") for s in self.steps])
+        self.assertIn("github.sha", env_values)       # untrusted-ish values travel via env
+
+    def test_flows_are_executed_before_the_gate_and_summary_follows(self):
+        names = [json.dumps(s) for s in self.steps]
+        index = lambda needle: next(i for i, n in enumerate(names) if needle in n)
+        order = [index("ct-env.py up"), index("ct.py"), index("ct-summary.py"), index("upload-artifact")]
+        self.assertEqual(order, sorted(order))
+        self.assertIn("ct-new-run.py", names[index("ct.py")])
+        self.assertIn("--run", self.step_with("ct-summary.py")["run"])
+        self.assertIn("--annotations", self.step_with("ct-summary.py")["run"])
+        self.assertIn("--target\", \"local", names[index("ct.py")].replace("\\", ""))
+
+    def test_gate_and_cleanup_run_after_a_failed_step_but_not_when_cancelled(self):
+        self.assertEqual(self.step_with("ct-summary.py")["if"], "${{ !cancelled() }}")
+        self.assertEqual(self.step_with("ct-env.py down")["if"], "${{ always() }}")
+        self.assertNotIn("continue-on-error", self.text)
+
+    def test_artifact_keeps_runs_with_retention(self):
+        step = self.step_with("upload-artifact")
+        self.assertEqual(step["if"], "${{ always() }}")
+        with_ = step["with"]
+        self.assertIn(".clickthrough/runs", with_["path"])
+        self.assertIsInstance(with_["retention-days"], int)
+        self.assertTrue(1 <= with_["retention-days"] <= 90)
+        self.assertIs(with_["include-hidden-files"], True)   # the folder starts with a dot
+        self.assertEqual(with_["if-no-files-found"], "error")
+
+    def test_embedded_python_compiles(self):
+        run = self.step_with("ct.py")["run"]
+        match = re.search(r"python3 - <<'PY'\n(.*?)\nPY\s*$", run, re.S)
+        self.assertTrue(match)
+        compile(match.group(1), "ci-github.yml", "exec")
+
+    def test_template_does_not_gate_without_running(self):
+        # The earlier template ran only the gate against Git-ignored receipts.
+        self.assertNotIn("ct-check.py --require-ready --json", self.text)
+
+
+if __name__ == "__main__":
+    unittest.main()
