@@ -7,12 +7,15 @@ Usage:
 Reads the repository (and the ct-inventory.py code map), records which signals
 it found with file and line, and maps them to check categories with the rule
 table in RULES. Each category is "applies", "does not apply" or "cannot tell".
-"Does not apply" needs a positive reason. For the UI categories that reason is
-a positive classification as a library or command-line tool: a recognised
-package manifest, no server framework or HTTP routes, no UI files, templates or
-UI framework, and every scanned file of a recognised non-UI type. A signal that
-is merely absent gives "cannot tell", which counts as applies until a person
-decides.
+"Does not apply" needs a positive reason with evidence, and the proposal lists
+that evidence; without it the answer is "cannot tell". For the UI categories the
+reason is a command-line entry point or background worker in a repository with a
+recognised package manifest, no server or HTTP handler (framework or standard
+library), no UI files, templates, UI, game or terminal toolkit, no markup written
+by code, and every scanned file of a recognised non-UI type. For the other
+categories it is a site of static pages only: no script files, no page scripts
+and no form posting to another site. A signal that is merely absent gives
+"cannot tell", which counts as applies until a person decides.
 
 Writes one file, .clickthrough/applicability.yaml: a proposal for a person to
 review. It never edits coverage.yaml or flows.yaml and never approves anything.
@@ -94,7 +97,9 @@ DEPS = {
                  "codeigniter4/framework", "yiisoft/yii2", "laminas/laminas-mvc", "spring-boot-starter-web",
                  "spring-boot-starter-webflux", "spring-webmvc", "ktor-server-core", "micronaut-http-server",
                  "quarkus-rest", "quarkus-resteasy", "javalin", "dropwizard-core", "akka-http", "pekko-http",
-                 "phoenix", "plug-cowboy", "vapor", "shelf", "microsoft.aspnetcore", "microsoft.net.sdk.web"},
+                 "phoenix", "plug-cowboy", "vapor", "shelf", "microsoft.aspnetcore", "microsoft.net.sdk.web",
+                 # edge workers answer HTTP requests, and may return pages
+                 "wrangler", "@cloudflare/workers-types", "miniflare"},
     "native_ui": {"electron", "@tauri-apps/api", "react-native", "expo", "pyqt5", "pyqt6", "pyside2", "pyside6",
                   "wxpython", "kivy", "toga", "flet", "tkinter", "flutter", "androidx.compose", "javafx-controls",
                   "microsoft.maui.controls", "use-wpf", "use-windowsforms", "use-maui"},
@@ -130,6 +135,11 @@ DEPS = {
     "upload": {"multer", "formidable", "busboy", "express-fileupload", "python-multipart", "django-storages",
                "carrierwave", "shrine", "uploadthing", "@uppy/", "react-dropzone", "filepond"},
     "cli": {"click", "typer", "commander", "yargs", "cobra", "clap", "thor", "oclif", "@oclif/"},
+    # Games, terminal UIs and site generators: a user interface the UI categories cannot confirm or rule out.
+    "ui_hint": {"pygame", "pyglet", "arcade", "panda3d", "ursina", "textual", "urwid", "prompt-toolkit", "npyscreen",
+                "blessed", "ink", "phaser", "three", "pixi.js", "mkdocs", "mkdocs-material", "sphinx", "docusaurus",
+                "@docusaurus/core", "vitepress", "vuepress", "@11ty/eleventy", "hexo", "jekyll", "mdbook",
+                "docsify"},
 }
 
 # Code patterns, one line at a time, in script and template files (not test code).
@@ -158,12 +168,24 @@ CODE_PATTERNS = {
     "cli": re.compile(r"(\bargparse\.ArgumentParser\(|\btyper\.Typer\(|\bclick\.(?:command|group)\b)"),
     "native_ui": re.compile(r"(\bandroidx\.compose\b|@Composable\b|^\s*import\s+(?:SwiftUI|UIKit|AppKit)\b|"
                             r"\bjavafx\.|\bandroid\.widget\.)"),
+    # Servers written without a framework: the standard library, Go net/http, an edge worker's fetch handler.
+    "http_api": re.compile(r"(\bBaseHTTPRequestHandler\b|\b(?:Threading)?HTTPServer\(|\bhttp\.server\b|"
+                           r"\bhttp\.HandleFunc\(|\bhttp\.ListenAndServe\(|\bhttp\.createServer\(|"
+                           r"\bDeno\.serve\(|\bBun\.serve\(|addEventListener\(\s*['\"]fetch['\"]|"
+                           r"^\s*export\s+default\s*\{\s*(?:async\s+)?fetch\s*\()"),
+    # A user interface the categories cannot confirm: markup written by code, a game or terminal toolkit.
+    "ui_hint": re.compile(r"(<(?:!doctype\s+html|html|body|form|button|input|h1)\b|\bpygame\.display\b|"
+                          r"\bpyglet\.window\b|\barcade\.Window\b|\bcurses\.wrapper\(|\bcurses\.initscr\(|"
+                          r"\btextual\.app\b)", re.I),
 }
 # A PHP file that emits HTML markup is a page, not only script code.
 PHP_HTML = re.compile(r"<(?:!doctype|html|head|body|div|span|form|input|button|table|p|a|ul|ol|li|h[1-6]|"
                       r"section|main|nav|header|footer|select|textarea|label|img)\b", re.I)
 STYLE_PATTERN = re.compile(r"@media\b[^{]*\b(max-width|min-width|orientation|hover|pointer)")
 VIEWPORT = re.compile(r"<meta[^>]+name=[\"']viewport[\"']", re.I)
+# In a page: a script (inline or loaded) and a form that posts to another site are code and an outbound call.
+PAGE_SCRIPT = re.compile(r"<script\b", re.I)
+FORM_ELSEWHERE = re.compile(r"<form\b[^>]*\baction\s*=\s*[\"']?(https?://[^\"'\s>]+)", re.I)
 CONFIG_ENV = re.compile(r"(ENABLE|DISABLE|MODE|FLAG|FEATURE|PROVIDER|BACKEND|DRIVER|REGION|LOCALE|PLAN|TIER)")
 # ct-inventory item kinds that are evidence for a signal.
 INVENTORY_KINDS = {"page": "web_ui", "route": "http_api", "webhook": "http_api", "cli": "cli", "mcp_tool": "llm",
@@ -187,7 +209,12 @@ SIGNALS = {
     "llm": "LLM or agent use: model SDK, tool definitions, MCP",
     "flags": "Feature flags or configuration dimensions",
     "i18n": "Translations or locale files",
+    "ui_hint": "A possible user interface the categories cannot confirm: markup written by code, a game, terminal UI "
+               "or site generator, inline page scripts",
 }
+# Files that make a site from Markdown or other sources: a website, even without a UI file in the repository.
+SITE_CONFIG = re.compile(r"^(mkdocs\.ya?ml|docusaurus\.config\.(js|ts|mjs)|_config\.ya?ml|hugo\.(toml|ya?ml|json)|"
+                         r"book\.toml|\.eleventy\.js|eleventy\.config\.(js|mjs|cjs))$")
 
 NO_UI = "no_ui"
 STATIC_ONLY = "static_only"
@@ -396,7 +423,7 @@ def gather(root):
             signals[signal].append({"path": path, "line": line, "match": match.strip()[:80]})
 
     counts = {"files": 0, "web_ui": 0, "native_ui": 0, "script": 0, "style": 0, "manifests": [],
-              "unrecognised": 0, "unrecognised_examples": []}
+              "unrecognised": 0, "unrecognised_examples": [], "page_scripts": 0, "ui_files": []}
     for dirpath, dirnames, filenames in os.walk(root):
         rel_dir = os.path.relpath(dirpath, root)
         dirnames[:] = sorted(d for d in dirnames if not skipped(os.path.normpath(os.path.join(rel_dir, d, "x"))))
@@ -419,6 +446,8 @@ def gather(root):
                 continue
             if re.match(r"tailwind\.config\.(js|cjs|mjs|ts)$", name):
                 add("responsive", rel, 1, "Tailwind config (mobile-first breakpoints)")
+            if SITE_CONFIG.match(name):
+                add("ui_hint", rel, 1, "site generator configuration (%s): the repository builds a website" % name)
             if not (manifest or ext in WEB_UI_EXT or ext in STYLE_EXT or ext in SCRIPT_EXT or ext in NATIVE_UI_EXT):
                 if not (ext in NEUTRAL_EXT or name in NEUTRAL_NAMES or name.startswith(".") or shebang(path)):
                     counts["unrecognised"] += 1
@@ -428,6 +457,7 @@ def gather(root):
             counts["files"] += 1
             if ext in WEB_UI_EXT:
                 counts["web_ui"] += 1
+                counts["ui_files"].append(rel)
                 add("web_ui", rel, 1, "UI file (%s)" % ext)
             if ext in NATIVE_UI_EXT:
                 counts["native_ui"] += 1
@@ -447,9 +477,18 @@ def gather(root):
             except OSError:
                 continue
             declared = json_dependencies(path) if name in ("package.json", "composer.json") else ()
+            page = ext in (".html", ".htm", ".xhtml")
             for number, line in enumerate(lines, 1):
                 if len(line) > 600:
                     continue
+                if page:
+                    m = PAGE_SCRIPT.search(line)
+                    if m:
+                        counts["page_scripts"] += 1
+                        add("ui_hint", rel, number, "page script: " + line)
+                    m = FORM_ELSEWHERE.search(line)
+                    if m:
+                        add("outbound", rel, number, "form posts to another site: " + m.group(1))
                 if ext in STYLE_EXT or ext in (".html", ".htm", ".vue", ".svelte", ".astro"):
                     m = STYLE_PATTERN.search(line)
                     if m:
@@ -475,6 +514,8 @@ def gather(root):
                 if manifest:
                     continue
                 for signal, pattern in CODE_PATTERNS.items():
+                    if signal == "ui_hint" and (ext not in SCRIPT_EXT or ext in WEB_UI_EXT):
+                        continue   # markup in a page or a JSX file is already a UI file
                     m = pattern.search(line)
                     if m:
                         add(signal, rel, number, m.group(0))
@@ -550,25 +591,46 @@ def ui_blockers(counts, signals):
     if counts["unrecognised"]:
         blockers.append("%d file(s) of a type the scan does not recognise, e.g. %s"
                         % (counts["unrecognised"], ", ".join(counts["unrecognised_examples"][:3])))
+    if signals["ui_hint"]:
+        e = signals["ui_hint"][0]
+        blockers.append("a possible user interface was found (%s:%s %s)" % (e["path"], e["line"], e["match"]))
+    if not (signals["cli"] or signals["jobs"]):
+        blockers.append("no positive sign of another interface (a command-line entry point or a background worker), "
+                        "so the absence of a user interface is not established")
     return blockers
 
 
 def facts_from(counts, signals):
+    """Positive reasons a category does not apply. Each holds only with evidence, which the proposal lists."""
     ui = counts["web_ui"] or counts["native_ui"] or signals["web_ui"] or signals["native_ui"]
     blockers = [] if ui else ui_blockers(counts, signals)
     no_ui = bool(counts["files"]) and not ui and not blockers
-    static_only = bool(counts["web_ui"]) and not counts["script"]
+    interface = [dict(e, signal=s) for s in ("cli", "jobs") for e in signals[s][:3]]
+    no_ui_evidence = [{"path": m, "line": 1, "match": "package manifest", "signal": NO_UI}
+                      for m in counts["manifests"][:2]] + interface if no_ui else []
+    static_blockers = []
+    if counts["page_scripts"]:
+        static_blockers.append("%d page script(s), e.g. %s:%s" % (counts["page_scripts"], signals["ui_hint"][0]["path"],
+                                                                  signals["ui_hint"][0]["line"]))
+    if signals["outbound"]:
+        e = signals["outbound"][0]
+        static_blockers.append("an outbound call (%s:%s %s)" % (e["path"], e["line"], e["match"]))
+    static_only = bool(counts["web_ui"]) and not counts["script"] and not static_blockers
+    static_evidence = [{"path": p, "line": 1, "match": "static page: no script, no form posting elsewhere",
+                        "signal": STATIC_ONLY} for p in counts["ui_files"][:MAX_EVIDENCE]] if static_only else []
     return {
-        NO_UI: {"holds": no_ui,
-                "reason": "classified as a library or command-line tool: recognised manifest (%s), no server "
-                          "framework or HTTP routes, no UI files (HTML, JSX/TSX, Vue, Svelte, server templates, "
-                          "PHP emitting HTML, native app sources), no UI framework dependency, and all %d scanned "
-                          "source files are of recognised non-UI types"
-                          % (", ".join(counts["manifests"][:3]), counts["files"]),
-                "blocked_by": blockers},
+        NO_UI: {"holds": no_ui and bool(no_ui_evidence),
+                "reason": "classified as a library or command-line tool with no user interface: recognised "
+                          "manifest (%s), a command-line entry point or background worker, no server or HTTP handler, no UI files "
+                          "(HTML, JSX/TSX, Vue, Svelte, server templates, PHP emitting HTML, native app sources), no UI "
+                          "or game toolkit, no markup written by code, and all %d scanned source files are of "
+                          "recognised non-UI types" % (", ".join(counts["manifests"][:3]), counts["files"]),
+                "evidence": no_ui_evidence, "blocked_by": blockers},
         STATIC_ONLY: {"holds": static_only,
-                      "reason": "only static UI files (%d) and styles: no server or script code at all, so nothing "
-                                "stores data, calls out, runs jobs or checks access" % counts["web_ui"]},
+                      "reason": "only static UI files (%d) and styles: no server or script code at all, no page "
+                                "scripts and no form posting to another site, so nothing stores data, calls out, runs "
+                                "jobs or checks access" % counts["web_ui"],
+                      "evidence": static_evidence, "blocked_by": static_blockers},
     }
 
 
@@ -577,19 +639,21 @@ def decide(signals, facts):
     for rule in RULES:
         found = [s for s in rule["applies_if"] if signals[s]]
         holding = [f for f in rule["not_if"] if facts[f]["holds"]]
+        evidence = [dict(e, signal=s) for s in found for e in signals[s][:MAX_EVIDENCE]]
         if found:
             decision = "applies"
             because = "signals found: " + ", ".join(found)
-        elif holding:
+        elif holding and facts[holding[0]]["evidence"]:
+            # Never "does not apply" without the evidence for it in the proposal.
             decision = "does_not_apply"
             because = facts[holding[0]]["reason"]
+            evidence = facts[holding[0]]["evidence"]
         else:
             decision = "cannot_tell"
             because = "no signal found for: %s; that is not proof of absence" % ", ".join(rule["applies_if"])
             blocked = [b for f in rule["not_if"] for b in facts[f].get("blocked_by", [])]
             if blocked:
-                because += "; the absence of a user interface could not be established: " + "; ".join(blocked)
-        evidence = [dict(e, signal=s) for s in found for e in signals[s][:MAX_EVIDENCE]]
+                because += "; no reason it does not apply could be established: " + "; ".join(blocked)
         rows.append({"id": rule["id"], "label": rule["label"], "decision": decision, "because": because,
                      "coverage_category": rule["coverage"], "signals": found, "evidence": evidence,
                      "tool": rule["tool"], "doc": rule["doc"], "needs": rule["needs"]})

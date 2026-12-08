@@ -434,6 +434,115 @@ class TestServerRenderedAndNativeUi(unittest.TestCase):
         self.assertIn("no recognised package manifest", data["facts"]["no_ui"]["blocked_by"][0])
 
 
+class TestNoReasonMeansCannotTell(unittest.TestCase):
+    """A wrong "does not apply" removes a check, so it needs positive evidence, listed in the proposal."""
+
+    UI = ("browser_journeys", "accessibility", "devices")
+
+    def decide(self, files):
+        with tempfile.TemporaryDirectory() as root:
+            write(root, files)
+            out = run(root, "--json")
+            self.assertEqual(out.returncode, 0, out.stderr)
+            data = json.loads(out.stdout)
+            with open(os.path.join(root, ".clickthrough", "applicability.yaml"), encoding="utf-8") as handle:
+                proposal = yaml.safe_load(handle)
+        for row in data["categories"]:
+            if row["decision"] == "does_not_apply":
+                self.assertTrue(row["evidence"], row["id"])
+        for entry in proposal["coverage_proposal"]:
+            if entry["status"] == "not_applicable":
+                self.assertTrue(entry["evidence"], entry["category"])
+        return {c["id"]: c["decision"] for c in data["categories"]}, data
+
+    def assert_ui_open(self, decided, label):
+        for category in self.UI:
+            self.assertNotEqual(decided[category], "does_not_apply", "%s: %s" % (label, category))
+
+    def test_web_apps_without_a_known_framework_keep_their_ui_checks(self):
+        cases = {
+            "standard-library server with a command line": {
+                "pyproject.toml": ('[project]\nname = "notes"\ndependencies = []\n'
+                                   '[project.scripts]\nnotes = "server:main"\n'),
+                "server.py": ("import argparse\nfrom http.server import BaseHTTPRequestHandler, HTTPServer\n"
+                              "ROLES = {'ann': 'admin'}\n"
+                              "class Handler(BaseHTTPRequestHandler):\n"
+                              "    def do_GET(self):\n"
+                              "        self.wfile.write(b'<html><body><h1>Admin panel</h1><form method=post>'\n"
+                              "                         b'<input name=q></form></body></html>')\n"
+                              "def main():\n    argparse.ArgumentParser().parse_args()\n"
+                              "    HTTPServer(('', 8000), Handler).serve_forever()\n")},
+            "edge worker returning a page": {
+                "package.json": json.dumps({"name": "edge", "devDependencies": {"wrangler": "^3"}}) + "\n",
+                "wrangler.toml": 'name = "edge"\nmain = "src/index.js"\n',
+                "src/index.js": ('export default { async fetch(request) {\n'
+                                 '  return new Response("<html><body><form method=post><input name=email></form>'
+                                 '</body></html>", {headers: {"content-type": "text/html"}});\n} };\n')},
+            "desktop game": {
+                "pyproject.toml": ('[project]\nname = "dodger"\ndependencies = ["pygame"]\n[project.scripts]\n'
+                                   'dodger = "dodger.main:run"\n'),
+                "dodger/main.py": "import pygame\nscreen = pygame.display.set_mode((640, 480))\n"},
+            "documentation site": {
+                "requirements.txt": "mkdocs\nmkdocs-material\nclick\n",
+                "mkdocs.yml": "site_name: Docs\nnav:\n  - Home: index.md\n",
+                "docs/index.md": "# Welcome\n"},
+        }
+        for label, files in cases.items():
+            with self.subTest(label):
+                decided, data = self.decide(files)
+                self.assert_ui_open(decided, label)
+                self.assertFalse(data["facts"]["no_ui"]["holds"], label)
+
+    def test_a_library_with_no_interface_of_its_own_is_cannot_tell(self):
+        decided, data = self.decide({"pyproject.toml": '[project]\nname = "lru"\ndependencies = []\n',
+                                     "lru/cache.py": "class Cache:\n    pass\n"})
+        self.assertEqual({decided[c] for c in self.UI}, {"cannot_tell"})
+        self.assertIn("no positive sign of another interface", " ".join(data["facts"]["no_ui"]["blocked_by"]))
+
+    def test_this_packs_demo_apps_keep_their_browser_checks(self):
+        for demo in ("quickstart", "bad-day", "multi-user"):
+            with self.subTest(demo), tempfile.TemporaryDirectory() as root:
+                folder = os.path.join(ROOT, "examples", demo)
+                for name in os.listdir(folder):
+                    if os.path.isfile(os.path.join(folder, name)):
+                        with open(os.path.join(folder, name), encoding="utf-8") as handle:
+                            write(root, {name: handle.read()})
+                write(root, {"pyproject.toml": '[project]\nname = "demo"\ndependencies = []\n'})
+                decided, _ = self.decide_in(root)
+                self.assert_ui_open(decided, demo)
+                self.assertEqual(decided["api_calls"], "applies", demo)   # a standard-library server
+
+    def decide_in(self, root):
+        out = run(root, "--json")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        data = json.loads(out.stdout)
+        return {c["id"]: c["decision"] for c in data["categories"]}, data
+
+    def test_a_page_with_a_script_or_a_form_posting_elsewhere_is_not_static(self):
+        sign_up = ('<!doctype html><html><body>\n<form id="f"><input name="email"><button>Sign up</button></form>\n'
+                   '<script type="module">\n'
+                   'import { createClient } from "https://esm.sh/@supabase/supabase-js";\n'
+                   'const sb = createClient("https://x.supabase.co", "anon");\n'
+                   'document.getElementById("f").onsubmit = async e => { await sb.auth.signInWithOtp({email: 1});\n'
+                   '  await sb.from("signups").insert({email: 1}); };\n</script></body></html>\n')
+        form = ('<html><body><form action="https://forms.example.com/f/abc" method="post">'
+                '<input name="email"><button>Subscribe</button></form></body></html>\n')
+        for label, page in (("inline script", sign_up), ("form posting elsewhere", form)):
+            with self.subTest(label):
+                decided, data = self.decide({"index.html": page})
+                self.assertFalse(data["facts"]["static_only"]["holds"], label)
+                for category in ("network_faults", "external_services", "multi_user", "outcome_probes", "security"):
+                    self.assertNotEqual(decided[category], "does_not_apply", "%s: %s" % (label, category))
+        decided, data = self.decide({"index.html": form})
+        self.assertEqual(decided["external_services"], "applies")
+        self.assertIn("forms.example.com", data["signals"]["outbound"]["evidence"][0]["match"])
+
+    def test_static_and_cli_not_applicable_answers_list_their_evidence(self):
+        for files in (STATIC_SITE, CLI_LIBRARY):
+            decided, _ = self.decide(files)
+            self.assertIn("does_not_apply", decided.values())
+
+
 class TestInvalidInput(unittest.TestCase):
     def test_not_a_folder(self):
         with tempfile.TemporaryDirectory() as root:
