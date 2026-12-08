@@ -304,6 +304,31 @@ class LedgerTests(GuardTestCase):
         self.assertIn(LEDGER, result.stderr)
         self.assertNotIn('not present at the base', result.stdout)
 
+    def blobless_clone_without_its_remote(self):
+        git(self.root, 'config', 'uploadpack.allowFilter', 'true')
+        work = tempfile.TemporaryDirectory()
+        self.addCleanup(work.cleanup)
+        clone = Path(work.name).resolve() / 'clone'
+        git(work.name, 'clone', '-q', '--filter=blob:none', self.root.as_uri(), str(clone))
+        gone = Path(work.name).resolve() / 'origin-gone'
+        self.root.rename(gone)
+        self.addCleanup(gone.rename, self.root)
+        return clone
+
+    def test_policy_files_deleted_in_a_blobless_clone_are_still_reported(self):
+        # The deleted files' blobs are not in the clone; their presence at the base comes from the tree.
+        write(self.root, '.clickthrough/bugs.yaml', 'bugs: [{id: B001, status: open}]\n')
+        write(self.root, 'clickthrough.json', '{"flows": []}\n')
+        self.ledger_project()
+        git(self.root, 'rm', '-q', '.clickthrough/bugs.yaml', '.clickthrough/approvals.yaml', 'clickthrough.json')
+        git(self.root, 'commit', '-qm', 'drop the policy')
+        clone = self.blobless_clone_without_its_remote()
+        result = self.guard('--base', 'HEAD~1', cwd=clone)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        for name in ('.clickthrough/bugs.yaml', '.clickthrough/approvals.yaml', 'clickthrough.json'):
+            self.assertIn('D\t' + name, result.stdout)
+            self.assertNotIn(name + ' (not present)', result.stdout)
+
     def test_only_skips_the_ledger_rule(self):
         self.ledger_project()
         (self.root / LEDGER).unlink()

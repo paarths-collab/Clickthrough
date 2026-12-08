@@ -211,6 +211,11 @@ request cannot change:
 - Branch protection or a ruleset on the target branch that requires review from
   code owners. Without that setting CODEOWNERS only requests a review.
 
+Every protected path ends one of three ways: compared with the base, absent
+from both the base tree and the checkout, or "could not verify" (the job fails).
+Presence at the base is read from the base tree, so a blobless clone that
+cannot fetch old file content still lists a deleted file.
+
 Locally the same guard is `python3 .clickthrough/bin/ct-guard.py --base
 BASE_COMMIT`. There it also lists new files that are not yet tracked by Git
 (marked `??`); files Git ignores are not listed. Exit status: 0 match, 1

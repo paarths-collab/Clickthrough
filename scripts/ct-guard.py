@@ -26,6 +26,10 @@ ledger rule).
 
 A new file under a protected path counts as a change even before it is tracked
 by Git: it is listed with `??`. Files that Git ignores are not listed.
+
+Whether a path existed at the base is read from the base tree, so a blobless
+clone that cannot fetch old file content still reports a deleted file; a diff
+that cannot be computed is exit 2.
 """
 import argparse
 import os
@@ -62,6 +66,12 @@ def clean_path(raw):
     return path
 
 
+def in_base_tree(top, base, path):
+    """Whether `path` is in the base revision's tree. Read from the tree, not the object
+    store: a blobless clone has every tree entry but may be unable to fetch the content."""
+    return bool(git(top, 'ls-tree', base, '--', path).stdout.strip())
+
+
 def ledger_change(top, base):
     """(status line or None, label) for the append-only ledger against the base revision."""
     try:
@@ -73,7 +83,7 @@ def ledger_change(top, base):
     if old.returncode != 0:
         # Presence comes from the base tree. A blobless clone has the tree entry but may be
         # unable to fetch the content: that is "cannot tell", never "not there".
-        if git(top, 'ls-tree', base, '--', LEDGER).stdout.strip():
+        if in_base_tree(top, base, LEDGER):
             raise Unverified('%s is in %s but its content cannot be read (a partial clone without access to '
                              'the remote?), so the append-only rule cannot be checked' % (LEDGER, base))
         return None, '%s (not present at the base)' % LEDGER
@@ -99,8 +109,7 @@ def run(args):
     base = git(top, 'rev-parse', '--verify', args.base + '^{commit}').stdout.strip()
     given = [clean_path(p) for p in args.path]
     # Installed at the base revision counts too: a change that deletes .clickthrough/ must not drop the defaults.
-    installed = (os.path.isdir(os.path.join(top, '.clickthrough'))
-                 or git(top, 'cat-file', '-e', '%s:.clickthrough' % base, check=False).returncode == 0)
+    installed = os.path.isdir(os.path.join(top, '.clickthrough')) or in_base_tree(top, base, '.clickthrough')
     if args.only:
         if not given:
             raise Unverified('--only needs at least one --path')
@@ -114,7 +123,7 @@ def run(args):
     explicit = set(given)
     checked, absent = [], []
     for path in list(dict.fromkeys(defaults + given)):
-        at_base = git(top, 'cat-file', '-e', '%s:%s' % (base, path), check=False).returncode == 0
+        at_base = in_base_tree(top, base, path)
         if at_base or os.path.lexists(os.path.join(top, path)):
             checked.append(path)
         elif path in explicit:
@@ -131,7 +140,8 @@ def run(args):
         print('  %s (not present)' % path)
     if not checked:
         raise Unverified('none of the default protected paths exist, so nothing was checked')
-    changed = git(top, 'diff', '--name-status', base, '--', *checked).stdout
+    # --no-renames: a deletion stays a deletion, and no blob content is needed to list it.
+    changed = git(top, 'diff', '--no-renames', '--name-status', base, '--', *checked).stdout
     # git diff compares tracked files only. A new test or policy file that was never
     # `git add`ed is still in the tree the candidate runs, so it is reported too.
     untracked = git(top, 'ls-files', '--others', '--exclude-standard', '--', *checked).stdout
