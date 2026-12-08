@@ -1,0 +1,131 @@
+"""Helpers shared by the tests that start processes and wait for them.
+
+Not collected by `unittest discover` (the name does not match test*.py).
+
+A test must never decide that another process has reached some state by
+sleeping: it waits for something that process does (a file it writes, a port it
+opens) with `wait_for`, and fails with a message when that never happens.
+"""
+import os
+from pathlib import Path
+import signal
+import time
+
+
+def scale():
+    """CT_TEST_TIMEOUT_SCALE (default 1): how much longer a loaded machine may take."""
+    raw = os.environ.get('CT_TEST_TIMEOUT_SCALE', '1')
+    try:
+        value = float(raw)
+    except ValueError:
+        raise AssertionError(f'CT_TEST_TIMEOUT_SCALE must be a number, not {raw!r}') from None
+    if not 1 <= value <= 100:
+        raise AssertionError(f'CT_TEST_TIMEOUT_SCALE must be between 1 and 100, not {raw!r}')
+    return value
+
+
+def scaled(seconds):
+    """A waiting limit for this machine. Only for how long a test is prepared to wait
+    for something that should happen; never for a timeout the product is asked to
+    enforce, and it never turns "still running" into a pass."""
+    return seconds * scale()
+
+
+def wait_for(predicate, what, timeout=30, interval=0.05):
+    """Poll until predicate() is true and return its value; AssertionError naming
+    `what` when the (scaled) limit passes first."""
+    limit = scaled(timeout)
+    deadline = time.monotonic() + limit
+    while True:
+        value = predicate()
+        if value:
+            return value
+        if time.monotonic() > deadline:
+            raise AssertionError(f'timed out after {limit:g}s waiting for {what}')
+        time.sleep(interval)
+
+
+def write_atomic(path, text):
+    """Write so that a reader sees the old content or all of the new, never an empty file."""
+    path = Path(path)
+    temporary = path.with_name(path.name + '.writing')
+    temporary.write_text(text)
+    os.replace(temporary, path)
+
+
+def read_ints(path):
+    """The whitespace-separated integers in a file, or None while it is missing,
+    empty or half written (for pid files a fixture does not write atomically)."""
+    try:
+        return [int(part) for part in Path(path).read_text().split()] or None
+    except (OSError, ValueError):
+        return None
+
+
+def pid_alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def group_alive(pgid):
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        # macOS answers EPERM, not ESRCH, while the group holds only processes that
+        # have exited but are not yet reaped. They are reaped soon after, so this
+        # counts as "not gone yet" and the caller keeps waiting.
+        return True
+    return True
+
+
+def default_sigint():
+    """`preexec_fn` for a tool that a test is about to interrupt with SIGINT.
+
+    A shell without job control starts background jobs with SIGINT ignored, an
+    ignored signal stays ignored across exec, and Python then installs no
+    KeyboardInterrupt handler. A suite launched as `... &` would hand that to
+    every tool it starts, and the Ctrl-C tests would wait for a stop that cannot
+    come. The tools are right to leave an inherited "ignore" alone; the test must
+    start them the way a terminal does."""
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+
+
+LOCK_MARKER_HOOK = '''\
+"""Test hook: note when a process is about to wait for a file lock another holds."""
+import fcntl as _fcntl
+import os as _os
+
+_marker = _os.environ.get('CT_TEST_LOCK_MARKER')
+if _marker:
+    _real = _fcntl.flock
+
+    def _flock(fd, operation):
+        if operation == _fcntl.LOCK_EX:
+            try:
+                return _real(fd, operation | _fcntl.LOCK_NB)
+            except BlockingIOError:
+                with open(_marker, 'a') as _stream:
+                    _stream.write(str(_os.getpid()) + '\\n')
+        return _real(fd, operation)
+
+    _fcntl.flock = _flock
+'''
+
+
+def lock_marker_env(folder):
+    """(environment additions, marker path). Every Python started with this environment
+    appends its pid to the marker just before it blocks in `flock(LOCK_EX)` on a lock
+    that another process holds. The product code is unchanged: the hook is a
+    `sitecustomize.py` in `folder`, which must be outside the project under test."""
+    folder = Path(folder)
+    (folder / 'sitecustomize.py').write_text(LOCK_MARKER_HOOK)
+    marker = folder / 'lock-wait.marker'
+    path = os.pathsep.join(p for p in (str(folder), os.environ.get('PYTHONPATH', '')) if p)
+    return {'PYTHONPATH': path, 'CT_TEST_LOCK_MARKER': str(marker)}, marker

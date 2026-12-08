@@ -13,6 +13,9 @@ import unittest
 import urllib.request
 import yaml
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _support import default_sigint, group_alive, pid_alive, read_ints, wait_for  # noqa: E402
+
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = str(ROOT / 'scripts' / 'ct-env.py')
 
@@ -391,16 +394,12 @@ class EnvTest(unittest.TestCase):
         self.assertEqual(self.ct('up').returncode, 0)
 
     def wait_gone(self, pids):
-        deadline = time.time() + 5
-        for check in [lambda: os.killpg(pids[0], 0)] + [lambda p=p: os.kill(p, 0) for p in pids[1:]]:
-            while True:
-                try:
-                    check()
-                except ProcessLookupError:
-                    break
-                if time.time() > deadline:
-                    self.fail('a step process is still running')
-                time.sleep(0.1)
+        """pids[0] is the step's process group, the rest are processes it started. Each
+        gets its own limit, and a group that has exited but is not collected yet (which
+        macOS reports as "not permitted") is waited for, not reported as an error."""
+        wait_for(lambda: not group_alive(pids[0]), 'the step process group to be gone', 5)
+        for pid in pids[1:]:
+            wait_for(lambda: not pid_alive(pid), f'process {pid}, started by the step, to be gone', 5)
 
     def test_step_leaves_nothing_running_after_exit_or_ctrl_c(self):
         pidfile = self.root / 'pids.txt'
@@ -415,15 +414,14 @@ class EnvTest(unittest.TestCase):
         pidfile.unlink()
         self.write(run={'seed': [sys.executable, '-c', spawn + '; time.sleep(60)']})
         tool = subprocess.Popen([sys.executable, SCRIPT, '--project', str(self.root), 'seed'],
-                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        deadline = time.time() + 30
-        while not (pidfile.exists() and pidfile.read_text()):
-            self.assertLess(time.time(), deadline, 'seed never started')
-            time.sleep(0.1)
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                preexec_fn=default_sigint)
+        self.extra.append(tool)
+        pids = wait_for(lambda: len(read_ints(pidfile) or []) == 2 and read_ints(pidfile), 'the seed step to start', 30)
         tool.send_signal(signal.SIGINT)
         _, err = tool.communicate(timeout=30)
         self.assertEqual(tool.returncode, 130, err)
-        self.wait_gone([int(x) for x in pidfile.read_text().split()])
+        self.wait_gone(pids)
 
     def test_personas_print_names_never_values(self):
         secret = 'hunter2-very-secret'

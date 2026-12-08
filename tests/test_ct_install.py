@@ -9,6 +9,9 @@ import tempfile
 import time
 import unittest
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _support import lock_marker_env, read_ints, wait_for  # noqa: E402
+
 ROOT = Path(__file__).resolve().parent.parent
 
 
@@ -358,17 +361,23 @@ class PathRewriteTest(unittest.TestCase):
 
     def test_rewrite_waits_for_the_registry_lock(self):
         import fcntl
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as hook:
             root = Path(tmp)
             (root / '.clickthrough/runs').mkdir(parents=True)
             (root / '.clickthrough/flows.yaml').write_text(OLD_FLOWS)
             (root / 'clickthrough-tests').mkdir()
+            env, marker = lock_marker_env(hook)
             with open(root / '.clickthrough/runs/.registry.lock', 'a') as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX)
                 process = subprocess.Popen(['bash', str(ROOT / 'install.sh'), 'claude', str(root)],
-                                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-                time.sleep(1.5)
-                self.assertIsNone(process.poll())
+                                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                           env={**os.environ, **env})
+                self.addCleanup(lambda: (process.poll() is None and process.kill(), process.communicate()))
+                # The installer says so itself when it starts waiting for the lock held
+                # here; if it stopped taking the lock it would end without waiting.
+                wait_for(lambda: read_ints(marker) or process.poll() is not None,
+                         'the installer to wait for the registry lock', 60)
+                self.assertIsNone(process.poll(), 'the installer ended without waiting for the registry lock')
                 self.assertEqual((root / '.clickthrough/flows.yaml').read_text(), OLD_FLOWS)
             stdout, stderr = process.communicate(timeout=60)
             self.assertEqual(process.returncode, 0, stderr)

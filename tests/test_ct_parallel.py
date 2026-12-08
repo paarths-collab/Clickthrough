@@ -11,6 +11,9 @@ import time
 import unittest
 import yaml
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _support import default_sigint, group_alive, lock_marker_env, pid_alive, read_ints, scaled, wait_for  # noqa: E402
+
 ROOT = Path(__file__).resolve().parent.parent
 RUNNER = str(ROOT / 'scripts/ct.py')
 PARALLEL = str(ROOT / 'scripts/ct-parallel.py')
@@ -18,13 +21,17 @@ PARALLEL = str(ROOT / 'scripts/ct-parallel.py')
 # The fixture test reads its behaviour from the flow id. It records its own start
 # and end times and holds an exclusive lock file named after its serial group, so a
 # test can prove that two flows of one group never overlapped.
+# CT_FIXTURE_SLEEP is only how long a flow stays busy, so that flows overlap; no
+# test waits for another process by sleeping (see tests/_support.py).
 FIXTURE_TEST = r'''
 import json, os, sys, time
 from pathlib import Path
 flow = sys.argv[1]
 state = Path('clickthrough-tests/state')
 state.mkdir(exist_ok=True)
-(state / (flow + '.pid')).write_text(str(os.getpid()))
+# Written whole or not at all: a test reads this file while flows are still starting.
+(state / (flow + '.pid.writing')).write_text(str(os.getpid()))
+os.replace(state / (flow + '.pid.writing'), state / (flow + '.pid'))
 group = os.environ.get('CT_FIXTURE_GROUP_' + flow)
 lock = None
 if group:
@@ -35,6 +42,11 @@ if group:
 start = time.time()
 if flow.startswith('CRASH'):
     sys.exit(3)
+gate = os.environ.get('CT_FIXTURE_GATE')
+if gate:
+    # Stay busy until the test removes the gate file (it does so after its own step).
+    while os.path.exists(gate) and time.time() - start < 120:
+        time.sleep(0.02)
 time.sleep(float(os.environ.get('CT_FIXTURE_SLEEP', '0.3')) if not flow.startswith('HANG') else 60)
 end = time.time()
 with open(state / 'times.jsonl', 'a') as stream:
@@ -291,12 +303,20 @@ class ParallelTest(unittest.TestCase):
     def test_timeout_passes_through(self):
         with tempfile.TemporaryDirectory() as tmp:
             run_id = make_project(tmp, [('HANG1', {}), ('F1', {})])
-            started = time.time()
-            out = self.parallel(tmp, run_id, '--all', '--jobs', '2', '--timeout', '1', '--update')
-            self.assertLess(time.time() - started, 30)
+            # One --timeout applies to every flow, so it must leave F1 (which does not
+            # sleep here) time to start Python and finish, also on a busy machine,
+            # while HANG1 (60 s) can only end by being stopped.
+            # Scaling it cannot hide a hang: HANG1 passes only if it was stopped.
+            limit = scaled(3)
+            started = time.monotonic()
+            out = self.parallel(tmp, run_id, '--all', '--jobs', '2', '--timeout', str(limit), '--update',
+                                env={'CT_FIXTURE_SLEEP': '0'})
+            elapsed = time.monotonic() - started
+            self.assertLess(elapsed, limit + scaled(27))
             outcomes = {f['id']: f for f in json.loads(out.stdout)['flows']}
             self.assertEqual((outcomes['HANG1']['outcome'], outcomes['HANG1']['exit_code']), ('fail', 124))
-            self.assertEqual(outcomes['F1']['outcome'], 'pass')
+            self.assertGreaterEqual(outcomes['HANG1']['duration_seconds'], limit)   # stopped by the timeout, not sooner
+            self.assertEqual(outcomes['F1']['outcome'], 'pass', outcomes['F1'])
             self.assertEqual(out.returncode, 1)
 
     def test_interrupt_kills_every_child_process_group(self):
@@ -305,24 +325,20 @@ class ParallelTest(unittest.TestCase):
             command = [sys.executable, PARALLEL, '--project', tmp, '--run-id', run_id, '--target', 'local',
                        '--environment', 'local fixture', '--all', '--jobs', '2', '--update', '--',
                        sys.executable, 'clickthrough-tests/F.py', '{flow_id}']
-            process = subprocess.Popen(command, cwd=tmp, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            process = subprocess.Popen(command, cwd=tmp, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                       preexec_fn=default_sigint)
+            self.addCleanup(stop_tool, process)
             state = Path(tmp) / 'clickthrough-tests/state'
-            deadline = time.time() + 30
-            while len(list(state.glob('*.pid'))) < 2 and time.time() < deadline:
-                time.sleep(0.1)
+            wait_for(lambda: len(list(state.glob('*.pid'))) >= 2, 'two flows to start their tests', 30)
             pids = [int(p.read_text()) for p in state.glob('*.pid')]
             self.assertEqual(len(pids), 2)
             process.send_signal(signal.SIGINT)
-            stdout, _ = process.communicate(timeout=30)
-            self.assertEqual(process.returncode, 130)
+            stdout, stderr = process.communicate(timeout=scaled(30))
+            self.assertEqual(process.returncode, 130, stderr)
             summary = json.loads(stdout)
             self.assertEqual(sorted(f['outcome'] for f in summary['flows']), ['error', 'error', 'not_run'])
-            deadline = time.time() + 10
-            alive = pids
-            while alive and time.time() < deadline:
-                alive = [pid for pid in pids if _alive(pid)]
-                time.sleep(0.1)
-            self.assertEqual(alive, [])
+            for pid in pids:
+                wait_for(lambda: not pid_alive(pid), f'test process {pid} to be gone after Ctrl-C', 10)
             self.assertTrue(all(f['status'] == 'untested' for f in registry(tmp)['flows']))
 
 
@@ -396,23 +412,26 @@ class RunnerSafetyTest(unittest.TestCase):
 
     def test_sigterm_while_waiting_for_the_registry_lock_leaves_no_receipt(self):
         import fcntl
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as hook:
             run_id = make_project(tmp, [('F1', {})])
             before = (Path(tmp) / '.clickthrough/flows.yaml').read_text()
             lock_path = Path(tmp) / '.clickthrough/runs/.registry.lock'
+            env, marker = lock_marker_env(hook)
             with open(lock_path, 'a') as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX)
                 process = subprocess.Popen([sys.executable, RUNNER, 'run', '--flow', 'F1', '--run-id', run_id,
                                             '--target', 'local', '--environment', 'local fixture', '--update', '--',
                                             sys.executable, 'clickthrough-tests/F.py', 'F1'],
-                                           cwd=tmp, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-                deadline = time.time() + 30
-                while not evidence_files(tmp, 'assertions.json') and time.time() < deadline:
-                    time.sleep(0.05)
-                time.sleep(1)   # the test is done; the runner now waits for the lock
-                self.assertIsNone(process.poll())
+                                           cwd=tmp, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                           env={**os.environ, **env})
+                self.addCleanup(stop_tool, process)
+                wait_for(lambda: evidence_files(tmp, 'assertions.json'), 'the test to finish', 30)
+                # The runner says so itself when it starts waiting for the lock held here.
+                wait_for(lambda: read_ints(marker) == [process.pid] or process.poll() is not None,
+                         'the runner to wait for the registry lock', 30)
+                self.assertIsNone(process.poll(), 'the runner ended without waiting for the registry lock')
                 process.send_signal(signal.SIGTERM)
-                stdout, stderr = process.communicate(timeout=30)
+                stdout, stderr = process.communicate(timeout=scaled(30))
             self.assertEqual(process.returncode, 130, stderr)
             self.assertIn('no result recorded', stderr)
             self.assertEqual(evidence_files(tmp, 'result.json'), [])
@@ -453,6 +472,9 @@ class RunnerSafetyTest(unittest.TestCase):
                 'def popen(args, *rest, **kwargs):\n'
                 '    process = real(args, *rest, **kwargs)\n'
                 '    if any("F.py" in str(a) for a in args):\n'
+                '        with open(os.environ["CT_TEST_STARTED"] + ".writing", "w") as stream:\n'
+                '            stream.write(str(process.pid))\n'
+                '        os.replace(os.environ["CT_TEST_STARTED"] + ".writing", os.environ["CT_TEST_STARTED"])\n'
                 '        os.kill(os.getpid(), signal.SIGTERM)   # lands as Popen returns\n'
                 '    return process\n'
                 'subprocess.Popen = popen\n'
@@ -462,19 +484,21 @@ class RunnerSafetyTest(unittest.TestCase):
                 '    sys.exit(ct.main())\n'
                 'except KeyboardInterrupt:\n'
                 '    sys.exit(130)\n'))
+            started = Path(scripts) / 'started.pid'
+            began = time.monotonic()
             out = call(tmp, sys.executable, script, 'run', '--flow', 'HANG1', '--run-id', run_id, '--target', 'local',
-                       '--environment', 'local fixture', '--', sys.executable, 'clickthrough-tests/F.py', 'HANG1')
+                       '--environment', 'local fixture', '--', sys.executable, 'clickthrough-tests/F.py', 'HANG1',
+                       env={'CT_TEST_STARTED': str(started)})
             self.assertEqual(out.returncode, 130, out.stderr)
-            pid_file = Path(tmp) / 'clickthrough-tests/state/HANG1.pid'
-            deadline = time.time() + 3
-            while not pid_file.exists() and time.time() < deadline:
-                time.sleep(0.05)
-            if pid_file.exists():   # it may have been stopped before it wrote its pid
-                pid = int(pid_file.read_text())
-                deadline = time.time() + 5
-                while _alive(pid) and time.time() < deadline:
-                    time.sleep(0.05)
-                self.assertFalse(_alive(pid), 'test process survived the interrupted runner')
+            # The test would run for 60 s: a runner that waited for it instead of stopping
+            # it also ends with 130 and nothing left running, only much later.
+            self.assertLess(time.monotonic() - began, min(scaled(20), 50), 'the runner waited for the test to end')
+            # The runner recorded the test's pid as it started it, so this check does
+            # not depend on the test living long enough to write its own pid file.
+            # The test leads its own process group (the runner starts it in a session).
+            pid = int(started.read_text())
+            self.addCleanup(kill_group, pid)
+            wait_for(lambda: not group_alive(pid), 'the test process group to be gone after the interrupted runner', 5)
 
 
 class ParallelSafetyTest(unittest.TestCase):
@@ -508,7 +532,10 @@ class ParallelSafetyTest(unittest.TestCase):
                 '    calls.append(1)\n'
                 '    if len(calls) == 2:\n'
                 '        import time\n'
-                '        time.sleep(2)   # let the first flow start its test\n'
+                '        started = os.path.join("clickthrough-tests", "state", "HANG1.pid")\n'
+                '        deadline = time.monotonic() + float(os.environ["CT_TEST_WAIT"])\n'
+                '        while not os.path.exists(started) and time.monotonic() < deadline:\n'
+                '            time.sleep(0.02)   # until the first flow has started its test\n'
                 '        raise OSError("simulated: cannot open the log")\n'
                 '    return real(*args)\n'
                 'tool.launch = launch\n'
@@ -516,7 +543,8 @@ class ParallelSafetyTest(unittest.TestCase):
                 'sys.exit(tool.main())\n') % PARALLEL)
             out = call(tmp, sys.executable, script, '--project', tmp, '--run-id', run_id, '--target', 'local',
                        '--environment', 'local fixture', '--all', '--jobs', '2', '--update', '--',
-                       sys.executable, 'clickthrough-tests/F.py', '{flow_id}')
+                       sys.executable, 'clickthrough-tests/F.py', '{flow_id}', env={'CT_TEST_WAIT': str(scaled(60))},
+                       timeout=scaled(120))
             self.assertEqual(out.returncode, 2, out.stderr)
             summary = json.loads(out.stdout)
             self.assertIn('simulated', summary['error'])
@@ -525,33 +553,75 @@ class ParallelSafetyTest(unittest.TestCase):
             self.assertEqual([outcomes[f]['outcome'] for f in ('HANG1', 'HANG2', 'HANG3')], ['error', 'error', 'not_run'])
             self.assertIn('ct-parallel error', outcomes['HANG1']['reason'])
             pid_file = Path(tmp) / 'clickthrough-tests/state/HANG1.pid'
-            self.assertTrue(pid_file.exists())
+            self.assertTrue(pid_file.exists(), 'the first flow never started its test')
             pid = int(pid_file.read_text())
-            deadline = time.time() + 10
-            while _alive(pid) and time.time() < deadline:
-                time.sleep(0.1)
-            self.assertFalse(_alive(pid), 'a started flow kept running after ct-parallel stopped')
+            wait_for(lambda: not pid_alive(pid), 'the started flow to stop after ct-parallel stopped', 10)
             self.assertTrue(all(f['status'] == 'untested' for f in registry(tmp)['flows']))
 
+    def test_internal_error_after_a_flow_ended_still_prints_the_summary(self):
+        # The first runner has exited but ct-parallel has not collected it yet when the
+        # error arrives. On macOS, signalling such a group answers "not permitted",
+        # which must not replace the summary with a traceback.
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as scripts:
+            run_id = make_project(tmp, [('F1', {}), ('F2', {})])
+            script = driver(scripts, (
+                'import importlib.util, time\n'
+                'spec = importlib.util.spec_from_file_location("ct_parallel", %r)\n'
+                'tool = importlib.util.module_from_spec(spec)\n'
+                'spec.loader.exec_module(tool)\n'
+                'real, started = tool.launch, []\n'
+                'def exited(pid):\n'
+                '    state = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True).stdout\n'
+                '    return "Z" in state\n'
+                'def launch(job, *args):\n'
+                '    if started:\n'
+                '        deadline = time.monotonic() + float(os.environ["CT_TEST_WAIT"])\n'
+                '        while not exited(started[0]["process"].pid) and time.monotonic() < deadline:\n'
+                '            time.sleep(0.02)\n'
+                '        print("first runner exited: %%s" %% exited(started[0]["process"].pid), file=sys.stderr)\n'
+                '        raise OSError("simulated: cannot open the log")\n'
+                '    started.append(job)\n'
+                '    return real(job, *args)\n'
+                'tool.launch = launch\n'
+                'sys.argv = ["ct-parallel.py"] + sys.argv[1:]\n'
+                'sys.exit(tool.main())\n') % PARALLEL)
+            out = call(tmp, sys.executable, script, '--project', tmp, '--run-id', run_id, '--target', 'local',
+                       '--environment', 'local fixture', '--all', '--jobs', '2', '--update', '--',
+                       sys.executable, 'clickthrough-tests/F.py', '{flow_id}',
+                       env={'CT_TEST_WAIT': str(scaled(60)), 'CT_FIXTURE_SLEEP': '0'}, timeout=scaled(120))
+            self.assertIn('first runner exited: True', out.stderr)
+            self.assertNotIn('Traceback', out.stderr)
+            self.assertEqual(out.returncode, 2, out.stderr)
+            summary = json.loads(out.stdout)
+            self.assertIn('simulated', summary['error'])
+            outcomes = {f['id']: f for f in summary['flows']}
+            self.assertEqual((outcomes['F1']['outcome'], outcomes['F1']['exit_code']), ('pass', 0))
+            self.assertEqual(outcomes['F2']['outcome'], 'error')
+            self.assertEqual(registry(tmp)['flows'][0]['status'], 'pass')
+
     def test_command_is_built_from_the_flow_as_it_is_when_it_starts(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as gates:
             run_id = make_project(tmp, [('F1', {}), ('F2', {})])
             (Path(tmp) / 'clickthrough-tests/G.py').write_text(FIXTURE_TEST)
+            gate = Path(gates) / 'gate'
+            gate.touch()
             process = subprocess.Popen([sys.executable, PARALLEL, '--project', tmp, '--run-id', run_id, '--target', 'local',
                                         '--environment', 'local fixture', '--all', '--jobs', '1', '--update', '--',
                                         sys.executable, '{test_file}', '{flow_id}'],
                                        cwd=tmp, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                                       env={**os.environ, 'CT_FIXTURE_SLEEP': '2'})
+                                       env={**os.environ, 'CT_FIXTURE_GATE': str(gate)})
+            self.addCleanup(stop_tool, process)
             state = Path(tmp) / 'clickthrough-tests/state'
-            deadline = time.time() + 30
-            while not (state / 'F1.pid').exists() and time.time() < deadline:
-                time.sleep(0.05)
-            # F2 waits in the queue while its test file is changed.
+            wait_for(lambda: (state / 'F1.pid').exists(), 'F1 to start its test', 30)
+            # F2 waits in the queue (F1 runs until the gate file goes) while its test file is changed.
+            self.assertFalse((state / 'F2.pid').exists())
             path = Path(tmp) / '.clickthrough/flows.yaml'
             data = yaml.safe_load(path.read_text())
             data['flows'][1]['test_file'] = 'clickthrough-tests/G.py'
             path.write_text(yaml.safe_dump(data, sort_keys=False))
-            stdout, stderr = process.communicate(timeout=120)
+            self.assertFalse((state / 'F2.pid').exists(), 'F2 started before its test file was changed')
+            gate.unlink()
+            stdout, stderr = process.communicate(timeout=scaled(120))
             self.assertEqual(process.returncode, 0, stdout + stderr)
             item = next(f for f in json.loads(stdout)['flows'] if f['id'] == 'F2')
             receipt = json.loads((Path(tmp) / item['result']).read_text())
@@ -560,14 +630,18 @@ class ParallelSafetyTest(unittest.TestCase):
             self.assertNotIn('clickthrough-tests/F.py', receipt['command'])
 
 
-def _alive(pid):
+def stop_tool(process):
+    """Cleanup for a tool started with Popen: a failed assertion must not leave it running."""
+    if process.poll() is None:
+        process.kill()
+    process.communicate()
+
+
+def kill_group(pgid):
     try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    return True
+        os.killpg(pgid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
 
 
 if __name__ == '__main__':

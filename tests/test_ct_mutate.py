@@ -14,6 +14,8 @@ ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / 'scripts/ct-mutate.py'
 sys.path.insert(0, str(ROOT / 'scripts'))
 from ct_core import identity  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _support import default_sigint, group_alive, pid_alive, read_ints, wait_for  # noqa: E402
 
 APP = textwrap.dedent('''\
     from pathlib import Path
@@ -298,6 +300,27 @@ class MutateTests(unittest.TestCase):
         self.assertIn('data: writable-test', result.stderr)
         self.assert_original_unchanged()
 
+    @staticmethod
+    def started(pidfile, tool):
+        """[group, child pid] once the hanging test has written both; fails if the tool ended first."""
+        if tool.poll() is not None:
+            raise AssertionError(f'ct-mutate ended (exit {tool.returncode}) before the test started: {tool.stderr.read()}')
+        pids = read_ints(pidfile)
+        return pids if pids and len(pids) == 2 else None
+
+    @staticmethod
+    def stop_tool(tool):
+        if tool.poll() is None:
+            tool.kill()
+        tool.communicate()
+
+    @staticmethod
+    def kill_group(group):
+        try:
+            os.killpg(group, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+
     def test_ctrl_c_stops_the_running_test_group(self):
         pidfile = Path(self.tmp.name) / 'pids.txt'
         hang = ('import os, subprocess, time\n'
@@ -308,25 +331,17 @@ class MutateTests(unittest.TestCase):
                                'file': 'app.py', 'find': 'STORE.write_text(value)', 'replace': hang}])
         tool = subprocess.Popen([sys.executable, str(SCRIPT), '--project', str(self.project), '--faults', str(faults),
                                  '--flow', 'F001', '--', sys.executable, '{test_file}'],
-                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        deadline = time.monotonic() + 60
-        while not (pidfile.exists() and pidfile.read_text()):
-            self.assertLess(time.monotonic(), deadline, 'test never started')
-            time.sleep(.1)
-        group, child = (int(x) for x in pidfile.read_text().split())
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                preexec_fn=default_sigint)
+        self.addCleanup(self.stop_tool, tool)
+        group, child = wait_for(lambda: self.started(pidfile, tool), 'the test with the fault planted to start', 60)
+        self.addCleanup(self.kill_group, group)
         tool.send_signal(signal.SIGINT)
         _, err = tool.communicate(timeout=30)
         self.assertEqual(tool.returncode, 130, err)
         self.assertIn('interrupted', err)
-        for check in (lambda: os.killpg(group, 0), lambda: os.kill(child, 0)):
-            deadline = time.monotonic() + 5
-            while True:
-                try:
-                    check()
-                except ProcessLookupError:
-                    break
-                self.assertLess(time.monotonic(), deadline, 'test process still running after Ctrl-C')
-                time.sleep(.1)
+        wait_for(lambda: not group_alive(group), 'the test process group to be gone after Ctrl-C', 5)
+        wait_for(lambda: not pid_alive(child), 'the process the test started to be gone after Ctrl-C', 5)
         self.assert_original_unchanged()
 
     def test_hanging_test_times_out_and_process_group_is_gone(self):
@@ -344,18 +359,9 @@ class MutateTests(unittest.TestCase):
         row = self.results(report, 'M009')['F001']
         self.assertEqual((row['result'], row['exit_code']), ('timed_out', None))
         group, child = (int(x) for x in pidfile.read_text().split())
-        deadline = time.monotonic() + 5
-        while True:
-            try:
-                os.killpg(group, 0)
-                os.kill(child, 0)
-            except ProcessLookupError:
-                break
-            if time.monotonic() > deadline:
-                self.fail('process group still alive after timeout')
-            time.sleep(.1)
-        with self.assertRaises(ProcessLookupError):
-            os.killpg(group, 0)
+        self.addCleanup(self.kill_group, group)
+        wait_for(lambda: not group_alive(group), 'the test process group to be gone after the timeout', 5)
+        wait_for(lambda: not pid_alive(child), 'the process the test started to be gone after the timeout', 5)
         self.assert_original_unchanged()
 
     def test_refuses_non_local_target_and_invalid_faults(self):

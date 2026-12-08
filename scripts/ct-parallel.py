@@ -148,10 +148,13 @@ def finish(job, root):
 def stop_all(running):
     """Ask every runner to stop (it kills its test's process group), then force it."""
     running = [job for job in running if 'process' in job]
+    # PermissionError too: macOS answers "not permitted", not "no such process", for a
+    # group whose processes have all exited but are not collected yet. Without it one
+    # runner that had just ended would stop this loop and leave the others running.
     for job in running:
         try:
             os.killpg(job['process'].pid, signal.SIGTERM)
-        except ProcessLookupError:
+        except (ProcessLookupError, PermissionError):
             pass
     deadline = time.monotonic() + 10
     for job in running:
@@ -160,7 +163,7 @@ def stop_all(running):
         except subprocess.TimeoutExpired:
             try:
                 os.killpg(job['process'].pid, signal.SIGKILL)
-            except ProcessLookupError:
+            except (ProcessLookupError, PermissionError):
                 pass
             job['process'].wait()
 

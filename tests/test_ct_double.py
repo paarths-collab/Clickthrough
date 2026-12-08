@@ -11,6 +11,9 @@ import unittest
 import urllib.error
 import urllib.request
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from _support import scaled  # noqa: E402
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCRIPT = os.path.join(ROOT, "scripts", "ct-double.py")
 
@@ -36,16 +39,33 @@ class DoubleTest(unittest.TestCase):
                        "llm": {"replies": [{"match": "delete", "tool_call": {"name": "delete_record", "arguments": {"id": 7}}}],
                                "default": "hello"}}, handle)
         cls.port = free_port()
-        cls.proc = subprocess.Popen([sys.executable, SCRIPT, "--port", str(cls.port), "--preset", "email",
-                                     "--preset", "llm", "--preset", "webhook", "--config", config],
-                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        log = os.path.join(cls.tmp.name, "double.log")
+        with open(log, "w") as stream:
+            cls.proc = subprocess.Popen([sys.executable, SCRIPT, "--port", str(cls.port), "--preset", "email",
+                                         "--preset", "llm", "--preset", "webhook", "--config", config],
+                                        stdout=stream, stderr=subprocess.STDOUT)
         cls.base = f"http://127.0.0.1:{cls.port}"
-        for _ in range(50):
+        # A double that is slow to start, or never starts, fails here with its own
+        # output, not later in every test as "connection refused".
+        limit = scaled(5)
+        deadline = time.monotonic() + limit
+        while True:
             try:
                 urllib.request.urlopen(cls.base + "/_uf/health", timeout=1)
                 break
-            except OSError:
-                time.sleep(0.1)
+            except OSError as exc:
+                ended = cls.proc.poll() is not None
+                if not ended and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                    continue
+                if not ended:
+                    cls.proc.kill()
+                cls.proc.wait()
+                with open(log, errors="replace") as stream:
+                    output = stream.read()
+                cls.tmp.cleanup()
+                why = f"exited {cls.proc.returncode}" if ended else f"did not answer /_uf/health within {limit:g}s ({exc})"
+                raise AssertionError(f"ct-double {why}. Its output:\n{output or '(none)'}") from None
 
     @classmethod
     def tearDownClass(cls):
