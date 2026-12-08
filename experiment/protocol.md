@@ -224,6 +224,87 @@ flows, tests and history, not from knowing the bug list.
 Never give the agent `experiment/`, the patches or the answer keys. The
 commit messages are the only description of the change it gets.
 
+### Running a cohort headless (optional)
+
+`experiment/run-cohort.py` does steps 1 and 2 for one cohort without hand
+work. It builds every workspace first (skills first audits with
+`--install`; repeat audits carry `--carry-from` for skills and give
+`--prior-report` to both), each in its own temporary folder outside the
+results folder and this checkout, then runs baseline, skills, baseline,
+skills, ... through a runner command you supply:
+
+```bash
+python3 experiment/run-cohort.py --change-set <id> --prior-report <run>/report.md \
+  --carry-from <first-audit workspace> --runs 2 --runner '<your adapter>' \
+  --max-run-usd 5 --budget-usd 20 --timeout 3600 --out <results folder>
+```
+
+The runner reads `{prompt, workspace, condition, fresh_session,
+max_cost_usd, timeout_seconds}` as JSON on stdin and prints `{answer,
+harness, model, tokens, cost_usd, session_log}` (`session_log` optional;
+`tokens` may be null). Nothing is chosen for you: no runner, model or
+account is a default. The rules, the same as `scripts/ct-evals.py`:
+
+- It refuses to start (exit 2, nothing built or spent) when the budget
+  cannot cover every run at `--max-run-usd`, when a repeat audit lacks the
+  prior report or carried workspace, when the carried workspace has no
+  manifest (its pack revision would be unknown), or when the pack has
+  uncommitted changes (`--allow-dirty-pack` runs anyway and records the
+  skills rows with pack revision unknown, so they are never compared).
+- It reserves `--max-run-usd` before each call, and stops after a call that
+  fails, times out, reports no cost or reports a cost over the cap.
+  `cohort.json` then says `complete: false`, with the reported cost and
+  whether some cost is unknown. A stopped cohort has unequal runs; do not
+  score it as a comparison.
+
+Per run it saves `report.md` (the runner's answer), `adapter.json`,
+`run.json`, `manifest.json` and, when the runner names a session log,
+`run-cost.json`. `rows-unscored.csv` has one scorecard row per finished
+run with every column except the scoring ones filled: `commit` is the
+product commit, `minutes` is the wall time of the runner call, `tokens`
+comes from the session log when there is one, else from the runner, else
+stays blank, `prior_run` is `sha256:` and the start of the prior report's
+hash (the same for both conditions), and `human_help` is 0. Score each run
+with `score-run.py row --run-json <run>/run.json --manifest
+<run>/manifest.json`.
+
+A headless session is not an interactive one: whether a skill triggers by
+itself can differ. This applies equally to both conditions, so the
+comparison stays fair, but say "headless" when you report it.
+
+A reference runner for headless Claude Code, to adapt and opt into, not a
+default. The flags were checked against `claude --help` (version 2.1);
+the fields read from the JSON result (`result`, `total_cost_usd`,
+`session_id`, `usage`) and the session log location were not, because
+checking them costs a paid run: confirm them on one cheap run first.
+`bypassPermissions` lets the agent run anything in the workspace, so run
+it inside a container or a throwaway machine.
+
+```python
+#!/usr/bin/env python3
+import json, os, subprocess, sys
+from pathlib import Path
+request = json.load(sys.stdin)
+out = subprocess.run(
+    ['claude', '-p', request['prompt'], '--output-format', 'json',
+     '--max-budget-usd', str(request['max_cost_usd']),
+     '--model', os.environ['CT_MODEL'], '--permission-mode', 'bypassPermissions'],
+    cwd=request['workspace'], capture_output=True, text=True,
+    timeout=request['timeout_seconds'])
+if out.returncode:
+    sys.exit(out.stderr[-1000:])
+result = json.loads(out.stdout)
+usage = result.get('usage') or {}
+kinds = ('input_tokens', 'output_tokens', 'cache_creation_input_tokens', 'cache_read_input_tokens')
+folder = str(Path(request['workspace']).resolve()).replace('/', '-').replace('.', '-')
+log = Path.home() / '.claude/projects' / folder / (result['session_id'] + '.jsonl')
+print(json.dumps({
+    'answer': result['result'], 'harness': 'claude-code-headless', 'model': os.environ['CT_MODEL'],
+    'tokens': sum(usage[k] for k in kinds) if all(k in usage for k in kinds) else None,
+    'cost_usd': result['total_cost_usd'],
+    'session_log': str(log) if log.is_file() else None}))
+```
+
 ### Scoring
 
 Score against `experiment/answer-key/change-sets.md` ("Scoring a repeat
