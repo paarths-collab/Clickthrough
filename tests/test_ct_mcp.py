@@ -36,13 +36,18 @@ def build_project(root, value='correct'):
                            'test_file': 'clickthrough-tests/F1.py'}]}
     for eid in ('S1', 'G1'):
         (ct / 'cases' / (eid + '.yaml')).write_text(yaml.safe_dump(
-            {'id': eid, 'cases': [{'id': eid + '-C1', 'flow': 'F1', 'expectation': 'saved value is correct'}]}))
+            {'id': eid, 'cases': [{'id': eid + '-C1', 'flow': 'F1', 'expectation': 'saved value is correct', 'source': 'value.txt'}]}))
     (ct / 'coverage.yaml').write_text(yaml.safe_dump({'checks': [
         {'id': c, 'category': c, 'status': 'not_applicable', 'reason': 'fixture only tests a local read'} for c in CATEGORIES]}))
     source = identity(root)
     registry['inventory_review'] = {**source, 'reviewer': 'fixture reviewer', 'notes': 'one CLI command, all inputs reviewed'}
     (ct / 'inventory.json').write_text(json.dumps({**source, 'items': [{'kind': 'cli', 'what': 'read-value', 'where': 'clickthrough-tests/F1.py:1'}]}))
     (ct / 'flows.yaml').write_text(yaml.safe_dump(registry))
+    # READY needs a person's approval of P0 expectations and the plan (docs/approved-rules.md).
+    for what in (['cases', '--all'], ['plan']):
+        out = subprocess.run([sys.executable, str(SCRIPTS / 'ct-approve.py'), *what, '--by', 'fixture approver'],
+                             cwd=root, text=True, capture_output=True)
+        assert out.returncode == 0, out.stdout + out.stderr
     out = subprocess.run(['bash', str(SCRIPTS / 'new-run.sh'), '--project', str(root), '--mode', 'continue'],
                          text=True, capture_output=True)
     assert out.returncode == 0, out.stderr

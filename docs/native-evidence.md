@@ -14,6 +14,16 @@ Every receipt says where its observations came from:
 Receipts written before this label existed have no `evidence_source` and are
 read as `executed`.
 
+The label is not authenticated. It is a field in a JSON file, and the receipt
+carries no signature. An agent that can rewrite a receipt can relabel an
+`agent_reported` walk as `executed`. The gate then asks for what an executed
+receipt needs (a `test_file` that exists, a command, an exit code, a matching
+test hash), so a bare relabel fails, but an agent that forges those as well
+is not detected. The same holds for every other field: the gate detects
+drift and missing pieces, not a deliberate forgery by someone with write
+access. Protect receipts the way `docs/approved-rules.md` protects approvals:
+review, and a trusted CI checkout.
+
 ## Record versus a test
 
 Write a test when you can. A test is reusable: anyone can rerun it after the
@@ -69,10 +79,22 @@ passes only if every assertion passed.
 ## Captures
 
 A recorded pass needs at least one `--artifact` that shows the product: an image
-(`.png`, `.jpg`), a video (`.webm`, `.mp4`, `.mov`), a trace (`.zip`), a HAR
-request/response transcript (`.har`) or a terminal recording (`.cast`). Text and
-JSON notes do not count, because an agent can write them without looking. A
-recorded failure is accepted without a capture, though one helps whoever fixes it.
+(`.png`, `.jpg`, `.jpeg`) or a video (`.webm`, `.mp4`, `.mov`), saved under
+`.clickthrough/runs/RUN_ID/` for the run being recorded. The file's first bytes
+must match its extension, so a renamed note does not count. Text and JSON notes
+do not count, because an agent can write them without looking. For the same
+reason a HAR file (`.har`) and a terminal recording (`.cast`), which are JSON
+text, and a trace archive (`.zip`), which can pack anything, do not count as the
+capture either; attach them as supporting artifacts next to a screenshot. These
+checks catch mistakes and lazy shortcuts, not forgery: a real PNG can still show
+the wrong page. A recorded failure is accepted without a capture, though one
+helps whoever fixes it.
+
+The runner passes the observations (steps, assertions, tool) and the
+`--environment` text through the same redaction as exports before it writes the
+receipt and its copy of the observations: bearer tokens, `token=`, `api_key=`,
+`password:` values and similar are replaced with `<redacted>`. Redaction is a
+pattern match, not a guarantee; do not type secrets into observations.
 
 The runner copies the observations into the run's evidence folder and writes a
 version-1 receipt bound to the product fingerprint, the flow's digest, the run,
@@ -87,6 +109,12 @@ no `test_file`. A flow whose receipt says `executed` still does.
 count toward READY: the verdict is CANNOT TELL and names the flows. Add
 `--accept-agent-reported` to accept them; the verdict then reads
 `READY (N of M passes agent-reported, ...)` so the reader knows.
+
+`--accept-agent-reported` is a choice made by whoever runs the gate, for that
+run only. It is not a recorded human decision: nothing in the audit says who
+accepted the agent-reported passes or when, and an agent running the gate can
+pass the flag itself. If a person's acceptance matters, put the flag in the CI
+job a person reviews, not in an agent's instructions.
 
 ## The limit
 

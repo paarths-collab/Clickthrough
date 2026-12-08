@@ -19,9 +19,12 @@ GENERATED = {'node_modules', '__pycache__', '.venv', 'venv', 'dist', 'build', '.
 IGNORED = OWN | GENERATED
 ARTIFACT_TYPES = {'.png', '.jpg', '.jpeg', '.webm', '.mp4', '.mov', '.zip',
                   '.txt', '.log', '.json', '.jsonl', '.har', '.cast'}
-# Captures that show the product itself: image, video, trace, HAR or terminal recording.
-# Plain text and JSON notes do not count: an agent can write those without looking.
-CAPTURE_TYPES = {'.png', '.jpg', '.jpeg', '.webm', '.mp4', '.mov', '.zip', '.har', '.cast'}
+# Captures that can stand for "the agent looked at the product": images and videos
+# whose leading bytes match their type. Text formats (.txt, .json, and also .har and
+# .cast, which are JSON) and archives (.zip) do not count: an agent can write or
+# pack those without looking. They are still accepted as supporting artifacts.
+CAPTURE_TYPES = {'.png', '.jpg', '.jpeg', '.webm', '.mp4', '.mov'}
+_MP4_BOXES = (b'ftyp', b'moov', b'mdat', b'wide', b'free', b'skip', b'pnot')
 # Every receipt says where its observations came from. Receipts without the
 # label were written by `ct.py run` and are read as executed.
 EXECUTED, AGENT_REPORTED = 'executed', 'agent_reported'
@@ -151,6 +154,33 @@ def assertion_problem(assertions):
     return None
 
 
+def capture_problem(root, run_id, relative):
+    """Why a file does not count as a capture for this run, or None.
+
+    A capture must be an image or video under .clickthrough/runs/<run_id>/ whose
+    first bytes match its extension. This catches a renamed note or a file from
+    elsewhere; it does not prove what the picture shows."""
+    suffix = Path(str(relative)).suffix.lower()
+    if suffix not in CAPTURE_TYPES:
+        return f'{relative}: not an image or video ({", ".join(sorted(CAPTURE_TYPES))})'
+    try:
+        path = local_file(root, relative)
+        if not isinstance(run_id, str) or not run_id or '/' in run_id or run_id in ('.', '..'):
+            raise ValueError('no valid run id')
+        run_dir = (Path(root) / '.clickthrough/runs' / run_id).resolve()
+        if not path.is_relative_to(run_dir):
+            return f'{relative}: captures must be saved under .clickthrough/runs/{run_id}/'
+        with open(path, 'rb') as stream:
+            head = stream.read(12)
+    except (OSError, ValueError) as exc:
+        return f'{relative}: {exc}'
+    ok = {'.png': head.startswith(b'\x89PNG\r\n\x1a\n'),
+          '.jpg': head.startswith(b'\xff\xd8\xff'), '.jpeg': head.startswith(b'\xff\xd8\xff'),
+          '.webm': head.startswith(b'\x1a\x45\xdf\xa3'),
+          '.mp4': head[4:8] in _MP4_BOXES, '.mov': head[4:8] in _MP4_BOXES}[suffix]
+    return None if ok else f'{relative}: content is not a {suffix[1:]} file'
+
+
 def hash_artifacts(root, paths):
     return [{'path': p, 'sha256': digest(local_file(root, p))} for p in sorted(paths)]
 
@@ -240,8 +270,9 @@ def evidence_errors(root, flow, current):
             paths.add(artifact['path'])
             if path.suffix.lower() not in ARTIFACT_TYPES or digest(path) != artifact.get('sha256'):
                 errors.append(f"{fid}: artifact type or hash invalid: {artifact['path']}")
-        if not executed and flow['status'] == 'pass' and not any(Path(p).suffix.lower() in CAPTURE_TYPES for p in paths):
-            errors.append(f'{fid}: agent-reported pass needs a captured image, video, trace or request/response recording')
+        if not executed and flow['status'] == 'pass' and all(capture_problem(root, receipt.get('run_id'), p) for p in paths):
+            errors.append(f'{fid}: agent-reported pass needs a captured image or video of the product, saved under '
+                          f".clickthrough/runs/{receipt.get('run_id')}/")
         if not set(last.get('evidence') or []).issubset(paths):
             errors.append(f'{fid}: evidence is not bound to result')
     except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:

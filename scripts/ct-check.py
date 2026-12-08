@@ -55,30 +55,43 @@ def fingerprint(value):
 
 
 def case_pin(case):
-    """Hash of what a person approved: the expectation, its source, the approver and the date."""
+    """Hash of what a person approved: the expectation, its source, the flow it is checked by
+    (whose priority decides whether it blocks READY), the approver and the date."""
     return fingerprint({k: None if case.get(k) is None else str(case.get(k))
-                        for k in ("expectation", "source", "approved_by", "approved_on")})
+                        for k in ("expectation", "source", "flow", "approved_by", "approved_on")})
+
+
+def read_card(root, path):
+    """Parse one case card, whatever its file name. Raises ValueError when it is unusable."""
+    try:
+        card = yaml.safe_load(local_file(root, path).read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError) as exc:
+        raise ValueError(str(exc))
+    if not isinstance(card, dict) or not isinstance(card.get("cases"), list):
+        raise ValueError("expected a YAML object with a `cases` list")
+    return card
 
 
 def load_cards(root, registry):
-    """(path, card) for every readable YAML case card named by a surface or goal.
+    """Every case card named by a surface or goal, read with read_card.
 
-    Unreadable cards are skipped here; the evaluate stage reports them for P0 work."""
-    cards, seen = [], set()
+    Returns (cards, problems): cards is [(path, card)], problems is
+    [(path, entity ids, reason)] for cards that cannot be read. Nothing is
+    skipped silently; the caller decides how serious a problem is."""
+    owners = defaultdict(list)
     for key in ("surfaces", "goals"):
         entities = registry.get(key) if isinstance(registry.get(key), list) else []
         for entity in entities:
             path = entity.get("cases") if isinstance(entity, dict) else None
-            if not isinstance(path, str) or not path.endswith((".yaml", ".yml")) or path in seen:
-                continue
-            seen.add(path)
-            try:
-                card = yaml.safe_load(local_file(root, path).read_text(encoding="utf-8"))
-            except (OSError, ValueError, yaml.YAMLError):
-                continue
-            if isinstance(card, dict) and isinstance(card.get("cases"), list):
-                cards.append((path, card))
-    return cards
+            if isinstance(path, str) and path:
+                owners[path].append(entity.get("id"))
+    cards, problems = [], []
+    for path, who in owners.items():
+        try:
+            cards.append((path, read_card(root, path)))
+        except ValueError as exc:
+            problems.append((path, who, str(exc)))
+    return cards, problems
 
 
 def load_approvals(root):
@@ -103,14 +116,16 @@ def read_coverage_checks(root):
 
 
 def plan_scope(registry, checks):
-    """What a plan approval covers: which flows run, and what is skipped and why.
+    """What a plan approval covers: which flows run at which priority, which coverage
+    checks exist, and what is skipped and why.
 
     Statuses and results are left out, so routine runs do not stale the approval."""
     def listed(key):
         value = registry.get(key)
         return [v for v in value if isinstance(v, dict)] if isinstance(value, list) else []
     return {
-        "flows": sorted(str(f.get("id")) for f in listed("flows")),
+        "flows": sorted(f"{f.get('id')} ({f.get('priority')})" for f in listed("flows")),
+        "checks": sorted(f"{c.get('id')} ({c.get('category')})" for c in checks),
         "not_applicable": sorted(f"{c.get('id')} ({c.get('category')}): {c.get('reason')}"
                                  for c in checks if c.get("status") == "not_applicable"),
         "excluded": sorted([f"surface {s.get('id')}: {s.get('excluded')}" for s in listed("surfaces") if s.get("excluded")]
@@ -568,8 +583,8 @@ def main():
             if entity["id"] not in p0_sids | p0_gids or entity.get("excluded"):
                 continue
             try:
-                card = yaml.safe_load(local_file(root, entity.get("cases")).read_text())
-                if not isinstance(card, dict) or card.get("id") != entity["id"] or not isinstance(card.get("cases"), list) or not card["cases"]:
+                card = read_card(root, entity.get("cases"))
+                if card.get("id") != entity["id"] or not card["cases"]:
                     raise ValueError("use a structured YAML card with id and nonempty cases")
                 case_ids = set()
                 for case in card["cases"]:
@@ -593,7 +608,7 @@ def main():
     # ---- approved expectations (docs/approved-rules.md) ------------------
     # An expectation counts as approved only when its pin in APPROVALS matches.
     # This check never writes: approving is ct-approve.py, run for a named person.
-    unapproved, unapproved_p0 = [], []
+    unapproved, unapproved_p0, assumed = [], [], []
     approvals = {}
     if stage >= 1:
         try:
@@ -601,9 +616,19 @@ def main():
         except (OSError, ValueError, yaml.YAMLError) as exc:
             err(f"{APPROVALS} cannot be read: {exc}")
         pins = approvals.get("cases") or {}
-        priority = {f.get("id"): f.get("priority") for f in flows}
+        flow_priority = {f.get("id"): f.get("priority") for f in flows}
+        p0_entities = {x for f in flows if f.get("priority") == "P0" for x in list(f.get("surfaces") or []) + [f.get("goal")]}
         found = set()
-        for path, card in load_cards(root, data):
+        cards, problems = load_cards(root, data)
+        for path, who, reason in problems:
+            p0_owners = [str(x) for x in who if x is not None and x in p0_entities]
+            if p0_owners:
+                err(f"case card {path} of P0 {', '.join(p0_owners)} cannot be read, so its expectations cannot be "
+                    f"checked for approval: {reason}")
+            else:
+                warn(f"case card {path} cannot be read; its expectations are not checked for approval: {reason}")
+        unapproved_flows = {}
+        for path, card in cards:
             for case in card["cases"]:
                 if not isinstance(case, dict) or not isinstance(case.get("id"), str):
                     continue  # the card check reports malformed cases
@@ -614,21 +639,23 @@ def main():
                     if not isinstance(pin, dict) or pin.get("sha256") != case_pin(case):
                         who = pin.get("approved_by") if isinstance(pin, dict) else None
                         when = pin.get("approved_on") if isinstance(pin, dict) else None
-                        err(f"case {cid} ({path}): expectation, source or approval changed since {who} approved it "
+                        err(f"case {cid} ({path}): expectation, source, flow or approval changed since {who} approved it "
                             f"on {when}; restore the approved text, or have a person re-approve it (ct-approve.py)")
                     continue
                 if case.get("approved_by"):
                     err(f"case {cid} ({path}): names approver `{case.get('approved_by')}` but has no pin in "
                         f"{APPROVALS}; record approvals with ct-approve.py")
                 unapproved.append(cid)
-                if priority.get(case.get("flow")) == "P0":
-                    unapproved_p0.append(cid)
+                unapproved_flows[cid] = case.get("flow")
+                if str(case.get("source") or "").strip().lower() in ("", "assumption"):
+                    assumed.append(cid)
         for cid in sorted(str(c) for c in set(pins) - found):
             err(f"approved case {cid} is in no readable case card; restore it, or remove its approval "
                 f"(ct-approve.py cases --by WHO {cid})")
         if unapproved:
-            warn(f"{len(unapproved)} case expectation(s) not approved by a person (no approval, or source is "
-                 f"an assumption): " + ", ".join(unapproved[:15]) + (" ..." if len(unapproved) > 15 else ""))
+            warn(f"{len(unapproved)} case expectation(s) not approved by a person"
+                 + (f" ({len(assumed)} with no source or `source: assumption`)" if assumed else "") + ": "
+                 + ", ".join(unapproved[:15]) + (" ..." if len(unapproved) > 15 else ""))
 
     # ---- plan approval: what runs and what is skipped ---------------------
     plan_state, plan_gaps = None, []
@@ -642,7 +669,7 @@ def main():
             if plan:
                 old = plan.get("scope") if isinstance(plan.get("scope"), dict) else {}
                 changes = []
-                for key in ("flows", "not_applicable", "excluded"):
+                for key in sorted(scope):
                     before = {str(x) for x in old.get(key) or []} if isinstance(old.get(key) or [], list) else set()
                     after = set(scope[key])
                     for label, diff in (("added", after - before), ("removed", before - after)):
@@ -656,6 +683,11 @@ def main():
             if plan_gaps:
                 warn(f"{len(plan_gaps)} not-applicable or excluded entries have no current human approval: "
                      + "; ".join(plan_gaps[:10]) + (" ..." if len(plan_gaps) > 10 else ""))
+        # A case blocks READY when its flow is P0. Priorities are only settled by a
+        # current plan approval (the plan pins them), so without one every
+        # unapproved case blocks: demoting a flow in flows.yaml must not unblock it.
+        unapproved_p0 = [cid for cid in unapproved
+                         if flow_priority.get(unapproved_flows[cid]) == "P0" or plan_state != "approved"]
 
     # ---- summary ----------------------------------------------------------
     print(f"{args.file}: {len(persona_ids)} personas, {len(surface_ids)} surfaces, "
@@ -743,11 +775,18 @@ def main():
                 verdict = ("CANNOT TELL (every P0 flow written passed, but areas not covered: "
                            + ", ".join(str(a) for a in open_areas) + ")")
             elif unapproved_p0:
-                verdict = ("CANNOT TELL (P0 expectations not approved by a person: "
-                           + ", ".join(unapproved_p0[:10]) + (" ..." if len(unapproved_p0) > 10 else "") + ")")
+                listing = ", ".join(unapproved_p0[:10]) + (" ..." if len(unapproved_p0) > 10 else "")
+                if all(flow_priority.get(unapproved_flows[c]) == "P0" for c in unapproved_p0):
+                    verdict = f"CANNOT TELL (P0 expectations not approved by a person: {listing})"
+                else:
+                    verdict = (f"CANNOT TELL (expectations not approved by a person, and flow priorities are not "
+                               f"settled because the plan is {plan_state}: {listing})")
             elif plan_gaps:
                 verdict = (f"CANNOT TELL (plan {plan_state}: {len(plan_gaps)} not-applicable or excluded "
                            "entries need a person's approval)")
+            elif plan_state == "stale":
+                verdict = ("CANNOT TELL (plan stale: flows, priorities or coverage checks changed since a person "
+                           "approved the plan; re-approve it)")
             else:
                 verdict = "READY"
         else:

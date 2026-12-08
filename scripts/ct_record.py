@@ -2,14 +2,14 @@
 
 Nothing is executed here. The receipt is labelled `agent_reported` so the gate
 never counts it as a runner-executed test. Hashes bind the files; they do not
-prove the observations are true.
+prove the observations are true, and the label itself is not authenticated.
 """
 from datetime import datetime, timezone
 import json
 from pathlib import Path
 import uuid
-from ct_core import (AGENT_REPORTED, ARTIFACT_TYPES, CAPTURE_TYPES, assertion_problem, atomic_json, digest,
-                     flow_digest, hash_artifacts, local_file, read_registry, run_guard, save_flow_result)
+from ct_core import (AGENT_REPORTED, ARTIFACT_TYPES, assertion_problem, atomic_json, capture_problem, digest,
+                     flow_digest, hash_artifacts, local_file, read_registry, redact, run_guard, save_flow_result)
 
 
 def read_observations(root, relative):
@@ -34,15 +34,20 @@ def record(root, args):
     registry = read_registry(root)
     registry_hash = digest(root / '.clickthrough/flows.yaml')
     flow, source = run_guard(root, registry, args.flow, args.target, args.run_id)
-    observations = read_observations(root, args.observations)
+    # Observations and the environment are kept in the receipt; strip secrets the
+    # agent may have copied from the screen (tokens, passwords, API keys).
+    observations = redact(read_observations(root, args.observations))
+    environment = redact(args.environment)
     for path in args.artifact:
         if local_file(root, path).suffix.lower() not in ARTIFACT_TYPES:
             raise ValueError(f'unsupported artifact type: {path}')
     assertions = observations['assertions']
     status = 'pass' if all(a['passed'] for a in assertions) else 'fail'
-    if status == 'pass' and not any(Path(p).suffix.lower() in CAPTURE_TYPES for p in args.artifact):
-        raise ValueError('an agent-reported pass needs --artifact with a capture of the product '
-                         '(screenshot, video, trace or HAR); observations alone are not evidence')
+    problems = [capture_problem(root, args.run_id, p) for p in args.artifact]
+    if status == 'pass' and all(problems):
+        raise ValueError('an agent-reported pass needs --artifact with a capture of the product (a screenshot or '
+                         f'video saved under .clickthrough/runs/{args.run_id}/); observations alone are not evidence'
+                         + ''.join('; ' + p for p in problems))
     attempt = root / '.clickthrough/runs' / args.run_id / 'evidence' / uuid.uuid4().hex
     attempt.mkdir(mode=0o700)
     copy = attempt / 'observations.json'
@@ -51,7 +56,7 @@ def record(root, args):
     receipt = {'version': 1, 'evidence_source': AGENT_REPORTED, 'flow_id': args.flow, 'run_id': args.run_id, **source,
                'flow_sha256': flow_digest(flow), 'tool': observations.get('tool', ''), 'steps': observations['steps'],
                'status': status, 'recorded_at': datetime.now(timezone.utc).isoformat(),
-               'environment': {'target': args.target, 'description': args.environment, 'stubs': registry.get('run', {}).get('stubs', [])},
+               'environment': {'target': args.target, 'description': environment, 'stubs': registry.get('run', {}).get('stubs', [])},
                'assertions': assertions, 'artifacts': artifacts}
     receipt_path = attempt / 'result.json'
     atomic_json(receipt_path, receipt)
