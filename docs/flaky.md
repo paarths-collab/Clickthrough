@@ -18,9 +18,14 @@ Arguments are the same as `ct.py run`, plus:
 
 - `--times N`: number of attempts, 2 to 20. Anything else is refused before any
   attempt runs.
-- `--reset-between`: run the registry's `run.reset` command (a shell command)
-  between attempts. If `run.reset` is not declared, or the command fails or times
-  out, the run stops with an error. If `flows.yaml` cannot be parsed, no attempt
+- `--reset-between`: run the registry's `run.reset` command between attempts. It
+  follows the same rules as `ct-env reset`: `--target` must be `local`, and that
+  target must have `confirmed_by`, `data: writable-test` and a `run.base_url` on
+  this machine; otherwise no attempt runs and the report is an `error`. `run.reset`
+  may be a string (run under `bash -c`) or an array of arguments (run as given,
+  no shell). It gets a minimal environment plus only the variable names listed in
+  `run.env`, not the whole shell environment. If `run.reset` is not declared, or
+  the command fails or times out, the run stops with an error. If `flows.yaml` cannot be parsed, no attempt
   runs and the report is an `error` with the parse message. Without this flag,
   attempts run back to back.
 - `--reset-timeout SECONDS`: how long the reset command may run (default 300).
