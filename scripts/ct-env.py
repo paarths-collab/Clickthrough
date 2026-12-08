@@ -217,15 +217,22 @@ def stop_command(run):
     return command_of(run, 'stop')
 
 
+def var_state(name):
+    """'set', 'empty' or 'unset'. CI gives a secret it cannot provide (a fork's pull request) as an
+    empty string, so an empty value is never reported or checked as set."""
+    return 'unset' if name not in os.environ else ('set' if os.environ[name] else 'empty')
+
+
 def child_env(run, base_url):
+    """(child environment, allow-listed names with a value, allow-listed names unset or empty).
+    An empty value is still copied, as the shell has it; it is only not counted as set."""
     names = run.get('env') or []
     if not isinstance(names, list) or not all(isinstance(n, str) and VAR.fullmatch(n) for n in names):
         raise EnvError('run.env must be a list of environment variable NAMES')
     env = {k: os.environ[k] for k in BASE_ENV if k in os.environ}
-    passed = [n for n in names if n in os.environ]
-    env.update({n: os.environ[n] for n in passed})
+    env.update({n: os.environ[n] for n in names if n in os.environ})
     env['CT_BASE_URL'] = base_url
-    return env, passed, [n for n in names if n not in os.environ]
+    return env, [n for n in names if var_state(n) == 'set'], [n for n in names if var_state(n) != 'set']
 
 
 def ps(field, pid):
@@ -508,7 +515,8 @@ def cmd_up(stack, args):
                        'Stop it yourself or change run.base_url')
     env, passed, missing = child_env(stack.run, stack.base_url)
     say('child environment: minimal + ' + (', '.join(passed) or 'no allow-listed variables')
-        + ('; allow-listed but not set in this shell: ' + ', '.join(missing) if missing else ''))
+        + ('; allow-listed but unset or empty in this shell: '
+           + ', '.join(f'{n} ({var_state(n)})' for n in missing) if missing else ''))
     install = command_of(stack.run, 'install')
     if install:
         marker = stack.dir / (stack.name + '-installed.json')
@@ -658,7 +666,8 @@ def cmd_personas(root, name, check=False):
     if not personas:
         say('no personas declared in flows.yaml')
         return 0
-    say('Environment variable NAMES only; values are never printed. "set" means present in this shell.')
+    say('Environment variable NAMES only; values are never printed. "set" means present in this shell with a value; '
+        '"empty" counts as not set.')
     for p in personas:
         if not isinstance(p, dict):
             continue
@@ -672,13 +681,14 @@ def cmd_personas(root, name, check=False):
         say(f'{p.get("id")}  {p.get("name", "")}  goal: {p.get("goal", "")}')
         say('    auth: ' + hint_text(hint, names + passed))
         if names:
-            say('    env:  ' + ', '.join(f'{n} ({"set" if n in os.environ else "unset"})' for n in names))
+            say('    env:  ' + ', '.join(f'{n} ({var_state(n)})' for n in names))
         outside = [n for n in names if n not in passed]
         if outside:
             say('    not passed to seed/boot: add it to run.env: ' + ', '.join(outside))
         if not names:
             problems.append(f'{p.get("id")} names no environment variable')
-        problems += [f'{p.get("id")}: {n} is not set' for n in names if n not in os.environ]
+        problems += [f'{p.get("id")}: {n} is {"empty" if var_state(n) == "empty" else "not set"}'
+                     for n in names if var_state(n) != 'set']
         problems += [f'{p.get("id")}: {n} is not in run.env' for n in outside]
     if check and problems:
         say('personas --check failed: ' + '; '.join(problems))

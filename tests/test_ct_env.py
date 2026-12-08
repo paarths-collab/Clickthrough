@@ -161,6 +161,22 @@ class EnvTest(unittest.TestCase):
         self.assertIn('CT_BASE_URL', seen)
         self.assertNotIn('CT_TEST_LEAK', seen)
 
+    def test_empty_variable_counts_as_not_set(self):
+        # CI hands a secret it cannot provide (a fork's pull request) to the job as "".
+        self.write(personas=[{'id': 'P1', 'name': 'Owner', 'goal': 'Work', 'auth': 'sign in with CT_TEST_ALLOWED',
+                              'env': ['CT_TEST_ALLOWED']}])
+        result = self.ct('personas', '--check', env={'CT_TEST_ALLOWED': ''})
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn('CT_TEST_ALLOWED (empty)', result.stdout)
+        self.assertIn('P1: CT_TEST_ALLOWED is empty', result.stdout)
+        self.assertEqual(self.ct('personas', '--check').returncode, 0)
+        result = self.ct('up', env={'CT_TEST_ALLOWED': ''})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('minimal + no allow-listed variables; allow-listed but unset or empty in this shell: '
+                      'CT_TEST_ALLOWED (empty)', result.stdout)
+        # The empty value still reaches the child as the shell has it: only the report changed.
+        self.assertIn('CT_TEST_ALLOWED', json.loads((self.root / 'env-seen.json').read_text()))
+
     def test_port_in_use_is_refused_and_listener_untouched(self):
         self.write()
         with socket.socket() as listener:
