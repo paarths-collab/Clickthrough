@@ -1385,3 +1385,34 @@ class FlakyGateTest(unittest.TestCase):
         for broken in ({**entry, "excused_by": " "}, {**entry, "reason": ""}, {**entry, "receipts": "all"}):
             code, data = self.check(history_registry(), both(earlier_failure(), excuse(**broken)))
             self.assertEqual(code, 2, (broken, data))
+
+
+class ReviewVisibilityTest(unittest.TestCase):
+    """A checkout with no review records (CI) must say that open findings recorded elsewhere are invisible."""
+    run_check, verdict = CheckTest.run_check, CheckTest.verdict
+    NOT_HERE = "findings recorded on another machine, open ones included, cannot be seen here"
+
+    def test_a_ready_verdict_with_no_review_records_says_findings_elsewhere_are_invisible(self):
+        code, out = self.run_check(BASE, extra_args=("--require-ready",))
+        self.assertEqual((code, self.verdict(out)), (0, "READY"), out)
+        line = next(x for x in out.splitlines() if x.startswith("Independent review:"))
+        self.assertIn(self.NOT_HERE, line)
+        code, out = self.run_check(BASE, extra_args=("--json",))
+        reviews = json.loads(out)["reviews"]
+        self.assertEqual(reviews["records_visible"], 0)
+        self.assertIn(self.NOT_HERE, reviews["notice"])
+
+    def test_require_review_with_no_records_says_where_to_run_the_gate(self):
+        code, out = self.run_check(BASE, extra_args=("--require-ready", "--require-review"))
+        self.assertEqual(code, 2, out)
+        self.assertIn("no review record is present in this checkout, so run the gate where the review records are "
+                      "stored", self.verdict(out))
+
+    def test_a_checkout_that_holds_a_review_record_does_not_claim_there_is_none(self):
+        def record(root):
+            (root / ".clickthrough/runs/r1/reviews").mkdir()
+            (root / ".clickthrough/runs/r1/reviews/rev-1.json").write_text("{}")
+        code, out = self.run_check(BASE, mutate=record, extra_args=("--json",))
+        reviews = json.loads(out)["reviews"]
+        self.assertEqual(reviews["records_visible"], 1)
+        self.assertNotIn(self.NOT_HERE, reviews["notice"])

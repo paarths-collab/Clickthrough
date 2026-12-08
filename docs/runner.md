@@ -265,6 +265,11 @@ One policy applies to reports and CI:
   independent review on record"; add `--require-review` to make that block
   READY. The gate cannot prove the reviewer was a separate session, and the
   record seal is keyless.
+  Review records are local files inside run folders, which the installer
+  keeps out of Git. In a checkout that holds none (a CI job), the notice adds
+  that findings recorded on another machine, open ones included, cannot be
+  seen there, `--json` reports `reviews.records_visible: 0`, and
+  `--require-review` says to run the gate where the records are stored.
 - Exit 1: invalid audit data. Exit 2 with `--require-ready`: valid data but not
   READY. Exit 0 without the flag means validation succeeded, not release approval.
 

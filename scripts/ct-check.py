@@ -166,6 +166,13 @@ REVIEW_LIMIT = ("This gate cannot prove a reviewer ran in a separate session: ha
                 "one by someone who recomputes the hash, and it cannot detect a deleted review file.")
 
 
+# Review records are files inside run folders, which the installer keeps out of Git. A verdict computed in
+# a fresh checkout (CI) therefore reads none of them, open blocking findings included.
+REVIEWS_NOT_HERE = ("No review record is present in this checkout. Records are local files under "
+                    ".clickthrough/runs/, which the installer keeps out of Git, so findings recorded on another "
+                    "machine, open ones included, cannot be seen here (docs/fresh-review.md)")
+
+
 def review_runs(root, flows=None):
     """Runs whose review records count: every run folder under .clickthrough/runs/.
 
@@ -1120,11 +1127,14 @@ def main():
         run_ids, run_problems = review_runs(root, flows)
         reviews, problems = read_reviews(root, run_ids, current["product_sha256"], digest(args.file))
         reviews["required"] = args.require_review
+        reviews["records_visible"] = len(reviews["records"]) + len(reviews["invalid"])
         errors.extend(run_problems + problems)
         if reviews["status"] != "current":
             reviews["notice"] = (NO_CURRENT_REVIEW + ": " + (
                 "the evidence reviews on record were made for an older product or flows.yaml" if reviews["status"] == "stale"
                 else "no evidence review was recorded") + " (ct-review.py packet --kind evidence)")
+            if not reviews["records_visible"]:
+                reviews["notice"] += ". " + REVIEWS_NOT_HERE
             warn(reviews["notice"])
         else:
             reviews["notice"] = ("current evidence review on record: " + ", ".join(reviews["current_evidence_reviews"])
@@ -1260,7 +1270,9 @@ def main():
                 verdict = ("CANNOT TELL (plan stale: flows, priorities or coverage checks changed since a person "
                            "approved the plan; re-approve it)")
             elif args.require_review and reviews["status"] != "current":
-                verdict = f"CANNOT TELL ({NO_CURRENT_REVIEW}; --require-review needs an evidence review of this product and flows.yaml)"
+                verdict = (f"CANNOT TELL ({NO_CURRENT_REVIEW}; --require-review needs an evidence review of this product "
+                           "and flows.yaml" + ("" if reviews["records_visible"] else "; no review record is present in this "
+                                               "checkout, so run the gate where the review records are stored") + ")")
             else:
                 verdict = "READY"
         else:
