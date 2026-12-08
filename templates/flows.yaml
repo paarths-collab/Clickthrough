@@ -81,6 +81,7 @@ flows: []
 #      - {do: "Click Projects in the sidebar", see: "List of my projects"}
 #    persisted: ["tasks row with this title under this project"]
 #    side_effects: []
+#    serial_group: billing   # optional; ct-parallel.py never runs two flows of one group at once
 #    test_file: "clickthrough-tests/F001-add-task-project-page.test.js"   # null if the flow is blocked
 #    target: local        # where this flow should run: code | local | staging | production
 #    status: untested     # untested | pass | fail | unverified | blocked | likely_broken
