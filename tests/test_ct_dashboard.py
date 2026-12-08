@@ -174,6 +174,9 @@ class DashboardTest(unittest.TestCase):
         self.assertFalse((root / 'x.html').exists())
         check = subprocess.run([sys.executable, str(root / '.clickthrough/bin/ct-check.py'), '--json'],
                                cwd=root, capture_output=True, text=True)
+        # A checker that crashed prints no "stale" either: it must have run and judged.
+        self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
+        self.assertEqual(json.loads(check.stdout)['verdict'], 'READY')
         self.assertNotIn('stale', check.stdout)
 
     def test_relative_out_is_read_from_the_project_not_the_cwd(self):

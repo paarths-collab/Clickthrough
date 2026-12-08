@@ -367,9 +367,11 @@ class EscapingTests(unittest.TestCase):
             src.write_text(json.dumps(checker_json("NOT READY", [flow(HOSTILE, "fail", finding=HOSTILE)],
                                                    errors=[HOSTILE], warnings=[HOSTILE])))
             done = cli("--input", str(src), "--annotations", "--markdown", "-")
-        for line in done.stdout.splitlines():
-            if line.startswith("::"):
-                self.assertRegex(line, r"^::(error|warning) title=[A-Za-z%0-9 ]+::")
+        commands = [line for line in done.stdout.splitlines() if line.startswith("::")]
+        # Without this the loop below can run zero times and prove nothing.
+        self.assertEqual([line.split(" ")[0] for line in commands], ["::error"] * 3 + ["::warning"], commands)
+        for line in commands:
+            self.assertRegex(line, r"^::(error|warning) title=[A-Za-z%0-9 ]+::")
         self.assertEqual(done.returncode, 2)
 
 

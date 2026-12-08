@@ -1364,6 +1364,9 @@ class MultiUserRunTests(unittest.TestCase):
     def test_every_actor_context_blocks_other_origins(self):
         flow, _, browser, tmp = run_fake(multi_flow([{'actor': 'bob', 'action': 'goto', 'path': '/'}, ALICE_TEXT]), FakeApp())
         self.addCleanup(tmp.cleanup)
+        # The journey ran both actors' steps (the fake page has no #body, so alice's check fails).
+        self.assertEqual((flow['status'], flow['error'][:15]), ('fail', 'Step 2 [alice]:'))
+        self.assertEqual(len(browser.contexts), 2)   # one per actor; with none, the loop below checks nothing
         for context in browser.contexts:
             for url, outcome in ((FakeApp.origin + '/x', 'continued'), ('http://evil.test/x', 'aborted'),
                                  ('http://127.0.0.1:43190/x', 'aborted'), (FakeApp.origin + '.evil.test/x', 'aborted')):
@@ -1381,8 +1384,15 @@ class MultiUserRunTests(unittest.TestCase):
         self.assertEqual(flow['error'][:7], 'Step 2:')
         self.assertEqual(len(browser.contexts), 1)
         events = json.loads((out / 'F001/events.json').read_text())
-        self.assertTrue(all('actor' not in e for e in events))
+        self.assertEqual(events, [])   # a plain journey records none
         self.assertNotIn('[user]', (out / 'report.html').read_text())
+        # A journey that does record events: none of them names an actor.
+        flow, out, browser, tmp = run_fake({'id': 'F002', 'title': 't', 'steps': [
+            {'action': 'fail_request', 'method': 'GET', 'path': '/items/*'}, {'action': 'goto', 'path': '/'}]}, FakeApp())
+        self.addCleanup(tmp.cleanup)
+        events = json.loads((out / 'F002/events.json').read_text())
+        self.assertEqual([e['kind'] for e in events], ['fault'])
+        self.assertTrue(all('actor' not in e for e in events))
 
     def test_clock_steps_use_the_actor_context_clock_and_flag_server_outcomes(self):
         app = FakeApp({'/': (200, '/', {'#session': 'Signed in'}), '/login': (200, '/login', {'h1': 'Sign in'})})

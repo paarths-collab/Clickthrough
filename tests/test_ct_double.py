@@ -11,6 +11,9 @@ import unittest
 import urllib.error
 import urllib.request
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from _support import scaled, wait_for  # noqa: E402
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCRIPT = os.path.join(ROOT, "scripts", "ct-double.py")
 
@@ -36,21 +39,38 @@ class DoubleTest(unittest.TestCase):
                        "llm": {"replies": [{"match": "delete", "tool_call": {"name": "delete_record", "arguments": {"id": 7}}}],
                                "default": "hello"}}, handle)
         cls.port = free_port()
-        cls.proc = subprocess.Popen([sys.executable, SCRIPT, "--port", str(cls.port), "--preset", "email",
-                                     "--preset", "llm", "--preset", "webhook", "--config", config],
-                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        log = os.path.join(cls.tmp.name, "double.log")
+        with open(log, "w") as stream:
+            cls.proc = subprocess.Popen([sys.executable, SCRIPT, "--port", str(cls.port), "--preset", "email",
+                                         "--preset", "llm", "--preset", "webhook", "--config", config],
+                                        stdout=stream, stderr=subprocess.STDOUT)
         cls.base = f"http://127.0.0.1:{cls.port}"
-        for _ in range(50):
+        # A double that is slow to start, or never starts, fails here with its own
+        # output, not later in every test as "connection refused".
+        limit = scaled(5)
+        deadline = time.monotonic() + limit
+        while True:
             try:
                 urllib.request.urlopen(cls.base + "/_uf/health", timeout=1)
                 break
-            except OSError:
-                time.sleep(0.1)
+            except OSError as exc:
+                ended = cls.proc.poll() is not None
+                if not ended and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                    continue
+                if not ended:
+                    cls.proc.kill()
+                cls.proc.wait()
+                with open(log, errors="replace") as stream:
+                    output = stream.read()
+                cls.tmp.cleanup()
+                why = f"exited {cls.proc.returncode}" if ended else f"did not answer /_uf/health within {limit:g}s ({exc})"
+                raise AssertionError(f"ct-double {why}. Its output:\n{output or '(none)'}") from None
 
     @classmethod
     def tearDownClass(cls):
         cls.proc.terminate()
-        cls.proc.wait(timeout=5)
+        cls.proc.wait(timeout=scaled(5))
         cls.tmp.cleanup()
 
     def call(self, method, path, body=None, headers=None):
@@ -251,18 +271,18 @@ class StartupTest(unittest.TestCase):
     def stop(proc):
         if proc.poll() is None:
             proc.terminate()
-        proc.wait(timeout=5)
+        proc.wait(timeout=scaled(5))
         proc.stdout.close()
         proc.stderr.close()
 
     def wait_up(self, port):
-        for _ in range(50):
+        def answers():
             try:
                 urllib.request.urlopen(f"http://127.0.0.1:{port}/_uf/health", timeout=1)
-                return
+                return True
             except OSError:
-                time.sleep(0.1)
-        self.fail("ct-double did not start")
+                return False
+        wait_for(answers, "ct-double to answer /_uf/health", 5)
 
     def test_record_file_is_owner_only(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -290,7 +310,7 @@ class StartupTest(unittest.TestCase):
         port, proc = self.start("--host", "0.0.0.0")
         self.wait_up(port)
         proc.terminate()
-        _, err = proc.communicate(timeout=5)
+        _, err = proc.communicate(timeout=scaled(5))
         self.assertIn("warning", err.lower())
         self.assertIn("0.0.0.0", err)
 
@@ -314,7 +334,7 @@ class StartupTest(unittest.TestCase):
         port, proc = self.start("--host", "127.0.0.1")
         self.wait_up(port)
         proc.terminate()
-        _, err = proc.communicate(timeout=5)
+        _, err = proc.communicate(timeout=scaled(5))
         self.assertNotIn("warning", err.lower())
 
 

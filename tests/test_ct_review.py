@@ -242,9 +242,10 @@ class ReviewTest(unittest.TestCase):
         listed = {f['path'] for f in manifest['files']} | {'REVIEW.md', 'manifest.json'}
         on_disk = {p.relative_to(packet).as_posix() for p in packet.rglob('*') if p.is_file()}
         self.assertEqual(on_disk, listed)
-        for entry in manifest['artifacts']:
-            if entry.get('copied'):
-                self.assertIn(entry['packet_path'], listed)
+        copied = [entry for entry in manifest['artifacts'] if entry.get('copied')]
+        self.assertEqual(len(copied), 4, manifest['artifacts'])   # with none copied, the loop checks nothing
+        for entry in copied:
+            self.assertIn(entry['packet_path'], listed)
         self.assertEqual(self.findings(packet, []).returncode, 0)
 
     def test_packet_redacts_more_than_core_patterns(self):

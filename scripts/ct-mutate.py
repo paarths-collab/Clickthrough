@@ -1,12 +1,19 @@
 #!/usr/bin/env python3
 """Test the tests: plant listed faults in disposable copies and see which flow tests notice.
 
-Usage: ct-mutate.py --faults FILE --flow F001 [--flow F002] [--link-deps] -- <test command>
+Usage: ct-mutate.py --faults FILE --flow F001 [--flow F002] [--link-deps] [--exit-code-only] -- <test command>
 
 `{test_file}` in the command is replaced by the flow's test_file. Each run uses a
 fresh copy of the project; the original is never modified. Results cover only the
 listed faults; they are a report, not a test-quality score, and nothing is written
 to flows.yaml or receipts. JSON goes to stdout, a short summary to stderr.
+
+A fault counts as caught only when the test both exited non-zero and recorded a
+failed assertion in CT_ASSERTIONS_FILE (the file `ct.py run` reads), twice. A
+non-zero exit with no failed assertion (the fault stopped the code loading, the
+app did not start, the test crashed) is reported as caught_without_assertion and
+does not count as caught. `--exit-code-only` is for tests that record no
+assertions: any non-zero exit then counts as caught, and the report says so.
 """
 import argparse
 import json
@@ -23,9 +30,19 @@ from ct_core import digest, identity
 
 SCOPE = ('Results cover only the listed faults in this file. They are not a general '
          'test-quality score and do not show that other breakages would be noticed.')
-CAUGHT_MEANS = ('caught means the test command exited non-zero in two fresh runs with the fault planted. '
-                'The reason is not checked: a fault that stops the code loading or building, or an unrelated '
-                'failure, also counts. A fault that failed once and passed on the repeat is unrepeatable.')
+CAUGHT_MEANS = ('caught means that in two fresh runs with the fault planted the test command exited non-zero and '
+                'recorded at least one failed assertion in CT_ASSERTIONS_FILE. A non-zero exit with no failed '
+                'assertion (the fault stopped the code loading or building, the app did not start, the test crashed) '
+                'is caught_without_assertion: the test did not show that it saw the wrong outcome, so it does not '
+                'count as caught. not_checked means the test said it could not check (a quick-check run that exited '
+                '2, or only not-checked assertions); it is neither caught nor missed. A fault that failed once and '
+                'passed on the repeat is unrepeatable.')
+CAUGHT_MEANS_EXIT_ONLY = ('--exit-code-only: caught means only that the test command exited non-zero in two fresh runs '
+                          'with the fault planted. The reason is not checked: a fault that stops the code loading or '
+                          'building, a crash, or an unrelated failure also counts. A quick-check run that exited 2 is '
+                          'not_checked. A fault that failed once and passed on the repeat is unrepeatable.')
+# Results of a fault run that exited non-zero; one of these is run again in a fresh copy.
+FAILED_RUN = ('caught', 'caught_without_assertion')
 LINK_WARNING = ('Dependency folders were linked from the original project, not copied. Anything the test or '
                 "run.reset writes inside them changes the original, and code loaded from them is the original's.")
 SKIP = {'.git', 'node_modules', '.venv', 'venv', '__pycache__'}
@@ -266,7 +283,43 @@ def execute(command, cwd, env, log, timeout):
     return code, timed_out
 
 
-def run_once(root, base, label, flow, command, reset, timeout, link, fault=None, faults_dir=None):
+def failed_assertions(path):
+    """(failed assertions, how many of them say "not checked"), or None when the test left no
+    readable list of assertions. An entry counts as failed only when it says passed: false."""
+    try:
+        data = json.loads(path.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, list):
+        return None
+    failed = [a for a in data if isinstance(a, dict) and a.get('passed') is False]
+    return len(failed), sum(a.get('outcome') == 'not_checked' for a in failed)
+
+
+def is_quick_check(argv):
+    """True for a quick-check run (`ct.py check ...` or `ct_quick.py check ...`), whose exit code 2
+    means "could not check", not "saw a failure"."""
+    for index, part in enumerate(argv):
+        if os.path.basename(part) in ('ct.py', 'ct_quick.py'):
+            return argv[index + 1:index + 2] == ['check']
+    return False
+
+
+def fault_result(code, argv, assertions, exit_code_only):
+    """What one finished run with the fault planted shows."""
+    if code == 0:
+        return 'missed'
+    if code == 2 and is_quick_check(argv):
+        return 'not_checked'
+    if exit_code_only:
+        return 'caught'
+    failed, unchecked = assertions or (0, 0)
+    if failed and failed == unchecked:
+        return 'not_checked'
+    return 'caught' if failed else 'caught_without_assertion'
+
+
+def run_once(root, base, label, flow, command, reset, timeout, link, fault=None, faults_dir=None, exit_code_only=False):
     work = base / f'{label}-{flow["id"]}'
     copy = work / 'project'
     copy.mkdir(parents=True)
@@ -288,16 +341,18 @@ def run_once(root, base, label, flow, command, reset, timeout, link, fault=None,
     argv = [part.replace('{test_file}', flow['test_file']) for part in command]
     code, timed_out = execute(argv, copy, env, log, timeout)
     if timed_out:
-        result = 'timed_out'
-    elif fault is None:
-        result = 'passed' if code == 0 else 'failed'
-    else:
-        result = 'missed' if code == 0 else 'caught'
-    return {'result': result, 'exit_code': code}
+        return {'result': 'timed_out', 'exit_code': code}
+    if fault is None:
+        return {'result': 'passed' if code == 0 else 'failed', 'exit_code': code}
+    assertions = failed_assertions(work / 'assertions.json')
+    return {'result': fault_result(code, argv, assertions, exit_code_only), 'exit_code': code,
+            'failed_assertions': assertions[0] if assertions else None}
 
 
 def reset_command(registry):
-    """run.reset as an argument vector, in the same forms ct-env accepts: an array, or a string run by bash -c."""
+    """run.reset as an argument vector, in the same forms ct-env accepts: an array, or a string run by
+    bash, which stops at the first failing line as ct-env does (`drop_db; seed_db` must not pass when
+    drop_db fails)."""
     run = registry.get('run') if isinstance(registry.get('run'), dict) else {}
     value = run.get('reset')
     if value in (None, '', []) or (isinstance(value, str) and not value.strip()):
@@ -305,7 +360,7 @@ def reset_command(registry):
     if isinstance(value, str):
         if not shutil.which('bash'):
             raise InputError('run.reset is a string and needs bash on PATH; use an argument array instead')
-        return ['bash', '-c', value]
+        return ['bash', '-e', '-o', 'pipefail', '-c', value]
     if isinstance(value, list) and all(isinstance(x, str) and x for x in value):
         return list(value)
     raise InputError('run.reset must be a string or an array of strings')
@@ -313,6 +368,11 @@ def reset_command(registry):
 
 def summary_text(report):
     lines = ['Clickthrough fault check: ' + SCOPE]
+    if report.get('exit_code_only'):
+        lines.append('--exit-code-only: a crash and a failed assertion both count as caught.')
+    elif any(r['result'] == 'caught_without_assertion' for f in report['faults'] for r in f['results']):
+        lines.append('caught without assertion: the test exited non-zero but recorded no failed assertion in '
+                     'CT_ASSERTIONS_FILE, so it did not show that it saw the wrong outcome. Not counted as caught.')
     if report.get('error'):
         lines.append('ERROR: ' + report['error'])
     for warning in report.get('warnings', []):
@@ -323,7 +383,8 @@ def summary_text(report):
         parts = []
         for r in fault['results']:
             mark = ' <- expected to catch' if r['expected'] and r['result'] != 'caught' else ''
-            parts.append(f'{r["flow"]} {r["result"].replace("_", " ")} (exit {r["exit_code"]}){mark}')
+            note = ', no failed assertion recorded' if r['result'] == 'caught_without_assertion' else ''
+            parts.append(f'{r["flow"]} {r["result"].replace("_", " ")} (exit {r["exit_code"]}{note}){mark}')
         lines.append(f'{fault["id"]} "{fault["description"]}": ' + '; '.join(parts))
         if fault.get('reason'):
             lines.append(f'  not applied: {fault["reason"]}')
@@ -341,6 +402,9 @@ def main(argv=None):
     parser.add_argument('--flow', action='append', required=True, help='flow id from flows.yaml; repeatable')
     parser.add_argument('--timeout', type=float, default=300, help='seconds per test run')
     parser.add_argument('--keep', action='store_true', help='keep the temporary copies and their output')
+    parser.add_argument('--exit-code-only', action='store_true',
+                        help='for tests that record no assertions in CT_ASSERTIONS_FILE: count any non-zero exit as '
+                             'caught, without telling a crash apart from a failed assertion')
     parser.add_argument('--link-deps', action='store_true',
                         help='link top-level node_modules, .venv and venv from the original into each copy '
                              '(shared, not isolated: writes inside them change the original)')
@@ -394,7 +458,9 @@ def main(argv=None):
     selected = [f['id'] for f in flows]
     report = {'version': 1, 'scope': SCOPE, 'status': 'running', 'command': command,
               'timeout_seconds': args.timeout, 'product_sha256': before, 'flows': selected,
-              'caught_means': CAUGHT_MEANS, 'linked_dependencies': link, 'warnings': [],
+              'exit_code_only': args.exit_code_only,
+              'caught_means': CAUGHT_MEANS_EXIT_ONLY if args.exit_code_only else CAUGHT_MEANS,
+              'linked_dependencies': link, 'warnings': [],
               'controls': [], 'faults': []}
     if link:
         report['warnings'].append(LINK_WARNING)
@@ -418,14 +484,18 @@ def main(argv=None):
                          'results': []}
                 for flow in flows:
                     outcome = run_once(root, base, fault['id'], flow, command, reset, args.timeout, link,
-                                       fault, faults_path.parent)
-                    if outcome['result'] == 'caught':
+                                       fault, faults_path.parent, args.exit_code_only)
+                    if outcome['result'] in FAILED_RUN:
                         # One failure can be flaky: plant the fault in a fresh copy and run again.
                         again = run_once(root, base, fault['id'] + '.repeat', flow, command, reset,
-                                         args.timeout, link, fault, faults_path.parent)
+                                         args.timeout, link, fault, faults_path.parent, args.exit_code_only)
                         outcome['repeat_exit_code'] = again['exit_code']
-                        if again['result'] != 'caught':
+                        outcome['repeat_failed_assertions'] = again.get('failed_assertions')
+                        if again['result'] not in FAILED_RUN:
                             outcome['result'] = 'unrepeatable'
+                        elif again['result'] != 'caught':
+                            # Caught counts only when both runs showed a failed assertion.
+                            outcome['result'] = 'caught_without_assertion'
                     if outcome.get('reason'):
                         entry['reason'] = outcome.pop('reason')
                     entry['results'].append({'flow': flow['id'], 'control': 'passed', **outcome,

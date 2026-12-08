@@ -73,8 +73,9 @@ meaningless. Then, for each fault and each selected flow, it:
 2. applies the fault there;
 3. runs `run.reset` from `flows.yaml` in the copy, if set (a failing reset stops
    the run). Like `ct-env.py`, it accepts an argument array (run directly) or a
-   string (run with `bash -c`), and it runs only when the `local` target says
-   `data: writable-test`;
+   string (run with `bash -e -o pipefail -c`, so it stops at the first command
+   that fails: `drop_db; seed_db` does not pass when `drop_db` fails), and it
+   runs only when the `local` target says `data: writable-test`;
 4. runs the test command in the copy, in its own process group, with
    `--timeout` seconds. The whole process group is stopped afterwards, also when
    you press Ctrl-C (the tool then exits 130 without a report).
@@ -94,23 +95,33 @@ Results per fault and flow:
 
 | result | meaning |
 | --- | --- |
-| `caught` | the test command exited non-zero with the fault planted, in two fresh runs |
+| `caught` | with the fault planted, the test command exited non-zero and recorded at least one failed assertion in `CT_ASSERTIONS_FILE`, in two fresh runs |
+| `caught_without_assertion` | it exited non-zero in both runs but recorded no failed assertion in at least one of them: the fault stopped the code loading or building, the app did not start, or the test crashed. Not counted as caught |
+| `not_checked` | the test said it could not check: a quick-check run (`ct.py check`) that exited 2, or every failed assertion marked `outcome: not_checked`. Neither caught nor missed |
 | `unrepeatable` | it failed once, then passed or timed out on the repeat; neither caught nor missed |
 | `missed` | the test command exited 0 with the fault planted |
 | `not_applied` | the fault could not be planted; the test was not run |
 | `timed_out` | the test did not finish in time; neither caught nor missed |
 
-`caught` says only that the command exited non-zero. The reason is not checked:
-a fault that breaks an import or the build, or an unrelated failure that
-happens twice, counts too. Read `output.txt` (with `--keep`) when it matters.
-The JSON repeats this in `caught_means`.
+A test that only crashes under a fault has not shown that it saw the wrong
+outcome, so `caught` needs both the non-zero exit and a failed assertion (an
+entry with `"passed": false`) in the file `ct.py run` also reads. Each result
+lists `failed_assertions` (and `repeat_failed_assertions`); `null` means the
+test left no readable list. It is still not proof that the assertion failed
+for the planted reason: read `output.txt` (with `--keep`) when it matters. The
+JSON repeats this in `caught_means`.
+
+For tests that record no assertions, `--exit-code-only` counts any non-zero
+exit as caught, as earlier versions did. A crash and a failed assertion are
+then not told apart, and the report says so (`exit_code_only: true`).
 
 JSON goes to stdout and a short summary to stderr. Every result lists the
 control result, the exit code (and `repeat_exit_code` when the test was run
 again) and whether the flow was expected to catch the fault. `warnings` lists
 anything that weakens the results, such as linked dependency folders. Exit
 codes: 0 when every expected flow caught every fault; 1 when an expected flow
-missed, was unrepeatable, timed out or a fault did not apply; 2 when there are
+missed, was caught without assertion, not checked, unrepeatable, timed out or a
+fault did not apply; 2 when there are
 no usable results (invalid input, a failed control, the original changed, or the
 test would load code from the original project).
 

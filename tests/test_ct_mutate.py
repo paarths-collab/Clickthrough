@@ -14,6 +14,8 @@ ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / 'scripts/ct-mutate.py'
 sys.path.insert(0, str(ROOT / 'scripts'))
 from ct_core import identity  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _support import default_sigint, group_alive, pid_alive, read_ints, scaled, wait_for  # noqa: E402
 
 APP = textwrap.dedent('''\
     from pathlib import Path
@@ -27,13 +29,38 @@ APP = textwrap.dedent('''\
     def load():
         return STORE.read_text() if STORE.exists() else ''
     ''')
+# Records what it observed in CT_ASSERTIONS_FILE, as a test run by `ct.py run` must.
 GOOD_TEST = textwrap.dedent('''\
+    import json, os, sys
+    sys.path.insert(0, os.getcwd())
+    import app
+    app.save('hello')
+    seen = app.load()
+    with open(os.environ['CT_ASSERTIONS_FILE'], 'w') as stream:
+        json.dump([{'expected': 'the saved value comes back', 'observed': seen, 'passed': seen == 'hello'}], stream)
+    assert seen == 'hello', 'saved value did not come back'
+    ''')
+# Notices the same fault, but only through its exit code: it records no assertion.
+BARE_TEST = textwrap.dedent('''\
     import os, sys
     sys.path.insert(0, os.getcwd())
     import app
     app.save('hello')
     assert app.load() == 'hello', 'saved value did not come back'
     ''')
+# Stands in for the quick check: exit 2 means "could not check", whatever it recorded.
+QUICK_CHECK = textwrap.dedent('''\
+    import json, os, sys
+    sys.path.insert(0, os.getcwd())
+    import app
+    app.save('hello')
+    seen = app.load()
+    with open(os.environ['CT_ASSERTIONS_FILE'], 'w') as stream:
+        json.dump([{'expected': 'the configured run completes', 'observed': seen, 'passed': seen == 'hello'}], stream)
+    sys.exit(0 if seen == 'hello' else 2)
+    ''')
+SAVE_FAULT = {'id': 'M001', 'description': 'saving stops persisting', 'expect_caught_by': ['F001'],
+              'file': 'app.py', 'find': '    STORE.write_text(value)', 'replace': '    pass'}
 WEAK_TEST = textwrap.dedent('''\
     import os, sys
     sys.path.insert(0, os.getcwd())
@@ -93,12 +120,13 @@ class MutateTests(unittest.TestCase):
         path.write_text(json.dumps({'faults': entries}))
         return path
 
-    def run_tool(self, faults, flows, *extra, timeout='30'):
+    def run_tool(self, faults, flows, *extra, timeout='30', command=None):
         args = [sys.executable, str(SCRIPT), '--project', str(self.project), '--faults', str(faults),
                 '--timeout', timeout, *extra]
         for flow in flows:
             args += ['--flow', flow]
-        result = subprocess.run(args + ['--', sys.executable, '{test_file}'], capture_output=True, text=True, timeout=120)
+        result = subprocess.run(args + ['--', *(command or [sys.executable, '{test_file}'])], capture_output=True, text=True,
+                                timeout=scaled(120))
         report = json.loads(result.stdout) if result.stdout.strip() else None
         return result, report
 
@@ -137,6 +165,119 @@ class MutateTests(unittest.TestCase):
         self.assertTrue(report['original_unchanged'])
         self.assert_original_unchanged()
         self.assertNotIn('kept_copies', report)
+
+    def set_test(self, source, name='clickthrough-tests/F001.py'):
+        path = self.project / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(source)
+        self.before = identity(self.project)
+
+    def test_failing_assertion_is_caught(self):
+        result, report = self.run_tool(self.faults([SAVE_FAULT]), ['F001'])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        row = self.results(report, 'M001')['F001']
+        self.assertEqual((row['result'], row['exit_code'], row['repeat_exit_code']), ('caught', 1, 1))
+        self.assertEqual((row['failed_assertions'], row['repeat_failed_assertions']), (1, 1))
+        self.assertFalse(report['exit_code_only'])
+        self.assertIn('recorded at least one failed assertion', report['caught_means'])
+        self.assertNotIn('caught without assertion', result.stderr)
+
+    def test_nonzero_exit_without_failing_assertion_is_caught_without_assertion(self):
+        # The fault stops the product from loading: the test dies on its import, before it observes anything.
+        broken_import = {'id': 'M002', 'description': 'the app no longer loads', 'expect_caught_by': ['F001'],
+                         'file': 'app.py', 'find': 'from pathlib import Path', 'replace': 'from pathlib import NoSuchName'}
+        result, report = self.run_tool(self.faults([broken_import]), ['F001'])
+        self.assertEqual(result.returncode, 1, result.stderr)   # an expected flow did not catch it
+        self.assertEqual(report['status'], 'complete')
+        row = self.results(report, 'M002')['F001']
+        self.assertEqual((row['result'], row['exit_code'], row['repeat_exit_code']), ('caught_without_assertion', 1, 1))
+        self.assertIsNone(row['failed_assertions'])
+        self.assertIn('F001 caught without assertion (exit 1, no failed assertion recorded) <- expected to catch', result.stderr)
+        self.assertIn('Not counted as caught', result.stderr)
+        # A test that notices the fault only through its exit code gets the same result.
+        self.set_test(BARE_TEST)
+        result, report = self.run_tool(self.faults([SAVE_FAULT]), ['F001'])
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(self.results(report, 'M001')['F001']['result'], 'caught_without_assertion')
+        # An assertions file that is not a list of assertions shows nothing either.
+        self.set_test(BARE_TEST.replace("app.save('hello')", "app.save('hello')\n"
+                                        "open(os.environ['CT_ASSERTIONS_FILE'], 'w').write('{\"passed\": false}')"))
+        result, report = self.run_tool(self.faults([SAVE_FAULT]), ['F001'])
+        self.assertEqual(self.results(report, 'M001')['F001']['result'], 'caught_without_assertion')
+        self.assert_original_unchanged()
+
+    def test_exit_code_only_keeps_old_behaviour(self):
+        self.set_test(BARE_TEST)
+        result, report = self.run_tool(self.faults([SAVE_FAULT]), ['F001'], '--exit-code-only')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        row = self.results(report, 'M001')['F001']
+        self.assertEqual((row['result'], row['exit_code'], row['repeat_exit_code']), ('caught', 1, 1))
+        self.assertTrue(report['exit_code_only'])
+        self.assertIn('--exit-code-only', report['caught_means'])
+        self.assertIn('only that the test command exited non-zero', report['caught_means'])
+        self.assertIn('--exit-code-only: a crash and a failed assertion both count as caught', result.stderr)
+
+    def test_failed_assertion_in_one_run_only_is_not_caught(self):
+        counter = Path(self.tmp.name) / 'runs.txt'
+        self.set_test(textwrap.dedent(f'''\
+            import json, os, sys
+            sys.path.insert(0, os.getcwd())
+            import app
+            app.save('hello')
+            path = {str(counter)!r}
+            runs = int(open(path).read()) if os.path.exists(path) else 0
+            open(path, 'w').write(str(runs + 1))
+            if app.load() != 'hello':
+                if runs == 1:   # the first run with the fault records what it saw; the repeat only crashes
+                    json.dump([{{'expected': 'x', 'observed': 'y', 'passed': False}}], open(os.environ['CT_ASSERTIONS_FILE'], 'w'))
+                raise SystemExit(1)
+            '''))
+        result, report = self.run_tool(self.faults([SAVE_FAULT]), ['F001'])
+        self.assertEqual(result.returncode, 1, result.stderr)
+        row = self.results(report, 'M001')['F001']
+        self.assertEqual((row['result'], row['failed_assertions'], row['repeat_failed_assertions']),
+                         ('caught_without_assertion', 1, None))
+
+    def test_quick_check_exit_2_is_not_checked_not_caught(self):
+        self.set_test(QUICK_CHECK, 'tools/ct.py')
+        self.set_test(QUICK_CHECK, 'tools/other.py')
+        faults = self.faults([SAVE_FAULT])
+        for extra in ((), ('--exit-code-only',)):
+            with self.subTest(extra=extra):
+                result, report = self.run_tool(faults, ['F001'], *extra, command=[sys.executable, 'tools/ct.py', 'check', '--flow', 'F001'])
+                self.assertEqual(result.returncode, 1, result.stderr)   # an expected flow did not catch it
+                self.assertEqual(report['controls'][0]['result'], 'passed')
+                row = self.results(report, 'M001')['F001']
+                self.assertEqual((row['result'], row['exit_code']), ('not_checked', 2))
+                self.assertNotIn('repeat_exit_code', row)   # nothing was observed, so there is nothing to repeat
+                self.assertIn('F001 not checked (exit 2) <- expected to catch', result.stderr)
+        # The same exit code and file from a command that is not the quick check is an ordinary failed assertion.
+        result, report = self.run_tool(faults, ['F001'], command=[sys.executable, 'tools/other.py', 'check'])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.results(report, 'M001')['F001']['result'], 'caught')
+        # ... unless every failed assertion says itself that it was not checked.
+        self.set_test(QUICK_CHECK.replace("'passed': seen == 'hello'}", "'passed': seen == 'hello', 'outcome': 'not_checked'}"),
+                      'tools/other.py')
+        result, report = self.run_tool(faults, ['F001'], command=[sys.executable, 'tools/other.py', 'check'])
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(self.results(report, 'M001')['F001']['result'], 'not_checked')
+        self.assert_original_unchanged()
+
+    def test_text_reset_stops_at_the_first_failing_command(self):
+        faults = self.faults([SAVE_FAULT])
+        for reset in ('false; true', 'false | true', 'no-such-command-ct; touch reset-ran.txt'):
+            with self.subTest(reset=reset):
+                self.write_registry(top={'run': {'reset': reset}})
+                result, report = self.run_tool(faults, ['F001'])
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertEqual(report['status'], 'error')
+                self.assertIn('run.reset failed in control copy for F001', report['error'])
+                self.assertEqual(report['faults'], [])
+        self.write_registry(top={'run': {'reset': 'true; touch reset-ran.txt'}})
+        result, report = self.run_tool(faults, ['F001'])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse((self.project / 'reset-ran.txt').exists())
+        self.assert_original_unchanged()
 
     def test_failing_control_stops_run(self):
         faults = self.faults([{'id': 'M001', 'description': 'saving stops persisting', 'expect_caught_by': ['F003'],
@@ -298,6 +439,27 @@ class MutateTests(unittest.TestCase):
         self.assertIn('data: writable-test', result.stderr)
         self.assert_original_unchanged()
 
+    @staticmethod
+    def started(pidfile, tool):
+        """[group, child pid] once the hanging test has written both; fails if the tool ended first."""
+        if tool.poll() is not None:
+            raise AssertionError(f'ct-mutate ended (exit {tool.returncode}) before the test started: {tool.stderr.read()}')
+        pids = read_ints(pidfile)
+        return pids if pids and len(pids) == 2 else None
+
+    @staticmethod
+    def stop_tool(tool):
+        if tool.poll() is None:
+            tool.kill()
+        tool.communicate()
+
+    @staticmethod
+    def kill_group(group):
+        try:
+            os.killpg(group, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+
     def test_ctrl_c_stops_the_running_test_group(self):
         pidfile = Path(self.tmp.name) / 'pids.txt'
         hang = ('import os, subprocess, time\n'
@@ -308,25 +470,17 @@ class MutateTests(unittest.TestCase):
                                'file': 'app.py', 'find': 'STORE.write_text(value)', 'replace': hang}])
         tool = subprocess.Popen([sys.executable, str(SCRIPT), '--project', str(self.project), '--faults', str(faults),
                                  '--flow', 'F001', '--', sys.executable, '{test_file}'],
-                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        deadline = time.monotonic() + 60
-        while not (pidfile.exists() and pidfile.read_text()):
-            self.assertLess(time.monotonic(), deadline, 'test never started')
-            time.sleep(.1)
-        group, child = (int(x) for x in pidfile.read_text().split())
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                preexec_fn=default_sigint)
+        self.addCleanup(self.stop_tool, tool)
+        group, child = wait_for(lambda: self.started(pidfile, tool), 'the test with the fault planted to start', 60)
+        self.addCleanup(self.kill_group, group)
         tool.send_signal(signal.SIGINT)
-        _, err = tool.communicate(timeout=30)
+        _, err = tool.communicate(timeout=scaled(30))
         self.assertEqual(tool.returncode, 130, err)
         self.assertIn('interrupted', err)
-        for check in (lambda: os.killpg(group, 0), lambda: os.kill(child, 0)):
-            deadline = time.monotonic() + 5
-            while True:
-                try:
-                    check()
-                except ProcessLookupError:
-                    break
-                self.assertLess(time.monotonic(), deadline, 'test process still running after Ctrl-C')
-                time.sleep(.1)
+        wait_for(lambda: not group_alive(group), 'the test process group to be gone after Ctrl-C', 5)
+        wait_for(lambda: not pid_alive(child), 'the process the test started to be gone after Ctrl-C', 5)
         self.assert_original_unchanged()
 
     def test_hanging_test_times_out_and_process_group_is_gone(self):
@@ -339,23 +493,16 @@ class MutateTests(unittest.TestCase):
                                'file': 'app.py', 'find': 'STORE.write_text(value)', 'replace': hang}])
         started = time.monotonic()
         result, report = self.run_tool(faults, ['F001'], timeout='3')
-        self.assertLess(time.monotonic() - started, 50)
+        # The slack is for copying the project and starting Python. It stays under the
+        # 60 s the test would hang for, so a run that waited for it still fails here.
+        self.assertLess(time.monotonic() - started, min(3 + scaled(27), 55))
         self.assertEqual(result.returncode, 1, result.stderr)
         row = self.results(report, 'M009')['F001']
         self.assertEqual((row['result'], row['exit_code']), ('timed_out', None))
         group, child = (int(x) for x in pidfile.read_text().split())
-        deadline = time.monotonic() + 5
-        while True:
-            try:
-                os.killpg(group, 0)
-                os.kill(child, 0)
-            except ProcessLookupError:
-                break
-            if time.monotonic() > deadline:
-                self.fail('process group still alive after timeout')
-            time.sleep(.1)
-        with self.assertRaises(ProcessLookupError):
-            os.killpg(group, 0)
+        self.addCleanup(self.kill_group, group)
+        wait_for(lambda: not group_alive(group), 'the test process group to be gone after the timeout', 5)
+        wait_for(lambda: not pid_alive(child), 'the process the test started to be gone after the timeout', 5)
         self.assert_original_unchanged()
 
     def test_refuses_non_local_target_and_invalid_faults(self):
