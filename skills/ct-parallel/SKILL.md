@@ -89,6 +89,30 @@ an existing bug with the same cause, or open a new one.
 Then mark the batch done and save the registry, bug register and tests atomically.
 Checkpoint after every batch. Commit only when the user has authorized commits.
 
+## Rerunning written tests together: `ct-parallel.py`
+
+Once a batch's tests exist, the lead (or a verifier) can rerun them
+together instead of one `ct.py run` at a time:
+
+```bash
+python3 .clickthrough/bin/ct-parallel.py --run-id RUN_ID --target local \
+  --environment '<stack, data>' --jobs 3 --update F010 F011 F012 \
+  -- python3 '{test_file}'
+```
+
+`--all` runs every flow; `-` reads ids from stdin, so
+`ct-affected.py --base main --json | ct-parallel.py - ...` reruns what a change
+touched. Each flow still gets its own `ct.py run` receipt and the usual
+checks; the JSON summary is a log, not evidence, and never a reason to
+claim the run was faster or better. Flows that change the same data get the
+same `serial_group` in flows.yaml and never run at the same time; when in
+doubt, give them one. A flow reported `error` or `not_run` has no result:
+fix the cause and rerun it. Exit code: 0 all passed, 1 a failure, 2 a flow
+had no result, 130 interrupted. Details: `docs/parallel.md`.
+
+This tool runs tests; it does not replace helpers writing them, the
+separate verifier, or per-batch data.
+
 ## Match the helpers to the machine
 
 More helpers than the machine can carry produce timeouts that look like
