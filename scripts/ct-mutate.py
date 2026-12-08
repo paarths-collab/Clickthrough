@@ -24,6 +24,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -316,10 +317,22 @@ def failed_assertions(path, reference):
 
 def is_quick_check(argv):
     """True for a quick-check run (`ct.py check ...` or `ct_quick.py check ...`), whose exit code 2
-    means "could not check", not "saw a failure"."""
+    means "could not check", not "saw a failure". Options before `check` (`--project DIR`) are
+    skipped, and a shell wrapper's command string (`bash -c '... ct.py check ...'`) is looked into."""
     for index, part in enumerate(argv):
         if os.path.basename(part) in ('ct.py', 'ct_quick.py'):
-            return argv[index + 1:index + 2] == ['check']
+            rest = argv[index + 1:]
+            at = 0
+            while at < len(rest) and rest[at].startswith('-'):
+                at += 2 if rest[at] == '--project' else 1
+            return rest[at:at + 1] == ['check']
+        if any(c.isspace() for c in part):
+            try:
+                words = shlex.split(part)
+            except ValueError:
+                continue
+            if is_quick_check(words):
+                return True
     return False
 
 

@@ -98,7 +98,7 @@ Results per fault and flow:
 | --- | --- |
 | `caught` | with the fault planted, the test command exited non-zero and recorded at least one failed assertion in `CT_ASSERTIONS_FILE`, in two fresh runs. Only an assertion the control also recorded (the same `expected`) counts: a placeholder such as "did not finish", written before the test crashed, is not a check that saw the wrong outcome (`failed_assertions_not_in_control` counts those) |
 | `caught_without_assertion` | it exited non-zero in both runs but recorded no counted failed assertion in at least one of them: the fault stopped the code loading or building, the app did not start, or the test crashed. Not counted as caught |
-| `not_checked` | the test said it could not check: a quick-check run (`ct.py check`) that exited 2, or every failed assertion marked `outcome: not_checked`. Neither caught nor missed |
+| `not_checked` | the test said it could not check: a quick-check run (`ct.py check`, also with `--project DIR` before `check` or inside a shell wrapper such as `bash -c`) that exited 2, or every failed assertion marked `outcome: not_checked`. Neither caught nor missed |
 | `unrepeatable` | it failed once, then passed or timed out on the repeat; neither caught nor missed |
 | `missed` | the test command exited 0 with the fault planted |
 | `not_applied` | the fault could not be planted; the test was not run |

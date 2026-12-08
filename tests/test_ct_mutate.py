@@ -290,6 +290,14 @@ class MutateTests(unittest.TestCase):
                 self.assertEqual((row['result'], row['exit_code']), ('not_checked', 2))
                 self.assertNotIn('repeat_exit_code', row)   # nothing was observed, so there is nothing to repeat
                 self.assertIn('F001 not checked (exit 2) <- expected to catch', result.stderr)
+        # Also with an option before `check`, and through a shell wrapper.
+        for command in ([sys.executable, 'tools/ct.py', '--project', '.', 'check', '--flow', 'F001'],
+                        [sys.executable, 'tools/ct.py', '--project=.', 'check'],
+                        ['bash', '-c', f'cd . && "{sys.executable}" tools/ct.py check --flow F001']):
+            with self.subTest(command=command):
+                result, report = self.run_tool(faults, ['F001'], command=command)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertEqual(self.results(report, 'M001')['F001']['result'], 'not_checked')
         # The same exit code and file from a command that is not the quick check is an ordinary failed assertion.
         result, report = self.run_tool(faults, ['F001'], command=[sys.executable, 'tools/other.py', 'check'])
         self.assertEqual(result.returncode, 0, result.stderr)
