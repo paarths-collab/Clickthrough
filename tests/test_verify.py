@@ -152,7 +152,7 @@ class TierTests(Runs, unittest.TestCase):
                 self.assertIn(parts[0], ("fast", "slow"), line)
                 listed.append(parts[1])
         self.assertEqual(sorted(set(listed)), sorted(listed), "a module is listed twice")
-        self.assertEqual(sorted(listed), sorted(p.stem for p in (ROOT / "tests").glob("test_*.py")))
+        self.assertEqual(sorted(listed), sorted(p.stem for p in (ROOT / "tests").glob("test*.py")))
 
     def test_default_runs_every_module_in_both_tiers(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -246,6 +246,16 @@ class TierTests(Runs, unittest.TestCase):
                 self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
                 self.assertIn(message, r.stderr)
                 self.assertIn("unittest (fast tier): FAILED", r.stdout)
+
+    def test_a_test_file_the_plain_mode_runs_cannot_be_left_out_of_a_tier(self):
+        # `unittest discover` runs test*.py; a tier run must not quietly drop one, failing or not.
+        for args in (["--fast"], ["--jobs", "2"]):
+            with self.subTest(args=args), tempfile.TemporaryDirectory() as tmp:
+                folder = stub_tests(tmp, {"test_quick": ("fast", PASSING)})
+                (folder / "testextra.py").write_text(FAILING)
+                r = self.run_tests(tmp, folder, *args)
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertIn("testextra.py is not listed", r.stderr)
 
     def test_bad_options_are_usage_errors_and_run_nothing(self):
         for args in (["--quick"], ["--jobs"], ["--jobs", "0"], ["--jobs", "many"], ["--fast", "--slow"]):

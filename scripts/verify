@@ -21,7 +21,7 @@
 #   CT_VERIFY_RUFF    ruff command to look for (default: ruff)
 #   CT_VERIFY_SKIP    space-separated steps not to run: shell frontmatter
 #                     unittest installer lint
-#   CT_VERIFY_TESTS   folder holding test_*.py and tiers.txt (default: tests)
+#   CT_VERIFY_TESTS   folder holding test*.py and tiers.txt (default: tests)
 #   CI                when set and not empty (CI systems set it), a skipped step
 #                     fails verify: it exits 1 instead of reporting "OK, but some
 #                     steps did not run". Skipped steps are CT_VERIFY_SKIP, ruff
@@ -112,7 +112,8 @@ step_unittest() {
   "$PYTHON" - "$tests_dir" "$tier" "$timings" "$jobs" <<'PY'
 import concurrent.futures, pathlib, re, subprocess, sys, time
 folder, tier, timings, jobs = pathlib.Path(sys.argv[1]), sys.argv[2], sys.argv[3] == "1", int(sys.argv[4])
-modules = sorted(p.stem for p in folder.glob("test_*.py"))
+# The same pattern `unittest discover` uses in the plain mode, so no test file runs in one mode only.
+modules = sorted(p.stem for p in folder.glob("test*.py"))
 tiers, bad = {}, []
 try:
     lines = (folder / "tiers.txt").read_text(encoding="utf-8").splitlines()

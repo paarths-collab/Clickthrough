@@ -1,5 +1,5 @@
 # Which tier each test module is in, for `scripts/verify --fast` and `--slow`.
-# One line per tests/test_*.py: `fast MODULE` or `slow MODULE`. A test in
+# One line per tests/test*.py: `fast MODULE` or `slow MODULE`. A test in
 # tests/test_verify.py fails when a module is missing here or listed twice.
 #
 # fast: took under 10 seconds when every module was timed four at a time
