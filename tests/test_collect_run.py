@@ -62,6 +62,12 @@ class CollectRunTests(unittest.TestCase):
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertEqual(list((self.run_dir / "raw").iterdir()), [])
 
+    def test_log_of_a_project_whose_path_starts_with_this_one_is_not_collected(self):
+        self.write_log(self.logs / SESSION / "subagents" / "agent-1.jsonl", str(self.project) + "2")
+        r = self.collect()
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertEqual(list((self.run_dir / "raw").iterdir()), [])
+
     def test_top_level_session_log_is_still_collected(self):
         self.write_log(self.logs / (SESSION + ".jsonl"), self.project)
         r = self.collect()
