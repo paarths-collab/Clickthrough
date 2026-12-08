@@ -294,6 +294,22 @@ class StartupTest(unittest.TestCase):
         self.assertIn("warning", err.lower())
         self.assertIn("0.0.0.0", err)
 
+    def test_startup_does_not_look_up_the_machine_name(self):
+        # A name lookup that hangs must not delay startup: the lookup is replaced by one that never returns in time.
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "sitecustomize.py"), "w") as handle:
+                handle.write("import socket, time\n"
+                             "def _slow(*args, **kwargs):\n"
+                             "    time.sleep(60)\n"
+                             "    return 'localhost'\n"
+                             "socket.getfqdn = _slow\n")
+            port = free_port()
+            env = dict(os.environ, PYTHONPATH=tmp + os.pathsep + os.environ.get("PYTHONPATH", ""))
+            proc = subprocess.Popen([sys.executable, SCRIPT, "--port", str(port), "--host", "0.0.0.0"],
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+            self.addCleanup(self.stop, proc)
+            self.wait_up(port)
+
     def test_loopback_host_prints_no_warning(self):
         port, proc = self.start("--host", "127.0.0.1")
         self.wait_up(port)

@@ -71,6 +71,7 @@ import threading
 import time
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from socketserver import TCPServer
 from urllib.parse import parse_qs, urlparse
 
 LOCK = threading.Lock()
@@ -385,6 +386,14 @@ def is_loopback(host):
         return False
 
 
+class Server(ThreadingHTTPServer):
+    def server_bind(self):
+        # The standard server looks up this machine's full domain name here. On a machine whose name
+        # does not resolve, that lookup takes seconds and delays startup; nothing here uses the name.
+        TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
+
 def main():
     global RECORD
     parser = argparse.ArgumentParser(description="Local stand-in for outside services that records everything.")
@@ -425,7 +434,7 @@ def main():
             sequence = route.get("responses", [route])
             if not isinstance(sequence, list) or not sequence or any(not isinstance(r, dict) for r in sequence):
                 parser.error("route responses must be a nonempty list of objects")
-    server = ThreadingHTTPServer((args.host, args.port), Handler)
+    server = Server((args.host, args.port), Handler)
     scheme = "http"
     if args.tls_cert and args.tls_key:
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
