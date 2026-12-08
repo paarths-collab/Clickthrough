@@ -80,3 +80,44 @@ the runner. `CT_EVAL_API_KEY` is passed from Actions secrets if required. Result
 are retained for seven days. Without adapters the workflow is skipped, not
 reported as a behavioral pass. PR CI always runs deterministic regression and
 lifecycle tests without model access.
+
+## Cost capture for a recorded run
+
+Run costs in the experiment scorecard were typed in by hand. To measure them from
+the collected session logs instead:
+
+```bash
+scripts/collect-run.sh                       # copies the session log, and subagent logs, into raw/
+python3 experiment/run-cost.py .clickthrough/runs/<run>/raw --run-json .clickthrough/runs/<run>/run.json
+```
+
+`collect-run.sh` finds Claude Code subagent logs, which sit at
+`projects/<folder>/<session>/subagents/<agent>.jsonl`, and copies them with the
+session id in the file name. It sets `ended_at` in `run.json` only when it
+copied a log.
+
+`experiment/run-cost.py` reads a session file (with its `subagents/` folder) or a
+folder of logs and prints JSON. It is not installed into projects. A token
+count is only meaningful with its definition, so the output states it:
+
+- `input`, `output`, `cache_creation` and `cache_read` are the `usage` fields
+  `input_tokens`, `output_tokens`, `cache_creation_input_tokens` and
+  `cache_read_input_tokens` of each assistant message, counted once per
+  `message.id` (streaming writes several lines per message).
+- `total` is `input + output + cache_creation + cache_read`: a plain count, not
+  weighted by price. Cache reads cost far less per token and are usually most
+  of the total, so compare the kinds, not only the total.
+- A kind that no log reports is `null`, and so is the `total`; nothing is estimated.
+- `wall_minutes` runs from the first to the last timestamp. `active_minutes`
+  leaves out gaps longer than `--gap-minutes` (default 5).
+- `by_phase` starts a phase at each `Skill` tool call, or at a `Read` of
+  `skills/<name>/SKILL.md`, named after the skill. `by_tool` gives the tokens of
+  the turns that issued each tool (a turn using two tools counts in both), the
+  call count, and the size of the results returned.
+- Lines that cannot be parsed are counted in `skipped_lines`. No log lines at
+  all exits 2.
+
+`--run-json` writes `tokens` (the total), `minutes` (wall) and a
+`tokens_breakdown` into `run.json`, leaving its other keys unchanged. It
+refuses, and changes nothing, when the total is unknown. Logs can contain
+secrets the agent read: keep them out of git.

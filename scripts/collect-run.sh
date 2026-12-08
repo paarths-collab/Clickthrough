@@ -10,12 +10,14 @@
 #
 # Where the logs come from:
 #   Claude Code: ~/.claude/projects/<project path with non-alphanumerics as "-">/<session>.jsonl
+#                Subagent logs: .../<session>/subagents/<agent>.jsonl (copied with the
+#                session id in the file name when the project folder is not found).
 #   Codex:       ${CODEX_HOME:-~/.codex}/sessions/YYYY/MM/DD/rollout-*.jsonl (may be .zst)
 #
 # These logs can contain secrets the agent read. Keep them out of git.
 set -euo pipefail
 
-project=""; run=""; harness=""; session=""; out=""
+project=""; run=""; harness=""; session=""; out=""; copied=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --project) project="$2"; shift 2 ;;
@@ -64,7 +66,7 @@ newest() { # prints the newest of the file paths given on stdin
 }
 
 collect_claude() {
-  local encoded dir="" file side base candidate
+  local encoded dir="" file side base candidate dest
   base="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects"
   # Claude Code names the folder after the path it was started in. Try the
   # path as given and with symlinks resolved (on macOS /tmp is /private/tmp).
@@ -73,14 +75,15 @@ collect_claude() {
     if [ -d "$base/$encoded" ]; then dir="$base/$encoded"; break; fi
   done
   if [ -z "$dir" ] && [ -z "$session" ] && [ -d "$base" ]; then
-    # Fallback (cloud sessions, sessions started in a parent folder): the
-    # newest session log whose start names this project folder.
+    # Fallback (cloud sessions, sessions started in a parent folder, subagent
+    # logs at projects/<folder>/<session>/subagents/<agent>.jsonl): the newest
+    # session log whose start names this project folder.
     local f best=""
     while IFS= read -r f; do
       if head -c 20000 "$f" 2>/dev/null | grep -qF "\"cwd\":\"$project"; then
         if [ -z "$best" ] || [ "$f" -nt "$best" ]; then best="$f"; fi
       fi
-    done < <(find "$base" -maxdepth 2 -name '*.jsonl' -mmin -1440 2>/dev/null)
+    done < <(find "$base" -maxdepth 4 -name '*.jsonl' -mmin -1440 2>/dev/null)
     if [ -n "$best" ]; then
       session="$best"
       echo "claude: no folder named after this project; using the newest log that mentions it" >&2
@@ -102,11 +105,25 @@ collect_claude() {
     echo "No session log found in $dir" >&2
     return 1
   fi
-  cp "$file" "$out/"
+  dest="$(basename "$file")"
+  case "$file" in
+    */subagents/*) dest="$(basename "$(dirname "$(dirname "$file")")").$dest" ;;
+  esac
+  cp "$file" "$out/$dest"
+  copied=1
+  case "$file" in
+    */subagents/*)
+      # A run can use several subagents: take every log of the same session.
+      local sibling sid
+      sid="$(basename "$(dirname "$(dirname "$file")")")"
+      for sibling in "$(dirname "$file")"/*.jsonl; do
+        if [ "$sibling" != "$file" ] && [ -f "$sibling" ]; then cp "$sibling" "$out/$sid.$(basename "$sibling")"; fi
+      done ;;
+  esac
   # Subagent transcripts and large tool results sit in a folder named after the session.
   side="${file%.jsonl}"
   if [ -d "$side" ]; then cp -R "$side" "$out/"; fi
-  echo "claude: copied $(basename "$file") ($(wc -l < "$file" | tr -d ' ') lines)"
+  echo "claude: copied $dest ($(wc -l < "$file" | tr -d ' ') lines)"
 }
 
 names_project() { # does the start of this rollout file mention the project folder?
@@ -148,6 +165,7 @@ collect_codex() {
     return 1
   fi
   cp "$file" "$out/"
+  copied=1
   echo "codex: copied $(basename "$file")"
 }
 
@@ -171,7 +189,7 @@ case "$harness" in
     ;;
 esac
 
-if [ -n "$run_dir" ] && [ -f "$run_dir/run.json" ]; then
+if [ -n "$run_dir" ] && [ -f "$run_dir/run.json" ] && [ "$copied" = 1 ]; then
   now="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   sed "s/\"ended_at\": *[^,]*,/\"ended_at\": \"$now\",/" "$run_dir/run.json" > "$run_dir/run.json.new"
   mv "$run_dir/run.json.new" "$run_dir/run.json"
@@ -179,6 +197,6 @@ fi
 if [ "$status" = 0 ]; then
   echo "Raw logs are in $out"
 else
-  echo "No session log was copied; $out is unchanged. Note this in decisions.md and carry on." >&2
+  echo "No session log was copied; $out is unchanged and ended_at was not set. Note this in decisions.md and carry on." >&2
 fi
 exit $status
