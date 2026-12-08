@@ -44,6 +44,7 @@ except ImportError:  # pragma: no cover
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+sys.dont_write_bytecode = True   # installed in the project's .clickthrough/bin: a run must not leave __pycache__ there
 _spec = importlib.util.spec_from_file_location("ct_inventory", os.path.join(HERE, "ct-inventory.py"))
 inventory = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(inventory)
@@ -67,13 +68,32 @@ GENERIC_TEMPLATE_EXT = {".j2", ".jinja", ".jinja2", ".tpl", ".tmpl", ".tera", ".
 # Generated files describe an interface, they are not one: API documentation pages and generated code.
 DOC_GENERATOR = re.compile(r"(generated\s+(?:by|with|using)|<meta[^>]+name=[\"']generator[\"'][^>]*content=[\"'])\s*"
                            r"(pdoc|sphinx|javadoc|typedoc|doxygen|jsdoc|rustdoc|yard|rdoc|pydoc|dokka|godoc)", re.I)
-GENERATED_CODE = re.compile(r"(@generated\b|\bcode generated\b|\bdo not edit\b|\bauto-?generated\b)", re.I)
+# A generator's header, not a word in prose ("browse the auto-generated reports" is not one). Only source files are
+# treated as generated, and only for the signals that raise categories: what could be a UI or a server still counts.
+GENERATED_CODE = re.compile(r"(@generated\b|\bcode generated\b.*\bdo not edit\b|"
+                            r"\b(file|code|module|class)\s+(is|was|has\s+been)\s+(automatically\s+|auto-?)?generated\b|"
+                            r"\bauto-?generated\s+(by|from|with|using)\b)", re.I)
+# Signals that can block a "does not apply": kept even in generated code.
+BLOCKING_SIGNALS = {"web_ui", "native_ui", "ui_hint", "http_api"}
+# Plain static pages: the only UI files that are inspected for scripts and forms and can be "static".
+STATIC_PAGE_EXT = {".html", ".htm", ".xhtml"}
+# Languages with no patterns here: code the scan cannot read for a UI, a server, stored data or calls out.
+OTHER_CODE_EXT = {".pl", ".pm", ".cgi", ".lua", ".r", ".jl", ".hs", ".ml", ".mli", ".erl", ".hrl", ".zig", ".nim",
+                  ".asm", ".s", ".f90", ".vim", ".el", ".ipynb", ".tcl", ".cr", ".clj", ".cljs", ".groovy", ".fs",
+                  ".fsx", ".vb", ".m", ".mm"}
+# Files a static site carries that hold no code.
+ASSET_EXT = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif", ".svg", ".ico", ".bmp", ".tif", ".tiff", ".woff",
+             ".woff2", ".ttf", ".otf", ".eot", ".mp4", ".webm", ".mp3", ".ogg", ".wav", ".pdf", ".webmanifest", ".map"}
+# Extensionless scripts: read as the language their #! line names.
+SHEBANG_LANG = [(re.compile(r"python"), ".py"), (re.compile(r"\b(node|deno|bun)\b"), ".js"),
+                (re.compile(r"\bruby\b"), ".rb"), (re.compile(r"\b(ba|z|da|k|fi)?sh\b"), ".sh"),
+                (re.compile(r"\bphp\b"), ".php")]
 # Requirements files for development only: their dependencies are tools, not the product.
 DEV_REQUIREMENTS = re.compile(r"requirements[-_.]?(dev|develop|test|tests|testing|lint|docs?|ci|build)\b", re.I)
 STYLE_EXT = {".css", ".scss", ".sass", ".less"}
-SCRIPT_EXT = {".py", ".js", ".mjs", ".cjs", ".ts", ".jsx", ".tsx", ".go", ".rb", ".rs", ".java", ".kt", ".kts",
-              ".scala", ".cs", ".php", ".ex", ".exs", ".swift", ".dart", ".c", ".cc", ".cpp", ".h", ".hpp",
-              ".sql", ".sh", ".prisma"}
+SCRIPT_EXT = {".py", ".pyx", ".js", ".mjs", ".cjs", ".ts", ".mts", ".cts", ".jsx", ".tsx", ".go", ".rb", ".rake",
+              ".rs", ".java", ".kt", ".kts", ".scala", ".cs", ".php", ".ex", ".exs", ".swift", ".dart", ".c", ".cc",
+              ".cpp", ".h", ".hpp", ".sql", ".sh", ".bash", ".zsh", ".fish", ".prisma"}
 MANIFESTS = {"package.json", "pyproject.toml", "setup.cfg", "setup.py", "Pipfile", "Gemfile", "go.mod", "Cargo.toml",
              "composer.json", "pom.xml", "build.gradle", "build.gradle.kts", "build.sbt", "mix.exs", "pubspec.yaml",
              "Package.swift"}
@@ -81,14 +101,13 @@ MANIFESTS = {"package.json", "pyproject.toml", "setup.cfg", "setup.py", "Pipfile
 # files and non-UI languages. Any other type (images, fonts, unknown templates) leaves the UI question open.
 NEUTRAL_EXT = {".md", ".markdown", ".rst", ".txt", ".adoc", ".json", ".jsonc", ".json5", ".yaml", ".yml", ".toml",
                ".ini", ".cfg", ".conf", ".lock", ".sum", ".mod", ".xml", ".csv", ".tsv", ".proto", ".graphql",
-               ".gql", ".pyi", ".pyx", ".pxd", ".typed", ".in", ".properties", ".gradle", ".sbt", ".bash", ".zsh",
-               ".fish", ".ps1", ".bat", ".cmd", ".lua", ".pl", ".pm", ".r", ".jl", ".hs", ".ml", ".mli", ".erl",
-               ".hrl", ".zig", ".nim", ".tf", ".hcl", ".nix", ".patch", ".diff", ".cmake", ".mk", ".ipynb",
-               ".csproj", ".sln", ".rake", ".gemspec", ".cabal", ".asm", ".s", ".f90", ".vim", ".el", ".env",
+               ".gql", ".pyi", ".pxd", ".typed", ".in", ".properties", ".gradle", ".sbt", ".ps1", ".bat", ".cmd",
+               ".tf", ".hcl", ".nix", ".patch", ".diff", ".cmake", ".mk", ".csproj", ".sln", ".gemspec", ".cabal",
+               ".env",
                ".example", ".sample", ".gitignore", ".dockerignore", ".editorconfig"}
 NEUTRAL_NAMES = {"Makefile", "Dockerfile", "LICENSE", "LICENCE", "COPYING", "NOTICE", "AUTHORS", "README",
                  "CHANGELOG", "CONTRIBUTING", "Procfile", "Gemfile", "Rakefile", "Pipfile", "Brewfile", "Justfile",
-                 "CODEOWNERS", "VERSION", "Vagrantfile"}
+                 "CODEOWNERS", "VERSION", "Vagrantfile", "CNAME"}
 LOCALE_DIR = re.compile(r"(^|/)(locales?|i18n|translations|lang)/")
 MAX_BYTES = inventory.MAX_BYTES
 MAX_EVIDENCE = 8
@@ -197,7 +216,8 @@ STYLE_PATTERN = re.compile(r"@media\b[^{]*\b(max-width|min-width|orientation|hov
 VIEWPORT = re.compile(r"<meta[^>]+name=[\"']viewport[\"']", re.I)
 # In a page: a script (inline or loaded) and a form that posts to another site are code and an outbound call.
 PAGE_SCRIPT = re.compile(r"<script\b", re.I)
-FORM_ELSEWHERE = re.compile(r"<form\b[^>]*\baction\s*=\s*[\"']?(https?://[^\"'\s>]+)", re.I)
+# Matched over the whole page: a formatter may spread the tag over lines. "//host" is another site too.
+FORM_ELSEWHERE = re.compile(r"<form\b[^>]*?\baction\s*=\s*[\"']?((?:https?:)?//[^\"'\s>]+)", re.I)
 # Whole words of an environment variable name (MODE, not the MODE inside MODEL). Combinations need two of them.
 CONFIG_ENV = re.compile(r"(?:^|_)(ENABLED?|DISABLED?|MODE|FLAGS?|FEATURES?|PROVIDER|BACKEND|DRIVER|REGION|LOCALE|"
                         r"PLAN|TIER)(?:_|$)")
@@ -212,7 +232,8 @@ WORKER_PATH = re.compile(r"(^|/)[^/]*(worker|job|cron|queue|schedul|daemon)[^/]*
 ABSOLUTE_FETCH = re.compile(r"^fetch\(\s*[`'\"]https?://", re.I)
 STORED_WRITE = re.compile(r"(DELETE\s+FROM|TRUNCATE|DROP\s+TABLE|deleteMany|delete_many|\.remove\(\s*\{)", re.I)
 QUOTED = re.compile(r"""(['"])((?:\\.|(?!\1).)*)\1""")
-REGEX_TEXT = re.compile(r"\\[bsdwBSDW.(]|\(\?|\w\|\w")   # escapes, groups, alternation
+# Escapes, (?: (?= (?! (?< (?P groups, alternation. Not "(?, ?)": SQL placeholders.
+REGEX_TEXT = re.compile(r"\\[bsdwBSDW.(]|\(\?[:=!<P]|\w\|\w")
 # A source line that is only a comment ("# ... expiry ...", "// ...", "/* ... */"): words there describe, not do.
 # Not #!, #include/#define/#if/#import/#pragma or Rust's #[...], which are code.
 COMMENT_LINE = re.compile(r"^\s*(#(?![!\[]|include|define|if|import|pragma)|//|/\*|\*(?:\s|/|$)|\{/\*)")
@@ -475,12 +496,12 @@ def manifest_names(name, line, declared=()):
 
 
 def import_names(ext, line):
-    if ext == ".py":
+    if ext in (".py", ".pyx"):
         m = PY_IMPORT.match(line)
         return [m.group(1)] if m else []
-    if ext in (".js", ".mjs", ".cjs", ".ts", ".jsx", ".tsx", ".vue", ".svelte", ".astro"):
+    if ext in (".js", ".mjs", ".cjs", ".ts", ".mts", ".cts", ".jsx", ".tsx", ".vue", ".svelte", ".astro"):
         return [m.group(1) for m in JS_IMPORT.finditer(line)]
-    if ext == ".rb":
+    if ext in (".rb", ".rake"):
         m = RB_IMPORT.match(line)
         return [m.group(1)] if m else []
     return []
@@ -498,11 +519,12 @@ def read_lines(path):
 
 
 def template_is_page(name, ext, path):
-    """A generic template is a page when its inner extension is HTML, or, without one, when it holds markup."""
-    inner = os.path.splitext(name[:-len(ext)])[1].lower()
-    if inner:
-        return inner in (".html", ".htm", ".xhtml")
-    return any(PHP_HTML.search(line) for line in (read_lines(path) or [])[:200])
+    """A generic template is a page when its inner extension is HTML or it holds markup (home.page.tmpl and
+    base.layout.j2 are read: their inner part is a name, not a type). One that cannot be read counts as a page."""
+    if os.path.splitext(name[:-len(ext)])[1].lower() in (".html", ".htm", ".xhtml"):
+        return True
+    lines = read_lines(path)
+    return lines is None or any(PHP_HTML.search(line) for line in lines)
 
 
 def gather(root):
@@ -517,8 +539,11 @@ def gather(root):
             signals[signal].append({"path": path, "line": line, "match": match.strip()[:80]})
 
     counts = {"files": 0, "web_ui": 0, "native_ui": 0, "script": 0, "style": 0, "manifests": [],
-              "unrecognised": 0, "unrecognised_examples": [], "page_scripts": 0, "ui_files": []}
-    ignored = set()   # generated files and non-page templates: the code map's findings in them do not count either
+              "unrecognised": 0, "unrecognised_examples": [], "page_scripts": 0, "ui_files": [],
+              # What was not read, or not read whole: a "does not apply" cannot rest on these files.
+              "unread": [], "partly_read": [], "other_code": [], "rendered_ui": [], "unknown_files": []}
+    ignored = set()   # non-page templates and generated docs: the code map's findings in them do not count either
+    generated = set()   # generated source: only signals that could block a "does not apply" count
     redis, queue = [], False   # Redis entries, and whether a job queue (which uses Redis as its broker) was found
     for dirpath, dirnames, filenames in os.walk(root):
         rel_dir = os.path.relpath(dirpath, root)
@@ -532,6 +557,11 @@ def gather(root):
             manifest = name in MANIFESTS or name.endswith(".csproj") or re.match(r"requirements[\w.-]*\.txt$", name)
             if manifest:
                 counts["manifests"].append(rel)
+            if not ext and not manifest and name not in NEUTRAL_NAMES and shebang(path):
+                ext = shebang_ext(path)   # read an extensionless script as the language its #! line names
+                if not ext:
+                    counts["other_code"].append(rel)
+                    continue
             locale_file = LOCALE_DIR.search(rel) and ext in (".json", ".po", ".yml", ".yaml", ".properties", ".ftl")
             if name == "AndroidManifest.xml" or (ext == ".xml" and "/res/layout" in "/" + rel):
                 counts["native_ui"] += 1
@@ -547,21 +577,28 @@ def gather(root):
             ui_ext = ext in WEB_UI_EXT
             if ext in GENERIC_TEMPLATE_EXT and not template_is_page(name, ext, path):
                 ignored.add(rel)
-                continue   # a configuration or code template: recognised, and not a page
+                continue   # a configuration or code template (read: it holds no markup), not a page
             if ext in (".html", ".htm") and any(DOC_GENERATOR.search(line) for line in (read_lines(path) or [])[:40]):
                 ignored.add(rel)
                 continue   # generated API documentation: recognised, and not the product's interface
+            if ext in OTHER_CODE_EXT:
+                counts["other_code"].append(rel)
+                continue
             if not (manifest or ui_ext or ext in STYLE_EXT or ext in SCRIPT_EXT or ext in NATIVE_UI_EXT):
-                if not (ext in NEUTRAL_EXT or name in NEUTRAL_NAMES or name.startswith(".") or shebang(path)):
+                if not (ext in NEUTRAL_EXT or name in NEUTRAL_NAMES or name.startswith(".")):
                     counts["unrecognised"] += 1
                     if len(counts["unrecognised_examples"]) < MAX_EVIDENCE:
                         counts["unrecognised_examples"].append(rel)
+                    if ext not in ASSET_EXT:
+                        counts["unknown_files"].append(rel)
                 continue
             counts["files"] += 1
             if ext in WEB_UI_EXT:
                 counts["web_ui"] += 1
                 counts["ui_files"].append(rel)
                 add("web_ui", rel, 1, "UI file (%s)" % ext)
+                if ext not in STATIC_PAGE_EXT:
+                    counts["rendered_ui"].append(rel)
             if ext in NATIVE_UI_EXT:
                 counts["native_ui"] += 1
                 add("native_ui", rel, 1, "native UI source (%s)" % ext)
@@ -574,25 +611,29 @@ def gather(root):
                     add("persistence", rel, 1, "schema or migration file")
             lines = read_lines(path)
             if lines is None:
+                if ext not in STYLE_EXT:
+                    counts["unread"].append(rel)
                 continue
-            if name.endswith(".d.ts") or any(GENERATED_CODE.search(line) for line in lines[:5]):
-                ignored.add(rel)
-                continue   # type declarations and generated code: parameter names, not behaviour
+            if ext in SCRIPT_EXT and (name.endswith(".d.ts") or any(GENERATED_CODE.search(line) for line in lines[:5])):
+                generated.add(rel)   # type declarations and generated code: parameter names, not behaviour
             if manifest and DEV_REQUIREMENTS.match(name):
                 continue   # development tools, not the product
             declared = json_dependencies(path) if name in ("package.json", "composer.json") else ()
-            page = ext in (".html", ".htm", ".xhtml")
+            if ext in STATIC_PAGE_EXT:
+                text = "".join(lines)   # the whole page: long lines, and tags spread over several lines
+                for m in PAGE_SCRIPT.finditer(text):
+                    counts["page_scripts"] += 1
+                    add("ui_hint", rel, text.count("\n", 0, m.start()) + 1,
+                        "page script: " + text[m.start():m.start() + 70])
+                for m in FORM_ELSEWHERE.finditer(text):
+                    add("outbound", rel, text.count("\n", 0, m.start()) + 1,
+                        "form posts to another site: " + m.group(1))
+            keep = BLOCKING_SIGNALS if rel in generated else SIGNALS
             for number, line in enumerate(lines, 1):
                 if len(line) > 600:
+                    if ext not in STYLE_EXT and rel not in counts["partly_read"]:
+                        counts["partly_read"].append(rel)
                     continue
-                if page:
-                    m = PAGE_SCRIPT.search(line)
-                    if m:
-                        counts["page_scripts"] += 1
-                        add("ui_hint", rel, number, "page script: " + line)
-                    m = FORM_ELSEWHERE.search(line)
-                    if m:
-                        add("outbound", rel, number, "form posts to another site: " + m.group(1))
                 if ext in STYLE_EXT or ext in (".html", ".htm", ".vue", ".svelte", ".astro"):
                     m = STYLE_PATTERN.search(line)
                     if m:
@@ -615,12 +656,15 @@ def gather(root):
                 for dep in names:
                     queue = queue or norm(dep) in QUEUE_DEPS
                     for signal in dep_signals(dep):
-                        add(signal, rel, number, line)
+                        if signal in keep:
+                            add(signal, rel, number, line)
                         if signal == "persistence" and norm(dep) in ("redis", "ioredis"):
                             redis.append((rel, number))
                 if manifest or is_comment(ext, line):
                     continue
                 for signal, pattern in CODE_PATTERNS.items():
+                    if signal not in keep:
+                        continue
                     if signal == "ui_hint" and (ext not in SCRIPT_EXT or ext in WEB_UI_EXT):
                         continue   # markup in a page or a JSX file is already a UI file
                     if signal == "native_ui" and ext not in NATIVE_LANG:
@@ -635,6 +679,8 @@ def gather(root):
     for item in sorted(inventory.scan(root, diagnostics), key=lambda i: i["where"]):
         path, _, line = item["where"].rpartition(":")
         if item.get("test") or skipped(path) or path in ignored:
+            continue
+        if path in generated and INVENTORY_KINDS.get(item["kind"]) not in BLOCKING_SIGNALS:
             continue
         if path not in texts:
             texts[path] = read_lines(os.path.join(root, path)) or []
@@ -660,6 +706,16 @@ def shebang(path):
             return handle.read(2) == b"#!"
     except OSError:
         return False
+
+
+def shebang_ext(path):
+    """The extension to read an extensionless #! script as, or None for an interpreter with no patterns here."""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as handle:
+            first = handle.readline()
+    except OSError:
+        return None
+    return next((ext for pattern, ext in SHEBANG_LANG if pattern.search(first)), None)
 
 
 def read_yaml(path, label):
@@ -715,7 +771,21 @@ def ui_blockers(counts, signals):
     if not (signals["cli"] or signals["jobs"]):
         blockers.append("no positive sign of another interface (a command-line entry point or a background worker), "
                         "so the absence of a user interface is not established")
-    return blockers
+    return blockers + not_read(counts, ("unread", "partly_read", "other_code"))
+
+
+NOT_READ = {
+    "unread": "%d file(s) too large or unreadable, so not read, e.g. %s",
+    "partly_read": "%d file(s) with lines over 600 characters that were not read, e.g. %s",
+    "other_code": "%d source file(s) in a language the scan has no patterns for, e.g. %s",
+    "rendered_ui": "%d UI file(s) rendered by a server or a build (templates, components), e.g. %s",
+    "unknown_files": "%d file(s) of a type the scan does not read, e.g. %s",
+}
+
+
+def not_read(counts, keys):
+    """A "does not apply" may only rest on files that were read: name the ones that were not."""
+    return [NOT_READ[k] % (len(counts[k]), ", ".join(counts[k][:3])) for k in keys if counts[k]]
 
 
 def facts_from(counts, signals):
@@ -733,6 +803,7 @@ def facts_from(counts, signals):
     if signals["outbound"]:
         e = signals["outbound"][0]
         static_blockers.append("an outbound call (%s:%s %s)" % (e["path"], e["line"], e["match"]))
+    static_blockers += not_read(counts, ("rendered_ui", "other_code", "unknown_files", "unread"))
     static_only = bool(counts["web_ui"]) and not counts["script"] and not static_blockers
     static_evidence = [{"path": p, "line": 1, "match": "static page: no script, no form posting elsewhere",
                         "signal": STATIC_ONLY} for p in counts["ui_files"][:MAX_EVIDENCE]] if static_only else []
@@ -807,6 +878,11 @@ def compare(root, rows):
     checks = data.get("checks", [])
     if not isinstance(checks, list) or any(not isinstance(c, dict) for c in checks):
         raise ValueError(".clickthrough/coverage.yaml: checks must be a list of mappings")
+    for check in checks:
+        for key in ("id", "category", "status"):
+            if not isinstance(check.get(key), (str, type(None))):
+                raise ValueError(".clickthrough/coverage.yaml: check %r has %s %r; it must be a single name"
+                                 % (check.get("id"), key, check.get(key)))
     by_category = {r["coverage_category"]: r for r in rows if r["coverage_category"]}
     contradictions, notes = [], []
     for check in checks:
@@ -815,7 +891,9 @@ def compare(root, rows):
             continue
         cid, status = check.get("id"), check.get("status")
         if status == "not_applicable" and row["decision"] == "applies":
-            contradictions.append({"check": cid, "category": check.get("category"), "reason": check.get("reason"),
+            reason = check.get("reason")   # YAML reads "reason: 2026-01-05" as a date: keep it as written
+            contradictions.append({"check": cid, "category": check.get("category"),
+                                   "reason": reason if reason is None or isinstance(reason, str) else str(reason),
                                    "signals": row["signals"],
                                    "evidence": ["%s:%s %s" % (e["path"], e["line"], e["match"])
                                                 for e in row["evidence"][:MAX_EVIDENCE]]})
@@ -873,7 +951,9 @@ def main(argv=None):
         "how_to_accept": "A person reviews each entry, copies the ones they accept into .clickthrough/coverage.yaml "
                          "(keeping or rewriting expected outcomes), then runs ct-approve.py plan --by \"<who>\".",
         "coverage_proposal": coverage_proposal(rows),
-        "capabilities": [{k: r[k] for k in ("id", "decision", "because", "tool", "doc", "needs")}
+        "capabilities": [dict({k: r[k] for k in ("id", "decision", "because", "tool", "doc", "needs")},
+                              evidence=["%s:%s %s" % (e["path"], e["line"], e["match"])
+                                        for e in r["evidence"][:MAX_EVIDENCE]])
                          for r in rows],
         "disagreements_with_coverage": comparison,
     }
