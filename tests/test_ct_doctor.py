@@ -58,6 +58,18 @@ class DoctorTest(unittest.TestCase):
                 self.assertEqual(set(check), {'id', 'ok', 'required', 'detail', 'fix'})
                 self.assertEqual(bool(check['fix']), not check['ok'], check)
 
+    def test_project_may_follow_the_command(self):
+        # docs/runner.md: `--project DIR` before or after the command.
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as elsewhere:
+            self.installed(tmp)
+            for args in (('doctor', '--project', tmp), ('--project', tmp, 'doctor')):
+                out = ct(elsewhere, *args)
+                self.assertTrue(checks(out)['install']['ok'], (args, out.stderr))
+            for command in ('status', 'resume', 'recheck'):
+                before, after = ct(elsewhere, '--project', tmp, command), ct(elsewhere, command, '--project', tmp)
+                self.assertEqual((after.returncode, after.stdout), (before.returncode, before.stdout), after.stderr)
+                self.assertNotIn('unrecognized arguments', after.stderr)
+
     def test_missing_pyyaml_is_reported_without_a_traceback(self):
         with tempfile.TemporaryDirectory() as tmp:
             self.installed(tmp)

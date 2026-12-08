@@ -57,8 +57,9 @@ next stage. Every other `ct.py` command exits 2 with the install command when
 PyYAML is missing. `ct.py --help` also lists the quick-check commands `init`,
 `check` and `verify`.
 
-Run from the product root, or pass `--project DIR` before or after the command;
-`init`, `check` and `verify` accept it too and then work in `DIR`. In a folder
+Run from the product root, or pass `--project DIR` before or after the command
+(for `run`, before the `--` that starts the test command); `init`, `check` and
+`verify` then work in `DIR` too. In a folder
 without `.clickthrough/flows.yaml`, `status`, `resume`, `recheck`, `run` and
 `record` exit 2 and name the installer and `--project`. `run` and `record`
 refuse, with exit 1 and the step to take, a flow that is not registered, a
@@ -528,8 +529,8 @@ runners, so read each tool's row.
 | `ct-review.py` | done | refused (bad packet, findings or arguments) | | |
 | `ct-summary.py` | READY | error | NOT READY or CANNOT TELL | |
 | `ct-parallel.py` | every selected flow passed | a flow failed | a flow was not run, or a refusal or error | 130 interrupted |
-| `ct-repeat.py` | stable pass | error | | 3 flaky, 4 stable fail |
-| `ct-run-all.py` | as `ct-parallel.py` | error | flows not run (for example credentials missing) | |
+| `ct-repeat.py` | stable pass | infrastructure error, or a refused `--record` | usage error (bad arguments, no test command, or `--update`) | 3 flaky, 4 stable fail; 130 interrupted (the report lists the attempts so far) |
+| `ct-run-all.py` | every selected flow ran, pass or fail (it never gates: run `ct-check.py` for the verdict) | usage error | a flow was not run (for example credentials missing), or the stack could not start or seed | 130 interrupted |
 | `ct-trace.py check` | every rule passed | invalid trace or rules | | 4 a rule failed |
 | `ct-guard.py` | protected paths unchanged | changed | could not verify | |
 
