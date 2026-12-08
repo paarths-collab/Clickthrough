@@ -21,6 +21,37 @@ lets a deleted file that only routes point to still be attributed.
 
 A renamed file counts under both its old and its new path.
 
+## Without guessing a base: `--since-receipts`
+
+The right base for a flow is the product its last receipt was recorded on, not
+a ref you pick. `HEAD` looks safe but misses every change you committed since
+the last run.
+
+```bash
+python3 .clickthrough/bin/ct-affected.py --since-receipts --json
+```
+
+`ct-new-run.py` writes `dirty` into each `run.json`: every product file that
+differed from `HEAD` (or was untracked and not ignored) when the run started,
+with its sha256 or `deleted`. `--since-receipts` groups flows by the run in
+their `last_run.run_id`. For each run, the changes are `git diff <run commit>`
+plus untracked files, plus the run's `dirty` files whose content differs now,
+minus `dirty` files whose content is still what the run recorded. Each flow is
+judged only against its own run's changes.
+
+- A flow with no receipt is selected (`no receipt`); so is a flow whose receipt
+  cannot be read.
+- `CANNOT NARROW` names the run when its `run.json` is missing or has no
+  `dirty` (a run made by an older `ct-new-run.py`), when the run was started
+  outside Git or before the first commit, when its commit is not in the
+  repository, or when a receipt's product state differs from the run's (the
+  product changed after the run started). Start a new run after changing code.
+- JSON `base` is `"receipts"`, `per_run` lists each run's commit, flows,
+  verdict, selected flows and changed files, and `run_problems` lists the runs
+  that could not be worked out.
+
+`--base` and `--since-receipts` cannot be used together.
+
 A flow whose `surfaces` is empty or names no known surface cannot be mapped to
 code. Every product change selects it (it is listed under "Flows with no
 surfaces" and in `unmapped_flows` in JSON). Add `surfaces` to narrow it.

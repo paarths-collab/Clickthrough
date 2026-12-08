@@ -3,6 +3,11 @@
 
 Usage:
     python3 ct-affected.py --base REF [--project .] [--file PATH] [--json]
+    python3 ct-affected.py --since-receipts [--project .] [--file PATH] [--json]
+
+--since-receipts judges each flow against the product state its last receipt
+was recorded on (the run's commit plus the files run.json lists as
+uncommitted), so no base ref has to be guessed.
 
 Compares REF with the working tree (commits since REF, staged, unstaged and
 untracked files that Git does not ignore), maps each changed file to surfaces
@@ -476,11 +481,13 @@ def registry_changes(before, after):
     return keys, changed
 
 
-def analyse(project, base, registry_path=None):
+def analyse(project, base, registry_path=None, changed=None):
+    """The selection for the changes between `base` and the working tree, or for
+    `changed` = (git top, [project-relative paths]) when the caller worked them out."""
     project = Path(project).resolve()
     registry_path = Path(registry_path) if registry_path else project / ".clickthrough" / "flows.yaml"
     data = load_registry(registry_path)
-    top, files = changed_files(project, base)
+    top, files = changed if changed else changed_files(project, base)
     surfaces = {s["id"]: s for s in data.get("surfaces") or []}
     flows = data.get("flows") or []
     goals = {g["id"]: g for g in data.get("goals") or []}
@@ -706,6 +713,127 @@ def analyse(project, base, registry_path=None):
     }
 
 
+def new_run_module():
+    here = os.path.dirname(os.path.abspath(__file__))
+    spec = importlib.util.spec_from_file_location("ct_new_run", os.path.join(here, "ct-new-run.py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def read_json(path):
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def run_problem(project, run_id, run, members, flows_by_id):
+    """Why the changes since run `run_id` cannot be worked out, or None."""
+    where = f"run {run_id}"
+    if run is None:
+        return f"{where}: .clickthrough/runs/{run_id}/run.json is missing or unreadable"
+    if "dirty" not in run:
+        return (f"{where} does not record which files were uncommitted when it started (made by an older "
+                "ct-new-run.py); start a new run")
+    if not isinstance(run["dirty"], dict):
+        return f"{where} was not started in a Git repository with a commit, so its product state is unknown"
+    commit = run.get("commit")
+    if not isinstance(commit, str) or not commit or commit == "none":
+        return f"{where} records no commit"
+    check = subprocess.run(["git", "-C", str(project), "rev-parse", "--verify", "--quiet", f"{commit}^{{commit}}"],
+                           capture_output=True)
+    if check.returncode != 0:
+        return f"{where}: commit {commit} is not in this repository (fetch it, or rerun every flow)"
+    for fid in members:
+        receipt = read_json(project / str((flows_by_id[fid].get("last_run") or {}).get("result") or ""))
+        if receipt is not None and (receipt.get("commit"), receipt.get("product_sha256")) != (
+                commit, run.get("product_sha256")):
+            # The run's record of uncommitted files describes the product when the run
+            # started, not when this receipt was recorded.
+            return f"{where}: the product changed after the run started and before {fid}'s receipt was recorded"
+    return None
+
+
+def analyse_receipts(project, registry_path=None):
+    """Judge each flow against the product state its own receipt was recorded on.
+
+    Flows are grouped by `last_run.run_id`. A run's changes are `git diff <run commit>`
+    plus untracked files, corrected by the files the run recorded as uncommitted
+    (`dirty` in run.json): a recorded file whose content differs now is a change, one
+    whose content is the same is not.
+    """
+    project = Path(project).resolve()
+    registry_path = Path(registry_path) if registry_path else project / ".clickthrough" / "flows.yaml"
+    data = load_registry(registry_path)
+    flows = data.get("flows") or []
+    flows_by_id = {f["id"]: f for f in flows}
+    groups, no_receipt = {}, []
+    for f in flows:
+        last = f.get("last_run")
+        run_id = last.get("run_id") if isinstance(last, dict) else None
+        if isinstance(run_id, str) and run_id and run_id not in (".", "..") and "/" not in run_id and "\\" not in run_id:
+            groups.setdefault(run_id, []).append(f["id"])
+        else:
+            no_receipt.append(f["id"])
+    affected = {fid: [{"file": None, "surface": None, "via": "no receipt"}] for fid in no_receipt}
+    keys = ("unmatched_files", "whole_product_files", "explained_without_flows", "audit_files")
+    combined = {key: [] for key in keys}
+    run_problems, per_run, changed_all, unmapped = [], [], set(), []
+    states = new_run_module().file_state if groups else None
+    for run_id, members in groups.items():
+        run = read_json(project / ".clickthrough" / "runs" / run_id / "run.json")
+        problem = run_problem(project, run_id, run, members, flows_by_id)
+        if problem:
+            run_problems.append({"run": run_id, "flows": members, "reason": problem})
+            per_run.append({"run_id": run_id, "commit": (run or {}).get("commit"), "flows": members,
+                            "verdict": "CANNOT NARROW", "selected": members, "changed_files": None})
+            continue
+        top, files = changed_files(project, run["commit"])
+        files = set(files)
+        for path, recorded in run["dirty"].items():
+            current = states(project / path)
+            if current == recorded and current != "directory":
+                files.discard(path)
+            else:
+                files.add(path)
+        report = analyse(project, run["commit"], registry_path, changed=(top, sorted(files)))
+        changed_all.update(files)
+        for key in keys:
+            combined[key] += [dict(entry, run=run_id) for entry in report[key]]
+        unmapped = report["unmapped_flows"]
+        chosen = [a for a in report["affected"] if a["id"] in members]
+        for entry in chosen:
+            affected[entry["id"]] = entry["because"]
+        for fid in members:
+            if read_json(project / str(flows_by_id[fid]["last_run"].get("result") or "")) is None:
+                affected.setdefault(fid, []).append({"file": None, "surface": None, "via": "receipt cannot be read"})
+        per_run.append({"run_id": run_id, "commit": run["commit"], "flows": members, "verdict": report["verdict"],
+                        "selected": members if report["run_all"] else [a["id"] for a in chosen],
+                        "changed_files": report["changed_files"]})
+    run_all = bool(run_problems or combined["unmatched_files"] or combined["whole_product_files"])
+    all_ids = [f["id"] for f in flows]
+    selected = [fid for fid in all_ids if fid in affected]
+    verdict = "CANNOT NARROW" if run_all else "SELECTED" if selected else "NONE SELECTED"
+    return {
+        "version": 1,
+        "base": "receipts",
+        "verdict": verdict,
+        "run_all": run_all,
+        "flows_to_run": all_ids if run_all else selected,
+        "changed_files": sorted(changed_all),
+        "affected": [{"id": fid, "title": flows_by_id[fid].get("title", ""), "priority": flows_by_id[fid].get("priority"),
+                      "because": affected[fid]} for fid in selected],
+        "not_affected": [fid for fid in all_ids if fid not in affected],
+        **combined,
+        "unmapped_flows": unmapped,
+        "run_problems": run_problems,
+        "per_run": per_run,
+        "notice": notice(run_all),
+    }
+
+
 def notice(run_all):
     if run_all:
         return ("Cannot narrow: some changed files are not explained by the flow map. Run every flow. "
@@ -716,7 +844,9 @@ def notice(run_all):
 
 
 def render(report):
-    lines = [f"Change-aware selection against {report['base']}: {len(report['changed_files'])} changed file(s)"]
+    against = ("the product state each flow's receipt was recorded on" if report["base"] == "receipts"
+               else report["base"])
+    lines = [f"Change-aware selection against {against}: {len(report['changed_files'])} changed file(s)"]
     if report["run_all"]:
         lines.append(f"Verdict: CANNOT NARROW - run every flow ({len(report['flows_to_run'])})")
     elif report["verdict"] == "SELECTED":
@@ -729,9 +859,12 @@ def render(report):
         lines.append(f"  {flow['id']} [{flow['priority']}] {flow['title']}")
         for why in flow["because"]:
             where = f" -> {why['surface']}" if why["surface"] else ""
-            lines.append(f"      {why['file']}{where} ({why['via']})")
+            lines.append(f"      {why['file']}{where} ({why['via']})" if why["file"] else f"      {why['via']}")
     if not report["affected"]:
         lines.append("  (none)")
+    if report.get("run_problems"):
+        lines += ["", "Runs whose product state cannot be worked out:"]
+        lines += [f"  {p['reason']} (flows {', '.join(p['flows'])})" for p in report["run_problems"]]
     lines += ["", "Flows not affected (NOT re-verified by this selection):",
               "  " + (", ".join(report["not_affected"]) or "(none)")]
     lines += ["", "Changed files that match no surface:"]
@@ -757,13 +890,19 @@ def render(report):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    parser.add_argument("--base", required=True, help="Git ref to compare the working tree with")
+    since = parser.add_mutually_exclusive_group(required=True)
+    since.add_argument("--base", help="Git ref to compare the working tree with")
+    since.add_argument("--since-receipts", action="store_true",
+                       help="compare each flow with the product state its last receipt was recorded on")
     parser.add_argument("--project", default=".", help="project root (the folder that holds .clickthrough/)")
     parser.add_argument("--file", help="registry path (default: PROJECT/.clickthrough/flows.yaml)")
     parser.add_argument("--json", action="store_true", help="print machine-readable JSON")
     args = parser.parse_args()
     try:
-        report = analyse(args.project, args.base, args.file)
+        if args.since_receipts:
+            report = analyse_receipts(args.project, args.file)
+        else:
+            report = analyse(args.project, args.base, args.file)
     except Failure as exc:
         if args.json:
             print(json.dumps({"version": 1, "verdict": "ERROR", "run_all": True, "error": str(exc)}))

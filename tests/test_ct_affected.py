@@ -59,7 +59,9 @@ FILES = {
 }
 
 
-class AffectedTest(unittest.TestCase):
+class Fixture(unittest.TestCase):
+    """A Git repository with four flows over four surfaces, committed and tagged `base`."""
+
     def setUp(self):
         self.dir = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.dir)
@@ -99,6 +101,8 @@ class AffectedTest(unittest.TestCase):
         self.git("-c", "commit.gpgsign=false", "commit", "-q", "-m", "new base")
         self.git("tag", "-f", "base")
 
+
+class AffectedTest(Fixture):
     # Findings from review: each of these selected too little before the fix.
 
     def test_flow_without_surfaces_is_selected_by_any_product_change(self):

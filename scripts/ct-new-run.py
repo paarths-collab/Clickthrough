@@ -2,9 +2,44 @@
 """Create a collision-free, private run with product identity."""
 import argparse
 from datetime import datetime, timezone
+import os
 from pathlib import Path
+import subprocess
+import sys
 import uuid
-from ct_core import MODES, atomic_json, identity
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from ct_core import MODES, OWN, atomic_json, digest, identity  # noqa: E402
+
+
+def file_state(path):
+    """What a path holds now: its sha256, `symlink:<target>`, `directory` or `deleted`."""
+    path = Path(path)
+    if path.is_symlink():
+        return 'symlink:' + os.readlink(path)
+    if path.is_file():
+        return digest(path)
+    return 'directory' if path.exists() else 'deleted'
+
+
+def dirty_files(root):
+    """{path: state} for product files that differ from HEAD or are untracked and not ignored.
+
+    None outside Git or before the first commit: then nothing says which files the
+    commit does not describe. Paths are relative to `root`; the audit's own folders
+    are left out, as in the product fingerprint.
+    """
+    def git(*args):
+        return subprocess.run(['git', '-C', str(root), *args], capture_output=True)
+    if git('rev-parse', '--verify', '--quiet', 'HEAD^{commit}').returncode != 0:
+        return None
+    changed = git('diff', '--name-only', '--relative', '--no-renames', '-z', 'HEAD', '--')
+    untracked = git('ls-files', '--others', '--exclude-standard', '-z')
+    if changed.returncode != 0 or untracked.returncode != 0:
+        return None
+    names = set(os.fsdecode(changed.stdout + b'\0' + untracked.stdout).split('\0')) - {''}
+    return {name: file_state(Path(root) / name) for name in sorted(names)
+            if not set(Path(name).parts) & OWN}
 
 
 def find_project(start):
@@ -35,12 +70,13 @@ def main():
         parser.error('project folder does not exist')
     now = datetime.now(timezone.utc)
     source = identity(root)
+    dirty = dirty_files(root)
     run_id = now.strftime('%Y%m%dT%H%M%S%fZ') + '-' + uuid.uuid4().hex[:12]
     directory = root / '.clickthrough/runs' / run_id
     directory.mkdir(parents=True, mode=0o700)
     for name in ('raw', 'evidence'):
         (directory / name).mkdir(mode=0o700)
-    atomic_json(directory / 'run.json', {'version': 1, 'run_id': run_id, **source,
+    atomic_json(directory / 'run.json', {'version': 1, 'run_id': run_id, **source, 'dirty': dirty,
         'harness': args.harness, 'model': args.model, 'mode': args.mode,
         'condition': args.condition, 'evaluator_independent': None if args.independent is None else args.independent in ('yes', 'true'),
         'started_at': now.isoformat(), 'ended_at': None, 'tokens': None, 'notes': ''})
