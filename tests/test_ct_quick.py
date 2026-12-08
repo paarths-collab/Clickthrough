@@ -1,5 +1,7 @@
+import contextlib
 import hashlib
 import importlib.util
+import io
 import json
 from pathlib import Path
 import shutil
@@ -1201,6 +1203,35 @@ class MultiUserRunTests(unittest.TestCase):
             self.assertEqual(code, 2)
             self.assertEqual(target.read_text(), '[]')
             self.assertFalse((root / 'out').exists())
+
+    def test_a_journey_for_another_flow_is_refused_under_ct_flow_id(self):
+        steps = [{'action': 'goto', 'path': '/'}, {'action': 'text', 'selector': 'h1', 'value': 'Hi'}]
+        flows = [{'id': fid, 'title': 't', 'steps': steps} for fid in ('F001', 'F002')]
+        app = FakeApp({'/': (200, '/', {'h1': 'Hi'})})
+        with tempfile.TemporaryDirectory() as tmp:
+            evidence = Path(tmp).resolve()
+            target = evidence / 'assertions.json'
+            target.write_text('[]')
+            env = {'CT_ASSERTIONS_FILE': str(target), 'CT_EVIDENCE_DIR': str(evidence), 'CT_FLOW_ID': 'F001'}
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                report, code, _ = run_main_with_fakes(self, flows, app=app, args=['--flow', 'F002'], env=env)
+            self.assertEqual(code, 2)
+            self.assertIsNone(report)
+            self.assertEqual(target.read_text(), '[]')            # nothing written
+            self.assertFalse((evidence / 'browser').exists())     # nothing run
+            self.assertEqual(app.requests, [])
+            self.assertIn('F001', stderr.getvalue())
+            self.assertIn('--flow F002', stderr.getvalue())
+            # Without the assertions file the mismatch is still refused: the command is running for another flow.
+            with contextlib.redirect_stderr(io.StringIO()):
+                _, code, root = run_main_with_fakes(self, flows, app=app, args=['--flow', 'F002'], env={'CT_FLOW_ID': 'F001'})
+            self.assertEqual(code, 2)
+            self.assertFalse((root / 'out').exists())
+            # The matching journey runs and is recorded.
+            report, code, _ = run_main_with_fakes(self, flows, app=app, args=['--flow', 'F001'], env=env)
+            self.assertEqual((code, report['status']), (0, 'pass'))
+            self.assertEqual([e['passed'] for e in json.loads(target.read_text())], [True])
 
     def test_evidence_defaults_under_ct_evidence_dir(self):
         with tempfile.TemporaryDirectory() as tmp:

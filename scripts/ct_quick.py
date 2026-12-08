@@ -1140,8 +1140,15 @@ def main(argv=None):
             print('Clickthrough: CT_ASSERTIONS_FILE is set (a ct.py run receipt), so check needs --flow: one configured '
                   'journey per receipt. Nothing was run.', file=sys.stderr)
             return 2
-        if not args.output and os.environ.get('CT_EVIDENCE_DIR'):
-            args.output = str(Path(os.environ['CT_EVIDENCE_DIR']) / 'browser')
+    # `ct.py run --flow X` exports CT_FLOW_ID=X: evidence of another journey must never land on X's receipt.
+    receipt_flow = os.environ.get('CT_FLOW_ID') if args.action == 'check' else None
+    if receipt_flow and args.flow and args.flow != receipt_flow:
+        print(f'Clickthrough: this command runs under ct.py run for flow {receipt_flow} (CT_FLOW_ID), but check was '
+              f'given --flow {args.flow}. A journey is evidence only for the flow with the same ID. Nothing was run '
+              'and nothing was written to the assertions file.', file=sys.stderr)
+        return 2
+    if assertions_file and not args.output and os.environ.get('CT_EVIDENCE_DIR'):
+        args.output = str(Path(os.environ['CT_EVIDENCE_DIR']) / 'browser')
     if args.action == 'init':
         with path.open('x') as stream:
             json.dump({'version': 1, 'base_url': 'http://127.0.0.1:4318', 'start': ['python3', 'app.py'],

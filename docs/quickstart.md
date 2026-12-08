@@ -278,6 +278,11 @@ needs `--flow` (one journey per receipt; without it the command exits 2 and runs
 nothing). Without `--output`, evidence goes to `browser/` inside the runner's
 `CT_EVIDENCE_DIR`, so the runner hashes it into the receipt.
 
+The journey's `id` in `clickthrough.json` must be the registered flow's ID. The
+runner exports the flow it is recording as `CT_FLOW_ID`; a `check --flow` that
+names another journey exits 2, runs nothing and writes nothing to the assertions
+file, so one flow's journey can never become another flow's evidence.
+
 Things to know:
 
 - The whole `clickthrough.json` is the flow's test file, hashed into the receipt.
