@@ -73,7 +73,7 @@ Verify decides whether stored evidence still supports a verdict.
 
 ## Protect
 
-Protect keeps approved expectations, reviewed tests and secrets from silent change or leaks.
+Protect makes changes to approved expectations and reviewed tests visible, and keeps secrets out of shared output. The gate itself does not judge test strength: a weakened test that was rerun and passes still counts.
 
 | File | What it does |
 |---|---|
@@ -198,8 +198,17 @@ data validated, not that the product is ready.
   flag. It cannot prove a separate session (`docs/fresh-review.md`). Its "seal"
   is a list of SHA-256 hashes, not a signature, and a deleted review file is not
   detected.
+- **Weakened tests are not the gate's job.** The gate answers CANNOT TELL for a
+  test edited and not rerun, or deleted (stale or missing evidence), but READY
+  for a weakened test that was rerun and passes. A weakened test is caught by
+  `ct-guard.py` (changes under protected paths against a base revision), by
+  `ct-history.py bugs --fail-on test_changed` (the regression test of a fixed
+  bug) and by `ct-mutate.py` (the faults someone listed). A receipt forged with
+  every file made consistent is not detected locally.
 - **Guard needs a trusted base.** `ct-guard.py` compares against `--base`. Run it
-  from a trusted checkout (`docs/approved-rules.md`).
+  from a trusted checkout (`docs/approved-rules.md`). The enforcement boundary is
+  the guard run from the base revision in CI (the template's `protected-paths`
+  job) with required reviewers on the protected paths.
 - **No authentication on the MCP server.** `ct-mcp.py` has no network listener and
   no authentication. Anyone who can start it can read what the CLI shows
   (`docs/mcp.md`).

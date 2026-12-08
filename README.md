@@ -122,6 +122,18 @@ The runner captures observed assertions and hashes the product, test and evidenc
 The release gate rejects stale evidence, missing coverage and unresolved critical/high
 bugs. Blocked and traced flows are shown separately from executed flows.
 
+What the gate does not judge is whether a test is strong enough. A test edited
+and not rerun, or deleted, leaves stale or missing evidence, so the gate answers
+CANNOT TELL; a weakened test that was rerun and passes gives READY. Weakened
+tests are caught elsewhere: `ct-guard.py` lists changes under protected paths
+(such as `clickthrough-tests/`) against a base revision, `ct-history.py bugs
+--fail-on test_changed` flags a changed regression test of a fixed bug, and
+`ct-mutate.py` shows whether a test notices the faults you listed. Receipts
+detect drift, not forgery: someone who rewrites every file consistently is not
+caught locally. The enforcement boundary is the guard run from the base revision
+in CI (the template's `protected-paths` job), with required reviewers on the
+protected paths.
+
 ```bash
 python3 .clickthrough/bin/ct.py doctor
 python3 .clickthrough/bin/ct.py resume
