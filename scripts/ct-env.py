@@ -2,8 +2,8 @@
 """Run the local test environment declared in the `run:` block of flows.yaml.
 
   up        install if needed, boot as a managed process group, wait for each service
-  seed      run run.seed
-  reset     run run.reset (fails if none is declared)
+  seed      run run.seed, then run.reset_check if declared
+  reset     run run.reset (fails if none is declared), then run.reset_check if declared
   down      stop what `up` started, and nothing else
   status    JSON: is it up and healthy
   personas  persona ids and how to become them (environment-variable NAMES only)
@@ -28,13 +28,15 @@ import sys
 import time
 import urllib.error
 import urllib.request
-from urllib.parse import urlparse
+from urllib.parse import parse_qsl, unquote, urlsplit, urlparse
+import ipaddress
 import yaml
 from ct_core import atomic_json, redact
 
 LOOPBACK = ('localhost', '127.0.0.1', '::1')
 BASE_ENV = ('PATH', 'HOME', 'USER', 'LANG', 'LC_ALL', 'TMPDIR', 'TERM')
-STEP_TIMEOUT = {'install': 600, 'seed': 120, 'reset': 120, 'stop': 30}
+STEP_TIMEOUT = {'install': 600, 'seed': 120, 'reset': 120, 'reset_check': 120, 'stop': 30}
+DATA_STEPS = ('seed', 'reset')
 VAR = re.compile(r'[A-Za-z_][A-Za-z0-9_]*')
 SAFE = re.compile(r'[A-Za-z0-9_-]+')
 CREDENTIAL = re.compile(r'(?i)\b(?:pass(?:word|wd)?|pwd|secret|token|api[-_ ]?key)\b\s*(?:is|=|:)?\s*(\S+)')
@@ -72,6 +74,72 @@ def loopback_url(value, label):
     return url, url.port or (443 if url.scheme == 'https' else 80)
 
 
+URL_START = re.compile(r'[A-Za-z][A-Za-z0-9+.-]*://')
+DSN_HOST = re.compile(r'(?i)(?:^|[\s;])(?:host|hostaddr|server|data source)\s*=\s*([\'"]?)([^;\'"\s]*)\1')
+LABEL = re.compile(r'[a-z0-9_]([a-z0-9_-]*[a-z0-9_])?')
+
+
+def value_hosts(value):
+    """Hosts a URL (scheme://[user[:pw]@]host...) or key=value DSN (host=...) connects to; [] if it names none."""
+    value = value.strip()
+    found = []
+    if URL_START.match(value):
+        rest = value.split('://', 1)[1]
+        # The authority ends at the first / ? # after the LAST @, so a password holding / cannot hide the host.
+        authority = re.split(r'[/?#]', rest[rest.rfind('@') + 1:], maxsplit=1)[0]
+        found.append(authority)
+        found += [v for k, v in parse_qsl(urlsplit(value).query) if k.lower() in ('host', 'hostaddr')]
+    else:
+        found += [m.group(2) for m in DSN_HOST.finditer(value)]
+    hosts = []
+    for item in found:
+        for part in unquote(item).split(','):
+            part = part.strip().lower()
+            part = part[4:] if part.startswith('tcp:') else part
+            if part.startswith('['):
+                hosts.append(part[1:].partition(']')[0])
+            elif not part.isdigit():
+                hosts.append(re.sub(r':\d*$', '', part).rstrip('.'))
+    return hosts
+
+
+def local_host(host):
+    """Loopback, a Unix socket path, a single-label name (a compose service such as db), host.docker.internal,
+    or a name under .localhost or .test."""
+    if not host or host.startswith('/') or host == 'localhost' or host == 'host.docker.internal':
+        return True
+    if host.endswith(('.localhost', '.test')):
+        return True
+    try:
+        ip = ipaddress.ip_address(host.split('%')[0])
+    except ValueError:
+        try:  # shorthand IPv4 forms such as 127.1 or 0x7f000001
+            ip = ipaddress.ip_address(socket.inet_aton(host))
+        except OSError:
+            return bool(LABEL.fullmatch(host))
+    return ip.is_loopback or ip.is_unspecified
+
+
+def check_destinations(entry, name, env, passed):
+    """Refuse run.env values that point at a non-local host, naming the variable only, never the value."""
+    declared = entry.get('remote_dependencies') or []
+    if not isinstance(declared, list) or not all(isinstance(n, str) and VAR.fullmatch(n) for n in declared):
+        raise EnvError(f'target {name} remote_dependencies must be a list of environment variable NAMES')
+    refused = []
+    for var in passed:
+        if all(local_host(h) for h in value_hosts(env[var])):
+            continue
+        if var in declared:
+            say(f'remote dependency (declared): {var}')
+        else:
+            refused.append(var)
+    if refused:
+        raise EnvError(f'refusing: {", ".join(refused)} (from run.env) points at a host that is not this machine or a local '
+                       'container. ct-env seeds and resets data, so the stack must use local services. Point it at a local '
+                       f'service, or, if a human approved this remote test sandbox, list the name under remote_dependencies: '
+                       f'on target {name}')
+
+
 def local_target(registry, name):
     if not SAFE.fullmatch(name):
         raise EnvError('target name must be letters, digits, _ or -')
@@ -105,7 +173,8 @@ def command_of(run, key):
     if isinstance(value, str):
         if not shutil.which('bash'):
             raise EnvError(f'run.{key} is a string and needs bash on PATH; use an argument array instead')
-        return ['bash', '-c', value], True
+        # Data steps stop at the first failing line: `drop_db; seed_db` must not pass when drop_db fails.
+        return ['bash'] + (['-e', '-o', 'pipefail'] if key in DATA_STEPS else []) + ['-c', value], True
     if isinstance(value, list) and all(isinstance(x, str) and x for x in value):
         return list(value), False
     raise EnvError(f'run.{key} must be a string or an array of strings')
@@ -253,10 +322,16 @@ class Stack:
     def __init__(self, root, name):
         self.root, self.name = root, name
         self.registry = read_registry(root)
-        _, self.run, _, self.port = local_target(self.registry, name)
+        self.target, self.run, _, self.port = local_target(self.registry, name)
         self.base_url = self.run['base_url']
         self.dir = root / '.clickthrough/runs/env'
         self.state_path = self.dir / (name + '.json')
+        self.data_path = self.dir / (name + '-data.json')
+        self.exits = {}
+
+    def check_destinations(self):
+        env, passed, _ = child_env(self.run, self.base_url)
+        check_destinations(self.target, self.name, env, passed)
 
     def prepare(self):
         self.dir.mkdir(parents=True, exist_ok=True)
@@ -274,6 +349,13 @@ class Stack:
             int(state['pid']), int(state['pgid'])
             return state
         except (OSError, ValueError, KeyError, TypeError):
+            return None
+
+    def read_data(self):
+        """The last seed or reset: {step, at, exit, verified}, or None if none was recorded."""
+        try:
+            return json.loads(self.data_path.read_text())
+        except (OSError, ValueError):
             return None
 
     def lock(self):
@@ -301,7 +383,7 @@ class Stack:
 
     def spawn(self, key, argv, via_bash, env, stdout):
         if via_bash:
-            say(f'note: run.{key} is a string, so it runs through bash -c')
+            say(f'note: run.{key} is a string, so it runs through {" ".join(argv[:-1])}')
         try:
             return subprocess.Popen(argv, cwd=self.root, env=env, stdin=subprocess.DEVNULL, stdout=stdout,
                                     stderr=subprocess.STDOUT, start_new_session=True)
@@ -333,6 +415,7 @@ class Stack:
                 except (ProcessLookupError, PermissionError):
                     pass
                 proc.wait()
+        self.exits[key] = code
         if code is None:
             raise EnvError(f'run.{key} exceeded {timeout}s and its process group was stopped; log: {self.rel(log)}')
         if leftover:
@@ -343,26 +426,40 @@ class Stack:
 
     def status(self):
         state = self.read_state()
-        base = {'target': self.name, 'base_url': self.base_url}
+        base = {'target': self.name, 'base_url': self.base_url, 'data': self.read_data()}
         if not state:
             return {**base, 'up': False, 'healthy': False,
                     'note': 'up has not started anything' + ('; port is in use by a process this tool did not start' if port_open(self.port) else '')}
         owner = group_state(state)
         checks = self.checks()
-        return {**base, 'up': True, 'pid': state['pid'], 'process': 'running' if owner == 'ours' else 'exited',
-                'log': state['log'], 'started_at': state['started_at'], 'services': checks,
-                'healthy': all(c['ok'] for c in checks)}
+        result = {**base, 'up': True, 'pid': state['pid'], 'log': state['log'], 'started_at': state['started_at'],
+                  'services': checks, 'healthy': all(c['ok'] for c in checks)}
+        if state.get('boot_detached'):
+            result['process'] = 'detached (ownership cannot be proven)'
+        elif owner == 'ours':
+            result['process'] = 'running'
+        else:
+            # A foreground boot that is gone means the stack is gone, whatever answers on the port now.
+            # A record without boot_detached (older ct-env) is treated the same way.
+            result.update(process='exited', healthy=False, note='the process up started has exited' + (
+                '; the port is answered by something ct-env did not start' if port_open(self.port) else ''))
+        return result
 
 
 # ---- subcommands -------------------------------------------------------------------
 
 def cmd_up(stack, args):
+    stack.check_destinations()
     state = stack.read_state()
     if state:
         current = stack.status()
         if current['healthy']:
-            say(f'already up (started by ct-env, pid {state["pid"]}); nothing to do')
+            how = 'boot detached, so ownership cannot be proven' if state.get('boot_detached') else 'started by ct-env'
+            say(f'already up ({how}, pid {state["pid"]}); nothing to do')
             return 0
+        if current['process'] == 'exited' and port_open(stack.port):
+            raise EnvError(f'the process up started has exited and port {stack.port} is answered by something ct-env '
+                           'did not start; it will not adopt or stop it. Stop it yourself, then run down and up')
         raise EnvError('an earlier up left a record but the stack is not healthy; run down first')
     boot = command_of(stack.run, 'boot')
     if boot is None:
@@ -401,6 +498,11 @@ def cmd_up(stack, args):
         stop_group(state, 10, proc)
         stack.state_path.unlink()
         raise
+    # boot exited 0 before the checks passed: daemons serve, and a later answer on the port cannot be tied to boot.
+    state['boot_detached'] = proc.poll() is not None
+    atomic_json(stack.state_path, state)
+    if state['boot_detached']:
+        say('note: run.boot exited and left daemons serving; status cannot prove later answers come from them')
     say(f'up: healthy at {stack.base_url} (pid {proc.pid}, log {state["log"]})')
     return 0
 
@@ -466,11 +568,31 @@ def cmd_status(stack, args):
 
 def cmd_step(key):
     def run(stack, args):
-        stack.step(key, args.timeout)
-        if key == 'reset' and stack.read_state():
-            bad = [c for c in stack.checks() if not c['ok']]
-            if bad:
-                raise EnvError('reset ran but the stack is not healthy afterwards: ' + ', '.join(c['name'] for c in bad))
+        check = stack.run.get('reset_check')
+        if check is not None and not (isinstance(check, list) and check and all(isinstance(x, str) and x for x in check)):
+            raise EnvError('run.reset_check must be an argument array, for example [node, clickthrough-tests/stack/check-seeded.js]')
+        stack.check_destinations()
+        if command_of(stack.run, key) is None:
+            stack.step(key, args.timeout)  # raises: the step is not declared, so nothing ran and nothing is recorded
+        verified = False
+        try:
+            stack.step(key, args.timeout)
+            if key == 'reset' and stack.read_state():
+                bad = [c for c in stack.checks() if not c['ok']]
+                if bad:
+                    raise EnvError('reset ran but the stack is not healthy afterwards: ' + ', '.join(c['name'] for c in bad))
+            if check:
+                try:
+                    stack.step('reset_check', args.timeout)
+                except EnvError as exc:
+                    raise EnvError(f'{key} exited 0 but the data check failed, so the data is not in the seeded state: {exc}')
+                verified = True
+            else:
+                verified = None
+                say('data state not verified: declare run.reset_check, a command that exits 0 only when the data is seeded')
+        finally:
+            atomic_json(stack.data_path, {'step': key, 'at': time.strftime('%Y-%m-%dT%H:%M:%S%z'),
+                                          'exit': stack.exits.get(key), 'verified': verified})
         return 0
     return run
 
@@ -480,9 +602,11 @@ def names_in(text):
     return list(dict.fromkeys(found))
 
 
-def cmd_personas(root, name):
+def cmd_personas(root, name, check=False):
     registry = read_registry(root)
     run = registry.get('run') if isinstance(registry.get('run'), dict) else {}
+    passed = [n for n in run.get('env') or [] if isinstance(n, str)] if isinstance(run.get('env'), list) else []
+    problems = []
     target = next((t for t in registry.get('targets') or [] if isinstance(t, dict) and t.get('name') == name), {})
     accounts = target.get('accounts') if isinstance(target.get('accounts'), dict) else {}
     personas = registry.get('personas') or []
@@ -501,9 +625,19 @@ def cmd_personas(root, name):
                 names.append(accounts[role])
         names = [n for n in dict.fromkeys(names) if isinstance(n, str) and VAR.fullmatch(n)]
         say(f'{p.get("id")}  {p.get("name", "")}  goal: {p.get("goal", "")}')
-        say('    auth: ' + hint_text(hint, names + [str(n) for n in run.get('env') or [] if isinstance(n, str)]))
+        say('    auth: ' + hint_text(hint, names + passed))
         if names:
             say('    env:  ' + ', '.join(f'{n} ({"set" if n in os.environ else "unset"})' for n in names))
+        outside = [n for n in names if n not in passed]
+        if outside:
+            say('    not passed to seed/boot: add it to run.env: ' + ', '.join(outside))
+        if not names:
+            problems.append(f'{p.get("id")} names no environment variable')
+        problems += [f'{p.get("id")}: {n} is not set' for n in names if n not in os.environ]
+        problems += [f'{p.get("id")}: {n} is not in run.env' for n in outside]
+    if check and problems:
+        say('personas --check failed: ' + '; '.join(problems))
+        return 1
     return 0
 
 
@@ -534,14 +668,17 @@ def main():
     up = subs.add_parser('up')
     up.add_argument('--wait', type=float, default=60, help='seconds to wait for every service check (default 60)')
     up.add_argument('--reinstall', action='store_true', help='run run.install even if it already ran')
-    for name in ('seed', 'reset', 'down', 'status', 'personas'):
+    for name in ('seed', 'reset', 'down', 'status'):
         subs.add_parser(name)
+    personas = subs.add_parser('personas')
+    personas.add_argument('--check', action='store_true',
+                          help='exit 1 if a persona names no variable, or a named variable is unset or not in run.env')
     args = parser.parse_args()
     if (args.timeout is not None and args.timeout <= 0) or (args.action == 'up' and args.wait <= 0):
         raise EnvError('timeouts must be positive')
     root = Path(args.project).resolve()
     if args.action == 'personas':
-        return cmd_personas(root, args.target)
+        return cmd_personas(root, args.target, args.check)
     stack = Stack(root, args.target)
     if args.action == 'status':
         return cmd_status(stack, args)

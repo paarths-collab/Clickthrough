@@ -125,7 +125,7 @@ class EnvTest(unittest.TestCase):
 
         seed = self.ct('seed')
         self.assertEqual(seed.returncode, 0, seed.stderr + seed.stdout)
-        self.assertIn('bash -c', seed.stdout)
+        self.assertIn('bash -e -o pipefail -c', seed.stdout)
         self.assertEqual(json.loads(self.get('/data')), ['alice', 'bob'])
 
         urllib.request.urlopen(urllib.request.Request(self.url + '/x', method='POST'), timeout=3)
@@ -189,6 +189,101 @@ class EnvTest(unittest.TestCase):
                     self.assertTrue(result.stderr.startswith('Clickthrough ct-env:'), result.stderr)
                 self.assertFalse((self.root / 'env-seen.json').exists())
                 self.assertFalse((self.root / 'data.json').exists())
+
+    def test_allow_listed_value_pointing_off_machine_is_refused_without_leaking_it(self):
+        refused = {
+            'postgres://u:s3cretpw@db.example.com/app': ('s3cretpw', 'db.example.com'),
+            'host=db.example.com dbname=x': ('db.example.com',),
+            'postgres://u:s3c/retpw@db.example.com/app': ('s3c/retpw', 'db.example.com'),
+            'postgres://u:pw@127.0.0.1/app?host=db.example.com': ('db.example.com',),
+            'mysql://u:pw@10.0.0.5:3306/app': ('10.0.0.5',),
+            'redis://localhost:6379,cache.example.com:6379': ('cache.example.com',),
+        }
+        self.write(run={'env': ['CT_TEST_ALLOWED', 'DATABASE_URL']})
+        for value, hidden in refused.items():
+            for action in ('seed', 'reset', 'up'):
+                with self.subTest(value=value, action=action):
+                    result = self.ct(action, env={'DATABASE_URL': value})
+                    self.assertNotEqual(result.returncode, 0, result.stdout)
+                    self.assertIn('DATABASE_URL', result.stderr)
+                    self.assertIn('remote_dependencies', result.stderr)
+                    for text in hidden:
+                        self.assertNotIn(text, result.stdout + result.stderr)
+                    for marker in ('data.json', 'env-seen.json', 'installs.txt'):
+                        self.assertFalse((self.root / marker).exists(), marker)
+        # Read-only commands are not refused.
+        remote = {'DATABASE_URL': 'postgres://u:s3cretpw@db.example.com/app'}
+        self.assertNotIn('refusing', self.ct('status', env=remote).stderr)
+        self.assertEqual(self.ct('personas', env=remote).returncode, 0)
+
+    def test_local_destinations_and_declared_remote_dependencies_are_allowed(self):
+        self.write(run={'env': ['CT_TEST_ALLOWED', 'DATABASE_URL']})
+        for value in ('postgres://u:p@127.0.0.1/app', 'postgres://u:p@db:5432/app', 'redis://localhost:6379',
+                      'postgres://u:p@[::1]:5432/app', 'postgres:///app?host=%2Fvar%2Frun%2Fpostgresql',
+                      'sqlite:///tmp/app.db', 'host=localhost dbname=x', 'http://mail.test:8025',
+                      'http://host.docker.internal:9000', 'plain-value'):
+            with self.subTest(value=value):
+                seed = self.ct('seed', env={'DATABASE_URL': value})
+                self.assertEqual(seed.returncode, 0, seed.stderr)
+                self.assertNotIn('remote dependency', seed.stdout)
+        self.write(run={'env': ['CT_TEST_ALLOWED', 'DATABASE_URL']}, target={'remote_dependencies': ['DATABASE_URL']})
+        seed = self.ct('seed', env={'DATABASE_URL': 'postgres://u:s3cretpw@db.example.com/app'})
+        self.assertEqual(seed.returncode, 0, seed.stderr)
+        self.assertIn('remote dependency (declared): DATABASE_URL', seed.stdout)
+        self.assertNotIn('s3cretpw', seed.stdout + seed.stderr)
+
+    def data_record(self):
+        return json.loads((self.root / '.clickthrough/runs/env/local-data.json').read_text())
+
+    def test_text_data_steps_stop_at_the_first_failing_line(self):
+        for key in ('reset', 'seed'):
+            for text in ('false; touch after.txt', 'false | true'):
+                with self.subTest(key=key, text=text):
+                    self.write(run={key: text})
+                    result = self.ct(key)
+                    self.assertNotEqual(result.returncode, 0, result.stdout)
+                    self.assertIn('exited 1', result.stderr)
+                    self.assertIn('bash -e -o pipefail -c', result.stdout)
+                    self.assertFalse((self.root / 'after.txt').exists())
+                    record = self.data_record()
+                    self.assertEqual((record['step'], record['exit'], record['verified']), (key, 1, False))
+
+    def test_failing_reset_check_fails_the_reset(self):
+        check = [sys.executable, '-c', 'print("rows missing"); raise SystemExit(1)']
+        self.write(run={'reset_check': check})
+        result = self.ct('reset')
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn('run.reset_check exited 1', result.stderr)
+        self.assertIn('local-reset_check.log', result.stderr)
+        self.assertIn('rows missing', result.stderr)
+        self.assertEqual(json.loads((self.root / 'data.json').read_text()), ['alice', 'bob'], 'reset itself ran')
+        record = self.data_record()
+        self.assertEqual((record['step'], record['exit'], record['verified']), ('reset', 0, False))
+        self.assertEqual(self.ct('seed').returncode, 1, 'the check runs after seed too')
+
+    def test_data_state_is_recorded_and_shown_by_status(self):
+        self.write()
+        reset = self.ct('reset')
+        self.assertEqual(reset.returncode, 0, reset.stderr)
+        self.assertIn('data state not verified: declare run.reset_check', reset.stdout)
+        record = self.data_record()
+        self.assertEqual((record['step'], record['exit'], record['verified']), ('reset', 0, None))
+        self.assertTrue(record['at'])
+        self.assertEqual(json.loads(self.ct('status').stdout)['data'], record)
+
+        self.write(run={'reset_check': [sys.executable, '-c', 'import json; assert json.load(open("data.json")) == ["alice", "bob"]']})
+        seed = self.ct('seed')
+        self.assertEqual(seed.returncode, 0, seed.stderr)
+        self.assertNotIn('not verified', seed.stdout)
+        self.assertEqual(json.loads(self.ct('status').stdout)['data']['verified'], True)
+        self.assertEqual(self.data_record()['step'], 'seed')
+
+    def test_reset_check_must_be_an_argument_array(self):
+        self.write(run={'reset_check': 'check the rows'})
+        result = self.ct('reset')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('argument array', result.stderr)
+        self.assertFalse((self.root / 'data.json').exists(), 'reset must not run with a broken check')
 
     def test_missing_reset_fails_loudly(self):
         self.write(run={'reset': None})
@@ -340,6 +435,84 @@ class EnvTest(unittest.TestCase):
         self.assertEqual(out.count('hint withheld'), 2)
         for pid in ('P1', 'P2', 'P3', 'P4'):
             self.assertIn(pid, out)
+
+    def wait_until(self, condition, what, limit=60):
+        deadline = time.time() + limit
+        while not condition():
+            if time.time() > deadline:
+                self.fail('timed out waiting until ' + what)
+            time.sleep(0.2)
+
+    def answers(self):
+        try:
+            return self.get('/health') == 'ok'
+        except OSError:
+            return False
+
+    def test_foreign_listener_after_boot_exits_is_not_reported_healthy(self):
+        self.write()
+        self.assertEqual(self.ct('up').returncode, 0)
+        pgid = self.state()['pgid']
+        self.assertFalse(self.state().get('boot_detached'))
+        os.killpg(pgid, signal.SIGKILL)
+        self.wait_until(lambda: not self.alive(pgid), 'the boot group is gone')
+        self.wait_until(lambda: not self.answers(), 'the port is free')
+        other = self.root / 'other'
+        other.mkdir()
+        (other / 'app.py').write_text(APP)
+        stranger = subprocess.Popen([sys.executable, 'app.py', str(self.port)], cwd=other, start_new_session=True)
+        self.extra.append(stranger)
+        self.wait_until(self.answers, 'the unrelated listener answers')
+
+        status = self.ct('status')
+        self.assertEqual(status.returncode, 1, status.stdout)
+        report = json.loads(status.stdout)
+        self.assertFalse(report['healthy'])
+        self.assertEqual(report['process'], 'exited')
+        self.assertIn('did not start', report['note'])
+        up = self.ct('up')
+        self.assertNotEqual(up.returncode, 0)
+        self.assertNotIn('already up', up.stdout)
+        self.assertIn('did not start', up.stderr)
+        self.assertIsNone(stranger.poll())
+        self.assertTrue(self.answers())
+
+    def test_detached_boot_is_reported_as_detached(self):
+        pidfile = self.root / 'daemon.pid'
+        boot = ('import subprocess, sys; d = subprocess.Popen([sys.executable, "app.py", sys.argv[1]], '
+                f'start_new_session=True); open({str(pidfile)!r}, "w").write(str(d.pid))')
+        stop = f'import os, signal; os.kill(int(open({str(pidfile)!r}).read()), signal.SIGKILL)'
+        self.write(run={'boot': [sys.executable, '-c', boot, str(self.port)], 'stop': [sys.executable, '-c', stop]})
+        self.addCleanup(lambda: pidfile.exists() and subprocess.run(['kill', '-9', pidfile.read_text()], capture_output=True))
+        up = self.ct('up')
+        self.assertEqual(up.returncode, 0, up.stderr + up.stdout)
+        self.assertIs(self.state().get('boot_detached'), True)
+        report = json.loads(self.ct('status').stdout)
+        self.assertIn('detached', report['process'])
+        self.assertTrue(report['healthy'])
+        again = self.ct('up')
+        self.assertEqual(again.returncode, 0, again.stderr)
+        self.assertIn('ownership cannot be proven', again.stdout)
+
+    def test_personas_flags_names_seed_never_sees(self):
+        personas = [{'id': 'P1', 'name': 'Owner', 'auth': 'password in CT_OWNER_PASSWORD'}]
+        self.write(run={'env': []}, personas=personas)
+        secret = 'owner-secret-value'
+        listed = self.ct('personas', env={'CT_OWNER_PASSWORD': secret})
+        self.assertEqual(listed.returncode, 0, listed.stderr)
+        self.assertIn('not passed to seed/boot', listed.stdout)
+        check = self.ct('personas', '--check', env={'CT_OWNER_PASSWORD': secret})
+        self.assertEqual(check.returncode, 1, check.stdout)
+        self.assertIn('CT_OWNER_PASSWORD is not in run.env', check.stdout)
+        self.write(run={'env': ['CT_OWNER_PASSWORD']}, personas=personas)
+        self.assertEqual(self.ct('personas', '--check').returncode, 1, 'an unset variable fails the check')
+        ok = self.ct('personas', '--check', env={'CT_OWNER_PASSWORD': secret})
+        self.assertEqual(ok.returncode, 0, ok.stdout)
+        self.assertNotIn('not passed', ok.stdout)
+        self.write(personas=[{'id': 'P2', 'name': 'Guest', 'auth': 'seeded'}])
+        self.assertEqual(self.ct('personas', '--check').returncode, 1, 'a persona with no variable fails the check')
+        for result in (listed, check, ok):
+            self.assertNotIn(secret, result.stdout + result.stderr)
 
     def test_personas_does_not_need_a_runnable_target(self):
         self.write(target={'confirmed_by': ''}, personas=[{'id': 'P1', 'name': 'Owner', 'auth': 'seeded'}])
