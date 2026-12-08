@@ -16,6 +16,7 @@ run:
   boot: ""               # one command that starts the whole stack
   seed: ""
   reset: ""              # puts data back to a known state between flows
+  reset_check: []        # optional argument array run after seed and reset; exits 0 only when data is in the seeded state
   stop: ""               # an argument array such as [docker, compose, down], or a description in words (never run)
   base_url: ""
   test_command: ""       # runs every file in clickthrough-tests/
@@ -29,6 +30,7 @@ targets: []
 #  - {name: staging, url: "$CT_STAGING_URL", data: writable-test, tenants: ["Test A", "Test B"],
 #     accounts: {owner: CT_OWNER_EMAIL, member: CT_MEMBER_EMAIL}, inbox: CT_INBOX_API_KEY,
 #     confirmed_by: "human, in chat, <date>"}
+#   remote_dependencies: [] on a target lists run.env NAMES a human approved to point at a remote test sandbox
 #  - {name: production, url: "https://...", data: read-only, confirmed_by: "human, in chat, <date>"}
 
 # Kinds of user. `auth` says how to become them (seeded account, sign-up, token).

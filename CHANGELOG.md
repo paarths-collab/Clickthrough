@@ -108,7 +108,10 @@ Safety: `ct-guard.py` exits 2 when it could not verify and protects a default
 set of paths; `ct-repeat.py --reset-between` and the service double's control
 endpoints refuse unsafe targets and browser origins; the Stop hook checks the
 worktree being edited; `ct-approve.py` keeps comments and writes atomically;
-plugin-mode install text states where the plugin does not load.
+plugin-mode install text states where the plugin does not load. `ct-env.py` no longer
+reports a server it did not start as healthy, refuses a database URL that points
+off the machine unless the target lists it under `remote_dependencies`, runs text
+seed and reset commands with `bash -e -o pipefail`, and accepts `run.reset_check`.
 
 The installer recovers from a stale lock, follows a symlinked rules file inside
 the project, rewrites old test paths during migration, and stops when both old

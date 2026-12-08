@@ -30,7 +30,7 @@ except ImportError:
     sys.exit('ct-mcp needs PyYAML: pip install pyyaml (use the Python that runs this server)')
 
 HERE = Path(__file__).resolve().parent
-SERVER_INFO = {'name': 'clickthrough', 'version': '2.1.0'}
+SERVER_INFO = {'name': 'clickthrough', 'version': '2.0.0'}
 MODERN_VERSIONS = ['2026-07-28']
 LEGACY_VERSIONS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05']
 VERSION_KEY = 'io.modelcontextprotocol/protocolVersion'
