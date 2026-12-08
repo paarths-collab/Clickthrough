@@ -5,7 +5,12 @@ A flow that passes only sometimes is a failing flow. This runs `ct.py run` N
 times (never with --update), never stops at the first pass, and reports one
 verdict over all attempts: stable_pass, stable_fail or flaky.
 
-Exit codes: 0 stable_pass, 1 infrastructure error, 2 usage error,
+With --record the verdict is written to .clickthrough/flows.yaml the way
+`ct.py run --update` writes one result (under the registry lock, only this
+flow's status, last_run and finding change); a flaky flow is recorded as a
+failure. Without it the registry is never written.
+
+Exit codes: 0 stable_pass, 1 infrastructure error (or a refused --record), 2 usage error,
 3 flaky, 4 stable_fail, 130 interrupted (Ctrl-C, SIGTERM or SIGHUP: the test
 in progress is stopped and the report still lists the attempts so far).
 Only stable_pass exits 0.
@@ -21,6 +26,8 @@ import sys
 import yaml
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+from ct_core import read_registry, result_fields, run_inputs, save_result_in_place  # noqa: E402
 EXIT = {'stable_pass': 0, 'error': 1, 'flaky': 3, 'stable_fail': 4}
 MIN_TIMES, MAX_TIMES = 2, 20
 OUTER_SLACK = 120  # seconds ct.py gets beyond --timeout before ct-repeat gives up on it
@@ -170,6 +177,24 @@ def one_attempt(root, args, command, seen):
     return {'status': status, 'exit_code': done.returncode, 'receipt': receipt_rel}, patch
 
 
+def record_fields(verdict, attempts, patches):
+    """The registry fields --record writes for this verdict, and the receipt they point at; (None, None) for none."""
+    if verdict == 'stable_pass':
+        index = len(attempts) - 1
+    elif verdict in ('stable_fail', 'flaky'):
+        index = max(i for i, a in enumerate(attempts) if a['status'] == 'fail')
+    else:
+        return None, None
+    fields = result_fields(patches[index])
+    if verdict == 'flaky':
+        passed = [a['receipt'] for a in attempts if a['status'] == 'pass']
+        failed = [a['receipt'] for a in attempts if a['status'] == 'fail']
+        fields['finding'] = (f'flaky on this product and test: {len(passed)} of {len(attempts)} ct-repeat attempts passed; '
+                             f'failed in {", ".join(failed)}; passed in {", ".join(passed)}. A flow that passes sometimes '
+                             'is a failing flow: classify the cause and register the bug.')
+    return fields, attempts[index]['receipt']
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--project', default='.')
@@ -181,12 +206,15 @@ def main():
     parser.add_argument('--timeout', type=float, default=300)
     parser.add_argument('--reset-timeout', type=float, default=300, help='seconds the reset command may run before it is killed')
     parser.add_argument('--reset-between', action='store_true', help="run the registry's run.reset command between attempts")
-    parser.add_argument('--update', action='store_true', help='not supported; see docs/flaky.md')
+    parser.add_argument('--update', action='store_true', help='not supported; use --record (see docs/flaky.md)')
+    parser.add_argument('--record', action='store_true',
+                        help='write the verdict to flows.yaml once all attempts ran (a flaky flow is recorded as a failure)')
     parser.add_argument('command', nargs=argparse.REMAINDER)
     args = parser.parse_args()
     command = args.command[1:] if args.command[:1] == ['--'] else args.command
     if args.update:
-        parser.error('--update is not supported: a repeat run never writes the registry; see docs/flaky.md')
+        parser.error('--update is not supported: it would record every attempt on its own; '
+                     'use --record to write the verdict over all attempts (docs/flaky.md)')
     if not command:
         parser.error('supply the test command after --')
     root = Path(args.project).resolve()
@@ -201,7 +229,23 @@ def main():
         print('Clickthrough: --reset-between needs run.reset in .clickthrough/flows.yaml; none is declared. No attempt was run.', file=sys.stderr)
         return EXIT['error']
 
-    attempts, seen, patch, error, interrupted = [], set(), None, None, False
+    started_with = None
+    if args.record:
+        # What the receipts depend on, captured before attempt 1: if the flow, its target or the stubs
+        # change while the attempts run, the verdict is not written.
+        try:
+            registry = read_registry(root)
+            flow = next((f for f in registry['flows'] if isinstance(f, dict) and f.get('id') == args.flow), None)
+        except (OSError, ValueError, yaml.YAMLError) as exc:
+            print(f'Clickthrough: --record cannot read .clickthrough/flows.yaml: {exc}. No attempt was run.', file=sys.stderr)
+            return EXIT['error']
+        if flow is None:
+            print(f'Clickthrough: --record: flow {args.flow} is not in .clickthrough/flows.yaml. No attempt was run.',
+                  file=sys.stderr)
+            return EXIT['error']
+        started_with = run_inputs(registry, flow, args.target)
+
+    attempts, patches, seen, patch, error, interrupted = [], [], set(), None, None, False
     try:
         for number in range(1, args.times + 1):
             if plan and number > 1:
@@ -220,6 +264,7 @@ def main():
                 error = f'attempt {number}: {exc}'
                 break
             attempts.append({'attempt': number, **record})
+            patches.append(patch)
     except KeyboardInterrupt:
         # run_group has already stopped the child tree; the attempt in progress left no result.
         interrupted, error = True, 'interrupted'
@@ -255,12 +300,40 @@ def main():
               'next_action': next_action}
     if error:
         report['error'] = error
-    if verdict in ('stable_pass', 'stable_fail'):
+    if verdict in ('stable_pass', 'stable_fail') and not args.record:
         report['registry_patch'] = patch
+    refused = False
+    # From here to the printed report stop signals are held, so a recorded verdict is always reported.
+    signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS)
+    if args.record:
+        fields, receipt = record_fields(verdict, attempts, patches)
+        if fields is None:
+            report['next_action'] = 'Registry NOT updated: --record writes nothing for an error. ' + next_action
+        else:
+            try:
+                save_result_in_place(root, args.flow, args.target, started_with, fields, receipt)
+            except (OSError, ValueError, yaml.YAMLError) as exc:
+                refused = True
+                report['record_error'] = str(exc)
+                report['registry_patch'] = fields
+                report['next_action'] = (f'Registry NOT updated: {exc}. The {verdict} verdict stands; '
+                                         'repeat the run against the current flows.yaml to record it.')
+            else:
+                report['registry_updated'] = True
+                report['recorded'] = fields
+                report['next_action'] = {
+                    'stable_pass': 'Registry updated: every attempt passed and the last receipt is recorded.',
+                    'stable_fail': ('Registry updated with the last failing receipt. Triage the failure: set '
+                                    'failure_class and register the bug in bugs.yaml.'),
+                    'flaky': ('Registry updated: the flow is recorded as status fail, last_run pointing at the newest '
+                              'failing receipt and a finding naming every passing and failing receipt. Set failure_class '
+                              '(SOFTWARE_BUG, or TEST_DEFECT if the test is racy) and add a bugs.yaml entry. '
+                              'Do not delete or hide any receipt.')}[verdict]
     print(json.dumps(report, indent=2))
     sys.stdout.flush()
-    return INTERRUPTED if interrupted else EXIT[verdict]
-
+    if interrupted:
+        return INTERRUPTED
+    return EXIT['error'] if refused else EXIT[verdict]
 
 if __name__ == '__main__':
     for number in STOP_SIGNALS:
