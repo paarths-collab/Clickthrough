@@ -9,8 +9,11 @@ Paths are literal and relative to the repository root, whatever the current
 directory is. No pathspec magic or globs. In an installed project (a
 `.clickthrough/` directory at the root, in the working tree or at the base
 revision) these are protected by default:
-.clickthrough/approvals.yaml, .clickthrough/bin, clickthrough-tests,
-userflow-tests (legacy) and .github/workflows. `--path` adds to them and
+.clickthrough/approvals.yaml, .clickthrough/flows.yaml (the flow list: a flow
+deleted there is never run), .clickthrough/bin, clickthrough-tests,
+userflow-tests (legacy), clickthrough.json (the quick-check journeys and their
+assertions) and .github/workflows. A team that adds a flow or a journey is
+flagged for review too: the guard does not guess which changes weaken a check. `--path` adds to them and
 `--only` uses just the given paths.
 
 A new file under a protected path counts as a change even before it is tracked
@@ -23,7 +26,8 @@ import subprocess
 import sys
 
 CHANGED, UNVERIFIED = 1, 2
-DEFAULT_PATHS = ('.clickthrough/approvals.yaml', '.clickthrough/bin', 'clickthrough-tests', 'userflow-tests', '.github/workflows')
+DEFAULT_PATHS = ('.clickthrough/approvals.yaml', '.clickthrough/flows.yaml', '.clickthrough/bin', 'clickthrough-tests',
+                 'userflow-tests', 'clickthrough.json', '.github/workflows')
 
 
 class Unverified(Exception):

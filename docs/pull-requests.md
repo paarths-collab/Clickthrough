@@ -105,9 +105,11 @@ What it does:
    and runs that copy. A pull request that rewrites its own
    `.clickthrough/bin/ct-guard.py` is still checked by the old one.
 3. Compares the default protected set against the base commit:
-   `.clickthrough/approvals.yaml`, `.clickthrough/bin`, `clickthrough-tests`,
-   `userflow-tests` (legacy name) and `.github/workflows`. Changed, added and
-   deleted files are all listed. Add more with `CT_GUARD_PATHS`, one literal
+   `.clickthrough/approvals.yaml`, `.clickthrough/flows.yaml` (the flow list:
+   a flow deleted there is simply never run), `.clickthrough/bin`,
+   `clickthrough-tests`, `userflow-tests` (legacy name), `clickthrough.json`
+   (the quick-check journeys and their assertions) and `.github/workflows`.
+   Changed, added and deleted files are all listed. Add more with `CT_GUARD_PATHS`, one literal
    path per line (for example `.clickthrough/baselines`).
 
 `CT_GUARD_MODE` in the step's `env:` picks what a change does:
@@ -119,7 +121,10 @@ What it does:
 | Could not verify (base commit missing or malformed, no guard, guard crashed, a `CT_GUARD_PATHS` entry that exists nowhere) | job fails | job fails |
 
 Any value other than `warn` behaves as `fail`. A pull request that adds a test
-is flagged like one that weakens a test: the job does not guess which is which.
+or a flow is flagged like one that weakens a test or deletes a flow: the job
+does not guess which is which. `flows.yaml` also changes when someone commits
+the statuses `ct.py run --update` wrote, so expect the flag on those pull
+requests too; with `warn` it asks for a review, it fails nothing.
 With `fail`, every pull request that touches these paths fails this job,
 including one that only adds a test. Use it only when someone who may merge past
 a failed check handles those pull requests.
@@ -142,8 +147,10 @@ request cannot change:
 
   ```
   /.clickthrough/approvals.yaml  @your-org/test-reviewers
+  /.clickthrough/flows.yaml      @your-org/test-reviewers
   /.clickthrough/bin/            @your-org/test-reviewers
   /clickthrough-tests/           @your-org/test-reviewers
+  /clickthrough.json             @your-org/test-reviewers
   /.github/workflows/            @your-org/test-reviewers
   /.github/CODEOWNERS            @your-org/test-reviewers
   ```
