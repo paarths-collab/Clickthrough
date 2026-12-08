@@ -15,7 +15,7 @@ SCRIPT = ROOT / 'scripts/ct-mutate.py'
 sys.path.insert(0, str(ROOT / 'scripts'))
 from ct_core import identity  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from _support import default_sigint, group_alive, pid_alive, read_ints, wait_for  # noqa: E402
+from _support import default_sigint, group_alive, pid_alive, read_ints, scaled, wait_for  # noqa: E402
 
 APP = textwrap.dedent('''\
     from pathlib import Path
@@ -100,7 +100,8 @@ class MutateTests(unittest.TestCase):
                 '--timeout', timeout, *extra]
         for flow in flows:
             args += ['--flow', flow]
-        result = subprocess.run(args + ['--', sys.executable, '{test_file}'], capture_output=True, text=True, timeout=120)
+        result = subprocess.run(args + ['--', sys.executable, '{test_file}'], capture_output=True, text=True,
+                                timeout=scaled(120))
         report = json.loads(result.stdout) if result.stdout.strip() else None
         return result, report
 
@@ -337,7 +338,7 @@ class MutateTests(unittest.TestCase):
         group, child = wait_for(lambda: self.started(pidfile, tool), 'the test with the fault planted to start', 60)
         self.addCleanup(self.kill_group, group)
         tool.send_signal(signal.SIGINT)
-        _, err = tool.communicate(timeout=30)
+        _, err = tool.communicate(timeout=scaled(30))
         self.assertEqual(tool.returncode, 130, err)
         self.assertIn('interrupted', err)
         wait_for(lambda: not group_alive(group), 'the test process group to be gone after Ctrl-C', 5)
@@ -354,7 +355,9 @@ class MutateTests(unittest.TestCase):
                                'file': 'app.py', 'find': 'STORE.write_text(value)', 'replace': hang}])
         started = time.monotonic()
         result, report = self.run_tool(faults, ['F001'], timeout='3')
-        self.assertLess(time.monotonic() - started, 50)
+        # The slack is for copying the project and starting Python. It stays under the
+        # 60 s the test would hang for, so a run that waited for it still fails here.
+        self.assertLess(time.monotonic() - started, min(3 + scaled(27), 55))
         self.assertEqual(result.returncode, 1, result.stderr)
         row = self.results(report, 'M009')['F001']
         self.assertEqual((row['result'], row['exit_code']), ('timed_out', None))

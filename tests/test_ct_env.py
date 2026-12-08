@@ -14,7 +14,7 @@ import urllib.request
 import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from _support import default_sigint, group_alive, pid_alive, read_ints, wait_for  # noqa: E402
+from _support import default_sigint, group_alive, pid_alive, read_ints, scaled, wait_for  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = str(ROOT / 'scripts' / 'ct-env.py')
@@ -91,7 +91,7 @@ class EnvTest(unittest.TestCase):
     def ct(self, *args, env=None):
         full = {**os.environ, 'CT_TEST_ALLOWED': 'allowed-value', 'CT_TEST_LEAK': 'leaked-value', **(env or {})}
         return subprocess.run([sys.executable, SCRIPT, '--project', str(self.root), *args],
-                              capture_output=True, text=True, env=full, timeout=120)
+                              capture_output=True, text=True, env=full, timeout=scaled(120))
 
     def state(self):
         return json.loads((self.root / '.clickthrough/runs/env/local.json').read_text())
@@ -319,7 +319,8 @@ class EnvTest(unittest.TestCase):
         slow = self.ct('--timeout', '1', 'seed')
         self.assertNotEqual(slow.returncode, 0)
         self.assertIn('exceeded 1', slow.stderr)
-        self.assertLess(time.time() - started, 20)
+        # The step would sleep for 60 s; the slack on top of the 1 s limit is scaled, capped under that.
+        self.assertLess(time.time() - started, min(1 + scaled(19), 55))
 
     def test_unhealthy_stack_is_stopped_and_the_error_points_at_the_log(self):
         self.write(run={'boot': [sys.executable, '-c', SLEEP]})
@@ -338,7 +339,8 @@ class EnvTest(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('exited 2', result.stderr)
         self.assertIn('cannot bind', result.stderr)
-        self.assertLess(time.time() - started, 15)
+        # Sooner than the 30 s --wait: the slack is scaled, but capped under it.
+        self.assertLess(time.time() - started, min(scaled(15), 28))
 
     def test_down_never_kills_a_process_it_did_not_start(self):
         self.write()
@@ -419,7 +421,7 @@ class EnvTest(unittest.TestCase):
         self.extra.append(tool)
         pids = wait_for(lambda: len(read_ints(pidfile) or []) == 2 and read_ints(pidfile), 'the seed step to start', 30)
         tool.send_signal(signal.SIGINT)
-        _, err = tool.communicate(timeout=30)
+        _, err = tool.communicate(timeout=scaled(30))
         self.assertEqual(tool.returncode, 130, err)
         self.wait_gone(pids)
 
@@ -448,11 +450,7 @@ class EnvTest(unittest.TestCase):
             self.assertIn(pid, out)
 
     def wait_until(self, condition, what, limit=60):
-        deadline = time.time() + limit
-        while not condition():
-            if time.time() > deadline:
-                self.fail('timed out waiting until ' + what)
-            time.sleep(0.2)
+        wait_for(condition, what, limit, interval=0.2)
 
     def answers(self):
         try:

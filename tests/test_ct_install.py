@@ -6,11 +6,10 @@ import signal
 import subprocess
 import sys
 import tempfile
-import time
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from _support import lock_marker_env, read_ints, wait_for  # noqa: E402
+from _support import lock_marker_env, read_ints, scaled, wait_for  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -77,10 +76,7 @@ class LockTest(unittest.TestCase):
             first = subprocess.Popen([sys.executable, str(pack / 'scripts/ct-install.py'), 'claude', str(root)],
                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
             try:
-                deadline = time.time() + 20
-                while not (root / 'started').exists():
-                    self.assertLess(time.time(), deadline, 'first install never started')
-                    time.sleep(0.05)
+                wait_for((root / 'started').exists, 'the first install to start', 20)
                 out = install(root, 'claude')
                 self.assertNotEqual(out.returncode, 0)
                 self.assertIn('another install', out.stderr)
@@ -88,7 +84,7 @@ class LockTest(unittest.TestCase):
                 self.assertTrue((root / '.ct-install.lock').exists())
             finally:
                 (root / 'finish').touch()
-                stdout, stderr = first.communicate(timeout=20)
+                stdout, stderr = first.communicate(timeout=scaled(20))
             self.assertEqual(first.returncode, 0, stderr)
             self.assertFalse((root / '.ct-install.lock').exists())
 
@@ -379,7 +375,7 @@ class PathRewriteTest(unittest.TestCase):
                          'the installer to wait for the registry lock', 60)
                 self.assertIsNone(process.poll(), 'the installer ended without waiting for the registry lock')
                 self.assertEqual((root / '.clickthrough/flows.yaml').read_text(), OLD_FLOWS)
-            stdout, stderr = process.communicate(timeout=60)
+            stdout, stderr = process.communicate(timeout=scaled(60))
             self.assertEqual(process.returncode, 0, stderr)
             self.assertEqual((root / '.clickthrough/flows.yaml').read_text(), NEW_FLOWS)
 
@@ -440,12 +436,9 @@ class RecoveryMessageTest(unittest.TestCase):
             pack = scripted_pack(base, 'echo changed >> "$2/CLAUDE.md"\ntouch "$2/started"\nwhile :; do sleep 0.05; done\n')
             process = subprocess.Popen([sys.executable, str(pack / 'scripts/ct-install.py'), 'claude', str(root)],
                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-            deadline = time.time() + 20
-            while not (root / 'started').exists():
-                self.assertLess(time.time(), deadline, 'install never started')
-                time.sleep(0.05)
+            wait_for((root / 'started').exists, 'the install to start', 20)
             process.send_signal(signal.SIGTERM)
-            _, stderr = process.communicate(timeout=30)
+            _, stderr = process.communicate(timeout=scaled(30))
             self.assertEqual(process.returncode, 130, stderr)
             self.assertEqual((root / 'CLAUDE.md').read_text(), 'my rules\n')
             self.assertIn('interrupted', stderr)

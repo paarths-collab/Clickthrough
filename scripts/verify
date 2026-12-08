@@ -11,6 +11,9 @@
 #   CT_VERIFY_RUFF    ruff command to look for (default: ruff)
 #   CT_VERIFY_SKIP    space-separated steps not to run: shell frontmatter
 #                     unittest installer lint
+#   CT_LOADED=1       the machine is busy: tests wait three times as long before
+#                     they give up (sets CT_TEST_TIMEOUT_SCALE=3 unless it is
+#                     already set). A process that never stops still fails.
 set -u
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -19,6 +22,9 @@ cd "$root" || exit 1
 PYTHON="${PYTHON:-python3}"
 ruff_cmd="${CT_VERIFY_RUFF:-ruff}"
 skip=" ${CT_VERIFY_SKIP:-} "
+if [ "${CT_LOADED:-}" = 1 ] && [ -z "${CT_TEST_TIMEOUT_SCALE:-}" ]; then
+  export CT_TEST_TIMEOUT_SCALE=3
+fi
 
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/ct-verify.XXXXXX")" || exit 1
 trap 'rm -rf "$tmp"' EXIT

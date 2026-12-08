@@ -90,8 +90,8 @@ flows:
 '''
 
 
-def call(root, *args, env=None, timeout=120):
-    return subprocess.run(list(args), cwd=root, text=True, capture_output=True, timeout=timeout,
+def call(root, *args, env=None, timeout=None):
+    return subprocess.run(list(args), cwd=root, text=True, capture_output=True, timeout=timeout or scaled(120),
                           env={**os.environ, **(env or {})})
 
 
@@ -215,7 +215,7 @@ class ParallelTest(unittest.TestCase):
     def parallel(self, root, run_id, *args, env=None, stdin=None):
         command = [sys.executable, PARALLEL, '--project', str(root), '--run-id', run_id, '--target', 'local',
                    '--environment', 'local fixture', *args, '--', sys.executable, 'clickthrough-tests/F.py', '{flow_id}']
-        return subprocess.run(command, cwd=root, text=True, capture_output=True, input=stdin, timeout=180,
+        return subprocess.run(command, cwd=root, text=True, capture_output=True, input=stdin, timeout=scaled(180),
                               env={**os.environ, **(env or {})})
 
     def test_summary_shape_and_all_flows_update(self):
@@ -506,7 +506,7 @@ class ParallelSafetyTest(unittest.TestCase):
         command = command or [sys.executable, '{test_file}', '{flow_id}']
         return subprocess.run([sys.executable, PARALLEL, '--project', str(root), '--run-id', run_id, '--target', 'local',
                                '--environment', 'local fixture', *args, '--', *command],
-                              cwd=root, text=True, capture_output=True, timeout=180, env={**os.environ, **(env or {})})
+                              cwd=root, text=True, capture_output=True, timeout=scaled(180), env={**os.environ, **(env or {})})
 
     def test_bad_flow_ids_and_test_files_are_usage_errors_before_anything_starts(self):
         for name, flows in (('integer id', [('F1', {}), ('X', {'id': 7})]),
