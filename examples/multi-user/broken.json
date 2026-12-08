@@ -1,0 +1,279 @@
+{
+  "version": 1,
+  "base_url": "http://127.0.0.1:4320",
+  "start": [
+    "python3",
+    "examples/multi-user/app.py"
+  ],
+  "flows": [
+    {
+      "id": "F001",
+      "title": "Bob, on another team, cannot open or change Alice's note",
+      "actors": [
+        "alice",
+        "bob"
+      ],
+      "steps": [
+        {
+          "actor": "alice",
+          "action": "goto",
+          "path": "/login?as=alice"
+        },
+        {
+          "actor": "alice",
+          "action": "goto",
+          "path": "/notes/1"
+        },
+        {
+          "actor": "alice",
+          "action": "text",
+          "selector": "#body",
+          "value": "Acme salary review: confidential"
+        },
+        {
+          "actor": "bob",
+          "action": "goto",
+          "path": "/login?as=bob"
+        },
+        {
+          "actor": "bob",
+          "action": "denied",
+          "path": "/notes/1",
+          "status": [
+            403,
+            404
+          ],
+          "absent_text": "salary review"
+        },
+        {
+          "actor": "bob",
+          "action": "denied",
+          "method": "PUT",
+          "path": "/api/notes/1",
+          "body": {
+            "text": "Changed by bob",
+            "version": 1
+          },
+          "status": [
+            403,
+            404
+          ]
+        },
+        {
+          "actor": "alice",
+          "action": "reload"
+        },
+        {
+          "actor": "alice",
+          "action": "text",
+          "selector": "#body",
+          "value": "Acme salary review: confidential"
+        }
+      ]
+    },
+    {
+      "id": "F002",
+      "title": "Control: Alice's change becomes visible to Carol, on the same team, after reload",
+      "actors": [
+        "alice",
+        "carol"
+      ],
+      "steps": [
+        {
+          "actor": "alice",
+          "action": "goto",
+          "path": "/login?as=alice"
+        },
+        {
+          "actor": "carol",
+          "action": "goto",
+          "path": "/login?as=carol"
+        },
+        {
+          "actor": "carol",
+          "action": "goto",
+          "path": "/notes/2"
+        },
+        {
+          "actor": "carol",
+          "action": "text",
+          "selector": "#body",
+          "value": "Weekly agenda"
+        },
+        {
+          "actor": "alice",
+          "action": "goto",
+          "path": "/notes/2"
+        },
+        {
+          "actor": "alice",
+          "action": "fill",
+          "selector": "#text",
+          "value": "Weekly agenda v2"
+        },
+        {
+          "actor": "alice",
+          "action": "click",
+          "selector": "#save"
+        },
+        {
+          "actor": "alice",
+          "action": "text",
+          "selector": "#status",
+          "value": "Saved"
+        },
+        {
+          "actor": "carol",
+          "action": "reload"
+        },
+        {
+          "actor": "carol",
+          "action": "text",
+          "selector": "#body",
+          "value": "Weekly agenda v2"
+        }
+      ]
+    },
+    {
+      "id": "F003",
+      "title": "Two people saving the same note at once: the first save wins, the other is told",
+      "actors": [
+        "alice",
+        "carol"
+      ],
+      "steps": [
+        {
+          "actor": "alice",
+          "action": "goto",
+          "path": "/login?as=alice"
+        },
+        {
+          "actor": "carol",
+          "action": "goto",
+          "path": "/login?as=carol"
+        },
+        {
+          "actor": "alice",
+          "action": "goto",
+          "path": "/notes/3"
+        },
+        {
+          "actor": "carol",
+          "action": "goto",
+          "path": "/notes/3"
+        },
+        {
+          "actor": "alice",
+          "action": "fill",
+          "selector": "#text",
+          "value": "Launch plan by alice"
+        },
+        {
+          "actor": "carol",
+          "action": "fill",
+          "selector": "#text",
+          "value": "Launch plan by carol"
+        },
+        {
+          "action": "together",
+          "expect_status": 409,
+          "steps": [
+            {
+              "actor": "alice",
+              "action": "click",
+              "selector": "#save"
+            },
+            {
+              "actor": "carol",
+              "action": "click",
+              "selector": "#save"
+            }
+          ]
+        },
+        {
+          "actor": "alice",
+          "action": "count",
+          "selector": "#status.done",
+          "value": 1
+        },
+        {
+          "actor": "carol",
+          "action": "count",
+          "selector": "#status.done",
+          "value": 1
+        },
+        {
+          "actor": "alice",
+          "action": "reload"
+        },
+        {
+          "actor": "alice",
+          "action": "count",
+          "selector": "#revisions li",
+          "value": 2
+        }
+      ]
+    },
+    {
+      "id": "F004",
+      "title": "The page warns before the session expires, then says it has expired",
+      "actors": [
+        "alice"
+      ],
+      "steps": [
+        {
+          "actor": "alice",
+          "action": "clock_install",
+          "time": "2026-03-02T09:00:00Z"
+        },
+        {
+          "actor": "alice",
+          "action": "goto",
+          "path": "/login?as=alice"
+        },
+        {
+          "actor": "alice",
+          "action": "text",
+          "selector": "#session",
+          "value": "Signed in as alice"
+        },
+        {
+          "actor": "alice",
+          "action": "clock_advance",
+          "by": "810s"
+        },
+        {
+          "actor": "alice",
+          "action": "text",
+          "selector": "#session",
+          "value": "Your session expires in 2 minutes or less. Save your work."
+        },
+        {
+          "actor": "alice",
+          "action": "clock_advance",
+          "by": "2m"
+        },
+        {
+          "actor": "alice",
+          "action": "text",
+          "selector": "#session",
+          "value": "Your session has expired. Sign in again."
+        },
+        {
+          "actor": "alice",
+          "action": "click",
+          "selector": "#signin"
+        },
+        {
+          "actor": "alice",
+          "action": "text",
+          "selector": "h1",
+          "value": "Sign in"
+        }
+      ]
+    }
+  ],
+  "sandbox_files": [
+    "examples/multi-user/app.py"
+  ]
+}

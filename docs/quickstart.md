@@ -59,9 +59,17 @@ Each flow has a unique `id`, a `title`, an optional `viewport`, and `steps`:
 | `drop_response` | `method`, `path`, optional `expect_errors` | Let matching requests reach the server, then drop the response so the browser never gets it, until `clear_faults` |
 | `delay_request` | `method`, `path`, `ms` (1 to 10000) | Hold matching requests for `ms` before they continue, until `clear_faults` |
 | `clear_faults` | none | Remove every `fail_request`, `drop_response` and `delay_request` fault |
+| `denied` | `path`, and `status`, `redirect_to` or `selector` + `value`; optional `method`, `absent_text`, `body` | Assert the actor is really refused, not merely shown a page without the element |
+| `together` | `steps`: 2 to 5 `click` steps, one per actor; optional `expect_status` | Release several actors' prepared clicks back to back (best-effort ordering, not a guaranteed race) |
+| `clock_install` | optional `time` (ISO 8601 with offset) | Install a controllable browser clock before the actor opens a page |
+| `clock_advance` | `by` (ms, or `45s`, `30m`, `2h`, `3d`) | Jump the browser clock forward. Browser clock only: the server's clock is not moved |
 
-Every flow must contain an assertion (`text`, `count`, `usable` or `accessibility`).
-Each gets a fresh browser context. Your app
+Steps can name an `actor` when the flow declares `actors`; each actor has its own
+browser context. `denied`, `together`, actors and the clock steps are described in
+[multi-user.md](multi-user.md).
+
+Every flow must contain an assertion (`text`, `count`, `usable`, `accessibility` or
+`denied`). Each flow, and each actor in it, gets a fresh browser context. Your app
 must isolate its test data: browser isolation does not reset a database. Screenshots
 are saved after each completed step and on failure, with video, trace and error
 events. `usable` detects obstruction; it is not a general visual-AI or
@@ -149,6 +157,23 @@ CT_DEMO_MODE=docker CT_DEMO_IMAGE=clickthrough-browser:1.58.0 .venv/bin/python e
 Expected result: the three seeded defects fail, the control flow passes, then all
 four pass in the corrected variant. Rebuild the browser image after updating the
 pack: it now contains the vendored axe-core.
+
+## Multi-user, permission, concurrency and time checks
+
+`examples/multi-user/` shows several people in one journey: another team's note
+opened by URL must be a real denial (status and absent content, not a missing
+element), a change becomes visible to a teammate after reload, two simultaneous
+saves must not both win, and a session-expiry warning appears when the browser
+clock is moved forward:
+
+```bash
+.venv/bin/python examples/multi-user/verify_demo.py
+```
+
+Expected result: three seeded defects fail and the control passes, then all four
+pass in the corrected variant. Clock steps move the browser clock only; an
+assertion that follows a request made after the clock moved is flagged "browser
+clock only". See [multi-user.md](multi-user.md) for every field and limit.
 
 ## Container execution
 

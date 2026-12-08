@@ -25,24 +25,105 @@ REQUEST_FAULTS = ('fail_request', 'drop_response', 'delay_request')
 FAULT_FIELDS = {'offline': {'expect_errors'}, 'online': set(), 'clear_faults': set(),
                 'fail_request': {'method', 'path', 'expect_errors'}, 'drop_response': {'method', 'path', 'expect_errors'},
                 'delay_request': {'method', 'path', 'ms'}, 'accessibility': {'impact'}}
-ASSERTIONS = ('text', 'count', 'usable', 'accessibility')
+ASSERTIONS = ('text', 'count', 'usable', 'accessibility', 'denied')
 ERROR_KINDS = ('pageerror', 'console', 'network', 'http')
 MAX_DELAY_MS = 10000
+# Multi-user journeys: each named actor gets its own browser context (cookies, storage, clock).
+DEFAULT_ACTOR = 'user'
+MAX_ACTORS = 5
+ACTOR_STEPS = ('goto', 'fill', 'click', 'reload', 'text', 'count', 'usable', 'accessibility', 'denied',
+               'clock_install', 'clock_advance')
+STEP_FIELDS = {'denied': {'path', 'method', 'status', 'redirect_to', 'selector', 'value', 'absent_text', 'body'},
+               'together': {'steps', 'expect_status'}, 'clock_install': {'time'}, 'clock_advance': {'by'}}
+RACE_NOTE = ('Best-effort ordering, not a guaranteed race: the prepared clicks are released one after another, '
+             'in the listed order, as fast as the browser driver allows. The server may still handle them in any order '
+             'or one at a time, so a pass shows what happened in this run only.')
+CLOCK_NOTE = ('Clock steps move the BROWSER clock only (Date, timers and performance in the page). '
+              'The server clock, server-side session expiry and server-rendered dates are not affected.')
+BROWSER_CLOCK_ONLY = 'browser clock only'
+MAX_ADVANCE_MS = 400 * 24 * 3600 * 1000
+UNITS_MS = {'ms': 1, 's': 1000, 'm': 60000, 'h': 3600000, 'd': 86400000}
 # axe-core is vendored (MPL-2.0, see vendor/axe-core.LICENSE) and checked against this hash before every use.
 AXE_VERSION = '4.10.3'
 AXE_SHA256 = '880970c081707360e64f34cea25ff91892f5bc95675b0776925b9709dd8a68bb'
 AXE_NOTE = 'Automated checks cover only part of accessibility. A clean result does not mean the page is accessible.'
 
 
+def local_path(value):
+    return isinstance(value, str) and value.startswith('/') and not value.startswith('//') and '\\' not in value \
+        and len(value) <= 500 and not any(c.isspace() for c in value)
+
+
+def parse_time(value):
+    """ISO 8601 date-time with an explicit offset, such as 2026-03-01T09:00:00Z, as an aware datetime."""
+    if not isinstance(value, str) or not re.fullmatch(r'\d{4}-\d\d-\d\dT\d\d:\d\d(:\d\d(\.\d{3}|\.\d{6})?)?(Z|[+-]\d\d:\d\d)', value):
+        raise ValueError('clock_install: time must be an ISO 8601 date-time with an offset, such as 2026-03-01T09:00:00Z')
+    return datetime.fromisoformat(value[:-1] + '+00:00' if value.endswith('Z') else value)
+
+
+def parse_duration(value):
+    """Milliseconds from an integer number of milliseconds or a string such as 500ms, 45s, 30m, 2h or 3d."""
+    if isinstance(value, int) and not isinstance(value, bool):
+        ms = value
+    elif isinstance(value, str) and re.fullmatch(r'(\d{1,9})(ms|s|m|h|d)', value):
+        number, unit = re.fullmatch(r'(\d+)(ms|s|m|h|d)', value).groups()
+        ms = int(number) * UNITS_MS[unit]
+    else:
+        ms = 0
+    if not 1 <= ms <= MAX_ADVANCE_MS:
+        raise ValueError('clock_advance: by must be a positive number of milliseconds or a duration such as 45s, 30m, 2h '
+                         'or 3d, at most 400d')
+    return ms
+
+
+def validate_denied(step):
+    if not local_path(step.get('path')):
+        raise ValueError('denied: path must be a local absolute path on the configured app')
+    method = step.get('method', 'GET')
+    if method not in METHODS:
+        raise ValueError(f'denied: method must be one of {", ".join(METHODS)}')
+    status = step.get('status')
+    if status is not None:
+        codes = status if isinstance(status, list) else [status]
+        low = 400 if method == 'GET' else 300
+        if not codes or len(codes) > 5 or not all(isinstance(c, int) and not isinstance(c, bool) and low <= c <= 599 for c in codes):
+            raise ValueError(f'denied: status must be a {low}-599 status code or a list of up to 5'
+                             + ('; for a redirect after GET use redirect_to' if method == 'GET' else ''))
+    if 'redirect_to' in step and (method != 'GET' or not local_path(step['redirect_to']) or status is not None
+                                  or step['redirect_to'] == step['path'] or re.search(r'[?#]', step['redirect_to'])):
+        raise ValueError('denied: redirect_to must be a local path without a query (compared with the final URL path), '
+                         'differ from path, only applies to GET, and replaces status '
+                         '(the final page after a redirect is usually 200)')
+    if ('selector' in step) != ('value' in step) or ('selector' in step and (method != 'GET' or not isinstance(step['value'], str) or not step['value'])):
+        raise ValueError('denied: selector and value (the denial message) go together and only apply to GET')
+    if status is None and 'redirect_to' not in step and 'selector' not in step:
+        raise ValueError('denied: say how the denial shows: status, redirect_to, or selector and value. '
+                         'A missing element alone is not proof of a denial')
+    if 'absent_text' in step and (not isinstance(step['absent_text'], str) or len(step['absent_text'].strip()) < 4):
+        raise ValueError('denied: absent_text must be a string of at least 4 characters')
+    if 'body' in step and (method == 'GET' or not isinstance(step['body'], dict)):
+        raise ValueError('denied: body must be a JSON object and only applies to POST, PUT, PATCH or DELETE')
+
+
 def validate_step(step):
     action = step.get('action')
-    if action not in ('goto', 'fill', 'click', 'reload', 'text', 'count', 'usable', *FAULT_FIELDS):
+    if action not in ('goto', 'fill', 'click', 'reload', 'text', 'count', 'usable', *FAULT_FIELDS, *STEP_FIELDS):
         raise ValueError('unsupported step action')
     if action == 'goto' and (not step.get('path', '').startswith('/') or step['path'].startswith('//')):
         raise ValueError('goto needs a local absolute path')
+    if action in STEP_FIELDS:
+        extra = set(step) - {'action', 'actor'} - STEP_FIELDS[action]
+        if extra:
+            raise ValueError(f'{action}: unsupported fields {sorted(extra)}')
+    if action == 'denied':
+        validate_denied(step)
+    elif action == 'clock_install' and 'time' in step:
+        parse_time(step['time'])
+    elif action == 'clock_advance':
+        parse_duration(step.get('by'))
     if action not in FAULT_FIELDS:
         return
-    extra = set(step) - {'action'} - FAULT_FIELDS[action]
+    extra = set(step) - {'action', *(('actor',) if action == 'accessibility' else ())} - FAULT_FIELDS[action]
     if extra:
         raise ValueError(f'{action}: unsupported fields {sorted(extra)}')
     if action in REQUEST_FAULTS:
@@ -81,6 +162,78 @@ def validate_fault_order(steps):
             faults = 0
 
 
+def flow_actors(flow):
+    return flow.get('actors') or [DEFAULT_ACTOR]
+
+
+def step_actors(flow, step):
+    """Actors a step acts as. Fault steps act on the only actor; together names its own."""
+    if step.get('action') == 'together':
+        return [s['actor'] for s in step['steps']]
+    return [step.get('actor') or flow_actors(flow)[0]]
+
+
+def validate_actors(flow):
+    """Actors, together steps, clock order, timezone and server_time for one flow. Runs before any browser starts."""
+    fid = flow.get('id')
+    declared = 'actors' in flow
+    names = flow.get('actors')
+    if declared and (not isinstance(names, list) or not 1 <= len(names) <= MAX_ACTORS or len(set(names)) != len(names)
+                     or not all(isinstance(n, str) and re.fullmatch(r'[a-z][a-z0-9_-]{0,19}', n) for n in names)):
+        raise ValueError(f'{fid}: actors must be 1 to {MAX_ACTORS} unique lowercase names such as ["alice", "bob"]')
+    names = flow_actors(flow)
+    if 'timezone' in flow and (not isinstance(flow['timezone'], str)
+                               or not re.fullmatch(r'UTC|[A-Za-z_]+(/[A-Za-z0-9_+-]+){1,2}', flow['timezone'])):
+        raise ValueError(f'{fid}: timezone must be an IANA name such as UTC or Europe/Berlin')
+    installed, navigated, clock_steps = set(), set(), 0
+    for number, step in enumerate(flow['steps'], 1):
+        action = step['action']
+        where = f'{fid} step {number} ({action})'
+        if 'actor' in step:
+            if not declared:
+                raise ValueError(f'{where}: actor needs a flow-level actors list')
+            if action not in ACTOR_STEPS:
+                raise ValueError(f'{where}: this step does not take an actor')
+            if step['actor'] not in names:
+                raise ValueError(f'{where}: unknown actor {step["actor"]!r}; declared actors are {names}')
+        if action in FAULT_FIELDS and action != 'accessibility' and len(names) > 1:
+            raise ValueError(f'{where}: network fault steps are only supported in single-actor flows')
+        if action == 'together':
+            subs = step.get('steps')
+            if len(names) < 2 or not isinstance(subs, list) or not 2 <= len(subs) <= len(names):
+                raise ValueError(f'{where}: needs a flow with at least two actors and 2 to {len(names)} steps')
+            for sub in subs:
+                if not isinstance(sub, dict) or set(sub) != {'action', 'actor', 'selector'} or sub['action'] != 'click' \
+                        or not isinstance(sub['selector'], str) or not sub['selector'] or sub['actor'] not in names:
+                    raise ValueError(f'{where}: each step must be exactly {{"actor", "action": "click", "selector"}} '
+                                     'with a declared actor')
+            if len({s['actor'] for s in subs}) != len(subs):
+                raise ValueError(f'{where}: each actor may appear once')
+            code = step.get('expect_status', 409)
+            if isinstance(code, bool) or not isinstance(code, int) or not 400 <= code <= 599:
+                raise ValueError(f'{where}: expect_status must be a 400-599 status code, such as 409 for a refused conflicting edit')
+        for actor in step_actors(flow, step):
+            if action == 'clock_install':
+                clock_steps += 1
+                if actor in installed:
+                    raise ValueError(f'{where}: the clock is installed at most once per actor')
+                if actor in navigated:
+                    raise ValueError(f'{where}: install the clock before {actor} opens a page (Playwright installs it '
+                                     'for the whole browser context and recommends doing so before navigating)')
+                installed.add(actor)
+            elif action == 'clock_advance':
+                clock_steps += 1
+                if actor not in installed:
+                    raise ValueError(f'{where}: needs an earlier clock_install for {actor}')
+            elif action == 'goto' or (action == 'denied' and step.get('method', 'GET') == 'GET'):
+                navigated.add(actor)
+    if 'server_time' in flow:
+        note = flow['server_time']
+        if not clock_steps or not isinstance(note, str) or not 10 <= len(note.strip()) <= 300:
+            raise ValueError(f'{fid}: server_time must describe in 10 to 300 characters how the server clock or '
+                             'server-side expiry was moved, and needs clock steps in the flow')
+
+
 def read_config(path):
     data = json.loads(path.read_text())
     if data.get('version') != 1 or not data.get('flows'):
@@ -103,8 +256,11 @@ def read_config(path):
         if len(flow['steps']) > 100:
             raise ValueError('at most 100 steps per flow')
         for step in flow['steps']:
+            if not isinstance(step, dict):
+                raise ValueError(f'{fid}: every step must be an object')
             validate_step(step)
         validate_fault_order(flow['steps'])
+        validate_actors(flow)
     return data
 
 
@@ -218,6 +374,129 @@ class Faults:
                  **({'warning': quiet} if f['action'] == 'offline' and not f['hits'] else {})} for f in self.faults]
 
 
+class Clocks:
+    """Per-actor browser clock bookkeeping, and the "browser clock only" flag.
+
+    Moving the browser clock does not move the server's. Once an actor's clock has been advanced, any request
+    that actor's browser then sends to the app is answered by a server that still runs on real time. An assertion
+    made by that actor after such a request may depend on server-enforced time (a session expiry, a server-rendered
+    date), so it is flagged "browser clock only" unless the flow declares, in server_time, how server time was moved.
+    The flag is a warning on the result, not a failure, and it never turns into a pass by itself.
+    """
+
+    def __init__(self, server_time=None):
+        self.server_time = server_time
+        self.actors = {}
+        self.flags = []
+
+    def install(self, actor, step, time_text=None):
+        self.actors[actor] = {'actor': actor, 'installed_at_step': step, 'time': time_text or 'current time',
+                              'advanced_ms': 0, 'advanced_at_step': None, 'request_after_advance': None}
+
+    def advance(self, actor, step, ms):
+        state = self.actors[actor]
+        state['advanced_ms'] += ms
+        state['advanced_at_step'] = state['advanced_at_step'] or step
+
+    def request(self, actor, step):
+        state = self.actors.get(actor)
+        if state and state['advanced_at_step'] and state['request_after_advance'] is None:
+            state['request_after_advance'] = step
+
+    def assertion(self, actor, step):
+        """Return the flag for an assertion by actor at step, or None."""
+        state = self.actors.get(actor)
+        if not state or state['request_after_advance'] is None or self.server_time:
+            return None
+        flag = {'step': step, 'actor': actor, 'flag': BROWSER_CLOCK_ONLY,
+                'message': f'step {step} ({actor}): {BROWSER_CLOCK_ONLY}. The browser clock was moved forward '
+                           f'{state["advanced_ms"]} ms and the app was contacted at step {state["request_after_advance"]}, '
+                           'but the server clock was not moved, so a server-enforced outcome (such as session expiry) '
+                           'was not tested. Declare server_time if the server side was moved another way.'}
+        self.flags.append(flag)
+        return flag
+
+    def warnings(self):
+        return [f['message'] for f in self.flags]
+
+    def summary(self):
+        out = {'note': CLOCK_NOTE, 'actors': list(self.actors.values()), 'flags': self.flags}
+        if self.server_time:
+            out['server_time_declared'] = self.server_time
+            out['server_time_note'] = 'Declared by the journey; Clickthrough recorded it and did not verify it.'
+        return out
+
+
+def release_together(prepared, now=time.perf_counter):
+    """Release prepared actions back to back in the listed order. prepared: [(actor, selector, release_callable)].
+
+    Returns the release record. Each release is a single call into one actor's page, so the gap between the first and
+    the last is the driver's round-trip time; RACE_NOTE says what that does and does not show.
+    """
+    start = now()
+    released = []
+    for actor, selector, release in prepared:
+        release()
+        released.append({'actor': actor, 'selector': selector, 'at_ms': round((now() - start) * 1000, 3)})
+    return {'order': [r['actor'] for r in released], 'released': released,
+            'spread_ms': released[-1]['at_ms'] if released else 0, 'note': RACE_NOTE}
+
+
+def judge_denial(step, status, path, content):
+    """Raise AssertionError unless the response really was a denial. status: final response status (None if no
+    response was seen); path: final URL path; content: response body or page HTML."""
+    method = step.get('method', 'GET')
+    if status is None:
+        raise AssertionError(f'denied: not checked: no response was received for {method} {step["path"]}')
+    if 'status' in step:
+        codes = step['status'] if isinstance(step['status'], list) else [step['status']]
+        if status not in codes:
+            raise AssertionError(f'denied: {method} {step["path"]} answered {status}, expected {" or ".join(map(str, codes))}')
+    if 'redirect_to' in step and (path != step['redirect_to'] or status >= 400):
+        raise AssertionError(f'denied: {method} {step["path"]} ended at {path} with {status}, '
+                             f'expected a redirect to {step["redirect_to"]}')
+    # With only selector and value, the declared denial message is the signal; the caller asserts it on the page.
+    if step.get('absent_text') and step['absent_text'] in (content or ''):
+        raise AssertionError(f'denied: {step["absent_text"]!r} appears in the response to {method} {step["path"]}: '
+                             'the protected content was exposed')
+
+
+def expect_status_events(events, step, status, limit=1, later=False, label=None):
+    """Mark HTTP errors with an expected status, and the browser's console message for each, as expected.
+
+    At most limit of each are marked, in order. Only events of that step count, or with later=True of that step and
+    after (responses to released clicks can arrive while the next step runs). Everything else stays unexpected.
+    """
+    label = label or f'step {step}'
+    counts = {'http': 0, 'console': 0}
+    console = f'Failed to load resource: the server responded with a status of {status}'
+    for event in events:
+        if 'expected_by' in event or (event.get('step') != step and not (later and event.get('step', 0) >= step)):
+            continue
+        kind = event['kind']
+        if kind == 'http' and event.get('status') == status and counts['http'] < limit:
+            event['expected_by'] = label
+            counts['http'] += 1
+        elif kind == 'console' and str(event.get('message', '')).startswith(console) and counts['console'] < limit:
+            event['expected_by'] = label
+            counts['console'] += 1
+    return counts['http']
+
+
+def step_log(flow, done, failed_at=None, flags=()):
+    """One entry per configured step, labelled with the actor(s) who performed it."""
+    flagged = {f['step']: f['flag'] for f in flags}
+    log = []
+    for number, step in enumerate(flow['steps'], 1):
+        status = 'done' if number <= done else ('failed' if number == failed_at else 'not run')
+        entry = {'step': number, 'actor': ', '.join(step_actors(flow, step)), 'action': step['action'],
+                 'description': describe_step(step), 'status': status}
+        if number in flagged:
+            entry['flag'] = flagged[number]
+        log.append(entry)
+    return log
+
+
 def load_axe():
     source = (Path(__file__).resolve().parent / 'vendor' / 'axe.min.js').read_bytes()
     if hashlib.sha256(source).hexdigest() != AXE_SHA256:
@@ -285,11 +564,34 @@ def compare(current, previous):
     return changes
 
 
+def describe_denied(step):
+    signals = []
+    if 'status' in step:
+        codes = step['status'] if isinstance(step['status'], list) else [step['status']]
+        signals.append('status ' + ' or '.join(map(str, codes)))
+    if 'redirect_to' in step:
+        signals.append(f'a redirect to {step["redirect_to"]}')
+    if 'selector' in step:
+        signals.append(f'{step["selector"]} showing “{step["value"]}”')
+    text = f'Confirm {step.get("method", "GET")} {step.get("path", "")} is denied: ' + ', '.join(signals)
+    return text + (f'; “{step["absent_text"]}” must not appear' if step.get('absent_text') else '')
+
+
 def describe_step(step):
     action = step.get('action')
     selector = step.get('selector', '')
     value = step.get('value', '')
     target = f'{step.get("method", "")} {step.get("path", "")}'
+    if action == 'denied':
+        return describe_denied(step)
+    if action == 'together':
+        clicks = ', then '.join(f'{s.get("actor")} clicks {s.get("selector")}' for s in step.get('steps', []))
+        return f'Release together ({clicks}). Best-effort ordering, not a guaranteed race'
+    if action == 'clock_install':
+        return f'Install a controllable browser clock at {step.get("time", "the current time")} ({BROWSER_CLOCK_ONLY})'
+    if action == 'clock_advance':
+        by = step.get('by')
+        return f'Move the browser clock forward {f"{by} ms" if isinstance(by, int) else by} ({BROWSER_CLOCK_ONLY}; the server clock is not moved)'
     return {'offline': 'Fault: take the browser offline', 'online': 'Fault cleared: bring the browser back online',
             'clear_faults': 'Fault cleared: remove all request faults',
             'fail_request': f'Fault: fail {target} before it reaches the server',
@@ -310,19 +612,219 @@ def save_report(out, report):
     for flow in report['flows']:
         evidence = ''.join(f'<a href="{esc(p)}">{esc("Recording" if p.endswith(".webm") else Path(p).name)}</a> ' for p in flow.get('artifacts', {}))
         screenshots = [p for p in flow.get('artifacts', {}) if p.endswith('.png')]
-        preview = next((p for p in screenshots if p.endswith('failure.png')), max(screenshots, key=lambda p: int(re.search(r'step-(\d+)', p).group(1)) if re.search(r'step-(\d+)', p) else 0) if screenshots else None)
+        preview = next((p for p in screenshots if Path(p).name.startswith('failure')), max(screenshots, key=lambda p: int(re.search(r'step-(\d+)', p).group(1)) if re.search(r'step-(\d+)', p) else 0) if screenshots else None)
         visual = f'<details><summary>View captured screen</summary><img style="max-width:100%" alt="Captured flow result" src="{esc(preview)}"></details>' if preview else ''
-        steps = ''.join(f'<li>{esc(describe_step(s))}</li>' for s in flow.get('steps', []))
+        if flow.get('step_log'):
+            label = (lambda e: f'[{e["actor"]}] ') if flow.get('actors') else (lambda e: '')
+            steps = ''.join(f'<li>{esc(label(e) + e["description"])} · {esc(e["status"])}'
+                            + (f' · <strong>{esc(e["flag"])}</strong>' if e.get('flag') else '') + '</li>' for e in flow['step_log'])
+        else:
+            steps = ''.join(f'<li>{esc(describe_step(s))}</li>' for s in flow.get('steps', []))
+        actors = f'<p>Actors, each in its own browser context (separate cookies and storage): {esc(", ".join(flow["actors"]))}. Evidence files are named after the actor.</p>' if flow.get('actors') else ''
+        together = ''.join(f'<li>Step {r["step"]}: released in order {esc(" → ".join(r["order"]))} within {r["spread_ms"]} ms</li>' for r in flow.get('together', []))
+        together = f'<p>Together steps. {esc(RACE_NOTE)}</p><ul>{together}</ul>' if together else ''
+        clock = flow.get('clock')
+        clock = (f'<p>Clock. {esc(CLOCK_NOTE)}' + (f' Server time, as declared by the journey and not verified: {esc(clock["server_time_declared"])}' if clock.get('server_time_declared') else '') + '</p>') if clock else ''
         faults = ''.join(f'<li>{esc(describe_step(f))} (steps {f["from_step"]}–{esc(f["until_step"] or "end")}; triggered {f["hits"]}×)</li>' for f in flow.get('faults', []))
         faults = f'<p>Injected faults, each recorded in events.json. Errors they caused are marked expected there; all other errors still fail the flow.</p><ul>{faults}</ul>' if faults else ''
         axe = ''.join(f'<li>Step {a["step"]}: {a["violations"]} violation(s), {a["failing"]} at or above {esc(a["impact_threshold"])} (axe-core {esc(a["axe_version"])}; <a href="{esc(a["artifact"])}">details</a>)</li>' for a in flow.get('accessibility', []))
         axe = f'<p>Accessibility checks. {esc(AXE_NOTE)}</p><ul>{axe}</ul>' if axe else ''
         warnings = ''.join(f'<li>{esc(w)}</li>' for w in flow.get('warnings', []))
         warnings = f'<p><strong>Warnings</strong></p><ul>{warnings}</ul>' if warnings else ''
-        cards.append(f'<article><h2>{esc(flow["id"])} · {esc(flow["title"])} — {esc(flow["status"])}</h2><p>{esc(flow.get("error", "All configured assertions passed."))}</p>{warnings}<ol>{steps}</ol>{faults}{axe}<p>{evidence}</p>{visual}</article>')
+        cards.append(f'<article><h2>{esc(flow["id"])} · {esc(flow["title"])} — {esc(flow["status"])}</h2><p>{esc(flow.get("error", "All configured assertions passed."))}</p>{warnings}{actors}{clock}<ol>{steps}</ol>{together}{faults}{axe}<p>{evidence}</p>{visual}</article>')
     changes = ''.join(f'<li>{esc(c["id"])}: {esc(c["before"])} → {esc(c["after"])}</li>' for c in report.get('changes', []))
     (out / 'report.html').write_text('''<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Clickthrough evidence</title><style>body{font:16px system-ui;max-width:960px;margin:40px auto;padding:0 20px;color:#172535;background:#f4f6fa}article{background:white;border:1px solid #ccd5e0;border-radius:12px;padding:20px;margin:20px 0}h1{font-size:36px}a{color:#145cc2}li{margin:8px 0}code{overflow-wrap:anywhere}</style>'''
         + f'<h1>Clickthrough · {esc(report["status"])}</h1><p>Configured browser checks only. This is not a whole-product readiness verdict.</p><p>Mode: {esc(report["mode"])}</p><p>{esc(report.get("error", ""))}</p><p>Private evidence: traces and recordings may contain sensitive data. Review before sharing.</p><p>{len(report["flows"])} journeys checked · {sum(f["status"] == "pass" for f in report["flows"])} passed</p><h2>Changes since previous run</h2><ul>{changes or "<li>No previous run supplied.</li>"}</ul>' + ''.join(cards) + '</html>')
+
+
+def open_actor(browser, flow, folder, name, faults, clocks, origin):
+    """A fresh browser context for one actor: own cookies, storage, clock, trace and video. The same origin rule
+    applies to every actor's context."""
+    options = {'viewport': flow.get('viewport', {'width': 1280, 'height': 800}), 'record_video_dir': str(folder),
+               'service_workers': 'block'}
+    if 'timezone' in flow:
+        options['timezone_id'] = flow['timezone']
+    context = browser.new_context(**options)
+    context.set_default_timeout(4000)
+    tag = {'actor': name} if 'actors' in flow else {}
+    holder = {}
+
+    def route_request(route):
+        # Browser routing is defense in depth, not host network isolation.
+        request = route.request
+        if not request.url.startswith(origin + '/'):
+            return route.abort()
+        clocks.request(name, faults.step)
+        fault = faults.match(request.method, urlparse(request.url).path)
+        if not fault:
+            return route.continue_()
+        try:
+            if fault['action'] == 'delay_request':
+                faults.hit(fault, request.url)
+                holder['page'].wait_for_timeout(fault['ms'])
+                return route.continue_()
+            if fault['action'] == 'drop_response':
+                # The request really reaches the server; the browser never sees the answer.
+                status = route.fetch().status
+                faults.hit(fault, request.url, request, upstream_status=status)
+            else:
+                faults.hit(fault, request.url, request)
+            route.abort('failed')
+        except Exception as exc:
+            faults.record({'kind': 'network', 'url': request.url, 'message': f'fault injection failed: {exc}'})
+            route.abort('failed')
+    context.route('**/*', route_request)
+    context.tracing.start(screenshots=True, snapshots=True, sources=False)
+    page = holder['page'] = context.new_page()
+    page.on('pageerror', lambda err: faults.record({'kind': 'pageerror', 'message': str(err), **tag}))
+    page.on('console', lambda msg: faults.record({'kind': 'console', 'message': msg.text, 'url': msg.location.get('url', ''), **tag}) if msg.type == 'error' else None)
+    page.on('requestfailed', lambda req: faults.record({'kind': 'network', 'url': req.url, 'message': req.failure, **tag}, req))
+    page.on('response', lambda res: faults.record({'kind': 'http', 'url': res.url, 'status': res.status, **tag}) if res.status >= 400 else None)
+    return context, page
+
+
+def run_step(step, index, flow, actors, origin, expect, faults, clocks, folder, axe_source, result, expected):
+    action = step['action']
+    if action == 'together':
+        prepared = []
+        for sub in step['steps']:
+            locator = actors[sub['actor']][1].locator(sub['selector'])
+            locator.click(trial=True)   # every control must be actionable before anything is released
+            handle = locator.element_handle()
+            if handle is None:
+                raise AssertionError(f'together: not checked: {sub["selector"]} for {sub["actor"]} could not be prepared')
+            prepared.append((sub['actor'], sub['selector'], lambda h=handle: h.evaluate('el => el.click()')))
+        record = dict(release_together(prepared), step=index)
+        result.setdefault('together', []).append(record)
+        faults.events.append({'kind': 'together', 'step': index, 'order': record['order'], 'released': record['released']})
+        if 'expect_status' in step:
+            # At least one prepared action must be allowed to win, so at most n - 1 refusals are expected.
+            expected.append((index, step['expect_status'], len(prepared) - 1, True, f'together step {index}'))
+        return
+    actor = step_actors(flow, step)[0]
+    context, page = actors[actor]
+    locator = page.locator(step['selector']) if 'selector' in step and action != 'denied' else None
+    if action == 'goto': page.goto(origin + step['path'])
+    elif action == 'reload': page.reload()
+    elif action == 'fill': locator.fill(step['value'])
+    elif action == 'click': locator.click()
+    elif action == 'text': expect(locator).to_have_text(step['value'])
+    elif action == 'count': expect(locator).to_have_count(step['value'])
+    elif action == 'usable':
+        expect(locator).to_be_visible()
+        locator.click(trial=True)  # Checks occlusion and actionability without activation.
+    elif action == 'offline':
+        faults.declare(step)
+        context.set_offline(True)
+    elif action == 'online':
+        context.set_offline(False)
+        faults.lift(action)
+    elif action in REQUEST_FAULTS:
+        faults.declare(step)
+    elif action == 'clear_faults':
+        faults.lift(action)
+    elif action == 'accessibility':
+        run_axe(page, axe_source, folder, index, step.get('impact', 'serious'), result['accessibility'])
+    elif action == 'clock_install':
+        clock = getattr(context, 'clock', None)
+        if clock is None:
+            raise AssertionError('clock_install: not checked: this Playwright has no clock API (added in 1.45)')
+        if 'time' in step:
+            clock.install(time=parse_time(step['time']))
+        else:
+            clock.install()
+        clocks.install(actor, index, step.get('time'))
+    elif action == 'clock_advance':
+        ms = parse_duration(step['by'])
+        clocks.advance(actor, index, ms)   # first, so requests fired by due timers during the jump are counted
+        context.clock.fast_forward(ms)
+    elif action == 'denied':
+        method = step.get('method', 'GET')
+        if method == 'GET':
+            response = page.goto(origin + step['path'])
+            status = response.status if response else None
+            if status and status >= 400:
+                expected.append((index, status, 1, False, f'denied step {index}'))
+            judge_denial(step, status, urlparse(page.url).path, page.content() if response else '')
+            if 'selector' in step:
+                expect(page.locator(step['selector'])).to_have_text(step['value'])
+        else:
+            # Sent with this actor's cookies; not routed, so it is built only from the configured origin and
+            # never follows a redirect.
+            clocks.request(actor, index)
+            response = context.request.fetch(origin + step['path'], method=method, data=step.get('body'),
+                                             max_redirects=0, fail_on_status_code=False)
+            faults.events.append({'kind': 'denial_request', 'step': index, 'actor': actor, 'method': method,
+                                  'url': origin + step['path'], 'status': response.status})
+            judge_denial(step, response.status, urlparse(response.url).path, response.text())
+    if action in ASSERTIONS:
+        clocks.assertion(actor, index)
+
+
+def run_flow(browser, expect, flow, origin, out, report, axe_source):
+    folder = out / flow['id']
+    folder.mkdir()
+    multi = 'actors' in flow
+    result = {'id': flow['id'], 'title': flow.get('title', flow['id']), 'status': 'pass', 'steps': flow['steps']}
+    if multi:
+        result['actors'] = flow_actors(flow)
+    report['flows'].append(result)
+    faults = Faults()
+    clocks = Clocks(flow.get('server_time'))
+    result['accessibility'] = []
+    actors, expected = {}, []
+    try:
+        for name in flow_actors(flow):
+            actors[name] = open_actor(browser, flow, folder, name, faults, clocks, origin)
+    except Exception:
+        for context, _ in actors.values():
+            context.close()
+        raise
+    index = done = 0
+    failed_at = None
+    try:
+        for index, step in enumerate(flow['steps'], 1):
+            faults.step = index
+            run_step(step, index, flow, actors, origin, expect, faults, clocks, folder, axe_source, result, expected)
+            for name in step_actors(flow, step):
+                actors[name][1].screenshot(path=str(folder / (f'step-{index}-{name}.png' if multi else f'step-{index}.png')), full_page=True)
+            done = index
+        for step_number, status, limit, later, label in expected:
+            expect_status_events(faults.events, step_number, status, limit, later, label)
+        unexpected, unused = faults.resolve()
+        if unexpected:
+            raise AssertionError(f'Browser errors were observed ({len(unexpected)} not caused by an injected fault); inspect events.json')
+        if unused:
+            raise AssertionError('An injected fault never triggered, so its scenario was not exercised: ' + describe_step(unused[0]) + f' (declared at step {unused[0]["start"]})')
+    except Exception as exc:
+        result['status'] = 'fail'
+        failed_at = index if index > done else None
+        who = f' [{", ".join(step_actors(flow, flow["steps"][index - 1]))}]' if multi and failed_at else ''
+        result['error'] = f'Step {index}{who}: {exc}'
+        for name, (_, page) in actors.items():
+            try:
+                page.screenshot(path=str(folder / (f'failure-{name}.png' if multi else 'failure.png')), full_page=True)
+            except Exception:
+                pass   # the failure is already recorded; a missing screenshot is visible in the artifact list
+    finally:
+        for name, (context, page) in actors.items():
+            context.tracing.stop(path=str(folder / (f'trace-{name}.zip' if multi else 'trace.zip')))
+            video = page.video
+            context.close()
+            if multi and video:
+                Path(video.path()).rename(folder / f'video-{name}.webm')
+        faults.resolve()
+        result['faults'] = faults.summary()
+        warnings = faults.warnings() + clocks.warnings()
+        if warnings:
+            result['warnings'] = warnings
+        if any(s['action'] in ('clock_install', 'clock_advance') for s in flow['steps']):
+            result['clock'] = clocks.summary()
+        result['step_log'] = step_log(flow, done, failed_at, clocks.flags)
+        (folder / 'events.json').write_text(json.dumps(faults.events, indent=2))
+        (folder / 'steps.json').write_text(json.dumps(result['step_log'], indent=2))
+        result['artifacts'] = {str(p.relative_to(out)): hashlib.sha256(p.read_bytes()).hexdigest() for p in folder.iterdir() if p.is_file()}
+        save_report(out, report)
 
 
 def run_browser(config, root, out, report):
@@ -356,93 +858,7 @@ def run_browser(config, root, out, report):
         with sync_playwright() as pw:
             browser = pw.chromium.launch()
             for flow in config['flows']:
-                folder = out / flow['id']
-                folder.mkdir()
-                result = {'id': flow['id'], 'title': flow.get('title', flow['id']), 'status': 'pass', 'steps': flow['steps']}
-                report['flows'].append(result)
-                faults = Faults()
-                result['accessibility'] = []
-                context = browser.new_context(viewport=flow.get('viewport', {'width': 1280, 'height': 800}), record_video_dir=str(folder), service_workers='block')
-                context.set_default_timeout(4000)
-                origin = config['base_url']
-
-                def route_request(route):
-                    # Browser routing is defense in depth, not host network isolation.
-                    request = route.request
-                    if not request.url.startswith(origin + '/'):
-                        return route.abort()
-                    fault = faults.match(request.method, urlparse(request.url).path)
-                    if not fault:
-                        return route.continue_()
-                    try:
-                        if fault['action'] == 'delay_request':
-                            faults.hit(fault, request.url)
-                            page.wait_for_timeout(fault['ms'])
-                            return route.continue_()
-                        if fault['action'] == 'drop_response':
-                            # The request really reaches the server; the browser never sees the answer.
-                            status = route.fetch().status
-                            faults.hit(fault, request.url, request, upstream_status=status)
-                        else:
-                            faults.hit(fault, request.url, request)
-                        route.abort('failed')
-                    except Exception as exc:
-                        faults.record({'kind': 'network', 'url': request.url, 'message': f'fault injection failed: {exc}'})
-                        route.abort('failed')
-                context.route('**/*', route_request)
-                context.tracing.start(screenshots=True, snapshots=True, sources=False)
-                page = context.new_page()
-                page.on('pageerror', lambda err: faults.record({'kind': 'pageerror', 'message': str(err)}))
-                page.on('console', lambda msg: faults.record({'kind': 'console', 'message': msg.text, 'url': msg.location.get('url', '')}) if msg.type == 'error' else None)
-                page.on('requestfailed', lambda req: faults.record({'kind': 'network', 'url': req.url, 'message': req.failure}, req))
-                page.on('response', lambda res: faults.record({'kind': 'http', 'url': res.url, 'status': res.status}) if res.status >= 400 else None)
-                index = 0
-                try:
-                    for index, step in enumerate(flow['steps'], 1):
-                        action = step['action']
-                        faults.step = index
-                        locator = page.locator(step['selector']) if 'selector' in step else None
-                        if action == 'goto': page.goto(origin + step['path'])
-                        elif action == 'reload': page.reload()
-                        elif action == 'fill': locator.fill(step['value'])
-                        elif action == 'click': locator.click()
-                        elif action == 'text': expect(locator).to_have_text(step['value'])
-                        elif action == 'count': expect(locator).to_have_count(step['value'])
-                        elif action == 'usable':
-                            expect(locator).to_be_visible()
-                            locator.click(trial=True)  # Checks occlusion and actionability without activation.
-                        elif action == 'offline':
-                            faults.declare(step)
-                            context.set_offline(True)
-                        elif action == 'online':
-                            context.set_offline(False)
-                            faults.lift(action)
-                        elif action in REQUEST_FAULTS:
-                            faults.declare(step)
-                        elif action == 'clear_faults':
-                            faults.lift(action)
-                        elif action == 'accessibility':
-                            run_axe(page, axe_source, folder, index, step.get('impact', 'serious'), result['accessibility'])
-                        page.screenshot(path=str(folder / f'step-{index}.png'), full_page=True)
-                    unexpected, unused = faults.resolve()
-                    if unexpected:
-                        raise AssertionError(f'Browser errors were observed ({len(unexpected)} not caused by an injected fault); inspect events.json')
-                    if unused:
-                        raise AssertionError('An injected fault never triggered, so its scenario was not exercised: ' + describe_step(unused[0]) + f' (declared at step {unused[0]["start"]})')
-                except Exception as exc:
-                    result['status'] = 'fail'
-                    result['error'] = f'Step {index}: {exc}'
-                    page.screenshot(path=str(folder / 'failure.png'), full_page=True)
-                finally:
-                    context.tracing.stop(path=str(folder / 'trace.zip'))
-                    context.close()
-                    faults.resolve()
-                    result['faults'] = faults.summary()
-                    if faults.warnings():
-                        result['warnings'] = faults.warnings()
-                    (folder / 'events.json').write_text(json.dumps(faults.events, indent=2))
-                    result['artifacts'] = {str(p.relative_to(out)): hashlib.sha256(p.read_bytes()).hexdigest() for p in folder.iterdir() if p.is_file()}
-                    save_report(out, report)
+                run_flow(browser, expect, flow, config['base_url'], out, report, axe_source)
             browser.close()
     finally:
         stop(process)
@@ -471,6 +887,10 @@ def verify(out):
         for suffix in ('.png', '.zip', '.webm', '.json'):
             if not any(p.endswith(suffix) for p in artifacts):
                 raise ValueError('missing required browser evidence: ' + suffix)
+        for actor in flow.get('actors', []):
+            for name in (f'trace-{actor}.zip', f'video-{actor}.webm'):
+                if not any(Path(p).name == name for p in artifacts):
+                    raise ValueError(f'missing required browser evidence for actor {actor}: {name}')
         for name, digest in artifacts.items():
             file = (out / name).resolve()
             if not file.is_relative_to(out.resolve()) or not file.is_file() or hashlib.sha256(file.read_bytes()).hexdigest() != digest:

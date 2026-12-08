@@ -1,0 +1,198 @@
+# Multi-user, permission, concurrency and time checks
+
+These steps extend the configured browser checks in `docs/quickstart.md`. They let
+one journey act as several people, check that one person really cannot see or
+change another person's data, release two people's actions close together, and
+move the browser's clock. Like every quick check, a pass covers only the
+configured journey. It is not a whole-product READY verdict.
+
+## Actors
+
+Declare the people in a flow with `actors`, then say on each step who does it:
+
+```json
+{"id": "F001", "title": "Bob cannot open Alice's note", "actors": ["alice", "bob"], "steps": [
+  {"actor": "alice", "action": "goto", "path": "/login?as=alice"},
+  {"actor": "alice", "action": "goto", "path": "/notes/1"},
+  {"actor": "alice", "action": "text", "selector": "#body", "value": "Acme salary review: confidential"},
+  {"actor": "bob", "action": "goto", "path": "/login?as=bob"},
+  {"actor": "bob", "action": "denied", "path": "/notes/1", "status": [403, 404], "absent_text": "salary review"}
+]}
+```
+
+- `actors` is a list of 1 to 5 unique lowercase names (`[a-z][a-z0-9_-]{0,19}`).
+- Each actor gets its own browser context: separate cookies, local storage,
+  session storage, cache and clock. All actors use the same configured
+  `base_url`, and the rule that requests may only go to that origin is installed
+  on every actor's context.
+- A step without `actor` is done by the first declared actor. A flow without
+  `actors` has one implicit actor, `user`, and runs exactly as before, with the
+  same evidence file names.
+- `actor` is allowed on `goto`, `fill`, `click`, `reload`, `text`, `count`,
+  `usable`, `accessibility`, `denied`, `clock_install` and `clock_advance`.
+- The network fault steps (`offline`, `online`, `fail_request`, `drop_response`,
+  `delay_request`, `clear_faults`) are only supported in flows with one actor.
+- Each actor still has to sign in through your app's own flow. Clickthrough does
+  not create accounts or hold credentials; use test accounts from your seed data.
+
+**Evidence is labelled with the actor.** In a flow with `actors`:
+screenshots are `step-N-ACTOR.png` (a `together` step saves one per actor),
+failure screenshots are `failure-ACTOR.png` for every actor, traces are
+`trace-ACTOR.zip`, videos are `video-ACTOR.webm`, and every browser error in
+`events.json` carries `actor`. Each flow also writes `steps.json`, the step log:
+one entry per configured step with `actor`, `description`, `status` (`done`,
+`failed`, `not run`) and any `flag`. The same log is in `summary.json` as
+`step_log` and in `report.html`, where each step starts with `[actor]`.
+A failure message names the actor: `Step 5 [bob]: denied: ...`.
+`verify` requires a trace and a video for every declared actor.
+
+## `denied`: a real denial, not a missing element
+
+`count` of 0 only shows that an element is missing; a broken page, a slow load or
+a renamed selector looks the same. `denied` opens the URL as the actor and
+requires a positive sign of refusal:
+
+| Field | Meaning |
+|---|---|
+| `path` | Local path on the configured app (required) |
+| `method` | `GET` (default, opened in the actor's page) or `POST`, `PUT`, `PATCH`, `DELETE` (sent with the actor's cookies) |
+| `status` | Expected status or list of up to 5. `GET`: 400-599. Other methods: 300-599 |
+| `redirect_to` | `GET` only, instead of `status`: the path the page must end on, such as `/login` (path only, no query) |
+| `selector`, `value` | `GET` only: the denial message the page must show, such as `h1` = `Not found` |
+| `absent_text` | Text (4+ characters) from the protected item that must not appear anywhere in the response, including hidden HTML |
+| `body` | JSON object to send with a non-GET request |
+
+At least one of `status`, `redirect_to` or `selector` + `value` is required.
+Use `absent_text` whenever the item has distinctive content: a 404 page that still
+embeds the data fails. A `GET` with no response fails as **not checked**.
+The expected status of the denied page, and the browser's own "Failed to load
+resource" console message for it, are marked `expected_by` in `events.json`;
+other errors still fail the flow.
+
+Non-GET requests are sent with Playwright's `browser_context.request`, which
+shares the actor's cookie jar. They are built only from `base_url` + `path`, do
+not follow redirects (`max_redirects=0`), and are logged in `events.json` as
+`denial_request`. Your app's CSRF protection can also refuse such a request: a
+403 from a missing CSRF token is not proof of an ownership check. Where that
+matters, test the change through the UI instead (open the other person's edit
+page with `denied`, or try the edit and then have the owner `reload` and check
+the content is unchanged).
+
+**Change becomes visible after reload.** No special step is needed: let actor A
+change something, then have actor B `reload` and assert with `text` or `count`.
+
+## `together`: conflicting edits
+
+```json
+{"actor": "alice", "action": "fill", "selector": "#text", "value": "Launch plan by alice"},
+{"actor": "carol", "action": "fill", "selector": "#text", "value": "Launch plan by carol"},
+{"action": "together", "expect_status": 409, "steps": [
+  {"actor": "alice", "action": "click", "selector": "#save"},
+  {"actor": "carol", "action": "click", "selector": "#save"}]},
+{"actor": "alice", "action": "count", "selector": "#status.done", "value": 1},
+{"actor": "carol", "action": "count", "selector": "#status.done", "value": 1},
+{"actor": "alice", "action": "reload"},
+{"actor": "alice", "action": "count", "selector": "#revisions li", "value": 2}
+```
+
+`together` takes 2 to 5 `click` steps, one per actor. Each control is first
+checked as actionable (a trial click), then the clicks are released back to back,
+in the listed order, as DOM `click()` calls on the prepared elements. The report
+and `summary.json` (`together`) record the order and how many milliseconds after
+the first each release happened.
+
+**This is best-effort ordering, not a guaranteed race.** The releases leave one
+driver connection one after another; the server may receive and handle them in
+either order or one at a time, so a pass shows what happened in this run only.
+Repeat the flow (`ct-repeat.py`) before trusting a timing-sensitive result. The
+release is a synthetic DOM click (`isTrusted` is false), so a page that ignores
+untrusted events will not react.
+
+The flow, not the step, decides the outcome. Assert what your product promises:
+first save wins (as above: exactly one new revision, each actor sees a result),
+last save wins (the second actor's text is what everyone sees after reload), or
+a conflict message. Prefer assertions that hold whichever save arrived first. If
+the refused save answers with an HTTP error, set `expect_status` (default none;
+for example 409): at most n - 1 such responses, and their console messages, are
+marked expected, because at least one save must be allowed to win.
+
+## Time: `clock_install` and `clock_advance`
+
+| Action | Fields | What it does |
+|---|---|---|
+| `clock_install` | optional `time` (ISO 8601 with an offset, such as `2026-03-01T09:00:00Z`) | Installs Playwright's fake clock for the actor's browser context, starting at `time` or now. The clock then runs. |
+| `clock_advance` | `by`: milliseconds, or `500ms`, `45s`, `30m`, `2h`, `3d` (at most `400d`) | Jumps the actor's clock forward. Timers that fall due fire at most once. |
+
+Optional flow fields: `timezone` (an IANA name such as `UTC` or `Europe/Berlin`)
+sets the browser's time zone for every actor, so date boundaries do not depend on
+the host; `server_time` is described below.
+
+Rules, checked before any browser starts: `clock_install` at most once per actor,
+before that actor opens a page (`goto` or a `GET` `denied`); `clock_advance` needs
+an earlier `clock_install` for the same actor. Each actor's clock is separate.
+
+Use them for session-expiry prompts, countdowns, "expires in N days" text and date
+boundaries computed in the page:
+
+```json
+{"actor": "alice", "action": "clock_install", "time": "2026-03-02T09:00:00Z"},
+{"actor": "alice", "action": "goto", "path": "/login?as=alice"},
+{"actor": "alice", "action": "clock_advance", "by": "810s"},
+{"actor": "alice", "action": "text", "selector": "#session", "value": "Your session expires in 2 minutes or less. Save your work."}
+```
+
+**This moves the BROWSER clock only.** `Date`, timers and `performance` in the
+page change. The server's clock does not: a server-side session still expires on
+real time, server-rendered dates use real time, and a token the server checks is
+still valid. So when an actor's clock has been advanced, then that actor's browser
+contacts the app (a navigation, a reload, a fetch fired by a click or a timer, a
+`denied` request), the next assertions by that actor are flagged
+**browser clock only** in the step log, the flow's `warnings` and the report. The
+flag does not fail the flow, and it does not make the assertion mean more than it
+does: the outcome you saw may come from the page's own clock, not from the server
+enforcing the time.
+
+If your journey moved server time another way, such as a reset or seed command
+run before the check that backdates the session, declare it:
+
+```json
+"server_time": "reset command backdates alice's session start by 16 minutes"
+```
+
+The flag is then replaced by the declaration in the report and in `clock`
+(`server_time_declared`). Clickthrough records the declaration and does not run
+or verify it; it does not control server clocks.
+
+Playwright facts this relies on (Playwright 1.58, Python): the clock API was added
+in 1.45; `browser_context.clock` installs the clock for the whole context, so all
+of that actor's pages share it; `install(time=...)` must come before other clock
+calls and, for best results, before navigating; `fast_forward(ticks)` takes
+milliseconds or a string and fires due timers at most once; numeric `time` values
+are Unix seconds, so Clickthrough always passes a timezone-aware `datetime`.
+Sources: <https://playwright.dev/python/docs/clock>,
+<https://playwright.dev/python/docs/api/class-clock>,
+<https://playwright.dev/python/docs/api/class-browsercontext>.
+
+## Example
+
+`examples/multi-user/` is a stdlib-only synthetic app with three seeded defects
+(another team's note can be opened and changed by URL, two simultaneous saves
+both succeed, no warning before the session expires) and a control flow:
+
+```bash
+.venv/bin/python examples/multi-user/verify_demo.py
+```
+
+Expected: F001, F003 and F004 fail in the broken variant, F002 passes; all four
+pass in the corrected variant, and F004's last assertion is flagged browser clock
+only because it follows a request made after the browser clock moved. Sign-in in
+the demo is a bare `/login?as=NAME` link, not a real authentication
+implementation.
+
+## Limits
+
+- One browser, one server process, one origin. Actors are isolated browser
+  contexts, not separate devices, networks or IP addresses.
+- `together` does not prove the absence of race conditions; it shows one ordering.
+- Clock steps never touch the server. Server time control is out of scope.
+- Fault steps are single-actor only.

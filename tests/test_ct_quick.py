@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from urllib.parse import urlparse
 
 ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location('quick', ROOT / 'scripts/ct_quick.py')
@@ -345,6 +346,530 @@ class GuardTests(unittest.TestCase):
             self.assertEqual(run(*command).returncode, 1)
             (root / 'checks.py').unlink()
             self.assertEqual(run(*command).returncode, 1)
+
+
+
+# ---- Multi-user, permission, concurrency and time scenarios (fakes; Playwright is not needed) ----
+
+def multi_flow(steps, actors=('alice', 'bob'), **extra):
+    return dict({'id': 'M001', 'title': 'multi', 'actors': list(actors), 'steps': steps}, **extra)
+
+
+def read_flow(flow):
+    with tempfile.TemporaryDirectory() as tmp:
+        file = Path(tmp) / 'config.json'
+        file.write_text(json.dumps({'version': 1, 'base_url': 'http://127.0.0.1:4319', 'start': ['python3', 'app.py'], 'flows': [flow]}))
+        return quick.read_config(file)
+
+
+ALICE_TEXT = {'actor': 'alice', 'action': 'text', 'selector': '#body', 'value': 'x'}
+
+
+class MultiUserConfigTests(unittest.TestCase):
+    def test_example_journeys_are_valid_and_existing_journeys_are_unchanged(self):
+        for variant in ('broken', 'fixed'):
+            flows = quick.read_config(ROOT / f'examples/multi-user/{variant}.json')['flows']
+            self.assertEqual([f['id'] for f in flows], ['F001', 'F002', 'F003', 'F004'])
+        flow = quick.read_config(ROOT / 'examples/quickstart/broken.json')['flows'][0]
+        self.assertEqual(quick.flow_actors(flow), [quick.DEFAULT_ACTOR])
+        self.assertEqual(quick.step_actors(flow, flow['steps'][0]), [quick.DEFAULT_ACTOR])
+
+    def test_valid_multi_user_and_clock_steps_are_accepted(self):
+        data = read_flow(multi_flow([
+            {'actor': 'bob', 'action': 'clock_install', 'time': '2026-03-01T09:00:00+01:00'},
+            {'actor': 'alice', 'action': 'goto', 'path': '/login?as=alice'},
+            {'action': 'goto', 'path': '/notes/1'},                                  # default actor: alice
+            {'actor': 'bob', 'action': 'denied', 'path': '/notes/1', 'status': [403, 404], 'absent_text': 'secret'},
+            {'actor': 'bob', 'action': 'denied', 'path': '/notes/1', 'redirect_to': '/login'},
+            {'actor': 'bob', 'action': 'denied', 'path': '/notes/1', 'selector': 'h1', 'value': 'Not allowed'},
+            {'actor': 'bob', 'action': 'denied', 'method': 'PUT', 'path': '/api/notes/1', 'body': {'text': 'x'}, 'status': 403},
+            {'actor': 'bob', 'action': 'clock_advance', 'by': '3d'},
+            {'action': 'together', 'expect_status': 409, 'steps': [{'actor': 'alice', 'action': 'click', 'selector': '#save'},
+                                                                   {'actor': 'bob', 'action': 'click', 'selector': '#save'}]},
+            {'actor': 'alice', 'action': 'accessibility'}, ALICE_TEXT],
+            timezone='Europe/Berlin', server_time='reset command moved the session start back by one hour'))
+        self.assertEqual(len(data['flows'][0]['steps']), 11)
+        self.assertEqual(quick.step_actors(data['flows'][0], data['flows'][0]['steps'][2]), ['alice'])
+        self.assertEqual(quick.step_actors(data['flows'][0], data['flows'][0]['steps'][8]), ['alice', 'bob'])
+        read_steps([{'action': 'clock_install'}, {'action': 'goto', 'path': '/'}, {'action': 'clock_advance', 'by': 1500},
+                    {'action': 'denied', 'path': '/admin', 'status': 403}])   # single-actor flows can use both
+
+    def test_malformed_multi_user_config_is_rejected_with_a_clear_message(self):
+        together = lambda *subs, **kw: dict({'action': 'together', 'steps': list(subs)}, **kw)
+        click = lambda actor: {'actor': actor, 'action': 'click', 'selector': '#save'}
+        cases = {
+            'actors must be': multi_flow([ALICE_TEXT], actors=['Alice']),
+            'actors must be ': multi_flow([ALICE_TEXT], actors=['a', 'a']),
+            'actors must be  ': multi_flow([ALICE_TEXT], actors=['a', 'b', 'c', 'd', 'e', 'f']),
+            'unknown actor': multi_flow([{'actor': 'mallory', 'action': 'goto', 'path': '/'}, ALICE_TEXT]),
+            'needs a flow-level actors list': {'id': 'M', 'steps': [{'actor': 'alice', 'action': 'goto', 'path': '/'}, {'action': 'count', 'selector': 'li', 'value': 1}]},
+            'only supported in single-actor flows': multi_flow([{'action': 'offline'}, {'action': 'online'}, ALICE_TEXT]),
+            "unsupported fields ['actor']": multi_flow([{'action': 'fail_request', 'actor': 'bob', 'method': 'GET', 'path': '/x'}, ALICE_TEXT], actors=['bob']),
+            'at least two actors': multi_flow([together(click('alice'), click('bob')), ALICE_TEXT], actors=['alice']),
+            'each actor may appear once': multi_flow([together(click('alice'), click('alice')), ALICE_TEXT]),
+            'exactly': multi_flow([together(click('alice'), {'actor': 'bob', 'action': 'fill', 'selector': '#x'}), ALICE_TEXT]),
+            'does not take an actor': multi_flow([dict(together(click('alice'), click('bob')), actor='alice'), ALICE_TEXT]),
+            'expect_status must be': multi_flow([together(click('alice'), click('bob'), expect_status=200), ALICE_TEXT]),
+            'A missing element alone is not proof': multi_flow([{'actor': 'bob', 'action': 'denied', 'path': '/notes/1'}]),
+            'denied: path must be': multi_flow([{'actor': 'bob', 'action': 'denied', 'path': '//evil.test/x', 'status': 403}]),
+            'denied: status must be a 400-599': multi_flow([{'actor': 'bob', 'action': 'denied', 'path': '/n', 'status': 200}]),
+            'denied: status must be a 300-599': multi_flow([{'actor': 'bob', 'action': 'denied', 'method': 'DELETE', 'path': '/n', 'status': 204}]),
+            'replaces status': multi_flow([{'actor': 'bob', 'action': 'denied', 'path': '/n', 'status': 403, 'redirect_to': '/login'}]),
+            'differ from path': multi_flow([{'actor': 'bob', 'action': 'denied', 'path': '/login', 'redirect_to': '/login'}]),
+            'only apply to GET': multi_flow([{'actor': 'bob', 'action': 'denied', 'method': 'POST', 'path': '/n', 'status': 403, 'selector': 'h1', 'value': 'No'}]),
+            'body must be a JSON object': multi_flow([{'actor': 'bob', 'action': 'denied', 'path': '/n', 'status': 403, 'body': {'a': 1}}]),
+            'absent_text must be': multi_flow([{'actor': 'bob', 'action': 'denied', 'path': '/n', 'status': 403, 'absent_text': 'ab'}]),
+            "denied: unsupported fields ['url']": multi_flow([{'actor': 'bob', 'action': 'denied', 'path': '/n', 'status': 403, 'url': 'http://evil.test'}]),
+            'timezone must be': multi_flow([ALICE_TEXT], timezone='Mars/Olympus Mons'),
+        }
+        for message, flow in cases.items():
+            with self.subTest(message), self.assertRaises(ValueError) as caught:
+                read_flow(flow)
+            self.assertIn(message.strip(), str(caught.exception))
+
+    def test_malformed_clock_config_is_rejected_with_a_clear_message(self):
+        goto = {'action': 'goto', 'path': '/'}
+        cases = {
+            'offset': [{'action': 'clock_install', 'time': '2026-03-01T09:00:00'}],                 # no timezone offset
+            'offset ': [{'action': 'clock_install', 'time': 'tomorrow'}],
+            'before user opens a page': [goto, {'action': 'clock_install'}],
+            'at most once per actor': [{'action': 'clock_install'}, {'action': 'clock_install'}],
+            'needs an earlier clock_install': [goto, {'action': 'clock_advance', 'by': '1m'}],
+            'by must be': [{'action': 'clock_install'}, {'action': 'clock_advance', 'by': '1 week'}],
+            'by must be ': [{'action': 'clock_install'}, {'action': 'clock_advance', 'by': 0}],
+            'by must be  ': [{'action': 'clock_install'}, {'action': 'clock_advance', 'by': True}],
+            'by must be   ': [{'action': 'clock_install'}, {'action': 'clock_advance', 'by': '401d'}],
+            "clock_install: unsupported fields ['paused']": [{'action': 'clock_install', 'paused': True}],
+        }
+        for message, steps in cases.items():
+            with self.subTest(message), self.assertRaises(ValueError) as caught:
+                read_steps(steps + [{'action': 'count', 'selector': 'li', 'value': 1}])
+            self.assertIn(message.strip(), str(caught.exception))
+        # Each actor has its own clock: installing for bob after alice navigated is fine, after bob navigated is not.
+        read_flow(multi_flow([{'actor': 'alice', 'action': 'goto', 'path': '/'}, {'actor': 'bob', 'action': 'clock_install'}, ALICE_TEXT]))
+        with self.assertRaises(ValueError):
+            read_flow(multi_flow([{'actor': 'bob', 'action': 'denied', 'path': '/n', 'status': 403},
+                                  {'actor': 'bob', 'action': 'clock_install'}, ALICE_TEXT]))
+        for note in ('short', 'x' * 301):
+            with self.subTest(note=note), self.assertRaises(ValueError):
+                read_flow(multi_flow([{'actor': 'alice', 'action': 'clock_install'}, ALICE_TEXT], server_time=note))
+        with self.assertRaises(ValueError):   # a server_time declaration needs clock steps to belong to
+            read_flow(multi_flow([ALICE_TEXT], server_time='reset command moved the session start back'))
+
+    def test_durations_and_times(self):
+        self.assertEqual([quick.parse_duration(v) for v in (250, '500ms', '45s', '30m', '2h', '3d')],
+                         [250, 500, 45000, 1800000, 7200000, 259200000])
+        self.assertEqual(quick.parse_time('2026-03-01T09:00:00Z').utcoffset().total_seconds(), 0)
+        self.assertEqual(quick.parse_time('2026-03-01T09:00:00.500-05:00').hour, 9)
+        with self.assertRaises(ValueError):   # Python 3.9 and 3.10 accept only 3 or 6 fraction digits
+            quick.parse_time('2026-03-01T09:00:00.5-05:00')
+
+    def test_malformed_config_fails_before_any_browser_starts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            config = root / 'clickthrough.json'
+            config.write_text(json.dumps({'version': 1, 'base_url': 'http://127.0.0.1:4319', 'start': ['python3', 'app.py'],
+                                          'flows': [multi_flow([{'actor': 'mallory', 'action': 'goto', 'path': '/'}, ALICE_TEXT])]}))
+            original, cwd = quick.run_browser, Path.cwd()
+            quick.run_browser = lambda *a: self.fail('a browser run started for an invalid configuration')
+            try:
+                import os
+                os.chdir(root)
+                with self.assertRaises(ValueError) as caught:
+                    quick.main(['check', '--mode', 'local', '--config', str(config), '--output', str(root / 'out')])
+                self.assertIn('unknown actor', str(caught.exception))
+                self.assertFalse((root / 'out').exists())
+            finally:
+                os.chdir(cwd)
+                quick.run_browser = original
+
+
+class ClockBookkeepingTests(unittest.TestCase):
+    def test_assertion_after_advance_and_a_server_request_is_flagged_browser_clock_only(self):
+        clocks = quick.Clocks()
+        clocks.install('alice', 1, '2026-03-01T09:00:00Z')
+        clocks.request('alice', 2)                       # before any advance: real and browser time agree
+        self.assertIsNone(clocks.assertion('alice', 3))
+        clocks.advance('alice', 4, 60000)
+        self.assertIsNone(clocks.assertion('alice', 5))  # nothing reached the server since the clock moved
+        clocks.request('bob', 6)                         # another actor's request says nothing about alice's view
+        self.assertIsNone(clocks.assertion('alice', 7))
+        clocks.request('alice', 8)
+        flag = clocks.assertion('alice', 9)
+        self.assertEqual(flag['flag'], 'browser clock only')
+        self.assertIn('server clock was not moved', flag['message'])
+        self.assertIn('step 8', flag['message'])
+        self.assertEqual(clocks.warnings(), [flag['message']])
+        self.assertIsNone(clocks.assertion('bob', 10))   # bob never installed a clock
+        self.assertEqual(clocks.summary()['actors'][0]['advanced_ms'], 60000)
+        self.assertIn('BROWSER clock only', clocks.summary()['note'])
+
+    def test_declared_server_time_replaces_the_flag_and_is_recorded_unverified(self):
+        clocks = quick.Clocks('seed command set the session start 16 minutes in the past')
+        clocks.install('alice', 1)
+        clocks.advance('alice', 2, 16 * 60000)
+        clocks.request('alice', 3)
+        self.assertIsNone(clocks.assertion('alice', 4))
+        self.assertEqual(clocks.warnings(), [])
+        summary = clocks.summary()
+        self.assertEqual(summary['server_time_declared'], 'seed command set the session start 16 minutes in the past')
+        self.assertIn('did not verify', summary['server_time_note'])
+
+
+class ConcurrencyAndDenialTests(unittest.TestCase):
+    def test_together_releases_in_order_and_reports_best_effort_timing(self):
+        calls, ticks = [], iter([10.0, 10.001, 10.0025])
+        prepared = [('alice', '#save', lambda: calls.append('alice')), ('bob', '#save', lambda: calls.append('bob'))]
+        record = quick.release_together(prepared, now=lambda: next(ticks))
+        self.assertEqual(calls, ['alice', 'bob'])
+        self.assertEqual(record['order'], ['alice', 'bob'])
+        self.assertEqual([r['at_ms'] for r in record['released']], [1.0, 2.5])
+        self.assertEqual(record['spread_ms'], 2.5)
+        self.assertIn('not a guaranteed race', record['note'])
+
+    def test_denial_must_be_a_real_denial(self):
+        step = {'action': 'denied', 'path': '/notes/1', 'status': [403, 404], 'absent_text': 'salary review'}
+        quick.judge_denial(step, 404, '/notes/1', '<h1>Not found</h1>')
+        for status, content, message in ((200, '<p>salary review</p>', 'answered 200'),
+                                         (None, '', 'not checked'),
+                                         (404, '<p>Not found. salary review</p>', 'exposed')):
+            with self.subTest(message), self.assertRaises(AssertionError) as caught:
+                quick.judge_denial(step, status, '/notes/1', content)
+            self.assertIn(message, str(caught.exception))
+        redirect = {'action': 'denied', 'path': '/notes/1', 'redirect_to': '/login'}
+        quick.judge_denial(redirect, 200, '/login', 'Sign in')
+        for status, path in ((200, '/notes/1'), (500, '/login')):
+            with self.subTest(status=status, path=path), self.assertRaises(AssertionError):
+                quick.judge_denial(redirect, status, path, '')
+        write = {'action': 'denied', 'method': 'PUT', 'path': '/api/notes/1', 'status': 403}
+        with self.assertRaises(AssertionError):
+            quick.judge_denial(write, 200, '/api/notes/1', '{}')
+
+    def test_expected_status_marks_one_http_error_and_its_browser_message_only(self):
+        events = [{'kind': 'http', 'step': 5, 'status': 404, 'url': 'u'},
+                  {'kind': 'console', 'step': 5, 'message': 'Failed to load resource: the server responded with a status of 404 (Not Found)'},
+                  {'kind': 'http', 'step': 5, 'status': 404, 'url': 'other'},
+                  {'kind': 'http', 'step': 5, 'status': 500, 'url': 'u'},
+                  {'kind': 'http', 'step': 6, 'status': 404, 'url': 'u'},
+                  {'kind': 'console', 'step': 5, 'message': 'TypeError: boom'}]
+        self.assertEqual(quick.expect_status_events(events, 5, 404, label='denied step 5'), 1)
+        self.assertEqual([e.get('expected_by') for e in events], ['denied step 5', 'denied step 5', None, None, None, None])
+        faults = quick.Faults()
+        faults.events = events
+        self.assertEqual(len(faults.resolve()[0]), 4)   # everything else is still an unexpected error
+        late = [{'kind': 'http', 'step': 8, 'status': 409}, {'kind': 'http', 'step': 9, 'status': 409}]
+        quick.expect_status_events(late, 7, 409, limit=1, later=True)
+        self.assertEqual([e.get('expected_by') for e in late], ['step 7', None])   # at most n - 1 losers
+
+
+class FakeClock:
+    def __init__(self):
+        self.calls = []
+
+    def install(self, time=None):
+        self.calls.append(('install', time))
+
+    def fast_forward(self, ticks):
+        self.calls.append(('fast_forward', ticks))
+
+
+class FakeResponse:
+    def __init__(self, url, status, body=''):
+        self.url, self.status, self._body = url, status, body
+
+    def text(self):
+        return self._body
+
+
+class FakeRoute:
+    def __init__(self, url):
+        self.request = type('Request', (), {'url': url, 'method': 'GET'})()
+        self.outcome = None
+
+    def abort(self, *args):
+        self.outcome = 'aborted'
+
+    def continue_(self):
+        self.outcome = 'continued'
+
+
+class FakeElement:
+    def __init__(self, page, selector):
+        self.page, self.selector = page, selector
+
+    def evaluate(self, expression):
+        self.page.app.clicks.append((self.page.actor, self.selector))
+
+
+class FakeLocator:
+    def __init__(self, page, selector):
+        self.page, self.selector = page, selector
+
+    def fill(self, value):
+        self.page.dom[self.selector] = value
+
+    def click(self, trial=False):
+        if not trial:
+            self.page.app.clicks.append((self.page.actor, self.selector))
+
+    def element_handle(self):
+        return FakeElement(self.page, self.selector)
+
+
+class FakePage:
+    def __init__(self, context):
+        self.context, self.app, self.actor = context, context.app, context.index
+        self.url, self.dom, self.handlers = 'about:blank', {}, {}
+        self.video = type('Video', (), {'path': lambda _: str(context.video)})()
+
+    def on(self, event, handler):
+        self.handlers[event] = handler
+
+    def goto(self, url):
+        route = FakeRoute(url)
+        self.context.route_handler(route)
+        self.app.requests.append((self.context.index, url, route.outcome))
+        status, final, dom = self.app.pages.get(urlparse(url).path, (200, urlparse(url).path, {}))
+        self.url, self.dom = self.app.origin + final, dict(dom)
+        if status >= 400:
+            self.handlers['response'](FakeResponse(url, status))
+        return FakeResponse(url, status)
+
+    def reload(self):
+        return self.goto(self.url)
+
+    def content(self):
+        return ' '.join(self.dom.values())
+
+    def locator(self, selector):
+        return FakeLocator(self, selector)
+
+    def screenshot(self, path, full_page=False):
+        Path(path).write_bytes(b'png')
+
+
+class FakeContext:
+    def __init__(self, app, options, index):
+        self.app, self.options, self.index = app, options, index
+        self.clock = FakeClock()
+        self.video = Path(options['record_video_dir']) / f'random-{index}.webm'
+        self.tracing = type('Tracing', (), {'start': lambda *a, **k: None,
+                                            'stop': lambda _, path: Path(path).write_bytes(b'zip')})()
+        self.request = type('Request', (), {'fetch': lambda _, url, **kw: app.fetch(self, url, **kw)})()
+
+    def set_default_timeout(self, ms):
+        pass
+
+    def route(self, pattern, handler):
+        self.route_handler = handler
+
+    def new_page(self):
+        self.page = FakePage(self)
+        return self.page
+
+    def close(self):
+        self.video.write_bytes(b'webm')
+
+
+class FakeBrowser:
+    def __init__(self, app):
+        self.app, self.contexts = app, []
+
+    def new_context(self, **options):
+        context = FakeContext(self.app, options, len(self.contexts))
+        self.contexts.append(context)
+        return context
+
+
+class FakeApp:
+    origin = 'http://127.0.0.1:4319'
+
+    def __init__(self, pages=None, fetch_status=404):
+        self.pages, self.fetch_status = pages or {}, fetch_status
+        self.requests, self.clicks, self.fetches = [], [], []
+
+    def fetch(self, context, url, **kw):
+        self.fetches.append((context.index, url, kw))
+        return FakeResponse(url, self.fetch_status)
+
+
+def fake_expect(locator):
+    class Expectation:
+        def to_have_text(self, value):
+            if locator.page.dom.get(locator.selector) != value:
+                raise AssertionError(f'expected {value!r}, got {locator.page.dom.get(locator.selector)!r}')
+
+        def to_have_count(self, value):
+            pass
+    return Expectation()
+
+
+def run_fake(flow, app):
+    browser = FakeBrowser(app)
+    tmp = tempfile.TemporaryDirectory()
+    out = Path(tmp.name)
+    report = {'status': 'running', 'mode': 'local', 'flows': []}
+    quick.run_flow(browser, fake_expect, flow, app.origin, out, report, None)
+    return report['flows'][0], out, browser, tmp
+
+
+class MultiUserRunTests(unittest.TestCase):
+    ISOLATION = multi_flow([
+        {'actor': 'alice', 'action': 'goto', 'path': '/notes/1'},
+        {'actor': 'alice', 'action': 'text', 'selector': '#body', 'value': 'Alice secret'},
+        {'actor': 'bob', 'action': 'denied', 'path': '/notes/1', 'status': [403, 404], 'absent_text': 'Alice secret'},
+        {'actor': 'bob', 'action': 'denied', 'method': 'PUT', 'path': '/api/notes/1', 'body': {'text': 'x'}, 'status': [403, 404]},
+        {'action': 'together', 'expect_status': 409, 'steps': [{'actor': 'alice', 'action': 'click', 'selector': '#save'},
+                                                               {'actor': 'bob', 'action': 'click', 'selector': '#save'}]},
+        {'actor': 'alice', 'action': 'text', 'selector': '#body', 'value': 'Alice secret'}])
+
+    def isolation_app(self, bob_sees_note=False):
+        app = FakeApp()
+        alice = (200, '/notes/1', {'#body': 'Alice secret'})
+        app.pages = {'/notes/1': alice}
+        if not bob_sees_note:
+            original = FakePage.goto
+
+            def goto(page, url):
+                if page.context.index == 1 and urlparse(url).path == '/notes/1':
+                    app.pages['/notes/1'] = (404, '/notes/1', {'h1': 'Not found'})
+                try:
+                    return original(page, url)
+                finally:
+                    app.pages['/notes/1'] = alice
+            self.addCleanup(setattr, FakePage, 'goto', original)
+            FakePage.goto = goto
+        return app
+
+    def test_each_actor_gets_its_own_context_and_every_step_is_labelled(self):
+        flow, out, browser, tmp = run_fake(self.ISOLATION, self.isolation_app())
+        self.addCleanup(tmp.cleanup)
+        self.assertEqual(flow['status'], 'pass', flow.get('error'))
+        self.assertEqual(len(browser.contexts), 2)
+        self.assertIsNot(browser.contexts[0], browser.contexts[1])
+        self.assertEqual(flow['actors'], ['alice', 'bob'])
+        self.assertEqual([e['actor'] for e in flow['step_log']], ['alice', 'alice', 'bob', 'bob', 'alice, bob', 'alice'])
+        names = {Path(p).name for p in flow['artifacts']}
+        for name in ('step-1-alice.png', 'step-3-bob.png', 'step-5-alice.png', 'step-5-bob.png', 'trace-alice.zip',
+                     'trace-bob.zip', 'video-alice.webm', 'video-bob.webm', 'steps.json', 'events.json'):
+            self.assertIn(name, names)
+        self.assertFalse(any(n.startswith('random-') for n in names))
+        steps_json = json.loads((out / 'M001/steps.json').read_text())
+        self.assertEqual(steps_json[2]['actor'], 'bob')
+        page = (out / 'report.html').read_text()
+        self.assertIn('[bob] Confirm GET /notes/1 is denied: status 403 or 404', page)
+        self.assertIn('[alice] Open /notes/1', page)
+        self.assertIn('not a guaranteed race', page)
+        events = json.loads((out / 'M001/events.json').read_text())
+        http = [e for e in events if e['kind'] == 'http']
+        self.assertEqual([(e['actor'], e['status'], e.get('expected_by')) for e in http], [('bob', 404, 'denied step 3')])
+        fetch = browser.app.fetches[0]
+        self.assertEqual((fetch[0], fetch[1], fetch[2]['method'], fetch[2]['max_redirects']), (1, FakeApp.origin + '/api/notes/1', 'PUT', 0))
+        self.assertEqual(browser.app.clicks, [(0, '#save'), (1, '#save')])   # each actor's own page
+        self.assertEqual(flow['together'][0]['order'], ['alice', 'bob'])
+
+    def test_a_visible_note_is_not_a_denial(self):
+        flow, out, _, tmp = run_fake(self.ISOLATION, self.isolation_app(bob_sees_note=True))
+        self.addCleanup(tmp.cleanup)
+        self.assertEqual(flow['status'], 'fail')
+        self.assertIn('Step 3 [bob]: denied: GET /notes/1 answered 200', flow['error'])
+        self.assertEqual([e['status'] for e in flow['step_log']][2:4], ['failed', 'not run'])
+        names = {Path(p).name for p in flow['artifacts']}
+        self.assertTrue({'failure-alice.png', 'failure-bob.png'} <= names)
+        self.assertIn('failed', (out / 'report.html').read_text())
+
+    def test_every_actor_context_blocks_other_origins(self):
+        flow, _, browser, tmp = run_fake(multi_flow([{'actor': 'bob', 'action': 'goto', 'path': '/'}, ALICE_TEXT]), FakeApp())
+        self.addCleanup(tmp.cleanup)
+        for context in browser.contexts:
+            for url, outcome in ((FakeApp.origin + '/x', 'continued'), ('http://evil.test/x', 'aborted'),
+                                 ('http://127.0.0.1:43190/x', 'aborted'), (FakeApp.origin + '.evil.test/x', 'aborted')):
+                route = FakeRoute(url)
+                context.route_handler(route)
+                self.assertEqual(route.outcome, outcome, (context.index, url))
+
+    def test_single_actor_flows_keep_their_evidence_names(self):
+        flow, out, browser, tmp = run_fake({'id': 'F001', 'title': 't', 'steps': [
+            {'action': 'goto', 'path': '/'}, {'action': 'text', 'selector': 'h1', 'value': 'nope'}]}, FakeApp())
+        self.addCleanup(tmp.cleanup)
+        names = {Path(p).name for p in flow['artifacts']}
+        self.assertTrue({'step-1.png', 'failure.png', 'trace.zip', 'random-0.webm'} <= names, names)
+        self.assertNotIn('actors', flow)
+        self.assertEqual(flow['error'][:7], 'Step 2:')
+        self.assertEqual(len(browser.contexts), 1)
+        events = json.loads((out / 'F001/events.json').read_text())
+        self.assertTrue(all('actor' not in e for e in events))
+        self.assertNotIn('[user]', (out / 'report.html').read_text())
+
+    def test_clock_steps_use_the_actor_context_clock_and_flag_server_outcomes(self):
+        app = FakeApp({'/': (200, '/', {'#session': 'Signed in'}), '/login': (200, '/login', {'h1': 'Sign in'})})
+        steps = [{'actor': 'alice', 'action': 'clock_install', 'time': '2026-03-02T09:00:00Z'},
+                 {'actor': 'alice', 'action': 'goto', 'path': '/'},
+                 {'actor': 'alice', 'action': 'clock_advance', 'by': '16m'},
+                 {'actor': 'alice', 'action': 'text', 'selector': '#session', 'value': 'Signed in'},
+                 {'actor': 'alice', 'action': 'goto', 'path': '/login'},
+                 {'actor': 'alice', 'action': 'text', 'selector': 'h1', 'value': 'Sign in'}]
+        flow, out, browser, tmp = run_fake(multi_flow(steps, actors=['alice', 'bob']), app)
+        self.addCleanup(tmp.cleanup)
+        self.assertEqual(flow['status'], 'pass', flow.get('error'))
+        calls = browser.contexts[0].clock.calls
+        self.assertEqual(calls[0][0], 'install')
+        self.assertEqual(calls[0][1].isoformat(), '2026-03-02T09:00:00+00:00')
+        self.assertEqual(calls[1], ('fast_forward', 16 * 60000))
+        self.assertEqual(browser.contexts[1].clock.calls, [])        # bob's clock was never touched
+        self.assertEqual([e.get('flag') for e in flow['step_log']], [None, None, None, None, None, 'browser clock only'])
+        self.assertEqual(len(flow['warnings']), 1)
+        self.assertIn('BROWSER clock only', flow['clock']['note'])
+        page = (out / 'report.html').read_text()
+        self.assertIn('<strong>browser clock only</strong>', page)
+        self.assertIn('server-side session expiry', page)
+
+        declared = multi_flow(steps, actors=['alice'], server_time='seed command set the session start 16 minutes back')
+        flow, out, _, tmp = run_fake(declared, app)
+        self.addCleanup(tmp.cleanup)
+        self.assertNotIn('warnings', flow)
+        self.assertIn('seed command set the session start 16 minutes back', (out / 'report.html').read_text())
+
+    def test_a_clock_step_that_cannot_run_fails_as_not_checked(self):
+        class NoClockContext(FakeContext):
+            def __init__(self, *args):
+                super().__init__(*args)
+                del self.clock   # as in a Playwright release without the clock API
+        browser_cls = FakeBrowser
+
+        class OldBrowser(browser_cls):
+            def new_context(self, **options):
+                context = NoClockContext(self.app, options, len(self.contexts))
+                self.contexts.append(context)
+                return context
+        app = FakeApp()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        report = {'status': 'running', 'mode': 'local', 'flows': []}
+        flow = {'id': 'F001', 'title': 't', 'steps': [{'action': 'clock_install'}, {'action': 'goto', 'path': '/'},
+                                                       {'action': 'count', 'selector': 'li', 'value': 1}]}
+        quick.run_flow(OldBrowser(app), fake_expect, flow, app.origin, Path(tmp.name), report, None)
+        result = report['flows'][0]
+        self.assertEqual(result['status'], 'fail')
+        self.assertIn('not checked', result['error'])
+        self.assertEqual(result['step_log'][0]['status'], 'failed')
+
+    def test_verify_requires_trace_and_video_for_every_actor(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            artifacts = {}
+            for name in ('step-1-alice.png', 'trace-alice.zip', 'video-alice.webm', 'events.json', 'trace-bob.zip'):
+                (out / name).write_bytes(b'fixture')
+                artifacts[name] = hashlib.sha256(b'fixture').hexdigest()
+            report = {'status': 'pass', 'flows': [{'id': 'M001', 'status': 'pass', 'actors': ['alice', 'bob'], 'artifacts': artifacts}]}
+            (out / 'summary.json').write_text(json.dumps(report))
+            with self.assertRaises(ValueError) as caught:
+                quick.verify(out)
+            self.assertIn('video-bob.webm', str(caught.exception))
+            (out / 'video-bob.webm').write_bytes(b'fixture')
+            artifacts['video-bob.webm'] = hashlib.sha256(b'fixture').hexdigest()
+            (out / 'summary.json').write_text(json.dumps(report))
+            quick.verify(out)
 
 
 if __name__ == '__main__': unittest.main()
