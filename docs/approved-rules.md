@@ -9,7 +9,7 @@ the release gate notices when an agreed expectation or plan changes.
 ## Case expectations
 
 Each case in a case card (`.clickthrough/cases/<id>.yaml`, template
-`templates/case-card.yaml`) can carry:
+`.clickthrough/templates/case-card.yaml`) can carry:
 
 | Field | Meaning |
 |---|---|
@@ -139,7 +139,7 @@ python3 .clickthrough/bin/ct-guard.py --base BASE_COMMIT
 ```
 
 In CI, run the base revision's copy of the guard, not the pull request's: the
-`protected-paths` job of `templates/ci-github.yml` does that. See "Protected
+`protected-paths` job of the CI template (`.clickthrough/templates/ci-github.yml`) does that. See "Protected
 paths" in [pull requests](pull-requests.md), which also covers CODEOWNERS.
 
 Any change to the file then needs independent review. An edit to an

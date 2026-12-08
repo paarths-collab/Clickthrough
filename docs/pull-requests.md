@@ -1,14 +1,14 @@
 # Results on the pull request
 
-`templates/ci-github.yml` runs your flows in GitHub Actions and shows the result
+The CI template (`.clickthrough/templates/ci-github.yml` in an installed project) runs your flows in GitHub Actions and shows the result
 where reviewers look: the job summary, annotations on the run, and JUnit XML.
-`scripts/ct-summary.py` does the presenting. It posts nothing to any API and
+`ct-summary.py` does the presenting. It posts nothing to any API and
 needs no token. To post a commit status, check run or comment from a machine
 without Actions, see [GitHub checks](github-checks.md).
 
 ## Set it up
 
-1. Copy `templates/ci-github.yml` to `.github/workflows/clickthrough.yml`.
+1. Copy `.clickthrough/templates/ci-github.yml` to `.github/workflows/clickthrough.yml`.
 2. Fill in the two marked places: the toolchain setup, and `CT_TEST_RUNNER`, the
    command that runs one test file (`node`, `python3`, `npx playwright test`).
 3. Make sure the project passes locally first: `ct-env.py up`, a run, and

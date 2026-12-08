@@ -90,7 +90,7 @@ For each bug in `bugs.yaml` that names flows (`flows`) and has a `fixed_in`,
 and for each of its flows, the tool looks for a failing receipt before the fix
 and a passing one after, on a different product fingerprint.
 
-Only fields that exist in `templates/bugs.yaml` are used: `id`, `status`,
+Only fields that exist in the bug register (`.clickthrough/bugs.yaml`) are used: `id`, `status`,
 `flows`, `fixed_in`. The schema has no field naming a regression test; the
 flow is the test, so `flows` is what is read (the test file itself comes from
 the flow's `test_file` in `flows.yaml`, see "Regression test"). `fixed_in` is

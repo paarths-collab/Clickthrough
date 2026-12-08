@@ -6,12 +6,12 @@ product. Most failed agent test runs come from setup, sign-in and session
 problems rather than from reasoning; this makes setup one repeatable command.
 
 ```bash
-python .clickthrough/bin/ct-env.py up         # install if needed, boot, wait until every service answers
-python .clickthrough/bin/ct-env.py seed
-python .clickthrough/bin/ct-env.py reset      # between flows
-python .clickthrough/bin/ct-env.py status     # JSON; exit 0 only when up and healthy
-python .clickthrough/bin/ct-env.py personas   # who can be signed in as, and which variable NAMES hold the credentials
-python .clickthrough/bin/ct-env.py down
+python3 .clickthrough/bin/ct-env.py up         # install if needed, boot, wait until every service answers
+python3 .clickthrough/bin/ct-env.py seed
+python3 .clickthrough/bin/ct-env.py reset      # between flows
+python3 .clickthrough/bin/ct-env.py status     # JSON; exit 0 only when up and healthy
+python3 .clickthrough/bin/ct-env.py personas   # who can be signed in as, and which variable NAMES hold the credentials
+python3 .clickthrough/bin/ct-env.py down
 ```
 
 Global options go before the subcommand: `--project DIR`, `--target NAME`
@@ -91,8 +91,8 @@ not followed: the check fails instead. With no `services`, `GET /` on
   `personas --check` exits 1 when a persona names no variable, or a named
   variable is unset or empty in this shell or missing from `run.env`.
 
-`env` is not part of the current `templates/flows.yaml` `run:` block. The tool
-reads it when present, so adding it to the template is the only change needed.
+`run.env` lists the names of the environment variables `ct-env.py` may pass to
+the `run:` commands; the registry template has it as `env: []`.
 
 ## What it will not do
 
