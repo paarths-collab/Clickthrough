@@ -1618,7 +1618,15 @@ def docker_command(root, config, out, image, env_names=()):
             '--shm-size=256m', '--tmpfs=/tmp:rw,nosuid,size=512m', f'--user={os.getuid()}:{os.getgid()}', '-e', 'HOME=/tmp', *passed,
             '-v', f'{root}:/project:ro', '-v', f'{out}:/evidence:rw', '-w', '/project', image,
             'python', f'/project/{RUNNER_DIR}/ct_quick.py', 'check', '--config', '/project/' + str(config.relative_to(root)),
-            '--mode', 'local', '--output', '/evidence']
+            '--mode', 'local', '--sandboxed', '--output', '/evidence']
+
+
+def mode_banner(sandboxed):
+    """The line a browser run prints first: what it may reach. Inside the Docker sandbox the run is local to the
+    container, which has no network and a read-only project; only a run started with --mode local is on the host."""
+    if sandboxed:
+        return 'DOCKER MODE: running inside the Docker sandbox (no network, read-only project).'
+    return 'LOCAL MODE: executes trusted project code on this host; no OS network isolation.'
 
 
 def verify(out):
@@ -1765,6 +1773,8 @@ def run(argv=None):
     parser.add_argument('--output')
     parser.add_argument('--compare')
     parser.add_argument('--flow', help='run one configured flow; partial coverage only')
+    # Set by docker_command for the run inside the container, so its banner does not claim to be on the host.
+    parser.add_argument('--sandboxed', action='store_true', help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     root = Path.cwd().resolve()
     path = Path(args.config).resolve()
@@ -1872,7 +1882,7 @@ def run(argv=None):
                 pass
             snapshot.cleanup()
     else:
-        print('LOCAL MODE: executes trusted project code on this host; no OS network isolation.', flush=True)
+        print(mode_banner(args.sandboxed), flush=True)
         try:
             run_browser(config, root, out, report)
             report['status'] = run_status(report['flows'] + report.get('sessions', []))
