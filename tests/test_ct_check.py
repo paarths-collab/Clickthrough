@@ -1039,6 +1039,30 @@ class QualifiedObservationTest(unittest.TestCase):
         self.assertEqual(code, 1, out)
         self.assertIn("F1: fail but names no bug", out)
 
+    def test_an_agent_walk_cannot_label_an_observed_value_not_checked(self):
+        # Only the quick check's own report of a step that could not run makes a fail "not checked". An agent
+        # walk's assertions are its word: one labelled not_checked that records a wrong value stays a failure,
+        # and the gate never says nothing was observed next to it.
+        reg, fid = self.not_checked_registry()
+
+        def mutate(root):
+            def change(r):
+                r["evidence_source"] = "agent_reported"
+                r["steps"] = [{"do": "open the invoice"}]
+                for key in ("command", "exit_code", "test_file", "test_sha256"):
+                    r.pop(key, None)
+                r["assertions"] = [{"expected": "the total is 10", "observed": "the total showed 0", "passed": False,
+                                    "outcome": "not_checked"}]
+                shot = root / ".clickthrough/runs/r1/shot.png"
+                shot.write_bytes(b"\x89PNG\r\n\x1a\n" + b"0" * 16)
+                r["artifacts"].append({"path": ".clickthrough/runs/r1/shot.png", "sha256": digest(shot)})
+            edit_receipt(root, fid, change)
+        code, out = self.run_check(reg, bugs=[], mutate=mutate)
+        self.assertNotIn("Nothing about the product was observed", out)
+        self.assertNotIn("not checked, not failed", out)
+        self.assertIn("F1: fail but names no bug", out)
+        self.assertEqual(code, 1, out)
+
     def test_a_lower_priority_flow_that_could_not_be_checked_counts_as_not_tested(self):
         reg, fid = self.not_checked_registry("P1")
         code, out = self.run_check(reg, bugs=[], files=TWO_TESTS, mutate=self.unchecked(fid))

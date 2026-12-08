@@ -349,8 +349,12 @@ def not_checked_reasons(receipt):
     """For a failing receipt in which nothing was observed to fail: what each unchecked assertion
     recorded. That is the case when every assertion that did not pass carries outcome "not_checked"
     (a step that could not run). Returns None for any other receipt, so one observed failure keeps
-    the receipt a failure."""
+    the receipt a failure. An agent-reported walk never qualifies: its assertions are the agent's word,
+    and only the quick check's own report of a step that could not run (kept by ct.py run) says nothing
+    was observed."""
     assertions = receipt.get('assertions') if isinstance(receipt, dict) else None
+    if not isinstance(receipt, dict) or receipt.get('evidence_source', EXECUTED) != EXECUTED:
+        return None
     if not isinstance(assertions, list) or any(not isinstance(a, dict) for a in assertions):
         return None
     failed = [a for a in assertions if a.get('passed') is not True]
