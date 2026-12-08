@@ -17,9 +17,7 @@ from test_skill_references import (  # noqa: E402
     ct_py_subcommands, installed_scripts)
 
 # Each file left out names its reason. Remove the entry once the file is fixed.
-EXCLUDED = {
-    "demos.md": "not owned by this change; its three CT_DEMO_MODE=docker lines need python3",
-}
+EXCLUDED = {}
 
 TEXTS = [ROOT / "README.md"] + sorted(p for p in (ROOT / "docs").glob("*.md") if p.name not in EXCLUDED)
 
