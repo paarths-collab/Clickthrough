@@ -12,7 +12,7 @@ import contextlib
 import sys
 from ct_core import (AGENT_REPORTED, ARTIFACT_TYPES, assertion_problem, atomic_json, capture_problem, executed_failures,
                      flow_digest, hash_artifacts, interrupts_held, local_file, read_registry, redact, registry_lock, result_fields,
-                     run_guard, run_inputs, save_result_in_place)
+                     run_guard, run_inputs, save_result_in_place, walk_binding_problems, walk_captures, WALK_BINDING)
 
 
 def read_observations(root, relative):
@@ -61,19 +61,28 @@ def record(root, args):
             raise ValueError(f'unsupported artifact type: {path}')
     assertions = observations['assertions']
     status = 'pass' if all(a['passed'] for a in assertions) else 'fail'
+    # Captures the walk names are evidence of the receipt even when not passed with --artifact.
+    named = sorted(walk_captures(observations['steps'], assertions) - set(args.artifact))
+    for path in named:
+        if not capture_problem(root, args.run_id, path):
+            args.artifact.append(path)
     problems = [capture_problem(root, args.run_id, p) for p in args.artifact]
     if status == 'pass' and all(problems):
         raise ValueError('an agent-reported pass needs --artifact with a capture of the product (a screenshot or '
                          f'video saved under .clickthrough/runs/{args.run_id}/); observations alone are not evidence'
                          + ''.join('; ' + p for p in problems))
     if status == 'pass':
+        unbound = walk_binding_problems(root, flow, args.run_id, observations['steps'], assertions, set(args.artifact))
+        if unbound:
+            raise ValueError('an agent-reported pass must show the walk step by step: ' + '; '.join(unbound)
+                             + ' (docs/native-evidence.md)')
         warn_executed_failure(root, flow, source['product_sha256'])
     attempt = root / '.clickthrough/runs' / args.run_id / 'evidence' / uuid.uuid4().hex
     attempt.mkdir(mode=0o700)
     copy = attempt / 'observations.json'
     atomic_json(copy, observations)
     artifacts = hash_artifacts(root, {str(copy.relative_to(root)), *args.artifact})
-    receipt = {'version': 1, 'evidence_source': AGENT_REPORTED, 'flow_id': args.flow, 'run_id': args.run_id, **source,
+    receipt = {'version': 1, 'evidence_source': AGENT_REPORTED, 'walk_binding': WALK_BINDING, 'flow_id': args.flow, 'run_id': args.run_id, **source,
                'flow_sha256': flow_digest(flow), 'tool': observations.get('tool', ''), 'steps': observations['steps'],
                'status': status, 'recorded_at': datetime.now(timezone.utc).isoformat(),
                'environment': {'target': args.target, 'description': environment, 'stubs': registry.get('run', {}).get('stubs', []),

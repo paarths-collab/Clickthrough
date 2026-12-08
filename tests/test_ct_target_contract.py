@@ -54,7 +54,7 @@ class TargetContractTest(unittest.TestCase):
         shot = self.root / '.clickthrough/runs/R1/shot.png'
         shot.write_bytes(PNG)
         (self.root / 'obs.json').write_text(json.dumps({'tool': 'browser', 'steps': [{'do': 'open', 'saw': 'home'}],
-                                                        'assertions': [{'expected': 'x', 'observed': 'x', 'passed': True}]}))
+                                                        'assertions': [{'expected': 'x', 'observed': 'x', 'passed': True, 'capture': '.clickthrough/runs/R1/shot.png'}]}))
         return self.ct('record', '--flow', 'F1', '--run-id', 'R1', '--target', target, '--environment', 'fixture',
                        '--observations', 'obs.json', '--artifact', '.clickthrough/runs/R1/shot.png')
 
@@ -133,7 +133,7 @@ class TargetContractTest(unittest.TestCase):
                     shot.write_bytes(PNG)
                     (self.root / '.clickthrough/runs/R1/obs.json').write_text(json.dumps({
                         'tool': 'browser', 'steps': [{'do': 'open', 'saw': 'home'}],
-                        'assertions': [{'expected': 'x', 'observed': 'x', 'passed': True}]}))
+                        'assertions': [{'expected': 'x', 'observed': 'x', 'passed': True, 'capture': '.clickthrough/runs/R1/shot.png'}]}))
                     out = self.ct('record', '--flow', 'F1', '--run-id', 'R1', '--target', 'staging', '--environment',
                                   'fixture', '--deployed-revision', 'abc123', '--observations', '.clickthrough/runs/R1/obs.json',
                                   '--artifact', '.clickthrough/runs/R1/shot.png', '--update')

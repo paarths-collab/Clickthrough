@@ -20,7 +20,7 @@ and log a tool gap.
 """
 import argparse
 import builtins
-from ct_core import (AGENT_REPORTED, BROWSER_CLOCK_ONLY, CATEGORIES, EXECUTED, command_runs_test_file, digest, redact, identity, evidence_errors,
+from ct_core import (AGENT_REPORTED, BROWSER_CLOCK_ONLY, CAPTURE_TYPES, CATEGORIES, EXECUTED, command_runs_test_file, digest, redact, identity, evidence_errors,
                      executed_failures, item_pattern, load_review, local_file, match_pattern, not_checked_reasons,
                      observation, product_files, read_receipt, receipt_source, support_digest, surface_patterns)
 import hashlib
@@ -605,6 +605,7 @@ def main():
     flaky = []  # executed passes of a flow that also failed on the same product and test (docs/flaky.md)
     command_unbound = {}  # flow id -> the command of its executed pass, which does not name the flow's test file
     suite_commands = []  # executed passes run with --suite-command: the command names no test file, by declaration
+    walk_captures = {}  # sha256 of a capture -> agent-reported passes that list it (one picture, two walks: warned)
     if stage >= 3:
         current = identity(root)
         support = support_digest(root, data)
@@ -657,6 +658,15 @@ def main():
                         command_unbound[fid] = redact(receipt.get("command"))
                         warn(f"{fid}: pass ran {command_unbound[fid]!r}, which does not name the flow's test file "
                              f"{receipt.get('test_file')}; it does not show that test passed")
+            if status == "pass" and sources.get(fid) == AGENT_REPORTED and receipt:
+                if receipt.get("walk_binding") is None:
+                    warn(f"{fid}: walk not bound to the flow's steps: it was recorded before ct.py record asked for "
+                         "flow_step on each observation step and a capture on each passing assertion, so a reviewer "
+                         "cannot match what it observed to a picture; record the walk again (docs/native-evidence.md)")
+                for artifact in receipt.get("artifacts") if isinstance(receipt.get("artifacts"), list) else []:
+                    if isinstance(artifact, dict) and isinstance(artifact.get("sha256"), str) \
+                            and os.path.splitext(str(artifact.get("path")))[1].lower() in CAPTURE_TYPES:
+                        walk_captures.setdefault(artifact["sha256"], []).append(fid)
             if status == "pass" and isinstance(f.get("probes"), list) and f["probes"]:
                 reason, notes = probe_outcome(root, f)
                 warnings.extend(notes)
@@ -690,6 +700,10 @@ def main():
         # was since pruned (the ct-history ledger keeps it). Matched by flow id and product content,
         # not time and not the flow definition: no approval pins preconditions or steps, so editing
         # them must not free the pass.
+        for content, walked in walk_captures.items():
+            if len(set(walked)) > 1:
+                warn(f"the agent-reported passes of {', '.join(sorted(set(walked)))} rest on the same capture "
+                     f"(sha256 {content[:12]}): one picture cannot show two different walks")
         passing = [f for f in flows if f.get("status") == "pass" and sources.get(f.get("id")) in (EXECUTED, AGENT_REPORTED)]
         if passing:
             try:

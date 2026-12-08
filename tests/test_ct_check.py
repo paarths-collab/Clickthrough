@@ -1156,6 +1156,31 @@ class DeployedTargetTest(unittest.TestCase):
                 self.assertEqual(code, 1, out)
                 self.assertIn("target must be one of", out)
 
+    def test_two_walked_passes_on_one_picture_are_warned_about(self):
+        reg = copy.deepcopy(BASE)
+        reg["flows"].append(copy.deepcopy(P1_FLOW))
+
+        def mutate(root, distinct):
+            for fid in ("F1", "F2"):
+                def change(r, fid=fid):
+                    r["evidence_source"] = "agent_reported"
+                    r["steps"] = [{"do": "open home"}]
+                    for key in ("command", "exit_code", "test_file", "test_sha256"):
+                        r.pop(key, None)
+                    shot = root / f".clickthrough/runs/r1/{fid}.png"
+                    shot.write_bytes(b"\x89PNG\r\n\x1a\n" + (fid.encode() if distinct else b"same") + b"0" * 16)
+                    r["artifacts"].append({"path": f".clickthrough/runs/r1/{fid}.png", "sha256": digest(shot)})
+                edit_receipt(root, fid, change)
+        code, out = self.run_check(reg, files=TWO_TESTS, mutate=lambda root: mutate(root, False),
+                                   extra_args=("--accept-agent-reported",))
+        self.assertEqual(code, 0, out)
+        self.assertIn("the agent-reported passes of F1, F2 rest on the same capture", out)
+        # Receipts recorded before walks were bound still validate, and say so.
+        self.assertIn("F1: walk not bound to the flow's steps", out)
+        code, out = self.run_check(reg, files=TWO_TESTS, mutate=lambda root: mutate(root, True),
+                                   extra_args=("--accept-agent-reported",))
+        self.assertNotIn("rest on the same capture", out)
+
     def test_agent_reported_and_deployed_qualifiers_are_both_stated(self):
         def mutate(root):
             def change(r):

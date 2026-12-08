@@ -400,6 +400,70 @@ def capture_problem(root, run_id, relative):
     return None if ok else f'{relative}: content is not a {suffix[1:]} file'
 
 
+# Marks an agent-reported receipt whose walk names the flow step each observation step covers and a
+# capture for each passing assertion (walk_binding_problems). Receipts without it predate the rule.
+WALK_BINDING = 1
+
+
+def walk_captures(steps, assertions):
+    """The capture paths a walk's steps and assertions name (strings only; others are reported as problems)."""
+    named = [x.get('capture') for x in list(steps or []) + list(assertions or []) if isinstance(x, dict)]
+    return {c for c in named if isinstance(c, str) and c.strip()}
+
+
+def walk_binding_problems(root, flow, run_id, steps, assertions, artifact_paths):
+    """Why an agent-reported pass does not show, step by step, what it claims; [] when it does.
+
+    Every step of the flow needs an observation step naming it with `flow_step` (1-based); every
+    passing assertion names a `capture` that counts as one for this run, is among the receipt's
+    artifacts and is a different file (by content) from the capture of every other passing assertion.
+    This makes a walk reviewable against its pictures. It does not make it true."""
+    problems = []
+    declared = flow.get('steps') if isinstance(flow.get('steps'), list) else []
+    named = set()
+    for at, step in enumerate(steps or [], 1):
+        if not isinstance(step, dict):
+            continue
+        index = step.get('flow_step')
+        if index is not None:
+            if isinstance(index, bool) or not isinstance(index, int) or not 1 <= index <= len(declared):
+                problems.append(f'observation step {at}: flow_step must be a step number of the flow, 1 to {len(declared)}')
+            else:
+                named.add(index)
+        if 'capture' in step:
+            capture = step['capture']
+            problem = capture_problem(root, run_id, capture) if isinstance(capture, str) and capture.strip() \
+                else 'capture must name a file'
+            if problem:
+                problems.append(f'observation step {at}: {problem}')
+    missing = [str(i) for i in range(1, len(declared) + 1) if i not in named]
+    if missing:
+        problems.append(f"no observation step names flow step {', '.join(missing)} of {flow.get('id')} (flow_step); "
+                        'a walk covers every step of the flow')
+    seen = {}
+    for at, assertion in enumerate(assertions or [], 1):
+        if not isinstance(assertion, dict) or assertion.get('passed') is not True:
+            continue
+        capture = assertion.get('capture')
+        if not isinstance(capture, str) or not capture.strip():
+            problems.append(f"passing assertion {at} ({str(assertion.get('expected'))[:80]!r}) names no capture; "
+                            'each passing assertion names the screenshot or video that shows it')
+            continue
+        problem = capture_problem(root, run_id, capture)
+        if problem:
+            problems.append(f'assertion {at}: {problem}')
+            continue
+        if capture not in artifact_paths:
+            problems.append(f'assertion {at}: capture {capture} is not among the artifacts of the result')
+        content = digest(local_file(root, capture))
+        if content in seen:
+            problems.append(f'assertions {seen[content]} and {at} rest on the same capture ({capture}); '
+                            'each passing assertion needs its own')
+        else:
+            seen[content] = at
+    return problems
+
+
 def hash_artifacts(root, paths):
     return [{'path': p, 'sha256': digest(local_file(root, p))} for p in sorted(paths)]
 
@@ -797,6 +861,11 @@ def evidence_errors(root, flow, current, registry=None, support=None):
         if not executed and flow['status'] == 'pass' and all(capture_problem(root, receipt.get('run_id'), p) for p in paths):
             errors.append(f'{fid}: agent-reported pass needs a captured image or video of the product, saved under '
                           f".clickthrough/runs/{receipt.get('run_id')}/")
+        if not executed and 'walk_binding' in receipt and receipt['walk_binding'] != WALK_BINDING:
+            errors.append(f"{fid}: unknown walk_binding {receipt['walk_binding']!r}")
+        elif not executed and flow['status'] == 'pass' and receipt.get('walk_binding') == WALK_BINDING:
+            errors.extend(f'{fid}: walk not bound: {p}' for p in
+                          walk_binding_problems(root, flow, receipt.get('run_id'), receipt.get('steps'), assertions, paths))
         if not set(last.get('evidence') or []).issubset(paths):
             errors.append(f'{fid}: evidence is not bound to result')
     except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:

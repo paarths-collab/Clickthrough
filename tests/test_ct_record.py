@@ -53,15 +53,19 @@ class RecordTest(unittest.TestCase):
         self.assertEqual(out.returncode, 0, out.stderr)
         return Path(out.stdout.strip()).name
 
-    def walk(self, root, run_id, passed=True, capture='home.png'):
-        """Write what an agent saw with its own browser tool, as files under the run."""
+    def walk(self, root, run_id, passed=True, capture='home.png', backed_by=None):
+        """Write what an agent saw with its own browser tool, as files under the run. The observation step
+        names the flow's one step; the assertion names `backed_by`, else the capture, as what shows it."""
         walk = root / '.clickthrough/runs' / run_id / 'walk'
         walk.mkdir()
+        assertion = {'expected': 'saved value is correct', 'observed': 'correct' if passed else 'broken',
+                     'passed': passed, 'case_ids': ['S1-C1', 'G1-C1']}
+        if backed_by or capture:
+            assertion['capture'] = backed_by or f'.clickthrough/runs/{run_id}/walk/{capture}'
         (walk / 'observations.json').write_text(json.dumps({
             'tool': 'browser tool of the coding agent',
-            'steps': [{'do': 'run read-value', 'saw': 'the word correct'}],
-            'assertions': [{'expected': 'saved value is correct', 'observed': 'correct' if passed else 'broken',
-                            'passed': passed, 'case_ids': ['S1-C1', 'G1-C1']}]}))
+            'steps': [{'do': 'run read-value', 'saw': 'the word correct', 'flow_step': 1}],
+            'assertions': [assertion]}))
         args = ['--observations', f'.clickthrough/runs/{run_id}/walk/observations.json']
         if capture:
             (walk / capture).write_bytes(b'\x89PNG\r\n\x1a\nfixture capture')
@@ -109,6 +113,93 @@ class RecordTest(unittest.TestCase):
                 self.assertIn('capture', out.stderr)
                 self.assertEqual(self.flow(root)['status'], 'untested')
                 self.assertFalse(list((root / '.clickthrough/runs' / run_id).rglob('result.json')))
+
+    def observe(self, root, run_id, change):
+        """Edit the observations file walk() wrote."""
+        path = root / '.clickthrough/runs' / run_id / 'walk/observations.json'
+        data = json.loads(path.read_text())
+        change(data)
+        path.write_text(json.dumps(data))
+
+    def test_a_walked_pass_must_name_every_step_of_the_flow(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            run_id = self.project(root)
+            registry = yaml.safe_load((root / '.clickthrough/flows.yaml').read_text())
+            registry['flows'][0]['steps'] = [{'do': 'open', 'see': 'form'}, {'do': 'save', 'see': 'saved'},
+                                             {'do': 'read saved value', 'see': 'correct'}]
+            (root / '.clickthrough/flows.yaml').write_text(yaml.safe_dump(registry))
+            args = self.walk(root, run_id)
+            self.observe(root, run_id, lambda d: d.update(steps=[{'do': 'open', 'saw': 'form', 'flow_step': 1},
+                                                                  {'do': 'read', 'saw': 'correct', 'flow_step': 3}]))
+            out = self.record(root, run_id, *args)
+            self.assertNotEqual(out.returncode, 0, out.stdout)
+            self.assertIn('no observation step names flow step 2 of F1', out.stderr)
+            self.assertEqual(self.flow(root)['status'], 'untested')
+            self.observe(root, run_id, lambda d: d['steps'].append({'do': 'save', 'saw': 'saved', 'flow_step': 2}))
+            out = self.record(root, run_id, *args)
+            self.assertEqual(out.returncode, 0, out.stderr)
+            receipt = json.loads(self.receipt_path(root).read_text())
+            self.assertEqual(receipt['walk_binding'], 1)
+            self.assertEqual([s['flow_step'] for s in receipt['steps']], [1, 3, 2])
+
+    def test_each_passing_assertion_needs_its_own_capture_under_the_run(self):
+        def unnamed(root, run_id, data):
+            del data['assertions'][0]['capture']
+            return 'names no capture'
+
+        def outside(root, run_id, data):
+            (root / '.clickthrough/elsewhere').mkdir()
+            (root / '.clickthrough/elsewhere/home.png').write_bytes(b'\x89PNG\r\n\x1a\nfixture capture')
+            data['assertions'][0]['capture'] = '.clickthrough/elsewhere/home.png'
+            return 'must be saved under'
+
+        def shared(root, run_id, data):
+            (root / f'.clickthrough/runs/{run_id}/walk/copy.png').write_bytes(b'\x89PNG\r\n\x1a\nfixture capture')
+            data['assertions'].append({'expected': 'the page says saved', 'observed': 'saved', 'passed': True,
+                                       'capture': f'.clickthrough/runs/{run_id}/walk/copy.png'})
+            return 'rest on the same capture'
+        for make in (unnamed, outside, shared):
+            with self.subTest(make.__name__), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                run_id = self.project(root)
+                args = self.walk(root, run_id)
+                reasons = []
+                self.observe(root, run_id, lambda d: reasons.append(make(root, run_id, d)))
+                out = self.record(root, run_id, *args)
+                self.assertNotEqual(out.returncode, 0, out.stdout)
+                self.assertIn(reasons[0], out.stderr)
+                self.assertEqual(self.flow(root)['status'], 'untested')
+
+    def test_a_capture_named_by_an_assertion_is_kept_without_artifact(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            run_id = self.project(root)
+            args = self.walk(root, run_id)
+            out = self.record(root, run_id, *args[:2])   # --observations only
+            self.assertEqual(out.returncode, 0, out.stderr)
+            receipt = json.loads(self.receipt_path(root).read_text())
+            self.assertIn(f'.clickthrough/runs/{run_id}/walk/home.png', [a['path'] for a in receipt['artifacts']])
+
+    def test_the_gate_rechecks_a_bound_walk_and_warns_on_an_unbound_one(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            run_id = self.project(root)
+            self.assertEqual(self.record(root, run_id, *self.walk(root, run_id)).returncode, 0)
+            path = self.receipt_path(root)
+            bound = json.loads(path.read_text())
+            changed = json.loads(json.dumps(bound))
+            del changed['assertions'][0]['capture']
+            path.write_text(json.dumps(changed))
+            code, result = self.gate(root, '--accept-agent-reported')
+            self.assertEqual(code, 1, result)
+            self.assertTrue(any('walk not bound: passing assertion 1' in e for e in result['errors']), result)
+            # A receipt from before the binding (no walk_binding) validates as before, with a warning.
+            del changed['walk_binding']
+            path.write_text(json.dumps(changed))
+            code, result = self.gate(root, '--accept-agent-reported')
+            self.assertEqual(code, 0, result)
+            self.assertTrue(any("F1: walk not bound to the flow's steps" in w for w in result['warnings']), result)
 
     def test_removing_the_capture_from_a_receipt_invalidates_the_pass(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -225,7 +316,7 @@ class RecordTest(unittest.TestCase):
             with self.subTest(header=header), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 run_id = self.project(root)
-                args = self.walk(root, run_id, capture=None)
+                args = self.walk(root, run_id, capture=None, backed_by=f'.clickthrough/runs/{run_id}/walk/checkout.gif')
                 out = self.record(root, run_id, *args, '--artifact', self.gif(root, run_id, header))
                 self.assertEqual(out.returncode, 0, out.stderr)
                 receipt = json.loads(self.receipt_path(root).read_text())
@@ -260,7 +351,7 @@ class RecordTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             run_id = self.project(root)
-            args = self.walk(root, run_id, capture=None)
+            args = self.walk(root, run_id, capture=None, backed_by=f'.clickthrough/runs/{run_id}/walk/checkout.gif')
             self.assertEqual(self.record(root, run_id, *args, '--artifact', self.gif(root, run_id)).returncode, 0)
             path = self.receipt_path(root)
             receipt = json.loads(path.read_text())
