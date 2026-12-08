@@ -56,8 +56,8 @@ requires a positive sign of refusal:
 |---|---|
 | `path` | Local path on the configured app (required) |
 | `method` | `GET` (default, opened in the actor's page) or `POST`, `PUT`, `PATCH`, `DELETE` (sent with the actor's cookies) |
-| `status` | Expected status or list of up to 5. `GET`: 400-599. Other methods: 300-599 |
-| `redirect_to` | `GET` only, instead of `status`: the path the page must end on, such as `/login` (path only, no query) |
+| `status` | Expected status or list of up to 5, 400-599 for every method |
+| `redirect_to` | Instead of `status`: the path the actor must be sent to, such as `/login` (path only, no query). `GET`: the path the page ends on. Other methods: the `Location` of a 3xx answer, on the same origin |
 | `selector`, `value` | `GET` only: the denial message the page must show, such as `h1` = `Not found` |
 | `absent_text` | Text (4+ characters) from the protected item that must not appear anywhere in the response, including hidden HTML |
 | `body` | JSON object to send with a non-GET request |
@@ -72,11 +72,28 @@ other errors still fail the flow.
 Non-GET requests are sent with Playwright's `browser_context.request`, which
 shares the actor's cookie jar. They are built only from `base_url` + `path`, do
 not follow redirects (`max_redirects=0`), and are logged in `events.json` as
-`denial_request`. Your app's CSRF protection can also refuse such a request: a
-403 from a missing CSRF token is not proof of an ownership check. Where that
-matters, test the change through the UI instead (open the other person's edit
-page with `denied`, or try the edit and then have the owner `reload` and check
-the content is unchanged).
+`denial_request`.
+
+**A refused write needs proof that nothing changed.** A status is what the app
+said, not what it did:
+
+- A redirect is not a refusal. Many apps answer `303 See Other` after a write
+  they **accepted**, so a 3xx counts only with `redirect_to`, and only when its
+  `Location` is that path. A `status` in the 3xx range is refused.
+- A 4xx or 5xx does not prove the write was not applied either: a handler can
+  save first and fail afterwards. Your app's CSRF protection can also refuse the
+  request: a 403 from a missing CSRF token is not proof of an ownership check.
+- A `404` or `405` from a mistyped path or method looks exactly like a denial.
+  Check `path` and `method` against the route that really handles the write.
+
+So pair every `denied` step with method `POST`, `PUT`, `PATCH` or `DELETE` with a
+later check, as the owner, that the data is unchanged: the owner `reload`s and
+asserts the original content with `text` or `count`, as F001 in the example
+does. A denied write with no later `text` or `count` step (by another actor, in a
+flow with `actors`) is flagged: a warning on the flow and a `warning` on that
+step in the step log. It is not a failure, and it never turns into a pass by
+itself. Where it matters, also test the change through the UI (open the other
+person's edit page with `denied`).
 
 **Change becomes visible after reload.** No special step is needed: let actor A
 change something, then have actor B `reload` and assert with `text` or `count`.

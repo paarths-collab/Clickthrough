@@ -59,14 +59,17 @@ Each flow has a unique `id`, a `title`, an optional `viewport`, and `steps`:
 | `drop_response` | `method`, `path`, optional `expect_errors` | Let matching requests reach the server, then drop the response so the browser never gets it, until `clear_faults` |
 | `delay_request` | `method`, `path`, `ms` (1 to 10000) | Hold matching requests for `ms` before they continue, until `clear_faults` |
 | `clear_faults` | none | Remove every `fail_request`, `drop_response` and `delay_request` fault |
-| `denied` | `path`, and `status`, `redirect_to` or `selector` + `value`; optional `method`, `absent_text`, `body` | Assert the actor is really refused, not merely shown a page without the element |
+| `denied` | `path`, and `status` (400-599), `redirect_to` or `selector` + `value`; optional `method`, `absent_text`, `body` | Assert the actor is really refused, not merely shown a page without the element. Follow a denied write with the owner checking the data is unchanged |
 | `together` | `steps`: 2 to 5 `click` steps, one per actor; optional `expect_status` | Release several actors' prepared clicks back to back (best-effort ordering, not a guaranteed race) |
 | `clock_install` | optional `time` (ISO 8601 with offset) | Install a controllable browser clock before the actor opens a page |
 | `clock_advance` | `by` (ms, or `45s`, `30m`, `2h`, `3d`) | Jump the browser clock forward. Browser clock only: the server's clock is not moved |
 
 Steps can name an `actor` when the flow declares `actors`; each actor has its own
 browser context. `denied`, `together`, actors and the clock steps are described in
-[multi-user.md](multi-user.md).
+[multi-user.md](multi-user.md). A status alone never proves a write was refused:
+a redirect may follow a write the app accepted, and a 404 or 405 from a mistyped
+path looks like a denial, so a denied `POST`, `PUT`, `PATCH` or `DELETE` with no
+later `text` or `count` check is flagged with a warning.
 
 Every flow must contain an assertion (`text`, `count`, `usable`, `accessibility` or
 `denied`). Each flow, and each actor in it, gets a fresh browser context. Your app

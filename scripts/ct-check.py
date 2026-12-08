@@ -33,6 +33,10 @@ try:
     import yaml
 except ImportError:
     sys.exit("ct-check needs PyYAML: pip install pyyaml")
+try:
+    import ct_probe  # the runner's own probe validator, so the gate and ct.py run agree
+except ImportError:  # an install that predates outcome probes
+    ct_probe = None
 
 STAGES = ["discover", "flows", "test", "evaluate"]
 SURFACE_TYPES = {"nav", "page", "form", "action", "message", "empty_state",
@@ -142,15 +146,19 @@ REVIEW_LIMIT = ("This gate cannot prove a reviewer ran in a separate session: ha
                 "one by someone who recomputes the hash, and it cannot detect a deleted review file.")
 
 
-def review_runs(root, flows):
-    """Runs whose review records count: every run named by a flow's last_run, and CURRENT."""
-    ids = {(f.get("last_run") or {}).get("run_id") for f in flows if isinstance(f.get("last_run"), dict)}
+def review_runs(root, flows=None):
+    """Runs whose review records count: every run folder under .clickthrough/runs/.
+
+    A finding is closed only by `ct-review.py resolve` or `accept`, so an open one in
+    an older run still blocks after a new run starts and every flow is rerun. Only
+    deleting the run folder (ct-prune.py) removes it, and the gate cannot see that."""
+    folder = os.path.join(root, ".clickthrough", "runs")
     try:
-        with open(os.path.join(root, ".clickthrough", "runs", "CURRENT"), encoding="utf-8") as handle:
-            ids.add(handle.read().strip())
+        names = os.listdir(folder)
     except OSError:
-        pass
-    return sorted(r for r in ids if isinstance(r, str) and re.fullmatch(r"[\w.\-]+", r) and r not in (".", ".."))
+        return []
+    return sorted(r for r in names if re.fullmatch(r"[\w.\-]+", r) and not r.startswith(".")
+                  and os.path.isdir(os.path.join(folder, r)))
 
 
 def read_reviews(root, run_ids, product_sha256, registry_sha256):
@@ -186,7 +194,7 @@ def read_reviews(root, run_ids, product_sha256, registry_sha256):
             if current:
                 block["current_evidence_reviews"].append(rid)
             for f in record["findings"]:
-                entry = {"finding": f"{rid}:{f['id']}", "severity": f.get("severity"), "kind": f.get("kind"),
+                entry = {"finding": f"{rid}:{f['id']}", "run_id": run_id, "severity": f.get("severity"), "kind": f.get("kind"),
                          "target": f.get("target"), "statement": f.get("statement")}
                 if f["state"] == "open":
                     # Only a stated medium or low does not block: a missing or unknown severity does.
@@ -200,6 +208,43 @@ def read_reviews(root, run_ids, product_sha256, registry_sha256):
     elif any(r["kind"] == "evidence" for r in block["records"]):
         block["status"] = "stale"
     return block, problems
+
+
+def probe_outcome(root, flow):
+    """Whether the runner's probes back a flow's pass. Returns (reason it is not verified or None, warnings).
+
+    Only for a flow that declares probes. Its latest receipt must be executed by ct.py run
+    and record, in `outcome_checks`, a `pass` for every declared probe. Skipped, missing,
+    failed or erroring probes, or a pass the agent recorded itself, are not verified."""
+    probes = flow.get("probes")
+    try:
+        receipt = json.loads(local_file(root, (flow.get("last_run") or {}).get("result")).read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError, AttributeError):
+        return "its receipt cannot be read", []
+    if not isinstance(receipt, dict):
+        return "its receipt cannot be read", []
+    if receipt.get("evidence_source", "executed") == AGENT_REPORTED:
+        return "agent-reported pass: no runner probe ran", []
+    checks = receipt.get("outcome_checks")
+    if not isinstance(checks, dict) or checks.get("checked_by") != "runner" or not isinstance(checks.get("probes"), list):
+        return "the receipt has no runner probe results", []
+    if ct_probe is not None and checks.get("probes_sha256") != ct_probe.probes_sha256(probes):
+        return "the probes changed since the receipt was recorded", []
+    results = {r.get("id"): r for r in checks["probes"] if isinstance(r, dict)}
+    problems, warnings = [], []
+    ids = ct_probe.declared_ids(probes) if ct_probe is not None else [p.get("id") for p in probes if isinstance(p, dict)]
+    for pid in ids:
+        result = results.get(pid)
+        if result is None:
+            problems.append(f"{pid} not run")
+        elif result.get("verdict") == "skipped":
+            problems.append(f"{pid} skipped ({result.get('reason') or 'no reason recorded'})")
+        elif result.get("verdict") != "pass":
+            problems.append(f"{pid} {result.get('verdict')}")
+        elif result.get("before") == "not checked":
+            warnings.append(f"{flow.get('id')}: probe {pid} passed with its before-check turned off: "
+                            "stale data not ruled out")
+    return ("probe " + ", ".join(problems)) if problems else None, warnings
 
 
 def main():
@@ -368,6 +413,23 @@ def main():
                 used.add(sid)
             routes[f.get("goal")].append(f)
             variants[f.get("variant")] += 1
+            # Outcome probes (docs/outcome-checks.md): the runner's own validator, so a probe
+            # ct.py run would refuse is an error here too.
+            if f.get("probes") is not None:
+                if ct_probe is None:
+                    err(f"{fid}: declares probes but ct_probe.py is not installed next to ct-check.py; reinstall Clickthrough")
+                else:
+                    try:
+                        ct_probe.validate(root, f)
+                    except ct_probe.ProbeError as exc:
+                        err(f"{fid}: {exc}")
+            if f.get("priority") == "P0" and ct_probe is not None:
+                probes = f.get("probes") if isinstance(f.get("probes"), list) else []
+                backed = [p.get("backs") for p in probes if isinstance(p, dict)]
+                unbacked = [c for c in ct_probe.claims(f) if not any(c == b for b in backed)]
+                if unbacked:
+                    warn(f"{fid}: P0 claims with no runner probe, so only the test says they happened: "
+                         + "; ".join(str(c) for c in unbacked[:5]) + (" ..." if len(unbacked) > 5 else ""))
 
         for s in surfaces:
             if s.get("id") not in used and not s.get("excluded"):
@@ -417,6 +479,7 @@ def main():
 
     # ---- results ----------------------------------------------------------
     sources = {}  # flow id -> executed | agent_reported, for flows with a receipt
+    unprobed = {}  # flow id -> why its declared probes do not back its pass
     if stage >= 3:
         current = identity(root)
         for f in flows:
@@ -424,6 +487,12 @@ def main():
             if status in ("pass", "fail"):
                 errors.extend(evidence_errors(root, f, current))
                 sources[fid] = receipt_source(root, f)
+            if status == "pass" and isinstance(f.get("probes"), list) and f["probes"]:
+                reason, notes = probe_outcome(root, f)
+                warnings.extend(notes)
+                if reason:
+                    unprobed[fid] = reason
+                    warn(f"{fid}: pass not verified by its runner probes: {reason}")
             last = f.get("last_run") or {}
             evidence = last.get("evidence") or []
             if isinstance(evidence, str):
@@ -769,7 +838,7 @@ def main():
             warn(f"review finding {f['finding']} ({f['severity']}) accepted by {f['accepted_by']}: {f['reason']}")
 
     # ---- summary ----------------------------------------------------------
-    print(f"{args.file}:{len(persona_ids)} personas, {len(surface_ids)} surfaces, "
+    print(f"{args.file}: {len(persona_ids)} personas, {len(surface_ids)} surfaces, "
           f"{len(goal_ids)} goals, {len(flow_ids)} flows  (stage: {args.stage})")
     if stage >= 1 and flows:
         multi = {g: fl for g, fl in routes.items()
@@ -847,6 +916,11 @@ def main():
                 listing = [f["finding"] for f in reviews["open_blocking"]]
                 verdict = ("CANNOT TELL (independent review findings open: " + ", ".join(listing[:10])
                            + (" ..." if len(listing) > 10 else "") + ")")
+            elif unprobed:
+                listing = sorted(str(k) for k in unprobed)
+                verdict = ("CANNOT TELL (runner probes did not run or did not pass: " + ", ".join(listing[:10])
+                           + (" ..." if len(listing) > 10 else "") + "; a pass whose declared probes did not all "
+                           "pass is not verified)")
             elif untested:
                 verdict = (f"CANNOT TELL (every P0 flow passed, but tested only "
                            f"{len(flows) - len(untested)} of {len(flows)} flows)")
@@ -904,6 +978,7 @@ def main():
                          **dict(Counter(f.get("status") for f in flows))},
             "flows": [{"id": f["id"], "status": f.get("status"), "finding": f.get("finding", ""),
                        "evidence_source": sources.get(f["id"])} for f in flows],
+            "probes_not_verified": unprobed,
             "evidence_sources": {src: [fid for fid, s in sources.items() if s == src] for src in ("executed", AGENT_REPORTED)},
             "approvals": {"unapproved_cases": unapproved, "unapproved_p0_cases": unapproved_p0,
                           "plan": plan_state, "plan_gaps": plan_gaps},

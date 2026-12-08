@@ -181,6 +181,34 @@ class ReviewGateTest(unittest.TestCase):
         self.assertEqual(result["reviews"]["runs"], ["r1", "r2"])
         self.assertIn("evidence-r2:R1", result["verdict"])
 
+    def test_open_finding_in_an_earlier_run_blocks_after_a_new_run(self):
+        """A new run that reruns every flow does not close a finding recorded in an older run."""
+        def mutate(root):
+            write_review(root, [finding("R1", "critical")], run="r0", review_id="evidence-r0")
+            (root / ".clickthrough/runs/CURRENT").write_text("r1\n")  # every flow's last_run is r1
+        code, result = self.check_json(mutate)
+        self.assertEqual(code, 2, result)
+        self.assertIn("independent review findings open: evidence-r0:R1", result["verdict"])
+        self.assertEqual([f["finding"] for f in result["reviews"]["open_blocking"]], ["evidence-r0:R1"])
+        self.assertIn("r0", result["reviews"]["runs"])
+
+    def test_tampered_record_in_an_earlier_run_is_an_error(self):
+        def mutate(root):
+            path = write_review(root, [finding("R1", "high")], run="r0", review_id="evidence-old-t")
+            record = json.loads(path.read_text())
+            record["findings"][0]["severity"] = "low"
+            path.write_text(json.dumps(record))
+        code, result = self.check_json(mutate)
+        self.assertEqual(code, 1, result)
+        self.assertTrue(any("r0/reviews/evidence-old-t.json is invalid or tampered" in e for e in result["errors"]))
+
+    def test_resolved_or_accepted_finding_in_an_earlier_run_does_not_block(self):
+        def mutate(root):
+            write_review(root, [finding("R1", "critical", "accepted", by="product owner", reason="ships later"),
+                                finding("R2", "high", "resolved")], run="r0", review_id="evidence-r0")
+        code, result = self.check_json(mutate)
+        self.assertEqual((code, result["verdict"]), (0, "READY"), result)
+
     def test_end_to_end_with_ct_review(self):
         """A review recorded and accepted with ct-review.py itself reaches the gate."""
         def review(root, *args):

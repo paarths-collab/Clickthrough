@@ -625,6 +625,10 @@ class CheckTest(unittest.TestCase):
         self.assertIn('REFUSED S1-C1', results[0].stdout)
         self.assertTrue(results[1], 'the product file must not be rewritten')
 
+    def test_summary_line_names_the_file_then_the_counts(self):
+        code, out = self.run_check(BASE)
+        self.assertIn(".clickthrough/flows.yaml: 1 personas, 1 surfaces, 1 goals, 1 flows", out)
+
     def test_approve_refuses_when_a_card_cannot_be_read(self):
         results = []
         def change(root):
@@ -634,6 +638,107 @@ class CheckTest(unittest.TestCase):
         self.assertEqual(results[0].returncode, 1)
         self.assertIn('case card .clickthrough/cases/G1.yaml cannot be read', results[0].stderr)
         self.assertNotIn('Traceback', results[0].stderr)
+
+
+PROBES = [{"id": "row", "kind": "file", "path": "out/row.txt", "contains": "saved", "backs": "saved row"}]
+
+
+def probed(probes=PROBES):
+    reg = copy.deepcopy(BASE)
+    reg["flows"][0].update(persisted=["saved row"], probes=copy.deepcopy(probes))
+    return reg
+
+
+def outcome(verdicts, probes=PROBES, **extra):
+    """An `outcome_checks` record shaped the way ct.py run writes one."""
+    import ct_probe
+    results = []
+    for (pid, verdict), probe in zip(verdicts.items(), probes):
+        entry = {"id": pid, "kind": probe["kind"], "backs": probe["backs"], "verdict": verdict,
+                 "before": {"held": False}, "after": {"held": verdict == "pass"}}
+        if verdict == "skipped":
+            entry.update(reason="target shared is not local", before=None, after=None)
+        if verdict == "pass-unchecked":
+            entry.update(verdict="pass", before="not checked")
+        results.append(entry)
+    return {"checked_by": "runner", "probes_sha256": ct_probe.probes_sha256(probes), "probes": results,
+            "claimed_by_test_only": [], **extra}
+
+
+def set_outcome(record):
+    def mutate(root):
+        path = root / ".clickthrough/runs/r1/evidence/F1.json"
+        receipt = json.loads(path.read_text())
+        if record is None:
+            receipt.pop("outcome_checks", None)
+        else:
+            receipt["outcome_checks"] = record
+        path.write_text(json.dumps(receipt))
+    return mutate
+
+
+class ProbeGateTest(unittest.TestCase):
+    """A flow that declares probes is verified only when its receipt shows every probe passed."""
+    run_check = CheckTest.run_check
+    verdict = CheckTest.verdict
+
+    def check(self, registry, mutate, *extra):
+        code, out = self.run_check(registry, mutate=mutate, extra_args=["--json", "--require-ready", *extra])
+        return code, json.loads(out)
+
+    def test_passed_probes_reach_ready(self):
+        code, result = self.check(probed(), set_outcome(outcome({"row": "pass"})))
+        self.assertEqual((code, result["verdict"]), (0, "READY"), result)
+        self.assertEqual(result["probes_not_verified"], {})
+
+    def test_probes_that_did_not_run_or_pass_block_ready(self):
+        cases = {"no outcome_checks": (None, "no runner probe results"),
+                 "skipped": (outcome({"row": "skipped"}, skipped="1 of 1 probes not run"), "row skipped (target shared"),
+                 "error": (outcome({"row": "error"}), "row error"),
+                 "proved_nothing": (outcome({"row": "proved_nothing"}), "row proved_nothing"),
+                 "missing": (dict(outcome({"row": "pass"}), probes=[]), "row not run"),
+                 "other probes": (dict(outcome({"row": "pass"}), probes_sha256="0" * 64), "probes changed")}
+        for name, (record, reason) in cases.items():
+            with self.subTest(name):
+                code, result = self.check(probed(), set_outcome(record))
+                self.assertEqual(code, 2, result)
+                self.assertTrue(result["verdict"].startswith("CANNOT TELL (runner probes did not run or did not pass: F1"),
+                                result["verdict"])
+                self.assertIn(reason, result["probes_not_verified"]["F1"])
+                self.assertEqual(result["errors"], [])
+
+    def test_before_check_turned_off_passes_with_a_warning(self):
+        code, result = self.check(probed(), set_outcome(outcome({"row": "pass-unchecked"})))
+        self.assertEqual((code, result["verdict"]), (0, "READY"), result)
+        self.assertTrue(any("stale data not ruled out" in w for w in result["warnings"]), result["warnings"])
+
+    def test_agent_reported_pass_of_a_probed_flow_is_not_verified(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            receipt = root / ".clickthrough/runs/r1/evidence/F1.json"
+            receipt.parent.mkdir(parents=True)
+            receipt.write_text(json.dumps({"version": 1, "evidence_source": "agent_reported", "status": "pass"}))
+            flow = dict(probed()["flows"][0], last_run={"result": ".clickthrough/runs/r1/evidence/F1.json"})
+            self.assertEqual(CT.probe_outcome(root, flow), ("agent-reported pass: no runner probe ran", []))
+
+    def test_probes_are_validated_at_the_flows_stage(self):
+        bad = probed([{"id": "row", "kind": "file", "path": "../outside.txt", "exists": True, "backs": "saved row"}])
+        code, out = self.run_check(bad, stage="flows")
+        self.assertEqual(code, 1, out)
+        self.assertIn("ERROR F1: probe row: path escapes the project", out)
+        pointer = probed([{"id": "api", "kind": "http", "path": "/rows/1", "json": {"/rows/01": 1}, "backs": "saved row"}])
+        code, out = self.run_check(pointer, stage="flows")
+        self.assertEqual(code, 1, out)
+        self.assertIn("leading zero", out)
+        code, out = self.run_check(probed([{"kind": "file", "path": "out/row.txt", "backs": "nobody claimed this"}]), stage="flows")
+        self.assertIn("backs must repeat", out)
+
+    def test_p0_claims_without_a_probe_are_warned_about(self):
+        reg = probed()
+        reg["flows"][0]["side_effects"] = ["welcome mail"]
+        code, out = self.run_check(reg, stage="flows")
+        self.assertIn("WARN  F1: P0 claims with no runner probe, so only the test says they happened: welcome mail", out)
+        self.assertNotIn("saved row", out.split("only the test says they happened:")[1].splitlines()[0])
 
 
 if __name__ == "__main__":

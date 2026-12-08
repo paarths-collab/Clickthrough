@@ -101,6 +101,14 @@ out, crashes or writes no valid assertions is recorded as a failure, and with
 These records detect drift and missing evidence; they cannot certify the truth
 of assertions written by an agent. Secrets and binary recordings remain private.
 
+A flow may also declare `probes`: checks of what its `persisted` and
+`side_effects` entries claim (an HTTP `GET`, a project query script, a file),
+run by `ct.py run` itself before and after the test, outside the test process.
+A probe that fails, errors or already held before the test fails the flow. A
+probe runs only when the target is on this machine (its base URL is loopback;
+command probes also need `data: writable-test`); otherwise it is recorded as
+`skipped`. See `docs/outcome-checks.md`.
+
 ## Coverage and release policy
 
 P0 surface and goal `cases` fields now point to structured YAML cards, using
@@ -133,10 +141,17 @@ One policy applies to reports and CI:
   and traced flows are reported separately, never counted as executed.
 - All required coverage checks must pass (or be explicitly not applicable).
   Lower-priority failures remain visible even if they do not block the gate.
+- A passing flow that declares `probes` counts toward READY only when its
+  receipt was executed by `ct.py run` and records a `pass` for every declared
+  probe. Skipped, missing, failed or erroring probes, or an agent-reported pass
+  (even with `--accept-agent-reported`), give `CANNOT TELL (runner probes did
+  not run or did not pass: ...)`. A probe that passed with its before-check
+  turned off is a warning. P0 claims no probe backs are warned about.
 - Fresh-session review records (`ct-review.py`, see `docs/fresh-review.md`)
-  are read for the runs the receipts name and `CURRENT`. An edited or
+  are read from every run folder, not only the current run. An edited or
   malformed record is invalid data. An open critical/high review finding
-  blocks READY until it is resolved or a person accepts it; accepted findings
+  blocks READY until it is resolved or a person accepts it, whichever run it
+  is stored in (pruning that run deletes it); accepted findings
   are reported with who accepted them and why. Without an evidence review of
   the current product and `flows.yaml` the output says "no current
   independent review on record"; add `--require-review` to make that block
