@@ -16,6 +16,63 @@ python3 .clickthrough/bin/ct-github.py comment --pr 42 --send  # one comment, up
 **Nothing is sent without `--send`.** The default prints the exact request: the
 method, the URL and the JSON body, with the token shown as `<redacted>`.
 
+## Verify, then post
+
+`ct-github.py` only reads receipts. `ct-run-all.py` makes them: one command
+that boots the local stack, seeds it, runs every local flow through the runner
+and stops the stack. It is what the CI template calls, so a machine without
+Actions runs the same sequence.
+
+```bash
+python3 .clickthrough/bin/ct-run-all.py -- node '{test_file}'   # receipts for every local flow
+python3 .clickthrough/bin/ct-check.py --require-ready           # the verdict
+python3 .clickthrough/bin/ct-github.py status --send            # post it on HEAD
+```
+
+Give the command that runs one test file after `--`. `{test_file}` and
+`{flow_id}` are replaced for each flow; a command with neither gets the test
+file appended. `--runner "npx playwright test"` takes the same command as one
+string. Nothing from `flows.yaml` is run by a shell.
+
+What it does, in order: `ct-env.py up`; `ct-env.py seed` when `run.seed` is
+declared; `ct-new-run.py --mode recheck`; for each flow with a `test_file` and
+`target: local` (the default), `ct-env.py reset` when `run.reset` is declared,
+then `ct.py run --update`; `ct-env.py down`, always, also after Ctrl-C or
+SIGTERM. A stack that was already up when the command started is used and left
+running. Flows for `staging` or `production` and flows without a `test_file`
+are listed as not run.
+
+It never gates and never posts. Standard output is a JSON schedule (run id,
+each flow's outcome, what was not run and why); it is a log, not evidence.
+
+| Exit | Meaning |
+| --- | --- |
+| 0 | every selected flow ran, pass or fail; ask the gate for the verdict |
+| 1 | usage error |
+| 2 | the stack could not start or seed, or a selected flow could not be run |
+| 130 | interrupted; the running flow was stopped and the stack taken down |
+
+### Pre-push hook
+
+`.git/hooks/pre-push`, executable. It blocks the push unless the verdict is
+READY:
+
+```bash
+#!/bin/sh
+python3 .clickthrough/bin/ct-run-all.py -- node '{test_file}' >/dev/null \
+  && python3 .clickthrough/bin/ct-check.py --require-ready
+```
+
+After the push, from the same clean tree, post the verdict:
+
+```bash
+python3 .clickthrough/bin/ct-github.py status --send
+```
+
+Post after the push, not from the hook: the commit has to exist on GitHub
+before a status can be attached to it. A hook is local and can be skipped with
+`git push --no-verify`, so it protects against mistakes, not against intent.
+
 ## Which one to use
 
 | | Commit status | Check run | PR comment |

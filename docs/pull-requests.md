@@ -15,17 +15,24 @@ without Actions, see [GitHub checks](github-checks.md).
    `ct-check.py --require-ready` (see `docs/runner.md`). CI cannot make an
    unready project ready.
 
-The job does what you would do by hand:
+The `flows` job does what you would do by hand:
 
-1. `ct-env.py up` boots the stack as `run.boot` says and waits for the service
-   checks; `ct-env.py seed` follows when `run.seed` is declared.
-2. `ct-new-run.py` starts a run, then `ct.py run --update` executes every local
-   flow that has a `test_file` (with `ct-env.py reset` before each flow when
-   `run.reset` is declared). Each flow gets a receipt from the test's own
-   assertions.
-3. `ct-summary.py --run` runs `ct-check.py --json --require-ready`, writes the
+1. `ct-run-all.py` runs every local flow from a clean start: `ct-env.py up`
+   boots the stack as `run.boot` says and waits for the service checks,
+   `ct-env.py seed` follows when `run.seed` is declared, `ct-new-run.py` starts a
+   run, and `ct.py run --update` executes every local flow that has a
+   `test_file` (with `ct-env.py reset` before each flow when `run.reset` is
+   declared). Each flow gets a receipt from the test's own assertions. The stack
+   is stopped at the end, also after an error. The step fails only when the
+   stack could not start or a flow could not be run; a failing flow is left for
+   the gate.
+2. `ct-summary.py --run` runs `ct-check.py --json --require-ready`, writes the
    summary, annotations and JUnit, and exits non-zero unless the verdict is READY.
-4. The stack is stopped and `.clickthrough/runs/` is uploaded as an artifact.
+3. `.clickthrough/runs/` is uploaded as an artifact.
+
+`ct-run-all.py` is the same command outside Actions: on your own machine, on a
+self-hosted box or in a pre-push hook. See "Verify, then post" in
+[GitHub checks](github-checks.md).
 
 **Why the job runs the flows.** Receipts live under `.clickthrough/runs/`, which
 the installer Git-ignores. A fresh checkout has none, so a job that only ran the
@@ -36,8 +43,8 @@ verdict says so.
 **What is tested, and what is not.** `tests/test_ci_template.py` runs the
 template's `run:` steps in order with `bash -e` in a fixture project (a ready
 flow, a failing flow, an unconfigured `CT_TEST_RUNNER` and a failing early
-step), with no network, Docker or GitHub. That proves the shell, the embedded
-Python and `ct-summary.py` work together on one machine. It does not prove the
+step), with no network, Docker or GitHub. That proves the shell,
+`ct-run-all.py` and `ct-summary.py` work together on one machine. It does not prove the
 workflow works on GitHub: the `uses:` steps (checkout, setup-python, artifact
 upload) are skipped, and nothing there checks that the pinned actions accept
 these inputs, that the summary renders as intended, that annotations appear on
@@ -187,8 +194,8 @@ Usage mistakes exit 1, never 2.
   A fork's pull request gets no secrets, so flows that need provider credentials
   stay unverified there.
 - Nothing from the event or registry is interpolated into a `run:` script: values
-  go through `env:` and argument lists, and registry commands are never parsed by a shell
-  by the loop that runs flows.
+  go through `env:` and argument lists, and `ct-run-all.py` never passes registry
+  text to a shell.
 - **The artifact is as public as the repository.** `.clickthrough/runs/` holds
   raw output, traces and recordings. Read access to the repository is enough to
   download it. On a public repository, confirm the tests record nothing private

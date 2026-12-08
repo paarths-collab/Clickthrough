@@ -2,7 +2,7 @@
 #
 # Copy to .github/workflows/clickthrough.yml. Receipts live under
 # .clickthrough/runs/, which is Git-ignored, so a fresh checkout has none. This job
-# therefore executes the flows itself (boot, run each flow through the runner, gate)
+# therefore executes the flows itself (ct-run-all.py: boot, run each flow, stop; then gate)
 # and only then asks whether the result is READY. Gating without running can never
 # pass.
 #
@@ -58,20 +58,16 @@ jobs:
       - name: Install the Clickthrough dependency
         run: python3 -m pip install 'PyYAML>=6.0,<7'
 
-      # Starts the stack as the registry's run.boot says, waits for every service
-      # check, then seeds if run.seed is declared. Only local, writable-test
-      # targets are touched.
-      - name: Start the test stack
-        run: |
-          python3 .clickthrough/bin/ct-env.py up
-          if python3 -c 'import sys, yaml; sys.exit(0 if (yaml.safe_load(open(".clickthrough/flows.yaml")).get("run") or {}).get("seed") else 1)'; then
-            python3 .clickthrough/bin/ct-env.py seed
-          fi
-
-      # One receipt per flow, written by the runner from the test's own assertions.
-      # A failing flow does not stop this step: the gate below reports it. Flows
-      # for other targets (staging, production) are not run here and stay
-      # unverified, so the verdict cannot be READY until they are covered.
+      # ct-run-all.py does what you would do by hand: starts the stack as run.boot
+      # says and waits for every service check, seeds if run.seed is declared, starts
+      # a fresh run, resets before each flow if run.reset is declared, runs each local
+      # flow through the runner (one receipt per flow, from the test's own
+      # assertions) and stops the stack. A failing flow does not fail this step: the
+      # gate below reports it. The step fails (exit 2) when the stack could not
+      # start or a flow could not be run. Flows for other targets (staging,
+      # production) are not run here and stay unverified, so the verdict cannot be
+      # READY until they are covered. The same command works in a pre-push hook or
+      # on your own machine: see docs/github-checks.md.
       - name: Run every flow
         env:
           # FILL IN: the command that runs ONE test file, with the file appended.
@@ -84,30 +80,9 @@ jobs:
             echo "::error title=Clickthrough not configured::Set CT_TEST_RUNNER in the Run every flow step."
             exit 1
           fi
-          run_dir="$(python3 .clickthrough/bin/ct-new-run.py --mode recheck --harness github-actions)"
-          CT_RUN_ID="$(basename "$run_dir")"
-          export CT_RUN_ID
-          python3 - <<'PY'
-          import os, shlex, subprocess, sys, yaml
-          bin_dir = ".clickthrough/bin/"
-          registry = yaml.safe_load(open(".clickthrough/flows.yaml", encoding="utf-8"))
-          has_reset = bool((registry.get("run") or {}).get("reset"))
-          not_run = 0
-          for flow in registry.get("flows") or []:
-              if not flow.get("test_file") or (flow.get("target") or "local") != "local":
-                  print("not run here:", flow.get("id"))
-                  not_run += 1
-                  continue
-              if has_reset:  # known data before each flow
-                  subprocess.run([sys.executable, bin_dir + "ct-env.py", "reset"], check=True)
-              # Argument lists, no shell: nothing from the registry is parsed as a command.
-              command = [sys.executable, bin_dir + "ct.py", "run", "--flow", str(flow["id"]),
-                         "--run-id", os.environ["CT_RUN_ID"], "--target", "local",
-                         "--environment", os.environ["CT_ENVIRONMENT"], "--update", "--timeout", "300",
-                         "--", *shlex.split(os.environ["CT_TEST_RUNNER"]), flow["test_file"]]
-              subprocess.run(command)
-          print(not_run, "flow(s) not run here")
-          PY
+          # Argument lists, no shell: nothing from the registry is parsed as a command.
+          python3 .clickthrough/bin/ct-run-all.py --harness github-actions \
+            --environment "$CT_ENVIRONMENT" --runner "$CT_TEST_RUNNER"
 
       # Gate and present: runs ct-check.py --require-ready and writes the job
       # summary, annotations and JUnit XML. Exits 0 only for READY. NOT READY and
@@ -116,6 +91,7 @@ jobs:
         if: ${{ !cancelled() }}
         run: python3 .clickthrough/bin/ct-summary.py --run --annotations --junit .clickthrough/runs/junit.xml
 
+      # ct-run-all.py stops the stack itself; this covers a step that was killed.
       - name: Stop the test stack
         if: ${{ always() }}
         run: python3 .clickthrough/bin/ct-env.py down || true

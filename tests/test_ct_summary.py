@@ -15,6 +15,7 @@ import yaml
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SUMMARY = os.path.join(ROOT, "scripts", "ct-summary.py")
 TEMPLATE = os.path.join(ROOT, "templates", "ci-github.yml")
+RUN_ALL = os.path.join(ROOT, "scripts", "ct-run-all.py")
 _spec = importlib.util.spec_from_file_location("ct_summary", SUMMARY)
 CS = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(CS)
@@ -456,12 +457,18 @@ class TemplateTests(unittest.TestCase):
     def test_flows_are_executed_before_the_gate_and_summary_follows(self):
         names = [json.dumps(s) for s in self.steps]
         index = lambda needle: next(i for i, n in enumerate(names) if needle in n)
-        order = [index("ct-env.py up"), index("ct.py"), index("ct-summary.py"), index("upload-artifact")]
+        order = [index("ct-run-all.py"), index("ct-summary.py"), index("upload-artifact")]
         self.assertEqual(order, sorted(order))
-        self.assertIn("ct-new-run.py", names[index("ct.py")])
+        runner = self.step_with("ct-run-all.py")["run"]
+        self.assertIn('--runner "$CT_TEST_RUNNER"', runner)
+        self.assertIn('--environment "$CT_ENVIRONMENT"', runner)
         self.assertIn("--run", self.step_with("ct-summary.py")["run"])
         self.assertIn("--annotations", self.step_with("ct-summary.py")["run"])
-        self.assertIn("--target\", \"local", names[index("ct.py")].replace("\\", ""))
+        # What the inline loop used to do is now ct-run-all.py's job: boot, a fresh run, local flows only.
+        source = Path(RUN_ALL).read_text(encoding="utf-8")
+        for needle in ("'up'", "'seed'", "'reset'", "'down'", "ct-new-run.py", "'--update'"):
+            self.assertIn(needle, source)
+        self.assertIn("choices=('local',)", source)
 
     def test_gate_and_cleanup_run_after_a_failed_step_but_not_when_cancelled(self):
         self.assertEqual(self.step_with("ct-summary.py")["if"], "${{ !cancelled() }}")
@@ -478,11 +485,11 @@ class TemplateTests(unittest.TestCase):
         self.assertIs(with_["include-hidden-files"], True)   # the folder starts with a dot
         self.assertEqual(with_["if-no-files-found"], "error")
 
-    def test_embedded_python_compiles(self):
-        run = self.step_with("ct.py")["run"]
-        match = re.search(r"python3 - <<'PY'\n(.*?)\nPY\s*$", run, re.S)
-        self.assertTrue(match)
-        compile(match.group(1), "ci-github.yml", "exec")
+    def test_template_has_no_inline_python(self):
+        # The flow loop lives in ct-run-all.py, where it is tested and usable outside Actions.
+        for job in self.doc["jobs"].values():
+            for step in job["steps"]:
+                self.assertNotIn("python3 - <<", step.get("run") or "", step.get("name"))
 
     def test_template_does_not_gate_without_running(self):
         # The earlier template ran only the gate against Git-ignored receipts. In every job, each
@@ -493,7 +500,7 @@ class TemplateTests(unittest.TestCase):
         for name, job in self.doc["jobs"].items():
             steps = job.get("steps") or []
             runs = [i for i, s in enumerate(steps)
-                    if re.search(r"ct\.py\"?,\s*\"run\"|ct\.py run\b", s.get("run") or "")]
+                    if re.search(r"(?<![\w-])ct-run-all\.py\b", s.get("run") or "")]
             for i, step in enumerate(steps):
                 script = step.get("run") or ""
                 if "ct-check.py" in script or "ct-summary.py" in script:
@@ -502,11 +509,15 @@ class TemplateTests(unittest.TestCase):
                     self.assertTrue(earlier, "%s: step %r gates before any flow is executed" % (name, step.get("name")))
                     runner = steps[earlier[-1]]
                     self.assertNotIn("if", runner, "the flow-running step must not be skippable")
-                    self.assertIn("ct-new-run.py", runner["run"])
+                    self.assertNotIn("|| true", runner["run"])
                     if "ct-summary.py" in script:
                         self.assertIn("--run", script)
                         self.assertNotIn("--input", script)
         self.assertGreater(gating, 0, "the template must gate")
+        # The step that runs flows starts a fresh run and goes through the runner.
+        source = Path(RUN_ALL).read_text(encoding="utf-8")
+        self.assertIn("ct-new-run.py", source)
+        self.assertRegex(source, r"tool\('ct\.py'\) \+ \[.*'run'")
 
 
 if __name__ == "__main__":

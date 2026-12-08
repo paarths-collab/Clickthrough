@@ -1,0 +1,93 @@
+"""A small installed project for tests that run the CI template or ct-run-all.py for real.
+
+One stdlib-only flow (F1) whose test passes only when value.txt holds `correct`, a static
+HTTP server as the stack, and seed and reset commands that leave marks in the Git-ignored
+runs folder. Everything the gate needs for READY is in place except the receipt.
+"""
+import json
+import shutil
+import socket
+import subprocess
+import sys
+from pathlib import Path
+
+import yaml
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / 'scripts'))
+from ct_core import CATEGORIES, identity  # noqa: E402
+
+MARK = "open('.clickthrough/runs/{}', 'a').write('x\\n')"
+
+
+def free_port():
+    with socket.socket() as sock:
+        sock.bind(('127.0.0.1', 0))
+        return sock.getsockname()[1]
+
+
+def call(root, *args):
+    return subprocess.run(list(args), cwd=root, text=True, capture_output=True)
+
+
+def make_project(root, value, known_bug=False, registry_edit=None):
+    """The installed pack plus a stdlib-only flow whose test passes only when value.txt is `correct`."""
+    done = call(root, 'bash', str(ROOT / 'install.sh'), 'both', str(root))
+    assert done.returncode == 0, done.stdout + done.stderr
+    ct = root / '.clickthrough'
+    run_all = ct / 'bin/ct-run-all.py'
+    if not run_all.exists():
+        # install.sh gets its copy line for ct-run-all.py in a separate change. Until then the
+        # fixture places the script where the installer will, so the template can be executed.
+        shutil.copy(ROOT / 'scripts/ct-run-all.py', run_all)
+    (root / 'clickthrough-tests').mkdir(exist_ok=True)
+    (root / 'clickthrough-tests/F1.py').write_text(
+        "import json, os\nfrom pathlib import Path\nvalue = Path('value.txt').read_text()\n"
+        "Path(os.environ['CT_ASSERTIONS_FILE']).write_text(json.dumps([{'expected': 'saved value is correct', "
+        "'observed': value, 'passed': value == 'correct', 'case_ids': ['S1-C1', 'G1-C1']}]))\n")
+    (root / 'value.txt').write_text(value)
+    port = free_port()
+    registry ={'version': 2, 'product': {'purpose': 'Read a saved value', 'intent_sources': ['value.txt']},
+                # A stdlib static server on a free loopback port. seed and reset leave marks in the
+                # Git-ignored runs folder, so they prove the template's seed and reset branches ran.
+                'run': {'boot': [sys.executable, '-m', 'http.server', str(port), '--bind', '127.0.0.1'],
+                        'base_url': 'http://127.0.0.1:%d' % port,
+                        'seed': [sys.executable, '-c', MARK.format('seeded')],
+                        'reset': [sys.executable, '-c', MARK.format('resets')]},
+                'personas': [{'id': 'P1'}],
+                'targets': [{'name': 'local', 'data': 'writable-test', 'confirmed_by': 'fixture'}],
+                'surfaces': [{'id': 'S1', 'type': 'cli', 'source': 'both', 'location': 'read-value',
+                              'cases': '.clickthrough/cases/S1.yaml'}],
+                'goals': [{'id': 'G1', 'cases': '.clickthrough/cases/G1.yaml'}],
+                'flows': [{'id': 'F1', 'goal': 'G1', 'persona': 'P1', 'priority': 'P0', 'variant': 'normal',
+                           'status': 'untested', 'start': 'shell', 'surfaces': ['S1'],
+                           'steps': [{'do': 'read saved value', 'see': 'correct'}],
+                           'test_file': 'clickthrough-tests/F1.py'}]}
+    (ct / 'cases').mkdir()
+    for eid in ('S1', 'G1'):
+        (ct / 'cases' / (eid + '.yaml')).write_text(yaml.safe_dump({'id': eid, 'cases': [
+            {'id': eid + '-C1', 'flow': 'F1', 'expectation': 'saved value is correct', 'source': 'value.txt'}]}))
+    (ct / 'coverage.yaml').write_text(yaml.safe_dump({'checks': [
+        {'id': c, 'category': c, 'status': 'not_applicable', 'reason': 'fixture only tests a local read'}
+        for c in CATEGORIES]}))
+    source = identity(root)
+    registry['inventory_review'] = {**source, 'reviewer': 'fixture reviewer', 'notes': 'one CLI command, all inputs reviewed'}
+    (ct / 'inventory.json').write_text(json.dumps({**source, 'items': [
+        {'kind': 'cli', 'what': 'read-value', 'where': 'clickthrough-tests/F1.py:1'}]}))
+    if known_bug:
+        # The checker calls a failing flow NOT READY only when it is classified and names a registered bug.
+        registry['flows'][0].update({'failure_class': 'SOFTWARE_BUG', 'bug': 'B001', 'finding': 'saved value is wrong'})
+        (root / '.clickthrough/proof/B001').mkdir(parents=True)
+        (root / '.clickthrough/proof/B001/F1.txt').write_text('value.txt held "broken"\n')
+        (ct / 'bugs.yaml').write_text(yaml.safe_dump({'version': 1, 'bugs': [{
+            'id': 'B001', 'title': 'The saved value is wrong', 'severity': 'high', 'kind': 'software',
+            'how_known': 'ran', 'status': 'open', 'flows': ['F1'], 'proof': ['.clickthrough/proof/B001/F1.txt']}]}))
+    if registry_edit:
+        registry_edit(registry)   # before the approvals, which pin the plan
+    (ct / 'flows.yaml').write_text(yaml.safe_dump(registry))
+    for what in (['cases', '--all'], ['plan']):
+        out = call(root, sys.executable, str(ROOT / 'scripts/ct-approve.py'), *what, '--by', 'fixture approver')
+        assert out.returncode == 0, out.stdout + out.stderr
+    # A fresh checkout has no receipts and no runs folder: it is Git-ignored, and
+    # Git never stores an empty folder. The installer and the approvals create it here.
+    shutil.rmtree(ct / 'runs')
