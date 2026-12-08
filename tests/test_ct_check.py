@@ -931,6 +931,20 @@ class MalformedReceiptTest(unittest.TestCase):
     """A malformed or unreadable receipt is invalid data (exit 1), never a traceback."""
     run_check = CheckTest.run_check
 
+    def test_a_p0_flow_without_a_goal_and_a_list_duplicate_of_are_errors_not_crashes(self):
+        reg = copy.deepcopy(BASE)
+        del reg["flows"][0]["goal"]
+        cases = {"no goal": (reg, None),
+                 "list duplicate_of": (BASE, [bug("B0", severity="low"),
+                                              bug("B1", severity="low", status="duplicate", duplicate_of=["B0"])])}
+        for name, (registry, bugs) in cases.items():
+            with self.subTest(name):
+                code, out = self.run_check(registry, bugs=bugs, extra_args=("--json", "--require-ready"))
+                self.assertNotIn("Traceback", out)
+                data = json.loads(out.strip().splitlines()[-1])
+                self.assertEqual(code, 1, data)
+                self.assertNotEqual(data["verdict"], "READY")
+
     def test_malformed_receipts_are_errors_not_crashes(self):
         def unreadable(root):
             (root / ".clickthrough/runs/r1/evidence/F1.json").write_text("[1, 2]")
@@ -1470,6 +1484,52 @@ class FlakyGateTest(unittest.TestCase):
         # A run whose steps really could not run is recorded so in the ledger, and stays out of the rule.
         unchecked = [{"expected": "home visible", "observed": "not run", "passed": False, "outcome": "not_checked"}]
         code, data = self.check(history_registry(), both(earlier_failure(assertions=unchecked), snapshot))
+        self.assertEqual((code, data["verdict"], data["flaky"]), (0, "READY", []), data)
+
+    def snapshot(self, root):
+        out = subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "ct-history.py"), "snapshot", "--json"],
+                             cwd=root, capture_output=True, text=True)
+        self.assertEqual(out.returncode, 0, out.stderr)
+
+    @staticmethod
+    def edit_ledger(change):
+        def edit(root):
+            path = root / ".clickthrough/history.jsonl"
+            lines = [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+            for line in lines:
+                if line.get("key") == FAILED_IN:
+                    change(line)
+            path.write_text("".join(json.dumps(line) + "\n" for line in lines))
+        return edit
+
+    def test_a_ledger_not_checked_mark_does_not_hide_a_live_observed_failure(self):
+        # The ledger is an unsealed file: its word that steps could not run counts only when the receipt agrees.
+        mark = self.edit_ledger(lambda line: line.update(not_checked=True))
+        code, data = self.check(history_registry(), both(earlier_failure(), self.snapshot, mark))
+        self.assertEqual(code, 2, data)
+        self.assertEqual([i["failed_in"] for i in data["flaky"]], [[FAILED_IN]])
+
+    def test_relabelling_a_ledgered_observed_failure_keeps_it_a_failure(self):
+        reg = history_registry()
+        reg["flows"][0].update(status="fail", failure_class="FLOW_BROKEN", finding="home is missing")
+        current = ".clickthrough/runs/r1/evidence/F1/result.json"
+
+        def relabel(root):   # after the ledger recorded the observed failure
+            receipt = json.loads((root / current).read_text())
+            for a in receipt["assertions"]:
+                if not a["passed"]:
+                    a["outcome"] = "not_checked"
+            atomic_json(root / current, receipt)
+        code, data = self.check(reg, both(self.snapshot, relabel), bugs=[])
+        self.assertNotIn("F1", data["not_checked"])
+        self.assertTrue(any("F1: fail but names no bug" in e for e in data["errors"]), data["errors"])
+        self.assertNotEqual(data["verdict"].split(" (")[0], "READY")
+
+    def test_an_old_ledger_record_of_a_not_checked_run_defers_to_its_receipt(self):
+        # Written before the ledger recorded not_checked: the untouched receipt decides, as it did then.
+        unchecked = [{"expected": "home visible", "observed": "not run", "passed": False, "outcome": "not_checked"}]
+        old = self.edit_ledger(lambda line: line.pop("not_checked", None))
+        code, data = self.check(history_registry(), both(earlier_failure(assertions=unchecked), self.snapshot, old))
         self.assertEqual((code, data["verdict"], data["flaky"]), (0, "READY", []), data)
 
     def test_a_pruned_failure_kept_by_the_ledger_still_counts(self):

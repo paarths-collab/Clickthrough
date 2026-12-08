@@ -911,8 +911,8 @@ def executed_failures(root):
     """Executed failing receipts on record, for the readiness gate and ct.py record: live receipts plus the
     ct-history ledger, so a failure removed by ct-prune.py still counts. Each is
     {key, flow_id, product_sha256, test_sha256s, problems, ledger_not_checked}; problems is [] for a receipt that
-    validates. ledger_not_checked is None when the ledger has no record of the receipt, else whether the ledger
-    recorded it as a run whose steps could not run (a record written before that was recorded reads as False).
+    validates. ledger_not_checked is None when the ledger has no record of the receipt or its record predates
+    the field, else whether the ledger recorded it as a run whose steps could not run.
     test_sha256s lists every test hash on record for it (the receipt's and the ledger's), with None when
     one is unknown, so a caller matching on the test can treat an unknown hash as a match. The flow definition
     is not compared: no approval pins it, so editing it must not free a pass.
@@ -963,8 +963,9 @@ def executed_failures(root):
         problems = list(problems_by_key.get(key, []))
         if key in live and not history.same_facts(live[key], fact):
             problems.append('the receipt on disk no longer matches its ct-history ledger record')
+        # A record written before the ledger kept not_checked has None: the live receipt decides then.
         add(key, fact['flow_id'], fact['product_sha256'], fact.get('test_sha256'), problems,
-            ledger_not_checked=fact.get('not_checked') is True)
+            ledger_not_checked=fact.get('not_checked') if isinstance(fact.get('not_checked'), bool) else None)
     return [found[k] for k in sorted(found)]
 
 

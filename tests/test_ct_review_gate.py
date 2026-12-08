@@ -319,6 +319,31 @@ class WalkedPassReviewTest(unittest.TestCase):
         self.assertIn("does not list in `examined` the captures it opened of the agent-reported passes F1",
                       result["verdict"])
 
+    def test_a_review_with_findings_must_still_list_the_captures_its_packet_held(self):
+        def mutate(root):
+            self.walk(root)
+            self.review(root, findings=[{"id": "R1", "target": "F1", "kind": "other", "statement": "naming",
+                                         "severity": "low"}])
+        code, result = self.gate(mutate, "--require-review", "--accept-agent-reported")
+        self.assertEqual(code, 2, result)
+        self.assertEqual(result["reviews"]["status"], "unexamined")
+
+    def test_a_sealed_record_with_a_malformed_examined_entry_is_invalid_not_a_crash(self):
+        def mutate(root):
+            sha = self.walk(root)
+            self.review(root, examined=[{"flow": "F1", "captures": [sha]}])
+            path = next((root / ".clickthrough/runs/r1/reviews").glob("*.json"))
+            record = json.loads(path.read_text())
+            record["examined"] = [{"flow": ["F1"], "captures": [sha]}]
+            record["agent_reported_passes"] = [{"flow": {"x": 1}, "copied": True, "captures": [sha]}]
+            record["record_sha256"] = review_record_hash(record)
+            path.write_text(json.dumps(record))
+        code, out = self.run_check(BASE, mutate=mutate, extra_args=("--json", "--require-ready", "--require-review",
+                                                                    "--accept-agent-reported"))
+        self.assertNotIn("Traceback", out)
+        result = json.loads(out)
+        self.assertNotEqual(result["verdict"].split(" ")[0], "READY")
+
     def test_a_walk_the_reviewed_packet_did_not_show_is_unseen(self):
         def mutate(root):
             # The review is current (same product and flows.yaml) but was built before the walk's capture existed.

@@ -243,18 +243,24 @@ def read_reviews(root, run_ids, product_sha256, registry_sha256, walked=None):
                 shown, examined = {}, {}
                 for key, into in (("agent_reported_passes", shown), ("examined", examined)):
                     for entry in record.get(key) if isinstance(record.get(key), list) else []:
-                        if isinstance(entry, dict) and (key == "examined" or entry.get("copied") is True) \
+                        # Entries of any other shape count for nothing (a sealed record is not proof of shape).
+                        if isinstance(entry, dict) and isinstance(entry.get("flow"), str) \
+                                and (key == "examined" or entry.get("copied") is True) \
                                 and isinstance(entry.get("captures"), list):
-                            into.setdefault(entry.get("flow"), set()).update(
+                            into.setdefault(entry["flow"], set()).update(
                                 c for c in entry["captures"] if isinstance(c, str))
-                missed = sorted(fid for fid, hashes in walked.items() if not hashes <= examined.get(fid, set()))
-                if not record["findings"] and missed:
-                    # "No findings" says nothing unless the reviewer says what it looked at.
+                shown_flows = {fid for fid, hashes in walked.items() if hashes and hashes <= shown.get(fid, set())}
+                # Whatever it found, a review says which captures it opened of the walks its packet showed;
+                # one with no findings must list every walk. Otherwise it does not count as current.
+                required = set(walked) if not record["findings"] else shown_flows
+                missed = sorted(fid for fid in required if not walked[fid] <= examined.get(fid, set()))
+                if missed:
                     current = False
-                    not_current = ("records no findings and does not list in `examined` the captures it opened of "
-                                   "the agent-reported passes " + ", ".join(missed[:10]))
+                    not_current = (("records no findings and " if not record["findings"] else "")
+                                   + "does not list in `examined` the captures it opened of the agent-reported passes "
+                                   + ", ".join(missed[:10]))
                 else:
-                    seen.update(fid for fid, hashes in walked.items() if hashes and hashes <= shown.get(fid, set()))
+                    seen.update(shown_flows)
             block["records"].append({
                 "review_id": rid, "run_id": run_id, "kind": record.get("kind"),
                 "reviewer": {k: reviewer.get(k) for k in ("harness", "model", "fresh_session")},
@@ -635,13 +641,26 @@ def main():
     command_unbound = {}  # flow id -> the command of its executed pass, which does not name the flow's test file
     suite_commands = []  # executed passes run with --suite-command: the command names no test file, by declaration
     walk_captures = {}  # sha256 of a capture -> agent-reported passes that list it (one picture, two walks: warned)
+    ledger_cache = []
+
+    def ledgered_failure(flow):
+        """The executed-failure record (live receipt plus ct-history ledger) of a flow's current receipt, or {}.
+        A receipt relabelled not checked after the ledger recorded an observed failure stays a failure."""
+        if not ledger_cache:
+            try:
+                ledger_cache.append({x["key"]: x for x in executed_failures(root)})
+            except ValueError:
+                ledger_cache.append({})  # reported where the history is compared with passes
+        return ledger_cache[0].get(str((flow.get("last_run") or {}).get("result"))) or {}
+
     if stage >= 3:
         current = identity(root)
         support = support_digest(root, data)
         for f in flows:
             fid, status = f.get("id"), f.get("status")
             receipt = read_receipt(root, f) if status in ("pass", "fail") else None
-            if status == "fail" and not_checked_reasons(receipt) is not None:
+            if status == "fail" and not_checked_reasons(receipt) is not None \
+                    and ledgered_failure(f).get("ledger_not_checked") is not False:
                 # A step that could not run is not an observed failure (docs/quickstart.md): the flow is
                 # reported as not checked, needs no bug, and can never count as a pass.
                 not_checked[fid] = not_checked_reasons(receipt)
@@ -776,10 +795,13 @@ def main():
                         live = json.loads(local_file(root, x["key"]).read_text(encoding="utf-8"))
                     except (OSError, ValueError):
                         live = None
+                    # Not checked only when nothing on record says an observed failure: the ledger (once it
+                    # recorded the field) and the receipt still on disk must both say steps could not run.
+                    live_unchecked = live is None or (not x["problems"] and not_checked_reasons(live) is not None)
                     if x["ledger_not_checked"] is not None:
-                        unchecked = x["ledger_not_checked"]
+                        unchecked = x["ledger_not_checked"] and live_unchecked
                     else:
-                        unchecked = not x["problems"] and not_checked_reasons(live) is not None
+                        unchecked = live is not None and live_unchecked
                     if unchecked:
                         continue
                     failed_in.append(x["key"])
@@ -866,7 +888,9 @@ def main():
                     for f in kept:
                         if f.get("status") != "pass":
                             warn(f"bug {b.get('id')}: fixed, but its flow {f.get('id')} is {f.get('status')}, not pass")
-                if b.get("status") == "duplicate" and (b.get("duplicate_of") not in bug_ids or b.get("duplicate_of") == b.get("id")):
+                if b.get("status") == "duplicate" and (not isinstance(b.get("duplicate_of"), str)
+                                                       or b.get("duplicate_of") not in bug_ids
+                                                       or b.get("duplicate_of") == b.get("id")):
                     err(f"bug {b.get('id')}: duplicate needs a different registered duplicate_of")
                 elif b.get("status") == "duplicate":
                     # A duplicate leaves the verdict, so it must point at a bug that stays in it and is
@@ -1061,7 +1085,7 @@ def main():
         except (OSError, ValueError, KeyError, TypeError, AttributeError, yaml.YAMLError) as exc:
             err(f"invalid coverage.yaml: {exc}")
         p0_sids = {sid for f in flows if f.get("priority") == "P0" for sid in f.get("surfaces", [])}
-        p0_gids = {f["goal"] for f in flows if f.get("priority") == "P0"}
+        p0_gids = {f.get("goal") for f in flows if f.get("priority") == "P0" and isinstance(f.get("goal"), str)}
         for entity in surfaces + items("goals"):
             if entity["id"] not in p0_sids | p0_gids or entity.get("excluded"):
                 continue
