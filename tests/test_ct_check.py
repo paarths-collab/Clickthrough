@@ -224,6 +224,43 @@ class CheckTest(unittest.TestCase):
         code, out = self.run_check(BASE, bugs=[bug])
         self.assertIn("fixed needs fixed_in", out)
 
+    def test_serious_traced_bug_cannot_be_closed_by_declaration(self):
+        bug = {"id": "B9", "title": "Other tenants' invoices visible", "severity": "critical", "status": "fixed",
+               "how_known": "traced", "fixed_in": {"commit": "x", "run": "nope"}}
+        code, out = self.run_check(BASE, bugs=[bug], extra_args=["--require-ready"])
+        self.assertEqual(code, 1, out)
+        self.assertEqual(self.verdict(out), "CANNOT TELL (fix the errors above first)")
+        self.assertIn("bug B9: a critical bug marked fixed lists no flow; add the flow that proves the fix", out)
+        self.assertIn("bug B9: fixed_in.run 'nope' is not a run on record", out)
+        high = dict(bug, severity="high", flows=["F1"])
+        code, out = self.run_check(BASE, bugs=[high], extra_args=["--require-ready"])
+        self.assertEqual(code, 1, out)
+        self.assertNotIn("lists no flow", out)
+        self.assertIn("fixed_in.run 'nope' is not a run on record", out)
+
+    def test_serious_fixed_bug_with_a_flow_and_a_run_on_record_is_accepted(self):
+        bug = {"id": "B9", "title": "Other tenants' invoices visible", "severity": "critical", "status": "fixed",
+               "how_known": "traced", "flows": ["F1"], "fixed_in": {"commit": "x", "run": "r1"}}
+        code, out = self.run_check(BASE, bugs=[bug], extra_args=["--require-ready"])
+        self.assertEqual((code, self.verdict(out)), (0, "READY"), out)
+        # A pruned run counts when the ct-history ledger kept one of its receipts.
+        def ledger(root):
+            (root / ".clickthrough/history.jsonl").write_text(json.dumps({
+                "key": ".clickthrough/runs/r0/evidence/a1/result.json", "flow_id": "F1", "run_id": "r0",
+                "attempt": "a1", "recorded_at": "2026-01-01T00:00:00+00:00", "status": "pass",
+                "product_sha256": "old", "evidence_source": "executed", "test_sha256": "t", "commit": "x"}) + "\n")
+        bug["fixed_in"]["run"] = "r0"
+        code, out = self.run_check(BASE, bugs=[bug], extra_args=["--require-ready"])
+        self.assertIn("fixed_in.run 'r0' is not a run on record", out)
+        code, out = self.run_check(BASE, bugs=[bug], mutate=ledger, extra_args=["--require-ready"])
+        self.assertEqual((code, self.verdict(out)), (0, "READY"), out)
+
+    def test_medium_fixed_bug_keeps_its_old_rule(self):
+        bug = {"id": "B9", "title": "Typo on the home page", "severity": "medium", "status": "fixed",
+               "how_known": "read", "fixed_in": {"commit": "x", "run": "nope"}}
+        code, out = self.run_check(BASE, bugs=[bug], extra_args=["--require-ready"])
+        self.assertEqual((code, self.verdict(out)), (0, "READY"), out)
+
     def test_p0_inflation_warning(self):
         reg = copy.deepcopy(BASE)
         template = reg["flows"][0]

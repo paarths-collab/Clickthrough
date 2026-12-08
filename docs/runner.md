@@ -136,7 +136,11 @@ One policy applies to reports and CI:
 - Invalid/missing/stale evidence, inventory, cards or coverage prevents READY.
 - Confirmed open critical/high bugs block readiness regardless of flow priority.
   `wont_fix` does not waive a critical/high finding. Unconfirmed serious findings
-  produce CANNOT TELL, likely NOT READY.
+  produce CANNOT TELL, likely NOT READY. A critical/high bug marked `fixed` is
+  invalid data unless it lists at least one flow and `fixed_in.run` names a run
+  on record (a readable `.clickthrough/runs/<run>/run.json`, or a receipt of
+  that run in the `ct-history.py` ledger once the folder is pruned). A bug only
+  traced or read is closed by adding the flow that proves the fix and running it.
 - P0 failures mean NOT READY. Every catalogued flow must actually run; blocked
   and traced flows are reported separately, never counted as executed.
 - All required coverage checks must pass (or be explicitly not applicable).

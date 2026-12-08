@@ -28,6 +28,7 @@ import os
 import re
 import sys
 from collections import Counter, defaultdict
+from pathlib import Path
 
 try:
     import yaml
@@ -245,6 +246,28 @@ def probe_outcome(root, flow):
             warnings.append(f"{flow.get('id')}: probe {pid} passed with its before-check turned off: "
                             "stale data not ruled out")
     return ("probe " + ", ".join(problems)) if problems else None, warnings
+
+
+def run_on_record(root, run_id):
+    """Whether run_id names a run that happened: a readable .clickthrough/runs/<run>/run.json of that run, or
+    a receipt of that run in the ct-history ledger (the folder may have been pruned)."""
+    if not isinstance(run_id, str) or not run_id or "/" in run_id or "\\" in run_id or run_id in (".", ".."):
+        return False
+    try:
+        meta = json.loads(local_file(root, f".clickthrough/runs/{run_id}/run.json").read_text(encoding="utf-8"))
+        if isinstance(meta, dict) and meta.get("run_id") == run_id:
+            return True
+    except (OSError, ValueError):
+        pass
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("ct_history", os.path.join(os.path.dirname(os.path.abspath(__file__)), "ct-history.py"))
+    history = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(history)
+    try:
+        ledger = history.read_ledger(Path(root))[0]
+    except history.Invalid:
+        return False
+    return any(fact["run_id"] == run_id for fact in ledger.values())
 
 
 def main():
@@ -585,6 +608,17 @@ def main():
                     fixed = b.get("fixed_in")
                     if not isinstance(fixed, dict) or not fixed.get("commit") or not fixed.get("run"):
                         err(f"bug {b.get('id')}: fixed needs fixed_in (commit and the run that proved it)")
+                    elif b.get("severity") in ("critical", "high"):
+                        # A serious bug is closed by a run that exists, of a flow that shows the fix,
+                        # not by declaration (D2-6). The run may be pruned if the ledger kept it.
+                        if not (b.get("flows") or []):
+                            err(f"bug {b.get('id')}: a {b.get('severity')} bug marked fixed lists no flow; add the "
+                                "flow that proves the fix to flows.yaml and to the bug's `flows`, run it, and "
+                                "name that run in fixed_in.run")
+                        if not run_on_record(root, fixed.get("run")):
+                            err(f"bug {b.get('id')}: fixed_in.run {fixed.get('run')!r} is not a run on record (no "
+                                ".clickthrough/runs/<run>/run.json and no ct-history ledger entry); name the run "
+                                "that proved the fix")
                 if b.get("status") == "duplicate" and (b.get("duplicate_of") not in bug_ids or b.get("duplicate_of") == b.get("id")):
                     err(f"bug {b.get('id')}: duplicate needs a different registered duplicate_of")
                 for fid in b.get("flows") or []:
