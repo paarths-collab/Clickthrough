@@ -1,0 +1,118 @@
+#!/usr/bin/env python3
+"""Claude Code Stop hook: before the agent says it is done, tell it when evidence is stale or failing.
+
+Reads the hook JSON on stdin. Allows silently when the project has no registry,
+when the product is unchanged since the last evaluation, or when a stop hook is
+already continuing the turn. Otherwise runs `ct-check.py --json` (no model calls,
+bounded by a timeout) and blocks at most once per product fingerprint. When the
+check cannot run it allows and says the result is unverified. It only reads and
+reports: it never edits the product, the registry or settings, and never runs
+the project's tests. Its one write is a small state file under .clickthrough/runs/.
+"""
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+STATE = '.clickthrough/runs/hook-state.json'
+TIMEOUT = 30  # seconds for the checker; override with CT_HOOK_TIMEOUT
+STALE = re.compile(r'^(\S+): (?:stale result|flow expectations changed)')
+FAILING = ('fail', 'likely_broken')
+
+
+def allow(message=None):
+    print(json.dumps({'systemMessage': message}) if message else '{}')
+
+
+def find_root(start):
+    for base in (os.environ.get('CLAUDE_PROJECT_DIR'), start):
+        if base:
+            path = Path(base).resolve()
+            for candidate in (path, *path.parents):
+                if (candidate / '.clickthrough/flows.yaml').is_file():
+                    return candidate
+    return None
+
+
+def short(ids):
+    return ', '.join(ids[:8]) + (f' (+{len(ids) - 8} more)' if len(ids) > 8 else '')
+
+
+def evaluate(root, here):
+    """Return ('clear'|'blocked'|'unverified', text)."""
+    timeout = TIMEOUT
+    try:
+        timeout = float(os.environ.get('CT_HOOK_TIMEOUT', TIMEOUT))
+        run = subprocess.run([sys.executable, str(here / 'ct-check.py'), '--json'], cwd=root,
+                             capture_output=True, text=True, timeout=timeout)
+        report = json.loads(run.stdout)
+        if run.returncode not in (0, 1, 2) or not isinstance(report, dict):
+            raise ValueError(f'checker exited {run.returncode}')
+    except subprocess.TimeoutExpired:
+        return 'unverified', f'Clickthrough check timed out after {timeout:g}s: product changes are unverified.'
+    except (OSError, ValueError) as exc:
+        return 'unverified', f'Clickthrough check could not run ({exc}): product changes are unverified.'
+    errors = [e for e in report.get('errors') or [] if isinstance(e, str)]
+    stale = sorted({m.group(1) for m in map(STALE.match, errors) if m})
+    failing = sorted(f['id'] for f in report.get('flows') or []
+                     if isinstance(f, dict) and f.get('status') in FAILING and isinstance(f.get('id'), str))
+    if not stale and not failing:
+        if errors:
+            return 'unverified', (f'Clickthrough audit data has {len(errors)} error(s), so changes are unverified. '
+                                  f'First: {errors[0][:200]}')
+        return 'clear', ''
+    command = 'python3 .clickthrough/bin/ct.py recheck' if (root / '.clickthrough/bin/ct.py').is_file() \
+        else f'python3 {here / "ct.py"} recheck'
+    parts = []
+    if stale:
+        parts.append('stale evidence (product changed since they last ran): ' + short(stale))
+    if failing:
+        parts.append('failing: ' + short(failing))
+    return 'blocked', ('Clickthrough: do not report this as verified yet. Flows with ' + '; '.join(parts) + '. '
+                       f'Next: run `{command}`, re-run each listed flow with `ct.py run` (see .clickthrough/guide.md), '
+                       'or tell the user plainly that these flows are unverified.')
+
+
+def main():
+    try:
+        event = json.load(sys.stdin)
+    except ValueError:
+        event = {}
+    event = event if isinstance(event, dict) else {}
+    if event.get('stop_hook_active'):
+        return allow()
+    root = find_root(event.get('cwd') or os.getcwd())
+    if root is None:
+        return allow()
+    here = Path(__file__).resolve().parent
+    sys.path.insert(0, str(here))
+    try:
+        from ct_core import atomic_json, identity
+        fingerprint = identity(root)['product_sha256']
+    except Exception as exc:
+        return allow(f'Clickthrough hook could not fingerprint the product ({exc}): changes are unverified.')
+    try:
+        previous = json.loads((root / STATE).read_text()).get('fingerprint')
+    except (OSError, ValueError, AttributeError):
+        previous = None
+    if previous == fingerprint:
+        return allow()
+    outcome, text = evaluate(root, here)
+    try:
+        atomic_json(root / STATE, {'version': 1, 'fingerprint': fingerprint, 'outcome': outcome})
+    except OSError:
+        pass
+    if outcome == 'blocked':
+        print(json.dumps({'decision': 'block', 'reason': text}))
+    else:
+        allow(text or None)
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except Exception as exc:  # a broken hook must never trap the agent
+        allow(f'Clickthrough hook failed ({exc}): changes are unverified.')
+    sys.exit(0)
