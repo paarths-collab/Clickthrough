@@ -267,7 +267,8 @@ the project files taken before and after showed that nothing was written.
 - **With Claude Code:** a session in which a person approved the project-scope
   server, a call that runs into the timeout, and very large results.
 - **Other clients:** besides Claude Code, only the official MCP Python SDK 2.3.0
-  was driven, over stdio, on Python 3.13 (client) with the server on Python 3.9.
+  was driven, over stdio, on Python 3.13 (client) with the server on Python 3.11
+  (102 checks, all passed).
   Other desktop or editor clients and other SDKs (TypeScript, Go and so on) were
   not run against it.
 - Handshake versions older than 2025-11-25 and the 2025-03-26 batch path are

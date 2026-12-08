@@ -577,6 +577,7 @@ class CommandNamesTestFileTest(unittest.TestCase):
                    (['python', '-B', '-m', 'pytest', '-vv', '--color', 'no', P], P),
                    (['python3', '-m', 'unittest', '-v', P], P), (['python3', '-m', 'unittest', 'tests.test_login'], P),
                    (['node', T], T), (['node', '--test', '--test-reporter=spec', T], T),
+                   (['node', '--test', '--trace-warnings', '--trace-uncaught', T], T),
                    (['npx', 'playwright', 'test', T, '--headed', '--project=chromium', '--workers', '2',
                      '--reporter=list', '--config=playwright.config.ts'], T),
                    (['pnpm', 'playwright', 'test', T], T), (['yarn', 'playwright', 'test', T], T),

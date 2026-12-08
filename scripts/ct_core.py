@@ -564,7 +564,7 @@ RUNNER_SPECS = {
     # Not -O or -OO: they strip assert statements, so a test that checks with assert cannot fail.
     'python': _spec(('-B', '-u', '-E', '-I', '-q', '-b', '-bb'), 'BuEIqb'),
     'node': _spec(('--no-warnings', '--enable-source-maps', '--trace-uncaught', '--trace-warnings')),
-    'node --test': _spec(('--no-warnings', '--enable-source-maps'), '',
+    'node --test': _spec(('--no-warnings', '--enable-source-maps', '--trace-uncaught', '--trace-warnings'), '',
                          {'--test-reporter': {'spec', 'tap', 'dot', 'junit', 'lcov'},
                           '--test-reporter-destination': 'output', '--test-timeout': NUMBER,
                           '--test-concurrency': NUMBER}),
