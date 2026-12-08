@@ -369,7 +369,16 @@ class TestRouteDecoratorsScale(unittest.TestCase):
     def test_a_joining_step_that_stops_can_be_skipped_and_the_rest_runs_once(self):
         files = {"app.py": "from flask import Flask\napp = Flask(__name__)\n@app.get('/a')\ndef a():\n    pass\n",
                  "web/main.jsx": ("import { Route } from 'react-router-dom';\n"
-                                  "export const r = <Route path=\"/home\" element={<Home />} />;\n")}
+                                  "export const r = <Route path=\"/home\" element={<Home />} />;\n"),
+                 # Item kinds found per file without a joining step: a second call reads these files again.
+                 "package.json": package("next", "react", "react-router-dom"),
+                 "app/dash/page.tsx": "export default function D() {}\n",
+                 "pages/about.tsx": "export default function A() {}\n",
+                 "pages/api/hello.ts": "export default function handler(req, res) {}\n",
+                 "public/index.html": "<div id=root></div>\n",
+                 "crontab": "# nightly\n0 3 * * * /usr/bin/backup\n@daily /usr/bin/rotate\n",
+                 "vercel.json": json.dumps({"crons": [{"path": "/api/a", "schedule": "0 1 * * *"},
+                                                      {"path": "/api/b", "schedule": "0 2 * * *"}]})}
         with tempfile.TemporaryDirectory() as tmp:
             build(tmp, files)
             whole = inventory.scan(tmp, [])
@@ -391,6 +400,14 @@ class TestRouteDecoratorsScale(unittest.TestCase):
         self.assertIn(("route", "GET /a"), routes)
         self.assertIn(("page", "/home"), {(i["kind"], i["what"]) for i in whole})
         self.assertNotIn(("page", "/home"), routes)
+        kinds = {("page", "/dash"), ("page", "/about"), ("page", "/index.html"), ("route", "ANY /api/hello"),
+                 ("job", "0 3 * * * /usr/bin/backup"), ("job", "@daily /usr/bin/rotate"),
+                 ("job", "cron 0 1 * * * /api/a"), ("job", "cron 0 2 * * * /api/b")}
+        self.assertLessEqual(kinds, {(i["kind"], i["what"]) for i in whole})
+        self.assertLessEqual(kinds, set(routes))
+        # Apart from the skipped step's page, the resumed call found exactly what one plain call finds.
+        key = lambda i: (i["kind"], i["what"], i["where"])   # noqa: E731
+        self.assertEqual(sorted(map(key, items)), sorted(key(i) for i in whole if i["what"] != "/home"))
 
 
 class TestOtherProjectsUnchanged(unittest.TestCase):

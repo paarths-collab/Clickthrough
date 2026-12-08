@@ -2050,6 +2050,13 @@ def scan(root, diagnostics=None, state=None, step=None):
     state = state if state is not None else {}
     found = state.setdefault("found", [])
     seen = state.setdefault("seen", set())
+
+    def once(key):
+        # Items one file gives without its own `seen` check: a call that resumes with `state` reads the file again.
+        if key in seen:
+            return False
+        seen.add(key)
+        return True
     client = state.setdefault("client", {})
     package_cache = state.setdefault("package_cache", {})
     pyfiles = state.setdefault("pyfiles", {})
@@ -2087,7 +2094,7 @@ def scan(root, diagnostics=None, state=None, step=None):
                 continue
             is_test = is_test_path(rel)
             page = page_from_path(rel)
-            if page and not is_test:
+            if page and not is_test and once(("path page", rel)):
                 found.append({"kind": "page", "what": page or "/", "where": f"{rel}:1", "test": False})
             api_path = api_from_path(rel)
             lines = read_lines(path, rel, diagnostics)
@@ -2128,7 +2135,7 @@ def scan(root, diagnostics=None, state=None, step=None):
                         found.append({"kind": kind, "what": what, "where": f"{rel}:{number}", "test": False})
             mcp_file = ("tools/list" in text or "McpServer" in text or "modelcontextprotocol" in text
                         or "FastMCP" in text) and not is_test
-            if name.endswith(".html") and not is_test:
+            if name.endswith(".html") and not is_test and once(("html page", rel)):
                 found.append({"kind": "page", "what": "/" + name, "where": f"{rel}:1", "test": False})
             for number, line in enumerate(lines, 1):
                 if len(line) > 600:
@@ -2159,18 +2166,22 @@ def scan(root, diagnostics=None, state=None, step=None):
                             continue
                         seen.add(key)
                         found.append({"kind": kind, "what": what, "where": f"{rel}:{number}", "test": is_test})
-            if api_path and "/pages/" in "/" + rel and not name.startswith("+server") and not is_test:
+            if (api_path and "/pages/" in "/" + rel and not name.startswith("+server") and not is_test
+                    and once(("pages api route", rel))):
                 found.append({"kind": "route", "what": "ANY " + api_path, "where": f"{rel}:1", "test": False})
             if name == "crontab":
                 for number, line in enumerate(lines, 1):
-                    if line.strip() and not line.lstrip().startswith("#") and (line.lstrip().startswith("@") or len(line.split()) >= 6):
+                    if (line.strip() and not line.lstrip().startswith("#")
+                            and (line.lstrip().startswith("@") or len(line.split()) >= 6) and once(("crontab job", rel, number))):
                         found.append({"kind": "job", "what": line.strip(), "where": f"{rel}:{number}", "test": is_test})
             if name == "vercel.json":
                 try:
-                    data = json.load(open(path, encoding="utf-8"))
-                    for cron in data.get("crons", []):
-                        found.append({"kind": "job", "what": f"cron {cron.get('schedule')} {cron.get('path')}",
-                                      "where": f"{rel}:1", "test": False})
+                    with open(path, encoding="utf-8") as handle:
+                        data = json.load(handle)
+                    for number, cron in enumerate(data.get("crons", [])):
+                        if once(("vercel cron", rel, number)):
+                            found.append({"kind": "job", "what": f"cron {cron.get('schedule')} {cron.get('path')}",
+                                          "where": f"{rel}:1", "test": False})
                 except (ValueError, OSError):
                     pass
     def aspnet_routes():
