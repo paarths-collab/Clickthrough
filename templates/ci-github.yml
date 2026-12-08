@@ -73,8 +73,9 @@ jobs:
       # production) are not run here and stay unverified, so the verdict cannot be
       # READY until they are covered. When a credential named in the registry is not
       # set (a pull request from a fork gets no secrets), no flow is run: the step
-      # exits 2 with a warning and the gate reports CANNOT TELL, not a product failure. The same command works in a pre-push hook or
-      # on your own machine: see docs/github-checks.md.
+      # exits 2 with a warning and the gate reports CANNOT TELL, not a product
+      # failure. The same command works in a pre-push hook or on your own machine:
+      # see docs/github-checks.md.
       - name: Run every flow
         env:
           # FILL IN: the command that runs ONE test file, with the file appended.
