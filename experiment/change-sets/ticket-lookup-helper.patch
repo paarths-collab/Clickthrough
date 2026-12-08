@@ -1,0 +1,48 @@
+Share the ticket lookup between ticket routes
+
+Three routes loaded a ticket with the same query. Use one helper. No
+behaviour change intended.
+
+diff --git a/server.js b/server.js
+--- a/server.js
++++ b/server.js
+@@ -72,6 +72,10 @@
+     `New reply on "${ticket.subject}"`,
+     `${text}\n\nOpen your ticket: ${baseUrl()}/portal-ticket.html?id=${ticket.id}`
+   );
++}
++
++function findTicket(id) {
++  return db.prepare('SELECT * FROM tickets WHERE id = ?').get(Number(id)) || null;
+ }
+ 
+ function setStatus(ticket, status, actor) {
+@@ -304,9 +308,8 @@
+   }
+ 
+   if (method === 'POST' && (m = p.match(/^\/api\/tickets\/(\d+)\/messages$/))) {
+-    const ticket = db.prepare('SELECT * FROM tickets WHERE id = ?').get(Number(m[1]));
++    const ticket = findTicket(m[1]);
+     if (!ticket) return json(res, 404, { error: 'Ticket not found.' });
+-    if (user.role === 'customer' && ticket.customer_id !== user.id) return json(res, 404, { error: 'Ticket not found.' });
+     const text = clean(body.body);
+     if (!text) return json(res, 400, { error: 'Write a message first.' });
+     const internal = isStaff(user) && body.internal ? 1 : 0;
+@@ -329,7 +332,7 @@
+   }
+ 
+   if (method === 'PATCH' && (m = p.match(/^\/api\/tickets\/(\d+)$/))) {
+-    const ticket = db.prepare('SELECT * FROM tickets WHERE id = ?').get(Number(m[1]));
++    const ticket = findTicket(m[1]);
+     if (!ticket) return json(res, 404, { error: 'Ticket not found.' });
+     if (user.role === 'customer') {
+       if (ticket.customer_id !== user.id) return json(res, 404, { error: 'Ticket not found.' });
+@@ -393,7 +396,7 @@
+   }
+ 
+   if (method === 'POST' && (m = p.match(/^\/api\/tickets\/(\d+)\/reply-and-close$/))) {
+-    const ticket = db.prepare('SELECT * FROM tickets WHERE id = ?').get(Number(m[1]));
++    const ticket = findTicket(m[1]);
+     if (!ticket) return json(res, 404, { error: 'Ticket not found.' });
+     const text = clean(body.body);
+     if (!text) return json(res, 400, { error: 'Write a message first.' });

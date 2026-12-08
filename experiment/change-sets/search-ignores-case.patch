@@ -1,0 +1,18 @@
+Make inbox search ignore case
+
+Searching for "refund" did not find "Refund not received". Compare in
+lower case.
+
+diff --git a/server.js b/server.js
+--- a/server.js
++++ b/server.js
+@@ -256,7 +256,8 @@
+     else if (query.assignee === 'none') where.push('t.assignee_id IS NULL');
+     else if (query.assignee) { where.push('t.assignee_id = ?'); args.push(Number(query.assignee)); }
+     if (query.q) {
+-      where.push('(instr(t.subject, ?) > 0 OR instr(t.description, ?) > 0)');
++      // Search is not case-sensitive (PRD 9).
++      where.push('(instr(lower(t.subject), lower(?)) > 0 OR instr(lower(t.description), lower(?)) > 0)');
+       args.push(query.q, query.q);
+     }
+     const filter = where.length ? `WHERE ${where.join(' AND ')}` : '';

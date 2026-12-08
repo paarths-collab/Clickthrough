@@ -18,9 +18,34 @@ python3 scripts/ct-benchmark.py experiment/scorecard.csv
 ```
 
 The summarizer groups exact product commit/harness/model/audit-index cohorts and
-reports medians. It labels cohorts with insufficient repeats instead of claiming a
-comparison. Track time to reproduce, repeat-run regression recall and cost per
-confirmed issue alongside first-run recall/precision.
+reports medians, cost per confirmed issue (tokens and minutes per found or extra
+real issue) and, for repeat audits, totals of regressions caught and missed,
+false alarms and wrong verdicts. First audits (`audit_index` 1 or blank) and
+repeat audits are listed separately and never pooled. It labels cohorts with
+fewer than two runs per condition, or with unequal budgets, instead of claiming
+a comparison; only comparison-ready repeat cohorts go into the per-model totals.
+
+## Repeat audits
+
+The pack's case rests on later audits: stored flows, tests and bug history should
+catch regressions after a code change faster or more reliably. On
+`sample-app-hard` a first audit cannot show a recall gain (the agent alone finds
+all 25), so measure the repeat audit instead. `experiment/protocol.md` ("Repeat
+audits after a change") has the procedure. The instrument:
+
+- `experiment/change-sets/*.patch`: realistic commits on the hard demo, with
+  regressions, reintroduced kinds of bug, benign refactors and a fix. Hidden
+  key: `experiment/answer-key/change-sets.md`.
+- `experiment/make-workspace.py`: builds a clean workspace with chosen change
+  sets applied (fails if a patch does not apply), carries the first audit's
+  state for the skills condition only, adds the same prior report for both
+  conditions, and prints the product commit and the prompt.
+- `node experiment/answer-key/verify-change-sets.js`: boots the unchanged app
+  and each changed build and shows that each planted defect is present and the
+  benign sets change nothing the probes can observe.
+
+No repeat-audit cohort has been run yet. Until one has, nothing here says
+whether the pack helps on repeat audits.
 
 ## Behavioral eval adapters
 

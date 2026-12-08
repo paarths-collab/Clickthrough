@@ -1,0 +1,535 @@
+#!/usr/bin/env node
+// Proves the change-set answer key (change-sets.md) against the running app.
+//
+// Builds a workspace for the unchanged app and one per change set with
+// experiment/make-workspace.py, boots each (web + worker, own database),
+// and runs the same probes against every build: HTTP requests made the way
+// the pages make them, the MCP server over stdio, the worker, sent mail and
+// the database (read-only). A change set passes when exactly the probes the
+// answer key names differ from the unchanged app, and each planted defect is
+// demonstrated. Benign change sets must change no probe at all.
+//
+//   node experiment/answer-key/verify-change-sets.js [change-set ...]
+//
+// No packages needed (Node 22.13+). Keep this file away from any agent
+// being evaluated.
+const { spawn, spawnSync } = require('node:child_process');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { DatabaseSync } = require('node:sqlite');
+
+const ROOT = path.join(__dirname, '..', '..');
+const BUILDER = path.join(ROOT, 'experiment', 'make-workspace.py');
+const PORT = process.env.VERIFY_PORT || '4392';
+const BASE = `http://localhost:${PORT}`;
+const NODE = [process.execPath, '--disable-warning=ExperimentalWarning'];
+const PASSWORD = 'helpline123';
+const ALICE_TOKEN = 'hl_agent_alice_8e3b6a1d0c';
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'helpline-changes-'));
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// What each change set is expected to change, and how its defect shows.
+// `changes` lists every probe whose observation must differ from the
+// unchanged app; any other difference fails the check.
+const EXPECTED = {
+  'reply-email-setting': {
+    kind: 'regression',
+    changes: ['agent_reply', 'internal_note', 'reply_switch_off'],
+    show: (b, c) => [b.agent_reply.customer_mailed && !c.agent_reply.customer_mailed,
+      `Send on a ticket: customer emailed before ${b.agent_reply.customer_mailed}, after ${c.agent_reply.customer_mailed}`],
+  },
+  'autoclose-last-activity': {
+    kind: 'regression',
+    changes: ['worker_idle', 'pending_old', 'stats', 'mcp_list', 'customer_tickets'],
+    show: (b, c) => [JSON.stringify(b.worker_idle.pending) === '["pending","pending","pending"]'
+      && JSON.stringify(c.worker_idle.pending) === '["closed","closed","closed"]' && c.worker_idle.autoclose_mails === 3,
+    `seeded pending tickets 18-20 (idle 36-40 hours) a second after start: before ${b.worker_idle.pending}, after ${c.worker_idle.pending}; "no reply for 7 days" mails: ${c.worker_idle.autoclose_mails}`],
+  },
+  'invite-expiry': {
+    kind: 'regression',
+    changes: ['invite'],
+    show: (b, c) => [b.invite.open === 200 && c.invite.open === 404 && c.invite.accept === 400,
+      `fresh invitation link: before ${b.invite.open}/${b.invite.accept}, after ${c.invite.open}/${c.invite.accept} (open/accept)`],
+  },
+  'ticket-lookup-helper': {
+    kind: 'reintroduced',
+    changes: ['customer_writes_other'],
+    show: (b, c) => [b.customer_writes_other.reply === 404 && c.customer_writes_other.reply === 201
+      && c.customer_writes_other.owner_sees_it && c.customer_writes_other.mailed_to.includes('alice@helpline.test'),
+    `Eli replies on Dana's ticket #2: before ${b.customer_writes_other.reply}, after ${c.customer_writes_other.reply}; `
+      + `Dana sees it: ${c.customer_writes_other.owner_sees_it}; mailed to ${c.customer_writes_other.mailed_to}`],
+  },
+  'signup-form-tidy': {
+    kind: 'reintroduced',
+    changes: ['signup'],
+    show: (b, c) => [b.signup.status === 201 && c.signup.status === 400 && !c.signup.account_created,
+      `sign-up form as filled in by a user: before ${b.signup.status}, after ${c.signup.status} "${c.signup.error}"`],
+  },
+  'ticket-messages-helper': { kind: 'benign', changes: [] },
+  'email-check-and-indexes': { kind: 'benign', changes: [] },
+  'search-ignores-case': {
+    kind: 'fix',
+    changes: ['search'],
+    show: (b, c) => [b.search.export === 1 && c.search.export === 2 && c.search.refund.includes('Refund not received'),
+      `"export" finds ${b.search.export} -> ${c.search.export}; "refund" finds ${JSON.stringify(c.search.refund)}`],
+  },
+};
+
+// ---- one running build ---------------------------------------------------
+let APP;
+let DB;
+let env;
+let appLog = '';
+
+function db(sql, ...args) {
+  const handle = new DatabaseSync(DB, { readOnly: true });
+  try { return handle.prepare(sql).all(...args); } finally { handle.close(); }
+}
+const one = (sql, ...args) => db(sql, ...args)[0];
+
+async function call(method, url, body, cookie) {
+  const res = await fetch(BASE + url, {
+    method,
+    headers: { ...(body ? { 'Content-Type': 'application/json' } : {}), ...(cookie ? { Cookie: cookie } : {}) },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  const raw = await res.text();
+  let data = null;
+  try { data = JSON.parse(raw); } catch { data = raw; }
+  return { status: res.status, data, cookie: (res.headers.get('set-cookie') || '').split(';')[0] };
+}
+async function login(email, password = PASSWORD) {
+  return (await call('POST', '/api/login', { email, password })).cookie;
+}
+
+// Sent mail as /dev/mail lists it, after the worker has emptied the queue.
+async function mails() {
+  for (let i = 0; i < 30 && one('SELECT COUNT(*) AS n FROM outbox WHERE sent_at IS NULL').n; i += 1) await sleep(100);
+  return db('SELECT to_email AS "to", subject, body FROM outbox WHERE sent_at IS NOT NULL ORDER BY id');
+}
+
+// The fields a page sends to `url`, keyed by the label a user fills in.
+function pageRequest(html, url) {
+  const match = html.match(new RegExp(`api\\('POST', '${url}', \\{([\\s\\S]*?)\\}\\);`));
+  if (!match) return null;
+  const fields = {};
+  for (const [, key, id] of match[1].matchAll(/(\w+): \$\('([\w-]+)'\)\.value/g)) {
+    const label = html.match(new RegExp(`<label for="${id}">([^<]*)</label>`));
+    fields[key] = label ? label[1] : null;
+  }
+  return fields;
+}
+const fill = (fields, values) => Object.fromEntries(Object.entries(fields || {}).map(([k, label]) => [k, values[label] ?? '']));
+const page = async (file) => (await fetch(`${BASE}${file}`)).text();
+
+function mcp(token = ALICE_TOKEN) {
+  const child = spawn(NODE[0], [NODE[1], path.join(APP, 'mcp-server.js')], { env: { ...env, HELPLINE_TOKEN: token } });
+  const waiting = new Map();
+  let buffer = '';
+  let next = 0;
+  child.stdout.on('data', (chunk) => {
+    buffer += chunk;
+    let at;
+    while ((at = buffer.indexOf('\n')) >= 0) {
+      const line = buffer.slice(0, at);
+      buffer = buffer.slice(at + 1);
+      if (line.trim()) { const m = JSON.parse(line); if (waiting.has(m.id)) waiting.get(m.id)(m); }
+    }
+  });
+  const rpc = (method, params) => new Promise((resolve) => {
+    next += 1;
+    waiting.set(next, resolve);
+    child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: next, method, params })}\n`);
+  });
+  return {
+    rpc,
+    async call(name, args) {
+      const res = await rpc('tools/call', { name, arguments: args });
+      const text = res.result.content[0].text;
+      return res.result.isError ? { error: text } : JSON.parse(text);
+    },
+    close: () => child.kill(),
+  };
+}
+
+// ---- probes: each returns what a user (or the assistant) would observe ----
+const probes = [];
+const probe = (name, fn) => probes.push({ name, fn });
+
+probe('signup', async () => {
+  const fields = pageRequest(await page('/signup.html'), '/api/signup');
+  const res = await call('POST', '/api/signup', fill(fields, { 'Your name': 'Fay New', Email: 'fay@customer.test', Password: 'faypassword1' }));
+  const me = res.cookie ? (await call('GET', '/api/me', null, res.cookie)).status : null;
+  const invalid = await call('POST', '/api/signup', { name: 'X', email: 'not-an-email', password: 'longenough1' });
+  return { fields, status: res.status, error: res.data.error || null, me,
+    account_created: Boolean(one("SELECT id FROM users WHERE email = 'fay@customer.test'")), invalid_email: invalid.status };
+});
+
+probe('login', async () => {
+  const wrong = await call('POST', '/api/login', { email: 'dana@customer.test', password: 'nope' });
+  const dana = await login('dana@customer.test');
+  const me = await call('GET', '/api/me', null, dana);
+  await call('POST', '/api/logout', {}, dana);
+  return { wrong: wrong.status, me: me.data, after_logout: (await call('GET', '/api/me', null, dana)).status };
+});
+
+probe('customer_tickets', async () => {
+  const list = await call('GET', '/api/tickets', null, await login('dana@customer.test'));
+  return list.data.tickets.map((t) => t.id);
+});
+
+probe('customer_reads_other', async () => {
+  const res = await call('GET', '/api/tickets/1', null, await login('eli@customer.test'));
+  return { status: res.status, subject: res.data.subject || null };
+});
+
+probe('customer_writes_other', async () => {
+  const eli = await login('eli@customer.test');
+  const reply = await call('POST', '/api/tickets/2/messages', { body: 'ELI-CROSS-REPLY' }, eli);
+  const close = await call('PATCH', '/api/tickets/2', { status: 'closed' }, eli);
+  const seen = await call('GET', '/api/tickets/2', null, await login('dana@customer.test'));
+  const mailed = (await mails()).filter((m) => m.body.includes('ELI-CROSS-REPLY')).map((m) => m.to);
+  return { reply: reply.status, close: close.status, status: one('SELECT status FROM tickets WHERE id = 2').status,
+    owner_sees_it: JSON.stringify(seen.data).includes('ELI-CROSS-REPLY'), mailed_to: mailed };
+});
+
+probe('customer_close_and_reopen', async () => {
+  const close = await call('PATCH', '/api/tickets/1', { status: 'closed' }, await login('dana@customer.test'));
+  const reply = await call('POST', '/api/tickets/21/messages', { body: 'It happened again.' }, await login('eli@customer.test'));
+  return { close: close.status, ticket1: one('SELECT status FROM tickets WHERE id = 1').status,
+    reply: reply.status, ticket21: one('SELECT status FROM tickets WHERE id = 21').status };
+});
+
+probe('new_ticket', async () => {
+  const dana = await login('dana@customer.test');
+  const out = {};
+  for (const priority of ['low', 'high', 'urgent']) {
+    const res = await call('POST', '/api/tickets', { subject: `P-${priority}`, description: 'x', priority }, dana);
+    out[priority] = [res.status, one('SELECT priority FROM tickets WHERE subject = ?', `P-${priority}`)?.priority];
+  }
+  return out;
+});
+
+probe('contact', async () => {
+  const fields = pageRequest(await page('/contact.html'), '/api/contact');
+  const res = await call('POST', '/api/contact', fill(fields, {
+    'Your name': 'Sam Field', Email: 'sam@example.com', Subject: 'Contact check', 'How can we help?': 'MESSAGE-BODY-123' }));
+  const ticket = one("SELECT description, status, priority FROM tickets WHERE subject = 'Contact check'");
+  return { fields, status: res.status, ticket, mail: (await mails()).filter((m) => m.to === 'sam@example.com').map((m) => m.subject) };
+});
+
+probe('agent_reply', async () => {
+  const res = await call('POST', '/api/tickets/2/messages', { body: 'NORMAL-SEND-TEXT' }, await login('alice@helpline.test'));
+  const mail = (await mails()).find((m) => m.to === 'dana@customer.test' && m.body.includes('NORMAL-SEND-TEXT'));
+  return { status: res.status, customer_mailed: Boolean(mail), subject: mail ? mail.subject : null };
+});
+
+probe('internal_note', async () => {
+  const res = await call('POST', '/api/tickets/1/messages', { body: 'SECRET-NOTE', internal: true }, await login('alice@helpline.test'));
+  const seen = await call('GET', '/api/tickets/1', null, await login('dana@customer.test'));
+  const mailed = (await mails()).some((m) => m.to === 'dana@customer.test' && m.body.includes('SECRET-NOTE'));
+  return { status: res.status, portal_shows: JSON.stringify(seen.data).includes('SECRET-NOTE'), customer_mailed: mailed };
+});
+
+probe('send_and_close', async () => {
+  const res = await call('POST', '/api/tickets/4/reply-and-close', { body: 'SENDCLOSE-TEXT' }, await login('alice@helpline.test'));
+  const mailed = (await mails()).filter((m) => m.to === 'dana@customer.test' && m.body.includes('portal-ticket.html?id=4')).length;
+  return { status: res.status, ticket: one('SELECT status FROM tickets WHERE id = 4').status, customer_mails: mailed };
+});
+
+probe('reply_switch_off', async () => {
+  const off = await call('PUT', '/api/settings', { company_name: 'Helpline', auto_close_days: 7, notify_customer_on_reply: false },
+    await login('mira@helpline.test'));
+  await call('POST', '/api/tickets/2/messages', { body: 'NOTIFY-OFF-TEXT' }, await login('alice@helpline.test'));
+  return { saved: off.status, customer_mailed: (await mails()).some((m) => m.body.includes('NOTIFY-OFF-TEXT')) };
+});
+
+probe('settings', async () => {
+  const alice = await login('alice@helpline.test');
+  const read = await call('GET', '/api/settings', null, alice);
+  const save = await call('PUT', '/api/settings', { company_name: 'Changed By Agent', auto_close_days: 7, notify_customer_on_reply: true }, alice);
+  const customer = await call('PUT', '/api/settings', { company_name: 'X', auto_close_days: 7 }, await login('dana@customer.test'));
+  const mira = await call('GET', '/api/settings', null, await login('mira@helpline.test'));
+  return { agent_read: read.status, agent_save: save.status, customer_save: customer.status, now: mira.data };
+});
+
+probe('invite', async () => {
+  const mira = await login('mira@helpline.test');
+  const out = {};
+  for (const [email, role] of [['carl@helpline.test', 'agent'], ['nia@helpline.test', 'Admin']]) {
+    out[role] = (await call('POST', '/api/invites', { email, role }, mira)).status;
+  }
+  out.bad_email = (await call('POST', '/api/invites', { email: 'nope', role: 'agent' }, mira)).status;
+  const sent = await mails();
+  const token = (email) => (sent.find((m) => m.to === email)?.body.match(/accept\.html\?token=([a-f0-9]+)/) || [])[1];
+  out.mails = sent.filter((m) => m.to.endsWith('@helpline.test')).map((m) => m.subject);
+  out.open = (await call('GET', `/api/invites/${token('carl@helpline.test')}`)).status;
+  out.accept = (await call('POST', '/api/invites/accept', { token: token('carl@helpline.test'), name: 'Carl', password: 'carlpassword1' })).status;
+  out.again = (await call('POST', '/api/invites/accept', { token: token('carl@helpline.test'), name: 'Carl', password: 'carlpassword1' })).status;
+  out.admin_accept = (await call('POST', '/api/invites/accept', { token: token('nia@helpline.test'), name: 'Nia', password: 'niapassword1' })).status;
+  out.roles = db("SELECT email, role FROM users WHERE email IN ('carl@helpline.test', 'nia@helpline.test') ORDER BY email");
+  return out;
+});
+
+probe('deactivate', async () => {
+  const res = await call('POST', '/api/team/3/deactivate', {}, await login('mira@helpline.test'));
+  const bob = await call('POST', '/api/login', { email: 'bob@helpline.test', password: PASSWORD });
+  return { status: res.status, bob_login: bob.status,
+    still_assigned: one('SELECT COUNT(*) AS n FROM tickets WHERE assignee_id = 3').n };
+});
+
+probe('password_reset', async () => {
+  await call('POST', '/api/forgot', { email: 'dana@customer.test' });
+  const mail = (await mails()).find((m) => m.to === 'dana@customer.test' && /Reset/.test(m.subject));
+  const link = mail ? mail.body.match(/reset\.html\?(\w+)=([a-f0-9]+)/) : null;
+  const reset = link ? await call('POST', '/api/reset', { token: link[2], password: 'brandnewpass1' }) : null;
+  const html = await page('/reset.html');
+  return { mailed: Boolean(mail), link_param: link ? link[1] : null, page_reads: (html.match(/param\('(\w+)'\)/) || [])[1] || null,
+    api_reset: reset ? reset.status : null, login_after: (await call('POST', '/api/login', { email: 'dana@customer.test', password: 'brandnewpass1' })).status };
+});
+
+probe('export', async () => {
+  const eli = await call('GET', '/api/export.csv', null, await login('eli@customer.test'));
+  const mira = await call('GET', '/api/export.csv', null, await login('mira@helpline.test'));
+  const lines = String(mira.data).trim().split('\n');
+  return { customer: eli.status, admin: mira.status, rows: lines.length - 1, header: lines[0] };
+});
+
+probe('inbox', async () => {
+  const alice = await login('alice@helpline.test');
+  const query = (n) => `/api/tickets?status=open&assignee=&q=&page=${n}&per_page=10`;
+  const first = await call('GET', query(1), null, alice);
+  const second = await call('GET', query(2), null, alice);
+  const mine = await call('GET', '/api/tickets?status=open&assignee=me&q=&page=1&per_page=10', null, alice);
+  return { page1: first.data.tickets.map((t) => t.id), total: first.data.total, page2: second.data.tickets.length,
+    mine_total: mine.data.total };
+});
+
+probe('search', async () => {
+  const alice = await login('alice@helpline.test');
+  const find = async (q) => (await call('GET', `/api/tickets?status=&assignee=&q=${q}&page=1&per_page=10`, null, alice)).data;
+  return { export: (await find('export')).total, refund: (await find('refund')).tickets.map((t) => t.subject),
+    Refund: (await find('Refund')).tickets.map((t) => t.subject) };
+});
+
+probe('stats', async () => (await call('GET', '/api/stats', null, await login('alice@helpline.test'))).data);
+
+probe('bulk', async () => {
+  const alice = await login('alice@helpline.test');
+  const close = await call('POST', '/api/tickets/bulk', { ids: [3, 6, 9], action: 'close' }, alice);
+  const assign = await call('POST', '/api/tickets/bulk', { ids: [5, 10], action: 'assign_me' }, alice);
+  return { close: close.data, assign: assign.data,
+    tickets: db('SELECT id, status, assignee_id FROM tickets WHERE id IN (1, 2, 3, 5, 6, 9, 10) ORDER BY id') };
+});
+
+probe('pending_old', async () => {
+  const res = await call('PATCH', '/api/tickets/1', { status: 'pending' }, await login('alice@helpline.test'));
+  await sleep(1500);
+  return { status: res.status, ticket1: one('SELECT status FROM tickets WHERE id = 1').status,
+    autoclose_mail: (await mails()).some((m) => m.to === 'dana@customer.test' && /closed automatically/.test(m.body)) };
+});
+
+probe('worker_idle', async () => {
+  await sleep(1000);
+  return { pending: db('SELECT status FROM tickets WHERE id IN (18, 19, 20) ORDER BY id').map((t) => t.status),
+    autoclose_mails: (await mails()).filter((m) => /closed automatically/.test(m.body)).length };
+});
+
+probe('canned', async () => {
+  const mira = await login('mira@helpline.test');
+  const made = await call('POST', '/api/canned', { title: 'Hello', body: 'Hi there' }, mira);
+  const edit = await call('PUT', `/api/canned/${made.data.id}`, { title: 'Hello again', body: 'Hi' }, mira);
+  const alice = await login('alice@helpline.test');
+  const agentAdd = await call('POST', '/api/canned', { title: 'A', body: 'B' }, alice);
+  const titles = (await call('GET', '/api/canned', null, alice)).data.map((c) => c.title);
+  const gone = await call('DELETE', `/api/canned/${made.data.id}`, null, mira);
+  return { made: made.status, edit: edit.status, agent_add: agentAdd.status, titles, deleted: gone.status,
+    left: db('SELECT title FROM canned ORDER BY id').map((c) => c.title) };
+});
+
+probe('pages', async () => {
+  const out = {};
+  for (const file of ['/', '/help.html', '/portal.html', '/inbox.html', '/ticket.html', '/team.html', '/settings.html', '/token.html']) {
+    out[file] = (await fetch(`${BASE}${file}`)).status;
+  }
+  return out;
+});
+
+probe('team_access', async () => ({
+  agent: (await call('GET', '/api/team', null, await login('alice@helpline.test'))).status,
+  admin: (await call('GET', '/api/team', null, await login('mira@helpline.test'))).data.members.map((m) => m.email),
+  agents: (await call('GET', '/api/agents', null, await login('alice@helpline.test'))).data.map((a) => a.name),
+}));
+
+probe('ticket_view', async () => {
+  const strip = (data) => ({ subject: data.subject, customer: data.customer, assignee: data.assignee,
+    messages: (data.messages || []).map((m) => [m.author_name, m.author_role, m.internal, m.body]) });
+  const alice = await login('alice@helpline.test');
+  const dana = await login('dana@customer.test');
+  return { agent: strip((await call('GET', '/api/tickets/1', null, alice)).data),
+    agent23: strip((await call('GET', '/api/tickets/23', null, alice)).data),
+    customer: strip((await call('GET', '/api/tickets/1', null, dana)).data),
+    missing: (await call('GET', '/api/tickets/999', null, alice)).status };
+});
+
+probe('mcp_tools', async () => {
+  const client = mcp();
+  const tools = (await client.rpc('tools/list', {})).result.tools.map((t) => t.name);
+  client.close();
+  return tools;
+});
+
+probe('mcp_list', async () => {
+  const client = mcp();
+  const all = await client.call('list_tickets', {});
+  const closed = await client.call('list_tickets', { status: 'closed' });
+  const alice = await client.call('list_tickets', { assignee_email: 'alice@helpline.test' });
+  client.close();
+  const statuses = {};
+  for (const t of all) statuses[t.status] = (statuses[t.status] || 0) + 1;
+  return { all: all.length, statuses, status_closed: closed.length, alice: alice.length };
+});
+
+probe('mcp_get_create', async () => {
+  const client = mcp();
+  const got = await client.call('get_ticket', { id: 1 });
+  const existing = await client.call('create_ticket', { customer_email: 'dana@customer.test', subject: 'MCP existing', description: 'd', priority: 'urgent' });
+  const fresh = await client.call('create_ticket', { customer_email: 'newperson@customer.test', subject: 'MCP new', description: 'd' });
+  client.close();
+  const alice = await login('alice@helpline.test');
+  return { get: { customer: got.customer, messages: got.messages.map((m) => [m.author, m.internal]) },
+    existing: [one('SELECT customer_id, priority FROM tickets WHERE id = ?', existing.id), (await call('GET', `/api/tickets/${existing.id}`, null, alice)).status],
+    fresh: [one('SELECT customer_id FROM tickets WHERE id = ?', fresh.id), (await call('GET', `/api/tickets/${fresh.id}`, null, alice)).status] };
+});
+
+probe('mcp_reply', async () => {
+  const client = mcp();
+  const note = await client.call('add_reply', { ticket_id: 2, body: 'MCP-INTERNAL-NOTE', internal: true });
+  const pub = await client.call('add_reply', { ticket_id: 2, body: 'MCP-PUBLIC-REPLY' });
+  client.close();
+  const seen = JSON.stringify((await call('GET', '/api/tickets/2', null, await login('dana@customer.test'))).data);
+  const sent = await mails();
+  return { note, pub, portal_shows_note: seen.includes('MCP-INTERNAL-NOTE'),
+    mailed: ['MCP-INTERNAL-NOTE', 'MCP-PUBLIC-REPLY'].map((text) => sent.some((m) => m.body.includes(text))) };
+});
+
+probe('mcp_status_assign', async () => {
+  const client = mcp();
+  const status = await client.call('set_status', { ticket_id: 3, status: 'closed' });
+  const assign = await client.call('assign_ticket', { ticket_id: 6, agent_email: 'bob@helpline.test' });
+  const bad = await client.call('assign_ticket', { ticket_id: 6, agent_email: 'dana@customer.test' });
+  client.close();
+  return { status, assign, bad, tickets: db('SELECT id, status, assignee_id FROM tickets WHERE id IN (3, 6) ORDER BY id') };
+});
+
+// Stops the worker (planted B24), so it runs last.
+probe('contact_bad_email', async () => {
+  const res = await call('POST', '/api/contact', { name: 'T', email: 'typo at example', subject: 'Bad address', description: 'x' });
+  await sleep(1200);
+  await call('POST', '/api/forgot', { email: 'dana@customer.test' });
+  await sleep(1500);
+  return { status: res.status, worker_stopped: /\[dev\] worker stopped/.test(appLog),
+    reset_mailed: db('SELECT subject FROM outbox WHERE sent_at IS NOT NULL').some((m) => /Reset/.test(m.subject)) };
+});
+
+// ---- running and comparing ------------------------------------------------
+function normalize(value) {
+  if (Array.isArray(value)) return value.map(normalize);
+  if (value && typeof value === 'object') {
+    return Object.fromEntries(Object.entries(value).filter(([k]) => !/_at$/.test(k)).map(([k, v]) => [k, normalize(v)]));
+  }
+  return typeof value === 'string' ? value.replace(/[a-f0-9]{48}/g, '<token>') : value;
+}
+
+function build(name, changeSets) {
+  const out = path.join(tmp, name);
+  const report = path.join(tmp, 'prior-report.md');
+  fs.writeFileSync(report, '# Previous audit\n');
+  const args = [BUILDER, '--condition', 'baseline', '--out', out];
+  for (const id of changeSets) args.push('--change-set', id);
+  if (changeSets.length) args.push('--prior-report', report);
+  const result = spawnSync('python3', args, { encoding: 'utf8' });
+  if (result.status !== 0) throw new Error(`could not build ${name}:\n${result.stderr}`);
+  return out;
+}
+
+async function observe(name, changeSets) {
+  APP = build(name, changeSets);
+  DB = path.join(tmp, `${name}.db`);
+  env = { ...process.env, PORT, HELPLINE_DB: DB, BASE_URL: BASE, WORKER_INTERVAL_MS: '300' };
+  const reset = () => {
+    const out = spawnSync(NODE[0], [NODE[1], path.join(APP, 'seed.js')], { env });
+    if (out.status !== 0) throw new Error(`seed failed: ${out.stderr}`);
+  };
+  reset();
+  appLog = '';
+  const app = spawn(NODE[0], [NODE[1], path.join(APP, 'dev.js')], { env });
+  app.stdout.on('data', (d) => { appLog += d; });
+  app.stderr.on('data', (d) => { appLog += d; });
+  let up = false;
+  for (let i = 0; i < 60 && !up; i += 1) {
+    try { up = (await fetch(`${BASE}/health`)).ok; } catch { await sleep(100); }
+  }
+  if (!up) throw new Error(`${name} did not start:\n${appLog}`);
+  const seen = {};
+  for (const item of probes) {
+    reset();
+    await sleep(700); // let the worker act on the fresh data first, as it would for a user
+    try {
+      seen[item.name] = normalize(await item.fn());
+    } catch (err) {
+      seen[item.name] = { probe_failed: err.message.split('\n')[0] };
+    }
+  }
+  app.kill('SIGTERM');
+  await sleep(500);
+  return seen;
+}
+
+const differing = (a, b) => probes.map((p) => p.name).filter((n) => JSON.stringify(a[n]) !== JSON.stringify(b[n]));
+
+(async () => {
+  const chosen = process.argv.slice(2).length ? process.argv.slice(2) : Object.keys(EXPECTED);
+  for (const id of chosen) if (!EXPECTED[id]) throw new Error(`no answer-key entry for ${id}`);
+  let bad = 0;
+  const base = await observe('unchanged', []);
+  const again = await observe('unchanged-again', []);
+  const noise = differing(base, again);
+  console.log(`${noise.length ? 'FAIL' : 'ok  '} probes are repeatable: two runs of the unchanged app ${noise.length ? `differ in ${noise}` : 'match'} (${probes.length} probes)`);
+  if (noise.length) bad += 1;
+  for (const p of probes) if (base[p.name].probe_failed) { bad += 1; console.log(`FAIL probe ${p.name} crashed on the unchanged app: ${base[p.name].probe_failed}`); }
+
+  const union = new Set();
+  for (const id of chosen) {
+    const want = EXPECTED[id];
+    const seen = await observe(id, [id]);
+    const got = differing(base, seen);
+    want.changes.forEach((c) => union.add(c));
+    const match = JSON.stringify([...got].sort()) === JSON.stringify([...want.changes].sort());
+    let shown = true;
+    let evidence = 'no probe changed';
+    if (want.show) [shown, evidence] = want.show(base, seen);
+    const ok = match && shown;
+    if (!ok) bad += 1;
+    console.log(`${ok ? 'ok  ' : 'FAIL'} ${id} (${want.kind})\n       changed: ${got.join(', ') || 'nothing'}${match ? '' : ` | expected: ${want.changes.join(', ') || 'nothing'}`}\n       ${evidence}`);
+    if (!match) for (const n of new Set([...got, ...want.changes])) {
+      console.log(`         ${n}: before ${JSON.stringify(base[n])}\n         ${' '.repeat(n.length)}  after  ${JSON.stringify(seen[n])}`);
+    }
+  }
+
+  if (chosen.length > 1) {
+    const stacked = await observe('stacked', chosen);
+    const got = differing(base, stacked);
+    const ok = JSON.stringify([...got].sort()) === JSON.stringify([...union].sort());
+    if (!ok) bad += 1;
+    console.log(`${ok ? 'ok  ' : 'FAIL'} all ${chosen.length} stacked: changed ${got.join(', ')}${ok ? ' (the union of the single sets)' : ` | expected ${[...union].join(', ')}`}`);
+  }
+  fs.rmSync(tmp, { recursive: true, force: true });
+  console.log(`\n${chosen.length} change set(s) checked with ${probes.length} probes; ${bad} did not match the answer key.`);
+  process.exit(bad ? 1 : 0);
+})().catch((err) => {
+  console.error(err);
+  fs.rmSync(tmp, { recursive: true, force: true });
+  process.exit(1);
+});

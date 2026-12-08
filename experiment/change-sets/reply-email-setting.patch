@@ -1,0 +1,22 @@
+Honour the reply email setting
+
+Settings has a switch, "Email customers when an agent replies", but
+nothing read it, so customers were always emailed. Check it before
+sending a reply notification.
+
+diff --git a/server.js b/server.js
+--- a/server.js
++++ b/server.js
+@@ -64,7 +64,12 @@
+   LEFT JOIN users c ON c.id = t.customer_id
+   LEFT JOIN users a ON a.id = t.assignee_id`;
+ 
++function replyEmailsOn() {
++  return getSetting('notify_customer_on_reply') === 'true';
++}
++
+ function notifyCustomer(ticket, text) {
++  if (!replyEmailsOn()) return;
+   const customer = db.prepare('SELECT email FROM users WHERE id = ?').get(ticket.customer_id);
+   if (!customer) return;
+   queueMail(
