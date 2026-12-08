@@ -20,7 +20,8 @@ and log a tool gap.
 """
 import argparse
 import builtins
-from ct_core import (AGENT_REPORTED, BROWSER_CLOCK_ONLY, CAPTURE_TYPES, CATEGORIES, EXECUTED, command_runs_test_file, digest, redact, identity, evidence_errors,
+from ct_core import (AGENT_REPORTED, BROWSER_CLOCK_ONLY, CAPTURE_TYPES, CATEGORIES, TRACE_RULES, trace_rules_outcome,
+                     trace_rules_problem, EXECUTED, command_runs_test_file, digest, redact, identity, evidence_errors,
                      executed_failures, item_pattern, load_review, local_file, match_pattern, not_checked_reasons,
                      observation, product_files, read_receipt, receipt_source, support_digest, surface_patterns)
 import hashlib
@@ -623,6 +624,7 @@ def main():
     # ---- results ----------------------------------------------------------
     sources = {}  # flow id -> executed | agent_reported, for flows with a receipt
     unprobed = {}  # flow id -> why its declared probes do not back its pass
+    untraced = {}  # flow id -> why its declared trace_rules do not back its pass (runner-run, like probes)
     overridden = {}  # flow id -> executed failing receipts on this product behind its agent-reported pass
     not_checked = {}  # flow id -> what its unchecked steps recorded: status fail, but nothing was observed to fail
     clock_only = {}  # case or coverage check id -> the flow that observed it with the browser clock only
@@ -694,6 +696,13 @@ def main():
                     if isinstance(artifact, dict) and isinstance(artifact.get("sha256"), str) \
                             and os.path.splitext(str(artifact.get("path")))[1].lower() in CAPTURE_TYPES:
                         walk_captures.setdefault(artifact["sha256"], []).append(fid)
+            if trace_rules_problem(f):
+                err(trace_rules_problem(f))
+            elif status == "pass" and f.get(TRACE_RULES):
+                reason = trace_rules_outcome(root, f, receipt)
+                if reason:
+                    untraced[fid] = reason
+                    warn(f"{fid}: pass not verified by its runner-checked trace rules: {reason}")
             if status == "pass" and isinstance(f.get("probes"), list) and f["probes"]:
                 reason, notes = probe_outcome(root, f)
                 warnings.extend(notes)
@@ -1322,6 +1331,10 @@ def main():
                 verdict = ("CANNOT TELL (runner probes did not run or did not pass: " + ", ".join(listing[:10])
                            + (" ..." if len(listing) > 10 else "") + "; a pass whose declared probes did not all "
                            "pass is not verified)")
+            elif untraced:
+                listing = sorted(str(k) for k in untraced)
+                verdict = ("CANNOT TELL (runner-checked trace rules did not run, did not pass or changed since: "
+                           + ", ".join(listing[:10]) + (" ..." if len(listing) > 10 else "") + "; rerun them with ct.py run)")
             elif clock_only:
                 listing = [f"{k} ({v})" for k, v in sorted(clock_only.items())]
                 verdict = (f"CANNOT TELL (observed with the {BROWSER_CLOCK_ONLY}, so the server-enforced outcome was not "
@@ -1463,6 +1476,7 @@ def main():
             "deployed_revisions_stated_by_caller": stated_revisions,
             "browser_clock_only": clock_only,
             "probes_not_verified": unprobed,
+            "trace_rules_not_verified": untraced,
             "agent_reported_over_executed_failure": overridden,
             "evidence_sources": {src: [fid for fid, s in sources.items() if s == src] for src in ("executed", AGENT_REPORTED)},
             "approvals": {"unapproved_cases": unapproved, "unapproved_p0_cases": unapproved_p0,

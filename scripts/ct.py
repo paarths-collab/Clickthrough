@@ -24,7 +24,7 @@ try:
     from ct_core import (atomic_json, digest, identity, flow_digest, local_file, redact, SECRET_TEXT, ARTIFACT_TYPES,
                          EXECUTED, evidence_errors, read_registry, run_guard, assertion_problem, hash_artifacts, run_inputs, result_fields,
                          registry_lock, interrupts_held, unblock_interrupts, save_result_in_place, support_digest, NOT_CHECKED,
-                         command_runs_test_file, target_url)
+                         command_runs_test_file, target_url, TRACE_RULES, trace_rules_problem, run_trace_rules)
     CORE_ERROR = None
 except (ImportError, SyntaxError) as exc:  # a damaged install: doctor reports it instead of a traceback
     CORE_ERROR = exc
@@ -416,6 +416,12 @@ def main():
     if ct_probe is None and flow.get('probes'):
         raise ValueError('flow declares probes but ct_probe.py is not installed; reinstall Clickthrough')
     probes = ct_probe.plan(root, registry, flow, args.target) if ct_probe else None
+    # Declared trace rules are checked by the runner after the test, whatever the test does (docs/ai-checks.md).
+    trace_spec, rules_hash = flow.get(TRACE_RULES), None
+    if trace_spec is not None:
+        if trace_rules_problem(flow):
+            raise ValueError(trace_rules_problem(flow))
+        rules_hash = digest(local_file(root, trace_spec['rules']))
     test = local_file(root, flow.get('test_file'))
     test_hash = digest(test)
     # Shared helpers, fixtures and configuration next to the tests: the receipt goes stale when they change.
@@ -491,6 +497,10 @@ def main():
               'a step that could not run (exit 2 and status not_checked in CT_EVIDENCE_DIR/browser/summary.json); '
               'they are recorded as failures', file=sys.stderr)
         assertions = [{k: v for k, v in a.items() if not (k == 'outcome' and v == NOT_CHECKED)} for a in assertions]
+    trace_checks = None
+    if trace_spec is not None:
+        checked, trace_checks = run_trace_rules(root, trace_spec, attempt, rules_hash)
+        assertions = assertions + checked
     outcome = None
     if probes and (probes['probes'] or probes['claims']):
         # Runner-observed: a failing or proved-nothing probe fails the flow even if the test passed.
@@ -514,6 +524,8 @@ def main():
                'assertions': assertions, 'artifacts': artifacts}
     if outcome is not None:
         receipt['outcome_checks'] = outcome
+    if trace_checks is not None:
+        receipt['trace_checks'] = trace_checks
     receipt_path = attempt / 'result.json'
     update = {'status': status, 'last_run': {'commit': source['commit'], 'run_id': args.run_id,
               'result': str(receipt_path.relative_to(root)), 'evidence': [a['path'] for a in artifacts], 'target': args.target}}

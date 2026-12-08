@@ -187,7 +187,77 @@ def flow_digest(flow):
     pinned = {k: flow.get(k) for k in fields}
     if flow.get('probes'):  # only when declared, so receipts of flows without probes stay valid
         pinned['probes'] = flow['probes']
+    if flow.get(TRACE_RULES):  # the same: only when declared
+        pinned[TRACE_RULES] = flow[TRACE_RULES]
     return hashlib.sha256(json.dumps(pinned, sort_keys=True).encode()).hexdigest()
+
+
+# A flow's `trace_rules: {rules: FILE, file: NAME}`: ct.py run checks the ct-trace rules in FILE against
+# the trace the test writes as CT_EVIDENCE_DIR/NAME. (`trace` is taken: it is a traced flow's note.)
+TRACE_RULES = 'trace_rules'
+
+
+def trace_rules_problem(flow):
+    """Why a flow's trace_rules is malformed, or None (also None when it declares none)."""
+    spec = flow.get(TRACE_RULES)
+    if spec is None:
+        return None
+    name = spec.get('file') if isinstance(spec, dict) else None
+    if not isinstance(spec, dict) or set(spec) - {'rules', 'file'} or not isinstance(spec.get('rules'), str) \
+            or not spec['rules'].strip() or not isinstance(name, str) or not name.strip() \
+            or '/' in name or '\\' in name or name in ('.', '..'):
+        return (f"flow {flow.get('id')}: trace_rules must be {{rules: <ct-trace rules file in the project>, "
+                "file: <name of the trace file the test writes in CT_EVIDENCE_DIR>}")
+    return None
+
+
+def run_trace_rules(root, spec, evidence_dir, rules_sha256):
+    """Check a flow's trace rules against the trace its test wrote. Returns (assertions, trace_checks).
+
+    The assertions carry source "runner". A missing or invalid trace or rules file, or a rules file
+    that changed while the test ran (rules_sha256 is its hash from before), is one failed assertion."""
+    import importlib.util
+    spec_ = importlib.util.spec_from_file_location('ct_trace', Path(__file__).resolve().parent / 'ct-trace.py')
+    tool = importlib.util.module_from_spec(spec_)
+    spec_.loader.exec_module(tool)
+    expected = (f"[trace rules {spec['rules']}] the test writes the trace {spec['file']} to CT_EVIDENCE_DIR "
+                'and every rule is checked')
+    try:
+        rules_path = local_file(root, spec['rules'])
+        if digest(rules_path) != rules_sha256:
+            raise tool.InputError('the rules file changed while the test ran')
+        results = tool.evaluate(tool.load_rules(str(rules_path)), tool.load_trace(str(Path(evidence_dir) / spec['file'])))
+    except (tool.InputError, ValueError, OSError) as exc:
+        results = [{'expected': expected, 'observed': f'{exc}; no trace rule was checked', 'passed': False}]
+    assertions = [{**r, 'source': 'runner'} for r in results]
+    return assertions, {'checked_by': 'runner', 'rules': spec['rules'], 'rules_sha256': rules_sha256,
+                        'file': spec['file'], 'rules_checked': sum(1 for r in results if 'rule' in r),
+                        'passed': all(a['passed'] for a in assertions)}
+
+
+def trace_rules_outcome(root, flow, receipt):
+    """Why a passing flow's declared trace rules do not back its pass, or None when they do (or none are declared)."""
+    spec = flow.get(TRACE_RULES)
+    if not spec:
+        return None
+    if trace_rules_problem(flow):
+        return trace_rules_problem(flow)
+    if not isinstance(receipt, dict):
+        return 'its receipt cannot be read'
+    if receipt.get('evidence_source', EXECUTED) != EXECUTED:
+        return 'agent-reported pass: the runner did not check its trace rules'
+    checks = receipt.get('trace_checks')
+    if not isinstance(checks, dict) or checks.get('checked_by') != 'runner' or checks.get('passed') is not True:
+        return 'the receipt has no passing runner trace-rule results'
+    if (checks.get('rules'), checks.get('file')) != (spec['rules'], spec['file']):
+        return 'trace_rules changed since the run'
+    try:
+        current = digest(local_file(root, spec['rules']))
+    except (OSError, ValueError) as exc:
+        return f'the rules file cannot be read: {exc}'
+    if current != checks.get('rules_sha256'):
+        return 'the rules file changed since the run'
+    return None
 
 
 def read_registry(root):

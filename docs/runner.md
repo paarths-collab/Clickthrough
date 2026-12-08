@@ -193,6 +193,17 @@ probe runs only when the target is on this machine (its base URL is loopback;
 command probes also need `data: writable-test`); otherwise it is recorded as
 `skipped`. See `docs/outcome-checks.md`.
 
+A flow whose product contains an AI agent may declare `trace_rules: {rules:
+FILE, file: NAME}`: a `ct-trace.py` rules file in the project, and the name of
+the trace file the test writes to `CT_EVIDENCE_DIR`. After the test, `ct.py run`
+checks the rules against that trace itself and adds one assertion per rule with
+`source: "runner"`, so a test that stops calling `ct-trace.py check` cannot drop
+them. A missing or invalid trace, a rules file that changed while the test ran,
+or a rule not exercised is a failed assertion. The receipt records
+`trace_checks` with the hash of the rules file, and `trace_rules` is part of the
+flow digest (only when declared). (`trace` is a different field: the note on a
+flow traced in code.)
+
 ## Coverage and release policy
 
 P0 surface and goal `cases` fields now point to structured YAML cards, using
@@ -301,6 +312,12 @@ One policy applies to reports and CI:
   (even with `--accept-agent-reported`), give `CANNOT TELL (runner probes did
   not run or did not pass: ...)`. A probe that passed with its before-check
   turned off is a warning. P0 claims no probe backs are warned about.
+- A passing flow that declares `trace_rules` counts toward READY only when its
+  receipt was executed by `ct.py run`, its runner trace checks passed and the
+  rules file still has the hash they were checked with. Otherwise, or for an
+  agent-reported pass, the verdict is `CANNOT TELL (runner-checked trace rules
+  did not run, did not pass or changed since: ...)`, and the JSON lists the
+  flow under `trace_rules_not_verified`.
 - An agent-reported pass (`ct.py record`) does not count, even with
   `--accept-agent-reported`, when an executed test of the same flow failed on
   the same product fingerprint: `CANNOT TELL
