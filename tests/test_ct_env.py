@@ -125,7 +125,7 @@ class EnvTest(unittest.TestCase):
 
         seed = self.ct('seed')
         self.assertEqual(seed.returncode, 0, seed.stderr + seed.stdout)
-        self.assertIn('bash -c', seed.stdout)
+        self.assertIn('bash -e -o pipefail -c', seed.stdout)
         self.assertEqual(json.loads(self.get('/data')), ['alice', 'bob'])
 
         urllib.request.urlopen(urllib.request.Request(self.url + '/x', method='POST'), timeout=3)
@@ -231,6 +231,59 @@ class EnvTest(unittest.TestCase):
         self.assertEqual(seed.returncode, 0, seed.stderr)
         self.assertIn('remote dependency (declared): DATABASE_URL', seed.stdout)
         self.assertNotIn('s3cretpw', seed.stdout + seed.stderr)
+
+    def data_record(self):
+        return json.loads((self.root / '.clickthrough/runs/env/local-data.json').read_text())
+
+    def test_text_data_steps_stop_at_the_first_failing_line(self):
+        for key in ('reset', 'seed'):
+            for text in ('false; touch after.txt', 'false | true'):
+                with self.subTest(key=key, text=text):
+                    self.write(run={key: text})
+                    result = self.ct(key)
+                    self.assertNotEqual(result.returncode, 0, result.stdout)
+                    self.assertIn('exited 1', result.stderr)
+                    self.assertIn('bash -e -o pipefail -c', result.stdout)
+                    self.assertFalse((self.root / 'after.txt').exists())
+                    record = self.data_record()
+                    self.assertEqual((record['step'], record['exit'], record['verified']), (key, 1, False))
+
+    def test_failing_reset_check_fails_the_reset(self):
+        check = [sys.executable, '-c', 'print("rows missing"); raise SystemExit(1)']
+        self.write(run={'reset_check': check})
+        result = self.ct('reset')
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn('run.reset_check exited 1', result.stderr)
+        self.assertIn('local-reset_check.log', result.stderr)
+        self.assertIn('rows missing', result.stderr)
+        self.assertEqual(json.loads((self.root / 'data.json').read_text()), ['alice', 'bob'], 'reset itself ran')
+        record = self.data_record()
+        self.assertEqual((record['step'], record['exit'], record['verified']), ('reset', 0, False))
+        self.assertEqual(self.ct('seed').returncode, 1, 'the check runs after seed too')
+
+    def test_data_state_is_recorded_and_shown_by_status(self):
+        self.write()
+        reset = self.ct('reset')
+        self.assertEqual(reset.returncode, 0, reset.stderr)
+        self.assertIn('data state not verified: declare run.reset_check', reset.stdout)
+        record = self.data_record()
+        self.assertEqual((record['step'], record['exit'], record['verified']), ('reset', 0, None))
+        self.assertTrue(record['at'])
+        self.assertEqual(json.loads(self.ct('status').stdout)['data'], record)
+
+        self.write(run={'reset_check': [sys.executable, '-c', 'import json; assert json.load(open("data.json")) == ["alice", "bob"]']})
+        seed = self.ct('seed')
+        self.assertEqual(seed.returncode, 0, seed.stderr)
+        self.assertNotIn('not verified', seed.stdout)
+        self.assertEqual(json.loads(self.ct('status').stdout)['data']['verified'], True)
+        self.assertEqual(self.data_record()['step'], 'seed')
+
+    def test_reset_check_must_be_an_argument_array(self):
+        self.write(run={'reset_check': 'check the rows'})
+        result = self.ct('reset')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('argument array', result.stderr)
+        self.assertFalse((self.root / 'data.json').exists(), 'reset must not run with a broken check')
 
     def test_missing_reset_fails_loudly(self):
         self.write(run={'reset': None})

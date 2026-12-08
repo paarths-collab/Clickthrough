@@ -26,6 +26,7 @@ run:
   boot: [npm, run, dev]                # must stay in the foreground
   seed: [node, clickthrough-tests/stack/seed.js]
   reset: [node, clickthrough-tests/stack/reset.js]
+  reset_check: [node, clickthrough-tests/stack/check-seeded.js]   # optional; exits 0 only when data is seeded
   stop: stop the process started by boot
   base_url: http://127.0.0.1:3000
   services:
@@ -40,8 +41,11 @@ personas:
 
 - **Commands.** Each of `install`, `boot`, `seed`, `reset` is an argument
   array (run directly, no shell) or a plain string. A string runs through
-  `bash -c`, and the tool prints that it does. Prefer arrays: no quoting surprises.
-  `stop` runs only as an array (see below). `ct-mutate.py` reads `reset` the same way.
+  `bash -c`, and the tool prints that it does. A string `seed` or `reset` runs
+  through `bash -e -o pipefail -c`, so `drop_db; seed_db` fails when `drop_db`
+  fails instead of carrying on (bash still ignores a failure inside `if`, `||`
+  or the left side of `&&`). Prefer arrays: no quoting surprises.
+  `stop` runs only as an array (see below). `ct-mutate.py` also accepts `reset` as an array or a string.
 - **`boot`** runs as a background process group (`up` returns once it is healthy).
   Use the foreground form of the command (`docker compose up`, not `up -d`). If
   `boot` starts detached daemons and exits 0, `up` keeps waiting for the
@@ -65,6 +69,14 @@ personas:
   error instead of skipping; if the product truly has no reset, say so in the
   report and make every flow create its own data. After a reset, if the stack is
   up, the service checks run again and a failure is an error.
+- **`reset_check`** (optional) is an argument array run with the same child
+  environment after every `seed` and `reset`. Exit 0 means the data is in the
+  seeded state; anything else fails the step and prints the check's log tail. A
+  reset that exits 0 proves only that the command finished, so without
+  `reset_check`, `seed` and `reset` print "data state not verified". Each seed or
+  reset writes `.clickthrough/runs/env/<target>-data.json` with `step`, `at`,
+  `exit` and `verified` (`true` when the check passed, `false` when the step or
+  check failed, `null` when no check is declared); `status` shows it as `data`.
 - **`env`** is a list of variable NAMES. These are the only variables copied from
   your shell into the child, on top of `PATH HOME USER LANG LC_ALL TMPDIR TERM`
   and `CT_BASE_URL`. `up` prints which allow-listed names were passed and which

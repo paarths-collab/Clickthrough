@@ -2,8 +2,8 @@
 """Run the local test environment declared in the `run:` block of flows.yaml.
 
   up        install if needed, boot as a managed process group, wait for each service
-  seed      run run.seed
-  reset     run run.reset (fails if none is declared)
+  seed      run run.seed, then run.reset_check if declared
+  reset     run run.reset (fails if none is declared), then run.reset_check if declared
   down      stop what `up` started, and nothing else
   status    JSON: is it up and healthy
   personas  persona ids and how to become them (environment-variable NAMES only)
@@ -35,7 +35,8 @@ from ct_core import atomic_json, redact
 
 LOOPBACK = ('localhost', '127.0.0.1', '::1')
 BASE_ENV = ('PATH', 'HOME', 'USER', 'LANG', 'LC_ALL', 'TMPDIR', 'TERM')
-STEP_TIMEOUT = {'install': 600, 'seed': 120, 'reset': 120, 'stop': 30}
+STEP_TIMEOUT = {'install': 600, 'seed': 120, 'reset': 120, 'reset_check': 120, 'stop': 30}
+DATA_STEPS = ('seed', 'reset')
 VAR = re.compile(r'[A-Za-z_][A-Za-z0-9_]*')
 SAFE = re.compile(r'[A-Za-z0-9_-]+')
 CREDENTIAL = re.compile(r'(?i)\b(?:pass(?:word|wd)?|pwd|secret|token|api[-_ ]?key)\b\s*(?:is|=|:)?\s*(\S+)')
@@ -172,7 +173,8 @@ def command_of(run, key):
     if isinstance(value, str):
         if not shutil.which('bash'):
             raise EnvError(f'run.{key} is a string and needs bash on PATH; use an argument array instead')
-        return ['bash', '-c', value], True
+        # Data steps stop at the first failing line: `drop_db; seed_db` must not pass when drop_db fails.
+        return ['bash'] + (['-e', '-o', 'pipefail'] if key in DATA_STEPS else []) + ['-c', value], True
     if isinstance(value, list) and all(isinstance(x, str) and x for x in value):
         return list(value), False
     raise EnvError(f'run.{key} must be a string or an array of strings')
@@ -324,6 +326,8 @@ class Stack:
         self.base_url = self.run['base_url']
         self.dir = root / '.clickthrough/runs/env'
         self.state_path = self.dir / (name + '.json')
+        self.data_path = self.dir / (name + '-data.json')
+        self.exits = {}
 
     def check_destinations(self):
         env, passed, _ = child_env(self.run, self.base_url)
@@ -345,6 +349,13 @@ class Stack:
             int(state['pid']), int(state['pgid'])
             return state
         except (OSError, ValueError, KeyError, TypeError):
+            return None
+
+    def read_data(self):
+        """The last seed or reset: {step, at, exit, verified}, or None if none was recorded."""
+        try:
+            return json.loads(self.data_path.read_text())
+        except (OSError, ValueError):
             return None
 
     def lock(self):
@@ -372,7 +383,7 @@ class Stack:
 
     def spawn(self, key, argv, via_bash, env, stdout):
         if via_bash:
-            say(f'note: run.{key} is a string, so it runs through bash -c')
+            say(f'note: run.{key} is a string, so it runs through {" ".join(argv[:-1])}')
         try:
             return subprocess.Popen(argv, cwd=self.root, env=env, stdin=subprocess.DEVNULL, stdout=stdout,
                                     stderr=subprocess.STDOUT, start_new_session=True)
@@ -404,6 +415,7 @@ class Stack:
                 except (ProcessLookupError, PermissionError):
                     pass
                 proc.wait()
+        self.exits[key] = code
         if code is None:
             raise EnvError(f'run.{key} exceeded {timeout}s and its process group was stopped; log: {self.rel(log)}')
         if leftover:
@@ -414,7 +426,7 @@ class Stack:
 
     def status(self):
         state = self.read_state()
-        base = {'target': self.name, 'base_url': self.base_url}
+        base = {'target': self.name, 'base_url': self.base_url, 'data': self.read_data()}
         if not state:
             return {**base, 'up': False, 'healthy': False,
                     'note': 'up has not started anything' + ('; port is in use by a process this tool did not start' if port_open(self.port) else '')}
@@ -556,12 +568,31 @@ def cmd_status(stack, args):
 
 def cmd_step(key):
     def run(stack, args):
+        check = stack.run.get('reset_check')
+        if check is not None and not (isinstance(check, list) and check and all(isinstance(x, str) and x for x in check)):
+            raise EnvError('run.reset_check must be an argument array, for example [node, clickthrough-tests/stack/check-seeded.js]')
         stack.check_destinations()
-        stack.step(key, args.timeout)
-        if key == 'reset' and stack.read_state():
-            bad = [c for c in stack.checks() if not c['ok']]
-            if bad:
-                raise EnvError('reset ran but the stack is not healthy afterwards: ' + ', '.join(c['name'] for c in bad))
+        if command_of(stack.run, key) is None:
+            stack.step(key, args.timeout)  # raises: the step is not declared, so nothing ran and nothing is recorded
+        verified = False
+        try:
+            stack.step(key, args.timeout)
+            if key == 'reset' and stack.read_state():
+                bad = [c for c in stack.checks() if not c['ok']]
+                if bad:
+                    raise EnvError('reset ran but the stack is not healthy afterwards: ' + ', '.join(c['name'] for c in bad))
+            if check:
+                try:
+                    stack.step('reset_check', args.timeout)
+                except EnvError as exc:
+                    raise EnvError(f'{key} exited 0 but the data check failed, so the data is not in the seeded state: {exc}')
+                verified = True
+            else:
+                verified = None
+                say('data state not verified: declare run.reset_check, a command that exits 0 only when the data is seeded')
+        finally:
+            atomic_json(stack.data_path, {'step': key, 'at': time.strftime('%Y-%m-%dT%H:%M:%S%z'),
+                                          'exit': stack.exits.get(key), 'verified': verified})
         return 0
     return run
 
