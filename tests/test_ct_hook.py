@@ -542,5 +542,21 @@ class HookStateTest(unittest.TestCase):
         self.assertEqual(self.hook().get('decision'), 'block')
 
 
+
+class StaleTextTest(unittest.TestCase):
+    """The checker's error text alone marks a flow stale, for every message a changed test or helper prints."""
+
+    def test_each_changed_since_execution_message_is_stale(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location('ct_hook', ROOT / 'scripts' / 'ct-hook.py')
+        hook = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(hook)
+        report = {'errors': ['F1: stale result', 'F2: flow expectations changed since execution',
+                             'F3: test changed since execution', 'F4: test helpers changed since execution',
+                             'F5: stubs changed since execution', 'F6: something else']}
+        with tempfile.TemporaryDirectory() as tmp:   # no registry: only the error text decides
+            self.assertEqual(hook.stale_ids(Path(tmp), ROOT / 'scripts', report), ['F1', 'F2', 'F3', 'F4', 'F5'])
+
+
 if __name__ == '__main__':
     unittest.main()

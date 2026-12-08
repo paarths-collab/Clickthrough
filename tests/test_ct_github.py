@@ -425,6 +425,46 @@ class AcceptDeployedTargetTests(Fixture):
         self.assertEqual(self.api.requests, [])
 
 
+class SubfolderProjectTests(unittest.TestCase):
+    """The project is app/ inside a larger repository: git status paths are relative to the repository root."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.repo = tmp.name
+        self.project = os.path.join(self.repo, "app")
+        for rel, text in (("app/app.txt", "hello\n"), ("app/.clickthrough/flows.yaml", "flows: []\n"),
+                          ("app/src/__pycache__/m.pyc", "tracked cache\n"), ("other.txt", "outside\n")):
+            self.write(rel, text)
+        git(self.repo, "init", "-q")
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", "initial")
+
+    def write(self, rel, text):
+        path = os.path.join(self.repo, rel)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as handle:
+            handle.write(text)
+
+    def test_the_packs_own_files_in_the_project_are_left_out(self):
+        self.write("app/.clickthrough/runs/note.txt", "x\n")
+        self.write("app/.mcp.json", "{}\n")
+        self.write("app/.pytest_cache/README.md", "x\n")
+        self.write("other.txt", "changed outside the project\n")
+        self.assertEqual(GH.uncommitted_product_changes(self.project), [])
+
+    def test_a_tracked_tool_cache_file_in_the_project_is_product(self):
+        self.write("app/src/__pycache__/m.pyc", "edited\n")
+        self.assertEqual(GH.uncommitted_product_changes(self.project), ["src/__pycache__/m.pyc"])
+
+    def test_a_rename_across_the_project_boundary_counts(self):
+        git(self.repo, "mv", "other.txt", "app/moved.txt")
+        self.assertTrue(GH.uncommitted_product_changes(self.project))
+        git(self.repo, "reset", "-q", "--hard", "HEAD")
+        git(self.repo, "mv", "app/app.txt", "out.txt")
+        self.assertTrue(GH.uncommitted_product_changes(self.project))
+
+
 class TreeBindingTests(Fixture):
     def test_uncommitted_change_refuses(self):
         with open(os.path.join(self.project, "app.txt"), "a") as handle:
@@ -467,6 +507,18 @@ class TreeBindingTests(Fixture):
         self.assertEqual(code, 0, err)
         self.write("src/.mcp.json", "{}\n")   # anywhere else it counts
         self.assertEqual(self.run_main("status")[0], 1)
+
+    def test_a_staged_rename_into_a_left_out_path_still_shows_the_deleted_product_file(self):
+        self.write("config.json", "{}\n")
+        git(self.project, "add", "-A")
+        git(self.project, "commit", "-q", "-m", "config")
+        for target in (".mcp.json", ".clickthrough/config.json", ".claude/config.json"):
+            with self.subTest(target=target):
+                os.makedirs(os.path.dirname(os.path.join(self.project, target)) or self.project, exist_ok=True)
+                git(self.project, "mv", "config.json", target)
+                self.assertTrue(GH.uncommitted_product_changes(self.project), target)
+                self.assertEqual(self.run_main("status")[0], 1)
+                git(self.project, "reset", "-q", "--hard", "HEAD")
 
     def test_allow_mismatch_posts_a_non_pass_that_says_so(self):
         with open(os.path.join(self.project, "app.txt"), "a") as handle:

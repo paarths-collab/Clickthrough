@@ -203,7 +203,9 @@ reported as a change.
 `ct-approve.py list` writes nothing. It prints each approved case with its
 expectation, source, approver and date and whether the approval is still
 current, then the cases not approved yet, the plan approval, the inventory
-review, each test approval (current, or what changed since) and the changed
+review, each test approval (current when the gate counts it, by the gate's own
+rule; otherwise what changed since, a missing approver, or cannot tell when the
+test file cannot be read) and the changed
 tests still waiting for a person's approval (`--json` for the same as data:
 `tests` and `tests_waiting`).
 

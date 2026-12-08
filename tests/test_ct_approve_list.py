@@ -1,12 +1,18 @@
 """ct-approve.py list: what was agreed, by whom, and whether each approval still holds (read-only)."""
 import json
+import os
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 
+import yaml
+
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+from ct_core import atomic_json, content_digest, hash_artifacts, support_digest  # noqa: E402
+
 APPROVE = ROOT / "scripts" / "ct-approve.py"
 INVENTORY = ROOT / "scripts" / "ct-inventory.py"
 
@@ -138,6 +144,90 @@ class ListTest(unittest.TestCase):
         (self.root / "t" / "F1.py").write_text("assert True\n")
         self.assertEqual(self.listing()["tests"][0]["status"], "test_changed")
         self.assertIn("NOT CURRENT: the test file changed since", self.cli("list").stdout)
+
+    def approve_test_file(self, helper=None):
+        """Flow F1 with test clickthrough-tests/F1.py (and a shared helper beside it), approved by a person."""
+        (self.root / ".clickthrough" / "flows.yaml").write_text(
+            REGISTRY.replace("surfaces: [S1, S2]}", "surfaces: [S1, S2], test_file: clickthrough-tests/F1.py}"))
+        (self.root / "clickthrough-tests").mkdir()
+        self.test_file = self.root / "clickthrough-tests" / "F1.py"
+        self.test_file.write_bytes(b"assert total == 90\r\n")
+        if helper is not None:
+            (self.root / "clickthrough-tests" / "helper.py").write_bytes(helper)
+        result = self.cli("test", "F1", "--by", "product owner, after reading the diff", "--on", "2026-01-04")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def edit_pin(self, change):
+        path = self.root / ".clickthrough" / "approvals.yaml"
+        data = yaml.safe_load(path.read_text())
+        change(data["tests"]["F1"])
+        path.write_text(yaml.safe_dump(data))
+
+    def failure_on_record(self, support):
+        """An executed failure of F1 with the test as it is now and the given helper hash: the gate then pins F1."""
+        run_dir = self.root / ".clickthrough" / "runs" / "r1"
+        directory = run_dir / "evidence" / "a001"
+        directory.mkdir(parents=True)
+        atomic_json(run_dir / "run.json", {"version": 1, "run_id": "r1", "product_sha256": "P1"})
+        (directory / "output.txt").write_text("output a001")
+        artifacts = hash_artifacts(self.root, {str((directory / "output.txt").relative_to(self.root))})
+        atomic_json(directory / "result.json", {
+            "version": 1, "evidence_source": "executed", "flow_id": "F1", "run_id": "r1", "commit": "c" * 40,
+            "product_sha256": "P1", "flow_sha256": "x", "status": "fail", "recorded_at": "2030-01-01T00:00:00+00:00",
+            "environment": {"target": "local", "description": "fixture"},
+            "assertions": [{"expected": "it works", "observed": "it did not", "passed": False}],
+            "test_file": "clickthrough-tests/F1.py", "test_sha256": content_digest(self.test_file),
+            "test_support_sha256": support, "command": ["true"], "exit_code": 1, "artifacts": artifacts})
+
+    def pin_status(self):
+        return self.listing()["tests"][0]["status"]
+
+    def test_an_unreadable_test_file_is_its_own_cannot_tell_state(self):
+        if hasattr(os, "geteuid") and os.geteuid() == 0:
+            self.skipTest("root reads any file")
+        self.approve_test_file()
+        self.test_file.chmod(0)
+        self.addCleanup(self.test_file.chmod, 0o644)
+        result = self.cli("list", "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["tests"][0]["status"], "test_unreadable")
+        text = self.cli("list")
+        self.assertEqual(text.returncode, 0, text.stderr)
+        self.assertIn("cannot tell: the test file cannot be read", text.stdout)
+
+    def test_a_pin_the_gate_still_honours_is_current(self):
+        helper = b"def total():\r\n    return 90\r\n"
+        self.approve_test_file(helper)
+        # Written before hashes were line endings normalised: the gate still accepts the byte for byte hashes.
+        raw_test = __import__("hashlib").sha256(self.test_file.read_bytes()).hexdigest()
+        raw_support = support_digest(self.root, yaml.safe_load((self.root / ".clickthrough" / "flows.yaml").read_text()),
+                                     raw=True)
+        self.assertNotEqual(raw_test, content_digest(self.test_file))
+        self.edit_pin(lambda pin: pin.update(test_sha256=raw_test, test_support_sha256=raw_support))
+        self.assertEqual(self.pin_status(), "current")
+        # An older pin that recorded no helper hash: honoured while the helpers match what ran.
+        self.edit_pin(lambda pin: pin.pop("test_support_sha256"))
+        self.assertEqual(self.pin_status(), "current")
+
+    def test_a_blank_or_missing_approver_is_not_current(self):
+        self.approve_test_file()
+        for change in (lambda pin: pin.update(approved_by="  "), lambda pin: pin.pop("approved_by")):
+            with self.subTest(change=change):
+                self.edit_pin(change)
+                self.assertEqual(self.pin_status(), "no_approver")
+                self.assertIn("NOT CURRENT: no approver is recorded, so the gate does not count it", self.cli("list").stdout)
+
+    def test_list_agrees_with_the_gate_when_the_helpers_changed_since_the_failure(self):
+        self.approve_test_file(b"def total():\n    return 90\n")
+        self.failure_on_record("0" * 64)   # helpers that differ from those on disk now
+        data = self.listing()
+        self.assertEqual(data["tests_waiting"], [])
+        self.assertEqual(data["tests"][0]["status"], "current")
+        # Without a helper hash the gate no longer counts the approval for this flow, so list must not either.
+        self.edit_pin(lambda pin: pin.pop("test_support_sha256"))
+        data = self.listing()
+        self.assertEqual(data["tests_waiting"], ["F1"])
+        self.assertEqual(data["tests"][0]["status"], "helpers_changed")
 
     def test_nothing_approved_says_so(self):
         result = self.cli("list")

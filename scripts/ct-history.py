@@ -763,6 +763,23 @@ def came_back(facts, bugs, current_product, excused=None):
     return back, way_out, again
 
 
+def test_pin_problem(pin, test_file, currents, supports, helpers_checked):
+    """Why the gate does not count a test approval (`tests` in approvals.yaml) for a flow naming test_file, or
+    None when it does: 'no_approver', 'test_file_changed', 'test_changed' or 'helpers_changed'. currents is
+    content_digests() of the test file, supports is the set of support_digests(); the pinned helper hash is
+    compared only when helpers_checked (the helpers differ from what ran), so an older pin without one counts
+    until they do."""
+    if not isinstance(pin, dict) or not isinstance(pin.get('approved_by'), str) or not pin['approved_by'].strip():
+        return 'no_approver'
+    if pin.get('test_file') != test_file:
+        return 'test_file_changed'
+    if pin.get('test_sha256') not in currents:
+        return 'test_changed'
+    if helpers_checked and pin.get(SUPPORT_FIELD) not in supports:
+        return 'helpers_changed'
+    return None
+
+
 def regression_changes(root, facts, flows, approvals, support, bugs=()):
     """Flows whose test differs from what ran when the flow was tested before, for every flow with an
     observed executed failure on record, whatever bugs.yaml says (it is not pinned).
@@ -771,7 +788,8 @@ def regression_changes(root, facts, flows, approvals, support, bugs=()):
     an earlier pass, and adding facts only adds baselines. The test on disk must be the same file with the same
     content, and the shared helpers the same where a fact recorded them, as in all of them; otherwise a person
     must have approved the current content (ct-approve.py test). Returns entries
-    {bug, flow, test_file, proving_test_file, run, status, approved_by, approved_on, restorable, versions_in}.
+    {bug, flow, test_file, proving_test_file, run, status, approved_by, approved_on, restorable, versions_in,
+    helpers_differ}; an approval counts as test_pin_problem() says.
     The flows of a bug marked fixed are covered too, failure on record or not.
 
     support is support_digests() (or one hash). Test and helper hashes are line endings normalised; one recorded
@@ -818,9 +836,7 @@ def regression_changes(root, facts, flows, approvals, support, bugs=()):
             continue
         base = next((f for f in reversed(group) if f['status'] == 'pass'), group[0])
         pin = pins.get(fid)
-        approved = bool(isinstance(pin, dict) and isinstance(pin.get('approved_by'), str) and pin['approved_by'].strip()
-                        and pin.get('test_file') == test_file and pin.get('test_sha256') in currents
-                        and (not helpers or pin.get(SUPPORT_FIELD) in supports))
+        approved = test_pin_problem(pin, test_file, currents, supports, bool(helpers)) is None
         versions = {}
         for f in seq:
             if SHA256.fullmatch(str(f.get('test_sha256') or '')):
@@ -835,7 +851,8 @@ def regression_changes(root, facts, flows, approvals, support, bugs=()):
                     'approved_by': pin['approved_by'].strip() if approved else None,
                     'approved_on': str(pin.get('approved_on') or '') if approved else None,
                     'restorable': len({(k[0], k[1]) for k in versions}) <= 1 and len({k[2] for k in versions if k[2]}) <= 1,
-                    'versions_in': sorted({runs[-1] for runs in versions.values()})[:6]})
+                    'versions_in': sorted({runs[-1] for runs in versions.values()})[:6],
+                    'helpers_differ': bool(helpers)})
     return out
 
 
