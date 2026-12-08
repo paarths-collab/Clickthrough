@@ -132,16 +132,21 @@ product fingerprint, so receipts recorded before it become stale.
 
 ### By hand, or in another client
 
-The same entry can be added with the CLI (syntax from
-<https://code.claude.com/docs/en/mcp>: options first, then `--`, then the
-server command), run from the product root:
+A similar server can be registered with the CLI instead of the installer
+(syntax from <https://code.claude.com/docs/en/mcp>: options first, then `--`,
+then the server command), run from the product root:
 
 ```bash
 claude mcp add --scope project --transport stdio clickthrough -- python3 .clickthrough/bin/ct-mcp.py --project .
 ```
 
-With `--scope project` the CLI writes the same `.mcp.json` entry, and the
-server stays "Pending approval" until a person approves it. Without
+With `--scope project` the CLI writes a `clickthrough` entry to `.mcp.json`,
+and the server stays "Pending approval" until a person approves it. That entry
+is not the installer's: the CLI writes relative paths and adds `"type": "stdio"`
+and `"env": {}`. `install.sh ... --with-mcp` then finds a `clickthrough` server
+with other settings and stops with "No files changed". Use one way or the
+other; to switch to the installer's entry, remove the CLI's first
+(`claude mcp remove --scope project clickthrough`). Without
 `--scope project` (the default local scope) the entry goes to the user-level
 Claude Code configuration (`~/.claude.json`) for you alone: it connects at
 once, with no approval prompt, and does not reach cloud sessions. Relative paths resolve against the directory the

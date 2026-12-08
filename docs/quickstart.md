@@ -447,7 +447,7 @@ Build the browser image once from the Clickthrough repo:
 
 ```bash
 docker build -f sandbox/Dockerfile -t clickthrough-browser:1.58.0 .
-CT_DEMO_MODE=docker python examples/quickstart/verify_demo.py
+CT_DEMO_MODE=docker python3 examples/quickstart/verify_demo.py
 ```
 
 The image provides Python, Playwright and the browsers. The runner itself is not
@@ -807,7 +807,7 @@ Then run that one journey through the runner:
 ```bash
 python3 .clickthrough/bin/ct.py run --flow F001 --run-id RUN_ID \
   --target local --environment 'local stack, seeded test data' --update \
-  -- python .clickthrough/bin/ct.py check --mode local --flow F001
+  -- python3 .clickthrough/bin/ct.py check --mode local --flow F001
 ```
 
 Under `ct.py run`, `check` writes its observations to the runner's

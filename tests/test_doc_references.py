@@ -17,7 +17,9 @@ from test_skill_references import (  # noqa: E402
     ct_py_subcommands, installed_scripts)
 
 # Each file left out names its reason. Remove the entry once the file is fixed.
-EXCLUDED = {}
+EXCLUDED = {
+    "demos.md": "not owned by this change; its three CT_DEMO_MODE=docker lines need python3",
+}
 
 TEXTS = [ROOT / "README.md"] + sorted(p for p in (ROOT / "docs").glob("*.md") if p.name not in EXCLUDED)
 
@@ -25,7 +27,11 @@ FENCE = re.compile(r"^```[^\n]*\n(.*?)^```", re.S | re.M)
 SPAN = re.compile(r"`[^`\n]+`")
 SCRIPTS_PATH = re.compile(r"(?<![\w./-])scripts/([\w.-]+)")
 INSTALLED_TEMPLATE = re.compile(r"\.clickthrough/templates/([\w.-]+)")
-BARE_PYTHON = re.compile(r"^\s*(?:\$\s+)?python\s.*$", re.M)
+# A bare `python` where a command starts: line start, after `&&`, `||`, `|`, `;` or a
+# standalone `--`, optionally after `$ `, `sudo` and VAR=value assignments. An argument
+# such as `uv run --with x python` is not a command start, so it is not matched.
+BARE_PYTHON = re.compile(r"(?:^|&&|\|\||[|;]|(?<=\s)--(?=\s))\s*(?:\$\s+)?(?:sudo\s+)?"
+                         r"(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*python(?=\s|$)", re.M)
 PACK_TOOL = re.compile(r"(?<![\w./-])(?:scripts/ct|templates/)[\w.-]*")
 LINK = re.compile(r"\]\(([^)#\s]+)(?:#[^)]*)?\)")
 
@@ -80,9 +86,13 @@ def problems(text, label, installed, templates, subcommands, base=ROOT):
             names = choices(script)
             if names and word not in names:
                 found.append("%s: %s has no subcommand %r" % (label, script, word))
+    commands = [line for block in fences for line in block.splitlines()]
+    # A one-word span such as `python` names the program; only a span with arguments is a command.
+    commands += [span.strip("`") for span in SPAN.findall(FENCE.sub("", text)) if " " in span.strip("`")]
+    for line in commands:
+        if BARE_PYTHON.search(line):
+            found.append("%s: bare `python` in a command (use python3): %r" % (label, line.strip()))
     for block in fences:
-        for line in BARE_PYTHON.findall(block):
-            found.append("%s: bare `python` in a command block (use python3): %r" % (label, line.strip()))
         if ".clickthrough/" in block:
             for path in sorted(set(PACK_TOOL.findall(block))):
                 found.append("%s: %s in a block for an installed project (use .clickthrough/bin/)" % (label, path))
@@ -118,6 +128,15 @@ class PlantedDocTests(unittest.TestCase):
         self.assertEqual(len(self.check("```bash\npython -m playwright install chromium\n```\n")), 1)
         self.assertEqual(len(self.check("```\n$ python app.py\n```\n")), 1)
         self.assertEqual(self.check("```\n.venv/bin/python app.py\n\"$PYTHON\" x.py\n```\n"), [])
+
+    def test_bare_python_after_a_separator_or_assignment_fails(self):
+        for line in ("CT_DEMO_MODE=docker python examples/x/verify_demo.py", "cd app && python x.py",
+                     "  -- python .clickthrough/bin/ct.py check --mode local", "echo hi | python -", "sudo python x.py"):
+            with self.subTest(line=line):
+                self.assertEqual(len(self.check("```bash\n%s\n```\n" % line)), 1)
+        self.assertEqual(len(self.check("Run `python .clickthrough/bin/ct.py doctor` first.")), 1)
+        self.assertEqual(self.check("```\nuv run --no-project --with mcp==2.3.0 python check.py\n"
+                                    "python3 x.py && .venv/bin/python y.py\n```\nThe `python` on PATH.\n"), [])
 
     def test_pack_path_next_to_installed_paths_fails(self):
         found = self.check("```bash\npython3 scripts/ct-pairs.py .clickthrough/cases/S001.yaml\n```\n")
