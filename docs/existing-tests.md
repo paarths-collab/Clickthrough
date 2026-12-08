@@ -205,7 +205,13 @@ overrides are removed, whitespace is collapsed, secrets are redacted with the sa
 reports over 20 MB or with more than 2000 tests are refused, and XML with a
 `DOCTYPE` or `ENTITY` declaration is rejected in any encoding (UTF-8, UTF-8 with a
 byte-order mark, UTF-16): the XML parser refuses the declaration before any entity
-could be expanded. The result must pass the runner's own
+could be expanded. Characters XML forbids (control characters other than tab and
+line breaks), raw or as `&#27;`-style references, are removed from a UTF-8, ASCII
+or 8-bit Latin JUnit report before it is read, together with the terminal colour
+code they start: Node's JUnit reporter and jest-junit copy a coloured assertion
+message into the XML as is, and one such character would make the whole report
+unreadable. stderr then says how many were removed. Declarations are refused
+after that exactly as before. The result must pass the runner's own
 `assertion_problem` check before it is written.
 
 ## Exit codes

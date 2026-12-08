@@ -571,7 +571,38 @@ def refuse_declarations(data):
         raise BadInput('report is not valid XML: ' + sanitize(error, 120))
 
 
-def junit_results(data, since=None):
+ANSI_BYTES = re.compile(rb'(?:\x1b|&#0*27;|&#[xX]0*1[bB];)\[[0-9;?]*[ -/]*[@-~]')
+FORBIDDEN_BYTES = re.compile(rb'[\x00-\x08\x0b\x0c\x0e-\x1f]')
+FORBIDDEN_REFS = re.compile(rb'&#(?:[xX]0*(?:[0-8bBcC]|1[0-9a-fA-F]|[eEfF])|0*(?:[0-8]|1[124-9]|2[0-9]|3[01]));')
+ASCII_COMPATIBLE = re.compile(rb'(?:utf-?8|us-ascii|ascii|iso[-_]?8859[-_]?\d+|latin[-_]?\d|(?:windows|cp)-?125\d)$', re.I)
+
+
+def clean_xml(data):
+    """Remove the characters XML 1.0 forbids (C0 controls other than tab, line feed and carriage return),
+    as raw bytes and as character references, with any ANSI colour sequence they start. Reporters copy a
+    coloured assertion message into the XML as is, and one such character makes the whole report unreadable.
+    Only in documents whose encoding keeps those bytes as those characters: no UTF-16 or UTF-32 byte-order
+    mark or NUL in the first bytes, and no declared encoding other than UTF-8, ASCII or an 8-bit Latin one.
+    Declarations are still refused afterwards exactly as before: removing these bytes cannot hide one.
+    Returns (data, number of characters removed)."""
+    head = data[:4]
+    if head.startswith((b'\xff\xfe', b'\xfe\xff')) or b'\x00' in head:
+        return data, 0
+    declared = re.match(rb'(?:\xef\xbb\xbf)?\s*<\?xml[^>]*?encoding\s*=\s*["\']([^"\']*)["\']', data[:200])
+    if declared and not ASCII_COMPATIBLE.match(declared.group(1).strip()):
+        return data, 0
+    removed = 0
+    for pattern in (ANSI_BYTES, FORBIDDEN_BYTES, FORBIDDEN_REFS):
+        data, count = pattern.subn(b'', data)
+        removed += count
+    return data, removed
+
+
+def junit_results(data, since=None, notes=None):
+    data, removed = clean_xml(data)
+    if removed and notes is not None:
+        notes.append(f'removed {removed} control character(s) or terminal colour code(s) that XML does not allow '
+                     'before reading the report')
     refuse_declarations(data)
     try:
         root = ET.fromstring(data)
@@ -851,8 +882,11 @@ def to_assertions(results, allow_skips, case_ids, check_ids):
 def convert(args, kind):
     since = parse_since(args.since)
     data = load_report(args.report, since)
-    results = junit_results(data, since) if kind == 'junit' else json_results(data, since)
+    notes = []
+    results = junit_results(data, since, notes) if kind == 'junit' else json_results(data, since)
     assertions, skipped = to_assertions(results, args.allow_skips, args.case_id, args.check_id)
+    for note in notes:
+        print('ct-adopt: note: ' + note, file=sys.stderr)
     out = args.out or os.environ.get('CT_ASSERTIONS_FILE')
     failing = sum(1 for a in assertions if not a['passed'])
     summary = f'{len(assertions)} assertions, {failing} not passed, {skipped} skipped' + (' (omitted by --allow-skips)' if args.allow_skips and skipped else '')

@@ -630,6 +630,38 @@ class ConvertTest(TempProject):
                 self.assertNotIn('Traceback', result.stderr)
                 self.assertIsNone(data)
 
+    def test_raw_colour_codes_and_control_characters_are_removed_and_said(self):
+        # Node's JUnit reporter and jest-junit copy a coloured assertion message into the XML as is.
+        xml = ('<?xml version="1.0" encoding="utf-8"?>\n<testsuites><testsuite name="cart">'
+               '<testcase name="adds \x1b[32mgreen\x1b[0m"/>'
+               '<testcase name="pays" failure="\x1b[31mred\x1b[0m and bell \x07 end">'
+               '<failure type="testCodeFailure" message="\x1b[31mexpected 2\x1b[0m &#27;[1mgot 3&#x1B;[22m">x</failure>'
+               '</testcase></testsuite></testsuites>')
+        path = self.root / 'report.xml'
+        path.write_bytes(xml.encode('utf-8'))
+        result, data = self.convert(path)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([(a['expected'], a['passed']) for a in data], [('adds green', True), ('pays', False)])
+        self.assertIn('expected 2 got 3', data[1]['observed'])
+        self.assertNotIn('[31m', json.dumps(data))
+        self.assertIn('note: removed', result.stderr)
+        self.assertIn('XML does not allow', result.stderr)
+        # A clean report gets no note.
+        result, _ = self.convert(self.report(junit('<testcase name="a"/>')))
+        self.assertNotIn('note:', result.stderr)
+        # Declarations are refused exactly as before, with or without such characters around them.
+        hostile = '<?xml version="1.0"?>\x1b[0m<!DOCTYPE x [<!ENTITY ok "passed">]><testsuite><testcase name="&ok;\x07"/></testsuite>'
+        path.write_bytes(hostile.encode('utf-8'))
+        (self.root / 'assertions.json').unlink(missing_ok=True)
+        result, data = self.convert(path)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn('DOCTYPE or ENTITY', result.stderr)
+        self.assertIsNone(data)
+        # Not touched in an encoding where those bytes mean something else.
+        self.assertEqual(adopt.clean_xml(b'\xff\xfe<\x00\x1b\x00')[1], 0)
+        self.assertEqual(adopt.clean_xml(b'<?xml version="1.0" encoding="UTF-16"?>\x1b')[1], 0)
+        self.assertEqual(adopt.clean_xml(b'<a>&#9;&#10;&#13;&#x9;&#xA;&#xD;&#32;</a>'), (b'<a>&#9;&#10;&#13;&#x9;&#xA;&#xD;&#32;</a>', 0))
+
     def test_entity_declarations_are_refused_in_every_encoding(self):
         hostile = ('<!DOCTYPE x [<!ENTITY ok "passed">]><testsuite><testcase name="&ok;"/></testsuite>')
         cases = {'utf-16-le': b'\xff\xfe' + ('<?xml version="1.0" encoding="UTF-16"?>' + hostile).encode('utf-16-le'),
