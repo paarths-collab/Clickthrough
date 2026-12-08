@@ -1468,6 +1468,57 @@ class TestFifthReview(unittest.TestCase):
         self.assertEqual(len(left_out), 30)
         self.assertTrue(all(i["path"].endswith("vercel.json") for i in left_out), left_out)
 
+    def test_a_time_out_at_any_instant_never_skips_a_file_without_naming_it(self):
+        """The time-out is delivered at each line the code map's own bookkeeping runs (moving to the next file, arming
+        the timer, starting a joining step, handling a failure): every file still counts, or is named as left out."""
+        import importlib.util
+        import signal
+        if not hasattr(signal, "setitimer"):
+            self.skipTest("no interval timer here: the code map has no time bound")
+        spec = importlib.util.spec_from_file_location("ct_applicable_in_process", SCRIPT)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        files = {"s%d.py" % n: 'def purge(db):\n    db.execute("DELETE FROM t%d WHERE id = 1")\n' % n for n in range(3)}
+        files["web/vercel.json"] = "[]\n"   # the code map fails on it, so the failure handling runs too
+        own = {"code_map", "walk", "arm", "step"}
+
+        def trial(root, at):
+            """Run the code map, delivering the time-out at its `at`-th bookkeeping line (0: never)."""
+            lines, fired = [0], [False]
+
+            def local(frame, event, arg):
+                handler = signal.getsignal(signal.SIGALRM)
+                if event == "line" and not fired[0] and callable(handler):   # only while the code map's timer runs
+                    lines[0] += 1
+                    if lines[0] == at:
+                        fired[0] = True
+                        handler(signal.SIGALRM, frame)
+                return local
+
+            def tracer(frame, event, arg):
+                code = frame.f_code
+                return local if code.co_filename == SCRIPT and code.co_name in own else None
+            sys.settrace(tracer)
+            try:
+                items, left_out = module.code_map(root)
+            finally:
+                sys.settrace(None)
+            return lines[0], fired[0], items, left_out
+
+        with tempfile.TemporaryDirectory() as root:
+            write(root, files)
+            total, _, items, left_out = trial(root, 0)
+            self.assertEqual([i["path"] for i in left_out], ["web/vercel.json"])
+            self.assertGreater(total, 20)
+            for at in range(1, total + 1):
+                with self.subTest(at=at):
+                    _, fired, items, left_out = trial(root, at)
+                    self.assertTrue(fired)
+                    named = {i["path"] for i in left_out}
+                    for path in files:
+                        found = any(i["where"].startswith(path + ":") for i in items if i["kind"] != "page")
+                        self.assertTrue(found or path in named, "%s neither read nor named: %s" % (path, left_out))
+
 
 class TestInvalidInput(unittest.TestCase):
     def test_not_a_folder(self):

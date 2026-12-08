@@ -100,7 +100,9 @@ that the code map cannot handle (deeply nested source, a `vercel.json` of an
 unexpected shape), is left out and named under `scanned.code_map_left_out`
 and in a note under the table; the code map goes on from the next file and
 everything found in every other file still counts, however many files are left
-out. Losing a file's code-map signals can only turn an `applies` into a `cannot_tell`, never
+out. A time-out always ends the file or joining step being read, never one
+that has finished or not yet started, so no file is skipped without being
+named. Losing a file's code-map signals can only turn an `applies` into a `cannot_tell`, never
 the reverse. A manifest that is valid but not of the expected shape (a
 `package.json` that is a list, a `pyproject.toml` whose `project` is not a
 table) has its dependencies treated as not listed. A value read from

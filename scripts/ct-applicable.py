@@ -985,7 +985,12 @@ def code_map(root):
     timer = hasattr(os_signal, "setitimer")
     real_walk = os.walk
 
-    def alarm(*_):
+    def alarm(signum, frame):
+        # A time-out ends the file or step being read. When the signal lands in this function's own bookkeeping
+        # (moving to the next file, arming the timer, handling a failure), whatever was being read has already
+        # finished or been dealt with: raising there would blame the wrong file, or skip one without naming it.
+        if frame is not None and frame.f_code in own:
+            return
         raise CodeMapTimeout()
 
     def arm(what):
@@ -1008,6 +1013,7 @@ def code_map(root):
             raise OSError(errno.EINVAL, "not a regular file", path)
         return open(path, *args, **kwargs)
 
+    own = {code_map.__code__, walk.__code__, arm.__code__, step.__code__}
     previous = None
     if timer:
         try:
