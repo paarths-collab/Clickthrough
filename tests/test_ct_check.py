@@ -1164,3 +1164,44 @@ class BugRegisterEditTest(unittest.TestCase):
                       "flow that reproduces it", out)
         code, out = self.run_check(BASE, bugs=[bug("B1", severity="low")])
         self.assertNotIn("every flow it lists passes", out)
+
+
+class FixedBugRegressionTest(unittest.TestCase):
+    """A fixed bug keeps its flow and that flow's test: they are its regression check."""
+    run_check, verdict = CheckTest.run_check, CheckTest.verdict
+    FIXED = {"severity": "medium", "status": "fixed", "fixed_in": {"commit": "x", "run": "r1"}}
+
+    def ran(self, **fields):
+        return bug("B001", how_known="ran", proof=["README.md"], **{**self.FIXED, **fields})
+
+    def test_a_fixed_bug_found_by_running_needs_a_flow(self):
+        code, out = self.run_check(BASE, bugs=[self.ran(flows=[])])
+        self.assertEqual(code, 1, out)
+        self.assertIn("ERROR bug B001: fixed, but has no regression test (it lists no flow): keep its flow and test", out)
+        code, out = self.run_check(BASE, bugs=[self.ran(flows=["F1"])], extra_args=("--require-ready",))
+        self.assertEqual((code, self.verdict(out)), (0, "READY"), out)
+        self.assertNotIn("regression test", out)
+
+    def test_a_fixed_bug_whose_flow_has_no_test_on_disk_is_an_error(self):
+        reg = copy.deepcopy(BASE)
+        reg["flows"].append(dict(copy.deepcopy(P1_FLOW), status="untested", test_file=None))
+        reg["flows"][-1].pop("last_run")
+        code, out = self.run_check(reg, bugs=[self.ran(flows=["F2"])])
+        self.assertEqual(code, 1, out)
+        self.assertIn("ERROR bug B001: fixed, but has no regression test (F2 has no test_file): keep its flow and test", out)
+        reg["flows"][-1]["test_file"] = "t/gone.test.js"
+        code, out = self.run_check(reg, bugs=[self.ran(flows=["F2"])])
+        self.assertIn("ERROR bug B001: fixed, but has no regression test (F2 test file does not exist: t/gone.test.js)", out)
+
+    def test_the_same_gaps_are_only_a_warning_for_a_bug_that_was_read_or_traced(self):
+        code, out = self.run_check(BASE, bugs=[bug("B001", flows=[], **self.FIXED)], extra_args=("--require-ready",))
+        self.assertEqual((code, self.verdict(out)), (0, "READY"), out)
+        self.assertIn("WARN  bug B001: fixed, but has no regression test (it lists no flow)", out)
+
+    def test_a_fixed_bug_whose_flow_does_not_pass_is_warned_about(self):
+        reg = copy.deepcopy(BASE)
+        reg["flows"].append(dict(copy.deepcopy(P1_FLOW), status="untested"))
+        reg["flows"][-1].pop("last_run")
+        code, out = self.run_check(reg, files=TWO_TESTS, bugs=[self.ran(flows=["F1", "F2"])])
+        self.assertEqual(code, 0, out)
+        self.assertIn("WARN  bug B001: fixed, but its flow F2 is untested, not pass", out)

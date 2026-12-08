@@ -729,6 +729,24 @@ def main():
                             warn(f"bug {b.get('id')}: {note}")
                         if problem:
                             err(f"bug {b.get('id')}: fixed_in.run {fixed.get('run')!r} {problem}")
+                if b.get("status") == "fixed":
+                    # The flows of a fixed bug and their tests are its regression check (docs/history.md):
+                    # dropping them must not go unnoticed. A serious bug with no flow is reported above.
+                    by_flow = {f.get("id"): f for f in flows}
+                    kept = [by_flow[fid] for fid in b.get("flows") or [] if fid in by_flow]
+                    gaps = [] if b.get("flows") else ["it lists no flow"]
+                    for f in kept:
+                        if not f.get("test_file"):
+                            gaps.append(f"{f.get('id')} has no test_file")
+                        elif not os.path.isfile(os.path.join(root, f["test_file"])):
+                            gaps.append(f"{f.get('id')} test file does not exist: {f['test_file']}")
+                    if gaps and not (b.get("severity") in ("critical", "high") and not b.get("flows")):
+                        # A bug only read or traced had no test before the fix, so there it is a warning.
+                        (err if b.get("how_known") == "ran" else warn)(
+                            f"bug {b.get('id')}: fixed, but has no regression test ({'; '.join(gaps)}): keep its flow and test")
+                    for f in kept:
+                        if f.get("status") != "pass":
+                            warn(f"bug {b.get('id')}: fixed, but its flow {f.get('id')} is {f.get('status')}, not pass")
                 if b.get("status") == "duplicate" and (b.get("duplicate_of") not in bug_ids or b.get("duplicate_of") == b.get("id")):
                     err(f"bug {b.get('id')}: duplicate needs a different registered duplicate_of")
                 elif b.get("status") == "duplicate":

@@ -157,6 +157,11 @@ One policy applies to reports and CI:
   other are invalid data) and that is at least as severe: a critical bug
   cannot be a duplicate of a low one. An open bug whose listed flows all pass
   is a warning: record the fix, or list a flow that reproduces it.
+- A `fixed` bug keeps its `flows` and their tests as its regression check. A
+  fixed bug found by running (`how_known: ran`) that lists no flow, or whose
+  flow has no `test_file` on disk, is invalid data; for a bug only traced or
+  read the same gap is a warning. A fixed bug whose flow does not pass is a
+  warning.
 - P0 failures mean NOT READY. Every catalogued flow must actually run; blocked
   and traced flows are reported separately, never counted as executed.
   Without a current plan approval, which is what settles flow priorities, a
