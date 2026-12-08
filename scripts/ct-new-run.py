@@ -7,16 +7,30 @@ import uuid
 from ct_core import MODES, atomic_json, identity
 
 
+def find_project(start):
+    """The nearest folder, from start upward, that contains .clickthrough/."""
+    for folder in [start, *start.parents]:
+        if (folder / '.clickthrough').is_dir():
+            return folder
+    return None
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--project', default='.')
+    parser.add_argument('--project', help='project root (default: the nearest folder, from the current one upward, that contains .clickthrough/)')
     parser.add_argument('--harness', default='unknown')
     parser.add_argument('--model', default='unknown')
     parser.add_argument('--mode', choices=MODES, default='review')
     parser.add_argument('--condition', choices=('skills', 'baseline'), default='skills')
     parser.add_argument('--independent', choices=('yes', 'no', 'true', 'false'))
     args = parser.parse_args()
-    root = Path(args.project).resolve()
+    if args.project is None:
+        root = find_project(Path.cwd().resolve())
+        if root is None:
+            parser.error('no .clickthrough/ folder in the current folder or any folder above it; '
+                         'run from inside an installed project or pass --project')
+    else:
+        root = Path(args.project).resolve()
     if not root.is_dir():
         parser.error('project folder does not exist')
     now = datetime.now(timezone.utc)

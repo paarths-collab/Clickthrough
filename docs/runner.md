@@ -5,6 +5,17 @@ are the supported runtime. Installation validates instruction markers before
 changes and saves replaced files under `.clickthrough-backups/`. Those backups,
 raw runs and bug recordings are private and ignored by Git.
 
+Only one install runs in a project at a time. A second one is refused while the
+first is running; a `.ct-install.lock` left behind by an install that stopped is
+taken over automatically. If `CLAUDE.md` or `AGENTS.md` is a symlink to a file
+inside the project, the installer edits (and backs up) that file and leaves the
+link as it is; a link that points outside the project or at nothing is refused
+before anything changes.
+
+`new-run.sh` and `ct-new-run.py` start the run in the nearest folder, from the
+current one upward, that contains `.clickthrough/`. Pass `--project` to choose
+another.
+
 ## Start, inspect and continue
 
 From the product root:
@@ -135,7 +146,15 @@ sensitive content is removed. Never commit raw traces or session logs.
 
 ## Upgrading older audits
 
-Reinstalling preserves existing flows, bugs and coverage. Version-1 records can
+Reinstalling preserves existing flows, bugs and coverage. A project set up before
+the rename to Clickthrough has `.userflow/` and `userflow-tests/` moved to
+`.clickthrough/` and `clickthrough-tests/`. Path values in `flows.yaml` that start
+with an old folder (such as `test_file`, evidence paths and the paths inside
+`test_command`) are rewritten to the new folder, and each change is printed; prose
+is left alone. Other files that mention the old folders, such as case cards and
+your own test code, are not changed. If both the old and the new folder already
+exist, the installer stops without changing anything: keep what you need in the
+new folder, move the old one out of the project, and rerun. Version-1 records can
 still be inspected, but an old filename/commit string is insufficient for readiness.
 Convert case cards to YAML, fill the coverage matrix, regenerate/reconcile inventory,
 and rerun flows through the runner. Do not manufacture receipts for historical runs.
