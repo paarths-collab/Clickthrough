@@ -66,6 +66,7 @@ A run is kept when any of these applies. Every reason that applies appears in
 | `review_record_invalid` | a review record cannot be verified: unreadable, malformed, a symlink, not a regular file, or edited since `ct-review.py` sealed it (the same `ct_core.load_review` check the readiness gate uses). The tool cannot tell whether an open finding was hidden, so it keeps the run. `--include-reviewed` does not override this |
 | `reviewed` | it holds review records and every finding is resolved or accepted. Kept by default because the record is the only trace of who accepted what; `--include-reviewed` lifts this reason only |
 | `history_not_snapshotted` | its receipts are not yet in the history ledger (see below) |
+| `receipt_unparsable` | it holds a receipt that `ct-history.py` cannot parse or validate, so the receipt was never recorded in the ledger (see below) |
 
 ### Review records
 
@@ -102,8 +103,12 @@ runs it would remove are not yet in the ledger (matched by receipt key, as
   refuses; `--no-history` skips the check.
 
 Receipts that fail validation (damaged, or artifacts changed) are never recorded
-by `snapshot` and never count as history, so they do not block removal. The
-check runs only for runs that nothing else keeps; a run kept for another reason
+by `snapshot`, so deleting their run would lose them without a trace. Such a run
+is kept, with `receipt_unparsable` and a `receipts_unparsable` list (each
+receipt's path and the problems `ct-history.py` found), and stderr says why.
+Inspect them, then remove the run by hand or with `--no-history`. A run with no
+receipts at all needs no ledger. The check runs only for runs that nothing else
+keeps; a run kept for another reason
 is checked once that reason goes away. The ledger is not tamper-proof (see
 `docs/history.md`); this check shows that the facts were written down, not that
 they are true.

@@ -462,6 +462,27 @@ class HistoryLedgerTest(PruneBase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse(run.exists())
 
+    def test_run_with_a_receipt_history_cannot_parse_is_kept_and_says_why(self):
+        self.make_receipt_run()
+        self.snapshot()
+        damaged = self.run / "evidence" / "9" / "result.json"
+        damaged.parent.mkdir(parents=True)
+        damaged.write_text("{not json")
+        self.age(self.run)
+        for args in ((), ("--delete",)):
+            with self.subTest(args=args):
+                result = prune(self.project, "--older-than", "30", *args)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                entry = by_id(report(result))["r1"]
+                self.assertEqual((entry["status"], entry["kept_because"]), ("kept", ["receipt_unparsable"]))
+                self.assertEqual([r["path"] for r in entry["receipts_unparsable"]],
+                                 [".clickthrough/runs/r1/evidence/9/result.json"])
+                self.assertIn("could not parse", result.stderr)
+                self.assertTrue(damaged.exists())
+        result = self.delete("--no-history")  # the explicit way to delete without recording
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(self.run.exists())
+
     def test_unreadable_ledger_refuses(self):
         self.make_receipt_run()
         (self.project / ".clickthrough" / "history.jsonl").mkdir()

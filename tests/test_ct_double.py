@@ -191,6 +191,53 @@ class DoubleTest(unittest.TestCase):
         self.assertEqual(len(self.call("GET", "/_uf/requests?path=/hooks/path-b")[1]), 1)
         self.assertEqual(len(self.call("GET", "/_uf/inbox?to=pathkeep@inbox.test")[1]), 1)
 
+    def inbox_count(self, address):
+        return len(self.call("GET", "/_uf/inbox?to=" + address)[1])
+
+    def requests_naming(self, address):
+        return [r for r in self.call("GET", "/_uf/requests")[1] if address in json.dumps(r)]
+
+    def test_scoped_delete_matches_whole_addresses_only(self):
+        self.mail("aa@exact.test")
+        self.mail("a@exact.test")
+        self.call("DELETE", "/_uf/requests?to=a@exact.test")
+        self.assertEqual(self.inbox_count("a@exact.test"), 0)
+        self.assertEqual(self.inbox_count("aa@exact.test"), 1)
+        self.assertEqual(len(self.requests_naming('"aa@exact.test"')), 1)
+
+    def test_empty_scope_values_are_refused_and_clear_nothing(self):
+        self.mail("empty@inbox.test")
+        for query in ("to=", "path=", "to=&path=/emails", "to=%20"):
+            with self.subTest(query=query):
+                status, body = self.call("DELETE", "/_uf/requests?" + query)
+                self.assertEqual(status, 400, body)
+                self.assertEqual(self.inbox_count("empty@inbox.test"), 1)
+                self.assertEqual(len(self.requests_naming("empty@inbox.test")), 1)
+
+    def test_to_and_path_together_clear_the_matching_mail_and_requests_only(self):
+        address = "both@inbox.test"
+        self.mail(address)  # POST /emails
+        self.call("POST", "/email", {"From": "app@x.test", "To": address, "Subject": "Other"})  # POST /email
+        self.call("DELETE", "/_uf/requests?to=" + address + "&path=/emails")
+        inbox = self.call("GET", "/_uf/inbox?to=" + address)[1]
+        self.assertEqual([m["path"] for m in inbox], ["/email"])
+        self.assertEqual([r["path"] for r in self.requests_naming(address)], ["/email"])
+
+    def test_control_endpoints_answer_only_a_loopback_host_name(self):
+        self.mail("host@inbox.test")
+        for host in ("evil.example", "evil.example:%d" % self.port, "127.0.0.1.evil.example", ""):
+            for method, path in (("GET", "/_uf/inbox"), ("GET", "/_uf/requests"), ("DELETE", "/_uf/requests")):
+                with self.subTest(host=host, method=method):
+                    status, _, body = self.raw(method, path, {"Host": host})
+                    self.assertEqual(status, 403)
+                    self.assertNotIn("host@inbox.test", body.decode())
+        self.assertEqual(self.inbox_count("host@inbox.test"), 1)
+        for host in ("localhost:%d" % self.port, "127.0.0.1:%d" % self.port, "[::1]:%d" % self.port, "localhost"):
+            with self.subTest(host=host):
+                self.assertEqual(self.raw("GET", "/_uf/health", {"Host": host})[0], 200)
+        # stub routes are not control endpoints and still answer any host
+        self.assertEqual(self.raw("GET", "/v1/accounts", {"Host": "api.example"})[0], 200)
+
 
 class StartupTest(unittest.TestCase):
     def start(self, *extra):

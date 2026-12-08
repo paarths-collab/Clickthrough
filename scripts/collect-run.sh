@@ -77,10 +77,12 @@ collect_claude() {
   if [ -z "$dir" ] && [ -z "$session" ] && [ -d "$base" ]; then
     # Fallback (cloud sessions, sessions started in a parent folder, subagent
     # logs at projects/<folder>/<session>/subagents/<agent>.jsonl): the newest
-    # session log whose start names this project folder.
-    local f best=""
+    # session log whose start names this project folder exactly: /a/proj must not
+    # match a log from /a/proj2 (the closing quote ends the path).
+    local f best="" physical
+    physical="$(cd "$project" && pwd -P)"
     while IFS= read -r f; do
-      if head -c 20000 "$f" 2>/dev/null | grep -qF "\"cwd\":\"$project"; then
+      if head -c 20000 "$f" 2>/dev/null | grep -qF -e "\"cwd\":\"$project\"" -e "\"cwd\":\"$physical\""; then
         if [ -z "$best" ] || [ "$f" -nt "$best" ]; then best="$f"; fi
       fi
     done < <(find "$base" -maxdepth 4 -name '*.jsonl' -mmin -1440 2>/dev/null)

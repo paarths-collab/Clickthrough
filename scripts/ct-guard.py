@@ -7,7 +7,8 @@ error, bad base, git failure, or a path that exists nowhere).
 
 Paths are literal and relative to the repository root, whatever the current
 directory is. No pathspec magic or globs. In an installed project (a
-`.clickthrough/` directory at the root) these are protected by default:
+`.clickthrough/` directory at the root, in the working tree or at the base
+revision) these are protected by default:
 .clickthrough/approvals.yaml, .clickthrough/bin, clickthrough-tests,
 userflow-tests (legacy) and .github/workflows. `--path` adds to them and
 `--only` uses just the given paths.
@@ -51,7 +52,9 @@ def run(args):
         raise Unverified('not inside a Git working tree')
     base = git(top, 'rev-parse', '--verify', args.base + '^{commit}').stdout.strip()
     given = [clean_path(p) for p in args.path]
-    installed = os.path.isdir(os.path.join(top, '.clickthrough'))
+    # Installed at the base revision counts too: a change that deletes .clickthrough/ must not drop the defaults.
+    installed = (os.path.isdir(os.path.join(top, '.clickthrough'))
+                 or git(top, 'cat-file', '-e', '%s:.clickthrough' % base, check=False).returncode == 0)
     if args.only:
         if not given:
             raise Unverified('--only needs at least one --path')
@@ -61,7 +64,7 @@ def run(args):
     elif given:
         defaults = []
     else:
-        raise Unverified('no --path given and %s has no .clickthrough/ directory, so there is no default set' % 'the repository')
+        raise Unverified('no --path given and the repository has no .clickthrough/ directory (here or at %s), so there is no default set' % args.base)
     explicit = set(given)
     checked, absent = [], []
     for path in list(dict.fromkeys(defaults + given)):

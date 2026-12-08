@@ -146,6 +146,20 @@ class DefaultSetTests(GuardTestCase):
         self.assertNotIn('clickthrough-tests/F1.py', result.stdout)
         self.assertNotIn('approvals.yaml', result.stdout)
 
+    def test_deleting_the_install_keeps_the_defaults_and_reports_the_deletions(self):
+        self.installed_project()
+        git(self.root, 'rm', '-rq', '.clickthrough', 'clickthrough-tests')
+        for committed in (False, True):
+            with self.subTest(committed=committed):
+                if committed:
+                    git(self.root, 'commit', '-qm', 'remove the install')
+                base = 'HEAD~1' if committed else 'HEAD'
+                for extra in ((), ('--path', 'src/app.py')):
+                    result = self.guard('--base', base, *extra)
+                    self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                    for name in ('.clickthrough/approvals.yaml', '.clickthrough/bin/ct-check.py', 'clickthrough-tests/F1.py'):
+                        self.assertIn('D\t' + name, result.stdout)
+
     def test_paths_are_resolved_from_the_repository_root(self):
         self.installed_project()
         write(self.root, 'src/clickthrough-tests/F1.py')

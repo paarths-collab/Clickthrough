@@ -260,6 +260,38 @@ class HookWorktreeTest(unittest.TestCase):
         self.assertFalse((worktree / '.clickthrough/runs').exists())
         self.assertEqual(self.hook(a, cwd=a, project_dir=a).get('decision'), 'block')  # the main checkout itself is checked
 
+    def commit_all(self, repo):
+        self.git(repo, 'init', '-q')
+        self.git(repo, 'add', '-A')
+        self.git(repo, 'commit', '-q', '-m', 'init')
+
+    def test_nested_separate_repository_resolves_to_the_enclosing_project(self):
+        for project_is_git in (True, False):
+            with self.subTest(project_is_git=project_is_git):
+                a = self.project('A' if project_is_git else 'N', stub_checker(errors=['FA: stale result; product content changed']))
+                if project_is_git:
+                    self.commit_all(a)
+                lib = a / 'vendor/lib'
+                (lib / 'src').mkdir(parents=True)
+                (lib / 'src/lib.py').write_text('x = 1\n')
+                self.commit_all(lib)
+                result = self.hook(a, cwd=lib / 'src', project_dir=self.base)
+                self.assertEqual(result.get('decision'), 'block', result)
+                self.assertTrue((a / '.clickthrough/runs/hook-state.json').is_file())
+
+    def test_submodule_resolves_to_the_enclosing_project(self):
+        upstream = self.base / 'upstream'
+        upstream.mkdir()
+        (upstream / 'lib.py').write_text('x = 1\n')
+        self.commit_all(upstream)
+        a = self.project('A', stub_checker(errors=['FA: stale result; product content changed']))
+        self.commit_all(a)
+        self.git(a, '-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', str(upstream), 'vendor/lib')
+        self.assertTrue((a / 'vendor/lib/.git').is_file())  # a gitfile, like a linked worktree's
+        result = self.hook(a, cwd=a / 'vendor/lib', project_dir=self.base)
+        self.assertEqual(result.get('decision'), 'block', result)
+        self.assertIn('FA', result['reason'])
+
 
 FAKE_CHECKER = '''import json, os
 from pathlib import Path

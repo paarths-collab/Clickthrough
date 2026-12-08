@@ -34,13 +34,20 @@ Inspect from tests (JSON):
     GET    /_uf/requests[?path=<glob>]   everything received, newest last
     GET    /_uf/inbox[?to=<address>]     emails, with subject, text, html, links
     DELETE /_uf/requests                 clear requests, inbox and sequence counters
-    DELETE /_uf/requests?to=<address>    clear only that recipient's messages and requests
-    DELETE /_uf/requests?path=<glob>     clear only requests whose path matches
+    DELETE /_uf/requests?to=<address>    clear only that recipient's messages, and the requests
+                                         that name exactly that address
+    DELETE /_uf/requests?path=<glob>     clear only requests whose path matches (mail stays)
+    DELETE /_uf/requests?to=<a>&path=<g> clear requests matching both, and the messages to <a>
+                                         that came from a request on a matching path
+    An empty to= or path= is refused (400), never read as "everything".
 
 The /_uf/ endpoints answer no browser cross-origin request: a request that
 carries an Origin header gets 403 and no CORS headers, so a web page open in
-a browser cannot read captured links or clear them. Test code does not send
-an Origin header and is unaffected. Stub routes still answer CORS.
+a browser cannot read captured links or clear them. They also answer only a
+Host header that names this machine (localhost, 127.x.x.x or [::1], any
+port), so a page on another name that resolves here (DNS rebinding) gets 403.
+Test code does not send an Origin header and is unaffected. Stub routes still
+answer CORS.
 
 Unmatched requests get 404 {"error": "no ct-double route"} and are still
 recorded, so you can see what the product tried to call. Authorization
@@ -99,9 +106,21 @@ def as_list(value):
     return [part.strip() for part in str(value).split(",") if part.strip()]
 
 
+ADDRESS = re.compile(r"[^\s<>,;:\"'()\[\]]+@[^\s<>,;:\"'()\[\]]+")
+
+
+def addresses_in(value):
+    """Every email address in the strings of a request record, lower-cased, matched whole."""
+    if isinstance(value, dict):
+        return {a for v in value.values() for a in addresses_in(v)}
+    if isinstance(value, list):
+        return {a for v in value for a in addresses_in(v)}
+    return {a.lower() for a in ADDRESS.findall(value)} if isinstance(value, str) else set()
+
+
 def add_mail(provider, sender, to, subject, text, html):
     message = {
-        "id": f"msg_{uuid.uuid4().hex[:12]}", "provider": provider, "from": sender,
+        "id": f"msg_{uuid.uuid4().hex[:12]}", "provider": provider, "path": CURRENT.path, "from": sender,
         "to": to, "subject": subject or "", "text": text or "", "html": html or "",
         "links": links_in(text, html), "received_at": time.time(),
     }
@@ -199,6 +218,7 @@ def llm_preset(method, path, body):
 
 class _Current(threading.local):
     headers = None
+    path = None
 
 
 CURRENT = _Current()
@@ -243,9 +263,10 @@ class Handler(BaseHTTPRequestHandler):
         elif "form" in ctype:
             form = parse_qs(text)
         CURRENT.headers = {k.lower(): v for k, v in self.headers.items()}
+        CURRENT.path = path
 
         if path.startswith("/_uf/"):
-            return self._introspect(path, query)
+            return self._introspect(path, parse_qs(url.query, keep_blank_values=True))
         if self.command == "OPTIONS":
             return self._send(204, b"")
 
@@ -301,23 +322,32 @@ class Handler(BaseHTTPRequestHandler):
 
         if self.headers.get("Origin"):  # a browser page, not test code
             return send(403, {"error": "/_uf/ endpoints do not answer requests that carry an Origin header"})
+        if not loopback_host_header(self.headers.get("Host")):  # another name resolving here: DNS rebinding
+            return send(403, {"error": "/_uf/ endpoints answer only a Host header naming this machine "
+                                       "(localhost, 127.x.x.x or [::1])"})
         if self.command == "OPTIONS":
             return send(204, b"")
         if path == "/_uf/requests" and self.command == "DELETE":
             to = (query.get("to") or [None])[0]
             pattern = (query.get("path") or [None])[0]
+            if (to is not None and not to.strip()) or (pattern is not None and not pattern.strip()):
+                return send(400, {"error": "an empty to= or path= would clear everything; give a value, "
+                                           "or send DELETE /_uf/requests with no query to clear everything"})
             with LOCK:
                 if to is None and pattern is None:
                     REQUESTS.clear()
                     INBOX.clear()
                     COUNTERS.clear()
                 else:
-                    needle = (to or "").lower()
+                    needle = (to or "").strip().lower()
+
+                    def path_ok(value):
+                        return pattern is None or fnmatch.fnmatchcase(value or "", pattern)
                     REQUESTS[:] = [r for r in REQUESTS if not (
-                        (pattern is None or fnmatch.fnmatchcase(r["path"], pattern))
-                        and (to is None or needle in json.dumps(r).lower()))]
-                    if to is not None and pattern is None:
-                        INBOX[:] = [m for m in INBOX if not any(needle == t.lower() for t in m["to"])]
+                        path_ok(r["path"]) and (to is None or needle in addresses_in(r)))]
+                    if to is not None:
+                        INBOX[:] = [m for m in INBOX if not (
+                            path_ok(m.get("path")) and any(needle == t.lower() for t in m["to"]))]
             return send(200, {"cleared": True, "scoped": not (to is None and pattern is None)})
         if path == "/_uf/requests":
             pattern = (query.get("path") or ["*"])[0]
@@ -334,6 +364,16 @@ class Handler(BaseHTTPRequestHandler):
         return send(404, {"error": "unknown /_uf endpoint"})
 
     do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = do_OPTIONS = do_HEAD = _handle
+
+
+def loopback_host_header(value):
+    """True when a Host header names this machine: localhost, a 127.0.0.0/8 address or [::1], with any port."""
+    host = (value or "").strip().lower()
+    if host.startswith("["):
+        host = host[1:].partition("]")[0]
+    else:
+        host = host.rsplit(":", 1)[0] if host.count(":") == 1 else host
+    return bool(host) and (host.rstrip(".") == "localhost" or is_loopback(host))
 
 
 def is_loopback(host):

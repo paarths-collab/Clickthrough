@@ -38,32 +38,32 @@ def _ct_env():
     return module
 
 
-def reset_plan(root, target):
+def reset_plan(root, target, timeout):
     """Return ((argv, env) or None, problem or None) for --reset-between.
 
-    Applies the rules ct-env uses before a reset: only the `local` target, which must carry
-    `confirmed_by` and `data: writable-test` and a loopback run.base_url. The command comes from
-    ct-env's command_of (a string runs under bash, an array runs as given) and gets ct-env's
-    minimal environment plus the names listed in run.env. None with no problem: no reset declared.
+    The reset between attempts is `ct-env.py reset`, so it goes through every check ct-env's reset
+    makes: the local target with `confirmed_by` and `data: writable-test`, a loopback run.base_url,
+    run.env values that point only at local services (or are declared remote_dependencies), the
+    stack's health if ct-env started it, run.reset_check, and the data record ct-env writes. The same
+    checks run once here first, so a refused reset stops the run before any attempt. None with no
+    problem: no reset declared.
     """
     if target != 'local':
         return None, f'refusing --reset-between for target {target}: a reset runs on the local disposable stack only'
     ct_env = _ct_env()
     try:
-        registry = ct_env.read_registry(root)
+        stack = ct_env.Stack(root, target)
+        if ct_env.command_of(stack.run, 'reset') is None:
+            return None, None
+        ct_env.reset_check_of(stack.run)
+        stack.check_destinations()
     except yaml.YAMLError as exc:
         return None, f'cannot parse .clickthrough/flows.yaml: {exc}'
     except ct_env.EnvError as exc:
         return None, str(exc)
-    try:
-        _, run, _, _ = ct_env.local_target(registry, target)
-        command = ct_env.command_of(run, 'reset')
-        if command is None:
-            return None, None
-        env, _, _ = ct_env.child_env(run, run['base_url'])
-    except ct_env.EnvError as exc:
-        return None, str(exc)
-    return (command[0], env), None
+    argv = [sys.executable, str(HERE / 'ct-env.py'), '--project', str(root), '--target', target,
+            '--timeout', str(timeout), 'reset']
+    return (argv, dict(os.environ)), None
 
 
 def tail(text):
@@ -167,7 +167,7 @@ def main():
     if not command:
         parser.error('supply the test command after --')
     root = Path(args.project).resolve()
-    plan, problem = reset_plan(root, args.target) if args.reset_between else (None, None)
+    plan, problem = reset_plan(root, args.target, args.reset_timeout) if args.reset_between else (None, None)
     if problem:
         print(json.dumps({'flow': args.flow, 'run_id': args.run_id, 'times_requested': args.times, 'attempts_run': 0,
                           'attempts': [], 'passed': 0, 'failed': 0, 'verdict': 'error', 'registry_updated': False,
@@ -181,8 +181,10 @@ def main():
     attempts, seen, patch, error = [], set(), None, None
     for number in range(1, args.times + 1):
         if plan and number > 1:
-            done, _ = run_group(plan[0], args.reset_timeout, cwd=root, env=plan[1])
-            if done is None:
+            # ct-env gives reset and reset_check --reset-timeout each; the outer limit only catches a hung ct-env.
+            done, _ = run_group(plan[0], 2 * args.reset_timeout + OUTER_SLACK, cwd=root, env=plan[1])
+            # ct-env stops a step that exceeds its timeout itself and says so; either way the reset timed out.
+            if done is None or (done.returncode and 'exceeded' in done.stderr and 'process group was stopped' in done.stderr):
                 error = f'reset command timed out after {args.reset_timeout:g}s before attempt {number} and was killed'
                 break
             if done.returncode:

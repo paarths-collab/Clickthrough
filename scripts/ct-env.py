@@ -28,7 +28,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
-from urllib.parse import parse_qsl, unquote, urlsplit, urlparse
+from urllib.parse import parse_qsl, unquote, urljoin, urlsplit, urlparse
 import ipaddress
 import yaml
 from ct_core import atomic_json, redact
@@ -74,23 +74,52 @@ def loopback_url(value, label):
     return url, url.port or (443 if url.scheme == 'https' else 80)
 
 
-URL_START = re.compile(r'[A-Za-z][A-Za-z0-9+.-]*://')
+URL_START = re.compile(r'(?:[A-Za-z][A-Za-z0-9+.-]*:)+//')  # also jdbc:postgresql:// and similar stacked schemes
 DSN_HOST = re.compile(r'(?i)(?:^|[\s;])(?:host|hostaddr|server|data source)\s*=\s*([\'"]?)([^;\'"\s]*)\1')
 LABEL = re.compile(r'[a-z0-9_]([a-z0-9_-]*[a-z0-9_])?')
+# A bare value such as db.example.com, db.example.com:5432, 10.0.0.5 or [2001:db8::1]:5432 (a *_HOST variable).
+BARE_HOST = re.compile(r'(?i)(\[[0-9a-f:.%]+\]|[a-z0-9_-]+(?:\.[a-z0-9_-]+)+\.?)(?::\d+)?')
+
+
+def url_authorities(rest):
+    """Authorities of the text after scheme://. Two readings are returned and both are checked:
+    the standard one (userinfo ends at the last @ before the first / ? #), and one that lets an
+    unencoded / in a password through (last @ before the first ? #), so neither hides a host."""
+    standard = re.split(r'[/?#]', rest, maxsplit=1)[0]
+    lenient = re.split(r'[?#]', rest, maxsplit=1)[0]
+    out = []
+    for text in (standard, lenient):
+        text = re.split(r'[/;]', text[text.rfind('@') + 1:], maxsplit=1)[0]
+        out.append(text)
+    return out
+
+
+def bare_hosts(value):
+    """Hosts in a value that is only host[:port] (or a comma-separated list of them); [] for other text."""
+    parts = [p.strip() for p in value.split(',')]
+    if not all(BARE_HOST.fullmatch(p) for p in parts):
+        return []
+    found = []
+    for part in parts:
+        host = BARE_HOST.fullmatch(part).group(1)
+        labels = host.strip('[]').rstrip('.').split('.')
+        # 1.2.3 is a version, not a host; a dotted name needs a letter in its last label or four numeric parts.
+        if host.startswith('[') or re.search('[a-z]', labels[-1], re.I) or (len(labels) == 4 and all(x.isdigit() for x in labels)):
+            found.append(part)
+    return found
 
 
 def value_hosts(value):
-    """Hosts a URL (scheme://[user[:pw]@]host...) or key=value DSN (host=...) connects to; [] if it names none."""
+    """Hosts a value connects to: a URL (scheme://[user[:pw]@]host...), a key=value DSN (host=...),
+    or a bare dotted host name or address with an optional port; [] if it names none."""
     value = value.strip()
     found = []
-    if URL_START.match(value):
-        rest = value.split('://', 1)[1]
-        # The authority ends at the first / ? # after the LAST @, so a password holding / cannot hide the host.
-        authority = re.split(r'[/?#]', rest[rest.rfind('@') + 1:], maxsplit=1)[0]
-        found.append(authority)
-        found += [v for k, v in parse_qsl(urlsplit(value).query) if k.lower() in ('host', 'hostaddr')]
+    match = URL_START.match(value)
+    if match:
+        found += url_authorities(value[match.end():])
+        found += [v for k, v in parse_qsl(urlsplit(value[match.end() - 2:]).query) if k.lower() in ('host', 'hostaddr')]
     else:
-        found += [m.group(2) for m in DSN_HOST.finditer(value)]
+        found += [m.group(2) for m in DSN_HOST.finditer(value)] or bare_hosts(value)
     hosts = []
     for item in found:
         for part in unquote(item).split(','):
@@ -282,6 +311,15 @@ def tail(path, lines=15):
 
 # ---- health checks ---------------------------------------------------------------
 
+class LoopbackRedirects(urllib.request.HTTPRedirectHandler):
+    """Follow a redirect only to a loopback URL; a health check never makes a request off the machine."""
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        target = urlparse(urljoin(req.full_url, newurl))
+        if target.scheme not in ('http', 'https') or target.hostname not in LOOPBACK:
+            raise EnvError(f'redirect to a host that is not this machine ({target.hostname}) was not followed')
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 def check_service(service, base_url, default):
     """(ok, detail) for one `{name, check}` entry. Checks are `GET /path` or `TCP host:port`, loopback only."""
     check = str(service.get('check') or '').strip()
@@ -308,7 +346,8 @@ def check_service(service, base_url, default):
     else:
         loopback_url(path, f'service {service.get("name")} check')
         url = path
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(context=ssl._create_unverified_context()))
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), LoopbackRedirects(),
+                                         urllib.request.HTTPSHandler(context=ssl._create_unverified_context()))
     try:
         code = opener.open(url, timeout=2).status
     except urllib.error.HTTPError as exc:
@@ -566,11 +605,17 @@ def cmd_status(stack, args):
     return 0 if result['healthy'] else 1
 
 
+def reset_check_of(run):
+    """run.reset_check as an argument array, None when it is not declared; raises when it is malformed."""
+    check = run.get('reset_check')
+    if check is not None and not (isinstance(check, list) and check and all(isinstance(x, str) and x for x in check)):
+        raise EnvError('run.reset_check must be an argument array, for example [node, clickthrough-tests/stack/check-seeded.js]')
+    return check
+
+
 def cmd_step(key):
     def run(stack, args):
-        check = stack.run.get('reset_check')
-        if check is not None and not (isinstance(check, list) and check and all(isinstance(x, str) and x for x in check)):
-            raise EnvError('run.reset_check must be an argument array, for example [node, clickthrough-tests/stack/check-seeded.js]')
+        check = reset_check_of(stack.run)
         stack.check_destinations()
         if command_of(stack.run, key) is None:
             stack.step(key, args.timeout)  # raises: the step is not declared, so nothing ran and nothing is recorded

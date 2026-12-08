@@ -30,15 +30,23 @@ def allow(message=None):
     print(json.dumps({'systemMessage': message}) if message else '{}')
 
 
-def git_toplevel(path):
-    """Root of the git work tree containing path, or None outside one (or without git)."""
+def git_tree(path):
+    """(top level, is a linked worktree) of the git work tree containing path, or None outside one (or without git).
+
+    A linked worktree has its own git dir under the shared common dir. A submodule (it has a superproject
+    working tree) and a separate nested repository are not linked worktrees.
+    """
     try:
-        run = subprocess.run(['git', 'rev-parse', '--show-toplevel'], cwd=path, capture_output=True,
-                             text=True, timeout=10)
+        run = subprocess.run(['git', 'rev-parse', '--show-toplevel', '--absolute-git-dir', '--git-common-dir',
+                              '--show-superproject-working-tree'], cwd=path, capture_output=True, text=True, timeout=10)
     except (OSError, subprocess.SubprocessError):
         return None
-    top = run.stdout.strip()
-    return Path(top).resolve() if run.returncode == 0 and top else None
+    lines = run.stdout.splitlines()
+    if run.returncode != 0 or len(lines) < 3 or not lines[0]:
+        return None
+    top, git_dir, common = Path(lines[0]).resolve(), Path(lines[1]).resolve(), (Path(path) / lines[2]).resolve()
+    submodule = len(lines) > 3 and bool(lines[3].strip())
+    return top, (git_dir != common and not submodule)
 
 
 def search_up(base, stop=None):
@@ -55,16 +63,24 @@ def find_root(cwd):
     """Nearest project at or above the event cwd, then CLAUDE_PROJECT_DIR, then the process cwd.
 
     In a git worktree CLAUDE_PROJECT_DIR still names the original checkout while the event
-    cwd follows Claude, so the cwd must win or the wrong tree is checked. Inside a git work
-    tree the search stops at its top level, so a worktree nested in the main checkout never
-    resolves to the main checkout's registry; with no registry there, the answer is no
-    project, not CLAUDE_PROJECT_DIR.
+    cwd follows Claude, so the cwd must win or the wrong tree is checked. Inside a linked
+    worktree the search stops at its top level, so a worktree nested in the main checkout
+    never resolves to the main checkout's registry; with no registry there, the answer is no
+    project, not CLAUDE_PROJECT_DIR. A separate repository or submodule nested inside a
+    project (proj/vendor/lib) is not a worktree of it: the search continues up to the project.
     """
-    if cwd:
-        existing = next((p for p in (Path(cwd), *Path(cwd).parents) if p.is_dir()), None)
-        top = git_toplevel(existing) if existing else None
-        if top is not None:
-            return search_up(cwd, stop=top)
+    base = next((p for p in (Path(cwd), *Path(cwd).parents) if p.is_dir()), None) if cwd else None
+    tree = git_tree(base) if base else None
+    if tree is not None:
+        start = Path(cwd)
+        while tree is not None:
+            top, linked = tree
+            found = search_up(start, stop=top)
+            if found or linked or top.parent == top:
+                return found
+            start = top.parent  # a nested repository or submodule: look in the project around it
+            tree = git_tree(start)
+        return search_up(start)
     for base in (cwd, os.environ.get('CLAUDE_PROJECT_DIR'), os.getcwd()):
         if base:
             found = search_up(base)

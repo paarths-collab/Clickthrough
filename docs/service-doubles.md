@@ -48,8 +48,13 @@ The `/_uf/` endpoints (`requests`, `inbox`, `health`) hold captured reset links
 and request bodies, so they never send cross-origin (CORS) headers, and a
 request that carries an `Origin` header is refused with 403. A web page open in
 the same browser cannot read or clear them. Test code and `curl` send no
-`Origin` header and work as before. Configured stub routes still answer CORS,
-because the product under test may call them from a page.
+`Origin` header and work as before. The endpoints also answer only a `Host`
+header that names this machine (`localhost`, a `127.x.x.x` address or `[::1]`,
+any port); any other host name gets 403, so a page on a name that resolves to
+this machine (DNS rebinding) cannot reach them either. Call the double as
+`http://127.0.0.1:<port>` or `http://localhost:<port>` from tests. Configured
+stub routes still answer CORS and any host name, because the product under
+test may call them from a page or a container.
 
 The double listens on `127.0.0.1` by default. `--host` with any other address
 prints a warning to stderr: anyone who can reach that address can read and clear
@@ -63,10 +68,15 @@ own recipient address (for example `reset-<flow>@inbox.test`) and read it with
 `GET /_uf/inbox?to=<address>`. To clean up after a flow, scope the delete:
 
 - `DELETE /_uf/requests?to=<address>` removes that recipient's messages and the
-  recorded requests that mention the address. A field redacted by `redact_keys`
-  no longer contains the address and cannot be matched.
+  recorded requests that contain exactly that address (`to=a@b.test` does not
+  touch `aa@b.test`). A field redacted by `redact_keys` no longer contains the
+  address and cannot be matched.
 - `DELETE /_uf/requests?path=<glob>` removes the recorded requests whose path
   matches; the inbox is left alone.
+- `DELETE /_uf/requests?to=<address>&path=<glob>` removes the recorded requests
+  that match both, and that recipient's messages that came from a request on a
+  matching path (each inbox message records its request `path`).
+- An empty `to=` or `path=` is refused with 400 and clears nothing.
 
 Scoped deletes leave other flows' data and the sequence counters alone. An
 unscoped `DELETE /_uf/requests` clears everything, including every flow's mail

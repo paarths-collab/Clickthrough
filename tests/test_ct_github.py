@@ -110,9 +110,11 @@ class Fixture(unittest.TestCase):
         self.addCleanup(self.api.close)
 
     def checker_file(self, verdict="READY", **extra):
+        """ct-check.py --json output for the project as it is now (its product fingerprint included)."""
         path = os.path.join(self.tmp.name, "check.json")
+        data = checker_json(verdict, **dict(GH.identity(self.project), **extra))
         with open(path, "w") as handle:
-            json.dump(checker_json(verdict, **extra), handle)
+            json.dump({k: v for k, v in data.items() if v is not None}, handle)
         return path
 
     def run_main(self, *args, verdict="READY", code=0, extra=None):
@@ -389,6 +391,59 @@ class TreeBindingTests(Fixture):
         self.assertEqual(code, 1)
         self.assertIn("tree differs", err)
         self.assertEqual(self.run_main("status", "--sha", "e" * 40)[0], 1)  # not in this clone
+
+
+class InputBindingTests(Fixture):
+    """A supplied checker output must say which product tree it describes, and it must be this one."""
+
+    def test_ready_for_another_commit_never_posts_a_pass_on_a_clean_later_commit(self):
+        stale = self.checker_file("READY")  # made for the first commit
+        with open(os.path.join(self.project, "app.txt"), "w") as handle:
+            handle.write("a later version\n")
+        git(self.project, "commit", "-q", "-am", "later")
+        argv = ["status", "--input", stale, "--exit-code", "0"]
+        code, out, err = self.run_main(*argv)
+        self.assertEqual(code, 1)
+        self.assertIn("different product tree", err)
+        self.assertEqual(out, "")
+        code, out, _ = self.run_main(*argv, "--allow-mismatch")
+        self.assertEqual(code, 0)
+        self.assertIn('"state": "failure"', out)
+        self.assertNotIn('"state": "success"', out)
+
+    def test_ready_without_a_fingerprint_is_refused(self):
+        code, out, err = self.run_main("status", extra={"product_sha256": None, "commit": None})
+        self.assertEqual(code, 1)
+        self.assertIn("no product fingerprint", err)
+        self.assertEqual(out, "")
+
+    def test_the_checker_emits_the_fingerprint_and_commit(self):
+        done = subprocess.run([GH.sys.executable, os.path.join(ROOT, "scripts", "ct-check.py"), "--json"],
+                              cwd=self.project, capture_output=True, text=True)
+        data = json.loads(done.stdout)
+        self.assertEqual(data["product_sha256"], GH.identity(self.project)["product_sha256"])
+        self.assertEqual(data["commit"], self.sha)
+
+    def test_unreadable_receipt_is_not_skipped(self):
+        with open(os.path.join(self.project, ".clickthrough", "flows.yaml"), "w") as handle:
+            handle.write("flows:\n- id: F001\n  last_run:\n    result: .clickthrough/runs/r1/result.json\n")
+        code, _, err = self.run_main("status")
+        self.assertEqual(code, 1)
+        self.assertIn("could not be read", err)
+
+    def test_secrets_in_findings_and_errors_are_masked_before_posting(self):
+        token = "ghp_" + "s" * 36
+        extra = {"errors": ["F001: login failed with password=hunter22 sent"],
+                 "flows": [{"id": "F001", "status": "fail", "finding": "Authorization: Bearer " + token,
+                            "evidence_source": "executed"}]}
+        for action in (["comment", "--pr", "7"], ["check"], ["status"]):
+            with self.subTest(action=action[0]):
+                code, out, err = self.run_main(*action, verdict="NOT READY (F001 fails)", code=1, extra=extra)
+                self.assertEqual(code, 0, err)
+                self.assertNotIn("hunter22", out + err)
+                self.assertNotIn(token, out + err)
+        self.assertIn("<redacted>", self.run_main("comment", "--pr", "7", verdict="NOT READY (F001 fails)", code=1,
+                                                  extra=extra)[1])
 
 
 class SendTests(Fixture):
