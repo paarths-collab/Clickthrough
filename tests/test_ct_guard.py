@@ -335,5 +335,64 @@ class LedgerTests(GuardTestCase):
         self.assertEqual(self.guard('--base', 'HEAD', '--path', 'src/app.py', '--only').returncode, 0)
 
 
+class SubmoduleTests(GuardTestCase):
+    """A protected path at or under a submodule is never reported as matching the base."""
+
+    def make_sub(self, files):
+        work = tempfile.TemporaryDirectory()
+        self.addCleanup(work.cleanup)
+        sub = Path(work.name).resolve() / 'sub'
+        sub.mkdir()
+        git(sub, 'init', '-q')
+        for name, text in files.items():
+            write(sub, name, text)
+        git(sub, 'add', '-A')
+        git(sub, 'commit', '-qm', 'sub')
+        return sub
+
+    def add_submodule(self, sub, where):
+        git(self.root, '-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', sub.as_uri(), where)
+
+    def test_clickthrough_as_a_submodule_cannot_be_verified(self):
+        sub = self.make_sub({'history.jsonl': ''.join(LINES), 'flows.yaml': 'flows: [F1, F2]\n',
+                             'approvals.yaml': 'approved\n', 'bin/t': 'x\n'})
+        write(self.root, 'clickthrough-tests/F1.py')
+        self.add_submodule(sub, '.clickthrough')
+        self.commit()
+        inner = self.root / '.clickthrough'
+        write(inner, 'history.jsonl', LINES[1])           # the failing line removed
+        write(inner, 'flows.yaml', 'flows: [F1]\n')        # a flow dropped
+        git(inner, 'commit', '-qam', 'rewrite')
+        for committed in (False, True):
+            with self.subTest(committed=committed):
+                if committed:
+                    self.commit()
+                result = self.guard('--base', 'HEAD~1' if committed else 'HEAD')
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertIn('submodule', result.stderr)
+                self.assertNotIn('match the trusted base', result.stdout)
+
+    def test_extra_path_inside_a_submodule_cannot_be_verified(self):
+        self.installed_project()
+        self.add_submodule(self.make_sub({'policy.txt': 'original\n'}), 'vendor/policy')
+        self.commit()
+        result = self.guard('--base', 'HEAD', '--path', 'vendor/policy/policy.txt')
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn('submodule', result.stderr)
+
+    def test_a_changed_submodule_under_a_protected_folder_is_a_change(self):
+        self.installed_project()
+        sub = self.make_sub({'helpers.py': 'original\n'})
+        self.add_submodule(sub, 'clickthrough-tests/lib')
+        self.commit()
+        inner = self.root / 'clickthrough-tests/lib'
+        write(inner, 'helpers.py', 'weakened\n')
+        git(inner, 'commit', '-qam', 'weaken')
+        self.commit()
+        result = self.guard('--base', 'HEAD~1')
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn('M\tclickthrough-tests/lib', result.stdout)
+
+
 if __name__ == '__main__':
     unittest.main()

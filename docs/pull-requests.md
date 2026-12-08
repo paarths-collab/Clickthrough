@@ -214,7 +214,12 @@ request cannot change:
 Every protected path ends one of three ways: compared with the base, absent
 from both the base tree and the checkout, or "could not verify" (the job fails).
 Presence at the base is read from the base tree, so a blobless clone that
-cannot fetch old file content still lists a deleted file.
+cannot fetch old file content still lists a deleted file. A protected path that
+is, or lies inside, a Git submodule (for example `.clickthrough` kept as a
+submodule) cannot be compared from the parent repository and always gives
+"could not verify"; run the guard inside the submodule against its own base
+commit instead. A submodule *below* a protected folder is compared by the commit
+it points to, so moving it to another commit is listed as a change.
 
 Locally the same guard is `python3 .clickthrough/bin/ct-guard.py --base
 BASE_COMMIT`. There it also lists new files that are not yet tracked by Git

@@ -29,7 +29,8 @@ by Git: it is listed with `??`. Files that Git ignores are not listed.
 
 Whether a path existed at the base is read from the base tree, so a blobless
 clone that cannot fetch old file content still reports a deleted file; a diff
-that cannot be computed is exit 2.
+that cannot be computed is exit 2. A protected path that is, or lies inside, a
+submodule cannot be compared from the superproject: that is exit 2 as well.
 """
 import argparse
 import os
@@ -70,6 +71,22 @@ def in_base_tree(top, base, path):
     """Whether `path` is in the base revision's tree. Read from the tree, not the object
     store: a blobless clone has every tree entry but may be unable to fetch the content."""
     return bool(git(top, 'ls-tree', base, '--', path).stdout.strip())
+
+
+def submodule_holding(top, base, path):
+    """The prefix of `path` (itself included) that is a submodule at the base or in the index, or None.
+
+    git compares a submodule only by the commit it points to, never by the files inside it,
+    so a protected path at or under one cannot be compared here."""
+    parts = path.split('/')
+    for end in range(1, len(parts) + 1):
+        prefix = '/'.join(parts[:end])
+        for line in (git(top, 'ls-tree', base, '--', prefix).stdout.splitlines()
+                     + git(top, 'ls-files', '--stage', '--', prefix).stdout.splitlines()):
+            mode, _, rest = line.partition(' ')
+            if mode == '160000' and rest.split('\t', 1)[-1] == prefix:
+                return prefix
+    return None
 
 
 def ledger_change(top, base):
@@ -122,6 +139,14 @@ def run(args):
         raise Unverified('no --path given and the repository has no .clickthrough/ directory (here or at %s), so there is no default set' % args.base)
     explicit = set(given)
     checked, absent = [], []
+    # Every protected path ends as compared, absent from the base tree and the working tree,
+    # or "cannot verify" (exit 2): never as a match it could not check.
+    for path in list(dict.fromkeys(defaults + given + ([LEDGER] if defaults else []))):
+        holder = submodule_holding(top, base, path)
+        if holder:
+            raise Unverified('protected path %r is %s the submodule %r, whose files git does not compare from '
+                             'here; run the guard inside the submodule against its own base commit'
+                             % (path, 'itself' if holder == path else 'inside', holder))
     for path in list(dict.fromkeys(defaults + given)):
         at_base = in_base_tree(top, base, path)
         if at_base or os.path.lexists(os.path.join(top, path)):
