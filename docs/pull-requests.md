@@ -28,7 +28,8 @@ The `flows` job does what you would do by hand:
    the gate.
 2. `ct-summary.py --run` runs `ct-check.py --json --require-ready`, writes the
    summary, annotations and JUnit, and exits non-zero unless the verdict is READY.
-3. `.clickthrough/runs/` is uploaded as an artifact.
+3. `junit.xml` is uploaded as an artifact; the raw runs folder only in a
+   private repository or when you opt in (see "Safety choices").
 
 `ct-run-all.py` is the same command outside Actions: on your own machine, on a
 self-hosted box or in a pre-push hook. See "Verify, then post" in
@@ -233,10 +234,25 @@ posted it, not something GitHub enforces.
 - Nothing from the event or registry is interpolated into a `run:` script: values
   go through `env:` and argument lists, and `ct-run-all.py` never passes registry
   text to a shell.
-- **The artifact is as public as the repository.** `.clickthrough/runs/` holds
-  raw output, traces and recordings. Read access to the repository is enough to
-  download it. On a public repository, confirm the tests record nothing private
-  or narrow `path` in the upload step. `retention-days` is 14; change it to fit.
+- **The artifact is as public as the repository.** "Read access to the
+  repository is required" to download an artifact, and on a public repository
+  everyone has that. Raw evidence is private (`docs/runner.md`: never commit raw
+  traces or session logs), so the template keeps two things apart:
+  - `clickthrough-result`, on every run: `junit.xml` only. It holds flow ids,
+    statuses and findings, the same text as the job summary.
+  - `clickthrough-evidence`, the whole `.clickthrough/runs/` folder: receipts,
+    raw test output, stack logs, traces and recordings. Receipts are in this
+    group because they record what each test observed, which can be account
+    data. It is uploaded only when the repository is private
+    (`github.event.repository.private`), or when you set the repository variable
+    `CT_UPLOAD_RAW_EVIDENCE` to `true` after confirming the tests record nothing
+    private.
+
+  `retention-days` is 14 on both; change it to fit. Not run on GitHub: the
+  condition is checked as text by `tests/test_ct_summary.py`, and neither
+  upload has been executed. GitHub's documentation does not say whether
+  repository variables reach a workflow run for a fork's pull request, so do
+  not rely on the variable there.
 - Runtime files your stack writes inside the project must be Git-ignored, or they
   change the product fingerprint mid-run and the receipts are refused.
 
@@ -272,6 +288,12 @@ commit it points to (not a fork's), and update both the SHA and the comment.
 - Forks: secrets are not passed, and `GITHUB_TOKEN` is read-only:
   https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows
 - `base.sha` in the pull request object:
+  https://docs.github.com/en/rest/pulls/pulls
+- Artifact downloads need read access to the repository; default retention:
+  https://docs.github.com/en/actions/how-tos/manage-workflow-runs/download-workflow-artifacts
+- `vars` in `if:` conditions; an unset variable is an empty string:
+  https://docs.github.com/en/actions/reference/workflows-and-actions/contexts
+- `private` on the repository object:
   https://docs.github.com/en/rest/pulls/pulls
 - `upload-artifact` inputs (`path`, `if-no-files-found`, `retention-days`,
   `include-hidden-files`): https://github.com/actions/upload-artifact

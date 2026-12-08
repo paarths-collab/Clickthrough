@@ -8,7 +8,7 @@
 #
 # Look for "FILL IN" below: the toolchain setup, and how a test file is run.
 # The result appears as the job summary, as annotations on the run, and as JUnit
-# XML in the evidence artifact. See docs/pull-requests.md.
+# XML in the clickthrough-result artifact. See docs/pull-requests.md.
 #
 # Safety choices (change them only on purpose):
 #  - `pull_request`, never `pull_request_target`: a fork's code runs without
@@ -103,12 +103,27 @@ jobs:
         if: ${{ always() }}
         run: python3 .clickthrough/bin/ct-env.py down || true
 
-      # The runs folder holds raw test output, traces and recordings. Anyone who can
-      # read this repository can download its artifacts, and on a public repository
-      # that is everyone: before keeping it there, confirm the tests record nothing
-      # private, or narrow `path` to the junit.xml and result.json files.
-      - name: Keep the evidence
+      # Kept on every run: the JUnit file only (flow ids, statuses and findings, the
+      # same text as the job summary). Anyone who can read this repository can
+      # download its artifacts, and on a public repository that is everyone.
+      - name: Keep the result
         if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: clickthrough-result
+          path: .clickthrough/runs/junit.xml
+          if-no-files-found: error
+          retention-days: 14
+          include-hidden-files: true  # .clickthrough is a hidden folder
+
+      # The whole runs folder: receipts (they hold what each test observed), raw test
+      # output, stack logs, traces and recordings. Raw evidence is private, so this
+      # runs only in a private repository, or when you set the repository variable
+      # CT_UPLOAD_RAW_EVIDENCE to "true" after confirming the tests record nothing
+      # private. See "The artifact is as public as the repository" in
+      # docs/pull-requests.md.
+      - name: Keep the raw evidence
+        if: ${{ always() && (github.event.repository.private == true || vars.CT_UPLOAD_RAW_EVIDENCE == 'true') }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: clickthrough-evidence

@@ -32,7 +32,8 @@ EXPECTED_SKIPPED = [
     'uses: actions/checkout',
     'uses: actions/setup-python',
     'run: Install the Clickthrough dependency',   # needs the network (pip); PyYAML is already present
-    'uses: actions/upload-artifact',
+    'uses: actions/upload-artifact',              # the JUnit file
+    'uses: actions/upload-artifact',              # raw evidence, private repositories or opt-in only
 ]
 
 

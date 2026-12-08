@@ -511,7 +511,7 @@ class TemplateTests(unittest.TestCase):
 
     def test_every_action_is_pinned_by_full_sha_with_a_version_comment(self):
         uses = [line for line in self.text.splitlines() if re.match(r"\s*(- )?uses:", line)]
-        self.assertEqual(len(uses), 5)   # three in the flows job, two in protected-paths
+        self.assertEqual(len(uses), 6)   # four in the flows job, two in protected-paths
         for line in uses:
             self.assertRegex(line, r"uses: [\w.-]+/[\w.-]+@[0-9a-f]{40} # v\d+\.\d+\.\d+$")
 
@@ -543,15 +543,25 @@ class TemplateTests(unittest.TestCase):
         self.assertEqual(self.step_with("ct-env.py down")["if"], "${{ always() }}")
         self.assertNotIn("continue-on-error", self.text)
 
-    def test_artifact_keeps_runs_with_retention(self):
-        step = self.step_with("upload-artifact")
-        self.assertEqual(step["if"], "${{ always() }}")
-        with_ = step["with"]
-        self.assertIn(".clickthrough/runs", with_["path"])
-        self.assertIsInstance(with_["retention-days"], int)
-        self.assertTrue(1 <= with_["retention-days"] <= 90)
-        self.assertIs(with_["include-hidden-files"], True)   # the folder starts with a dot
-        self.assertEqual(with_["if-no-files-found"], "error")
+    def test_default_artifact_is_the_junit_file_and_raw_evidence_is_opt_in(self):
+        uploads = [s for s in self.steps if "upload-artifact" in s.get("uses", "")]
+        self.assertEqual(len(uploads), 2)
+        always = [s for s in uploads if s["if"] == "${{ always() }}"]
+        self.assertEqual(len(always), 1, "exactly one upload may run unconditionally")
+        # The unconditional upload never carries the runs folder: receipts, raw output, logs, recordings.
+        self.assertEqual(always[0]["with"]["path"], ".clickthrough/runs/junit.xml")
+        raw = [s for s in uploads if s is not always[0]][0]
+        self.assertEqual(raw["with"]["path"], ".clickthrough/runs/")
+        self.assertEqual(raw["if"], "${{ always() && (github.event.repository.private == true || "
+                                    "vars.CT_UPLOAD_RAW_EVIDENCE == 'true') }}")
+        self.assertNotEqual(always[0]["with"]["name"], raw["with"]["name"])   # artifact names are unique per run
+        for step in uploads:
+            with_ = step["with"]
+            self.assertIsInstance(with_["retention-days"], int)
+            self.assertTrue(1 <= with_["retention-days"] <= 90)
+            self.assertIs(with_["include-hidden-files"], True)   # the folder starts with a dot
+            self.assertEqual(with_["if-no-files-found"], "error")
+        self.assertIn("--junit .clickthrough/runs/junit.xml", self.step_with("ct-summary.py")["run"])
 
     def test_template_has_no_inline_python(self):
         # The flow loop lives in ct-run-all.py, where it is tested and usable outside Actions.
