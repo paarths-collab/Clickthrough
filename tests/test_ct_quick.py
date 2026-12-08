@@ -1909,6 +1909,123 @@ class SelectAndUploadTests(unittest.TestCase):
                 self.assertEqual(app.uploads, [])
 
 
+class IsolationTests(unittest.TestCase):
+    """run_browser itself, with the app process, the health check and Playwright replaced."""
+    BASE = 'http://127.0.0.1:1'     # nothing listens here, so the port-in-use probe passes
+
+    def run_browser(self, isolation=None, sessions=None, signed_in=None):
+        import sys
+        import types
+        app = FakeApp({'/': (200, '/', {'h1': 'Notes'}), '/login': (200, '/login', {'h1': 'Sign in'})})
+        app.origin = self.BASE
+        started, stopped = [], []
+
+        class Process:
+            def __init__(self, command, **kw):
+                self.env, self.number = kw['env'], len(started)
+                started.append(self)
+
+            def poll(self):
+                return None
+
+        class Health:
+            status = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        class Playwright:
+            chromium = type('Chromium', (), {'launch': lambda _: browser})()
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        browser = FakeBrowser(app)
+        browser.close = lambda: None
+        module = types.ModuleType('playwright.sync_api')
+        module.sync_playwright, module.expect = Playwright, fake_expect
+        saved = {k: sys.modules.get(k) for k in ('playwright', 'playwright.sync_api')}
+        originals = (quick.subprocess.Popen, quick.urllib.request.urlopen, quick.stop)
+        sys.modules.update({'playwright': types.ModuleType('playwright'), 'playwright.sync_api': module})
+        quick.subprocess.Popen, quick.urllib.request.urlopen = Process, lambda *a, **k: Health()
+        quick.stop = lambda process: stopped.append(process) if process is not None else None
+
+        def restore():
+            quick.subprocess.Popen, quick.urllib.request.urlopen, quick.stop = originals
+            for key, value in saved.items():
+                sys.modules.pop(key, None) if value is None else sys.modules.__setitem__(key, value)
+        self.addCleanup(restore)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        out = Path(tmp.name)
+        flows = [{'id': fid, 'title': 't', 'steps': [GOTO, TITLE], **({'signed_in': signed_in} if signed_in else {})}
+                 for fid in ('F001', 'F002')]
+        config = {'version': 1, 'base_url': self.BASE, 'start': ['python3', 'app.py'], 'flows': flows}
+        if isolation:
+            config['isolation'] = isolation
+        if sessions:
+            config['sessions'] = sessions
+        report = {'status': 'running', 'mode': 'local', 'flows': []}
+        quick.run_browser(config, out, out, report)
+        quick.save_report(out, report)
+        return report, out, started, stopped, app
+
+    def test_per_flow_isolation_starts_one_process_per_flow_with_its_own_data_dir(self):
+        report, out, started, stopped, _ = self.run_browser('per_flow')
+        self.assertEqual([f['status'] for f in report['flows']], ['pass', 'pass'])
+        self.assertEqual(len(started), 2)
+        self.assertEqual([p.env['CT_DATA_DIR'] for p in started], [str(out / 'data/F001'), str(out / 'data/F002')])
+        self.assertEqual([p.number for p in stopped if p is not None][:2], [0, 1])       # each one stopped, in order
+        self.assertEqual({p.number for p in stopped}, {0, 1})
+        self.assertTrue((out / 'server-F001.log').is_file() and (out / 'server-F002.log').is_file())
+        self.assertFalse((out / 'server.log').exists())
+        self.assertEqual(json.loads((out / 'summary.json').read_text())['isolation'], 'per_flow')
+        self.assertIn('App isolation: per_flow. A fresh app process and an empty data folder for each journey',
+                      (out / 'report.html').read_text())
+
+    def test_default_isolation_is_unchanged(self):
+        for isolation in (None, 'run'):
+            with self.subTest(isolation=isolation):
+                report, out, started, stopped, _ = self.run_browser(isolation)
+                self.assertEqual([f['status'] for f in report['flows']], ['pass', 'pass'])
+                self.assertEqual(len(started), 1)
+                self.assertEqual(started[0].env['CT_DATA_DIR'], str(out / 'data'))
+                self.assertEqual({p.number for p in stopped}, {0})
+                self.assertTrue((out / 'server.log').is_file())
+                self.assertEqual(report['isolation'], 'run')
+
+    def test_invalid_isolation_value_rejected(self):
+        for value in ('per-flow', 'flow', True, ''):
+            with self.subTest(value=value), tempfile.TemporaryDirectory() as tmp:
+                file = Path(tmp) / 'config.json'
+                file.write_text(json.dumps(dict(config_with([GOTO, TITLE]), isolation=value)))
+                with self.assertRaises(ValueError) as caught:
+                    quick.read_config(file)
+                self.assertIn('isolation must be "run"', str(caught.exception))
+
+    def test_a_session_is_signed_in_again_on_each_fresh_app(self):
+        """A fresh app has forgotten the earlier sign-in, so the saved state of another process is not reused."""
+        session = {'steps': [{'action': 'goto', 'path': '/login'}, {'action': 'text', 'selector': 'h1', 'value': 'Sign in'}]}
+        report, out, started, _, app = self.run_browser('per_flow', {'admin': session}, 'admin')
+        self.assertEqual(len([r for r in app.requests if r[1].endswith('/login')]), 2)
+        self.assertEqual([(x['id'], x['used_by'], x['status']) for x in report['sessions']],
+                         [('session.admin.F001', ['F001'], 'pass'), ('session.admin.F002', ['F002'], 'pass')])
+        self.assertTrue((out / 'session.admin.F002/trace.zip').is_file())
+        report['status'] = quick.run_status(report['flows'] + report['sessions'])
+        quick.save_report(out, report)
+        quick.verify(out)
+        # With one app process for the run it is signed in once.
+        report, _, _, _, app = self.run_browser('run', {'admin': session}, 'admin')
+        self.assertEqual(len([r for r in app.requests if r[1].endswith('/login')]), 1)
+        self.assertEqual([x['id'] for x in report['sessions']], ['session.admin'])
+
+
 SIGN_IN = {'steps': [{'action': 'goto', 'path': '/login'}, {'action': 'fill', 'selector': '#name', 'value': 'admin'},
                      {'action': 'click', 'selector': '#go'}, {'action': 'text', 'selector': 'h1', 'value': 'Sign in'}]}
 

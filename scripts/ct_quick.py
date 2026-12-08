@@ -461,6 +461,9 @@ def read_config(path):
         validate_fault_order(flow['steps'])
         validate_actors(flow)
     validate_sessions(data)
+    if data.get('isolation', 'run') not in ISOLATION:
+        raise ValueError('isolation must be "run" (one app process for the whole run, the default) or "per_flow" '
+                         '(a fresh app process and data folder for each journey)')
     declared = data.get('sandbox_files', [])
     for flow in data['flows']:
         for step in flow['steps']:
@@ -1018,7 +1021,7 @@ def save_report(out, report):
         cards.append(f'<article><h2>{esc(flow["id"])} · {esc(flow["title"])} — {esc(status_label(flow["status"]))}</h2><p>{esc(flow.get("error", "All configured assertions passed."))}</p>{warnings}{actors}{notes}{clock}<ol>{steps}</ol>{together}{faults}{axe}<p>{evidence}</p>{visual}</article>')
     changes = ''.join(f'<li>{esc(c["id"])}: {esc(c["before"])} → {esc(c["after"])}</li>' for c in report.get('changes', []))
     (out / 'report.html').write_text('''<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Clickthrough evidence</title><style>body{font:16px system-ui;max-width:960px;margin:40px auto;padding:0 20px;color:#172535;background:#f4f6fa}article{background:white;border:1px solid #ccd5e0;border-radius:12px;padding:20px;margin:20px 0}h1{font-size:36px}a{color:#145cc2}li{margin:8px 0}code{overflow-wrap:anywhere}</style>'''
-        + f'<h1>Clickthrough · {esc(status_label(report["status"]))}</h1><p>Configured browser checks only. This is not a whole-product readiness verdict.</p><p>Mode: {esc(report["mode"])}</p><p>{esc(report.get("error", ""))}</p><p>Private evidence: traces and recordings may contain sensitive data. Review before sharing.</p><p>{len(report["flows"])} journeys checked · {sum(f["status"] == "pass" for f in report["flows"])} passed</p><h2>Changes since previous run</h2><ul>{changes or "<li>No previous run supplied.</li>"}</ul>' + ''.join(cards) + '</html>')
+        + f'<h1>Clickthrough · {esc(status_label(report["status"]))}</h1><p>Configured browser checks only. This is not a whole-product readiness verdict.</p><p>Mode: {esc(report["mode"])}</p>' + (f'<p>App isolation: {esc(report["isolation"])}. {esc(ISOLATION_NOTE.get(report["isolation"], ""))}</p>' if report.get('isolation') else '') + f'<p>{esc(report.get("error", ""))}</p><p>Private evidence: traces and recordings may contain sensitive data. Review before sharing.</p><p>{len(report["flows"])} journeys checked · {sum(f["status"] == "pass" for f in report["flows"])} passed</p><h2>Changes since previous run</h2><ul>{changes or "<li>No previous run supplied.</li>"}</ul>' + ''.join(cards) + '</html>')
 
 
 def open_actor(browser, flow, folder, name, faults, clocks, origin, state=None):
@@ -1310,45 +1313,54 @@ def run_flow(browser, expect, flow, origin, out, report, axe_source, states=None
         save_report(out, report)
 
 
-def sign_in(browser, expect, config, origin, out, report, axe_source):
-    """Run each named sign-in that a selected journey uses, once, and return {name: storage state} for those that
-    passed. Each has its own evidence folder and its own entry under the report's sessions."""
+def sign_in(browser, expect, config, origin, out, report, axe_source, flows=None, tag=None, root=None):
+    """Run each named sign-in that one of the given journeys (default: all selected) uses, once, and return
+    {name: storage state} for those that passed. Each has its own evidence folder and its own entry under the
+    report's sessions. tag: with per-flow isolation the sign-in is repeated for each app start, and the tag (the
+    flow ID) keeps the evidence of each apart."""
     states = {}
     used = {}
-    for flow in config['flows']:
+    for flow in config['flows'] if flows is None else flows:
         for name in flow_sessions(flow).values():
             used.setdefault(name, []).append(flow['id'])
     for name, session in config.get('sessions', {}).items():
         if name not in used:
             continue
-        entry = {'id': SESSION_PREFIX + name, 'title': session.get('title', f'Sign in as {name}'), 'steps': session['steps']}
+        entry = {'id': SESSION_PREFIX + name + (f'.{tag}' if tag else ''), 'title': session.get('title', f'Sign in as {name}'),
+                 'steps': session['steps']}
         results = report.setdefault('sessions', [])
-        run_flow(browser, expect, entry, origin, out, report, axe_source, results=results,
+        run_flow(browser, expect, entry, origin, out, report, axe_source, results=results, root=root,
                  capture=lambda state, name=name: states.__setitem__(name, state))
         results[-1].update(name=name, used_by=used[name], note=SESSION_NOTE)
     save_report(out, report)
     return states
 
 
-def run_browser(config, root, out, report):
-    from playwright.sync_api import sync_playwright, expect
-    axe_source = load_axe() if any(s['action'] == 'accessibility' for f in config['flows'] for s in f['steps']) else None
+ISOLATION = ('run', 'per_flow')
+ISOLATION_NOTE = {'run': 'One app process and one data folder for the whole run: journeys see what earlier journeys left.',
+                  'per_flow': 'A fresh app process and an empty data folder for each journey, so no journey depends on '
+                              'another. Data the app keeps outside CT_DATA_DIR is not reset.'}
+
+
+def start_app(config, root, out, log_name='server.log', data_dir=None):
+    """Start the configured app and wait for its health check. Returns (process, open log file); the caller stops
+    the process and closes the log."""
+    import socket
+    # Never adopt an already-running service as the configured application.
+    address = urlparse(config['base_url'])
+    with socket.socket() as probe:
+        if probe.connect_ex(('127.0.0.1', address.port)) == 0:
+            raise ValueError('configured port already in use; choose an unused port')
+    log = (out / log_name).open('w')
     process = None
-    log = (out / 'server.log').open('w')
     try:
-        # Never adopt an already-running service as the configured application.
-        import socket
-        address = urlparse(config['base_url'])
-        with socket.socket() as probe:
-            if probe.connect_ex(('127.0.0.1', address.port)) == 0:
-                raise ValueError('configured port already in use; choose an unused port')
         env = {k: os.environ[k] for k in ('PATH', 'SYSTEMROOT', 'TMPDIR') if k in os.environ}
-        env.update(HOME=str(out), CT_DATA_DIR=str(out / 'data'), PYTHONDONTWRITEBYTECODE='1')
+        env.update(HOME=str(out), CT_DATA_DIR=str(data_dir or out / 'data'), PYTHONDONTWRITEBYTECODE='1')
         process = subprocess.Popen(config['start'], cwd=root, env=env, stdout=log, stderr=log, start_new_session=True)
         deadline = time.monotonic() + 20
         while True:
             if process.poll() is not None:
-                raise ValueError('application exited before health check; inspect server.log')
+                raise ValueError(f'application exited before health check; inspect {log_name}')
             try:
                 with urllib.request.urlopen(config['base_url'] + '/health', timeout=1) as response:
                     if response.status == 200:
@@ -1358,15 +1370,43 @@ def run_browser(config, root, out, report):
             if time.monotonic() >= deadline:
                 raise ValueError('application health check timed out')
             time.sleep(.1)
+    except BaseException:
+        stop(process)
+        log.close()
+        raise
+    return process, log
+
+
+def run_browser(config, root, out, report):
+    from playwright.sync_api import sync_playwright, expect
+    axe_source = load_axe() if any(s['action'] == 'accessibility' for f in config['flows'] for s in f['steps']) else None
+    origin = config['base_url']
+    isolation = report['isolation'] = config.get('isolation', 'run')
+    process = log = None
+    try:
+        if isolation == 'run':
+            process, log = start_app(config, root, out)
         with sync_playwright() as pw:
             browser = pw.chromium.launch()
-            states = sign_in(browser, expect, config, config['base_url'], out, report, axe_source)
-            for flow in config['flows']:
-                run_flow(browser, expect, flow, config['base_url'], out, report, axe_source, states, root=root)
+            if isolation == 'run':
+                states = sign_in(browser, expect, config, origin, out, report, axe_source, root=root)
+                for flow in config['flows']:
+                    run_flow(browser, expect, flow, origin, out, report, axe_source, states, root=root)
+            for flow in config['flows'] if isolation == 'per_flow' else []:
+                # A fresh process and data folder per journey; sessions are signed in again on each fresh app.
+                process, log = start_app(config, root, out, f'server-{flow["id"]}.log', out / 'data' / flow['id'])
+                try:
+                    states = sign_in(browser, expect, config, origin, out, report, axe_source, [flow], flow['id'], root)
+                    run_flow(browser, expect, flow, origin, out, report, axe_source, states, root=root)
+                finally:
+                    stop(process)
+                    log.close()
+                    process = log = None
             browser.close()
     finally:
         stop(process)
-        log.close()
+        if log:
+            log.close()
 
 
 def docker_command(root, config, out, image):

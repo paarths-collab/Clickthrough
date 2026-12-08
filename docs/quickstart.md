@@ -81,8 +81,33 @@ path looks like a denial, so a denied `POST`, `PUT`, `PATCH` or `DELETE` with no
 later `text` or `count` check is flagged with a warning.
 
 Every flow must contain an assertion (`text`, `count`, `usable`, `focused`,
-`accessibility` or `denied`). Each flow, and each actor in it, gets a fresh browser context. Your app
-must isolate its test data: browser isolation does not reset a database. Screenshots
+`accessibility` or `denied`). Each flow, and each actor in it, gets a fresh browser context. Browser
+isolation does not reset your app's data. By default every journey in a run uses
+the same app process and the same `CT_DATA_DIR`, so a count such as "exactly one
+note" or an empty-state screen can depend on which journeys ran before it, and
+`--flow F003` alone can pass where the full run fails. Set `"isolation":
+"per_flow"` at the top of the configuration to stop the app after each journey
+and start a fresh one, with an empty `CT_DATA_DIR` (`data/FLOW-ID` in the run
+folder) and the same health check, before the next:
+
+```json
+{
+  "version": 1,
+  "isolation": "per_flow",
+  "flows": [
+    {"id": "F001", "title": "A new account starts empty", "steps": [
+      {"action": "goto", "path": "/"},
+      {"action": "text", "selector": "#empty", "value": "No notes yet."}]}
+  ]
+}
+```
+
+Each journey then has its own `server-FLOW-ID.log`, the mode is recorded as
+`isolation` in `summary.json` and shown in the report, and a signed-in session
+is signed in again on each fresh app (its evidence folder is
+`session.NAME.FLOW-ID/`). It costs one app start per journey. It resets only
+what your app keeps under `CT_DATA_DIR`: a database or service outside that
+folder is not reset, and your app must isolate that data itself. Screenshots
 are saved after each completed step and on failure, with video, trace and error
 events. `usable` detects obstruction; it is not a general visual-AI or
 accessibility audit. Inspect screenshots yourself.
