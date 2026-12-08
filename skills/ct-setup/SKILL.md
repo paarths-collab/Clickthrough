@@ -23,8 +23,8 @@ The installer is `install.sh` in the root of the Clickthrough pack.
 
 | Mode | What it does | Use when |
 |---|---|---|
-| `plugin` | `.clickthrough/`, rules in `CLAUDE.md`, and `.claude/settings.json` entries that make Claude Code (also cloud sessions) load this plugin for everyone on the repo. Skills are not copied. | Claude Code, and the plugin is how you got these skills. Default. |
-| `claude` | Copies the skills into `.claude/skills/`, rules in `CLAUDE.md`. | Claude Code without the plugin. |
+| `plugin` | `.clickthrough/`, rules in `CLAUDE.md`, and `.claude/settings.json` entries that enable this plugin for the repo. Skills are not copied. The entry does not download the plugin: each collaborator trusts the folder and runs `claude plugin install clickthrough@clickthrough --scope project` once per clone ([install scopes](https://code.claude.com/docs/en/discover-plugins)). Anthropic-hosted cloud sessions do not add the marketplace from the repository, so the skills are absent there ([what carries over](https://code.claude.com/docs/en/cloud-environments)). | Claude Code on machines whose users run that install, and the plugin is how you got these skills. Default there. |
+| `claude` | Copies the skills into `.claude/skills/`, rules in `CLAUDE.md`. These travel with the clone, so cloud sessions get them. Do not also enable the plugin: the skills would load twice. | Claude Code without the plugin, or when cloud sessions need the skills. |
 | `codex` | Copies the skills into `.agents/skills/`, rules in `AGENTS.md`. | Codex. |
 | `cursor` | Same files as `codex`: Cursor reads `.agents/skills/` and `AGENTS.md`. | Cursor. |
 | `both` | `claude` and `codex` together; covers Cursor too. | More than one agent works on this repo. |

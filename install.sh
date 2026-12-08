@@ -5,12 +5,22 @@
 #   ./install.sh codex  <project-path>    skills go to .agents/skills/, rules to AGENTS.md
 #   ./install.sh cursor <project-path>    same files as codex: Cursor reads .agents/skills/ and AGENTS.md
 #   ./install.sh both   <project-path>    claude + codex, which also covers Cursor
-#   ./install.sh plugin <project-path>    no skills copied; .claude/settings.json makes
-#                                         Claude Code load the clickthrough plugin
+#   ./install.sh plugin <project-path>    no skills copied; .claude/settings.json enables
+#                                         the clickthrough plugin (see the note below)
 #
 # Safe to run again: it updates the skills, guide and scripts, and leaves
 # your registry (flows.yaml), tool-gaps.md and run folders alone. It never
 # deletes anything.
+#
+# plugin mode only enables the plugin in the project's settings; it does not
+# download it. Per https://code.claude.com/docs/en/discover-plugins (install
+# scopes) each collaborator also runs `claude plugin install
+# clickthrough@clickthrough --scope project` once per clone, and per
+# https://code.claude.com/docs/en/plugins/loading (plugins shared through a
+# repository) it loads only after the folder is trusted. Anthropic-hosted cloud
+# sessions do not add the marketplace listed in .claude/settings.json
+# (https://code.claude.com/docs/en/cloud-environments, "What carries over"),
+# so use claude mode when cloud sessions need the skills.
 set -euo pipefail
 
 usage() { sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
@@ -119,6 +129,12 @@ add_rules() { # $1 = instructions file inside the project
 if [ "$target" = "claude" ] || [ "$target" = "both" ]; then
   install_skills ".claude/skills"
   add_rules "CLAUDE.md"
+  # The plugin's skills would load next to the copied ones, possibly at another version.
+  for settings in .claude/settings.json .claude/settings.local.json; do
+    if [ -f "$project/$settings" ] && grep -qE '"clickthrough@clickthrough"[[:space:]]*:[[:space:]]*true' "$project/$settings"; then
+      echo "skills   -> WARNING: the clickthrough plugin is also enabled in $settings, so the skills load twice (copied and plugin), possibly at different versions - use one: disable the plugin or do not copy the skills" >&2
+    fi
+  done
 fi
 if [ "$target" = "codex" ] || [ "$target" = "cursor" ] || [ "$target" = "both" ]; then
   install_skills ".agents/skills"
@@ -168,6 +184,19 @@ if [ "$target" = "plugin" ]; then
   touch_path .claude/settings.json
   keep_tracked .claude settings.json
   add_rules "CLAUDE.md"
+  cat <<'NOTE'
+plugin   -> NOTE: this only enables the plugin for this repository; it does not install it.
+            Each collaborator must trust the folder and run, once per clone:
+              claude plugin install clickthrough@clickthrough --scope project
+            Anthropic-hosted cloud sessions do not load the plugin from the repository
+            (they do not add marketplaces listed in .claude/settings.json), so the skills
+            are absent there while the CLAUDE.md rules still name them. If cloud sessions
+            need the skills, use claude mode instead.
+NOTE
+  copied=$(cd "$project/.claude/skills" 2>/dev/null && ls -d ct-*/ 2>/dev/null | tr '\n' ' ' || true)
+  if [ -n "$copied" ]; then
+    echo "plugin   -> WARNING: skills are also copied in .claude/skills/: $copied- they load next to the plugin's, possibly at different versions; delete them or use claude mode only" >&2
+  fi
 fi
 
 # Projects set up before the rename to Clickthrough keep their registry,
@@ -190,7 +219,7 @@ cp "$pack/scripts/ct.py" "$pack/scripts/ct_quick.py" "$pack/scripts/ct-guard.py"
 cp "$pack/scripts/ct_record.py" "$pack/scripts/ct_probe.py" "$pack/scripts/ct-approve.py" "$pack/scripts/ct-env.py" "$pack/scripts/ct-repeat.py" "$pack/scripts/ct-affected.py" "$pack/scripts/ct-prune.py" "$pack/scripts/ct-pairs.py" "$pack/scripts/ct-mutate.py" "$pack/scripts/ct-review.py" "$pack/scripts/ct-dashboard.py" "$pack/scripts/ct-mcp.py" "$pack/scripts/ct-hook.py" "$pack/scripts/ct-intent.py" "$pack/scripts/ct-history.py" "$pack/scripts/ct-trace.py" "$pack/scripts/ct-parallel.py" "$pack/scripts/ct-summary.py" "$pack/scripts/ct-github.py" "$ct/bin/"
 mkdir -p "$ct/bin/vendor"
 cp "$pack"/scripts/vendor/* "$ct/bin/vendor/"
-chmod +x "$ct/bin/new-run.sh" "$ct/bin/collect-run.sh" "$ct/bin/ct-check.py" "$ct/bin/ct-inventory.py" "$ct/bin/ct-double.py" "$ct/bin/ct-approve.py" "$ct/bin/ct-env.py" "$ct/bin/ct-repeat.py" "$ct/bin/ct-affected.py" "$ct/bin/ct-prune.py" "$ct/bin/ct-pairs.py" "$ct/bin/ct-mutate.py" "$ct/bin/ct-review.py" "$ct/bin/ct-dashboard.py" "$ct/bin/ct-mcp.py" "$ct/bin/ct-hook.py" "$ct/bin/ct-intent.py" "$ct/bin/ct-history.py" "$ct/bin/ct-trace.py" "$ct/bin/ct-parallel.py" "$ct/bin/ct-summary.py" "$ct/bin/ct-github.py"
+chmod +x "$ct/bin/new-run.sh" "$ct/bin/collect-run.sh" "$ct/bin/ct-check.py" "$ct/bin/ct-inventory.py" "$ct/bin/ct-double.py" "$ct/bin/ct-approve.py" "$ct/bin/ct-env.py" "$ct/bin/ct-repeat.py" "$ct/bin/ct-affected.py" "$ct/bin/ct-prune.py" "$ct/bin/ct-pairs.py" "$ct/bin/ct-mutate.py" "$ct/bin/ct-review.py" "$ct/bin/ct-dashboard.py" "$ct/bin/ct-mcp.py" "$ct/bin/ct-hook.py" "$ct/bin/ct-intent.py" "$ct/bin/ct-history.py" "$ct/bin/ct-trace.py" "$ct/bin/ct-parallel.py" "$ct/bin/ct-summary.py" "$ct/bin/ct-github.py" "$ct/bin/ct-guard.py"
 echo "folder   -> .clickthrough/ (guide, templates, bin)"
 touch_path .clickthrough
 
@@ -219,11 +248,14 @@ done
 cat <<EOF
 
 Installed. Next:
-  1. Review the installed files. If you choose to publish them:
+  1. Check the runner can start (needs Python and PyYAML):
+       python3 .clickthrough/bin/ct.py doctor
+     Until the inventory exists it also lists missing files; that is expected.
+  2. Review the installed files. If you choose to publish them:
        git add$touched
      Sessions only see what is on the branch they start from: merge it
      into your default branch (or start sessions on this branch).
-  2. Open a NEW session (skills load when a session starts), one that did
+  3. Open a NEW session (skills load when a session starts), one that did
      not build the product, and ask:
        "Is this project ready for real users? Use ct-run."
      Add "auto" to run without stopping for your review.
