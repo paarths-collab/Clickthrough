@@ -494,6 +494,16 @@ class TemplateTests(unittest.TestCase):
         self.assertNotIn("pull_request_target", self.text.replace("never `pull_request_target`", ""))
         self.assertNotIn("workflow_run", triggers)
 
+    def test_check_name_is_distinct_from_the_status_a_developer_can_post(self):
+        self.assertEqual(self.job["name"], "clickthrough-ci")
+        shown = subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "ct-github.py"), "--help"],
+                               capture_output=True, text=True).stdout
+        default = re.search(r"--context CONTEXT\s+status context / check name \(default:\s*(\S+)\)", shown)
+        self.assertTrue(default, shown)
+        self.assertEqual(default.group(1), "clickthrough")
+        names = {job.get("name") or key for key, job in self.doc["jobs"].items()} | set(self.doc["jobs"])
+        self.assertNotIn(default.group(1), names)
+
     def test_least_privilege(self):
         self.assertEqual(self.doc["permissions"], {"contents": "read"})
         self.assertNotIn("permissions", self.job)

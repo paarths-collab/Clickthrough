@@ -38,6 +38,11 @@ concurrency:
 
 jobs:
   flows:
+    # The name is what branch protection lists as the check. Keep it different from
+    # the status context ct-github.py posts (`clickthrough`), so a status posted from
+    # a developer machine can never stand in for this job. See "Gate merges" in
+    # docs/github-checks.md.
+    name: clickthrough-ci
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
