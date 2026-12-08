@@ -999,6 +999,13 @@ def main():
                 else:
                     verdict = (f"CANNOT TELL (expectations not approved by a person, and flow priorities are not "
                                f"settled because the plan is {plan_state}: {listing})")
+            elif plan_state != "approved" and any(f.get("status") == "fail" for f in flows):
+                # Only a current plan approval settles priorities, so without one a failing
+                # flow may be a P0 flow relabelled to get past the gate.
+                listing = [str(f.get("id")) for f in flows if f.get("status") == "fail"]
+                verdict = (f"CANNOT TELL ({len(listing)} flows fail and flow priorities are not settled by a "
+                           "current plan approval: " + ", ".join(listing[:10]) + (" ..." if len(listing) > 10 else "")
+                           + ")")
             elif plan_gaps:
                 verdict = (f"CANNOT TELL (plan {plan_state}: {len(plan_gaps)} not-applicable or excluded "
                            "entries need a person's approval)")

@@ -508,6 +508,42 @@ class CheckTest(unittest.TestCase):
         self.assertEqual(result['approvals']['plan'], 'not human-approved')
         self.assertIn('plan not human-approved: no plan approval in .clickthrough/approvals.yaml', result['warnings'])
 
+    def p1_failure_with_every_check_passed(self, drop_plan):
+        """A P0 flow demoted to P1 that fails, filed as a medium bug; cases approved, nothing skipped."""
+        reg = copy.deepcopy(BASE)
+        reg['flows'].append(dict(copy.deepcopy(BASE['flows'][0]), id='F2', priority='P1', status='fail',
+                                 failure_class='FLOW_BROKEN', finding='checkout broken'))
+        reg['flows'][1]['last_run'] = {'commit': 'none', 'run_id': 'r1', 'evidence': ['.clickthrough/runs/r1/evidence/F2.txt']}
+        def change(root):
+            path = root / '.clickthrough/coverage.yaml'
+            data = yaml.safe_load(path.read_text())
+            for check in data['checks']:
+                check.update(status='pass', flows=['F1'], expected='works', verification='sandbox')
+            path.write_text(yaml.safe_dump(data))
+            receipt = root / '.clickthrough/runs/r1/evidence/F1.json'
+            data = json.loads(receipt.read_text())
+            data['assertions'][0]['check_ids'] = list(CATEGORIES)
+            receipt.write_text(json.dumps(data))
+            if drop_plan:
+                self.drop_plan(root)
+            else:
+                approve_fixture(root, yaml.safe_load((root / '.clickthrough/flows.yaml').read_text()))
+        return self.run_check(reg, mutate=change, extra_args=['--json', '--require-ready'])
+
+    def test_failing_flow_blocks_ready_while_priorities_are_unsettled(self):
+        code, out = self.p1_failure_with_every_check_passed(drop_plan=True)
+        result = json.loads(out)
+        self.assertEqual(code, 2, out)
+        self.assertEqual(result['approvals']['plan'], 'not human-approved')
+        self.assertEqual(result['verdict'], 'CANNOT TELL (1 flows fail and flow priorities are not settled by a '
+                                            'current plan approval: F2)')
+
+    def test_failing_p1_flow_under_a_current_plan_approval_keeps_ready(self):
+        code, out = self.p1_failure_with_every_check_passed(drop_plan=False)
+        result = json.loads(out)
+        self.assertEqual((code, result['verdict']), (0, 'READY'), out)
+        self.assertEqual(result['approvals']['plan'], 'approved')
+
     def test_scope_change_stales_the_plan_approval(self):
         def change(root):
             path = root / '.clickthrough/coverage.yaml'

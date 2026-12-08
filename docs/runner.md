@@ -143,6 +143,10 @@ One policy applies to reports and CI:
   traced or read is closed by adding the flow that proves the fix and running it.
 - P0 failures mean NOT READY. Every catalogued flow must actually run; blocked
   and traced flows are reported separately, never counted as executed.
+  Without a current plan approval, which is what settles flow priorities, a
+  failing flow of any priority gives `CANNOT TELL (N flows fail and flow
+  priorities are not settled by a current plan approval: ...)`, so demoting a
+  failing P0 flow does not reach READY.
 - All required coverage checks must pass (or be explicitly not applicable).
   Lower-priority failures remain visible even if they do not block the gate.
 - A passing flow that declares `probes` counts toward READY only when its
