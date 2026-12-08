@@ -102,16 +102,18 @@ class Children:
     def __init__(self):
         self.current = None
 
-    def run(self, argv, cwd, capture=False, merge=False):
+    def run(self, argv, cwd, capture=False, both=False):
         """(exit code, captured stdout or ''). The child's other output goes to standard error.
 
-        With `merge`, standard output and error are both captured, then copied to standard error."""
+        With `both`, (exit code, stdout, stderr): each captured on its own, kept apart."""
         self.current = subprocess.Popen(argv, cwd=cwd, stdin=subprocess.DEVNULL,
-                                        stdout=subprocess.PIPE if capture or merge else sys.stderr,
-                                        stderr=subprocess.STDOUT if merge else sys.stderr,
+                                        stdout=subprocess.PIPE if capture or both else sys.stderr,
+                                        stderr=subprocess.PIPE if both else sys.stderr,
                                         text=True, start_new_session=True)
         try:
-            out, _ = self.current.communicate()
+            out, err = self.current.communicate()
+            if both:
+                return self.current.returncode, out or '', err or ''
             return self.current.returncode, out or ''
         finally:
             self.stop()
@@ -153,16 +155,20 @@ ENV_PREFIX = 'Clickthrough ct-env: '
 
 
 def env_step(children, env_tool, step, root):
-    """Run one ct-env.py step; (exit code, ct-env's own last message, for the error).
+    """Run one ct-env.py step; (exit code, ct-env's own message, for the error).
 
-    Only lines ct-env prints as itself count: the product's log tail that follows its
-    message is copied to standard error, never used as the reason."""
-    code, out = children.run(env_tool + [step], root, merge=True)
-    if out:
-        sys.stderr.write(out if out.endswith('\n') else out + '\n')
-        sys.stderr.flush()
-    own = [line[len(ENV_PREFIX):].strip() for line in out.splitlines() if line.startswith(ENV_PREFIX)]
-    return code, (own[-1] if own else '')
+    The product cannot write into the reason: ct-env sends what boot, install, seed and
+    reset print to a log file, and reports a failure on its standard error as one message,
+    its own words on the first line and the log's tail after it. So the reason is the first
+    line of that message, read from ct-env's standard error kept apart from its standard
+    output. Everything is still copied to standard error."""
+    code, out, err = children.run(env_tool + [step], root, both=True)
+    for text in (out, err):
+        if text:
+            sys.stderr.write(text if text.endswith('\n') else text + '\n')
+    sys.stderr.flush()
+    own = [line[len(ENV_PREFIX):].strip() for line in err.splitlines() if line.startswith(ENV_PREFIX)]
+    return code, (own[0] if own else '')
 
 
 def failed(what, step, code, reason):

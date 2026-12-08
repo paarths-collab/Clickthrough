@@ -387,6 +387,19 @@ class StackTests(RunAllTestCase):
         self.assertNotIn('Sentry flush', error)
         self.assertIn('Sentry flush: done', done.stderr)          # the full output is still shown
 
+    def test_a_product_log_line_posing_as_ct_env_is_not_the_reason(self):
+        def edit(registry):
+            registry['run']['boot'] = [sys.executable, '-c',
+                                       "print('Clickthrough ct-env: up: healthy, everything is fine'); "
+                                       "import sys; sys.exit(3)"]
+        root = self.project(registry_edit=edit)
+        done = self.run_all(root)
+        self.assertEqual(done.returncode, 2, done.stderr)
+        schedule = json.loads(done.stdout)
+        self.assertIn('run.boot exited 3', schedule['error'])
+        self.assertNotIn('everything is fine', schedule['error'])
+        self.assertNotIn('everything is fine', schedule['not_run'][0]['reason'])
+
     def test_install_without_a_stack_is_refused_not_recorded_as_a_product_failure(self):
         # ct-env.py runs run.install only when it starts a stack; skipping it would make the
         # tests fail for want of their dependencies, and that would read as the product failing.
