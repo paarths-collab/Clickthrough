@@ -2,13 +2,17 @@
 """Claude Code Stop hook: before the agent says it is done, tell it when evidence is stale or failing.
 
 Reads the hook JSON on stdin. Allows silently when the project has no registry,
-when the product is unchanged since the last evaluation, or when a stop hook is
-already continuing the turn. Otherwise runs `ct-check.py --json` (no model calls,
-bounded by a timeout) and blocks at most once per product fingerprint. When the
-check cannot run it allows and says the result is unverified. It only reads and
-reports: it never edits the product, the registry or settings, and never runs
-the project's tests. Its one write is a small state file under .clickthrough/runs/.
+when a stop hook is already continuing the turn, or when nothing the checker
+reads has changed since a clear or blocking evaluation (the state is the product
+fingerprint plus the registry, case cards, coverage, flow test files and the
+receipts they point to). Otherwise runs `ct-check.py --json` (no model calls,
+bounded by a timeout) and blocks at most once per state. When the check cannot
+run it allows, says the result is unverified, and does not remember that
+outcome, so the next stop checks again. It only reads and reports: it never
+edits the product, the registry or settings, and never runs the project's
+tests. Its one write is a small state file under .clickthrough/runs/.
 """
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -18,7 +22,7 @@ import sys
 
 STATE = '.clickthrough/runs/hook-state.json'
 TIMEOUT = 30  # seconds for the checker; override with CT_HOOK_TIMEOUT
-STALE = re.compile(r'^(\S+): (?:stale result|flow expectations changed)')
+STALE = re.compile(r'^(\S+): (?:stale result|flow expectations changed|test changed since execution)')
 FAILING = ('fail', 'likely_broken')
 
 
@@ -38,6 +42,33 @@ def find_root(start):
 
 def short(ids):
     return ', '.join(ids[:8]) + (f' (+{len(ids) - 8} more)' if len(ids) > 8 else '')
+
+
+def audit_inputs(root):
+    """Digest of the audit files the checker reads, which the product fingerprint leaves out."""
+    ct = root / '.clickthrough'
+    names = {p for p in ct.iterdir() if p.is_file()} if ct.is_dir() else set()
+    names |= {p for p in (ct / 'cases').rglob('*') if p.is_file()}
+    try:
+        import yaml
+        registry = yaml.safe_load((ct / 'flows.yaml').read_text()) or {}
+        for entry in [e for key in ('flows', 'surfaces', 'goals') for e in registry.get(key) or []]:
+            if not isinstance(entry, dict):
+                continue
+            last = entry.get('last_run') if isinstance(entry.get('last_run'), dict) else {}
+            for ref in (entry.get('test_file'), entry.get('cases'), last.get('result')):
+                if isinstance(ref, str) and ref:
+                    names.add(root / ref)
+    except Exception as exc:  # unreadable registry: its bytes are still hashed below
+        names.add(Path('unreadable: ' + type(exc).__name__))
+    h = hashlib.sha256()
+    for path in sorted(names, key=str):
+        try:
+            value = hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else 'missing'
+        except OSError:
+            value = 'unreadable'
+        h.update(str(path).encode() + b'\0' + value.encode() + b'\0')
+    return h.hexdigest()
 
 
 def evaluate(root, here):
@@ -90,20 +121,21 @@ def main():
     sys.path.insert(0, str(here))
     try:
         from ct_core import atomic_json, identity
-        fingerprint = identity(root)['product_sha256']
+        state = identity(root)['product_sha256'] + ':' + audit_inputs(root)
     except Exception as exc:
         return allow(f'Clickthrough hook could not fingerprint the product ({exc}): changes are unverified.')
     try:
-        previous = json.loads((root / STATE).read_text()).get('fingerprint')
-    except (OSError, ValueError, AttributeError):
+        previous = json.loads((root / STATE).read_text())
+    except (OSError, ValueError):
         previous = None
-    if previous == fingerprint:
-        return allow()
+    if isinstance(previous, dict) and previous.get('state') == state and previous.get('outcome') in ('clear', 'blocked'):
+        return allow()  # already said what there is to say about this exact state
     outcome, text = evaluate(root, here)
-    try:
-        atomic_json(root / STATE, {'version': 1, 'fingerprint': fingerprint, 'outcome': outcome})
-    except OSError:
-        pass
+    if outcome != 'unverified':  # a check that could not run proves nothing; try again next stop
+        try:
+            atomic_json(root / STATE, {'version': 2, 'state': state, 'outcome': outcome})
+        except OSError:
+            pass
     if outcome == 'blocked':
         print(json.dumps({'decision': 'block', 'reason': text}))
     else:

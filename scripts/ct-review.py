@@ -31,6 +31,8 @@ TEXT_TYPES = {'.txt', '.log', '.json', '.jsonl', '.har', '.cast', '.md', '.yaml'
 LIMIT = ('ct-review cannot prove the reviewer ran in a separate session. It records the packet hash, '
          'the adapter command, timestamps and the reviewer\'s self-reported harness and model; '
          'independence itself is self-reported.')
+SEAL = ('The record hash is keyless: it catches an edit made outside ct-review, but anyone who can '
+        'rewrite these files can also recompute the hashes.')
 QUESTIONS = {
     'plan': [
         ('missing', 'Which user journeys, roles or failure cases are missing? Compare the purpose and intent sources with the personas, goals and flows.'),
@@ -69,15 +71,37 @@ def fail(message):
     sys.exit('ct-review: ' + message)
 
 
+# A stricter pass than ct_core.redact, because a packet leaves the builder's hands.
+# Still pattern-based: it cannot recognise every secret (see docs/fresh-review.md).
+STRICT = [
+    # A whole private key block, body included (also an unterminated one).
+    (re.compile(r'-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|\Z)', re.S),
+     '<redacted private key>'),
+    # Credentials inside a URL: scheme://user:password@host
+    (re.compile(r'(?i)\b([a-z][a-z0-9+.\-]*://[^/\s:@]+:)[^/\s@]+@'), r'\1<redacted>@'),
+    # Header lines whose whole value is a credential, whatever the scheme.
+    (re.compile(r'(?im)\b((?:proxy-)?authorization|(?:set-)?cookie)(\s*:\s*)[^\r\n]+'), r'\1\2<redacted>'),
+    # NAME=value or NAME: value where the name says it is a secret (AWS_SECRET_ACCESS_KEY=...).
+    (re.compile(r'''(?i)\b([\w.\-]*(?:secret|token|passw(?:or)?d|api[_\-]?key|access[_\-]?key|private[_\-]?key|credential)[\w.\-]*["']?\s*[=:]\s*)(?:"[^"]*"|'[^']*'|[^\s,;&"'<>]+)'''),
+     r'\1<redacted>'),
+]
+
+
+def strict(text):
+    for pattern, replacement in STRICT:
+        text = pattern.sub(replacement, text)
+    return text
+
+
 def scrub(value):
-    """ct_core.redact plus header-style {name: Authorization, value: ...} pairs (HAR files)."""
+    """ct_core.redact, a stricter text pass, and header-style {name: Authorization, value: ...} pairs (HAR files)."""
     if isinstance(value, dict):
         name = value.get('name')
         hidden = isinstance(name, str) and SECRET_KEY.search(name)
         return redact({k: '<redacted>' if hidden and k == 'value' else scrub(v) for k, v in value.items()})
     if isinstance(value, list):
         return [scrub(v) for v in value]
-    return redact(value)
+    return redact(strict(value) if isinstance(value, str) else value)
 
 
 def scrub_text(text, suffix):
@@ -92,9 +116,9 @@ def scrub_text(text, suffix):
             try:
                 lines.append(json.dumps(scrub(json.loads(line))))
             except ValueError:
-                lines.append(redact(line))
+                lines.append(scrub(line))
         return '\n'.join(lines) + '\n'
-    return redact(text)
+    return scrub(text)
 
 
 def load_yaml(path):
@@ -134,7 +158,7 @@ def packet_hash(files):
 class Packet:
     def __init__(self, root, out, include_binaries):
         self.root, self.out, self.include_binaries = root, out, include_binaries
-        self.files, self.listed = [], []
+        self.files, self.listed, self.written = [], [], {}
 
     def write_json(self, name, data):
         atomic_json(self.out / name, data)
@@ -151,7 +175,22 @@ class Packet:
         except ValueError as exc:
             self.listed.append({'path': relative, 'sha256': None, 'copied': False, 'note': str(exc)})
             return
-        entry = {'path': relative, 'sha256': digest(source)}
+        # The copy's place comes from where the source really is, never from the
+        # raw registry text: `a/../../x` must not steer a write out of the packet.
+        name = source.relative_to(self.root.resolve()).as_posix()
+        entry = {'path': name, 'sha256': digest(source)}
+        if name != relative:
+            entry['registry_path_normalised'] = True
+        target = into + '/' + name
+        path = (self.out / target).resolve()
+        if not path.is_relative_to((self.out / into).resolve()):
+            entry.update(copied=False, note='refused: copy would land outside the packet folder')
+            self.listed.append(entry)
+            return
+        if target in self.written:  # the same file named twice, e.g. `a/../a/log.txt`
+            entry.update(self.written[target])
+            self.listed.append(entry)
+            return
         suffix = source.suffix.lower()
         text = None
         if suffix in TEXT_TYPES:
@@ -159,17 +198,17 @@ class Packet:
                 text = source.read_text(encoding='utf-8')
             except UnicodeDecodeError:
                 text = None
-        target = into + '/' + relative
         if text is not None:
             self.write_text(target, scrub_text(text, suffix))
             entry.update(copied=True, redacted=True, packet_path=target)
         elif self.include_binaries:
-            path = self.out / target
             path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
             path.write_bytes(source.read_bytes())
             entry.update(copied=True, redacted=False, packet_path=target)
         else:
             entry.update(copied=False, note='binary: listed by hash, not copied (use --include-binaries)')
+        if entry['copied']:
+            self.written[target] = {k: entry[k] for k in ('copied', 'redacted', 'packet_path')}
         self.listed.append(entry)
 
     def seal(self):
@@ -363,22 +402,35 @@ def read_packet(root, directory):
         manifest = json.loads((directory / 'manifest.json').read_text())
     except (OSError, ValueError) as exc:
         fail(f'not a review packet: {exc}')
-    for entry in manifest.get('files') or []:
+    files = manifest.get('files') if isinstance(manifest, dict) else None
+    if not isinstance(files, list) or not all(isinstance(e, dict) and isinstance(e.get('path'), str) for e in files) \
+            or not all(isinstance(manifest.get(k), list) for k in ('ids', 'kinds')) \
+            or not isinstance(manifest.get('product'), dict) or manifest.get('kind') not in KINDS \
+            or not all(isinstance(manifest.get(k), str) for k in ('run_id', 'created_at', 'packet_sha256', 'registry_sha256')):
+        fail('not a review packet: manifest.json is malformed')
+    for entry in files:
         path = directory / entry['path']
-        if not path.is_file() or digest(path) != entry['sha256']:
+        if not path.is_file() or digest(path) != entry.get('sha256'):
             fail(f"packet changed after it was built: {entry['path']}")
     review = directory / 'REVIEW.md'
     if not review.is_file() or digest(review) != manifest.get('review_sha256'):
         fail('packet changed after it was built: REVIEW.md')
-    if packet_hash(manifest['files']) != manifest.get('packet_sha256'):
+    if packet_hash(files) != manifest.get('packet_sha256'):
         fail('packet manifest does not match its files')
+    expected = {e['path'] for e in files} | {'REVIEW.md', 'manifest.json'}
+    extra = sorted(p.relative_to(directory).as_posix() for p in directory.rglob('*')
+                   if not p.is_dir() and p.relative_to(directory).as_posix() not in expected)
+    if extra:
+        fail('packet changed after it was built: files not in its manifest: ' + ', '.join(extra[:5]))
     return directory, manifest
 
 
 def validate(manifest, data):
     if not isinstance(data, dict) or not isinstance(data.get('findings'), list):
         raise ValueError('findings file must be an object with a findings list')
-    if data.get('packet_sha256') not in (None, manifest['packet_sha256']):
+    if not data.get('packet_sha256'):
+        raise ValueError('findings file needs packet_sha256 (copy it from the packet manifest.json)')
+    if data['packet_sha256'] != manifest['packet_sha256']:
         raise ValueError('findings were written for a different packet')
     ids, seen, errors = set(manifest['ids']), set(), []
     for n, finding in enumerate(data['findings'], 1):
@@ -405,8 +457,49 @@ def core(finding):
     return {k: finding.get(k) for k in ('id', 'target', 'kind', 'statement', 'severity')}
 
 
-def findings_hash(findings):
-    return hashlib.sha256(json.dumps([core(f) for f in findings], sort_keys=True).encode()).hexdigest()
+def record_hash(record):
+    """Hash of the whole stored review (findings, their state and history included).
+
+    Keyless: it detects an edit made without ct-review, not one by someone who also
+    recomputes the hash. Anyone who can rewrite the file can do that."""
+    body = {k: v for k, v in record.items() if k != 'record_sha256'}
+    return hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()
+
+
+STATES = {'open': (), 'resolved': ('change',), 'accepted': ('by', 'reason')}
+
+
+def shape_problem(record):
+    if not isinstance(record, dict):
+        return 'not a JSON object'
+    packet, reviewer, findings = record.get('packet'), record.get('reviewer'), record.get('findings')
+    if not isinstance(packet, dict) or not isinstance(packet.get('product'), dict) or not isinstance(reviewer, dict) \
+            or not isinstance(findings, list) or not isinstance(record.get('review_id'), str):
+        return 'malformed record'
+    for f in findings:
+        history = f.get('history') if isinstance(f, dict) else None
+        if not isinstance(history, list) or not history or not all(isinstance(h, dict) for h in history) \
+                or not isinstance(f.get('id'), str) or f.get('state') not in STATES \
+                or history[-1].get('state') != f['state'] \
+                or any(not isinstance(history[-1].get(k), str) for k in STATES[f['state']]):
+            return 'malformed finding or history'
+    return None
+
+
+def load_review(path):
+    """(record, problem). problem is None only for a well-formed record whose hash still matches."""
+    try:
+        record = json.loads(path.read_text())
+    except (OSError, ValueError) as exc:
+        return None, f'unreadable: {exc}'
+    problem = shape_problem(record)
+    if problem:
+        return (record if isinstance(record, dict) else None), problem
+    if not isinstance(record.get('record_sha256'), str):
+        return record, 'no integrity hash (record_sha256)'
+    if record_hash(record) != record['record_sha256']:
+        return record, 'edited outside ct-review since it was recorded'
+    return record, None
 
 
 def store(root, directory, manifest, data, adapter=None):
@@ -415,7 +508,7 @@ def store(root, directory, manifest, data, adapter=None):
     review_id = f"{manifest['kind']}-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex[:8]}"
     at = now()
     findings = [{**core(f), 'state': 'open', 'history': [{'state': 'open', 'at': at}]} for f in data['findings']]
-    record = {'version': 1, 'review_id': review_id, 'kind': manifest['kind'], 'run_id': manifest['run_id'],
+    record = {'version': 2, 'review_id': review_id, 'kind': manifest['kind'], 'run_id': manifest['run_id'],
               'recorded_at': at,
               'packet': {'path': directory.relative_to(root.resolve()).as_posix(), 'sha256': manifest['packet_sha256'],
                          'created_at': manifest['created_at'], 'product': manifest['product'],
@@ -423,7 +516,8 @@ def store(root, directory, manifest, data, adapter=None):
               'reviewer': {'harness': data.get('harness', 'unknown'), 'model': data.get('model', 'unknown'),
                            'fresh_session': data.get('fresh_session'), 'self_reported': True},
               'adapter': adapter, 'independence': LIMIT,
-              'findings_sha256': findings_hash(findings), 'findings': findings}
+              'findings': findings}
+    record['record_sha256'] = record_hash(record)
     path = runs_dir(root) / manifest['run_id'] / 'reviews' / (review_id + '.json')
     path.parent.mkdir(exist_ok=True, mode=0o700)
     atomic_json(path, record)
@@ -487,30 +581,37 @@ def cmd_status(args, root):
     current = identity(root)['product_sha256']
     report = []
     for path in reviews(root, run_id):
-        record = json.loads(path.read_text())
-        record['tampered'] = findings_hash(record['findings']) != record.get('findings_sha256')
-        record['product_current'] = record['packet']['product'].get('product_sha256') == current
-        report.append(record)
+        record, problem = load_review(path)
+        entry = dict(record or {})
+        entry.update(file=path.name, tampered=problem is not None, problem=problem)
+        if problem is None or shape_problem(record) is None:
+            entry['product_current'] = record['packet']['product'].get('product_sha256') == current
+        report.append(entry)
     if args.json:
-        print(json.dumps({'run_id': run_id, 'limit': LIMIT, 'reviews': report}, indent=2))
+        print(json.dumps({'run_id': run_id, 'limit': LIMIT, 'integrity': SEAL, 'reviews': report}, indent=2))
         return 0
     print(f'Reviews for run {run_id}')
     print('Limit: ' + LIMIT)
+    print('Integrity: ' + SEAL)
     if not report:
         print('No review recorded.')
     for record in report:
+        if 'product_current' not in record:  # malformed: show nothing it claims
+            print(f"\n{record['file']}\n  WARNING: invalid or tampered review record ({record['problem']}); its findings are not shown")
+            continue
         reviewer = record['reviewer']
-        via = record['adapter']['command'] if record.get('adapter') else 'findings file'
-        print(f"\n{record['review_id']}  {record['kind']}  packet {record['packet']['sha256'][:12]}  "
-              f"reviewer {reviewer['harness']}/{reviewer['model']} (self-reported, via {via})")
+        adapter = record.get('adapter')
+        via = adapter.get('command') if isinstance(adapter, dict) else 'findings file'
+        print(f"\n{record['review_id']}  {record.get('kind')}  packet {str(record['packet'].get('sha256'))[:12]}  "
+              f"reviewer {reviewer.get('harness')}/{reviewer.get('model')} (self-reported, via {via})")
         if not record['product_current']:
             print('  product changed since this packet was built')
         if record['tampered']:
-            print('  WARNING: findings were edited outside ct-review since they were recorded')
+            print(f"  WARNING: tampered: {record['problem']}")
         if not record['findings']:
             print('  no findings')
         for f in record['findings']:
-            print(f"  [{f['state']}] {record['review_id']}:{f['id']}  {f['severity']}  {f['kind']}  {f['target']}: {f['statement']}")
+            print(f"  [{f['state']}] {record['review_id']}:{f['id']}  {f.get('severity')}  {f.get('kind')}  {f.get('target')}: {f.get('statement')}")
             last = f['history'][-1]
             if f['state'] == 'resolved':
                 print(f"      changed: {last['change']}")
@@ -525,7 +626,9 @@ def transition(args, root, state, details):
     path = runs_dir(root) / run_id / 'reviews' / (review_id + '.json')
     if not re.fullmatch(r'[\w.\-]+', review_id) or not path.is_file():
         fail(f'unknown review {review_id!r} in run {run_id}')
-    record = json.loads(path.read_text())
+    record, problem = load_review(path)
+    if problem:  # re-sealing would launder the edit
+        fail(f'review {review_id} is invalid or tampered ({problem}); not changing it')
     finding = next((f for f in record['findings'] if f['id'] == fid), None)
     if finding is None:
         fail(f'unknown finding {args.finding}')
@@ -535,6 +638,7 @@ def transition(args, root, state, details):
         fail('a reason is required: ' + ', '.join(details))
     finding['state'] = state
     finding['history'].append({'state': state, 'at': now(), **details})
+    record['record_sha256'] = record_hash(record)
     atomic_json(path, record)
     print(f'{args.finding}: {state}')
     return 0

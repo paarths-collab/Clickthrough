@@ -9,6 +9,8 @@ python3 .clickthrough/bin/ct-dashboard.py            # writes .clickthrough/runs
 python3 .clickthrough/bin/ct-dashboard.py --project path/to/project --out .clickthrough/runs/audit.html
 ```
 
+A relative `--out` is read from `--project`, not from the current directory.
+
 Run it again after any audit step to refresh the page; it never updates itself.
 
 ## What it does
@@ -19,8 +21,11 @@ Run it again after any audit step to refresh the page; it never updates itself.
   network requests. It works at phone width and follows the browser's light or
   dark setting.
 - Defaults to `.clickthrough/runs/dashboard.html`, which is private and
-  Git-ignored. It refuses to write outside the project, and refuses any output
-  path that does not end in `.html` (so it cannot overwrite the registry).
+  Git-ignored. It refuses to write anywhere outside `.clickthrough/runs/`
+  (symlinks are resolved first), and refuses any output path that does not end
+  in `.html` (so it cannot overwrite the registry). A page elsewhere in the
+  project would count as product content: writing it would change the product
+  fingerprint and make the very audit it shows stale.
 - Exits 0 once the page is written, whatever the verdict. Use
   `ct-check.py --require-ready` as the gate.
 
@@ -63,5 +68,4 @@ binary evidence is linked, never embedded.
   registry, not something the dashboard checks.
 - It is a point-in-time view. It does not watch files or poll.
 - It contains private audit data: findings, file paths and commit ids. Do not
-  commit, share or publish it without reviewing it. If you pass an `--out`
-  outside `.clickthrough/`, make sure the file is Git-ignored.
+  commit, share or publish it without reviewing it.

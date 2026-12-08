@@ -316,9 +316,12 @@ def build(root, out_dir):
 
 
 def resolve_output(root, out):
-    path = Path(out).resolve() if out else root / ".clickthrough" / "runs" / "dashboard.html"
-    if not path.is_relative_to(root):
-        raise ValueError(f"refusing to write outside the project: {out}")
+    """Only inside .clickthrough/runs/: anywhere else the page would count as product
+    content and make the audit it shows stale. Relative paths are read from the project."""
+    runs = (root / ".clickthrough" / "runs").resolve()
+    path = (root / out).resolve() if out else runs / "dashboard.html"
+    if path == runs or not path.is_relative_to(runs):
+        raise ValueError(f"refusing to write outside .clickthrough/runs/: {out}")
     if path.suffix.lower() != ".html" or path.is_dir():
         raise ValueError("output must be a .html file path")
     return path
@@ -327,7 +330,8 @@ def resolve_output(root, out):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--project", default=".")
-    parser.add_argument("--out", help="default: .clickthrough/runs/dashboard.html")
+    parser.add_argument("--out", help="a .html path inside .clickthrough/runs/, relative to --project "
+                        "(default: .clickthrough/runs/dashboard.html)")
     args = parser.parse_args(argv)
     root = Path(args.project).resolve()
     try:
@@ -348,8 +352,6 @@ def main(argv=None):
         if os.path.exists(tmp):
             os.unlink(tmp)
     print(out)
-    if not out.is_relative_to(root / ".clickthrough"):
-        print("note: this page holds private audit data; keep it out of Git and out of shared builds.", file=sys.stderr)
     return 0
 
 

@@ -51,25 +51,33 @@ On every `Stop` event it reads the hook JSON from stdin and decides:
 | :- | :- |
 | `stop_hook_active` is `true` (a stop hook is already continuing the turn) | allow |
 | No `.clickthrough/flows.yaml` in the project | allow |
-| Product fingerprint equals the one recorded by the last evaluation | allow, checker not run |
-| Product changed; `ct-check.py --json` finds stale or failing flows | block once: the agent gets the flow IDs and `python3 .clickthrough/bin/ct.py recheck` |
-| Product changed; checker timed out, crashed, printed non-JSON, or the audit data itself is invalid | allow, and a warning says the changes are **unverified** |
-| Product changed; nothing stale or failing | allow |
+| State equals the one last evaluated as clear or blocked | allow, checker not run |
+| State changed; `ct-check.py --json` finds stale or failing flows | block once: the agent gets the flow IDs and `python3 .clickthrough/bin/ct.py recheck` |
+| Checker timed out, crashed, printed non-JSON, or the audit data itself is invalid | allow, and a message says the changes are **unverified**; not remembered, so the next stop checks again |
+| State changed; nothing stale or failing | allow |
 
-The product fingerprint is `product_sha256` from `ct_core.identity`, the same
-value receipts use, so "changed" means exactly what "stale" means elsewhere.
-The last evaluated fingerprint is kept in `.clickthrough/runs/hook-state.json`
-(private, not part of the product fingerprint). A block is returned as
+The state is the product fingerprint (`product_sha256` from
+`ct_core.identity`, the same value receipts use) plus a digest of the audit
+files the checker reads that the fingerprint leaves out: the files directly in
+`.clickthrough/` (registry, coverage, inventory, bugs), the case cards, each
+flow's `test_file` and the receipt each `last_run.result` points to. So editing
+a flow's test in `clickthrough-tests/` is checked (the checker calls it "test
+changed since execution", which the hook reports as stale), and a flow that
+is re-run and recorded `fail` is a new state that blocks once. The last state
+and its outcome are kept in `.clickthrough/runs/hook-state.json` (private, not
+part of the product fingerprint). A block is returned as
 `{"decision": "block", "reason": ...}` on stdout with exit code 0, the form the
 hooks reference documents for `Stop`.
 
 Guarantees:
 
-- It never blocks twice for the same fingerprint, and never blocks when
+- It never blocks twice for the same state, and never blocks when
   `stop_hook_active` is true. Claude Code also caps consecutive stop-hook
   continuations on its own.
 - "Could not check" is reported as unverified, never as a pass, and never
-  blocks. Untested flows and an incomplete registry do not block either; only
+  blocks. The unverified message is returned as `systemMessage`, which Claude
+  Code shows to the user only; the agent does not see it. Only a block
+  (`reason`) reaches the agent. Untested flows and an incomplete registry do not block either; only
   stale or failing flows do.
 - It makes no model calls, never runs the project's tests, and never edits the
   product, the registry or settings. Its only write is the state file.
@@ -77,10 +85,11 @@ Guarantees:
 
 ## Cost
 
-- Turns where the product did not change: one fingerprint pass over tracked and
+- Turns where nothing changed: one fingerprint pass over tracked and
   un-ignored files (about 0.15 s for this repository's 156 files; it grows with
-  product size).
-- Turns where it changed: the fingerprint plus one `ct-check.py --json` run,
+  product size) plus hashing the audit files above.
+- Turns where it changed, and every turn while the check cannot run or the
+  audit data is invalid: the fingerprint plus one `ct-check.py --json` run,
   normally under a second for a small registry. The checker is cut off after
   30 s (`CT_HOOK_TIMEOUT` environment variable, in seconds); the settings
   `timeout` (60) is the outer limit.

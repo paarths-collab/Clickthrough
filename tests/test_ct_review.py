@@ -84,7 +84,12 @@ class ReviewTest(unittest.TestCase):
 
     def findings(self, packet, findings, **extra):
         path = self.root / 'findings.json'
-        path.write_text(json.dumps({'harness': 'test-harness', 'model': 'test-model', 'findings': findings, **extra}))
+        try:
+            sha = json.loads((packet / 'manifest.json').read_text())['packet_sha256']
+        except (OSError, ValueError, KeyError):
+            sha = None
+        data = {'harness': 'test-harness', 'model': 'test-model', 'packet_sha256': sha, 'findings': findings, **extra}
+        path.write_text(json.dumps({k: v for k, v in data.items() if v is not None}))
         return run(self.root, 'record', '--packet', str(packet), '--findings', str(path), check=False)
 
     def test_plan_packet_has_no_results_or_builder_notes(self):
@@ -210,6 +215,119 @@ class ReviewTest(unittest.TestCase):
         (self.runs / 'link').symlink_to(self.root)
         result = run(self.root, 'packet', '--kind', 'plan', '--out', str(self.runs / 'link/out'), check=False)
         self.assertNotEqual(result.returncode, 0)
+
+
+    def set_evidence(self, paths):
+        registry = yaml.safe_load((self.root / '.clickthrough/flows.yaml').read_text())
+        registry['flows'][0]['last_run']['evidence'] = paths
+        (self.root / '.clickthrough/flows.yaml').write_text(yaml.safe_dump(registry))
+
+    def snapshot(self, skip):
+        return {p: p.read_bytes() for p in self.root.rglob('*')
+                if p.is_file() and not p.resolve().is_relative_to(skip.resolve())}
+
+    def test_traversal_in_evidence_paths_never_writes_outside_the_packet(self):
+        readme = self.root / 'README.md'
+        absolute = str(self.root.resolve()).lstrip('/')
+        self.set_evidence(['../' * 40 + absolute + '/README.md',            # resolves to the product's own README
+                           't/../../' + self.root.name + '/README.md',       # the same file by a sideways path
+                           '.clickthrough/runs/r1/evidence/F1/../F1/log.txt'])
+        before = self.snapshot(self.runs / 'r1/review')
+        packet = self.packet('evidence')
+        self.assertEqual(readme.read_text(), 'A task list for small teams.\n')
+        self.assertEqual(self.snapshot(self.runs / 'r1/review'), before)  # nothing outside the packet changed
+        self.assertTrue((packet / 'artifacts/README.md').is_file())
+        self.assertTrue((packet / 'artifacts/.clickthrough/runs/r1/evidence/F1/log.txt').is_file())
+        manifest = json.loads((packet / 'manifest.json').read_text())
+        listed = {f['path'] for f in manifest['files']} | {'REVIEW.md', 'manifest.json'}
+        on_disk = {p.relative_to(packet).as_posix() for p in packet.rglob('*') if p.is_file()}
+        self.assertEqual(on_disk, listed)
+        for entry in manifest['artifacts']:
+            if entry.get('copied'):
+                self.assertIn(entry['packet_path'], listed)
+        self.assertEqual(self.findings(packet, []).returncode, 0)
+
+    def test_packet_redacts_more_than_core_patterns(self):
+        pem = ('-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEAplantedkeybody0123456789\n'
+               'QUJDREVGR0hJSktMTU5PUFFSU1RVVldY\n-----END RSA PRIVATE KEY-----')
+        planted = {
+            'AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMIplantedEXAMPLEKEY': 'wJalrXUtnFEMIplantedEXAMPLEKEY',
+            'DATABASE_URL=postgres://admin:hunter2plant@db:5432/app': 'hunter2plant',
+            pem: 'plantedkeybody0123456789',
+            'Cookie: sid=plantedsessionid42; theme=dark': 'plantedsessionid42',
+            'Authorization: Basic cGxhbnRlZDpiYXNpY2F1dGg=': 'cGxhbnRlZDpiYXNpY2F1dGg',
+        }
+        evidence = self.runs / 'r1/evidence/F1'
+        (evidence / 'env.log').write_text('\n'.join(planted) + '\nstill readable line\n')
+        (evidence / 'events.jsonl').write_text('\n'.join(json.dumps({'line': k}) for k in planted) + '\n')
+        self.set_evidence(['.clickthrough/runs/r1/evidence/F1/env.log', '.clickthrough/runs/r1/evidence/F1/events.jsonl'])
+        packet = self.packet('evidence')
+        text = packet_text(packet)
+        for secret in planted.values():
+            self.assertNotIn(secret, text)
+        self.assertNotIn('QUJDREVGR0hJSktMTU5PUFFSU1RVVldY', text)
+        self.assertIn('still readable line', text)
+        self.assertIn('postgres://admin:<redacted>@db', text)
+
+    def test_findings_need_the_packet_hash_and_a_packet_without_extra_files(self):
+        packet = self.packet('plan')
+        out = self.findings(packet, [], packet_sha256='')
+        self.assertNotEqual(out.returncode, 0)
+        self.assertIn('packet_sha256', out.stderr)
+        (packet / 'sources/extra.md').write_text('added after the packet was built\n')
+        out = self.findings(packet, [])
+        self.assertNotEqual(out.returncode, 0)
+        self.assertIn('not in its manifest', out.stderr)
+        (packet / 'sources/extra.md').unlink()
+        self.assertEqual(self.findings(packet, []).returncode, 0)
+        manifest = json.loads((packet / 'manifest.json').read_text())
+        manifest['files'] = [{'no_path': 1}]
+        (packet / 'manifest.json').write_text(json.dumps(manifest))
+        out = self.findings(packet, [])
+        self.assertNotEqual(out.returncode, 0)
+        self.assertNotIn('Traceback', out.stderr)
+
+    def test_hand_edits_to_state_or_history_are_reported_and_never_crash_status(self):
+        packet = self.packet('plan')
+        self.assertEqual(self.findings(packet, [
+            {'id': 'R1', 'target': 'G1', 'kind': 'missing_failure_case', 'statement': 'No empty-title flow', 'severity': 'high'},
+            {'id': 'R2', 'target': 'G1', 'kind': 'missing_role', 'statement': 'No admin', 'severity': 'low'}]).returncode, 0)
+        status = json.loads(run(self.root, 'status', '--json').stdout)
+        self.assertIn('keyless', status['integrity'])
+        self.assertIn('keyless', run(self.root, 'status').stdout)
+        rid = status['reviews'][0]['review_id']
+        self.assertFalse(status['reviews'][0]['tampered'])
+        path = self.runs / 'r1/reviews' / (rid + '.json')
+        clean = path.read_text()
+        # open -> resolved by hand, with a plausible history entry
+        record = json.loads(clean)
+        record['findings'][0]['state'] = 'resolved'
+        record['findings'][0]['history'].append({'state': 'resolved', 'at': 'now', 'change': 'trust me'})
+        path.write_text(json.dumps(record))
+        review = json.loads(run(self.root, 'status', '--json').stdout)['reviews'][0]
+        self.assertTrue(review['tampered'])
+        self.assertIn('WARNING: tampered', run(self.root, 'status').stdout)
+        out = run(self.root, 'resolve', '--finding', f'{rid}:R2', '--change', 'x', check=False)
+        self.assertNotEqual(out.returncode, 0)  # resolving would re-seal the edit
+        self.assertIn('tampered', out.stderr)
+        # a hand-written history entry without `change`
+        record = json.loads(clean)
+        record['findings'][0]['state'] = 'resolved'
+        record['findings'][0]['history'].append({'state': 'resolved', 'at': 'now'})
+        path.write_text(json.dumps(record))
+        for args in (('status',), ('status', '--json')):
+            out = run(self.root, *args, check=False)
+            self.assertEqual(out.returncode, 0, out.stderr)
+            self.assertIn('tampered', out.stdout)
+        # not even JSON
+        path.write_text('{"findings": [')
+        out = run(self.root, 'status', check=False)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn('invalid or tampered', out.stdout)
+        # the untouched record still resolves cleanly
+        path.write_text(clean)
+        run(self.root, 'resolve', '--finding', f'{rid}:R1', '--change', 'added flow F2')
+        self.assertFalse(json.loads(run(self.root, 'status', '--json').stdout)['reviews'][0]['tampered'])
 
 
 if __name__ == '__main__':

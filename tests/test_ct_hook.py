@@ -159,5 +159,97 @@ class HookTest(unittest.TestCase):
         self.assertTrue(hook['args'][0].endswith('.clickthrough/bin/ct-hook.py'))
 
 
+FAKE_CHECKER = '''import json, os
+from pathlib import Path
+here = Path(__file__).resolve().parent
+with open(here / 'calls.log', 'a') as log:
+    log.write('call\\n')
+report = here / 'report.json'
+if not report.is_file():
+    raise SystemExit(5)
+print(report.read_text())
+raise SystemExit(1)
+'''
+
+
+class HookStateTest(unittest.TestCase):
+    """The hook's cache, with a scripted checker so no READY fixture is needed."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = self.root = Path(tmp.name)
+        self.bin = root / '.clickthrough/bin'
+        self.bin.mkdir(parents=True)
+        (root / 'clickthrough-tests').mkdir()
+        (root / 'clickthrough-tests/F1.py').write_text('print("test v1")\n')
+        (root / 'app.py').write_text('print(1)\n')
+        self.registry({'status': 'pass'})
+        shutil.copy2(ROOT / 'scripts/ct-hook.py', self.bin / 'ct-hook.py')
+        shutil.copy2(ROOT / 'scripts/ct_core.py', self.bin / 'ct_core.py')
+        (self.bin / 'ct-check.py').write_text(FAKE_CHECKER)
+
+    def registry(self, flow):
+        flow = {'id': 'F1', 'test_file': 'clickthrough-tests/F1.py', **flow}
+        (self.root / '.clickthrough/flows.yaml').write_text(yaml.safe_dump({'version': 2, 'flows': [flow]}))
+
+    def report(self, errors=(), flows=()):
+        (self.bin / 'report.json').write_text(json.dumps({'version': 1, 'verdict': 'NOT READY',
+                                                          'errors': list(errors), 'flows': list(flows)}))
+
+    def calls(self):
+        log = self.bin / 'calls.log'
+        return len(log.read_text().splitlines()) if log.is_file() else 0
+
+    def hook(self, **event):
+        payload = {'session_id': 's1', 'cwd': str(self.root), 'hook_event_name': 'Stop', 'stop_hook_active': False, **event}
+        env = {k: v for k, v in os.environ.items() if k != 'CLAUDE_PROJECT_DIR'}
+        out = subprocess.run([sys.executable, str(self.bin / 'ct-hook.py')], cwd=self.root, text=True,
+                             capture_output=True, env=env, input=json.dumps(payload))
+        self.assertEqual(out.returncode, 0, out.stderr)
+        return json.loads(out.stdout)
+
+    def test_editing_a_flow_test_file_is_checked_and_reported_stale(self):
+        self.report()
+        self.assertEqual(self.hook(), {})
+        self.assertEqual(self.calls(), 1)
+        # clickthrough-tests/ is outside the product fingerprint, but the checker reads it.
+        (self.root / 'clickthrough-tests/F1.py').write_text('print("test v2")\n')
+        self.report(errors=['F1: test changed since execution'])
+        result = self.hook()
+        self.assertEqual(self.calls(), 2)
+        self.assertEqual(result.get('decision'), 'block', result)
+        self.assertIn('F1', result['reason'])
+        self.assertIn('stale', result['reason'])
+
+    def test_flow_that_fails_on_rerun_blocks_once(self):
+        self.report()
+        self.assertEqual(self.hook(), {})
+        (self.root / 'app.py').write_text('print(2)\n')
+        self.report(errors=['F1: stale result; product content changed'])
+        self.assertEqual(self.hook()['decision'], 'block')
+        # The agent re-runs F1 inside the continuation; it fails and the registry records it.
+        self.registry({'status': 'fail'})
+        self.report(flows=[{'id': 'F1', 'status': 'fail'}])
+        self.assertEqual(self.hook(stop_hook_active=True), {})  # loop guard
+        result = self.hook()  # next turn: a new state, so it is checked
+        self.assertEqual(result.get('decision'), 'block', result)
+        self.assertIn('failing: F1', result['reason'])
+        self.assertEqual(self.hook(), {})  # same state: never twice
+
+    def test_unverified_outcome_is_not_cached(self):
+        self.report()
+        self.assertEqual(self.hook(), {})
+        (self.root / 'app.py').write_text('print(2)\n')
+        (self.bin / 'report.json').unlink()  # the checker now crashes
+        for expected_calls in (2, 3):
+            result = self.hook()
+            self.assertNotIn('decision', result)
+            self.assertIn('unverified', result['systemMessage'])
+            self.assertEqual(self.calls(), expected_calls)
+        self.report(flows=[{'id': 'F1', 'status': 'fail'}])  # checker works again: the failure surfaces
+        self.assertEqual(self.hook().get('decision'), 'block')
+
+
 if __name__ == '__main__':
     unittest.main()
