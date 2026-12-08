@@ -1,5 +1,6 @@
 """Tests for scripts/ct-affected.py: change-aware flow selection."""
 import importlib.util
+import ast
 import json
 import os
 from pathlib import Path
@@ -763,8 +764,12 @@ class AffectedTest(Fixture):
         self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_python_too_deep_to_parse_is_opaque_not_a_crash(self):
-        found, problem = load_script().python_loads("x = " + "+".join(["a"] * 5000) + "\n")
-        self.assertIsNotNone(problem)
+        deep = "x = " + "+".join(["a"] * 5000) + "\n"
+        found, problem = load_script().python_loads(deep)
+        try:   # newer Pythons parse this depth; where the parser gives up, the file must be reported
+            ast.parse(deep)
+        except (RecursionError, MemoryError, SyntaxError):
+            self.assertIsNotNone(problem)
         self.write("src/reports/gen.py", "TOTAL = " + " + ".join(["1"] * 5000) + "\n")
         self.commit_base()
         self.write("src/projects/page.js", "// edited\n", "a")
