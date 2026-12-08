@@ -149,6 +149,16 @@ class ScheduleTests(RunAllTestCase):
         self.assertEqual(receipt['command'][-1], 'clickthrough-tests/F1.py')
         self.assertEqual(receipt['environment']['description'], 'fixture machine')
 
+    def test_suite_command_reaches_ct_py_run(self):
+        root = self.project()
+        (root / 'suite.py').write_text("import runpy\nrunpy.run_path('clickthrough-tests/F1.py', run_name='__main__')\n")
+        for extra, expected in ((('--suite-command',), True), ((), None)):
+            done = self.run_all(root, *extra, command=['--', sys.executable, 'suite.py', '{flow_id}'])
+            self.assertEqual(done.returncode, 0, done.stderr)
+            schedule = json.loads(done.stdout)
+            receipt = json.loads((root / schedule['flows'][0]['result']).read_text())
+            self.assertIs(receipt.get('suite_command'), expected)
+
     def test_registry_text_is_never_run_by_a_shell(self):
         marker = 'pwned-by-run-all'
 

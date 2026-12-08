@@ -35,6 +35,9 @@ Arguments are the same as `ct.py run`, plus:
   the reset or its data check fails or times out, the run stops with an error.
   If `flows.yaml` cannot be parsed, no attempt runs and the report is an `error`
   with the parse message. Without this flag, attempts run back to back.
+- `--suite-command` and `--deployed-revision REV`: passed to each attempt's
+  `ct.py run`, with the meaning they have there ([runner.md](runner.md),
+  [parallel.md](parallel.md)).
 - `--reset-timeout SECONDS`: how long the reset command, and then the data check,
   may each run (default 300).
   When it is exceeded the command and its process group are killed and the run

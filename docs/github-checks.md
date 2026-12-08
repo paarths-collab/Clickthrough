@@ -33,6 +33,10 @@ Give the command that runs one test file after `--`. `{test_file}` and
 `{flow_id}` are replaced for each flow; a command with neither gets the test
 file appended. `--runner "npx playwright test"` takes the same command as one
 string. Nothing from `flows.yaml` is run by a shell.
+`--suite-command` is passed to every `ct.py run`: give it when the command runs
+each flow's test without naming its `test_file` (only `{flow_id}`), so the
+passes count and the READY verdict says they rest on a suite command (see
+[runner.md](runner.md)).
 
 What it does, in order: `ct-env.py up`; `ct-env.py seed` when `run.seed` is
 declared; `ct-new-run.py --mode recheck`; for each flow with a `test_file` and

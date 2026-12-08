@@ -209,6 +209,7 @@ def run_flow(children, root, args, run_id, flow, command):
     fid = flow['id']
     argv = tool('ct.py') + ['--project', str(root), 'run', '--flow', fid, '--run-id', run_id,
                             '--target', args.target, '--environment', args.environment, '--update',
+                            *(['--suite-command'] if args.suite_command else []),
                             '--timeout', str(args.timeout), '--', *flow_command(command, fid, flow['test_file'])]
     code, out = children.run(argv, root, capture=True)
     try:
@@ -239,6 +240,9 @@ def main(argv=None):
     parser.add_argument('--allow-missing-env', action='store_true',
                         help='run the flows even when named credentials are unset (the tests stub those services)')
     parser.add_argument('--runner', help='the test command as one string, instead of giving it after --')
+    parser.add_argument('--suite-command', action='store_true',
+                        help='the command runs each flow\'s test without naming its test_file (one suite command for all flows); '
+                             'passed to every ct.py run, which records it on the receipt and in the READY verdict')
     args = parser.parse_args(argv)
     if args.runner is not None and command:
         parser.error('give the test command after -- or with --runner, not both')

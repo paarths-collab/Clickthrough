@@ -56,6 +56,17 @@ python3 .clickthrough/bin/ct-parallel.py --run-id RUN_ID --target local \
 - `--update` is passed to every `ct.py run`. Each run writes only its own flow's
   `status`, `last_run` and `finding`, under the registry lock, so results of
   flows finishing at the same moment all survive.
+- `--suite-command` is passed to every `ct.py run`. Give it when one command
+  runs each flow's test without naming its `test_file` (for example
+  `-- npm test -- --grep '{flow_id}'`). Without it such a pass is recorded but
+  never counts toward READY, because nothing shows the flow's own test ran;
+  with it the receipt records `suite_command: true` and the gate counts the
+  pass while stating in the READY verdict that it rests on a suite command
+  (see [runner.md](runner.md)). A command that does name each test file does
+  not need it.
+- `--deployed-revision REV` is passed to every `ct.py run`: what a staging or
+  production `--target` runs, as you state it. The receipt records it and the
+  gate repeats it as stated, not verified. A local run refuses it.
 - `--run-id` must be an existing run (`new-run.sh` / `ct-new-run.py`), or give
   `--new-run` to create one (`ct-new-run.py --mode recheck`); exactly one of the
   two. All flows record under it; each gets its own attempt folder and receipt.

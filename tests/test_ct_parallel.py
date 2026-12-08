@@ -662,6 +662,36 @@ class ParallelSafetyTest(unittest.TestCase):
             self.assertNotIn('clickthrough-tests/F.py', receipt['command'])
 
 
+class PassThroughTest(unittest.TestCase):
+    """--suite-command and --deployed-revision reach every ct.py run."""
+
+    def test_suite_command_and_deployed_revision_reach_every_ct_py_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / 'suite.py').write_text(
+                "import runpy\nrunpy.run_path('clickthrough-tests/F.py', run_name='__main__')\n")
+            run_id = make_project(tmp, [('F1', {}), ('F2', {})])
+            path = Path(tmp) / '.clickthrough/flows.yaml'
+            data = yaml.safe_load(path.read_text())
+            data['targets'].append({'name': 'staging', 'data': 'writable-test', 'confirmed_by': 'fixture'})
+            path.write_text(yaml.safe_dump(data, sort_keys=False))
+
+            def batch(target, *extra):
+                out = call(tmp, sys.executable, PARALLEL, '--project', tmp, '--run-id', run_id, '--target', target,
+                           '--environment', 'fixture', '--all', *extra, '--', sys.executable, 'suite.py', '{flow_id}')
+                self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+                return [json.loads((Path(tmp) / f['result']).read_text()) for f in json.loads(out.stdout)['flows']]
+            for receipt in batch('staging', '--suite-command', '--deployed-revision', 'abc123'):
+                self.assertIs(receipt.get('suite_command'), True)
+                self.assertEqual(receipt['environment'].get('deployed_revision'), 'abc123')
+            for receipt in batch('local'):
+                self.assertNotIn('suite_command', receipt)
+            # A local run is this checkout: ct.py run refuses a deployed revision for it, so the batch fails.
+            refused = call(tmp, sys.executable, PARALLEL, '--project', tmp, '--run-id', run_id, '--target', 'local',
+                           '--environment', 'fixture', '--all', '--deployed-revision', 'abc123',
+                           '--', sys.executable, 'suite.py', '{flow_id}')
+            self.assertNotEqual(refused.returncode, 0, refused.stdout)
+
+
 class DeclaredTargetTest(unittest.TestCase):
     def test_flow_declared_for_another_target_is_not_run_not_an_error(self):
         with tempfile.TemporaryDirectory() as tmp:
