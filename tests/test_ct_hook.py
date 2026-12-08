@@ -1,0 +1,163 @@
+"""Exercise the Stop hook against a temporary project: it must report, not trap."""
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+import yaml
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / 'scripts'))
+from ct_core import CATEGORIES, identity
+
+
+class HookTest(unittest.TestCase):
+    def call(self, root, *args, env=None):
+        return subprocess.run(list(args), cwd=root, text=True, capture_output=True, env=env)
+
+    def install(self, root):
+        return self.call(root, 'bash', str(ROOT / 'install.sh'), 'both', str(root))
+
+    def ready_project(self, root):
+        """Install, register one flow, run it and reach READY (same pattern as test_ct_lifecycle)."""
+        tmp = str(root)
+        self.assertEqual(self.install(root).returncode, 0)
+        ct = root / '.clickthrough'
+        tests = root / 'clickthrough-tests'
+        (tests / 'F1.py').write_text("import json, os\nfrom pathlib import Path\nvalue=Path('value.txt').read_text()\nPath(os.environ['CT_ASSERTIONS_FILE']).write_text(json.dumps([{'expected':'saved value is correct','observed':value,'passed':value=='correct','case_ids':['S1-C1','G1-C1']}]))\n")
+        (root / 'value.txt').write_text('correct')
+        registry = {'version': 2, 'product': {'purpose': 'Read a saved value', 'intent_sources': ['value.txt']},
+            'run': {'boot': 'none', 'base_url': 'local-files'}, 'personas': [{'id': 'P1'}],
+            'targets': [{'name': 'local', 'data': 'writable-test', 'confirmed_by': 'fixture'}],
+            'surfaces': [{'id': 'S1', 'type': 'cli', 'source': 'both', 'location': 'read-value', 'cases': '.clickthrough/cases/S1.yaml'}],
+            'goals': [{'id': 'G1', 'cases': '.clickthrough/cases/G1.yaml'}],
+            'flows': [{'id': 'F1', 'goal': 'G1', 'persona': 'P1', 'priority': 'P0', 'variant': 'normal', 'status': 'untested', 'start': 'shell', 'surfaces': ['S1'], 'steps': [{'do': 'read saved value', 'see': 'correct'}], 'test_file': 'clickthrough-tests/F1.py'}]}
+        (ct / 'cases').mkdir()
+        for eid in ('S1', 'G1'):
+            (ct / 'cases' / (eid + '.yaml')).write_text(yaml.safe_dump({'id': eid, 'cases': [{'id': eid + '-C1', 'flow': 'F1', 'expectation': 'saved value is correct'}]}))
+        (ct / 'coverage.yaml').write_text(yaml.safe_dump({'checks': [{'id': c, 'category': c, 'status': 'not_applicable', 'reason': 'fixture only tests a local read'} for c in CATEGORIES]}))
+        source = identity(root)
+        registry['inventory_review'] = {**source, 'reviewer': 'fixture reviewer', 'notes': 'one CLI command, all inputs reviewed'}
+        (ct / 'inventory.json').write_text(json.dumps({**source, 'items': [{'kind': 'cli', 'what': 'read-value', 'where': 'clickthrough-tests/F1.py:1'}]}))
+        (ct / 'flows.yaml').write_text(yaml.safe_dump(registry))
+        out = self.call(root, 'bash', str(ct / 'bin/new-run.sh'), '--project', tmp, '--mode', 'continue')
+        self.assertEqual(out.returncode, 0, out.stderr)
+        run_id = Path(out.stdout.strip()).name
+        out = self.call(root, sys.executable, str(ct / 'bin/ct.py'), 'run', '--flow', 'F1', '--run-id', run_id, '--target', 'local', '--environment', 'local fixture v1', '--update', '--', sys.executable, 'clickthrough-tests/F1.py')
+        self.assertEqual(out.returncode, 0, out.stderr)
+        out = self.call(root, sys.executable, str(ct / 'bin/ct-check.py'), '--json', '--require-ready')
+        self.assertEqual(json.loads(out.stdout)['verdict'], 'READY', out.stdout)
+        # The installer does not ship the hook yet; place it next to the other scripts.
+        shutil.copy2(ROOT / 'scripts/ct-hook.py', ct / 'bin/ct-hook.py')
+        return ct
+
+    def hook(self, root, event=None, **env):
+        payload = {'session_id': 's1', 'cwd': str(root), 'hook_event_name': 'Stop', 'stop_hook_active': False}
+        payload.update(event or {})
+        full = {k: v for k, v in os.environ.items() if k != 'CLAUDE_PROJECT_DIR'}
+        full.update(env)
+        out = subprocess.run([sys.executable, str(root / '.clickthrough/bin/ct-hook.py')], cwd=root, text=True,
+                             capture_output=True, env=full, input=json.dumps(payload))
+        self.assertEqual(out.returncode, 0, out.stderr)
+        return json.loads(out.stdout)
+
+    def test_no_registry_allows_and_writes_nothing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'app.py').write_text('print(1)\n')
+            (root / '.clickthrough/bin').mkdir(parents=True)
+            shutil.copy2(ROOT / 'scripts/ct-hook.py', root / '.clickthrough/bin/ct-hook.py')
+            shutil.copy2(ROOT / 'scripts/ct_core.py', root / '.clickthrough/bin/ct_core.py')
+            self.assertEqual(self.hook(root), {})
+            self.assertFalse((root / '.clickthrough/runs').exists())
+
+    def test_unchanged_product_is_allowed_without_running_the_checker(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ct = self.ready_project(root)
+            self.assertEqual(self.hook(root), {})  # first call records READY as the baseline
+            # Break the checker: were it run, the answer would say "unverified".
+            (ct / 'bin/ct-check.py').write_text('raise SystemExit(5)\n')
+            self.assertEqual(self.hook(root), {})
+
+    def test_changed_product_with_stale_evidence_blocks_once_naming_the_flow(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ct = self.ready_project(root)
+            self.assertEqual(self.hook(root), {})
+            registry = (ct / 'flows.yaml').read_text()
+            (root / 'value.txt').write_text('broken')
+            result = self.hook(root)
+            self.assertEqual(result['decision'], 'block')
+            self.assertIn('F1', result['reason'])
+            self.assertIn('stale', result['reason'])
+            self.assertIn('python3 .clickthrough/bin/ct.py recheck', result['reason'])
+            self.assertEqual(self.hook(root), {})  # same fingerprint: never block twice
+            self.assertEqual((ct / 'flows.yaml').read_text(), registry)  # the hook only reads
+            (root / 'value.txt').write_text('broken again')
+            self.assertEqual(self.hook(root)['decision'], 'block')  # a new change is checked again
+
+    def test_stop_hook_active_allows_even_when_stale(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.ready_project(root)
+            self.assertEqual(self.hook(root), {})
+            (root / 'value.txt').write_text('broken')
+            self.assertEqual(self.hook(root, {'stop_hook_active': True}), {})
+            self.assertEqual(self.hook(root)['decision'], 'block')  # the flag did not consume the block
+
+    def test_checker_timeout_allows_and_says_unverified(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ct = self.ready_project(root)
+            (ct / 'bin/ct-check.py').write_text('import time\ntime.sleep(60)\n')
+            (root / 'value.txt').write_text('changed')
+            result = self.hook(root, CT_HOOK_TIMEOUT='1')
+            self.assertNotIn('decision', result)
+            self.assertIn('unverified', result['systemMessage'])
+            self.assertIn('timed out', result['systemMessage'])
+
+    def test_checker_crash_or_garbage_allows_and_says_unverified(self):
+        for body in ('raise SystemExit(5)\n', 'print("not json")\n'):
+            with self.subTest(body=body), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                ct = self.ready_project(root)
+                (ct / 'bin/ct-check.py').write_text(body)
+                (root / 'value.txt').write_text('changed')
+                result = self.hook(root)
+                self.assertNotIn('decision', result)
+                self.assertIn('unverified', result['systemMessage'])
+
+    def test_failing_flow_blocks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ct = self.ready_project(root)
+            self.assertEqual(self.hook(root), {})
+            (ct / 'bin/ct-check.py').write_text("import json\nprint(json.dumps({'version': 1, 'verdict': 'NOT READY', 'errors': [], 'flows': [{'id': 'F9', 'status': 'fail'}]}))\n")
+            (root / 'value.txt').write_text('changed')
+            result = self.hook(root)
+            self.assertEqual(result['decision'], 'block')
+            self.assertIn('failing: F9', result['reason'])
+
+    def test_invalid_stdin_and_nested_cwd_are_handled(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.ready_project(root)
+            (root / 'sub').mkdir()
+            self.assertEqual(self.hook(root, {'cwd': str(root / 'sub')}), {})
+            out = subprocess.run([sys.executable, str(root / '.clickthrough/bin/ct-hook.py')], cwd=root, text=True,
+                                 capture_output=True, input='not json', env={k: v for k, v in os.environ.items() if k != 'CLAUDE_PROJECT_DIR'})
+            self.assertEqual((out.returncode, json.loads(out.stdout)), (0, {}))
+
+    def test_example_configuration_is_valid_stop_hook_json(self):
+        config = json.loads((ROOT / 'hooks/claude-code-stop-hook.example.json').read_text())
+        hook = config['hooks']['Stop'][0]['hooks'][0]
+        self.assertEqual(hook['type'], 'command')
+        self.assertTrue(hook['args'][0].endswith('.clickthrough/bin/ct-hook.py'))
+
+
+if __name__ == '__main__':
+    unittest.main()
