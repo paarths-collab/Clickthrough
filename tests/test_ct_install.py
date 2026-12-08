@@ -444,5 +444,96 @@ class RecoveryMessageTest(unittest.TestCase):
             self.assertFalse((root / '.ct-install.lock').exists())
 
 
+class HonestPluginInstallTest(unittest.TestCase):
+    PLUGIN_ID = '"clickthrough@clickthrough": true'
+
+    def test_plugin_mode_says_who_gets_it_and_that_cloud_sessions_do_not(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = install(Path(tmp), 'plugin')
+            self.assertEqual(out.returncode, 0, out.stderr)
+            self.assertIn('claude plugin install clickthrough@clickthrough --scope project', out.stdout)
+            self.assertIn('trust the folder', out.stdout)
+            self.assertIn('cloud', out.stdout)
+            self.assertIn('claude mode', out.stdout)
+            for claim in ('for everyone', 'also cloud sessions', 'including cloud'):
+                self.assertNotIn(claim, out.stdout)
+
+    def test_header_comment_does_not_claim_the_plugin_loads_for_everyone(self):
+        header = (ROOT / 'install.sh').read_text().split('set -euo pipefail')[0]
+        self.assertNotIn('Claude Code load the clickthrough plugin', header)
+        self.assertIn('cloud', header)
+        self.assertIn('--scope project', header)
+
+    def test_setup_skill_describes_plugin_mode_honestly(self):
+        rows = [line for line in (ROOT / 'skills/ct-setup/SKILL.md').read_text().splitlines()
+                if line.startswith('| `plugin` |')]
+        self.assertEqual(len(rows), 1)
+        self.assertIn('--scope project', rows[0])
+        self.assertIn('cloud sessions do not', rows[0])
+        self.assertNotIn('also cloud sessions', rows[0])
+
+    def test_plugin_mode_warns_about_copied_skills_but_succeeds(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.assertEqual(install(root, 'claude').returncode, 0)
+            out = install(root, 'plugin')
+            self.assertEqual(out.returncode, 0, out.stderr)
+            self.assertIn('.claude/skills/', out.stderr)
+            self.assertIn('ct-run', out.stderr)
+            self.assertIn('load next to the plugin', out.stderr)
+
+    def test_plugin_mode_without_copied_skills_does_not_warn(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = install(Path(tmp), 'plugin')
+            self.assertNotIn('.claude/skills/', out.stderr)
+
+    def test_claude_and_both_modes_warn_when_the_plugin_is_enabled(self):
+        for mode in ('claude', 'both'):
+            for settings in ('settings.json', 'settings.local.json'):
+                with self.subTest(mode=mode, settings=settings), tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    (root / '.claude').mkdir()
+                    (root / '.claude' / settings).write_text('{"enabledPlugins": {%s}}\n' % self.PLUGIN_ID)
+                    out = install(root, mode)
+                    self.assertEqual(out.returncode, 0, out.stderr)
+                    self.assertIn('plugin is also enabled', out.stderr)
+                    self.assertIn(settings, out.stderr)
+
+    def test_plugin_then_claude_warns_and_claude_alone_does_not(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.assertEqual(install(root, 'plugin').returncode, 0)
+            out = install(root, 'claude')
+            self.assertEqual(out.returncode, 0, out.stderr)
+            self.assertIn('plugin is also enabled', out.stderr)
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertNotIn('plugin is also enabled', install(Path(tmp), 'claude').stderr)
+
+    def test_a_disabled_plugin_entry_does_not_warn(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / '.claude').mkdir()
+            (root / '.claude/settings.json').write_text('{"enabledPlugins": {"clickthrough@clickthrough": false}}\n')
+            self.assertNotIn('plugin is also enabled', install(root, 'claude').stderr)
+
+    def test_next_steps_start_with_the_doctor_command(self):
+        for mode in ('claude', 'plugin'):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
+                out = install(Path(tmp), mode)
+                next_steps = out.stdout.split('Next:')[1]
+                self.assertTrue(next_steps.lstrip().startswith('1.'))
+                self.assertIn('python3 .clickthrough/bin/ct.py doctor', next_steps.split('2.')[0])
+
+    def test_the_documented_doctor_command_exists_in_the_runner(self):
+        out = run(ROOT, sys.executable, str(ROOT / 'scripts/ct.py'), '--help')
+        self.assertIn('doctor', out.stdout)
+
+    def test_guard_script_is_made_executable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.assertEqual(install(root, 'claude').returncode, 0)
+            self.assertTrue(os.access(root / '.clickthrough/bin/ct-guard.py', os.X_OK))
+
+
 if __name__ == '__main__':
     unittest.main()
