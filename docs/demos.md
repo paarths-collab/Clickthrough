@@ -85,7 +85,7 @@ is therefore still pending.
 | | quickstart | bad-day | multi-user |
 |---|---|---|---|
 | Local, real browser | passed once | passed 4 of 4 runs | passed 4 of 4 runs |
-| Docker | not run | not run | not run |
+| Docker (local image `clickthrough-browser:1.58.0`, macOS arm64) | passed 1 of 1 runs | passed 3 of 3 runs, the last two with F008 | passed 1 of 1 runs |
 | In GitHub Actions | quickstart job existed before; not re-run here | not run | not run |
 | Wall time (local, both variants) | about 38 s | 40-86 s | 45-79 s |
 
