@@ -1,6 +1,7 @@
 """Repeat-audit benchmark: scorecard summaries and benchmark workspaces, offline."""
 import contextlib
 import csv
+import hashlib
 import importlib.util
 import io
 import json
@@ -345,6 +346,81 @@ class WorkspaceTest(unittest.TestCase):
         self.assertEqual((ws / 'PRIOR-AUDIT.md').read_text(), self.report.read_text())
         status = subprocess.run(['git', 'status', '--porcelain'], cwd=ws, capture_output=True, text=True).stdout
         self.assertEqual(status, '')
+
+    def git(self, ws, *args):
+        return subprocess.run(['git', *args], cwd=ws, capture_output=True, text=True, check=True).stdout
+
+    def main_exit(self, argv):
+        with mock.patch.object(sys, 'argv', ['make-workspace.py', *argv]), contextlib.redirect_stderr(io.StringIO()), \
+                contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as raised:
+            self.builder.main()
+        return raised.exception.code
+
+    def test_install_is_refused_for_baseline_and_with_carried_state(self):
+        self.assertEqual(self.main_exit(['--condition', 'baseline', '--install', '--out', str(self.dir / 'b')]), 2)
+        self.assertFalse((self.dir / 'b').exists())
+        self.assertEqual(self.main_exit(['--condition', 'skills', '--install', '--carry-from', str(self.dir),
+                                         '--change-set', self.builder.available()[0], '--prior-report', str(self.report),
+                                         '--out', str(self.dir / 's')]), 2)
+        with self.assertRaises(self.builder.BuildError):
+            self.build('b2', [], install_pack=True, condition='baseline')
+
+    def test_install_adds_one_commit_after_the_same_product_commit(self):
+        plain = self.build('baseline', [], condition='baseline')
+        skills = self.build('skills', [], install_pack=True, condition='skills')
+        self.assertEqual(plain['product_commit'], skills['product_commit'])
+        ws = Path(skills['workspace'])
+        after = self.git(ws, 'rev-list', f"{skills['product_commit']}..HEAD").split()
+        self.assertEqual(len(after), 1)
+        self.assertEqual(self.git(ws, 'log', '-1', '--format=%s %an <%ae>'), 'Install Clickthrough Test Fixture <fixture@example.com>\n')
+        self.assertIn('.claude/skills/ct-run/SKILL.md', self.git(ws, 'show', '--name-only', '--format=', 'HEAD').split())
+        self.assertEqual(self.git(ws, 'status', '--porcelain', '--ignored'), '')  # no installer leftovers
+        base = Path(plain['workspace'])
+        self.assertEqual(self.git(base, 'rev-list', f"{plain['product_commit']}..HEAD"), '')
+        self.assertFalse((base / '.claude').exists())
+        # A repeat audit: the install commit comes before the prior report, and the product is the same.
+        name = self.builder.available()[0]
+        repeat = self.build('repeat', [name], prior_report=self.report, install_pack=True, condition='skills')
+        self.assertEqual(repeat['product_commit'], self.build('repeat-b', [name], prior_report=self.report,
+                                                               condition='baseline')['product_commit'])
+        subjects = self.git(Path(repeat['workspace']), 'log', '--format=%s', f"{repeat['product_commit']}..HEAD").splitlines()
+        self.assertEqual(subjects, ['Add notes from the previous audit', 'Install Clickthrough'])
+
+    def test_manifest_is_beside_the_workspace_with_every_key(self):
+        name = self.builder.available()[0]
+        info = self.build('ws', [name], prior_report=self.report, condition='baseline')
+        ws = Path(info['workspace'])
+        manifest = Path(info['manifest'])
+        self.assertEqual(manifest, self.dir / 'ws.json')
+        self.assertNotIn(ws, manifest.parents)
+        data = json.loads(manifest.read_text())
+        for key in ('product_commit', 'pack_revision', 'pack_dirty', 'condition', 'change_sets', 'audit_index',
+                    'prior_report', 'carried', 'prompt', 'created_at'):
+            self.assertIn(key, data)
+        self.assertEqual(data['product_commit'], info['product_commit'])
+        self.assertEqual((data['condition'], data['change_sets'], data['audit_index']), ('baseline', [name], 2))
+        self.assertEqual(data['prior_report'], hashlib.sha256(self.report.read_bytes()).hexdigest())
+        self.assertIsNone(data['pack_revision'])  # the baseline has no pack
+        self.assertNotIn(' auto', data['prompt'])
+        self.assertNotIn(info['product_commit'], '\n'.join(p.read_text(errors='replace') for p in ws.rglob('*.json')
+                                                           if '.git' not in p.parts))
+        with self.assertRaises(self.builder.BuildError):  # never overwritten
+            self.build('ws', [name], prior_report=self.report, condition='baseline')
+        # Installed: the pack revision is this checkout's HEAD; carried: whatever the first audit's manifest says.
+        first = self.build('first', [], install_pack=True, condition='skills')
+        installed = json.loads(Path(first['manifest']).read_text())
+        head = subprocess.run(['git', 'rev-parse', 'HEAD'], cwd=ROOT, capture_output=True, text=True)
+        if head.returncode == 0:
+            self.assertEqual(installed['pack_revision'], head.stdout.strip())
+            self.assertIsInstance(installed['pack_dirty'], bool)
+        self.assertEqual(installed['pack_source'], 'installed')
+        carried = json.loads(Path(self.build('second', [name], prior_report=self.report, carry_from=first['workspace'],
+                                             condition='skills')['manifest']).read_text())
+        self.assertEqual((carried['pack_source'], carried['pack_revision']), ('carried', installed['pack_revision']))
+        Path(first['manifest']).unlink()
+        unknown = json.loads(Path(self.build('third', [name], prior_report=self.report, carry_from=first['workspace'],
+                                             condition='skills')['manifest']).read_text())
+        self.assertIsNone(unknown['pack_revision'])  # unknown stays unknown
 
 
 if __name__ == '__main__':

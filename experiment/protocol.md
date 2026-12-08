@@ -184,10 +184,21 @@ flows, tests and history, not from knowing the bug list.
 ### Steps
 
 1. **First audit, once per chain.** Build with
-   `make-workspace.py --condition skills --out <dir>`, install the pack,
-   commit, and run the treatment prompt as above. Save `report.md`. Score it
-   as `audit_index` 1. Keep the workspace: it is the carried state. Record
-   its run id; later rows name it in `prior_run`.
+   `make-workspace.py --condition skills --install --out <dir>`: it installs
+   this checkout's pack and commits it as one commit after the product
+   commit (`--install` is refused for the baseline), and run the treatment
+   prompt as above. Save `report.md`. Score it as `audit_index` 1. Keep the
+   workspace: it is the carried state. Record its run id; later rows name it
+   in `prior_run`.
+
+   Every build also writes `<dir>.json` beside the workspace, never inside
+   it: product commit, pack revision (and whether that checkout had
+   uncommitted changes), condition, change sets, audit index, the prior
+   report's sha256, what was carried, the prompt and the time. Record
+   `pack_revision` from it, not from memory. A repeat-audit skills workspace
+   carries the first audit's pack rather than installing a new one, so its
+   manifest names the revision from the first audit's manifest, or null when
+   that is unknown; `--install` with `--carry-from` is refused.
 2. **Repeat audits.** For every held-out change set, two or more runs per
    condition, each in a new workspace:
 
