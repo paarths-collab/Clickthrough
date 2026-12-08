@@ -23,8 +23,8 @@ it but never run by a shell. Nothing from flows.yaml is parsed as a command.
 
 Credentials: before anything starts, the environment variable names the run
 needs are collected from `run.env`, the target's `accounts` and `inbox`, and
-each persona's `env` list. If any is unset (for example in a pull request from a
-fork, which gets no secrets), nothing is booted and no flow is run: a test that
+each persona's `env` list. If any is unset or empty (GitHub Actions gives a
+pull request from a fork an empty string for `${{ secrets.NAME }}`), nothing is booted and no flow is run: a test that
 fails for want of a key would be recorded as the product failing. The missing
 NAMES are reported, never values, the exit code is 2, and under GitHub Actions
 one warning annotation says so. The gate then has no receipts and answers
@@ -227,14 +227,15 @@ def main(argv=None):
                 'flows': [], 'not_run': skipped, 'missing_env': [],
                 'stack': {'started_here': False, 'stopped': None},
                 'error': None, 'interrupted': False, 'exit_code': None, 'note': NOTE}
-    missing = [n for n in needed_env(registry, args.target) if n not in os.environ] if chosen else []
+    # Empty counts as missing: `${{ secrets.NAME }}` is '' in a fork's pull request, not unset.
+    missing = [n for n in needed_env(registry, args.target) if not os.environ.get(n)] if chosen else []
     schedule['missing_env'] = missing
     if missing and not args.allow_missing_env:
         names = ', '.join(missing)   # names only; each matched VAR, so nothing here can forge an annotation
         schedule['error'] = 'credentials not available: ' + names
         schedule['not_run'] += [{'id': f['id'], 'reason': 'credentials not available: ' + names} for f in chosen]
         schedule['exit_code'] = 2
-        say('not run: %s %s not set in this environment. Nothing was booted and no flow was run, so this is not '
+        say('not run: %s %s not set (or empty) in this environment. Nothing was booted and no flow was run, so this is not '
             'a product failure. Set the names, or pass --allow-missing-env if the tests stub those services.'
             % (names, 'is' if len(missing) == 1 else 'are'))
         if os.environ.get('GITHUB_ACTIONS') == 'true':
