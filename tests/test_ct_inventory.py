@@ -1023,5 +1023,37 @@ class TestReviewFindings(unittest.TestCase):
         self.assertNotIn("stays current", inventory.__doc__)
 
 
+
+class TestUnusualFiles(unittest.TestCase):
+    """Only regular files are opened, and a parser that gives up is a diagnostic, not a crash."""
+
+    def test_a_symlink_to_a_fifo_is_not_opened(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            os.makedirs(os.path.join(tmp, "src"))
+            with open(os.path.join(tmp, "src", "app.py"), "w") as handle:
+                handle.write("from flask import Flask\napp = Flask(__name__)\n@app.get('/home')\ndef home():\n    pass\n")
+            os.mkfifo(os.path.join(tmp, "src", "pipe"))
+            for name in ("routes.js", "openapi.yaml", "schema.graphql", "vercel.json", "package.json"):
+                os.symlink("pipe", os.path.join(tmp, "src", name))
+            os.mkfifo(os.path.join(tmp, "package.json"))
+            out = subprocess.run([sys.executable, SCRIPT, tmp, "--json"], capture_output=True, text=True, timeout=60)
+            self.assertEqual(out.returncode, 0, out.stderr)
+            data = json.loads(out.stdout)
+            self.assertIn("GET /home", [i["what"] for i in data["items"]])
+            skipped = {d["path"] for d in data["diagnostics"] if "not a regular file" in d["reason"]}
+            self.assertTrue({os.path.join("src", n) for n in ("routes.js", "openapi.yaml", "schema.graphql",
+                                                               "vercel.json")} <= skipped, data["diagnostics"])
+
+    def test_a_python_file_the_parser_runs_out_of_memory_on_is_a_diagnostic(self):
+        from unittest import mock
+        diagnostics = []
+        with mock.patch.object(inventory.ast, "parse", side_effect=MemoryError):
+            inventory.add_python_routes({"app.py": (False, "x = 1\n")}, [], set(), diagnostics)
+        self.assertEqual([d["path"] for d in diagnostics], ["app.py"])
+        diagnostics = []
+        with mock.patch.object(inventory.ast, "parse", side_effect=RecursionError):
+            inventory.add_python_routes({"app.py": (False, "x = 1\n")}, [], set(), diagnostics)
+        self.assertEqual([d["path"] for d in diagnostics], ["app.py"])
+
 if __name__ == "__main__":
     unittest.main()

@@ -192,6 +192,7 @@ import json
 import os
 import posixpath
 import re
+import stat
 import sys
 
 SKIP_DIRS = {".git", "node_modules", "vendor", "dist", "build", "out", "target", ".next",
@@ -653,7 +654,10 @@ def nearest_package(root, rel, cache):
         if (root, folder) not in cache:
             deps = None
             try:
-                with open(os.path.join(root, folder, "package.json"), encoding="utf-8") as handle:
+                manifest = os.path.join(root, folder, "package.json")
+                if not regular_file(manifest):
+                    raise OSError("not a regular file")
+                with open(manifest, encoding="utf-8") as handle:
                     data = json.load(handle)
                 deps = set()
                 for section in ("dependencies", "devDependencies", "peerDependencies"):
@@ -714,7 +718,7 @@ def file_routes(root, rel, text, diagnostics, cache):
             return []
         m = re.match(r"app/routes/([^/]+?)(?:/(?:route|index))?\.(?:tsx|jsx|ts|js|mdx)$", inside)
         explicit = os.path.join(root, folder, "app", "routes.ts")
-        if not m or os.path.isfile(explicit) and "flatRoutes" not in open(explicit, encoding="utf-8", errors="replace").read():
+        if not m or regular_file(explicit) and "flatRoutes" not in open(explicit, encoding="utf-8", errors="replace").read():
             return []  # not a route module, or an explicit routes.ts replaces the file convention
         last = m.group(1).split(".")[-1]
         if last.startswith("_") and last != "_index":
@@ -1871,7 +1875,7 @@ def add_python_routes(pyfiles, found, seen, diagnostics):
     for rel, (_, text) in sorted(pyfiles.items()):
         try:
             facts[rel] = python_facts(rel, ast.parse(text), files)
-        except (SyntaxError, ValueError, RecursionError):
+        except (SyntaxError, ValueError, RecursionError, MemoryError):  # too deep or too large for the parser
             diagnostics.append({"path": rel, "reason": "Python AST or dynamic methods need runtime reconciliation"})
 
     def note(rel, line, reason):
@@ -2011,6 +2015,15 @@ def needs_adapter(path, rel, ext):
         return bool(OPENAPI_YAML.search(head)) or any(OPENAPI_YAML.match(line) for line in handle)
 
 
+def regular_file(path):
+    """Whether path (after symlinks) is a regular file. Only those are opened: a FIFO, a device or a socket
+    named like source code would block the scan or never end."""
+    try:
+        return stat.S_ISREG(os.stat(path).st_mode)
+    except (OSError, ValueError):
+        return False
+
+
 def read_lines(path, rel, diagnostics):
     """The file's lines, or None (with a diagnostic) when it is too large or unreadable."""
     try:
@@ -2035,6 +2048,12 @@ def scan(root, diagnostics=None):
             path = os.path.join(dirpath, name)
             rel = os.path.relpath(path, root)
             ext = os.path.splitext(name)[1].lower()
+            if not regular_file(path):
+                if ext in CODE_EXT or ext in SDL_EXT or ext in (".yaml", ".yml", ".json", ".proto") \
+                        or name in ("vercel.json", "crontab"):
+                    diagnostics.append({"path": rel, "reason": "not a regular file (a FIFO, device, socket or broken "
+                                        "link), so it was not read"})
+                continue
             if ext not in CODE_EXT and name not in ("vercel.json", "crontab"):
                 if ext in SDL_EXT:
                     lines = read_lines(path, rel, diagnostics)
