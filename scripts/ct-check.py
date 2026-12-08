@@ -1440,7 +1440,7 @@ def main():
                 if status in ("pass", "fail"):
                     if not refs or not c.get("expected"):
                         err(f"{cid}: executed coverage needs flows and expected outcome")
-                    elif status == "pass" and any(by_id[f]["status"] != "pass" for f in refs):
+                    elif status == "pass" and any(by_id[f].get("status") != "pass" for f in refs):
                         err(f"{cid}: coverage pass refers to an unpassed flow")
                     elif status == "pass":
                         for fid in refs:
@@ -1450,7 +1450,7 @@ def main():
                                 clock_only[cid] = fid
                             elif not seen:
                                 err(f"{cid}: {fid} has no passing observation for this coverage check")
-                    elif status == "fail" and not any(by_id[f]["status"] == "fail" for f in refs):
+                    elif status == "fail" and not any(by_id[f].get("status") == "fail" for f in refs):
                         err(f"{cid}: coverage failure has no failed flow")
                 if status != "not_applicable" and status != "pass":
                     matrix_open.append(cid)
@@ -1475,7 +1475,7 @@ def main():
                     f = next(f for f in flows if f["id"] == case["flow"])
                     if entity["id"] not in f.get("surfaces", []) and entity["id"] != f.get("goal"):
                         raise ValueError("case flow does not cover this component/workflow")
-                    if f["status"] != "pass":
+                    if f.get("status") != "pass":
                         matrix_open.append(case["id"])
                     else:
                         seen = observation((read_receipt(root, f) or {}).get("assertions"), "case_ids", case["id"])
