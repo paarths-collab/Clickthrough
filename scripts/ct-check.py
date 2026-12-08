@@ -415,10 +415,14 @@ def main():
                     err(f"{key}: {field} must be a string")
             if "steps" in value and not isinstance(value["steps"], list):
                 err(f"{key}: steps must be a list")
+            if key == "flows" and value.get("target") is not None and value["target"] not in (*RUN_TARGETS, "code"):
+                err(f"{key}: target must be one of code, {', '.join(RUN_TARGETS)}")
             if value.get("last_run") is not None:
                 last = value["last_run"]
                 if not isinstance(last, dict) or not isinstance(last.get("evidence", []), list) or any(not isinstance(x, str) for x in last.get("evidence", [])):
                     err(f"{key}: last_run must be an object with an evidence list")
+                elif last.get("target") is not None and last["target"] not in RUN_TARGETS:
+                    err(f"{key}: last_run.target must be one of {', '.join(RUN_TARGETS)}")
     if errors:
         builtins.print(json.dumps({"verdict": "CANNOT TELL", "errors": errors}) if args.json else "\n".join("ERROR " + e for e in errors))
         sys.exit(1)
@@ -612,10 +616,11 @@ def main():
                 warn(f"{fid}: not checked, not failed: {'; '.join(not_checked[fid][:3])}. Nothing about the product "
                      "was observed; rerun it once the step can run")
             environment = receipt.get("environment") if receipt else None
-            if isinstance(environment, dict) and isinstance(environment.get("target"), str) and environment["target"]:
+            if isinstance(environment, dict) and environment.get("target"):
                 # The receipt is bound to the fingerprint of this checkout, but only a local run is known to
-                # have exercised it: a deployed target answers with whatever build is deployed there.
-                ran_on = targets[fid] = environment["target"]
+                # have exercised it: a deployed target answers with whatever build is deployed there. Anything
+                # but the string "local" counts as deployed (evidence_errors rejects values that are no target).
+                ran_on = targets[fid] = environment["target"] if isinstance(environment["target"], str) else str(environment["target"])
                 if environment.get("deployed_revision"):
                     stated_revisions[fid] = str(environment["deployed_revision"])
                 if f.get("target") in RUN_TARGETS and f["target"] != ran_on:

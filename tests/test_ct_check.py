@@ -1094,6 +1094,26 @@ class DeployedTargetTest(unittest.TestCase):
         self.assertTrue(any("deployed revision 'abc123' as stated by whoever ran it; not verified" in w
                             for w in data["warnings"]), data["warnings"])
 
+    def test_a_receipt_target_that_is_not_a_target_name_is_an_error_and_never_local(self):
+        reg = copy.deepcopy(BASE)
+        reg["flows"][0]["last_run"]["target"] = "staging"
+        for value in (["staging"], {"name": "staging"}, "Local"):
+            with self.subTest(value=value):
+                code, out = self.run_check(reg, mutate=self.ran_on(value), extra_args=("--json", "--require-ready"))
+                data = json.loads(out)
+                self.assertEqual(code, 1, data)
+                self.assertIn("F1: result environment.target must be one of local, staging, production", data["errors"])
+                self.assertNotEqual(data["verdict"], "READY")
+
+    def test_a_flow_or_last_run_target_that_is_not_a_target_name_is_an_error(self):
+        for where, value in (("flow", ["local"]), ("flow", "everywhere"), ("last_run", ["local"])):
+            with self.subTest(where=where, value=value):
+                reg = copy.deepcopy(BASE)
+                (reg["flows"][0] if where == "flow" else reg["flows"][0]["last_run"])["target"] = value
+                code, out = self.run_check(reg, extra_args=("--require-ready",))
+                self.assertEqual(code, 1, out)
+                self.assertIn("target must be one of", out)
+
     def test_agent_reported_and_deployed_qualifiers_are_both_stated(self):
         def mutate(root):
             def change(r):

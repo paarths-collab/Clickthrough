@@ -234,7 +234,9 @@ One policy applies to reports and CI:
   target whose build was not checked against this checkout: ...)`. With
   `--accept-deployed-target` it counts and READY carries that sentence. A
   receipt whose target differs from the flow's declared `target`, or from
-  `last_run.target`, is invalid data. `--json` reports `evidence_targets`,
+  `last_run.target`, is invalid data, and so is a target value that is not
+  one of `local`, `staging` and `production` (`code` too, for a flow's
+  `target`); only `local` counts as this checkout. `--json` reports `evidence_targets`,
   and `deployed_revisions_stated_by_caller` for receipts that carry
   `environment.deployed_revision`: the gate repeats that value and never
   verifies it.

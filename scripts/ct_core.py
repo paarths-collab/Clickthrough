@@ -30,6 +30,8 @@ _MP4_BOXES = (b'ftyp', b'moov', b'mdat', b'wide', b'free', b'skip', b'pnot')
 # Every receipt says where its observations came from. Receipts without the
 # label were written by `ct.py run` and are read as executed.
 EXECUTED, AGENT_REPORTED = 'executed', 'agent_reported'
+# The targets ct.py run and record accept; a receipt names one of them.
+RUN_TARGETS = ('local', 'staging', 'production')
 SECRET_KEY = re.compile(r'password|passwd|secret|token|authorization|cookie|api[-_]?key', re.I)
 SECRET_TEXT = re.compile(r'(?i)(Bearer\s+)[\w.\-/+=]+|\b(?:sk-[\w-]{16,}|gh[pousr]_[\w]{20,}|AKIA[A-Z0-9]{16})\b|-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----')
 
@@ -652,6 +654,8 @@ def evidence_errors(root, flow, current, registry=None, support=None):
             errors.append(f'{fid}: result does not belong to recorded run')
         if not isinstance(receipt.get('environment'), dict) or not receipt['environment'].get('target'):
             errors.append(f'{fid}: result needs environment.target')
+        elif receipt['environment']['target'] not in RUN_TARGETS:
+            errors.append(f"{fid}: result environment.target must be one of {', '.join(RUN_TARGETS)}")
         elif registry is not None and (receipt['environment'].get('stubs') or []) != ((registry.get('run') or {}).get('stubs') or []):
             # The stubs decide what the product talked to, so a result recorded under other stubs is stale.
             errors.append(f'{fid}: stubs changed since execution')
