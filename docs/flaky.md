@@ -114,3 +114,49 @@ Without `--record` the registry is never written. For `stable_pass` and
 `stable_fail` the report includes `registry_patch`, the fields `ct.py run
 --update` would have written for the last attempt. Do not rerun with
 `--update` to record it: that is one more attempt, and could differ.
+
+## What the readiness gate does
+
+Rerunning a flow until it passes does not hide a failure from the gate.
+`ct-check.py` treats a flow as flaky when its registry entry is an executed
+pass and an executed failure of the same flow is on record with the same
+product fingerprint and the same test hash. It reads both the live receipts
+and the `ct-history.py` ledger, so a failing run removed by `ct-prune.py` still
+counts. Receipts from `ct-repeat.py` and from single `ct.py run` calls count
+alike: a `stable_pass` recorded after an earlier failure on the same product
+and test is still flaky.
+
+- A P0 flow that is flaky, and any flaky flow while no current plan approval
+  settles priorities, turns a READY verdict into
+  `CANNOT TELL (flaky on this product and test: F001 failed in <receipt>,
+  passed in <receipt>; see docs/flaky.md)`. Otherwise it is a warning.
+- `ct-check.py --json` lists every flaky flow under `flaky`.
+- More passes never clear it. It clears when the product or the test file
+  changes, so the failing receipt no longer matches, or when a person records
+  an excuse.
+- A failing receipt whose unpassed assertions are all `outcome: not_checked`
+  observed nothing and is not counted. A failing receipt with no known test hash is
+  counted as the same test.
+
+### Excusing a failure caused by the environment
+
+When a failure was caused by something outside the product and the test (the
+CI runner lost its network, for example), a person can record an excuse under
+`flaky` in `.clickthrough/approvals.yaml`:
+
+```yaml
+flaky:
+  F001:
+    excused_by: Dana Lee
+    excused_on: 2026-12-08
+    reason: the CI runner lost its network during that run
+    receipts:
+      - .clickthrough/runs/RUN_ID/evidence/ATTEMPT/result.json
+```
+
+The excuse must name a person (`excused_by`), a reason, and every failing
+receipt of that flow on this product and test under `receipts`. A failure
+recorded later is not in the list, so the finding comes back. `excused_on` is
+optional. An excused flow no longer blocks: the gate warns, and READY names
+the person and the reason. The gate cannot prove a person wrote the excuse, so
+protect `approvals.yaml` with `ct-guard.py` and code review.
