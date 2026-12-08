@@ -201,15 +201,20 @@ def review_runs(root, flows=None):
     return runs, problems
 
 
-def read_reviews(root, run_ids, product_sha256, registry_sha256):
+def read_reviews(root, run_ids, product_sha256, registry_sha256, walked=None):
     """Fresh-session review records (ct-review.py) for these runs, as the gate sees them.
 
     Returns (block, problems). problems are records that are unreadable, malformed or
     edited since ct-review sealed them; their findings are not used. An evidence review
-    is current when its packet was built from this product fingerprint and this flows.yaml."""
+    is current when its packet was built from this product fingerprint and this flows.yaml,
+    and, if it records no findings, it lists in `examined` every capture of the agent-reported
+    passes in `walked` ({flow id: capture sha256s}). An agent-reported pass is seen by a current
+    review whose packet held a copy of each of its captures; the others are unseen."""
+    walked = walked or {}
     block = {"status": "none", "current_evidence_reviews": [], "records": [], "open_blocking": [],
-             "open_other": [], "accepted": [], "invalid": [], "runs": run_ids, "limit": REVIEW_LIMIT}
-    problems = []
+             "open_other": [], "accepted": [], "invalid": [], "runs": run_ids, "limit": REVIEW_LIMIT,
+             "agent_reported_seen": [], "agent_reported_unseen": []}
+    problems, seen = [], set()
     for run_id in run_ids:
         folder = os.path.join(root, ".clickthrough", "runs", run_id, "reviews")
         try:
@@ -232,11 +237,29 @@ def read_reviews(root, run_ids, product_sha256, registry_sha256):
             registry_current = packet.get("registry_sha256") == registry_sha256
             current = record.get("kind") == "evidence" and product_current and registry_current
             rid = record["review_id"]
+            not_current = None
+            if current:
+                shown, examined = {}, {}
+                for key, into in (("agent_reported_passes", shown), ("examined", examined)):
+                    for entry in record.get(key) if isinstance(record.get(key), list) else []:
+                        if isinstance(entry, dict) and (key == "examined" or entry.get("copied") is True) \
+                                and isinstance(entry.get("captures"), list):
+                            into.setdefault(entry.get("flow"), set()).update(
+                                c for c in entry["captures"] if isinstance(c, str))
+                missed = sorted(fid for fid, hashes in walked.items() if not hashes <= examined.get(fid, set()))
+                if not record["findings"] and missed:
+                    # "No findings" says nothing unless the reviewer says what it looked at.
+                    current = False
+                    not_current = ("records no findings and does not list in `examined` the captures it opened of "
+                                   "the agent-reported passes " + ", ".join(missed[:10]))
+                else:
+                    seen.update(fid for fid, hashes in walked.items() if hashes and hashes <= shown.get(fid, set()))
             block["records"].append({
                 "review_id": rid, "run_id": run_id, "kind": record.get("kind"),
                 "reviewer": {k: reviewer.get(k) for k in ("harness", "model", "fresh_session")},
                 "self_reported": True, "product_current": product_current, "registry_current": registry_current,
                 "current_evidence_review": current,
+                **({"not_current": not_current} if not_current else {}),
                 "findings": dict(Counter(f["state"] for f in record["findings"]))})
             if current:
                 block["current_evidence_reviews"].append(rid)
@@ -252,6 +275,10 @@ def read_reviews(root, run_ids, product_sha256, registry_sha256):
                                               "at": last.get("at")})
     if block["current_evidence_reviews"]:
         block["status"] = "current"
+        block["agent_reported_seen"] = sorted(seen)
+        block["agent_reported_unseen"] = sorted(set(walked) - seen)
+    elif any(r.get("not_current") for r in block["records"]):
+        block["status"] = "unexamined"
     elif any(r["kind"] == "evidence" for r in block["records"]):
         block["status"] = "stale"
     return block, problems
@@ -1180,13 +1207,17 @@ def main():
     reviews = None
     if stage >= 3:
         run_ids, run_problems = review_runs(root, flows)
-        reviews, problems = read_reviews(root, run_ids, current["product_sha256"], digest(args.file))
+        walked = {fid: {h for h, fl in walk_captures.items() if fid in fl} for fl in walk_captures.values() for fid in fl}
+        reviews, problems = read_reviews(root, run_ids, current["product_sha256"], digest(args.file), walked)
         reviews["required"] = args.require_review
         reviews["records_visible"] = len(reviews["records"]) + len(reviews["invalid"])
         errors.extend(run_problems + problems)
         if reviews["status"] != "current":
             reviews["notice"] = (NO_CURRENT_REVIEW + ": " + (
                 "the evidence reviews on record were made for an older product or flows.yaml" if reviews["status"] == "stale"
+                else "the evidence review on record " + "; ".join(r["not_current"] for r in reviews["records"]
+                                                                   if r.get("not_current"))
+                if reviews["status"] == "unexamined"
                 else "no evidence review was recorded") + " (ct-review.py packet --kind evidence)")
             if not reviews["records_visible"]:
                 reviews["notice"] += ". " + REVIEWS_NOT_HERE
@@ -1194,6 +1225,10 @@ def main():
         else:
             reviews["notice"] = ("current evidence review on record: " + ", ".join(reviews["current_evidence_reviews"])
                                  + " (reviewer self-reported; see limit)")
+            if reviews["agent_reported_unseen"]:
+                warn("the current evidence review did not see the captures of the agent-reported passes "
+                     + ", ".join(reviews["agent_reported_unseen"][:10]) + ": its packet held no copy of them; "
+                     "build a new evidence packet and review it")
         for f in reviews["accepted"]:
             warn(f"review finding {f['finding']} ({f['severity']}) accepted by {f['accepted_by']}: {f['reason']}")
 
@@ -1327,7 +1362,14 @@ def main():
             elif args.require_review and reviews["status"] != "current":
                 verdict = (f"CANNOT TELL ({NO_CURRENT_REVIEW}; --require-review needs an evidence review of this product "
                            "and flows.yaml" + ("" if reviews["records_visible"] else "; no review record is present in this "
-                                               "checkout, so run the gate where the review records are stored") + ")")
+                                               "checkout, so run the gate where the review records are stored")
+                           + "".join("; " + r["review_id"] + " " + r["not_current"] for r in reviews["records"]
+                                     if r.get("not_current"))[:600] + ")")
+            elif args.require_review and reviews["agent_reported_unseen"]:
+                listing = reviews["agent_reported_unseen"]
+                verdict = ("CANNOT TELL (agent-reported passes whose captures no current evidence review saw: "
+                           + ", ".join(listing[:10]) + (" ..." if len(listing) > 10 else "")
+                           + "; build a new evidence packet and review it)")
             else:
                 verdict = "READY"
         else:
@@ -1345,6 +1387,9 @@ def main():
             if args.accept_agent_reported:
                 qualifiers.append(f"{len(reported)} of {passes} passes agent-reported, not executed by a test; "
                                   "accepted with --accept-agent-reported")
+                if reviews["agent_reported_unseen"]:
+                    qualifiers.append("the current evidence review did not see the captures of "
+                                      + ", ".join(reviews["agent_reported_unseen"][:10]))
             else:
                 ready = False
                 verdict = (f"CANNOT TELL ({len(reported)} of {passes} passes are agent-reported, not executed by a test: "
@@ -1385,6 +1430,12 @@ def main():
             qualifiers.append(f"{len(suite_commands)} of {passes} passes ran a suite command that does not name the flow's "
                               "test file (ct.py run --suite-command), so the gate did not check that the test ran: "
                               + ", ".join(suite_commands[:10]) + (" ..." if len(suite_commands) > 10 else ""))
+        if ready and args.require_review:
+            # Who reviewed is part of what READY rests on; the gate cannot check it.
+            who = [r["reviewer"] for r in reviews["records"] if r["current_evidence_review"]]
+            qualifiers.append("reviewed by " + ", ".join(dict.fromkeys(
+                f"{w.get('harness') or 'unknown harness'} / {w.get('model') or 'unknown model'}" for w in who))
+                + " (self-reported)")
         if ready and qualifiers:
             verdict = "READY (" + "; ".join(qualifiers) + ")"
         print(f"Verdict from the registry: {verdict}")

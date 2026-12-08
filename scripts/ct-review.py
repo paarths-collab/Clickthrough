@@ -23,7 +23,7 @@ import subprocess
 import sys
 import uuid
 import yaml
-from ct_core import (SECRET_KEY, atomic_json, digest, identity, load_review, local_file, redact,
+from ct_core import (AGENT_REPORTED, CAPTURE_TYPES, SECRET_KEY, atomic_json, digest, identity, load_review, local_file, redact,
                      review_record_hash, review_shape_problem)
 
 HERE = Path(__file__).resolve().parent
@@ -160,6 +160,7 @@ class Packet:
     def __init__(self, root, out, include_binaries):
         self.root, self.out, self.include_binaries = root, out, include_binaries
         self.files, self.listed, self.written = [], [], {}
+        self.agent_reported = []  # agent-reported passes and the captures copied for them (evidence packets)
 
     def write_json(self, name, data):
         atomic_json(self.out / name, data)
@@ -169,13 +170,14 @@ class Packet:
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         path.write_text(text, encoding='utf-8')
 
-    def copy(self, relative, into):
-        """Text is copied redacted; binaries are listed by path and hash unless asked for."""
+    def copy(self, relative, into, binary=False):
+        """Text is copied redacted; binaries are listed by path and hash unless asked for (or `binary`).
+        Returns the manifest entry."""
         try:
             source = local_file(self.root, relative, nonempty=False)
         except ValueError as exc:
             self.listed.append({'path': relative, 'sha256': None, 'copied': False, 'note': str(exc)})
-            return
+            return self.listed[-1]
         # The copy's place comes from where the source really is, never from the
         # raw registry text: `a/../../x` must not steer a write out of the packet.
         name = source.relative_to(self.root.resolve()).as_posix()
@@ -187,11 +189,11 @@ class Packet:
         if not path.is_relative_to((self.out / into).resolve()):
             entry.update(copied=False, note='refused: copy would land outside the packet folder')
             self.listed.append(entry)
-            return
+            return entry
         if target in self.written:  # the same file named twice, e.g. `a/../a/log.txt`
             entry.update(self.written[target])
             self.listed.append(entry)
-            return
+            return entry
         suffix = source.suffix.lower()
         text = None
         if suffix in TEXT_TYPES:
@@ -202,7 +204,7 @@ class Packet:
         if text is not None:
             self.write_text(target, scrub_text(text, suffix))
             entry.update(copied=True, redacted=True, packet_path=target)
-        elif self.include_binaries:
+        elif self.include_binaries or binary:
             path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
             path.write_bytes(source.read_bytes())
             entry.update(copied=True, redacted=False, packet_path=target)
@@ -211,6 +213,7 @@ class Packet:
         if entry['copied']:
             self.written[target] = {k: entry[k] for k in ('copied', 'redacted', 'packet_path')}
         self.listed.append(entry)
+        return entry
 
     def seal(self):
         for path in sorted(p for p in self.out.rglob('*') if p.is_file()):
@@ -300,8 +303,19 @@ def evidence_contents(root, registry, packet):
         item['receipt'] = receipt
         paths = [a.get('path') for a in lists(receipt, 'artifacts') if isinstance(a, dict)]
         paths += lists(last, 'evidence')
+        # For an agent-reported pass the captures are the only evidence the agent did not write itself,
+        # so they are always copied: a reviewer who cannot see them cannot check the pass.
+        walked = flow.get('status') == 'pass' and isinstance(receipt, dict) \
+            and receipt.get('evidence_source') == AGENT_REPORTED
+        captures = []
         for path in dict.fromkeys(p for p in paths if isinstance(p, str)):
-            packet.copy(path, 'artifacts')
+            capture = walked and Path(path).suffix.lower() in CAPTURE_TYPES
+            entry = packet.copy(path, 'artifacts', binary=capture)
+            if capture:
+                captures.append({k: entry.get(k) for k in ('path', 'sha256', 'packet_path')})
+        if walked:
+            packet.agent_reported.append({'flow': flow.get('id'), 'captures': captures,
+                                          'copied': bool(captures) and all(c['packet_path'] for c in captures)})
         flows.append(item)
     packet.write_json('flows.json', scrub(flows))
     bugs = []
@@ -347,12 +361,24 @@ def instructions(kind, manifest):
         lines += ['Binary artifacts that were not copied are listed in `manifest.json` under',
                   '`artifacts` with their hash. A pass that rests only on an artifact you cannot',
                   'see is not confirmed by this packet: say so.', '']
+    walked = manifest.get('agent_reported_passes') or []
     lines += ['## Questions', '']
     lines += [f'{n}. {text}' for n, (_, text) in enumerate(QUESTIONS[kind], 1)]
+    if walked:
+        lines += [f'{len(QUESTIONS[kind]) + 1}. Agent-reported passes ({", ".join(str(w["flow"]) for w in walked)}): '
+                  'an agent walked these flows with its own tools; the captures in `artifacts/` are the only part '
+                  'it did not write. Open each capture listed for them in `manifest.json` `agent_reported_passes`: '
+                  'does each capture show what the assertion naming it says was observed? Report a capture that does '
+                  'not, or is missing, as `unsupported_pass`.',
+                  '', 'List in `examined` each of those flows with the sha256 of every capture you opened. '
+                  'A review with no findings that does not list them all does not count as a current review.']
     lines += ['', '## Findings file', '',
               'Write one JSON (or YAML) file:', '', '```json',
               json.dumps({'harness': 'your harness', 'model': 'your model id', 'fresh_session': True,
                           'packet_sha256': manifest['packet_sha256'],
+                          **({'examined': [{'flow': walked[0]['flow'],
+                                            'captures': ['sha256 of each capture of this flow you opened']}]}
+                             if walked else {}),
                           'findings': [{'id': 'R1', 'target': 'one id from manifest.json ids',
                                         'kind': KINDS[kind][0], 'statement': 'what is wrong and why, in one or two sentences',
                                         'severity': 'high'}]}, indent=2), '```', '',
@@ -386,6 +412,7 @@ def cmd_packet(args, root):
     manifest = {'version': 1, 'kind': args.kind, 'run_id': run_id, 'created_at': now(),
                 'product': identity(root), 'registry_sha256': digest(root / '.clickthrough/flows.yaml'),
                 'files': files, 'artifacts': packet.listed,
+                **({'agent_reported_passes': packet.agent_reported} if args.kind == 'evidence' else {}),
                 'ids': known_ids(registry, cards, coverage, bugs), 'kinds': list(KINDS[args.kind]),
                 'questions': [{'id': q, 'text': t} for q, t in QUESTIONS[args.kind]], 'limit': LIMIT}
     manifest['packet_sha256'] = packet_hash(files)
@@ -450,6 +477,11 @@ def validate(manifest, data):
             errors.append(f'{fid}: statement is required')
         if finding.get('severity') not in SEVERITIES:
             errors.append(f"{fid}: severity must be one of {', '.join(SEVERITIES)}")
+    examined = data.get('examined', [])
+    if not isinstance(examined, list) or not all(
+            isinstance(e, dict) and isinstance(e.get('flow'), str) and isinstance(e.get('captures'), list)
+            and all(isinstance(c, str) for c in e['captures']) for e in examined):
+        errors.append('examined must be a list of {"flow": FLOW_ID, "captures": [SHA256, ...]}')
     if errors:
         raise ValueError('\n'.join(errors))
 
@@ -464,6 +496,8 @@ record_hash, shape_problem = review_record_hash, review_shape_problem
 
 def store(root, directory, manifest, data, adapter=None):
     validate(manifest, data)
+    examined = [{'flow': e['flow'], 'captures': list(e['captures'])} for e in data.get('examined', [])]
+    in_packet = {f.get('sha256') for f in manifest['files']}
     data = scrub(data)  # findings are stored in the private run, but never with a pasted secret
     review_id = f"{manifest['kind']}-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex[:8]}"
     at = now()
@@ -476,6 +510,15 @@ def store(root, directory, manifest, data, adapter=None):
               'reviewer': {'harness': data.get('harness', 'unknown'), 'model': data.get('model', 'unknown'),
                            'fresh_session': data.get('fresh_session'), 'self_reported': True},
               'adapter': adapter, 'independence': LIMIT,
+              # What the packet showed of agent-reported passes, and what the reviewer says it opened:
+              # the gate compares both with the receipts it judges (ct-check.py read_reviews).
+              # A capture counts as shown only if a file with its hash is in the sealed packet.
+              'agent_reported_passes': [{'flow': w.get('flow'), 'captures': hashes,
+                                         'copied': bool(hashes) and all(h in in_packet for h in hashes)}
+                                        for w in manifest.get('agent_reported_passes') or [] if isinstance(w, dict)
+                                        for hashes in [[c.get('sha256') for c in w.get('captures') or []
+                                                        if isinstance(c, dict)]]],
+              'examined': examined,
               'findings': findings}
     record['record_sha256'] = record_hash(record)
     path = runs_dir(root) / manifest['run_id'] / 'reviews' / (review_id + '.json')
