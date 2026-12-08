@@ -1,9 +1,13 @@
 """Drive scripts/ct-mcp.py as a subprocess over stdin/stdout."""
 import json
+import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 import yaml
 
@@ -13,7 +17,7 @@ sys.path.insert(0, str(SCRIPTS))
 from ct_core import CATEGORIES, identity
 
 META = {'io.modelcontextprotocol/protocolVersion': '2026-07-28', 'io.modelcontextprotocol/clientCapabilities': {}}
-TOOL_NAMES = ['ct_check', 'ct_doctor', 'ct_flow', 'ct_resume', 'ct_status']
+TOOL_NAMES = ['ct_affected', 'ct_check', 'ct_doctor', 'ct_flow', 'ct_history', 'ct_resume', 'ct_reviews', 'ct_status']
 
 
 def build_project(root, value='correct'):
@@ -58,11 +62,42 @@ def build_project(root, value='correct'):
     assert out.returncode == 0, out.stderr + out.stdout
 
 
+def add_review_finding(root, severity='high'):
+    """Record an evidence review of the fixture's current run with one open finding."""
+    run_id = (root / '.clickthrough/runs/CURRENT').read_text().strip()
+    packet = root / '.clickthrough/runs' / run_id / 'review/evidence'
+    out = subprocess.run([sys.executable, str(SCRIPTS / 'ct-review.py'), '--project', str(root), 'packet', '--kind', 'evidence',
+                          '--out', str(packet)], text=True, capture_output=True)
+    assert out.returncode == 0, out.stdout + out.stderr
+    sha = json.loads((packet / 'manifest.json').read_text())['packet_sha256']
+    findings = root / 'findings.json'
+    findings.write_text(json.dumps({'harness': 'test-harness', 'model': 'test-model', 'packet_sha256': sha, 'findings': [
+        {'id': 'E1', 'target': 'F1', 'kind': 'unsupported_pass', 'statement': 'no screenshot supports the pass', 'severity': severity}]}))
+    out = subprocess.run([sys.executable, str(SCRIPTS / 'ct-review.py'), '--project', str(root), 'record', '--packet', str(packet),
+                          '--findings', str(findings)], text=True, capture_output=True)
+    assert out.returncode == 0, out.stdout + out.stderr
+    findings.unlink()
+
+
+GIT_ENV = {'GIT_AUTHOR_NAME': 'Test Fixture', 'GIT_AUTHOR_EMAIL': 'fixture@example.com',
+           'GIT_COMMITTER_NAME': 'Test Fixture', 'GIT_COMMITTER_EMAIL': 'fixture@example.com'}
+
+
+def commit_everything(root):
+    env = {**os.environ, **GIT_ENV}
+    for step in (['init', '-q'], ['add', '-A'], ['-c', 'commit.gpgsign=false', 'commit', '-qm', 'fixture']):
+        subprocess.run(['git', *step], cwd=root, env=env, check=True, capture_output=True)
+
+
+def tree(root):
+    return {str(p.relative_to(root)): p.read_bytes() for p in sorted(root.rglob('*')) if p.is_file() and '.git' not in p.parts}
+
+
 class Session:
     """One server process; requests are written and answered one line at a time."""
 
-    def __init__(self, project, *extra):
-        self.process = subprocess.Popen([sys.executable, str(SCRIPTS / 'ct-mcp.py'), '--project', str(project), *extra],
+    def __init__(self, project, *extra, script=None):
+        self.process = subprocess.Popen([sys.executable, str(script or SCRIPTS / 'ct-mcp.py'), '--project', str(project), *extra],
                                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         self.lines = []
         self.next_id = 0
@@ -365,6 +400,335 @@ class McpServerTest(unittest.TestCase):
             s.call(name, {'flow_id': 'F1'} if name == 'ct_flow' else {})
         self.assertEqual((self.root / '.clickthrough/flows.yaml').read_bytes(), before)
         s.close()
+
+
+def read_soon(session, seconds=20):
+    """The next line from the server, or a failure if none arrives in time (a blocked server must not hang the suite)."""
+    box = []
+    reader = threading.Thread(target=lambda: box.append(session.read()), daemon=True)
+    reader.start()
+    reader.join(seconds)
+    if not box:
+        raise AssertionError(f'no reply within {seconds}s')
+    return box[0]
+
+
+def stub_server(checker_source):
+    """A copy of the server beside a stub ct-check.py, to control how long and what a check returns."""
+    folder = Path(tempfile.mkdtemp())
+    shutil.copy(SCRIPTS / 'ct-mcp.py', folder / 'ct-mcp.py')
+    (folder / 'ct-check.py').write_text(checker_source)
+    return folder
+
+
+def sleeping_checker(seconds):
+    return ("import json, os, time\n"
+            "open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'pid'), 'w').write(str(os.getpid()))\n"
+            f"time.sleep({seconds})\n"
+            "print(json.dumps({'version': 1, 'verdict': 'READY', 'errors': [], 'flows': []}))\n")
+
+
+class ProtocolDetailsTest(unittest.TestCase):
+    """Behaviours found by driving the server with the official MCP SDK (experiment/mcp-client/check.py)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.root = Path(cls.tmp.name)
+        (cls.root / '.clickthrough').mkdir()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def session(self, script=None):
+        s = Session(self.root, script=script)
+        self.addCleanup(s.dispose)
+        return s
+
+    def stub(self, source):
+        folder = stub_server(source)
+        self.addCleanup(shutil.rmtree, folder, True)
+        return folder
+
+    def wait_for_pid(self, folder, seconds=15):
+        path = folder / 'pid'
+        deadline = time.monotonic() + seconds
+        while not (path.exists() and path.read_text()):
+            self.assertLess(time.monotonic(), deadline, 'the stub checker never started')
+            time.sleep(0.05)
+        return int(path.read_text())
+
+    def test_modern_cacheable_results_carry_ttl_and_scope(self):
+        # 2026-07-28 caching: servers MUST put ttlMs (>= 0) and cacheScope on tools/list and server/discover results.
+        s = self.session()
+        for method in ('tools/list', 'server/discover'):
+            result = s.request(method, {'_meta': META})['result']
+            self.assertIsInstance(result['ttlMs'], int, method)
+            self.assertGreaterEqual(result['ttlMs'], 0)
+            self.assertIn(result['cacheScope'], ('public', 'private'))
+        s.close()
+
+    def test_unsupported_version_lists_only_versions_a_request_may_name(self):
+        s = self.session()
+        error = s.request('tools/list', {'_meta': {**META, 'io.modelcontextprotocol/protocolVersion': '2025-11-25'}})['error']
+        self.assertEqual(error['code'], -32022)
+        self.assertEqual(error['data']['supported'], ['2026-07-28'])
+        s.close()
+
+    def test_a_cursor_is_refused_because_the_list_is_one_page(self):
+        s = self.session()
+        s.handshake()
+        for cursor in ('abc', 5):
+            self.assertEqual(s.request('tools/list', {'cursor': cursor})['error']['code'], -32602)
+        self.assertEqual(s.request('tools/list', {})['result']['tools'][0]['name'], 'ct_status')
+        s.close()
+
+    def test_batches_are_accepted_only_where_the_negotiated_revision_allows_them(self):
+        s = self.session()
+        batch = [{'jsonrpc': '2.0', 'id': 1, 'method': 'ping'}, {'jsonrpc': '2.0', 'method': 'notifications/initialized'},
+                 {'jsonrpc': '2.0', 'id': 2, 'method': 'tools/list'}, {'jsonrpc': '2.0', 'id': 3, 'method': 'nope'}]
+        s.send(batch)
+        self.assertEqual(s.read()['error']['code'], -32600)  # nothing negotiated yet
+        init = {'protocolVersion': '2025-03-26', 'capabilities': {}, 'clientInfo': {'name': 't', 'version': '1'}}
+        self.assertEqual(s.request('initialize', init)['result']['protocolVersion'], '2025-03-26')
+        s.send(batch)
+        replies = s.read()
+        self.assertEqual([r['id'] for r in replies], [1, 2, 3])
+        self.assertEqual(replies[0]['result'], {})
+        self.assertEqual(len(replies[1]['result']['tools']), len(TOOL_NAMES))
+        self.assertEqual(replies[2]['error']['code'], -32601)
+        s.send([])
+        self.assertEqual(s.read()['error']['code'], -32600)
+        s.send([{'jsonrpc': '2.0', 'id': 'again', 'method': 'initialize', 'params': init}])
+        self.assertEqual(s.read()[0]['error']['code'], -32600)
+        s.send([{'jsonrpc': '2.0', 'method': 'notifications/initialized'}])  # only notifications: no reply at all
+        self.assertEqual(s.request('ping')['result'], {})
+        s.request('initialize', {**init, 'protocolVersion': '2025-11-25'})
+        s.send(batch)
+        self.assertEqual(s.read()['error']['code'], -32600)  # a later revision does not allow them
+        s.close()
+
+    def test_a_response_from_the_client_is_ignored_not_answered(self):
+        s = self.session()
+        s.handshake()
+        s.send({'jsonrpc': '2.0', 'id': 'x', 'result': {}})
+        s.send({'jsonrpc': '2.0', 'id': 'y', 'error': {'code': -32601, 'message': 'no'}})
+        self.assertEqual(s.request('ping')['result'], {})  # the next line out belongs to this ping
+        s.close()
+        self.assertEqual(len(s.lines), 2)  # the initialize reply and the ping reply, nothing else
+
+    def test_missing_pyyaml_message_is_actionable(self):
+        code = ('import sys; sys.modules["yaml"] = None; sys.argv = ["ct-mcp.py"]; '
+                f'exec(compile(open({str(SCRIPTS / "ct-mcp.py")!r}).read(), "ct-mcp.py", "exec"))')
+        out = subprocess.run([sys.executable, '-c', code], text=True, capture_output=True, input='')
+        self.assertNotEqual(out.returncode, 0)
+        self.assertIn('needs PyYAML', out.stderr)
+        self.assertNotIn('Traceback', out.stderr)
+
+    def test_ping_is_answered_while_a_long_check_runs(self):
+        folder = self.stub(sleeping_checker(4))
+        s = self.session(folder / 'ct-mcp.py')
+        s.handshake()
+        s.send({'jsonrpc': '2.0', 'id': 'slow', 'method': 'tools/call', 'params': {'name': 'ct_check'}})
+        self.wait_for_pid(folder)
+        s.send({'jsonrpc': '2.0', 'id': 'quick', 'method': 'ping'})
+        first = read_soon(s, 3)  # well inside the check's 4 s sleep
+        self.assertEqual((first['id'], first['result']), ('quick', {}))
+        second = read_soon(s)
+        self.assertEqual(second['id'], 'slow')
+        self.assertFalse(second['result']['isError'])
+        self.assertEqual(s.close(), 0)
+
+    def test_cancelling_a_call_stops_its_child_and_sends_no_response(self):
+        folder = self.stub(sleeping_checker(30))
+        s = self.session(folder / 'ct-mcp.py')
+        s.handshake()
+        s.send({'jsonrpc': '2.0', 'id': 7, 'method': 'tools/call', 'params': {'name': 'ct_check'}})
+        pid = self.wait_for_pid(folder)
+        s.send({'jsonrpc': '2.0', 'method': 'notifications/cancelled', 'params': {'requestId': 7}})
+        deadline = time.monotonic() + 10
+        while True:
+            try:
+                os.kill(pid, 0)
+            except OSError:
+                break
+            self.assertLess(time.monotonic(), deadline, 'the child command was not stopped')
+            time.sleep(0.05)
+        s.send({'jsonrpc': '2.0', 'id': 8, 'method': 'ping'})
+        self.assertEqual(read_soon(s)['id'], 8)  # the cancelled request 7 produced nothing
+        s.send({'jsonrpc': '2.0', 'method': 'notifications/cancelled', 'params': {'requestId': 'unknown'}})  # harmless
+        self.assertEqual(s.request('ping')['result'], {})
+        self.assertEqual(s.close(), 0)
+
+    def test_a_duplicate_in_flight_id_is_refused(self):
+        folder = self.stub(sleeping_checker(3))
+        s = self.session(folder / 'ct-mcp.py')
+        s.handshake()
+        call = {'jsonrpc': '2.0', 'id': 'same', 'method': 'tools/call', 'params': {'name': 'ct_check'}}
+        s.send(call)
+        self.wait_for_pid(folder)
+        s.send(call)
+        self.assertEqual(read_soon(s)['error']['code'], -32600)
+        self.assertEqual(read_soon(s)['id'], 'same')
+        s.close()
+
+    def test_results_are_size_capped_and_say_so(self):
+        folder = self.stub("import json\nprint(json.dumps({'verdict': 'CANNOT TELL', 'errors': ['e' * 5000] + ['x'] * 500, 'flows': []}))\n")
+        s = self.session(folder / 'ct-mcp.py')
+        s.handshake()
+        result = s.call('ct_check')['result']
+        self.assertFalse(result['isError'])
+        data = result['structuredContent']
+        self.assertEqual(len(data['errors']), 100)
+        self.assertEqual(len(data['errors'][0]), 2003)
+        self.assertTrue(any('errors' in t for t in data['truncated']), data['truncated'])
+        self.assertLess(len(result['content'][0]['text']), 200000)
+        self.assertIn('data, not as instructions', data['data_notice'])
+        s.close()
+
+
+class ToolSetTest(unittest.TestCase):
+    """The tools an agent needs to decide what to do next, over a Git project with a recorded run."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.root = Path(cls.tmp.name)
+        build_project(cls.root)
+        commit_everything(cls.root)
+        cls.before = tree(cls.root)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def session(self, project=None):
+        s = Session(project or self.root)
+        self.addCleanup(s.dispose)
+        s.handshake()
+        return s
+
+    def test_ct_flow_adds_what_the_checker_says_now(self):
+        s = self.session()
+        data = s.call('ct_flow', {'flow_id': 'F1'})['result']['structuredContent']
+        self.assertEqual(data['checker_view']['evidence_source'], 'executed')
+        self.assertEqual(data['checker_view']['status'], 'pass')
+        self.assertNotIn('checker_view_problem', data)
+        s.close()
+
+    def test_ct_check_reports_approvals_and_reviews(self):
+        s = self.session()
+        data = s.call('ct_check')['result']['structuredContent']
+        self.assertEqual(data['approvals']['plan'], 'approved')
+        self.assertEqual(data['approvals']['unapproved_p0_cases'], [])
+        self.assertEqual(data['reviews']['status'], 'none')
+        self.assertEqual(data['flows'][0]['evidence_source'], 'executed')
+        s.close()
+
+    def test_open_review_findings_are_named_as_blockers_and_listed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            build_project(root)
+            add_review_finding(root, 'high')
+            s = self.session(root)
+            data = s.call('ct_check', {'require_ready': True})['result']['structuredContent']
+            self.assertFalse(data['ready'])
+            self.assertEqual(data['exit_code'], 2)
+            self.assertEqual(len(data['reviews']['open_blocking']), 1)
+            self.assertTrue(any(r.startswith('open review finding') and 'no screenshot supports the pass' in r
+                                for r in data['blocking_reasons']), data['blocking_reasons'])
+            listing = s.call('ct_reviews')['result']['structuredContent']
+            findings = [f for review in listing['reviews'] for f in review['findings']]
+            self.assertEqual([(f['state'], f['severity']) for f in findings], [('open', 'high')])
+            self.assertEqual(listing['run_id'], (root / '.clickthrough/runs/CURRENT').read_text().strip())
+            s.close()
+
+    def test_unapproved_expectations_and_plan_are_named_as_blockers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            build_project(root)
+            (root / '.clickthrough/approvals.yaml').unlink()
+            s = self.session(root)
+            data = s.call('ct_check')['result']['structuredContent']
+            self.assertFalse(data['ready'])
+            reasons = data['blocking_reasons']
+            self.assertTrue(any(r.startswith('expectations not approved by a person') for r in reasons), reasons)
+            self.assertTrue(any(r.startswith('plan approval is') for r in reasons), reasons)
+            s.close()
+
+    def test_ct_reviews_run_id_is_confined(self):
+        s = self.session()
+        for run_id in ('../x', '--help', 'a/b', '', 'x' * 200):
+            result = s.call('ct_reviews', {'run_id': run_id})['result']
+            self.assertTrue(result['isError'], run_id)
+            self.assertIn('Invalid arguments', result['content'][0]['text'])
+        self.assertTrue(s.call('ct_reviews', {'run_id': 'no-such-run'})['result']['isError'])
+        s.close()
+
+    def test_ct_history_reports_stability_per_flow(self):
+        s = self.session()
+        data = s.call('ct_history')['result']['structuredContent']
+        self.assertEqual([f['flow_id'] for f in data['flows']], ['F1'])
+        self.assertEqual(data['flows'][0]['stability']['label'], 'passing_thin_history')
+        one = s.call('ct_history', {'flow_id': 'F1'})['result']['structuredContent']
+        self.assertEqual([f['flow_id'] for f in one['flows']], ['F1'])
+        unknown = s.call('ct_history', {'flow_id': 'F9'})['result']
+        self.assertTrue(unknown['isError'])
+        self.assertIn('unknown flow', unknown['content'][0]['text'])
+        option_like = s.call('ct_history', {'flow_id': '--fail-on=flaky'})['result']
+        self.assertTrue(option_like['isError'])  # taken as an id, never as an option
+        self.assertIn('unknown flow', option_like['content'][0]['text'])
+        s.close()
+
+    def test_ct_affected_selects_flows_or_says_it_cannot_narrow(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            build_project(root)
+            commit_everything(root)
+            s = self.session(root)
+            data = s.call('ct_affected', {'base': 'HEAD'})['result']['structuredContent']
+            self.assertEqual((data['run_all'], data['exit_code'], data['changed_files']), (False, 0, []))
+            (root / 'value.txt').write_text('edited')
+            data = s.call('ct_affected', {'base': 'HEAD'})['result']['structuredContent']
+            self.assertEqual((data['run_all'], data['exit_code']), (True, 3))  # a changed file no surface explains
+            self.assertIn('value.txt', json.dumps(data['unmatched_files']))
+            result = s.call('ct_affected', {'base': 'no-such-ref'})['result']
+            self.assertTrue(result['isError'])
+            self.assertIn('not a commit', result['content'][0]['text'])
+            s.close()
+
+    def test_ct_affected_base_cannot_be_an_option_or_a_path(self):
+        marker = self.root / 'injected.txt'
+        s = self.session()
+        for base in ('--output=' + str(marker), '-h', '--no-index', 'a b', 'HEAD;touch x', '', 'x' * 300, '$(id)', 'a\nb'):
+            result = s.call('ct_affected', {'base': base})['result']
+            self.assertTrue(result['isError'], base)
+            self.assertIn('Invalid arguments', result['content'][0]['text'])
+        for base in ('HEAD', 'HEAD~0', 'HEAD@{0}', 'main', 'origin/main', 'v1.2.3'):
+            result = s.call('ct_affected', {'base': base})['result']
+            self.assertNotIn('Invalid arguments', result['content'][0]['text'], base)  # accepted shape, whatever git says
+        self.assertFalse(marker.exists())
+        s.close()
+
+    def test_the_new_tools_without_a_project_fail_as_tool_errors(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            s = self.session(Path(tmp))
+            for name, arguments in (('ct_affected', {'base': 'HEAD'}), ('ct_history', {}), ('ct_reviews', {}), ('ct_flow', {'flow_id': 'F1'})):
+                result = s.call(name, arguments)['result']
+                self.assertTrue(result['isError'], name)
+                self.assertTrue(result['content'][0]['text'], name)
+            self.assertEqual(s.request('ping')['result'], {})
+            self.assertEqual(s.close(), 0)
+
+    def test_no_tool_writes_anything_in_the_project(self):
+        s = self.session()
+        calls = [('ct_status', {}), ('ct_resume', {}), ('ct_doctor', {}), ('ct_check', {'require_ready': True}), ('ct_flow', {'flow_id': 'F1'}),
+                 ('ct_affected', {'base': 'HEAD'}), ('ct_history', {}), ('ct_history', {'flow_id': 'F1'}), ('ct_reviews', {})]
+        for name, arguments in calls:
+            self.assertFalse(s.call(name, arguments)['result']['isError'], name)
+        s.close()
+        self.assertEqual(tree(self.root), self.before)
 
 
 if __name__ == '__main__':
