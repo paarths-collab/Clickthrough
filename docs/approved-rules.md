@@ -24,15 +24,20 @@ python3 .clickthrough/bin/ct-approve.py cases --by "product owner, in chat" S001
 python3 .clickthrough/bin/ct-approve.py cases --by "product owner, in chat" --all
 ```
 
-The script prints every expectation it records, fills `approved_by` and
-`approved_on` in the card, and pins a SHA-256 of the expectation, source,
+The script prints every expectation it records, adds (or updates) only the
+`approved_by` and `approved_on` lines of that case in the card, and pins a SHA-256 of the expectation, source,
 the flow the case names, approver and date in `.clickthrough/approvals.yaml`.
 It refuses a case with no `source` or with `source: assumption`: an
 assumption has to be confirmed and given a real source first. It refuses a
 case whose card lives outside `.clickthrough/`, because writing the approval
 into a product file would change the product fingerprint and stale every
 receipt. If any case card cannot be read, or `approvals.yaml` is malformed,
-it stops with an error and records nothing. `--all` approves every case that
+it stops with an error and records nothing. Comments, layout and line
+endings in the card are left as they were; if a case entry cannot be edited
+that way (the edited card would not parse to the same data), that case is
+refused and its card is not changed. Cards, then `approvals.yaml`, are each
+written through a temp file and renamed into place, so an interrupted run
+never leaves a half-written file. `--all` approves every case that
 is not yet approved or changed since its approval. Naming a case that is
 pinned but no longer in any card removes its approval. `ct-check.py` never
 writes approvals.
