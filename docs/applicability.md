@@ -87,9 +87,11 @@ interface somewhere else (see Limits).
 
 Three categories also need something to exercise them. Multi-user and
 security need a user interface or a server (`web_ui`, `native_ui`, a possible
-UI, or `http_api`); time and expiry needs a user interface. An SDK's
-`organization_id` parameter or a cache's `ttl` is not a flow, so without one
-of those the answer is `cannot_tell` rather than `applies`.
+UI, or `http_api`); time and expiry needs a user interface, because a server
+alone has no browser clock to move (the row's reason says which surface was
+missing). An SDK's `organization_id` parameter or a cache's `ttl` is not a
+flow, so without one of those the answer is `cannot_tell` rather than
+`applies`.
 
 The `ct-inventory.py` code map reads whole files. It is given only regular
 files in folders this scan reads, and each file gets five seconds (where the
@@ -105,8 +107,10 @@ table) has its dependencies treated as not listed.
 ## Signals
 
 Each signal records every file and line that raised it (the first eight per
-signal are shown in each category). Sources: dependency manifests (`package.json`
-dependencies, `requirements*.txt`, `pyproject.toml`, `setup.cfg`, `setup.py`,
+signal are shown in each category). Line numbers count `\n` only (`\r\n` and
+`\r` as one), as `ct-inventory.py` does: a form feed or U+2028 does not start a
+new line. Sources: dependency manifests (`package.json` dependencies, every
+one on a line, also in a file written on one line, `requirements*.txt`, `pyproject.toml`, `setup.cfg`, `setup.py`,
 `Pipfile`, `Gemfile`, `go.mod`, `Cargo.toml`, `composer.json`, `pom.xml`,
 `build.gradle(.kts)`, `build.sbt`, `*.csproj`, `mix.exs`, `pubspec.yaml`,
 `Package.swift`), import lines (in Python every name of `import a, b`, imports after `try:` or
@@ -116,7 +120,7 @@ code patterns, file types, and the `ct-inventory.py` code map.
 | Signal | Raised by (examples) |
 |---|---|
 | `web_ui` | UI files and server-side templates: HTML, JSX/TSX, Vue, Svelte, Astro; ERB/Haml/Slim, Jinja/Django, Twig, Razor (`.cshtml`), Blade (`.blade.php`), Go templates (`.gohtml`), JSP, Phoenix (`.heex`, `.eex`), Handlebars, EJS, Pug, Mako, FreeMarker (`.ftlh`), ASP.NET pages; generic template files (`.j2`, `.jinja`, `.tpl`, `.tmpl`, `.mustache`, `.liquid`, ...) only when the name says HTML (`page.html.j2`) or the file holds markup, because most are configuration templates; PHP files that emit HTML markup; inventory pages; React, Vue, Svelte, Angular, Next, Streamlit, ... |
-| `native_ui` | `.storyboard`, `.xib`, XAML, QML, Qt `.ui`, FXML; Android `res/layout` and `AndroidManifest.xml`; in Kotlin, Java, Swift or Dart code: Jetpack Compose (`androidx.compose`, `@Composable`), SwiftUI/UIKit/AppKit imports, `package:flutter`; Flutter, Electron, Tauri, React Native, Qt, Tk, Kivy, MAUI, WPF, WinForms, wxPython, CustomTkinter, Dear PyGui, GTK, Fyne, Gio, egui, iced, Slint, Wails. A `.swift` or `.dart` file alone is not a UI (command-line tools and servers are written in both). |
+| `native_ui` | `.storyboard`, `.xib`, XAML, QML, Qt `.ui`, FXML; Android `res/layout` and `AndroidManifest.xml`; in Kotlin, Java, Swift or Dart code: Jetpack Compose (`androidx.compose`, `@Composable`), Swift imports of SwiftUI, UIKit, AppKit, Cocoa, WatchKit, TVUIKit, SpriteKit, SceneKit or RealityKit; Dart imports of `package:flutter...`, `dart:html`, `dart:ui`, AngularDart or `package:web`; Flutter, Electron, Tauri, React Native, Qt, Tk, Kivy, MAUI, WPF, WinForms, wxPython, CustomTkinter, Dear PyGui, GTK, Fyne, Gio, egui, iced, Slint, Wails. A `.swift` or `.dart` file alone is not a UI (command-line tools and servers are written in both). |
 | `ui_hint` | A possible user interface the categories cannot confirm: markup written by code (`<html`, `<body`, `<form` in a source string), game and terminal toolkits (pygame, pyglet, arcade, Textual, urwid, prompt-toolkit, curses, Bubble Tea, tview, Ratatui, ...; `.mainloop()`, `ShowAndRun()`, `ui.run(`), static site generators (MkDocs, Sphinx, Docusaurus, Hugo, Jekyll, Eleventy, mdBook configuration), and `<script>` in a page. It raises nothing on its own; it blocks `no_ui` and `static_only` and counts as a surface (below). |
 | `responsive` | CSS `@media` width rules, `<meta name="viewport">`, a Tailwind config |
 | `http_api` | inventory routes and webhooks; server web frameworks in any ecosystem: Express, Fastify, NestJS, Hapi; Flask, Django, FastAPI, Pyramid, Tornado; Rails, Sinatra, Hanami; Laravel, Symfony, Slim, CakePHP; Gin, Echo, Fiber, Chi; Spring Boot, Ktor, Micronaut, Quarkus, Javalin; Phoenix; ASP.NET Core; Actix, Axum, Rocket; Vapor, ...; standard-library and framework-less servers: `http.server`, `BaseHTTPRequestHandler`, `HTTPServer(`, Go `http.HandleFunc(`/`http.ListenAndServe(`, Node `http.createServer(`, `Deno.serve`, `Bun.serve`, edge workers (`addEventListener('fetch'`, `export default { fetch(`, Wrangler) |
@@ -253,8 +257,8 @@ mean what it seems; the person approving the plan sees both.
 |---|---|
 | 0 | Proposal written (with `--dry-run`: printed, nothing written). |
 | 1 | Invalid input: not a folder, or `coverage.yaml` / `flows.yaml` is not a regular file, cannot be read, is nested too deeply or has the wrong shape (including a check whose `id`, `category` or `status` is not a single name). Nothing written. |
-| 2 | The proposal cannot be written, for example the folder is read-only, or `.clickthrough` or `.clickthrough/applicability.yaml` is a symbolic link. A one-line message names the folder and suggests `--dry-run`; nothing is left behind. |
-| 3 | Proposal written (or printed), and `coverage.yaml` marks a category not applicable that the signals say applies. |
+| 2 | The proposal cannot be written, for example the folder is read-only, or `.clickthrough` or `.clickthrough/applicability.yaml` is a symbolic link. A one-line message names the folder and suggests `--dry-run`; nothing is left behind. The result is still printed. |
+| 3 | `coverage.yaml` marks a category not applicable that the signals say applies. This wins over 2: the contradiction is printed (and listed in `--json`) even when the proposal could not be written. |
 
 ## Limits
 

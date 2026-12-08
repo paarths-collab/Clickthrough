@@ -27,7 +27,7 @@ the product is for, and it misses what it has no pattern for.
 Exit 0: proposal written (or printed, with --dry-run). 1: invalid input. 2: the
 proposal could not be written (for example a read-only folder); nothing was
 changed. 3: the existing coverage.yaml marks a category not applicable that the
-signals say applies.
+signals say applies (this wins over 2, and the result is printed either way).
 """
 import argparse
 import errno
@@ -244,8 +244,13 @@ CODE_PATTERNS = {
     "i18n": re.compile(r"(\buseTranslation\(|\bFormattedMessage\b|\bI18n\.t\(|\bgettext\(|\bngettext\(|"
                        r"\{%\s*trans\b|\b_\(\s*['\"]|\bt\(\s*['\"][\w-]+\.[\w.-]+['\"]\s*\))"),
     "cli": re.compile(r"(\bargparse\.ArgumentParser\(|\btyper\.Typer\(|\bclick\.(?:command|group)\b)"),
-    "native_ui": re.compile(r"(\bandroidx\.compose\b|@Composable\b|^\s*import\s+(?:SwiftUI|UIKit|AppKit)\b|"
-                            r"\bjavafx\.|\bandroid\.widget\.|^\s*import\s+['\"]package:flutter/)"),
+    # Swift: SwiftUI, UIKit, AppKit and the umbrella frameworks that bring them in (Cocoa, WatchKit, TVUIKit), and
+    # SpriteKit/SceneKit views. Dart: Flutter and its packages, dart:html and dart:ui, AngularDart, package:web.
+    "native_ui": re.compile(r"(\bandroidx\.compose\b|@Composable\b|"
+                            r"^\s*(?:@\w+\s+)*import\s+(?:(?:struct|class|enum|protocol|func|var|let|typealias)\s+)?"
+                            r"(?:SwiftUI|UIKit|AppKit|Cocoa|WatchKit|TVUIKit|SpriteKit|SceneKit|RealityKit)\b|"
+                            r"\bjavafx\.|\bandroid\.widget\.|"
+                            r"^\s*import\s+['\"](?:package:(?:flutter\w*|angular\w*|ngdart|web)/|dart:(?:html|ui)['\"]))"),
     # Servers written without a framework: the standard library, Go net/http, an edge worker's fetch handler.
     "http_api": re.compile(r"(\bBaseHTTPRequestHandler\b|\b(?:Threading)?HTTPServer\(|\bhttp\.server\b|"
                            r"\bhttp\.HandleFunc\(|\bhttp\.ListenAndServe\(|\bcreateServer\(|"
@@ -509,6 +514,7 @@ def json_dependencies(path):
     return names
 
 
+JSON_PAIR = re.compile(r"\"(@?[\w./-]+)\"\s*:\s*\"")
 GRADLE_COORD = re.compile(r"[\"']([\w.-]+):([\w.-]+)(?::[^\"']*)?[\"']")
 SBT_COORD = re.compile(r"\"([\w.-]+)\"\s*%%?\s*\"([\w.-]+)\"")
 
@@ -533,8 +539,9 @@ def manifest_names(name, line, declared=()):
     if name == "Package.swift":
         return [m.rsplit("/", 1)[-1] for m in re.findall(r"url:\s*\"([^\"]+?)(?:\.git)?\"", line)]
     if name in ("package.json", "composer.json"):
-        m = MANIFEST_LINE[0].match(line)
-        return [m.group(1)] if m and m.group(1) in declared else []
+        # Every "name": "version" pair on the line (a compact file has them all on one), when it is a declared
+        # dependency: scripts and other keys are not.
+        return [m.group(1) for m in JSON_PAIR.finditer(line) if m.group(1) in declared]
     if name == "go.mod":
         m = MANIFEST_LINE[3].match(line)
         return [re.sub(r"/v[0-9]+$", "", m.group(1))] if m else []
@@ -601,15 +608,22 @@ def read_text(path):
                        (b"\xff\xfe", "utf-16"), (b"\xfe\xff", "utf-16")):
         if data.startswith(bom):
             try:
-                return data.decode(codec).splitlines(True), None
+                return split_lines(data.decode(codec)), None
             except UnicodeDecodeError:
                 return None, "not decodable as %s" % codec
     if b"\x00" in data:
         return None, "binary, or UTF-16 without a byte-order mark"
     try:
-        return data.decode("utf-8").splitlines(True), None
+        return split_lines(data.decode("utf-8")), None
     except UnicodeDecodeError:
-        return data.decode("utf-8", errors="replace").splitlines(True), "not UTF-8"
+        return split_lines(data.decode("utf-8", errors="replace")), "not UTF-8"
+
+
+def split_lines(text):
+    """Lines as ct-inventory.py and Python's text mode number them: \r\n and \r become \n, and only \n ends a line.
+    str.splitlines would also break at a form feed, \x85 or U+2028 and shift every later line number."""
+    parts = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    return [part + "\n" for part in parts[:-1]] + ([parts[-1]] if parts[-1] else [])
 
 
 def read_lines(path):
@@ -846,7 +860,7 @@ def gather(root):
                     add("web_ui", rel, number, "PHP file emitting HTML: " + line)
                 if manifest:
                     names = manifest_names(name, line, declared)
-                    if name == "package.json" and re.match(r'^\s*"bin"\s*:', line):
+                    if name == "package.json" and re.search(r'"bin"\s*:', line):   # also in a one-line file
                         add("cli", rel, number, line)
                     if re.match(r"^\s*\[(project\.scripts|tool\.poetry\.scripts)\]|^\s*console_scripts\b", line):
                         add("cli", rel, number, line)
@@ -1259,8 +1273,11 @@ def decide(signals, facts):
         suggestion = suggestion_reason = None
         if found and rule.get("needs_surface") and not surface:
             decision = "cannot_tell"
-            because = ("signals found: %s, but no user interface or server was found to exercise them (an SDK's "
-                       "parameters or a model's fields are not a flow)" % ", ".join(found))
+            needed = "user interface or server" if "http_api" in rule["needs_surface"] else "user interface"
+            because = ("signals found: %s, but no %s was found to exercise them (an SDK's parameters or a model's "
+                       "fields are not a flow%s)" % (", ".join(found), needed, "" if "http_api" in rule["needs_surface"]
+                                                     else "; a browser clock needs a user interface, a server alone "
+                                                          "is not enough"))
         elif found:
             decision = "applies"
             because = "signals found: " + ", ".join(found)
@@ -1429,13 +1446,15 @@ def main(argv=None):
                          for r in rows],
         "disagreements_with_coverage": comparison,
     }
+    written = False
     if not args.dry_run:
         try:
             write_proposal(root, proposal)
+            written = True
         except OSError as exc:
+            # Still print the result below: a contradiction must not be lost because the proposal could not be saved.
             print("cannot write .clickthrough/applicability.yaml in %s (%s). Nothing was written; run again with "
                   "--dry-run to print the result without writing." % (root, exc.strerror or exc), file=sys.stderr)
-            return 2
     contradicted = bool(comparison and comparison["contradictions"])
     if args.json:
         print(json.dumps({"version": 1, "scanned": counts,
@@ -1443,7 +1462,7 @@ def main(argv=None):
                           "signals": {s: {"found": bool(v), "count": len(v), "evidence": v[:MAX_EVIDENCE]}
                                       for s, v in signals.items()},
                           "categories": rows, "coverage": comparison, "note": CANNOT_TELL_NOTE,
-                          "proposal": None if args.dry_run else ".clickthrough/applicability.yaml"}, indent=2))
+                          "proposal": ".clickthrough/applicability.yaml" if written else None}, indent=2))
     else:
         print(table(rows))
         print("\n" + CANNOT_TELL_NOTE)
@@ -1456,8 +1475,11 @@ def main(argv=None):
             for note in comparison["notes"]:
                 print("note: " + note)
         print("\nDry run: nothing was written." if args.dry_run else
-              "\nWrote .clickthrough/applicability.yaml (a proposal; nothing was approved or edited).")
-    return 3 if contradicted else 0
+              "\nWrote .clickthrough/applicability.yaml (a proposal; nothing was approved or edited)." if written
+              else "\nThe proposal could not be written (see the message above); nothing was written.")
+    if contradicted:
+        return 3   # wins over a failed write: the contradiction is the more important finding
+    return 0 if written or args.dry_run else 2
 
 
 if __name__ == "__main__":

@@ -1293,6 +1293,105 @@ class TestTheProposalIsWrittenOnlyInsideTheProject(unittest.TestCase):
             self.assertEqual(os.listdir(os.path.join(root, ".clickthrough")), ["applicability.yaml"])
 
 
+class TestFourthReview(unittest.TestCase):
+    def result(self, files, *args, expect=0, setup=None):
+        with tempfile.TemporaryDirectory() as root:
+            write(root, files)
+            if setup:
+                setup(root)
+            out = run_bounded(root, "--json", *(args or ("--dry-run",)))
+            self.assertEqual(out.returncode, expect, out.stderr)
+            self.assertNotIn("Traceback", out.stderr)
+            data = json.loads(out.stdout)
+        return {c["id"]: verdict(c) for c in data["categories"]}, data
+
+    def test_a_compact_package_json_still_contradicts_a_person_set_not_applicable(self):
+        coverage = ("checks:\n  - {id: Q05, category: background, status: not_applicable, reason: 'no jobs', "
+                    "flows: []}\n")
+        _, data = self.result({"package.json": '{"name":"app","dependencies":{"bullmq":"^5"}}',
+                               ".clickthrough/coverage.yaml": coverage}, expect=3)
+        self.assertEqual(data["coverage"]["contradictions"][0]["check"], "Q05")
+        self.assertIn("package.json:1", data["coverage"]["contradictions"][0]["evidence"][0])
+
+    def test_a_declared_ui_dependency_blocks_the_suggestion_on_one_line_too(self):
+        decided, data = self.result({
+            "package.json": '{"name":"t","bin":{"t":"bin/cli.js"},"dependencies":{"commander":"^12",'
+                            '"react":"^18","electron":"^30"}}',
+            "bin/cli.js": '#!/usr/bin/env node\nconst { program } = require("commander");\nprogram.parse();\n'})
+        self.assertFalse(data["facts"]["no_ui"]["holds"])
+        for category in ("browser_journeys", "accessibility"):
+            self.assertEqual(decided[category], "applies", category)
+        self.assertIn(("package.json", 1), {(e["path"], e["line"]) for e in data["signals"]["cli"]["evidence"]})
+        # The name of a script or another key is not a dependency.
+        _, data = self.result({"package.json": '{"name":"t","scripts":{"react":"x"},"dependencies":{"chalk":"^5"}}',
+                               "index.js": "console.log(1)\n"})
+        self.assertFalse(data["signals"]["web_ui"]["found"])
+
+    def test_swift_and_dart_interface_imports_still_count(self):
+        for rel, text in (("Sources/Menu/main.swift", "import Cocoa\n\nlet app = NSApplication.shared\napp.run()\n"),
+                          ("Sources/App/App.swift", "@testable import AppKit\n"),
+                          ("Sources/Watch/Face.swift", "import WatchKit\n"),
+                          ("Sources/Game/Scene.swift", "import class SpriteKit.SKView\n"),
+                          ("lib/main.dart", "import 'dart:html';\n"),
+                          ("lib/app.dart", "import 'package:flutter_bloc/flutter_bloc.dart';\n")):
+            with self.subTest(rel):
+                manifest = {"Package.swift": "// swift-tools-version:5.9\n"} if rel.endswith(".swift") else \
+                    {"pubspec.yaml": "name: app\n"}
+                decided, data = self.result(dict(manifest, **{rel: text}))
+                self.assertTrue(data["signals"]["native_ui"]["found"], rel)
+                self.assertEqual(decided["accessibility"], "applies")
+        # A Swift command-line tool is still not a user interface.
+        _, data = self.result({"Package.swift": "// swift-tools-version:5.9\n",
+                               "Sources/Tool/main.swift": "import Foundation\nprint(CommandLine.arguments)\n"})
+        self.assertFalse(data["signals"]["native_ui"]["found"])
+
+    def test_a_form_feed_does_not_shift_line_numbers(self):
+        views = ("from django.core import mail\nfrom django.http import HttpResponse\n\x0c\n\n"
+                 "def contact(request):\n    # notify the owner\n"
+                 "    mail.send_mail(\"New message\", request.POST[\"body\"], \"site@example.com\", [\"o@example.com\"])\n"
+                 "    return HttpResponse(\"sent\")\n")
+        decided, data = self.result({"requirements.txt": "django\n", "site/views.py": views})
+        self.assertIn(("site/views.py", 7), {(e["path"], e["line"]) for e in data["signals"]["messaging"]["evidence"]})
+        self.assertEqual(decided["external_services"], "applies")
+        app = "a = 1\n\x0c\nb = ' '\n\x85\nf = request.files\n"
+        _, data = self.result({"requirements.txt": "flask\n", "app.py": app})
+        self.assertEqual([(e["path"], e["line"]) for e in data["signals"]["upload"]["evidence"]], [("app.py", 5)])
+
+    def test_a_contradiction_is_reported_when_the_proposal_cannot_be_written(self):
+        files = {"package.json": '{\n  "dependencies": {\n    "express": "^4"\n  }\n}\n',
+                 "server.js": "const express = require('express');\nconst app = express();\napp.listen(3000);\n",
+                 ".clickthrough/coverage.yaml": ("checks:\n  - {id: Q03, category: recovery, status: not_applicable, "
+                                                 "reason: 'nothing stored', flows: []}\n")}
+
+        def link(root):
+            os.symlink(os.path.join(root, "elsewhere"), os.path.join(root, ".clickthrough", "applicability.yaml"))
+        _, data = self.result(files, "--json", expect=3, setup=link)
+        self.assertEqual(data["coverage"]["contradictions"][0]["check"], "Q03")
+        self.assertIsNone(data["proposal"])
+        with tempfile.TemporaryDirectory() as root:
+            write(root, files)
+            link(root)
+            out = run_bounded(root)
+            self.assertEqual(out.returncode, 3)
+            self.assertIn("CONTRADICTION: Q03", out.stdout)
+            self.assertIn("cannot write", out.stderr)
+        # Without a contradiction a failed write is still exit 2.
+        _, data = self.result({"index.html": "<p>x</p>\n"}, "--json", expect=2, setup=lambda root: (
+            os.makedirs(os.path.join(root, ".clickthrough")),
+            os.symlink(os.path.join(root, "x"), os.path.join(root, ".clickthrough", "applicability.yaml"))))
+
+    def test_time_and_expiry_names_the_surface_it_needs(self):
+        decided, data = self.result({"requirements.txt": "fastapi\n",
+                                     "app/main.py": ("from fastapi import FastAPI\napp = FastAPI()\n"
+                                                     "ACCESS_TOKEN_EXPIRE_MINUTES = 30\n"
+                                                     "@app.get('/x')\ndef x():\n    return {'expires_at': 1}\n")})
+        self.assertEqual(decided["api_calls"], "applies")
+        row = next(c for c in data["categories"] if c["id"] == "time_clock")
+        self.assertEqual(row["decision"], "cannot_tell")
+        self.assertIn("no user interface was found", row["because"])
+        self.assertNotIn("or server", row["because"])
+
+
 class TestInvalidInput(unittest.TestCase):
     def test_not_a_folder(self):
         with tempfile.TemporaryDirectory() as root:
