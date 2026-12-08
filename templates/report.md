@@ -19,8 +19,9 @@ no file names.>
 <Two or three sentences in plain words: can a real user use this, and what
 is the worst thing they will hit.>
 
-READY needs every P0 flow passing with evidence. CANNOT TELL means the
-product could not be run or P0 flows are unverified.
+Use the verdict from `ct-check.py --require-ready --json`. Fresh receipts, all
+flows executed, reconciled inventory, required cases and coverage, and no blocking
+critical/high bugs are required. Blocked/traced flows are not counted as executed.
 
 ## Is the software alive
 
@@ -46,7 +47,7 @@ unverified <n>, blocked <n>.
 
 ## All bugs
 
-From `.userflow/bugs.yaml`: every bug found so far, once each, worst first.
+From `.clickthrough/bugs.yaml`: every bug found so far, once each, worst first.
 
 | Bug | What happens | Severity | Kind | How known | Flows | Proof | Status |
 |---|---|---|---|---|---|---|---|
@@ -64,7 +65,7 @@ Worst first. Each one is written so the builder can act on it.
 - Breaks at: <step and layer, and the cause if you found it>
 - Evidence: <paths>
 
-## Software checklist (uf-code)
+## Software checklist (ct-code)
 
 Every check, with how it was done. "Not done" needs a reason.
 
@@ -90,7 +91,7 @@ Every check, with how it was done. "Not done" needs a reason.
 | 17 | Duplicated logic that drifted | | | |
 | 18 | Build and dependency health | | | |
 
-## Security checklist (uf-security)
+## Security checklist (ct-security)
 
 Every check, with how it was done. "Not done" needs a reason.
 
@@ -154,7 +155,7 @@ Worst first. Not confirmed: each needs one real run.
 
 ## What a tester needs to run this for real
 
-<The filled tester kit (`.userflow/templates/tester-kit.md`): only the
+<The filled tester kit (`.clickthrough/templates/tester-kit.md`): only the
 items this product needs, each with the flows it unlocks. Exactly enough
 for the next run to test the blocked flows.>
 
@@ -180,3 +181,19 @@ for the next run to test the blocked flows.>
 - Flaky flows (different result on rerun): <list or none>
 - Test defects found and fixed during this run: <list or none>
 - Test tooling added to the project: <packages and files, or none>
+
+## Changes since the previous audit
+
+New failures, recovered flows, removed flows and still-blocked flows, from
+`ct.py status --compare`. State whether this was a full audit or a narrower check.
+
+## Quality dimensions
+
+Summarize coverage.yaml: applicable checks, executions, failures, blocked checks,
+and reasons for exclusions. Include supported browsers/devices, performance limits
+and dataset sizes, and provider sandbox results separately from service doubles.
+
+## Next action and cost
+
+The next flows/checks to run, what unlocks them, elapsed time and observed usage.
+Do not estimate token cost as if it were measured. Respect the user's cap.
