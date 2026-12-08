@@ -19,6 +19,12 @@ GENERATED = {'node_modules', '__pycache__', '.venv', 'venv', 'dist', 'build', '.
 IGNORED = OWN | GENERATED
 ARTIFACT_TYPES = {'.png', '.jpg', '.jpeg', '.webm', '.mp4', '.mov', '.zip',
                   '.txt', '.log', '.json', '.jsonl', '.har', '.cast'}
+# Captures that show the product itself: image, video, trace, HAR or terminal recording.
+# Plain text and JSON notes do not count: an agent can write those without looking.
+CAPTURE_TYPES = {'.png', '.jpg', '.jpeg', '.webm', '.mp4', '.mov', '.zip', '.har', '.cast'}
+# Every receipt says where its observations came from. Receipts without the
+# label were written by `ct.py run` and are read as executed.
+EXECUTED, AGENT_REPORTED = 'executed', 'agent_reported'
 SECRET_KEY = re.compile(r'password|passwd|secret|token|authorization|cookie|api[-_]?key', re.I)
 SECRET_TEXT = re.compile(r'(?i)(Bearer\s+)[\w.\-/+=]+|\b(?:sk-[\w-]{16,}|gh[pousr]_[\w]{20,}|AKIA[A-Z0-9]{16})\b|-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----')
 
@@ -104,8 +110,80 @@ def flow_digest(flow):
     return hashlib.sha256(json.dumps({k: flow.get(k) for k in fields}, sort_keys=True).encode()).hexdigest()
 
 
+def read_registry(root):
+    import yaml
+    data = yaml.safe_load((Path(root) / '.clickthrough/flows.yaml').read_text())
+    if not isinstance(data, dict) or not isinstance(data.get('flows'), list):
+        raise ValueError('flows.yaml must be an object containing flows')
+    return data
+
+
+def run_guard(root, registry, flow_id, target_name, run_id):
+    """Checks shared by every receipt writer. Returns (flow, product identity)."""
+    flow = next((f for f in registry['flows'] if f.get('id') == flow_id), None)
+    if flow is None:
+        raise ValueError('supply a registered flow')
+    # A local hostname is not proof of local data: the target contract must be reviewed first.
+    target = next((t for t in registry.get('targets', []) if t.get('name') == target_name), None)
+    if not target or not target.get('confirmed_by') or not target.get('data'):
+        raise ValueError('target needs confirmed_by and data rules in flows.yaml')
+    if target_name == 'production' and (target['data'] != 'read-only' or flow.get('read_only') is not True):
+        raise ValueError('production requires a read-only target and explicitly read_only flow')
+    if flow.get('variant') in ('abuse', 'not_allowed') and target_name != 'local':
+        raise ValueError('security/attack checks run locally only')
+    source = identity(root)
+    metadata = json.loads(local_file(root, f'.clickthrough/runs/{run_id}/run.json').read_text())
+    if metadata.get('run_id') != run_id or metadata.get('product_sha256') != source['product_sha256']:
+        raise ValueError('run identity is stale; start a new run after product changes')
+    return flow, source
+
+
+def assertion_problem(assertions):
+    """Return why an observation list is unusable, or None."""
+    if not isinstance(assertions, list) or not assertions:
+        return 'assertions must be a nonempty list'
+    for a in assertions:
+        if not isinstance(a, dict) or not a.get('expected') or 'observed' not in a or type(a.get('passed')) is not bool:
+            return 'assertions require expected, observed, and boolean passed'
+        for field in ('case_ids', 'check_ids'):
+            if field in a and (not isinstance(a[field], list) or any(not isinstance(x, str) for x in a[field])):
+                return f'{field} must be a list of strings'
+    return None
+
+
+def hash_artifacts(root, paths):
+    return [{'path': p, 'sha256': digest(local_file(root, p))} for p in sorted(paths)]
+
+
+def save_flow_result(root, registry, registry_hash, flow, update):
+    """Write a receipt's result into flows.yaml unless the registry moved meanwhile."""
+    import fcntl
+    import uuid
+    import yaml
+    root = Path(root)
+    flow.update(update)
+    if update['status'] == 'fail':
+        flow['finding'] = 'Execution failed; inspect the receipt, classify product versus test defect, and register the cause.'
+    with (root / '.clickthrough/runs/.registry.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if digest(root / '.clickthrough/flows.yaml') != registry_hash:
+            raise ValueError('registry changed during execution; receipt retained, merge its result explicitly')
+        tmp = root / '.clickthrough' / ('.flows-' + uuid.uuid4().hex)
+        tmp.write_text(yaml.safe_dump(registry, sort_keys=False))
+        tmp.replace(root / '.clickthrough/flows.yaml')
+
+
+def receipt_source(root, flow):
+    """Evidence source of a flow's receipt, or None when it cannot be read."""
+    try:
+        receipt = json.loads(local_file(root, (flow.get('last_run') or {}).get('result')).read_text())
+    except (OSError, ValueError, TypeError, AttributeError):
+        return None
+    return receipt.get('evidence_source', EXECUTED) if isinstance(receipt, dict) else None
+
+
 def evidence_errors(root, flow, current):
-    """Verify an execution receipt. Detects drift, not dishonest assertions."""
+    """Verify a receipt. Detects drift, not dishonest assertions."""
     errors = []
     fid = flow.get('id')
     last = flow.get('last_run') or {}
@@ -113,9 +191,14 @@ def evidence_errors(root, flow, current):
         receipt = json.loads(local_file(root, last.get('result')).read_text())
         if not isinstance(receipt, dict) or receipt.get('version') != 1:
             raise ValueError('result must be a version 1 execution receipt')
-        for key, expected in (('flow_id', fid), ('status', flow['status']),
-                              ('test_file', flow.get('test_file')), ('run_id', last.get('run_id')),
-                              ('commit', last.get('commit'))):
+        source = receipt.get('evidence_source', EXECUTED)
+        if source not in (EXECUTED, AGENT_REPORTED):
+            raise ValueError(f'unknown evidence_source {source!r}')
+        executed = source == EXECUTED
+        bound = [('flow_id', fid), ('status', flow['status']), ('run_id', last.get('run_id')), ('commit', last.get('commit'))]
+        if executed:
+            bound.append(('test_file', flow.get('test_file')))
+        for key, expected in bound:
             if not expected or receipt.get(key) != expected:
                 errors.append(f'{fid}: result {key} does not match registry')
         if receipt.get('flow_sha256') != flow_digest(flow):
@@ -129,21 +212,22 @@ def evidence_errors(root, flow, current):
             errors.append(f'{fid}: result does not belong to recorded run')
         if not isinstance(receipt.get('environment'), dict) or not receipt['environment'].get('target'):
             errors.append(f'{fid}: result needs environment.target')
-        if not receipt.get('command') or not receipt.get('recorded_at'):
-            errors.append(f'{fid}: result needs command and recorded_at')
-        if receipt.get('test_sha256') != digest(local_file(root, flow.get('test_file'))):
-            errors.append(f'{fid}: test changed since execution')
+        if executed:
+            if not receipt.get('command') or not receipt.get('recorded_at'):
+                errors.append(f'{fid}: result needs command and recorded_at')
+            if receipt.get('test_sha256') != digest(local_file(root, flow.get('test_file'))):
+                errors.append(f'{fid}: test changed since execution')
+        else:
+            if 'command' in receipt or 'exit_code' in receipt:
+                errors.append(f'{fid}: agent-reported result must not claim a command')
+            steps = receipt.get('steps')
+            if not receipt.get('recorded_at') or not isinstance(steps, list) or not steps or any(not isinstance(s, dict) or not s.get('do') for s in steps):
+                errors.append(f'{fid}: agent-reported result needs recorded_at and the steps taken')
         assertions = receipt.get('assertions')
-        if not isinstance(assertions, list) or not assertions:
-            raise ValueError('result needs observed assertions')
-        for assertion in assertions:
-            if not isinstance(assertion, dict) or not assertion.get('expected') or 'observed' not in assertion or type(assertion.get('passed')) is not bool:
-                raise ValueError('assertion needs expected, observed and boolean passed')
-        for assertion in assertions:
-            for field in ('case_ids', 'check_ids'):
-                if field in assertion and (not isinstance(assertion[field], list) or any(not isinstance(x, str) for x in assertion[field])):
-                    raise ValueError(f'{field} must be a list of strings')
-        if flow['status'] == 'pass' and (receipt.get('exit_code') != 0 or not all(a['passed'] for a in assertions)):
+        problem = assertion_problem(assertions)
+        if problem:
+            raise ValueError(problem)
+        if flow['status'] == 'pass' and ((executed and receipt.get('exit_code') != 0) or not all(a['passed'] for a in assertions)):
             errors.append(f'{fid}: passing result contains failed assertions or command')
         if flow['status'] == 'fail' and all(a['passed'] for a in assertions):
             errors.append(f'{fid}: failed result needs a failed assertion')
@@ -156,6 +240,8 @@ def evidence_errors(root, flow, current):
             paths.add(artifact['path'])
             if path.suffix.lower() not in ARTIFACT_TYPES or digest(path) != artifact.get('sha256'):
                 errors.append(f"{fid}: artifact type or hash invalid: {artifact['path']}")
+        if not executed and flow['status'] == 'pass' and not any(Path(p).suffix.lower() in CAPTURE_TYPES for p in paths):
+            errors.append(f'{fid}: agent-reported pass needs a captured image, video, trace or request/response recording')
         if not set(last.get('evidence') or []).issubset(paths):
             errors.append(f'{fid}: evidence is not bound to result')
     except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:

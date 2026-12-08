@@ -20,7 +20,7 @@ and log a tool gap.
 """
 import argparse
 import builtins
-from ct_core import CATEGORIES, identity, evidence_errors, local_file
+from ct_core import AGENT_REPORTED, CATEGORIES, identity, evidence_errors, local_file, receipt_source
 import fnmatch
 import json
 import os
@@ -53,6 +53,8 @@ def main():
     parser.add_argument("--file", default=".clickthrough/flows.yaml")
     parser.add_argument("--json", action="store_true", help="emit machine-readable validation and verdict")
     parser.add_argument("--require-ready", action="store_true", help="exit 2 unless the release verdict is READY")
+    parser.add_argument("--accept-agent-reported", action="store_true",
+                        help="let passes an agent recorded with its own tools (ct.py record) count toward READY")
     args = parser.parse_args()
     if args.require_ready and args.stage != "evaluate":
         parser.error("--require-ready requires --stage evaluate")
@@ -247,18 +249,22 @@ def main():
             test_file = f.get("test_file")
             if not test_file and f.get("status") == "untested" and stage == 3:
                 continue  # partial audits may be reported but cannot pass the release gate
+            if not test_file and f.get("status") in ("pass", "fail") and receipt_source(root, f) == AGENT_REPORTED:
+                continue  # a recorded walk has no test; its receipt is checked below
             if not test_file:
                 err(f"{f.get('id')}: {f.get('status')} but no test_file")
             elif not os.path.exists(os.path.join(root, test_file)):
                 err(f"{f.get('id')}: test file does not exist: {test_file}")
 
     # ---- results ----------------------------------------------------------
+    sources = {}  # flow id -> executed | agent_reported, for flows with a receipt
     if stage >= 3:
         current = identity(root)
         for f in flows:
             fid, status = f.get("id"), f.get("status")
             if status in ("pass", "fail"):
                 errors.extend(evidence_errors(root, f, current))
+                sources[fid] = receipt_source(root, f)
             last = f.get("last_run") or {}
             evidence = last.get("evidence") or []
             if isinstance(evidence, str):
@@ -563,6 +569,7 @@ def main():
         print(f"ERROR {line}")
 
     verdict = "CANNOT TELL (evaluation not complete)"
+    ready = False
     if stage >= 3 and flows:
         serious = [b for b in bug_list if b.get("status") in ("open", "wont_fix") and b.get("severity") in ("critical", "high")]
         p0 = [f for f in flows if f.get("priority") == "P0"]
@@ -600,16 +607,32 @@ def main():
                 verdict = "READY"
         else:
             verdict = "CANNOT TELL (P0 flows not verified)"
+        ready = verdict == "READY"
+        reported = [f["id"] for f in flows if f.get("status") == "pass" and sources.get(f["id"]) == AGENT_REPORTED]
+        if ready and reported:
+            passes = sum(1 for f in flows if f.get("status") == "pass")
+            if args.accept_agent_reported:
+                verdict = (f"READY ({len(reported)} of {passes} passes agent-reported, not executed by a test; "
+                           "accepted with --accept-agent-reported)")
+            else:
+                ready = False
+                verdict = (f"CANNOT TELL ({len(reported)} of {passes} passes are agent-reported, not executed by a test: "
+                           + ", ".join(reported[:10]) + (" ..." if len(reported) > 10 else "")
+                           + "; rerun them as tests, or accept them with --accept-agent-reported)")
         print(f"Verdict from the registry: {verdict}")
 
     print(f"{len(errors)} error(s), {len(warnings)} warning(s)")
     if args.json:
         builtins.print(json.dumps({"version": 1, "verdict": verdict, "errors": errors, "warnings": warnings,
-            "coverage": {"total": len(flows), "executed": sum(f.get("status") in tested_statuses for f in flows),
+            "coverage": {"total": len(flows),
+                         "executed": sum(f.get("status") in tested_statuses and sources.get(f["id"]) != AGENT_REPORTED for f in flows),
+                         "agent_reported": sum(sources.get(f["id"]) == AGENT_REPORTED for f in flows),
                          **dict(Counter(f.get("status") for f in flows))},
-            "flows": [{"id": f["id"], "status": f.get("status"), "finding": f.get("finding", "")} for f in flows],
+            "flows": [{"id": f["id"], "status": f.get("status"), "finding": f.get("finding", ""),
+                       "evidence_source": sources.get(f["id"])} for f in flows],
+            "evidence_sources": {src: [fid for fid, s in sources.items() if s == src] for src in ("executed", AGENT_REPORTED)},
             "bugs": [{"id": b.get("id"), "status": b.get("status"), "severity": b.get("severity")} for b in bug_list]}))
-    sys.exit(1 if errors else (2 if args.require_ready and verdict != "READY" else 0))
+    sys.exit(1 if errors else (2 if args.require_ready and not ready else 0))
 
 
 if __name__ == "__main__":

@@ -1,0 +1,200 @@
+"""Agent-reported receipts (`ct.py record`) and how the gate keeps them apart from executed ones."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+import yaml
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / 'scripts'))
+from ct_core import CATEGORIES, identity
+
+RUNNER = str(ROOT / 'scripts/ct.py')
+CHECK = str(ROOT / 'scripts/ct-check.py')
+TEST = ("import json, os\nfrom pathlib import Path\nvalue=Path('value.txt').read_text()\n"
+        "Path(os.environ['CT_ASSERTIONS_FILE']).write_text(json.dumps([{'expected':'saved value is correct',"
+        "'observed':value,'passed':value=='correct','case_ids':['S1-C1','G1-C1']}]))\n")
+
+
+class RecordTest(unittest.TestCase):
+    def call(self, root, *args):
+        return subprocess.run(list(args), cwd=root, text=True, capture_output=True)
+
+    def project(self, root, test_file=False):
+        """One P0 flow, everything else complete, flow untested. Returns the run id."""
+        ct = root / '.clickthrough'
+        (ct / 'cases').mkdir(parents=True)
+        (root / 'value.txt').write_text('correct')
+        flow = {'id': 'F1', 'goal': 'G1', 'persona': 'P1', 'priority': 'P0', 'variant': 'normal', 'status': 'untested',
+                'start': 'shell', 'surfaces': ['S1'], 'steps': [{'do': 'read saved value', 'see': 'correct'}]}
+        if test_file:
+            (root / 'clickthrough-tests').mkdir()
+            (root / 'clickthrough-tests/F1.py').write_text(TEST)
+            flow['test_file'] = 'clickthrough-tests/F1.py'
+        registry = {'version': 2, 'product': {'purpose': 'Read a saved value', 'intent_sources': ['value.txt']},
+                    'run': {'boot': 'none', 'base_url': 'local-files'}, 'personas': [{'id': 'P1'}],
+                    'targets': [{'name': 'local', 'data': 'writable-test', 'confirmed_by': 'fixture'}],
+                    'surfaces': [{'id': 'S1', 'type': 'cli', 'source': 'both', 'location': 'read-value', 'cases': '.clickthrough/cases/S1.yaml'}],
+                    'goals': [{'id': 'G1', 'cases': '.clickthrough/cases/G1.yaml'}], 'flows': [flow]}
+        for eid in ('S1', 'G1'):
+            (ct / 'cases' / (eid + '.yaml')).write_text(yaml.safe_dump({'id': eid, 'cases': [{'id': eid + '-C1', 'flow': 'F1', 'expectation': 'saved value is correct'}]}))
+        (ct / 'coverage.yaml').write_text(yaml.safe_dump({'checks': [{'id': c, 'category': c, 'status': 'not_applicable', 'reason': 'fixture only tests a local read'} for c in CATEGORIES]}))
+        source = identity(root)
+        registry['inventory_review'] = {**source, 'reviewer': 'fixture reviewer', 'notes': 'one CLI command, all inputs reviewed'}
+        (ct / 'inventory.json').write_text(json.dumps({**source, 'items': [{'kind': 'cli', 'what': 'read-value', 'where': 'value.txt:1'}]}))
+        (ct / 'flows.yaml').write_text(yaml.safe_dump(registry))
+        out = self.call(root, 'bash', str(ROOT / 'scripts/new-run.sh'), '--project', str(root), '--mode', 'continue')
+        self.assertEqual(out.returncode, 0, out.stderr)
+        return Path(out.stdout.strip()).name
+
+    def walk(self, root, run_id, passed=True, capture='home.png'):
+        """Write what an agent saw with its own browser tool, as files under the run."""
+        walk = root / '.clickthrough/runs' / run_id / 'walk'
+        walk.mkdir()
+        (walk / 'observations.json').write_text(json.dumps({
+            'tool': 'browser tool of the coding agent',
+            'steps': [{'do': 'run read-value', 'saw': 'the word correct'}],
+            'assertions': [{'expected': 'saved value is correct', 'observed': 'correct' if passed else 'broken',
+                            'passed': passed, 'case_ids': ['S1-C1', 'G1-C1']}]}))
+        args = ['--observations', f'.clickthrough/runs/{run_id}/walk/observations.json']
+        if capture:
+            (walk / capture).write_bytes(b'\x89PNG\r\n\x1a\nfixture capture')
+            args += ['--artifact', f'.clickthrough/runs/{run_id}/walk/{capture}']
+        return args
+
+    def record(self, root, run_id, *extra):
+        return self.call(root, sys.executable, RUNNER, '--project', str(root), 'record', '--flow', 'F1', '--run-id', run_id,
+                         '--target', 'local', '--environment', 'local fixture v1', '--update', *extra)
+
+    def gate(self, root, *flags):
+        out = self.call(root, sys.executable, CHECK, '--file', str(root / '.clickthrough/flows.yaml'), '--json', *flags)
+        return out.returncode, json.loads(out.stdout)
+
+    def flow(self, root):
+        return yaml.safe_load((root / '.clickthrough/flows.yaml').read_text())['flows'][0]
+
+    def receipt_path(self, root):
+        return root / self.flow(root)['last_run']['result']
+
+    def test_recorded_pass_reaches_registry_with_label(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            run_id = self.project(root)
+            out = self.record(root, run_id, *self.walk(root, run_id))
+            self.assertEqual(out.returncode, 0, out.stderr)
+            self.assertEqual(self.flow(root)['status'], 'pass')
+            receipt = json.loads(self.receipt_path(root).read_text())
+            self.assertEqual(receipt['evidence_source'], 'agent_reported')
+            self.assertNotIn('command', receipt)
+            self.assertEqual(receipt['steps'][0]['do'], 'run read-value')
+            code, result = self.gate(root)
+            self.assertEqual(code, 0, result)
+            self.assertEqual(result['evidence_sources'], {'executed': [], 'agent_reported': ['F1']})
+            self.assertEqual(result['flows'][0]['evidence_source'], 'agent_reported')
+            self.assertEqual((result['coverage']['executed'], result['coverage']['agent_reported']), (0, 1))
+
+    def test_pass_without_a_capture_is_refused(self):
+        for capture in (None, 'notes.txt'):
+            with self.subTest(capture=capture), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                run_id = self.project(root)
+                out = self.record(root, run_id, *self.walk(root, run_id, capture=capture))
+                self.assertNotEqual(out.returncode, 0)
+                self.assertIn('capture', out.stderr)
+                self.assertEqual(self.flow(root)['status'], 'untested')
+                self.assertFalse(list((root / '.clickthrough/runs' / run_id).rglob('result.json')))
+
+    def test_removing_the_capture_from_a_receipt_invalidates_the_pass(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            run_id = self.project(root)
+            self.assertEqual(self.record(root, run_id, *self.walk(root, run_id)).returncode, 0)
+            path = self.receipt_path(root)
+            receipt = json.loads(path.read_text())
+            receipt['artifacts'] = [a for a in receipt['artifacts'] if not a['path'].endswith('.png')]
+            path.write_text(json.dumps(receipt))
+            code, result = self.gate(root)
+            self.assertEqual(code, 1)
+            self.assertTrue(any('needs a captured image' in e for e in result['errors']), result)
+
+    def test_gate_needs_explicit_flag_for_agent_reported_passes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            run_id = self.project(root)
+            self.assertEqual(self.record(root, run_id, *self.walk(root, run_id)).returncode, 0)
+            code, result = self.gate(root, '--require-ready')
+            self.assertEqual(code, 2, result)
+            self.assertNotEqual(result['verdict'], 'READY')
+            self.assertIn('agent-reported', result['verdict'])
+            self.assertIn('--accept-agent-reported', result['verdict'])
+            code, result = self.gate(root, '--require-ready', '--accept-agent-reported')
+            self.assertEqual(code, 0, result)
+            self.assertTrue(result['verdict'].startswith('READY (1 of 1 passes agent-reported'), result['verdict'])
+
+    def test_recorded_failure_is_kept_as_a_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            run_id = self.project(root)
+            out = self.record(root, run_id, *self.walk(root, run_id, passed=False, capture=None))
+            self.assertEqual(out.returncode, 1, out.stderr)
+            self.assertEqual(self.flow(root)['status'], 'fail')
+            code, result = self.gate(root, '--require-ready', '--accept-agent-reported')
+            self.assertNotEqual(code, 0)
+            self.assertNotEqual(result['verdict'], 'READY')
+
+    def test_relabelling_a_recorded_receipt_as_executed_needs_a_test(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            run_id = self.project(root)
+            self.assertEqual(self.record(root, run_id, *self.walk(root, run_id)).returncode, 0)
+            path = self.receipt_path(root)
+            receipt = json.loads(path.read_text())
+            receipt['evidence_source'] = 'executed'
+            path.write_text(json.dumps(receipt))
+            code, result = self.gate(root)
+            self.assertEqual(code, 1)
+            self.assertTrue(any('no test_file' in e for e in result['errors']), result)
+
+    def test_legacy_unlabeled_executed_receipt_still_validates(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            run_id = self.project(root, test_file=True)
+            out = self.call(root, sys.executable, RUNNER, '--project', str(root), 'run', '--flow', 'F1', '--run-id', run_id,
+                            '--target', 'local', '--environment', 'local fixture v1', '--update', '--',
+                            sys.executable, 'clickthrough-tests/F1.py')
+            self.assertEqual(out.returncode, 0, out.stderr)
+            path = self.receipt_path(root)
+            receipt = json.loads(path.read_text())
+            self.assertEqual(receipt['evidence_source'], 'executed')
+            del receipt['evidence_source']
+            path.write_text(json.dumps(receipt))
+            code, result = self.gate(root, '--require-ready')
+            self.assertEqual((code, result['verdict']), (0, 'READY'), result)
+            self.assertEqual(result['evidence_sources'], {'executed': ['F1'], 'agent_reported': []})
+
+    def test_product_change_makes_recorded_receipt_stale(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            run_id = self.project(root)
+            self.assertEqual(self.record(root, run_id, *self.walk(root, run_id)).returncode, 0)
+            (root / 'value.txt').write_text('broken')
+            code, result = self.gate(root, '--require-ready', '--accept-agent-reported')
+            self.assertEqual(code, 1)
+            self.assertTrue(any('stale' in e for e in result['errors']), result)
+
+    def test_record_reuses_target_guards(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            run_id = self.project(root)
+            args = self.walk(root, run_id)
+            out = self.call(root, sys.executable, RUNNER, '--project', str(root), 'record', '--flow', 'F1', '--run-id', run_id,
+                            '--target', 'staging', '--environment', 'staging', *args)
+            self.assertNotEqual(out.returncode, 0)
+            self.assertIn('confirmed_by', out.stderr)
+
+
+if __name__ == '__main__':
+    unittest.main()
