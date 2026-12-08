@@ -110,6 +110,18 @@ class CheckTest(unittest.TestCase):
         self.assertEqual(code, 0, out)
         self.assertEqual(self.verdict(out), "READY")
 
+    def test_a_flow_with_no_status_is_an_error_not_a_traceback(self):
+        def drop_status(root):
+            path = root / ".clickthrough/flows.yaml"
+            data = yaml.safe_load(path.read_text())
+            del data["flows"][0]["status"]
+            path.write_text(yaml.safe_dump(data))
+        code, out = self.run_check(BASE, mutate=drop_status)
+        self.assertNotIn("Traceback", out)
+        self.assertEqual(code, 1, out)
+        self.assertIn("ERROR F1: status `None` is not one of", out)
+        self.assertEqual(self.verdict(out), "CANNOT TELL (fix the errors above first)")
+
     def test_empty_registry_has_errors(self):
         code, out = self.run_check({"version": 1, "product": {"purpose": ""}}, stage="discover")
         self.assertEqual(code, 1)

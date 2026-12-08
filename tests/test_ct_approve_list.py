@@ -15,6 +15,7 @@ from ct_core import atomic_json, content_digest, hash_artifacts, support_digest 
 
 APPROVE = ROOT / "scripts" / "ct-approve.py"
 INVENTORY = ROOT / "scripts" / "ct-inventory.py"
+CHECK = ROOT / "scripts" / "ct-check.py"
 
 REGISTRY = ("surfaces:\n  - {id: S1, cases: .clickthrough/cases/S1.yaml}\n  - {id: S2, cases: .clickthrough/cases/S2.yaml}\n"
             "flows:\n  - {id: F1, priority: P0, surfaces: [S1, S2]}\n")
@@ -228,6 +229,27 @@ class ListTest(unittest.TestCase):
         data = self.listing()
         self.assertEqual(data["tests_waiting"], ["F1"])
         self.assertEqual(data["tests"][0]["status"], "helpers_changed")
+
+    def test_hashes_that_are_not_strings_are_changed_not_a_traceback(self):
+        self.approve_test_file(b"def total():\n    return 90\n")
+        self.failure_on_record("0" * 64)   # the gate pins F1 and compares the helpers
+        registry = self.root / ".clickthrough" / "flows.yaml"
+        registry.write_text(registry.read_text().replace("priority: P0,", "priority: P0, status: fail,"))
+        for field, status in (("test_sha256", "test_changed"), ("test_support_sha256", "helpers_changed")):
+            with self.subTest(field=field):
+                self.approve_test_file_again()
+                self.edit_pin(lambda pin: pin.update({field: [1]}))
+                data = self.listing()
+                self.assertEqual(data["tests"][0]["status"], status)
+                self.assertEqual(data["tests_waiting"], ["F1"])
+                check = subprocess.run([sys.executable, str(CHECK), "--stage", "evaluate", "--json"], cwd=self.root,
+                                       capture_output=True, text=True)
+                self.assertNotIn("Traceback", check.stderr)
+                self.assertIn("verdict", json.loads(check.stdout))
+
+    def approve_test_file_again(self):
+        result = self.cli("test", "F1", "--by", "product owner, after reading the diff", "--on", "2026-01-04")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_nothing_approved_says_so(self):
         result = self.cli("list")

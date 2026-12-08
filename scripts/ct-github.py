@@ -121,19 +121,32 @@ def uncommitted_product_changes(project):
     to it, leaving out what the product fingerprint leaves out (ct_core.left_out_of_product): Clickthrough's
     own folders at the root only, .mcp.json at the root and untracked tool caches. A nested src/.agents/
     file is product. git status names paths from the repository root, so the project's prefix is taken off
-    first. A rename or copy counts when either side is product, and when it crosses the project's edge."""
+    first. A rename or copy counts when either side is product, and when it crosses the project's edge.
+
+    When in doubt a path counts: only a path positively known to be outside the project, or left out, is
+    dropped. With core.ignorecase the prefix is compared as Git compares it (rev-parse spells it as the disk
+    does, the index may differ in case); without it, a path that matches the prefix only when case is
+    ignored cannot be placed, so it is reported as it stands."""
     code, prefix = git(project, "rev-parse", "--show-prefix")
     if code != 0:
         raise Refusal("`git rev-parse` failed, so it is unknown whether the tree matches HEAD.")
-    prefix = prefix.strip()
+    prefix = prefix[:-1] if prefix.endswith("\n") else prefix   # only the line ending: a name may start with a space
+    code, ignorecase = git(project, "config", "--bool", "core.ignorecase")
+    ignorecase = code == 0 and ignorecase.strip() == "true"
     code, out = git(project, "status", "--porcelain=v1", "-z", "--untracked-files=all")
     if code != 0:
         raise Refusal("`git status` failed, so it is unknown whether the tree matches HEAD.")
     entries, paths, left_out = out.split("\0"), [], left_out_of_product(project)
 
+    unsure = object()
+
     def inside(path):
-        """The project-relative path, or None for a path outside the project."""
-        return path[len(prefix):] if path.startswith(prefix) else None
+        """The project-relative path, None for a path outside the project, or `unsure`."""
+        if path.startswith(prefix):
+            return path[len(prefix):]
+        if path[:len(prefix)].lower() == prefix.lower():
+            return path[len(prefix):] if ignorecase else unsure
+        return None
 
     i = 0
     while i < len(entries):
@@ -145,7 +158,11 @@ def uncommitted_product_changes(project):
         if entry[0] in "RC" or entry[1] in "RC":
             sides.append(entries[i] if i < len(entries) else "")  # the original path follows a rename or copy
             i += 1
-        mine = [inside(side) for side in sides if side]
+        placed = [(side, inside(side)) for side in sides if side]
+        if any(rel is unsure for _, rel in placed):
+            paths.append(placed[0][0])   # cannot tell whether it is in the project: it counts, as Git names it
+            continue
+        mine = [rel for _, rel in placed]
         if all(rel is None for rel in mine):
             continue  # entirely outside the project
         crosses = any(rel is None for rel in mine)

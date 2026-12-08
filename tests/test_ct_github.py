@@ -465,6 +465,41 @@ class SubfolderProjectTests(unittest.TestCase):
         self.assertTrue(GH.uncommitted_product_changes(self.project))
 
 
+class ProjectFolderNameTests(unittest.TestCase):
+    """The project's folder name as Git spells it: a leading space, and a case that differs on a disk that ignores case."""
+
+    def repo_with(self, folder):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        os.makedirs(os.path.join(tmp.name, folder))
+        with open(os.path.join(tmp.name, folder, "app.txt"), "w") as handle:
+            handle.write("hello\n")
+        git(tmp.name, "init", "-q")
+        git(tmp.name, "add", "-A")
+        git(tmp.name, "commit", "-q", "-m", "initial")
+        with open(os.path.join(tmp.name, folder, "app.txt"), "a") as handle:
+            handle.write("changed\n")
+        return tmp.name
+
+    def test_a_leading_space_in_the_project_folder_is_kept(self):
+        repo = self.repo_with(" lead")
+        self.assertEqual(GH.uncommitted_product_changes(os.path.join(repo, " lead")), ["app.txt"])
+
+    def test_a_project_folder_spelt_in_another_case_still_shows_the_change(self):
+        repo = self.repo_with("App")
+        project = os.path.join(repo, "app")
+        if not os.path.isdir(project):
+            self.skipTest("this disk is case-sensitive, so app/ and App/ are different folders")
+        # Renamed on disk only by case: rev-parse now says app/, the index (and git status) still say App/.
+        os.rename(os.path.join(repo, "App"), os.path.join(repo, "moving"))
+        os.rename(os.path.join(repo, "moving"), project)
+        self.assertEqual(git(project, "rev-parse", "--show-prefix"), "app/")
+        self.assertTrue(GH.uncommitted_product_changes(project))
+        # Git told not to ignore case: the entry cannot be placed with confidence, so it still counts.
+        git(repo, "config", "core.ignorecase", "false")
+        self.assertTrue(GH.uncommitted_product_changes(project))
+
+
 class TreeBindingTests(Fixture):
     def test_uncommitted_change_refuses(self):
         with open(os.path.join(self.project, "app.txt"), "a") as handle:
