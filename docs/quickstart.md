@@ -48,6 +48,8 @@ Each flow has a unique `id`, a `title`, an optional `viewport`, and `steps`:
 | `goto` | `path` | Open a path on the configured app |
 | `fill` | `selector`, `value` | Enter text |
 | `click` | `selector` | Activate a control |
+| `select` | `selector`, `value` (an option's value or label, or a list for a multiple select) | Choose in a `<select>` |
+| `upload` | `selector`, `files` (1 to 5) | Attach files to a file input: `{"path"}` for a fixture in the project, or `{"name", "mime", "bytes"}` for a file generated in memory |
 | `reload` | none | Reload the page |
 | `back`, `forward` | none | Go one page back or forward in the browser history. With no page to go to, the step is not checked |
 | `clear_cookies` | optional `name` | Remove all the actor's browser cookies, or the one named. The server-side session is unchanged |
@@ -163,6 +165,28 @@ If a sign-in fails, the run fails (exit 1), the session entry shows the failed
 step, and every journey that names it is `not_checked`: it did not run. A journey
 that signs out, or changes the account, ends the shared server session for the
 journeys after it, so give such a journey its own sign-in steps instead.
+
+**Dropdowns and uploads.** `select` sets a `<select>` by option value or label.
+`upload` attaches files to an `<input type="file">`. A file is either a fixture,
+`{"path": "fixtures/photo.png"}`, which must be project-relative, inside the
+project and listed in `sandbox_files` (so its hash is in the report and it is
+copied into the container), or generated in memory from a name, a media type and
+a size, which is how upload limits are tested without committing large files:
+
+```json
+{"action": "upload", "selector": "#attachment", "files": [{"name": "too-big.pdf", "mime": "application/pdf", "bytes": 10485761}]},
+{"action": "click", "selector": "#send"},
+{"action": "text", "selector": "#error", "value": "Files can be at most 10 MB."},
+{"action": "upload", "selector": "#attachment", "files": [{"name": "empty.txt", "mime": "text/plain", "bytes": 0}]},
+{"action": "click", "selector": "#send"},
+{"action": "text", "selector": "#error", "value": "The file is empty."}
+```
+
+A generated file is a repeating text pattern of exactly `bytes` bytes (0 to
+50,000,000 per step in total; larger files need a fixture). Its content is not a
+valid PDF or image whatever the name and media type say, so it tests size, name
+and declared-type handling, not parsing. Names may contain any characters except
+`/` and `\`, up to 200 characters, so non-ASCII names can be tested.
 
 **Back, forward and lost sessions.** `back` and `forward` test what a page does
 when it is reached through the history, such as a form resubmitted after Back.

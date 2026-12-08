@@ -40,12 +40,16 @@ DEFAULT_ACTOR = 'user'
 MAX_ACTORS = 5
 ACTOR_STEPS = ('goto', 'fill', 'click', 'reload', 'text', 'count', 'usable', 'accessibility', 'denied',
                'clock_install', 'clock_advance', 'press', 'focused', 'submit_twice',
-               'back', 'forward', 'clear_cookies', 'save_cookies', 'restore_cookies')
+               'back', 'forward', 'clear_cookies', 'save_cookies', 'restore_cookies', 'select', 'upload')
 STEP_FIELDS = {'denied': {'path', 'method', 'status', 'redirect_to', 'selector', 'value', 'absent_text', 'body'},
                'together': {'steps', 'expect_status'}, 'clock_install': {'time'}, 'clock_advance': {'by'},
                'press': {'key', 'times'}, 'focused': {'selector'}, 'submit_twice': {'selector', 'expect_status'},
                'back': set(), 'forward': set(), 'clear_cookies': {'name'}, 'save_cookies': {'label'},
-               'restore_cookies': {'label'}}
+               'restore_cookies': {'label'}, 'select': {'selector', 'value'}, 'upload': {'selector', 'files'}}
+# Playwright refuses in-memory uploads above 50 MB in total; larger files need a fixture path.
+MAX_UPLOAD_BYTES = 50_000_000
+MAX_UPLOAD_FILES = 5
+UPLOAD_PATTERN = b'Clickthrough synthetic upload. '
 COOKIE_LABEL = 'default'
 COOKIE_NOTE = ('Cookie steps act on the browser only. clear_cookies simulates the browser losing its session; the '
                'server-side session is unchanged. restore_cookies puts back cookies saved earlier in the same journey, '
@@ -150,6 +154,74 @@ def validate_denied(step):
         raise ValueError('denied: body must be a JSON object and only applies to POST, PUT, PATCH or DELETE')
 
 
+def validate_input_step(step):
+    action = step['action']
+    if not (isinstance(step.get('selector'), str) and step['selector'].strip()):
+        raise ValueError(f'{action}: selector must be a nonempty string')
+    if action == 'select':
+        value = step.get('value')
+        values = value if isinstance(value, list) else [value]
+        if not values or len(values) > 20 or not all(isinstance(v, str) and len(v) <= 500 for v in values):
+            raise ValueError('select: value must be an option value or label, or a list of up to 20 of them')
+        return
+    files = step.get('files')
+    if not isinstance(files, list) or not 1 <= len(files) <= MAX_UPLOAD_FILES or not all(isinstance(f, dict) for f in files):
+        raise ValueError(f'upload: files must be a list of 1 to {MAX_UPLOAD_FILES} objects')
+    total = 0
+    for file in files:
+        if set(file) == {'path'}:
+            path = file['path']
+            if not isinstance(path, str) or not path or path.startswith(('/', '~')) or '\\' in path \
+                    or '..' in Path(path).parts or len(path) > 500:
+                raise ValueError('upload: path must be a project-relative file inside the project, listed in sandbox_files')
+        elif set(file) == {'name', 'mime', 'bytes'}:
+            name, size = file['name'], file['bytes']
+            if not isinstance(name, str) or not name.strip() or len(name) > 200 or name in ('.', '..') \
+                    or any(c in name for c in '/\\') or any(ord(c) < 32 or ord(c) == 127 for c in name):
+                raise ValueError('upload: name must be a file name of at most 200 characters without / or \\')
+            if not isinstance(file['mime'], str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9.+-]{0,63}/[A-Za-z0-9][A-Za-z0-9.+-]{0,63}', file['mime']):
+                raise ValueError('upload: mime must be a media type such as image/png or text/csv')
+            if isinstance(size, bool) or not isinstance(size, int) or not 0 <= size <= MAX_UPLOAD_BYTES:
+                raise ValueError(f'upload: bytes must be an integer from 0 to {MAX_UPLOAD_BYTES}')
+            total += size
+        else:
+            raise ValueError('upload: each file is either {"path"} (a fixture in the project) or {"name", "mime", "bytes"} '
+                             '(generated in memory)')
+    if total > MAX_UPLOAD_BYTES:
+        raise ValueError(f'upload: generated files in one step may total at most {MAX_UPLOAD_BYTES} bytes')
+
+
+def upload_payload(step, root):
+    """Arguments for set_input_files: generated files as in-memory buffers, fixtures as absolute paths that were
+    checked to be regular files inside the project."""
+    root = Path(root).resolve()
+    payload = []
+    for file in step['files']:
+        if 'path' in file:
+            target = (root / file['path']).resolve()
+            if not target.is_relative_to(root) or not target.is_file():
+                raise NotChecked(f'upload: not checked: {file["path"]} is not a file inside the project')
+            payload.append(str(target))
+        else:
+            size = file['bytes']
+            data = (UPLOAD_PATTERN * (size // len(UPLOAD_PATTERN) + 1))[:size]
+            payload.append({'name': file['name'], 'mimeType': file['mime'], 'buffer': data})
+    if not all(isinstance(item, str) for item in payload) and not all(isinstance(item, dict) for item in payload):
+        # Playwright takes paths or buffers in one call, not both: read the fixtures into memory.
+        payload = [item if isinstance(item, dict) else
+                   {'name': Path(item).name, 'mimeType': 'application/octet-stream', 'buffer': Path(item).read_bytes()}
+                   for item in payload]
+    return payload
+
+
+def describe_upload(step):
+    def one(file):
+        if 'path' in file:
+            return file['path']
+        return f'{file.get("name")} ({file.get("bytes")} bytes, {file.get("mime")}, generated)'
+    return f'Attach {", ".join(one(f) for f in step.get("files", []) if isinstance(f, dict))} to {step.get("selector", "")}'
+
+
 def validate_step(step):
     action = step.get('action')
     if action not in ('goto', 'fill', 'click', 'reload', 'text', 'count', 'usable', *FAULT_FIELDS, *STEP_FIELDS):
@@ -169,6 +241,8 @@ def validate_step(step):
         extra = set(step) - {'action', 'actor', *ID_FIELDS} - STEP_FIELDS[action]
         if extra:
             raise ValueError(f'{action}: unsupported fields {sorted(extra)}')
+    if action in ('select', 'upload'):
+        validate_input_step(step)
     if action in ('focused', 'submit_twice') and not (isinstance(step.get('selector'), str) and step['selector'].strip()):
         raise ValueError(f'{action}: selector must be a nonempty string')
     if action == 'press':
@@ -387,6 +461,13 @@ def read_config(path):
         validate_fault_order(flow['steps'])
         validate_actors(flow)
     validate_sessions(data)
+    declared = data.get('sandbox_files', [])
+    for flow in data['flows']:
+        for step in flow['steps']:
+            for file in step.get('files', []) if step.get('action') == 'upload' else []:
+                # A fixture is part of the test: listing it binds its hash into the report and copies it into the sandbox.
+                if 'path' in file and file['path'] not in declared:
+                    raise ValueError(f'{flow["id"]}: upload fixture {file["path"]} must be listed in sandbox_files')
     return data
 
 
@@ -878,6 +959,8 @@ def describe_step(step):
             'focused': f'Confirm keyboard focus is on {selector}',
             'submit_twice': f'Submit twice: two clicks on {selector}, back to back'
                             + (f'; one refusal with status {step["expect_status"]} is expected' if 'expect_status' in step else ''),
+            'select': f'Choose {"; ".join(f"“{v}”" for v in (value if isinstance(value, list) else [value]))} in {selector}',
+            'upload': describe_upload(step),
             'back': 'Go back one page in the browser history', 'forward': 'Go forward one page in the browser history',
             'clear_cookies': ('Remove the browser cookie ' + step['name'] if step.get('name') else 'Remove all browser cookies')
                              + ' (the server-side session is unchanged)',
@@ -1028,6 +1111,10 @@ def run_step(step, index, flow, actors, origin, expect, faults, clocks, folder, 
     elif action == 'usable':
         expect(locator).to_be_visible()
         locator.click(trial=True)  # Checks occlusion and actionability without activation.
+    elif action == 'select':
+        locator.select_option(step['value'])
+    elif action == 'upload':
+        locator.set_input_files(upload_payload(step, memory['root']))
     elif action in ('back', 'forward'):
         before = page.url
         response = page.go_back() if action == 'back' else page.go_forward()
@@ -1127,7 +1214,7 @@ def run_step(step, index, flow, actors, origin, expect, faults, clocks, folder, 
         clocks.assertion(actor, index)
 
 
-def run_flow(browser, expect, flow, origin, out, report, axe_source, states=None, results=None, capture=None):
+def run_flow(browser, expect, flow, origin, out, report, axe_source, states=None, results=None, capture=None, root=None):
     """Run one journey. states: {session name: storage state} of the sessions signed in for this app process.
     results: the list the result joins (the report's flows unless this is a session sign-in). capture: called with
     the storage state after a sign-in whose every step passed."""
@@ -1151,7 +1238,7 @@ def run_flow(browser, expect, flow, origin, out, report, axe_source, states=None
     faults = Faults()
     clocks = Clocks(flow.get('server_time'))
     result['accessibility'] = []
-    actors, expected, memory = {}, [], {}
+    actors, expected, memory = {}, [], {'root': root or Path.cwd()}
     try:
         for name in flow_actors(flow):
             actors[name] = open_actor(browser, flow, folder, name, faults, clocks, origin,
@@ -1275,7 +1362,7 @@ def run_browser(config, root, out, report):
             browser = pw.chromium.launch()
             states = sign_in(browser, expect, config, config['base_url'], out, report, axe_source)
             for flow in config['flows']:
-                run_flow(browser, expect, flow, config['base_url'], out, report, axe_source, states)
+                run_flow(browser, expect, flow, config['base_url'], out, report, axe_source, states, root=root)
             browser.close()
     finally:
         stop(process)

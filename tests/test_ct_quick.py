@@ -810,6 +810,12 @@ class FakeLocator:
         if not trial:
             self.page.app.clicks.append((self.page.actor, self.selector))
 
+    def select_option(self, value):
+        self.page.app.selected.append((self.selector, value))
+
+    def set_input_files(self, files):
+        self.page.app.uploads.append((self.selector, files))
+
     def dblclick(self):
         for _ in range(2):
             self.page.app.clicks.append((self.page.actor, self.selector))
@@ -957,6 +963,7 @@ class FakeApp:
         self.requests, self.clicks, self.fetches, self.waited = [], [], [], []
         self.hops, self.xhr, self.fetch_bodies = {}, {}, {}
         self.tab_order, self.after_click, self.history = [], {}, {}
+        self.selected, self.uploads = [], []
 
     def fetch(self, context, url, **kw):
         self.fetches.append((context.index, url, kw))
@@ -1807,6 +1814,99 @@ class HistoryAndCookieTests(unittest.TestCase):
                 self.assertEqual(flow['status'], 'not_checked')
                 self.assertIn(f'{action}: not checked: there is no page to go {action} to', flow['error'])
                 self.assertEqual([e['status'] for e in flow['step_log']], ['done', 'not checked', 'not run'])
+
+
+class SelectAndUploadTests(unittest.TestCase):
+    GENERATED = {'name': 'résumé 文書.pdf', 'mime': 'application/pdf', 'bytes': 1000}
+
+    def read(self, step, sandbox_files=('fixtures/photo.png',)):
+        with tempfile.TemporaryDirectory() as tmp:
+            file = Path(tmp) / 'config.json'
+            file.write_text(json.dumps(dict(config_with([GOTO, step, TITLE]), sandbox_files=list(sandbox_files))))
+            return quick.read_config(file)
+
+    def test_select_and_upload_validate(self):
+        upload = lambda *files: {'action': 'upload', 'selector': '#file', 'files': list(files)}
+        self.read({'action': 'select', 'selector': '#country', 'value': 'de'})
+        self.read({'action': 'select', 'selector': '#tags', 'value': ['a', 'b']})
+        self.read(upload({'path': 'fixtures/photo.png'}, self.GENERATED))
+        self.read(upload(dict(self.GENERATED, bytes=0)))
+        self.read(upload(dict(self.GENERATED, bytes=50_000_000)))
+        for bad, message in (
+                ({'action': 'select', 'selector': '#c'}, 'value must be an option value or label'),
+                ({'action': 'select', 'selector': '#c', 'value': 3}, 'value must be an option value or label'),
+                ({'action': 'select', 'selector': '#c', 'value': []}, 'value must be an option value or label'),
+                ({'action': 'select', 'value': 'de'}, 'selector must be a nonempty string'),
+                (upload(), 'files must be a list of 1 to 5'),
+                (upload(*[self.GENERATED] * 6), 'files must be a list of 1 to 5'),
+                (upload({'path': '../outside.png'}), 'path must be a project-relative file inside the project'),
+                (upload({'path': '/etc/passwd'}), 'path must be a project-relative file inside the project'),
+                (upload({'path': 'fixtures/other.png'}), 'must be listed in sandbox_files'),
+                (upload(dict(self.GENERATED, name='a/b.pdf')), 'name must be a file name'),
+                (upload(dict(self.GENERATED, name='a\\b.pdf')), 'name must be a file name'),
+                (upload(dict(self.GENERATED, name='x' * 201)), 'name must be a file name'),
+                (upload(dict(self.GENERATED, name='..')), 'name must be a file name'),
+                (upload(dict(self.GENERATED, bytes=50_000_001)), 'bytes must be an integer from 0 to 50000000'),
+                (upload(dict(self.GENERATED, bytes=-1)), 'bytes must be an integer'),
+                (upload(dict(self.GENERATED, bytes=30_000_000), dict(self.GENERATED, bytes=30_000_000)), 'may total at most'),
+                (upload(dict(self.GENERATED, mime='pdf')), 'mime must be a media type'),
+                (upload({'name': 'a.pdf'}), 'each file is either'),
+                (upload({'path': 'fixtures/photo.png', 'name': 'a.pdf'}), 'each file is either'),
+                (dict(upload(self.GENERATED), value='x'), 'unsupported fields')):
+            with self.subTest(bad=bad), self.assertRaises(ValueError) as caught:
+                self.read(bad)
+            self.assertIn(message, str(caught.exception))
+
+    def run_step(self, step, root):
+        app = FakeApp({'/': (200, '/', {'h1': 'Notes'})})
+        browser = FakeBrowser(app)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        report = {'status': 'running', 'mode': 'local', 'flows': []}
+        flow = {'id': 'F001', 'title': 't', 'steps': [GOTO, step, TITLE]}
+        quick.run_flow(browser, fake_expect, flow, app.origin, Path(tmp.name), report, None, root=root)
+        return report['flows'][0], app
+
+    def test_select_chooses_the_declared_options(self):
+        flow, app = self.run_step({'action': 'select', 'selector': '#country', 'value': 'Germany'}, Path.cwd())
+        self.assertEqual(flow['status'], 'pass', flow.get('error'))
+        self.assertEqual(app.selected, [('#country', 'Germany')])
+        self.assertEqual(flow['step_log'][1]['description'], 'Choose “Germany” in #country')
+
+    def test_synthetic_upload_passes_a_buffer_of_the_declared_size(self):
+        files = [self.GENERATED, {'name': 'empty.txt', 'mime': 'text/plain', 'bytes': 0},
+                 {'name': 'big.bin', 'mime': 'application/octet-stream', 'bytes': 2_000_001}]
+        flow, app = self.run_step({'action': 'upload', 'selector': '#file', 'files': files}, Path.cwd())
+        self.assertEqual(flow['status'], 'pass', flow.get('error'))
+        (selector, sent), = app.uploads
+        self.assertEqual(selector, '#file')
+        self.assertEqual([(f['name'], f['mimeType'], len(f['buffer'])) for f in sent],
+                         [(self.GENERATED['name'], 'application/pdf', 1000), ('empty.txt', 'text/plain', 0),
+                          ('big.bin', 'application/octet-stream', 2_000_001)])
+        self.assertTrue(all(isinstance(f['buffer'], bytes) for f in sent))
+        self.assertIn('(1000 bytes, application/pdf, generated)', flow['step_log'][1]['description'])
+
+    def test_fixture_upload_resolves_inside_the_project(self):
+        with tempfile.TemporaryDirectory() as project, tempfile.TemporaryDirectory() as elsewhere:
+            root = Path(project).resolve()
+            (root / 'fixtures').mkdir()
+            (root / 'fixtures/photo.png').write_bytes(b'png-bytes')
+            step = {'action': 'upload', 'selector': '#file', 'files': [{'path': 'fixtures/photo.png'}]}
+            flow, app = self.run_step(step, root)
+            self.assertEqual(flow['status'], 'pass', flow.get('error'))
+            self.assertEqual(app.uploads, [('#file', [str(root / 'fixtures/photo.png')])])
+            # A fixture and a generated file in one step are both sent as buffers.
+            flow, app = self.run_step(dict(step, files=[{'path': 'fixtures/photo.png'}, self.GENERATED]), root)
+            self.assertEqual([(f['name'], len(f['buffer'])) for f in app.uploads[0][1]],
+                             [('photo.png', 9), (self.GENERATED['name'], 1000)])
+            # A link that leaves the project, and a missing file, are not uploaded.
+            (Path(elsewhere) / 'secret.txt').write_text('outside')
+            (root / 'fixtures/link.txt').symlink_to(Path(elsewhere) / 'secret.txt')
+            for name in ('fixtures/link.txt', 'fixtures/missing.png'):
+                flow, app = self.run_step(dict(step, files=[{'path': name}]), root)
+                self.assertEqual(flow['status'], 'not_checked')
+                self.assertIn('is not a file inside the project', flow['error'])
+                self.assertEqual(app.uploads, [])
 
 
 SIGN_IN = {'steps': [{'action': 'goto', 'path': '/login'}, {'action': 'fill', 'selector': '#name', 'value': 'admin'},
