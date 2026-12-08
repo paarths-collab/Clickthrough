@@ -594,9 +594,15 @@ Things to know:
 ## Protect reviewed tests
 
 ```bash
-python scripts/ct-guard.py --base BASE_COMMIT \
-  --path clickthrough-tests --path .github/workflows --path clickthrough.json
+python3 .clickthrough/bin/ct-guard.py --base BASE_COMMIT --path clickthrough.json
 ```
+
+In an installed project the guard is `.clickthrough/bin/ct-guard.py`. It
+protects `.clickthrough/approvals.yaml`, `.clickthrough/bin`,
+`clickthrough-tests` and `.github/workflows` by default; `--path` adds more.
+The `protected-paths` job of `templates/ci-github.yml` runs the base revision's
+copy on every pull request: see "Protected paths" in
+[pull requests](pull-requests.md).
 
 Any modification to protected paths requires independent review, including
 legitimate edits. Run the guard from a trusted base checkout in protected CI,

@@ -2,13 +2,13 @@
 #
 # Copy to .github/workflows/clickthrough.yml. Receipts live under
 # .clickthrough/runs/, which is Git-ignored, so a fresh checkout has none. This job
-# therefore executes the flows itself (boot, run each flow through the runner, gate)
+# therefore executes the flows itself (ct-run-all.py: boot, run each flow, stop; then gate)
 # and only then asks whether the result is READY. Gating without running can never
 # pass.
 #
 # Look for "FILL IN" below: the toolchain setup, and how a test file is run.
 # The result appears as the job summary, as annotations on the run, and as JUnit
-# XML in the evidence artifact. See docs/pull-requests.md.
+# XML in the clickthrough-result artifact. See docs/pull-requests.md.
 #
 # Safety choices (change them only on purpose):
 #  - `pull_request`, never `pull_request_target`: a fork's code runs without
@@ -17,6 +17,11 @@
 #    update one, look up the new tag's commit in the action's own repository.
 #  - Values from the event or the registry go in `env:` or argument lists, never
 #    straight into a `run:` script.
+#  - The protected-paths job runs the guard as it was at the base revision, so a
+#    pull request cannot quieten it by editing .clickthrough/bin/. This file itself
+#    still comes from the pull request: only CODEOWNERS and branch protection stop
+#    a pull request from removing the job. See "Protected paths" in
+#    docs/pull-requests.md.
 name: user flows
 
 on:
@@ -33,6 +38,11 @@ concurrency:
 
 jobs:
   flows:
+    # The name is what branch protection lists as the check. Keep it different from
+    # the status context ct-github.py posts (`clickthrough`), so a status posted from
+    # a developer machine can never stand in for this job. See "Gate merges" in
+    # docs/github-checks.md.
+    name: clickthrough-ci
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -53,20 +63,19 @@ jobs:
       - name: Install the Clickthrough dependency
         run: python3 -m pip install 'PyYAML>=6.0,<7'
 
-      # Starts the stack as the registry's run.boot says, waits for every service
-      # check, then seeds if run.seed is declared. Only local, writable-test
-      # targets are touched.
-      - name: Start the test stack
-        run: |
-          python3 .clickthrough/bin/ct-env.py up
-          if python3 -c 'import sys, yaml; sys.exit(0 if (yaml.safe_load(open(".clickthrough/flows.yaml")).get("run") or {}).get("seed") else 1)'; then
-            python3 .clickthrough/bin/ct-env.py seed
-          fi
-
-      # One receipt per flow, written by the runner from the test's own assertions.
-      # A failing flow does not stop this step: the gate below reports it. Flows
-      # for other targets (staging, production) are not run here and stay
-      # unverified, so the verdict cannot be READY until they are covered.
+      # ct-run-all.py does what you would do by hand: starts the stack as run.boot
+      # says and waits for every service check, seeds if run.seed is declared, starts
+      # a fresh run, resets before each flow if run.reset is declared, runs each local
+      # flow through the runner (one receipt per flow, from the test's own
+      # assertions) and stops the stack. A failing flow does not fail this step: the
+      # gate below reports it. The step fails (exit 2) when the stack could not
+      # start or a flow could not be run. Flows for other targets (staging,
+      # production) are not run here and stay unverified, so the verdict cannot be
+      # READY until they are covered. When a credential named in the registry is not
+      # set (a pull request from a fork gets no secrets), no flow is run: the step
+      # exits 2 with a warning and the gate reports CANNOT TELL, not a product
+      # failure. The same command works in a pre-push hook or on your own machine:
+      # see docs/github-checks.md.
       - name: Run every flow
         env:
           # FILL IN: the command that runs ONE test file, with the file appended.
@@ -79,30 +88,9 @@ jobs:
             echo "::error title=Clickthrough not configured::Set CT_TEST_RUNNER in the Run every flow step."
             exit 1
           fi
-          run_dir="$(python3 .clickthrough/bin/ct-new-run.py --mode recheck --harness github-actions)"
-          CT_RUN_ID="$(basename "$run_dir")"
-          export CT_RUN_ID
-          python3 - <<'PY'
-          import os, shlex, subprocess, sys, yaml
-          bin_dir = ".clickthrough/bin/"
-          registry = yaml.safe_load(open(".clickthrough/flows.yaml", encoding="utf-8"))
-          has_reset = bool((registry.get("run") or {}).get("reset"))
-          not_run = 0
-          for flow in registry.get("flows") or []:
-              if not flow.get("test_file") or (flow.get("target") or "local") != "local":
-                  print("not run here:", flow.get("id"))
-                  not_run += 1
-                  continue
-              if has_reset:  # known data before each flow
-                  subprocess.run([sys.executable, bin_dir + "ct-env.py", "reset"], check=True)
-              # Argument lists, no shell: nothing from the registry is parsed as a command.
-              command = [sys.executable, bin_dir + "ct.py", "run", "--flow", str(flow["id"]),
-                         "--run-id", os.environ["CT_RUN_ID"], "--target", "local",
-                         "--environment", os.environ["CT_ENVIRONMENT"], "--update", "--timeout", "300",
-                         "--", *shlex.split(os.environ["CT_TEST_RUNNER"]), flow["test_file"]]
-              subprocess.run(command)
-          print(not_run, "flow(s) not run here")
-          PY
+          # Argument lists, no shell: nothing from the registry is parsed as a command.
+          python3 .clickthrough/bin/ct-run-all.py --harness github-actions \
+            --environment "$CT_ENVIRONMENT" --runner "$CT_TEST_RUNNER"
 
       # Gate and present: runs ct-check.py --require-ready and writes the job
       # summary, annotations and JUnit XML. Exits 0 only for READY. NOT READY and
@@ -111,16 +99,32 @@ jobs:
         if: ${{ !cancelled() }}
         run: python3 .clickthrough/bin/ct-summary.py --run --annotations --junit .clickthrough/runs/junit.xml
 
+      # ct-run-all.py stops the stack itself; this covers a step that was killed.
       - name: Stop the test stack
         if: ${{ always() }}
         run: python3 .clickthrough/bin/ct-env.py down || true
 
-      # The runs folder holds raw test output, traces and recordings. Anyone who can
-      # read this repository can download its artifacts, and on a public repository
-      # that is everyone: before keeping it there, confirm the tests record nothing
-      # private, or narrow `path` to the junit.xml and result.json files.
-      - name: Keep the evidence
+      # Kept on every run: the JUnit file only (flow ids, statuses and findings, the
+      # same text as the job summary). Anyone who can read this repository can
+      # download its artifacts, and on a public repository that is everyone.
+      - name: Keep the result
         if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: clickthrough-result
+          path: .clickthrough/runs/junit.xml
+          if-no-files-found: error
+          retention-days: 14
+          include-hidden-files: true  # .clickthrough is a hidden folder
+
+      # The whole runs folder: receipts (they hold what each test observed), raw test
+      # output, stack logs, traces and recordings. Raw evidence is private, so this
+      # runs only in a private repository, or when you set the repository variable
+      # CT_UPLOAD_RAW_EVIDENCE to "true" after confirming the tests record nothing
+      # private. See "The artifact is as public as the repository" in
+      # docs/pull-requests.md.
+      - name: Keep the raw evidence
+        if: ${{ always() && (github.event.repository.private == true || vars.CT_UPLOAD_RAW_EVIDENCE == 'true') }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: clickthrough-evidence
@@ -128,3 +132,85 @@ jobs:
           if-no-files-found: error
           retention-days: 14
           include-hidden-files: true  # .clickthrough is a hidden folder
+
+  # Flags a pull request that changes the things that judge it: the approvals
+  # file, the gate and runner in .clickthrough/bin/, the flow tests and the
+  # workflows. It reports; a person other than the author decides. Legitimate
+  # changes (a new test) are flagged too, on purpose.
+  protected-paths:
+    name: clickthrough-protected-paths
+    if: ${{ github.event_name == 'pull_request' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0  # the base commit must be in the clone
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Flag changes to protected tests and policy
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          # warn: a changed protected path gives a warning and a summary; the job passes.
+          # fail: the same, and the job fails. "Could not verify" fails in both modes.
+          CT_GUARD_MODE: warn
+          # Extra protected paths, one per line, literal and relative to the repository
+          # root (for example .clickthrough/baselines). A path that exists nowhere fails.
+          CT_GUARD_PATHS: ""
+        run: |
+          set -u
+          summary="${GITHUB_STEP_SUMMARY:-/dev/null}"
+          guard="$RUNNER_TEMP/ct-guard.py"
+          not_verified() {
+            echo "::error title=Protected paths not verified::$1"
+            printf '## Protected paths not verified\n\n%s\n' "$1" >>"$summary"
+            exit 1
+          }
+          case "$BASE_SHA" in
+            *[!0-9a-f]*|"") not_verified "The base commit id is missing or malformed, so nothing was compared." ;;
+          esac
+          git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null \
+            || not_verified "The base commit is not in this clone (the checkout needs fetch-depth 0), so nothing was compared."
+          # The guard as the base branch has it, not the pull request's copy. A base copy
+          # from before the default protected set (no --only option) cannot do this check.
+          if git show "$BASE_SHA:.clickthrough/bin/ct-guard.py" >"$guard" 2>/dev/null && grep -q -- "'--only'" "$guard"; then
+            echo "Guard: the copy from the base revision."
+          elif [ -f .clickthrough/bin/ct-guard.py ]; then
+            echo "::warning title=Guard taken from the pull request::The base revision has no usable .clickthrough/bin/ct-guard.py (first install or an older pack), so this run used the pull request's own copy, which the pull request can change. Read the changes to .clickthrough/bin/ yourself."
+            cp .clickthrough/bin/ct-guard.py "$guard"
+          else
+            not_verified "Neither the base revision nor this checkout has .clickthrough/bin/ct-guard.py."
+          fi
+          set --
+          while IFS= read -r extra; do
+            if [ -n "$extra" ]; then set -- "$@" --path "$extra"; fi
+          done <<EXTRA
+          $CT_GUARD_PATHS
+          EXTRA
+          status=0
+          python3 "$guard" --base "$BASE_SHA" "$@" >"$RUNNER_TEMP/guard.out" 2>"$RUNNER_TEMP/guard.err" || status=$?
+          # Indented, so no line of file names can start a workflow command or close a code block.
+          sed 's/^/    /' "$RUNNER_TEMP/guard.out" "$RUNNER_TEMP/guard.err"
+          if [ "$status" -eq 0 ]; then
+            echo "Protected paths match the base revision." >>"$summary"
+          elif [ "$status" -eq 1 ] && grep -q '^Protected tests or policy changed' "$RUNNER_TEMP/guard.out"; then
+            {
+              echo "## Independent review required"
+              echo
+              echo "This pull request changes protected tests or policy. A reviewer other than the author must read these changes, including legitimate new tests."
+              echo
+              sed -n '/^Protected tests or policy changed/,$p' "$RUNNER_TEMP/guard.out" | tail -n +2 | sed 's/^/    /'
+            } >>"$summary"
+            if [ "$CT_GUARD_MODE" = warn ]; then
+              echo "::warning title=Protected tests or policy changed::Independent review is required. The job summary lists the changed paths."
+            else
+              echo "::error title=Protected tests or policy changed::Independent review is required. The job summary lists the changed paths."
+              exit 1
+            fi
+          else
+            not_verified "The guard could not compare the protected paths (exit $status); see the log. This is not a pass."
+          fi

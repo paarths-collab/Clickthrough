@@ -15,17 +15,25 @@ without Actions, see [GitHub checks](github-checks.md).
    `ct-check.py --require-ready` (see `docs/runner.md`). CI cannot make an
    unready project ready.
 
-The job does what you would do by hand:
+The `flows` job does what you would do by hand:
 
-1. `ct-env.py up` boots the stack as `run.boot` says and waits for the service
-   checks; `ct-env.py seed` follows when `run.seed` is declared.
-2. `ct-new-run.py` starts a run, then `ct.py run --update` executes every local
-   flow that has a `test_file` (with `ct-env.py reset` before each flow when
-   `run.reset` is declared). Each flow gets a receipt from the test's own
-   assertions.
-3. `ct-summary.py --run` runs `ct-check.py --json --require-ready`, writes the
+1. `ct-run-all.py` runs every local flow from a clean start: `ct-env.py up`
+   boots the stack as `run.boot` says and waits for the service checks,
+   `ct-env.py seed` follows when `run.seed` is declared, `ct-new-run.py` starts a
+   run, and `ct.py run --update` executes every local flow that has a
+   `test_file` (with `ct-env.py reset` before each flow when `run.reset` is
+   declared). Each flow gets a receipt from the test's own assertions. The stack
+   is stopped at the end, also after an error. The step fails only when the
+   stack could not start or a flow could not be run; a failing flow is left for
+   the gate.
+2. `ct-summary.py --run` runs `ct-check.py --json --require-ready`, writes the
    summary, annotations and JUnit, and exits non-zero unless the verdict is READY.
-4. The stack is stopped and `.clickthrough/runs/` is uploaded as an artifact.
+3. `junit.xml` is uploaded as an artifact; the raw runs folder only in a
+   private repository or when you opt in (see "Safety choices").
+
+`ct-run-all.py` is the same command outside Actions: on your own machine, on a
+self-hosted box or in a pre-push hook. See "Verify, then post" in
+[GitHub checks](github-checks.md).
 
 **Why the job runs the flows.** Receipts live under `.clickthrough/runs/`, which
 the installer Git-ignores. A fresh checkout has none, so a job that only ran the
@@ -36,8 +44,8 @@ verdict says so.
 **What is tested, and what is not.** `tests/test_ci_template.py` runs the
 template's `run:` steps in order with `bash -e` in a fixture project (a ready
 flow, a failing flow, an unconfigured `CT_TEST_RUNNER` and a failing early
-step), with no network, Docker or GitHub. That proves the shell, the embedded
-Python and `ct-summary.py` work together on one machine. It does not prove the
+step), with no network, Docker or GitHub. That proves the shell,
+`ct-run-all.py` and `ct-summary.py` work together on one machine. It does not prove the
 workflow works on GitHub: the `uses:` steps (checkout, setup-python, artifact
 upload) are skipped, and nothing there checks that the pinned actions accept
 these inputs, that the summary renders as intended, that annotations appear on
@@ -82,6 +90,82 @@ plus a `release verdict` case: a flow that is neither passed nor failed is
 `skipped`, and a CANNOT TELL verdict is a failure of type `CANNOT_TELL`, so no CI
 system shows it green.
 
+## Protected paths
+
+A pull request can change the things that judge it: rewrite a flow test so it
+passes, edit `.clickthrough/approvals.yaml` after running `ct-approve.py`
+itself, or edit the gate in `.clickthrough/bin/`. The template's second job,
+`protected-paths`, makes those changes visible. It runs on pull requests only.
+
+What it does:
+
+1. Checks out with full history (`fetch-depth: 0`) so the base commit is there.
+2. Takes the guard from the base revision,
+   `git show "$BASE_SHA:.clickthrough/bin/ct-guard.py"`, into `$RUNNER_TEMP`
+   and runs that copy. A pull request that rewrites its own
+   `.clickthrough/bin/ct-guard.py` is still checked by the old one.
+3. Compares the default protected set against the base commit:
+   `.clickthrough/approvals.yaml`, `.clickthrough/bin`, `clickthrough-tests`,
+   `userflow-tests` (legacy name) and `.github/workflows`. Changed, added and
+   deleted files are all listed. Add more with `CT_GUARD_PATHS`, one literal
+   path per line (for example `.clickthrough/baselines`).
+
+`CT_GUARD_MODE` in the step's `env:` picks what a change does:
+
+| Guard result | `warn` (default) | `fail` |
+| --- | --- | --- |
+| Protected paths match the base | job passes | job passes |
+| A protected path changed | warning annotation, job summary "Independent review required" with the paths, job passes | the same summary, error annotation, job fails |
+| Could not verify (base commit missing or malformed, no guard, guard crashed, a `CT_GUARD_PATHS` entry that exists nowhere) | job fails | job fails |
+
+Any value other than `warn` behaves as `fail`. A pull request that adds a test
+is flagged like one that weakens a test: the job does not guess which is which.
+With `fail`, every pull request that touches these paths fails this job,
+including one that only adds a test. Use it only when someone who may merge past
+a failed check handles those pull requests.
+
+When the base revision has no usable guard (the pull request that installs
+Clickthrough, or a base with a guard from before the default set), the job runs
+the pull request's own copy and says so in a warning titled "Guard taken from
+the pull request". That one run proves less: read the changes to
+`.clickthrough/bin/` yourself.
+
+**What this does not enforce.** For a `pull_request` run GitHub uses the
+workflow file from the pull request's merge commit, so the pull request can
+delete this job or switch it to `warn`. The job tells an honest reviewer what to
+read; it does not stop a dishonest author. Enforcement needs settings a pull
+request cannot change:
+
+- A `CODEOWNERS` file on the base branch. GitHub takes it from there: "pull
+  requests use the version of `CODEOWNERS` from the base branch of the pull
+  request." Put it in `.github/`, and give the file itself an owner:
+
+  ```
+  /.clickthrough/approvals.yaml  @your-org/test-reviewers
+  /.clickthrough/bin/            @your-org/test-reviewers
+  /clickthrough-tests/           @your-org/test-reviewers
+  /.github/workflows/            @your-org/test-reviewers
+  /.github/CODEOWNERS            @your-org/test-reviewers
+  ```
+
+  Owners need write access to the repository. With several owners, approval
+  from any one of them is enough.
+- Branch protection or a ruleset on the target branch that requires review from
+  code owners. Without that setting CODEOWNERS only requests a review.
+
+Locally the same guard is `python3 .clickthrough/bin/ct-guard.py --base
+BASE_COMMIT`. There it also lists new files that are not yet tracked by Git
+(marked `??`); files Git ignores are not listed. Exit status: 0 match, 1
+changed, 2 could not verify.
+
+Not tested on GitHub: the job's script is executed in
+`tests/test_ci_guard_template.py` against a local repository, with the base
+commit id supplied by the test. That the event's
+`github.event.pull_request.base.sha` is present and fetched by the checkout has
+not been run on GitHub from this template. If the base branch moved after the
+pull request was last updated, the comparison may also list changes that came
+from the base branch; that errs towards more review, not less.
+
 ## Using the script directly
 
 ```bash
@@ -92,10 +176,35 @@ python3 .clickthrough/bin/ct-summary.py --input check.json --exit-code "$code"
 
 Options: `--markdown FILE` (`-` for standard output; default `$GITHUB_STEP_SUMMARY`
 when set, appended, else standard output), `--annotations`, `--junit FILE`,
-`--accept-agent-reported` (with `--run`, passed to the checker). Missing parent
+`--accept-agent-reported` (with `--run`, passed to the checker),
+`--require-review` (see below). Missing parent
 folders of the `--junit` file are created, so the JUnit file exists even when an
 early step failed in a fresh checkout. Passing `--exit-code` lets the script catch a checker that crashed after printing READY.
 Usage mistakes exit 1, never 2.
+
+## Reviews: what a CI verdict cannot see
+
+Independent review records (`ct-review.py`, see [fresh review](fresh-review.md))
+are stored in `.clickthrough/runs/<run>/reviews/`. The installer Git-ignores
+that folder, so a CI checkout has no review records at all. Two consequences:
+
+- **CI cannot see open review findings.** A reviewer on a developer machine may
+  have left a blocking finding open, which makes the local verdict CANNOT TELL.
+  The CI job, with no records, can still print READY for the same commit. The
+  summary's "no current independent review on record" line is all it can say;
+  it does not mean nobody found anything.
+- **`--require-review` cannot pass in a fresh CI checkout.** `ct-summary.py
+  --run --require-review` passes the flag to the checker, which then answers
+  CANNOT TELL whenever no current evidence review is on record. In CI that is
+  always. With `--input`, a READY whose `reviews.status` is not `current` is
+  treated as an ERROR (exit 1), because the checker run with the flag would
+  never have written it.
+
+If your team gates on reviews, produce the verdict where the records are: run
+`ct-check.py --require-ready --require-review` on that machine and post it with
+`ct-github.py status --require-review --send` (see
+[GitHub checks](github-checks.md)). That status is an attestation by whoever
+posted it, not something GitHub enforces.
 
 ## Safety choices
 
@@ -108,15 +217,42 @@ Usage mistakes exit 1, never 2.
   is built with an XML library after control characters are removed.
 - `pull_request`, never `pull_request_target`; `permissions: contents: read`;
   checkout without persisted credentials; actions pinned by full commit SHA.
-  A fork's pull request gets no secrets, so flows that need provider credentials
-  stay unverified there.
+- **A fork's pull request gets no secrets.** GitHub does not pass them: "secrets
+  are not passed to the runner when a workflow is triggered from a forked
+  repository." `ct-run-all.py` therefore checks first that every environment
+  variable the registry names is set: `run.env`, the local target's `accounts`
+  and `inbox`, and each persona's `env` list. If one is missing it boots nothing
+  and runs no flow, lists the missing names (never values), exits 2 and prints
+  one warning annotation: "Not run: credentials ... are not available to this
+  job (for example a pull request from a fork). This is not a product failure."
+  The gate then has no receipts and reports CANNOT TELL, not NOT READY. The job
+  is still red: nothing was verified. A maintainer can rerun the flows from a
+  branch in the base repository, or locally and post with `ct-github.py`. If
+  your tests stub those services and do not need the values, add
+  `--allow-missing-env` to the `ct-run-all.py` line; the flows then run and a
+  test that does need a missing key fails like any other.
 - Nothing from the event or registry is interpolated into a `run:` script: values
-  go through `env:` and argument lists, and registry commands are never parsed by a shell
-  by the loop that runs flows.
-- **The artifact is as public as the repository.** `.clickthrough/runs/` holds
-  raw output, traces and recordings. Read access to the repository is enough to
-  download it. On a public repository, confirm the tests record nothing private
-  or narrow `path` in the upload step. `retention-days` is 14; change it to fit.
+  go through `env:` and argument lists, and `ct-run-all.py` never passes registry
+  text to a shell.
+- **The artifact is as public as the repository.** "Read access to the
+  repository is required" to download an artifact, and on a public repository
+  everyone has that. Raw evidence is private (`docs/runner.md`: never commit raw
+  traces or session logs), so the template keeps two things apart:
+  - `clickthrough-result`, on every run: `junit.xml` only. It holds flow ids,
+    statuses and findings, the same text as the job summary.
+  - `clickthrough-evidence`, the whole `.clickthrough/runs/` folder: receipts,
+    raw test output, stack logs, traces and recordings. Receipts are in this
+    group because they record what each test observed, which can be account
+    data. It is uploaded only when the repository is private
+    (`github.event.repository.private`), or when you set the repository variable
+    `CT_UPLOAD_RAW_EVIDENCE` to `true` after confirming the tests record nothing
+    private.
+
+  `retention-days` is 14 on both; change it to fit. Not run on GitHub: the
+  condition is checked as text by `tests/test_ct_summary.py`, and neither
+  upload has been executed. GitHub's documentation does not say whether
+  repository variables reach a workflow run for a fork's pull request, so do
+  not rely on the variable there.
 - Runtime files your stack writes inside the project must be Git-ignored, or they
   change the product fingerprint mid-run and the receipts are refused.
 
@@ -139,5 +275,25 @@ commit it points to (not a fork's), and update both the SHA and the comment.
   https://docs.github.com/en/rest/checks/runs
 - Pinning, least privilege, `pull_request_target`, untrusted input via `env:`:
   https://docs.github.com/en/actions/reference/security/secure-use
+- Code owners: file location, base-branch version, owners need write access,
+  owning the CODEOWNERS file itself:
+  https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/about-code-owners
+- Requiring review from code owners (branch protection; rulesets):
+  https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-protected-branches/about-protected-branches
+  and
+  https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/available-rules-for-rulesets
+- `pull_request` runs on the merge commit ("`GITHUB_SHA` is the SHA of the merge
+  commit on the merge branch"):
+  https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows
+- Forks: secrets are not passed, and `GITHUB_TOKEN` is read-only:
+  https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows
+- `base.sha` in the pull request object:
+  https://docs.github.com/en/rest/pulls/pulls
+- Artifact downloads need read access to the repository; default retention:
+  https://docs.github.com/en/actions/how-tos/manage-workflow-runs/download-workflow-artifacts
+- `vars` in `if:` conditions; an unset variable is an empty string:
+  https://docs.github.com/en/actions/reference/workflows-and-actions/contexts
+- `private` on the repository object:
+  https://docs.github.com/en/rest/pulls/pulls
 - `upload-artifact` inputs (`path`, `if-no-files-found`, `retention-days`,
   `include-hidden-files`): https://github.com/actions/upload-artifact

@@ -16,6 +16,70 @@ python3 .clickthrough/bin/ct-github.py comment --pr 42 --send  # one comment, up
 **Nothing is sent without `--send`.** The default prints the exact request: the
 method, the URL and the JSON body, with the token shown as `<redacted>`.
 
+## Verify, then post
+
+`ct-github.py` only reads receipts. `ct-run-all.py` makes them: one command
+that boots the local stack, seeds it, runs every local flow through the runner
+and stops the stack. It is what the CI template calls, so a machine without
+Actions runs the same sequence.
+
+```bash
+python3 .clickthrough/bin/ct-run-all.py -- node '{test_file}'   # receipts for every local flow
+python3 .clickthrough/bin/ct-check.py --require-ready           # the verdict
+python3 .clickthrough/bin/ct-github.py status --send            # post it on HEAD
+```
+
+Give the command that runs one test file after `--`. `{test_file}` and
+`{flow_id}` are replaced for each flow; a command with neither gets the test
+file appended. `--runner "npx playwright test"` takes the same command as one
+string. Nothing from `flows.yaml` is run by a shell.
+
+What it does, in order: `ct-env.py up`; `ct-env.py seed` when `run.seed` is
+declared; `ct-new-run.py --mode recheck`; for each flow with a `test_file` and
+`target: local` (the default), `ct-env.py reset` when `run.reset` is declared,
+then `ct.py run --update`; `ct-env.py down`, always, also after Ctrl-C or
+SIGTERM. A stack that was already up when the command started is used and left
+running. Flows for `staging` or `production` and flows without a `test_file`
+are listed as not run.
+
+Before anything starts it checks that the environment variables the registry
+names are set (`run.env`, the target's `accounts` and `inbox`, each persona's
+`env` list). If one is missing, nothing is booted and no flow is run, the
+missing names are listed and the exit code is 2: a test that fails for want of
+a key would otherwise be recorded as the product failing. `--allow-missing-env`
+runs the flows anyway, for tests that stub those services.
+
+It never gates and never posts. Standard output is a JSON schedule (run id,
+each flow's outcome, what was not run and why); it is a log, not evidence.
+
+| Exit | Meaning |
+| --- | --- |
+| 0 | every selected flow ran, pass or fail; ask the gate for the verdict |
+| 1 | usage error |
+| 2 | named credentials are missing, the stack could not start or seed, or a selected flow could not be run |
+| 130 | interrupted; the running flow was stopped and the stack taken down |
+
+### Pre-push hook
+
+`.git/hooks/pre-push`, executable. It blocks the push unless the verdict is
+READY:
+
+```bash
+#!/bin/sh
+python3 .clickthrough/bin/ct-run-all.py -- node '{test_file}' >/dev/null \
+  && python3 .clickthrough/bin/ct-check.py --require-ready
+```
+
+After the push, from the same clean tree, post the verdict:
+
+```bash
+python3 .clickthrough/bin/ct-github.py status --send
+```
+
+Post after the push, not from the hook: the commit has to exist on GitHub
+before a status can be attached to it. A hook is local and can be skipped with
+`git push --no-verify`, so it protects against mistakes, not against intent.
+
 ## Which one to use
 
 | | Commit status | Check run | PR comment |
@@ -67,18 +131,103 @@ through. The CANNOT TELL choice for statuses:
 - **`error`**: blocks merging and reads as "the check could not run", which fits
   missing evidence less well than a real crash.
 
-## Branch protection
+## Requiring an independent review
+
+`--require-review` makes READY depend on a current independent evidence
+review. It is passed to the checker, which answers CANNOT TELL when none is on
+record, so the status is `failure` (or your `--cannot-tell-state`). With
+`--input`, a supplied READY without a current review is an ERROR, state `error`.
+
+```bash
+python3 .clickthrough/bin/ct-github.py status --require-review          # dry run
+python3 .clickthrough/bin/ct-github.py status --require-review --send
+```
+
+Use it on the machine that holds the review records. They live in
+`.clickthrough/runs/<run>/reviews/`, which is Git-ignored, so they never reach
+a CI checkout: a CI job cannot require a review, and it cannot see a finding a
+reviewer left open on someone's machine. This script, run where the records
+are, can.
+
+
+## Gate merges
 
 Required status checks "can be checks or commit statuses", and a required check
-must be `successful`, `skipped` or `neutral` before the branch can be merged into.
-To make Clickthrough block merges, add the context (`clickthrough` by default,
-`--context` to change it) as a required status check. When you add it you can pin
-the expected source to an app; statuses from anyone else then block merging. With
-"require branches to be up to date", a verdict on the pull request's head is
-needed again after the base moves.
+must be `successful`, `skipped` or `neutral` before the branch can be merged
+into. GitHub matches a required check by name. Two names exist here, and they
+are different on purpose:
 
-A commit status lives on the commit, not on the pull request: a new push needs a
-new run.
+| Name | Who sets it | What it describes |
+| --- | --- | --- |
+| `clickthrough-ci` | the `flows` job of `templates/ci-github.yml`, in GitHub Actions | the pull request's merge commit (`GITHUB_SHA` "is the SHA of the merge commit on the merge branch") |
+| `clickthrough` | `ct-github.py status` or `check` (`--context` changes it) | the head commit you ran the checker on |
+
+**A status posted from a developer machine is an attestation, not
+enforcement.** GitHub says: "Any person or integration with write permissions
+to a repository can set the state of any status check in the repository".
+Anyone who can push can post `success` under any name with one API call,
+whatever the real verdict was. `ct-github.py` refuses to post a verdict that
+does not belong to the commit, but nothing makes a person use `ct-github.py`.
+What GitHub offers against this is the expected source: when you add a required
+check "you can select an app that has recently set this check as the expected
+source of status updates", and then "If the status is set by any other person
+or integration, merging won't be allowed."
+
+Three setups, with what each one really enforces:
+
+1. **GitHub-hosted Actions with the template.** Require `clickthrough-ci` and
+   pick GitHub Actions as its expected source. A developer cannot post that
+   check by hand. The limit: for a `pull_request` run the workflow file comes
+   from the pull request, so an author with push access can change the job
+   until it passes. Close that with CODEOWNERS on `.github/workflows/` and
+   `.clickthrough/`, plus required review from code owners ("Protected paths"
+   in [pull requests](pull-requests.md)). With both, the check is enforced.
+2. **A self-hosted runner.** The same template with only `runs-on:` changed;
+   the same enforcement as setup 1. Use it for private repositories only.
+   GitHub: "self-hosted runners should almost never be used for public
+   repositories on GitHub" because "any user can open pull requests against the
+   repository and compromise the environment." For a private repository that
+   accepts fork pull requests, keep "Require approval for fork pull request
+   workflows" on and leave "Send secrets to workflows from pull requests" and
+   "Send write tokens to workflows from pull requests" off.
+3. **A developer machine or a box of your own, posting with
+   `ct-github.py status`.** Require `clickthrough`. This is a team convention:
+   it records who vouched for which commit, and it blocks merges that nobody
+   vouched for, but any writer can post `success`. It becomes enforced only if
+   the status comes from a GitHub App whose key lives on one machine and that
+   App is pinned as the expected source; then it is as trustworthy as that
+   machine and whoever can run commands on it. `ct-github.py check` takes such
+   an App's installation token.
+
+If you use setup 1 or 2, add `clickthrough` as a second required check only if
+you also want a person to vouch. Never rename one to match the other: if they
+shared a name and the source were left as "any source", a developer's status
+would satisfy the check meant for CI.
+
+**Up to date.** With "Require branches to be up to date before merging", "The
+branch must be up to date with the base branch before merging", so every change
+to the base branch means a new verdict. In Actions that is a rerun. With
+`ct-github.py` someone has to update the branch, run the flows and post again.
+
+**Which commit.** The Actions job tests the merge of the pull request into its
+base. `ct-github.py` posts on the head commit as it is on your machine, without
+the base branch's newer commits. Both are honest about different trees; only
+the first one is what will land.
+
+**Pre-push.** The hook in "Verify, then post" above stops your own push when
+the verdict is not READY. It is local and optional, so it is a habit, not a
+gate.
+
+A commit status lives on the commit, not on the pull request: a new push needs
+a new run.
+
+There is no service here that watches a repository and posts verdicts by
+itself. That needs a long-running process holding a token, which is hosted
+infrastructure and is kept out of this repository.
+
+Not run on GitHub: these recipes follow GitHub's documentation, cited below.
+Nobody has yet configured a required `clickthrough-ci` check, an expected
+source or a ruleset against this template in a real repository.
 
 ## The verdict must belong to the commit
 
@@ -177,6 +326,19 @@ reason on standard error. The verdict itself is printed on standard error as
   https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/about-authentication-to-github
 - Required status checks, expected source, strict mode:
   https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-protected-branches/about-protected-branches
+- The same rule in rulesets ("you can select an app as the expected source of
+  status updates"):
+  https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/available-rules-for-rulesets
+- `pull_request` runs: `GITHUB_SHA` is the merge commit; forks get no secrets
+  and a read-only token:
+  https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows
+- Self-hosted runners and public repositories:
+  https://docs.github.com/en/actions/reference/security/secure-use
+- Fork pull request settings for private repositories ("Run workflows from fork
+  pull requests", "Send write tokens to workflows from pull requests", "Send
+  secrets to workflows from pull requests", "Require approval for fork pull
+  request workflows"):
+  https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/enabling-features-for-your-repository/managing-github-actions-settings-for-a-repository
 - Checks versus commit statuses:
   https://docs.github.com/en/pull-requests/collaborating-with-pull-requests/collaborating-on-repositories-with-code-quality-features/about-status-checks
 - Issue comments (every pull request is an issue; `per_page` up to 100):

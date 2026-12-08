@@ -129,14 +129,18 @@ fills it), a CANNOT TELL verdict until the plan is approved. No new errors.
 The pin detects an edit made without re-running the approval. It does not
 prove a person approved anything: an agent with write access can run
 `ct-approve.py` itself or rewrite `.clickthrough/approvals.yaml`. The boundary
-is review of that file. Commit it, and list it among the protected paths that
-`scripts/ct-guard.py` compares against a trusted base revision, run from a
-trusted checkout in CI:
+is review of that file. Commit it and keep it among the protected paths that
+`ct-guard.py` compares against a trusted base revision. In an installed project
+the guard is `.clickthrough/bin/ct-guard.py`, and this file and
+`clickthrough-tests` are in its default set:
 
 ```bash
-python scripts/ct-guard.py --base BASE_COMMIT \
-  --path .clickthrough/approvals.yaml --path clickthrough-tests
+python3 .clickthrough/bin/ct-guard.py --base BASE_COMMIT
 ```
+
+In CI, run the base revision's copy of the guard, not the pull request's: the
+`protected-paths` job of `templates/ci-github.yml` does that. See "Protected
+paths" in [pull requests](pull-requests.md), which also covers CODEOWNERS.
 
 Any change to the file then needs independent review. An edit to an
 approved case (its expectation, source or flow) or to the approved scope

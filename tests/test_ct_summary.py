@@ -15,6 +15,7 @@ import yaml
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SUMMARY = os.path.join(ROOT, "scripts", "ct-summary.py")
 TEMPLATE = os.path.join(ROOT, "templates", "ci-github.yml")
+RUN_ALL = os.path.join(ROOT, "scripts", "ct-run-all.py")
 _spec = importlib.util.spec_from_file_location("ct_summary", SUMMARY)
 CS = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(CS)
@@ -416,6 +417,64 @@ class JUnitTests(unittest.TestCase):
             self.assertEqual(ET.parse(junit).getroot().find("testsuite").get("failures"), "0")
 
 
+REVIEW_NONE = {"status": "none", "notice": "no current independent review on record: no evidence review was recorded",
+               "open_blocking": [], "open_other": []}
+REVIEW_CURRENT = {"status": "current", "notice": "", "open_blocking": [], "open_other": []}
+
+
+class RequireReviewTests(unittest.TestCase):
+    def test_ready_without_a_current_review_is_an_error_only_when_required(self):
+        for reviews in (REVIEW_NONE, dict(REVIEW_NONE, status="stale"), None):
+            with self.subTest(reviews=reviews):
+                data = checker_json("READY", **({"reviews": reviews} if reviews else {}))
+                self.assertEqual(CS.interpret(json.dumps(data), 0)["kind"], CS.READY)
+                required = CS.interpret(json.dumps(data), 0, require_review=True)
+                self.assertEqual(required["kind"], CS.ERROR)
+                self.assertIn("--require-review", " ".join(required["problems"]))
+
+    def test_ready_with_a_current_review_stays_ready(self):
+        data = checker_json("READY", reviews=REVIEW_CURRENT)
+        self.assertEqual(CS.interpret(json.dumps(data), 0, require_review=True)["kind"], CS.READY)
+
+    def test_other_verdicts_are_unchanged_by_the_flag(self):
+        cannot = checker_json("CANNOT TELL (no current independent review on record)", reviews=REVIEW_NONE)
+        self.assertEqual(CS.interpret(json.dumps(cannot), 2, require_review=True)["kind"], CS.CANNOT_TELL)
+        failing = checker_json("NOT READY (F001 fails)", [flow("F001", "fail")], reviews=REVIEW_NONE)
+        self.assertEqual(CS.interpret(json.dumps(failing), 2, require_review=True)["kind"], CS.NOT_READY)
+
+    def test_input_file_with_ready_and_no_review_exits_1(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "check.json")
+            Path(path).write_text(json.dumps(checker_json("READY", reviews=REVIEW_NONE)))
+            plain = cli("--input", path, "--exit-code", "0", "--markdown", "-")
+            self.assertEqual(plain.returncode, 0, plain.stderr)
+            self.assertTrue(plain.stdout.startswith("## Clickthrough: READY"))
+            required = cli("--input", path, "--exit-code", "0", "--markdown", "-", "--require-review")
+            self.assertEqual(required.returncode, 1, required.stderr)
+            self.assertTrue(required.stdout.startswith("## Clickthrough: ERROR"), required.stdout)
+
+    def test_run_passes_the_flag_to_the_checker_which_then_cannot_tell(self):
+        # A project that is READY on executed evidence, with no review recorded.
+        sys.path.insert(0, os.path.join(ROOT, "tests"))
+        from ci_fixture import make_project
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve() / "project"
+            root.mkdir()
+            make_project(root, "correct")
+            env = {k: v for k, v in os.environ.items() if not k.startswith(("CT_", "GITHUB_"))}
+            ran = subprocess.run([sys.executable, RUN_ALL, "--project", str(root), "--", sys.executable, "{test_file}"],
+                                 capture_output=True, text=True, env=env)
+            self.assertEqual(ran.returncode, 0, ran.stderr)
+            plain = cli("--run", "--project", str(root), "--markdown", "-")
+            self.assertEqual(plain.returncode, 0, plain.stdout + plain.stderr)
+            self.assertTrue(plain.stdout.startswith("## Clickthrough: READY"), plain.stdout)
+            self.assertIn("no current independent review on record", plain.stdout)
+            required = cli("--run", "--project", str(root), "--markdown", "-", "--require-review")
+            self.assertEqual(required.returncode, 2, required.stdout + required.stderr)
+            self.assertTrue(required.stdout.startswith("## Clickthrough: CANNOT TELL"), required.stdout)
+            self.assertIn("no current independent review on record", required.stdout)
+
+
 class TemplateTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -435,6 +494,16 @@ class TemplateTests(unittest.TestCase):
         self.assertNotIn("pull_request_target", self.text.replace("never `pull_request_target`", ""))
         self.assertNotIn("workflow_run", triggers)
 
+    def test_check_name_is_distinct_from_the_status_a_developer_can_post(self):
+        self.assertEqual(self.job["name"], "clickthrough-ci")
+        shown = subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "ct-github.py"), "--help"],
+                               capture_output=True, text=True).stdout
+        default = re.search(r"--context CONTEXT\s+status context / check name \(default:\s*(\S+)\)", shown)
+        self.assertTrue(default, shown)
+        self.assertEqual(default.group(1), "clickthrough")
+        names = {job.get("name") or key for key, job in self.doc["jobs"].items()} | set(self.doc["jobs"])
+        self.assertNotIn(default.group(1), names)
+
     def test_least_privilege(self):
         self.assertEqual(self.doc["permissions"], {"contents": "read"})
         self.assertNotIn("permissions", self.job)
@@ -442,7 +511,7 @@ class TemplateTests(unittest.TestCase):
 
     def test_every_action_is_pinned_by_full_sha_with_a_version_comment(self):
         uses = [line for line in self.text.splitlines() if re.match(r"\s*(- )?uses:", line)]
-        self.assertEqual(len(uses), 3)
+        self.assertEqual(len(uses), 6)   # four in the flows job, two in protected-paths
         for line in uses:
             self.assertRegex(line, r"uses: [\w.-]+/[\w.-]+@[0-9a-f]{40} # v\d+\.\d+\.\d+$")
 
@@ -456,33 +525,49 @@ class TemplateTests(unittest.TestCase):
     def test_flows_are_executed_before_the_gate_and_summary_follows(self):
         names = [json.dumps(s) for s in self.steps]
         index = lambda needle: next(i for i, n in enumerate(names) if needle in n)
-        order = [index("ct-env.py up"), index("ct.py"), index("ct-summary.py"), index("upload-artifact")]
+        order = [index("ct-run-all.py"), index("ct-summary.py"), index("upload-artifact")]
         self.assertEqual(order, sorted(order))
-        self.assertIn("ct-new-run.py", names[index("ct.py")])
+        runner = self.step_with("ct-run-all.py")["run"]
+        self.assertIn('--runner "$CT_TEST_RUNNER"', runner)
+        self.assertIn('--environment "$CT_ENVIRONMENT"', runner)
         self.assertIn("--run", self.step_with("ct-summary.py")["run"])
         self.assertIn("--annotations", self.step_with("ct-summary.py")["run"])
-        self.assertIn("--target\", \"local", names[index("ct.py")].replace("\\", ""))
+        # What the inline loop used to do is now ct-run-all.py's job: boot, a fresh run, local flows only.
+        source = Path(RUN_ALL).read_text(encoding="utf-8")
+        for needle in ("'up'", "'seed'", "'reset'", "'down'", "ct-new-run.py", "'--update'"):
+            self.assertIn(needle, source)
+        self.assertIn("choices=('local',)", source)
 
     def test_gate_and_cleanup_run_after_a_failed_step_but_not_when_cancelled(self):
         self.assertEqual(self.step_with("ct-summary.py")["if"], "${{ !cancelled() }}")
         self.assertEqual(self.step_with("ct-env.py down")["if"], "${{ always() }}")
         self.assertNotIn("continue-on-error", self.text)
 
-    def test_artifact_keeps_runs_with_retention(self):
-        step = self.step_with("upload-artifact")
-        self.assertEqual(step["if"], "${{ always() }}")
-        with_ = step["with"]
-        self.assertIn(".clickthrough/runs", with_["path"])
-        self.assertIsInstance(with_["retention-days"], int)
-        self.assertTrue(1 <= with_["retention-days"] <= 90)
-        self.assertIs(with_["include-hidden-files"], True)   # the folder starts with a dot
-        self.assertEqual(with_["if-no-files-found"], "error")
+    def test_default_artifact_is_the_junit_file_and_raw_evidence_is_opt_in(self):
+        uploads = [s for s in self.steps if "upload-artifact" in s.get("uses", "")]
+        self.assertEqual(len(uploads), 2)
+        always = [s for s in uploads if s["if"] == "${{ always() }}"]
+        self.assertEqual(len(always), 1, "exactly one upload may run unconditionally")
+        # The unconditional upload never carries the runs folder: receipts, raw output, logs, recordings.
+        self.assertEqual(always[0]["with"]["path"], ".clickthrough/runs/junit.xml")
+        raw = [s for s in uploads if s is not always[0]][0]
+        self.assertEqual(raw["with"]["path"], ".clickthrough/runs/")
+        self.assertEqual(raw["if"], "${{ always() && (github.event.repository.private == true || "
+                                    "vars.CT_UPLOAD_RAW_EVIDENCE == 'true') }}")
+        self.assertNotEqual(always[0]["with"]["name"], raw["with"]["name"])   # artifact names are unique per run
+        for step in uploads:
+            with_ = step["with"]
+            self.assertIsInstance(with_["retention-days"], int)
+            self.assertTrue(1 <= with_["retention-days"] <= 90)
+            self.assertIs(with_["include-hidden-files"], True)   # the folder starts with a dot
+            self.assertEqual(with_["if-no-files-found"], "error")
+        self.assertIn("--junit .clickthrough/runs/junit.xml", self.step_with("ct-summary.py")["run"])
 
-    def test_embedded_python_compiles(self):
-        run = self.step_with("ct.py")["run"]
-        match = re.search(r"python3 - <<'PY'\n(.*?)\nPY\s*$", run, re.S)
-        self.assertTrue(match)
-        compile(match.group(1), "ci-github.yml", "exec")
+    def test_template_has_no_inline_python(self):
+        # The flow loop lives in ct-run-all.py, where it is tested and usable outside Actions.
+        for job in self.doc["jobs"].values():
+            for step in job["steps"]:
+                self.assertNotIn("python3 - <<", step.get("run") or "", step.get("name"))
 
     def test_template_does_not_gate_without_running(self):
         # The earlier template ran only the gate against Git-ignored receipts. In every job, each
@@ -493,7 +578,7 @@ class TemplateTests(unittest.TestCase):
         for name, job in self.doc["jobs"].items():
             steps = job.get("steps") or []
             runs = [i for i, s in enumerate(steps)
-                    if re.search(r"ct\.py\"?,\s*\"run\"|ct\.py run\b", s.get("run") or "")]
+                    if re.search(r"(?<![\w-])ct-run-all\.py\b", s.get("run") or "")]
             for i, step in enumerate(steps):
                 script = step.get("run") or ""
                 if "ct-check.py" in script or "ct-summary.py" in script:
@@ -502,11 +587,15 @@ class TemplateTests(unittest.TestCase):
                     self.assertTrue(earlier, "%s: step %r gates before any flow is executed" % (name, step.get("name")))
                     runner = steps[earlier[-1]]
                     self.assertNotIn("if", runner, "the flow-running step must not be skippable")
-                    self.assertIn("ct-new-run.py", runner["run"])
+                    self.assertNotIn("|| true", runner["run"])
                     if "ct-summary.py" in script:
                         self.assertIn("--run", script)
                         self.assertNotIn("--input", script)
         self.assertGreater(gating, 0, "the template must gate")
+        # The step that runs flows starts a fresh run and goes through the runner.
+        source = Path(RUN_ALL).read_text(encoding="utf-8")
+        self.assertIn("ct-new-run.py", source)
+        self.assertRegex(source, r"tool\('ct\.py'\) \+ \[.*'run'")
 
 
 if __name__ == "__main__":
