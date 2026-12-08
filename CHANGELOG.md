@@ -83,6 +83,33 @@ marker depend on; `--include-reviewed` and `--no-history` lift two of those.
 Skills and the guide now name the tools, and a test checks every script, doc
 and subcommand they reference.
 
+More routes to a false READY are closed. A hand-walked pass recorded after an
+executed failure on the same product gives CANNOT TELL. A critical or high bug
+marked fixed needs a flow and a run on record. With no plan approval, a failing
+flow at any priority gives CANNOT TELL. The product fingerprint now covers git
+submodules and nested repositories, so receipts in projects that have them go
+stale and need re-running; projects without them are unaffected.
+
+`ct.py status`, `resume` and `recheck` list passes whose receipt is stale,
+missing or unverified, and `recheck` no longer reruns flows whose receipts are
+still valid. `ct.py record` accepts GIF recordings. Quick checks report a step
+that could not run as `not_checked` (exit 2), can write runner assertions under
+`ct.py run`, and `denied` with `absent_text` reads the real responses.
+
+New tools: `ct-applicable.py` (which check categories apply, with evidence),
+`ct-adopt.py` (existing test suites as flow evidence) and `ct-visual.py`
+(approved screenshot baselines). `ct-dashboard.py` gains a flow map, an evidence
+viewer and history. `ct-mcp.py` was checked against the official MCP Python SDK
+and gains affected-flow, history and review tools. `ct-history.py bugs` reports
+a regression test changed since the fix (`--fail-on test_changed`,
+`unverified_fix`).
+
+Safety: `ct-guard.py` exits 2 when it could not verify and protects a default
+set of paths; `ct-repeat.py --reset-between` and the service double's control
+endpoints refuse unsafe targets and browser origins; the Stop hook checks the
+worktree being edited; `ct-approve.py` keeps comments and writes atomically;
+plugin-mode install text states where the plugin does not load.
+
 The installer recovers from a stale lock, follows a symlinked rules file inside
 the project, rewrites old test paths during migration, and stops when both old
 and new audit folders exist.

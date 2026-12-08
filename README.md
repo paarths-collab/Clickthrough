@@ -145,6 +145,9 @@ Each is a separate script installed into `.clickthrough/bin/`.
 | Run several flows at once without losing results | `ct-parallel.py` | [parallel runs](docs/parallel.md) |
 | Verdict on the pull request: summary, annotations, JUnit | `ct-summary.py` | [pull requests](docs/pull-requests.md) |
 | Post the verdict to a commit or pull request from any machine, no Actions needed | `ct-github.py` | [GitHub checks](docs/github-checks.md) |
+| Which check categories apply to this repository, with the evidence | `ct-applicable.py` | [applicability](docs/applicability.md) |
+| Use tests you already have as flow evidence | `ct-adopt.py` | [existing tests](docs/existing-tests.md) |
+| Compare screenshots with baselines a person approved | `ct-visual.py` | [visual checks](docs/visual-checks.md) |
 | Three runnable browser demos | `examples/` | [demos](docs/demos.md) |
 | The runner itself checks saved data and side effects | `probes` in a flow | [outcome checks](docs/outcome-checks.md) |
 | Several users in one journey, denial checks, browser clock | quick-check steps | [multi-user and time](docs/multi-user.md) |
