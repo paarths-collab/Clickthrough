@@ -14,7 +14,10 @@ Discover finds what a user can reach and turns it into flows. The inventory is a
 |---|---|
 | `scripts/ct-inventory.py` | Scans the source for pages, routes, commands, MCP tools, jobs, webhooks, outbound calls, email sends, data writes and env vars. |
 | `scripts/ct-affected.py` | Maps a Git diff to the flows it could affect, or exits 3 when it cannot narrow the change. |
-| `scripts/ct-pairs.py` | Prints an all-pairs (or full) set of combinations from a case card's `dimensions`. |
+| `scripts/ct-pairs.py` | Prints an all-pairs (or full) set of combinations from a case card's `dimensions`; `--check` verifies a card's cases. |
+| `scripts/ct-intent.py` | Reports gaps, questions and conflicts between the registry and the intent sources it names. Never writes `flows.yaml`; `--record` writes the source hashes. |
+| `scripts/ct-applicable.py` | Proposes which check categories apply to a repository, with the file and line of each signal it found. |
+| `scripts/ct-adopt.py` | Scans a project's existing end-to-end tests and wraps one as a flow test (`scan`, `propose`, `wrap`, among others). |
 | `skills/ct-discover/SKILL.md` | Maps pages, forms, endpoints, tools, jobs and roles. |
 | `skills/ct-flows/SKILL.md` | Turns the surface map into flows, with variants and routes to each goal. |
 | `skills/ct-cases/SKILL.md` | Lists every case and path for one component or workflow. |
@@ -27,9 +30,10 @@ Memory holds the state that later runs and the gate read.
 |---|---|
 | `templates/flows.yaml` | Template for the flow registry, copied to `.clickthrough/flows.yaml`. |
 | `templates/case-card.yaml` | Template for a case card. |
-| `templates/coverage.yaml`, `templates/bugs.yaml` | Templates for the coverage file and the bug register. |
+| `templates/coverage.yaml`, `templates/bugs.yaml` | Templates for the coverage file and the bug register, copied to `.clickthrough/`. |
+| `scripts/ct-history.py` | Per-flow stability and bug-fix verification from receipts (`flows`, `bugs`); `snapshot` appends what it saw to the ledger `.clickthrough/history.jsonl`, so facts survive pruning. |
 | `scripts/ct-new-run.py` | Creates a private run folder with `run.json` recording the product identity. `scripts/new-run.sh` wraps it. |
-| `scripts/ct-prune.py` | Lists or removes old run folders that no registry or bug entry references. |
+| `scripts/ct-prune.py` | Lists old run folders, and removes them only with `--delete`. A run named by the registry or the bug register, the `CURRENT` run and a run with an open review record are kept; receipts must be in the ledger first. |
 | `scripts/ct_core.py` | Shared helpers: atomic JSON writes, registry reads, flow digests and the locked registry update. |
 
 ## Execute
@@ -39,11 +43,15 @@ writes receipts and does not decide readiness.
 
 | File | What it does |
 |---|---|
-| `scripts/ct.py` (`run`, `record`) | Runs one registered flow's command under a timeout, or writes an agent-reported receipt. |
+| `scripts/ct.py` (`run`, `record`) | Runs one registered flow's command under a timeout, or writes an agent-reported receipt. Refuses a `--target` other than the flow's declared `target:`. |
+| `scripts/ct_probe.py` | Runs a flow's declared `probes` (HTTP, command, file) before and after its test, independently of the test. |
+| `scripts/ct-run-all.py` | The one-command run: starts the stack, seeds it, runs every local flow with a `test_file` through `ct.py run --update`, and stops the stack. Never gates. |
+| `scripts/ct-parallel.py` | Runs several registered flows at once, each through `ct.py run`; flows in one `serial_group` never overlap. |
 | `scripts/ct_record.py` | Writes the `agent_reported` receipt for `ct.py record`. Executes nothing. |
 | `scripts/ct_quick.py` | Runs configured browser checks. `ct.py init`, `check` and `verify` forward here. Results are scoped checks. |
 | `scripts/ct-env.py` | Starts, seeds, resets and stops the local environment declared in the registry's `run:` block. |
 | `scripts/ct-double.py` | Local stand-in for outside services (email, LLM and webhook presets) that records every request. |
+| `scripts/ct-trace.py` | Checks a recorded AI-agent trace against per-flow rules and appends one assertion per rule (`check`); converts a provider transcript to a trace (`convert`). |
 | `skills/ct-test/SKILL.md` | Writes one end-to-end test per flow against the running product. |
 
 ## Verify
@@ -55,7 +63,8 @@ Verify decides whether stored evidence still supports a verdict.
 | `scripts/ct-check.py` | Validates the registry and receipts, applies the readiness rules and prints the verdict. `--require-ready` is the gate. |
 | `scripts/ct_core.py` (`evidence_errors`) | Checks each receipt against the registry, the product hash, the test hash, the run and the artifact hashes. |
 | `scripts/ct-repeat.py` | Runs one flow 2 to 20 times and reports `stable_pass`, `stable_fail` or `flaky`. |
-| `scripts/ct-mutate.py` | Plants listed faults in throwaway copies and reports which flow tests notice. |
+| `scripts/ct-mutate.py` | Plants listed faults in throwaway copies and reports which flow tests notice. A fault counts as caught only when the test exits non-zero and records a failed assertion, twice. |
+| `scripts/ct-visual.py` | Compares journey screenshots with baseline images a person approved (`baseline approve`, `compare`). |
 | `scripts/ct-review.py` | Builds a packet for a separate reviewer session (plan or evidence) and tracks its findings. |
 | `scripts/ct-hook.py` | Opt-in Claude Code Stop hook. Runs `ct-check.py --json` and blocks once per product fingerprint if evidence does not support "done". |
 | `scripts/ct-evals.py`, `scripts/ct-benchmark.py` | Run skill behaviour evals through separate adapters, and summarise repeated cohorts. `install.sh` does not copy them. |
@@ -69,9 +78,9 @@ Protect keeps approved expectations, reviewed tests and secrets from silent chan
 | File | What it does |
 |---|---|
 | `scripts/ct-approve.py` | Records who approved case expectations or the plan, and pins a hash that `ct-check.py` compares on every run. |
-| `scripts/ct-guard.py` | Lists protected paths changed relative to a trusted base revision. |
+| `scripts/ct-guard.py` | Lists protected paths changed relative to a trusted base revision. The CI template's `protected-paths` job runs the base revision's copy. |
 | `scripts/ct_core.py` (`redact`) | Redacts credential-like keys and values in receipts and exports. |
-| `scripts/ct.py export` | Writes a redacted copy of a text or JSON file to a new path. Binary files are refused. |
+| `scripts/ct.py export` | Writes a redacted copy of a text or JSON file to a new path, or (`--from-browser-run`) a Markdown summary of a quick-check run. Binary files are refused. |
 | `scripts/ct-install.py`, `install.sh` | Validate instruction markers, back up replaced files and roll back on error. |
 | `skills/ct-security/SKILL.md` | Tests what each user, key and agent can do that it must not. |
 
@@ -81,7 +90,10 @@ Protect keeps approved expectations, reviewed tests and secrets from silent chan
 |---|---|
 | `scripts/ct-dashboard.py` | Writes one static HTML page with the verdict, flow status, bugs and linked evidence. No JavaScript, no network. |
 | `scripts/ct-mcp.py` | Read-only MCP server exposing audit state (verdict, next flows, last receipt) as tools. |
-| `scripts/ct.py` (`status`, `resume`, `recheck`) | Prints audit state, optionally saving a summary or comparing with an earlier one. |
+| `scripts/ct.py` (`doctor`, `status`, `resume`, `recheck`) | First-run check, and audit state, optionally saving a summary or comparing with an earlier one. |
+| `scripts/ct-summary.py` | Presents the gate's JSON on a pull request: job summary, annotations, JUnit XML. Posts nothing. |
+| `scripts/ct-github.py` | Publishes the verdict as a commit status, check run or comment, with a token the caller supplies. |
+| `templates/ci-github.yml` | GitHub Actions template: runs `ct-run-all.py`, then `ct-summary.py --run`, which runs the gate and presents it; a separate job runs the protected-path guard. |
 | `scripts/collect-run.sh` | Copies a harness session log into a run folder. Copies only. |
 | `skills/ct-score/SKILL.md` | Scores an audit against known problems and adds a scorecard row. |
 
@@ -97,21 +109,48 @@ Protect keeps approved expectations, reviewed tests and secrets from silent chan
    and evidence to `CT_EVIDENCE_DIR`. A timeout kills the process group. No
    usable assertions makes the run a recorded failure.
 3. **Receipt.** `result.json` is written under `runs/<run-id>/evidence/<attempt>/`.
-   It holds the flow, test and product hashes, the command, exit code,
-   assertions, artifact hashes and `evidence_source: executed`. Without
+   It holds the flow, test and product hashes, the target, the command, exit
+   code, assertions, probe results (`outcome_checks`), artifact hashes and
+   `evidence_source: executed`. Without
    `--update` the registry is unchanged.
 4. **Registry update.** With `--update`, `save_result_in_place` writes the status and
-   `last_run` under a lock. It refuses if `flows.yaml` changed during the run.
-5. **Gate.** `ct-check.py` re-reads every receipt (`evidence_errors`) and reports
-   drift. It then applies the verdict rules. Errors give CANNOT TELL. Open or
-   `wont_fix` critical/high bugs block READY. A failing P0 flow gives NOT READY.
-   READY also needs every flow run, coverage checks passed, P0 expectations and
-   the plan approved, and no agent-reported passes unless
-   `--accept-agent-reported` is given.
+   `last_run` under a lock. A receipt whose flow definition, target or
+   stubs changed during the run is kept, and the registry is left for an
+   explicit merge.
+5. **Gate.** `ct-check.py` reads files only and runs nothing. It re-reads every
+   receipt (`evidence_errors`: product, test, run and artifact hashes, the
+   target, and the shared test helpers when a receipt records their hash; `ct.py
+   run` does not write that hash yet, so the gate warns) and reports drift, then applies the verdict
+   rules and prints one of three verdicts:
+   - **READY**: every flow ran, every P0 flow passed on executed evidence,
+     coverage checks passed, P0 expectations and the plan approved by a person,
+     no open critical/high bug or review finding. A READY that rests on
+     something accepted by a flag or a person carries it in brackets, for
+     example `READY (... accepted with --accept-deployed-target)`.
+   - **NOT READY**: a P0 flow fails, or an open or `wont_fix` critical/high bug
+     found by running remains.
+   - **CANNOT TELL**: the evidence does not settle it, and the reason is printed
+     in brackets: invalid data, P0 flows not verified or not checked, a flaky
+     flow, passes that are agent-reported or ran against a deployed target,
+     observations made only with the browser clock moved, missing approvals or
+     coverage, open review findings. When a P0 flow looks broken in code, or a
+     critical/high bug is only traced or read, it says `CANNOT TELL, likely NOT
+     READY`.
 
 Agent-reported evidence replaces step 2: `ct.py record` writes a receipt with
 `evidence_source: agent_reported` and runs nothing. Steps 3 to 5 still apply,
 and a pass needs a captured image or video inside the run folder.
+
+### The one-command run
+
+`ct-run-all.py` does steps 2 to 4 for every local flow from a clean start:
+`ct-env.py up` and `seed`, a fresh run folder, then for each flow with a
+`test_file` whose target is the one being run, `ct-env.py reset` (when declared)
+and `ct.py run --update`, and finally `ct-env.py down`, also after an error or an
+interrupt. When a credential the registry names is unset it runs no flow, so the
+gate answers CANNOT TELL instead of reporting a product failure
+(`--allow-missing-env` overrides). It never gates: step 5 is a separate command.
+The CI template calls it.
 
 `ct-check.py` exits 1 for invalid data, and 2 under `--require-ready` when the
 data is valid but the verdict is not READY. Exit 0 without the flag means the
@@ -122,7 +161,9 @@ data validated, not that the product is ready.
 | Path | Contents |
 |---|---|
 | `.clickthrough/flows.yaml`, `coverage.yaml`, `bugs.yaml` | Registry (targets, `run:` block, flow status), coverage checks, bug register. |
-| `.clickthrough/cases/<id>.yaml`, `.clickthrough/approvals.yaml` | Case cards, and the pins written by `ct-approve.py`. |
+| `.clickthrough/cases/<id>.yaml`, `.clickthrough/approvals.yaml` | Case cards, and the pins written by `ct-approve.py` (plus a person's `flaky:` excuses). |
+| `.clickthrough/intent-sources.json`, `.clickthrough/history.jsonl` | Intent-source hashes from `ct-intent.py --record`; the history ledger from `ct-history.py snapshot`. |
+| `.clickthrough/baselines/` | Approved screenshot baselines for `ct-visual.py`. |
 | `.clickthrough/inventory.json` | Output of `ct-inventory.py`. |
 | `.clickthrough/runs/<run-id>/` | `run.json`, `decisions.md`, `raw/`, `evidence/<attempt>/` (receipts and captures). `runs/CURRENT` points to the latest run. |
 | `.clickthrough/runs/dashboard.html`, `runs/<run-id>/summary.json` | Dashboard, and a summary saved with `ct.py status --save`. |
@@ -166,6 +207,21 @@ data validated, not that the product is ready.
   service correctly, not that the real service behaves the same.
 - **Redaction is best effort** (`docs/runner.md`). Review exports before sharing.
 
+## Deliberately not built
+
+- **No driver for the product in the audit.** The agent drives the product with
+  its own tools; the pack records and checks. `ct_quick.py` is the exception: a
+  configured browser check whose results are scoped and write no receipt.
+- **The gate executes nothing.** `ct-check.py` reads files; running is `ct.py
+  run`, `ct-run-all.py` or `ct-parallel.py`, started by a person or an agent.
+- **No execution through MCP.** `ct-mcp.py` has no tool that runs a flow or
+  writes a file, and no network transport.
+- **No hosted service.** Nothing is posted anywhere unless asked: `ct-summary.py`
+  writes files and standard output, the dashboard is one static page with no
+  JavaScript, and only `ct-github.py` calls an API, with a token the caller gives.
+- **No isolation of the product.** Local mode runs project code with the
+  user's permissions and network; target checks are procedural guards.
+
 ## Running the tests
 
 From the pack root:
@@ -175,5 +231,7 @@ python3 -m unittest discover -s tests
 ```
 
 `scripts/verify` runs the CI checks (shell syntax, skill frontmatter, unit tests,
-an installer smoke test, and lint if `ruff` is installed). A skipped step is
+an installer smoke test, and lint if `ruff` is installed); `--fast` and `--slow`
+run one test tier from `tests/tiers.txt`, and `CT_VERIFY_SKIP` names steps not
+to run. A skipped step is
 reported as skipped, not passed.
