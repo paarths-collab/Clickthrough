@@ -26,13 +26,34 @@ network isolation, and does not modify an existing application.
 
 ## Configure your application
 
-After installing the pack, use your browser-enabled Python environment:
+The browser check needs Playwright 1.58.0 and its Chromium build, in the Python
+you run it with. From a project with the pack installed:
 
 ```bash
-python .clickthrough/bin/ct.py init
-# Edit clickthrough.json to match your app and agreed expected behavior.
-python .clickthrough/bin/ct.py check --mode local
+python3 -m pip install -r .clickthrough/browser-requirements.txt
 ```
+
+```bash
+python3 -m playwright install chromium
+```
+
+```bash
+python3 .clickthrough/bin/ct.py init
+```
+
+Edit `clickthrough.json` to match your app and the agreed expected behaviour,
+then run the check:
+
+```bash
+python3 .clickthrough/bin/ct.py check --mode local
+```
+
+When something is missing, the message names the next step: no
+`clickthrough.json` points to `ct.py init`; a Python without Playwright, or a
+Playwright without its Chromium, gets the install commands above; a health check
+that does not answer names the URL, the 20-second limit and the server log; and
+Docker mode without Docker says to start it or to use `--mode local`. All of
+these exit 2.
 
 `init` refuses to overwrite a file. Configure `start` as an argument array,
 `base_url` as an unused `http://127.0.0.1:PORT`, and a `/health` endpoint returning
@@ -41,24 +62,35 @@ the process group afterward. Use `CT_DATA_DIR` for disposable runtime storage.
 The app receives a minimal environment, without inherited API/database credentials.
 Local mode still has host filesystem/network access: use only trusted code.
 
-Each flow has a unique `id`, a `title`, an optional `viewport`, and `steps`:
+Each flow has a unique `id`, a `title`, an optional `viewport` (or `viewports`,
+see [breakpoints](#breakpoints-and-sideways-scrolling)), and `steps`:
 
 | Action | Fields | What it does |
 |---|---|---|
 | `goto` | `path` | Open a path on the configured app |
-| `fill` | `selector`, `value` | Enter text |
+| `fill` | `selector`, and `value` or `value_env` | Enter text. `value_env` names an environment variable that holds it, for credentials |
 | `click` | `selector` | Activate a control |
+| `select` | `selector`, `value` (an option's value or label, or a list for a multiple select) | Choose in a `<select>` |
+| `upload` | `selector`, `files` (1 to 5) | Attach files to a file input: `{"path"}` for a fixture in the project, or `{"name", "mime", "bytes"}` for a file generated in memory |
 | `reload` | none | Reload the page |
+| `back`, `forward` | none | Go one page back or forward in the browser history. With no page to go to, the step is not checked |
+| `clear_cookies` | optional `name` | Remove all the actor's browser cookies, or the one named. The server-side session is unchanged |
+| `save_cookies`, `restore_cookies` | optional `label` | Remember the actor's cookies in memory, and put them back later in the same journey |
 | `text` | `selector`, `value` | Assert exact text with bounded waiting |
 | `count` | `selector`, integer `value` | Assert matching element count |
 | `usable` | `selector` | Check visibility, stability and pointer actionability without clicking |
+| `press` | `key`, optional `times` (1 to 50) | Press a named key: `Tab`, `Shift+Tab`, `Enter`, `Space`, `Escape`, an arrow key, `Home`, `End`, `PageUp`, `PageDown`, `Backspace`, `Delete`, or one letter or digit, optionally with `Shift+`, `Control+`, `Alt+` or `Meta+` |
+| `focused` | `selector` | Assert keyboard focus is on that element |
+| `fits` | none | Assert the page is no wider than the viewport, so it does not scroll sideways |
+| `submit_twice` | `selector`, optional `expect_status` (400-599) | Click the control twice, back to back, as a double click. A later `text` or `count` step decides whether the duplicate was applied |
 | `accessibility` | optional `impact` (`minor`, `moderate`, `serious` default, `critical`) | Run axe-core on the page as it is now and fail on violations at or above that impact |
 | `offline` | optional `expect_errors` | Take the browser offline until `online` |
 | `online` | none | Bring the browser back online |
-| `fail_request` | `method`, `path`, optional `expect_errors` | Fail matching requests before they reach the server, until `clear_faults` |
-| `drop_response` | `method`, `path`, optional `expect_errors` | Let matching requests reach the server, then drop the response so the browser never gets it, until `clear_faults` |
-| `delay_request` | `method`, `path`, `ms` (1 to 10000) | Hold matching requests for `ms` before they continue, until `clear_faults` |
-| `clear_faults` | none | Remove every `fail_request`, `drop_response` and `delay_request` fault |
+| `fail_request` | `method`, `path`, optional `expect_errors`, `times` | Fail matching requests before they reach the server, until `clear_faults` |
+| `drop_response` | `method`, `path`, optional `expect_errors`, `times` | Let matching requests reach the server, then drop the response so the browser never gets it, until `clear_faults` |
+| `delay_request` | `method`, `path`, `ms` (1 to 10000), optional `times` | Hold matching requests for `ms` before they continue, until `clear_faults` |
+| `error_response` | `method`, `path`, `status` (408, 429, 500, 502, 503 or 504), optional `expect_errors`, `times` | Answer matching requests with that status, without contacting the server, until `clear_faults` |
+| `clear_faults` | none | Remove every `fail_request`, `drop_response`, `delay_request` and `error_response` fault |
 | `denied` | `path`, and `status` (400-599), `redirect_to` or `selector` + `value`; optional `method`, `absent_text`, `body` | Assert the actor is really refused, not merely shown a page without the element. Follow a denied write with the owner checking the data is unchanged |
 | `together` | `steps`: 2 to 5 `click` steps, one per actor; optional `expect_status` | Release several actors' prepared clicks back to back (best-effort ordering, not a guaranteed race) |
 | `clock_install` | optional `time` (ISO 8601 with offset) | Install a controllable browser clock before the actor opens a page |
@@ -71,12 +103,210 @@ a redirect may follow a write the app accepted, and a 404 or 405 from a mistyped
 path looks like a denial, so a denied `POST`, `PUT`, `PATCH` or `DELETE` with no
 later `text` or `count` check is flagged with a warning.
 
-Every flow must contain an assertion (`text`, `count`, `usable`, `accessibility` or
-`denied`). Each flow, and each actor in it, gets a fresh browser context. Your app
-must isolate its test data: browser isolation does not reset a database. Screenshots
+Every flow must contain an assertion (`text`, `count`, `usable`, `focused`, `fits`,
+`accessibility` or `denied`). Each flow, and each actor in it, gets a fresh browser context. Browser
+isolation does not reset your app's data. By default every journey in a run uses
+the same app process and the same `CT_DATA_DIR`, so a count such as "exactly one
+note" or an empty-state screen can depend on which journeys ran before it, and
+`--flow F003` alone can pass where the full run fails. Set `"isolation":
+"per_flow"` at the top of the configuration to stop the app after each journey
+and start a fresh one, with an empty `CT_DATA_DIR` (`data/FLOW-ID` in the run
+folder) and the same health check, before the next:
+
+```json
+{
+  "version": 1,
+  "isolation": "per_flow",
+  "flows": [
+    {"id": "F001", "title": "A new account starts empty", "steps": [
+      {"action": "goto", "path": "/"},
+      {"action": "text", "selector": "#empty", "value": "No notes yet."}]}
+  ]
+}
+```
+
+Each journey then has its own `server-FLOW-ID.log`, the mode is recorded as
+`isolation` in `summary.json` and shown in the report, and a signed-in session
+is signed in again on each fresh app (its evidence folder is
+`session.NAME.FLOW-ID/`). It costs one app start per journey. It resets only
+what your app keeps under `CT_DATA_DIR`: a database or service outside that
+folder is not reset, and your app must isolate that data itself. Screenshots
 are saved after each completed step and on failure, with video, trace and error
 events. `usable` detects obstruction; it is not a general visual-AI or
 accessibility audit. Inspect screenshots yourself.
+
+## Breakpoints and sideways scrolling
+
+To run one journey at several screen sizes, give the flow `viewports` (1 to 4)
+instead of `viewport`:
+
+```json
+{"id": "F001", "title": "The note list works on a phone and on a desktop",
+ "viewports": [{"name": "phone", "width": 390, "height": 844, "mobile": true},
+               {"name": "desktop", "width": 1280, "height": 800}],
+ "steps": [
+   {"action": "goto", "path": "/"},
+   {"action": "usable", "selector": "#save"},
+   {"action": "fits"}]}
+```
+
+The journey runs once per entry. Each run is its own result, `F001@phone` and
+`F001@desktop`, with its own folder, evidence and step log; `--compare` treats
+them as separate IDs, and `verify` requires every declared viewport to have a
+result. `--flow F001` runs all of them, and under `ct.py run` the one receipt for
+F001 carries the assertions of every viewport, each labelled `[phone]` or
+`[desktop]`, so the flow passes only if all of them do. `"mobile": true` turns on
+Playwright's mobile emulation for that run: touch input and mobile viewport
+rules (`is_mobile`, `has_touch`). It is Chromium emulating a phone, not a real
+device or a real mobile browser.
+
+`fits` fails when the document is wider than the viewport, naming both widths.
+It is the check for the commonest responsive defect, a page that scrolls
+sideways; it says nothing about overlap, clipped text or touch-target size
+(`usable` checks that one element can be reached). On a `mobile` viewport a page
+without `<meta name="viewport" content="width=device-width">` is laid out about
+980 pixels wide and then scaled down, so `fits` can pass on a page that is
+unreadable on a phone.
+
+## Keyboard, duplicate submit and signed-in sessions
+
+**Keyboard.** A keyboard-only journey uses `press` instead of `click` and
+`focused` to check where focus is:
+
+```json
+{"action": "goto", "path": "/"},
+{"action": "press", "key": "Tab", "times": 3},
+{"action": "focused", "selector": "#open-settings"},
+{"action": "press", "key": "Enter"},
+{"action": "focused", "selector": "#settings-name"},
+{"action": "press", "key": "Escape"},
+{"action": "focused", "selector": "#open-settings"}
+```
+
+`press` sends real key presses to the page; it takes key names only, so enter
+text with `fill`. The number of `Tab` presses is part of the test: when the tab
+order changes, the `focused` step fails. These steps show that the listed keys
+reached and operated the listed controls. They are not a keyboard-accessibility
+audit: whether focus is visible, focus traps elsewhere and screen reader
+behaviour need a person. The report says so on every journey that uses them.
+
+**Duplicate submit.** `submit_twice` sends two real clicks to one control, as a
+double click. If the first click disables or replaces the control, the second
+does nothing, as for a person. The step itself never decides the result: follow
+it with a `count` or `text` check, such as "exactly one note exists" after a
+reload. Without one the flow gets a warning. If your server refuses the second
+request, declare its status with `expect_status` (for example `409`): one such
+response and its console message are then expected, and a second one is not.
+The timing of the two clicks is whatever the browser does in that run, so a
+pass shows this run only.
+
+```json
+{"action": "fill", "selector": "#note", "value": "Once only"},
+{"action": "submit_twice", "selector": "#save"},
+{"action": "text", "selector": "#status", "value": "Saved"},
+{"action": "reload"},
+{"action": "count", "selector": "#items li", "value": 1}
+```
+
+**Signed-in sessions.** To sign in once instead of in every journey, declare the
+sign-in under a top-level `sessions` object (up to 5 names) and name it in each
+flow that should start signed in:
+
+```json
+{
+  "version": 1,
+  "sessions": {
+    "admin": {"steps": [
+      {"action": "goto", "path": "/login"},
+      {"action": "fill", "selector": "#email", "value": "admin@example.test"},
+      {"action": "fill", "selector": "#password", "value_env": "CT_TEST_PASSWORD"},
+      {"action": "click", "selector": "#sign-in"},
+      {"action": "text", "selector": "#account", "value": "Signed in as admin"}
+    ]}
+  },
+  "flows": [
+    {"id": "F001", "title": "Admin sees the audit log", "signed_in": "admin", "steps": ["..."]}
+  ]
+}
+```
+
+Sign-in steps are `goto`, `fill`, `click`, `press`, `text`, `count`, `usable` and
+`focused`, and must include an assertion that shows the sign-in worked. Each
+session used by a selected journey is signed in once per run, in its own browser
+context, with its own evidence folder `session.NAME/` and its own entry under
+`sessions` in `summary.json` and in the report. The cookies and storage after
+those steps are then copied into the journey's context. The copy is held in
+memory only and is never written to the run folder; the sign-in's trace and
+screenshots are, like any journey's, so keep the folder private. Each journey
+and actor still gets its own context. In a flow with `actors`, `signed_in` is an
+object such as `{"alice": "admin", "bob": "member"}`; actors it does not name
+start signed out.
+
+**Credentials.** Do not put a password in `clickthrough.json`: a literal `value`
+ends up in the committed file, in `steps.json`, in `report.html` and in the
+trace. Use `value_env` with the name of an environment variable instead, and set
+the variable when you run the check:
+
+```bash
+CT_TEST_PASSWORD='...' python3 .clickthrough/bin/ct.py check --mode local
+```
+
+- A `fill` step takes exactly one of `value` and `value_env`. If a variable that
+  a selected journey (or a session it uses) needs is not set, the command exits
+  2 before the app starts.
+- The step log, `events.json`, `summary.json` and the report show
+  `<value of CT_TEST_PASSWORD>`. If an error or console message echoes the
+  value, it is replaced the same way before it is written.
+- A Playwright trace stores what is typed. So the actor's trace is ended just
+  before the first `value_env` step: `trace.zip` holds the steps before it, and
+  the steps from it on are recorded by screenshots, video, events and the step
+  log, and are marked "not in the trace". Put the sign-in in a `sessions` entry
+  and the journeys that reuse it keep their full traces.
+- Screenshots and video show the page. The browser masks a password field; a
+  secret typed into a plain text field is visible in them.
+- In Docker mode only the variable's name is passed (`-e CT_TEST_PASSWORD`);
+  Docker reads the value from your environment, so it is not in the argument
+  list. The configuration, and its hash in the report, contain only the name.
+- The app under test still receives a minimal environment and does not get the
+  variable. Use a test account's credential, never a real person's.
+
+If a sign-in fails, the run fails (exit 1), the session entry shows the failed
+step, and every journey that names it is `not_checked`: it did not run. A journey
+that signs out, or changes the account, ends the shared server session for the
+journeys after it, so give such a journey its own sign-in steps instead.
+
+**Dropdowns and uploads.** `select` sets a `<select>` by option value or label.
+`upload` attaches files to an `<input type="file">`. A file is either a fixture,
+`{"path": "fixtures/photo.png"}`, which must be project-relative, inside the
+project and listed in `sandbox_files` (so its hash is in the report and it is
+copied into the container), or generated in memory from a name, a media type and
+a size, which is how upload limits are tested without committing large files:
+
+```json
+{"action": "upload", "selector": "#attachment", "files": [{"name": "too-big.pdf", "mime": "application/pdf", "bytes": 10485761}]},
+{"action": "click", "selector": "#send"},
+{"action": "text", "selector": "#error", "value": "Files can be at most 10 MB."},
+{"action": "upload", "selector": "#attachment", "files": [{"name": "empty.txt", "mime": "text/plain", "bytes": 0}]},
+{"action": "click", "selector": "#send"},
+{"action": "text", "selector": "#error", "value": "The file is empty."}
+```
+
+A generated file is a repeating text pattern of exactly `bytes` bytes (0 to
+50,000,000 per step in total; larger files need a fixture). Its content is not a
+valid PDF or image whatever the name and media type say, so it tests size, name
+and declared-type handling, not parsing. Names may contain any characters except
+`/` and `\`, up to 200 characters, so non-ASCII names can be tested.
+
+**Back, forward and lost sessions.** `back` and `forward` test what a page does
+when it is reached through the history, such as a form resubmitted after Back.
+`clear_cookies` makes the browser lose its session in the middle of a journey,
+to test what the app does on the next submit; it does not end the session on the
+server. `save_cookies` and `restore_cookies` test the opposite: whether a session
+the user ended is really gone on the server (the recipe is in
+[multi-user.md](multi-user.md#sign-out-really-ends-the-session)). Saved cookies
+are held in memory for that journey only; `events.json` records the step, the
+label and how many cookies, never a value. `restore_cookies` needs an earlier
+`save_cookies` by the same actor with the same label.
 
 ## Bad-day checks: faults and accessibility
 
@@ -88,8 +318,8 @@ wrong. They do not touch outside services: use `ct-double.py` for those (see
 configured app only, never the query string or another host. `*` matches any
 characters and `?` and brackets are not allowed. Every fault, each time it fires and
 each clearing is written to the flow's `events.json` and listed in the report.
-A `fail_request`, `drop_response` or `delay_request` that never matches a request
-fails the flow: the scenario was not exercised. An `offline` window in which no
+A `fail_request`, `drop_response`, `delay_request` or `error_response` that never
+matches a request fails the flow: the scenario was not exercised. An `offline` window in which no
 request failed does not fail the flow, but the flow result gets a `warnings` entry,
 shown in the report, saying the offline scenario was not exercised.
 
@@ -103,6 +333,27 @@ shown in the report, saying the offline scenario was not exercised.
 {"action": "count", "selector": "#items li", "value": 1}
 ```
 
+**Server errors and retries.** `error_response` answers the matching request with
+a 408, 429, 500, 502, 503 or 504 from inside the browser; the request never
+reaches your server, so nothing is written there. `times` (1 to 10), on any of the
+four request faults, makes the fault stop matching after that many requests; it
+still counts as fired. That is how an automatic retry is tested, where there is
+no user step between the two attempts at which to clear the fault:
+
+```json
+{"action": "error_response", "method": "POST", "path": "/items", "status": 503, "times": 1, "expect_errors": ["Save failed"]},
+{"action": "fill", "selector": "#note", "value": "Busy server"},
+{"action": "click", "selector": "#save"},
+{"action": "text", "selector": "#status", "value": "Saved"},
+{"action": "reload"},
+{"action": "count", "selector": "#items li", "value": 1}
+```
+
+The first `POST /items` is answered 503, the app's retry passes through to the
+server, and the count shows exactly one item. The injected body is plain text
+(`Injected by Clickthrough: HTTP 503`) with no `Retry-After` header, so an app
+that reads the error body or that header is not exercised by it.
+
 **Expected errors.** Any console error, uncaught page error, failed request or HTTP
 4xx/5xx still fails the flow, except errors that an injected fault caused. These
 are marked `expected_by` in `events.json`, never removed:
@@ -110,14 +361,18 @@ are marked `expected_by` in `events.json`, never removed:
 - the exact request a `fail_request` or `drop_response` fault failed, and the
   browser's own "Failed to load resource: net::ERR_..." console message for it,
   one message per failed request;
+- the response an `error_response` fault itself sent, matched by the request it
+  answered, and the browser's "Failed to load resource: the server responded with
+  a status of ..." console message for it, one message per injected response;
 - requests that failed with a disconnect while `offline` was active, and the same
   console message for them;
 - console and page errors containing one of the `expect_errors` strings (each at
   least 6 characters, at most 5 strings), only while that fault is active and only
   if it fired. Use it for your own app's message, such as `Save failed`.
 
-HTTP 4xx/5xx responses are never expected, and an error that does not match is an
-ordinary failure even while a fault is active. Faults and `expect_errors` do not
+No other HTTP 4xx/5xx response is ever expected: a real 500 from your server
+while an `error_response` fault is active still fails the flow. An error that
+does not match is an ordinary failure even while a fault is active. Faults and `expect_errors` do not
 suppress anything else.
 
 **What the fault steps do not prove.** `drop_response` shows the request reached
@@ -138,7 +393,13 @@ checks axe could not decide (`needs_review`). axe-core is vendored in
 `scripts/vendor/axe-core.LICENSE`) and checked against a pinned SHA-256 hash
 before each use. It is injected through the browser debugging protocol, so it
 works offline in the container and under a page Content-Security-Policy. It checks
-the top document, not content inside iframes. The vendored copy is injected at
+the top document, not content inside iframes. Each result in `summary.json` and
+its line in the report give the page URL that was checked, how many checks need
+review by a person (`needs_review`) and how many `iframe` or `frame` elements on
+the page were not checked (`frames_not_checked`), for example "0 violation(s),
+0 at or above serious, 20 need review by a person, 2 frame(s) not checked". A
+page with frames also gets a warning on the flow. Neither changes pass or fail:
+only violations at or above `impact` fail the step. The vendored copy is injected at
 every accessibility step and run directly, even if the page bundles its own axe
 or has an element with `id="axe"`; if the page keeps its own `window.axe` or the
 installed copy does not report version 4.10.3, the step ends as not checked
@@ -150,30 +411,32 @@ accessibility step.
 
 A runnable example with seeded defects is in `examples/bad-day/` (a save that
 creates a duplicate record when the response is lost and retried, an unlabelled
-field and unnamed button in a dialog, and a slow save with no progress message):
+field and unnamed button in a dialog, a slow save with no progress message, and
+a double-clicked Save that creates two records), plus controls, one of which
+injects a single 503 and retries:
 
 ```bash
 .venv/bin/python examples/bad-day/verify_demo.py
 CT_DEMO_MODE=docker CT_DEMO_IMAGE=clickthrough-browser:1.58.0 .venv/bin/python examples/bad-day/verify_demo.py
 ```
 
-Expected result: the three seeded defects fail, the control flow passes, then all
-four pass in the corrected variant. Rebuild the browser image after updating the
-pack: it now contains the vendored axe-core.
+Expected result: the four seeded defects fail, the three control flows pass (one
+of them operates the settings dialog from the keyboard alone), then all seven
+pass in the corrected variant.
 
 ## Multi-user, permission, concurrency and time checks
 
 `examples/multi-user/` shows several people in one journey: another team's note
 opened by URL must be a real denial (status and absent content, not a missing
 element), a change becomes visible to a teammate after reload, two simultaneous
-saves must not both win, and a session-expiry warning appears when the browser
-clock is moved forward:
+saves must not both win, a session-expiry warning appears when the browser
+clock is moved forward, and signing out must end the session on the server:
 
 ```bash
 .venv/bin/python examples/multi-user/verify_demo.py
 ```
 
-Expected result: three seeded defects fail and the control passes, then all four
+Expected result: four seeded defects fail and the control passes, then all five
 pass in the corrected variant. Clock steps move the browser clock only; an
 assertion that follows a request made after the clock moved is flagged "browser
 clock only". See [multi-user.md](multi-user.md) for every field and limit.
@@ -186,6 +449,16 @@ Build the browser image once from the Clickthrough repo:
 docker build -f sandbox/Dockerfile -t clickthrough-browser:1.58.0 .
 CT_DEMO_MODE=docker python examples/quickstart/verify_demo.py
 ```
+
+The image provides Python, Playwright and the browsers. The runner itself is not
+taken from the image: on every run `check` copies the `ct_quick.py` that you
+started, and its vendored axe-core, into the read-only project snapshot (as
+`.clickthrough-runner/`) and the container runs that copy. Updating the pack
+therefore needs no image rebuild; rebuild only to change the Playwright or
+browser version. `summary.json` records `runner_sha256`, the image name and its
+`image_id`, and the report shows them. If the results do not come from the
+staged runner, for example because an old image ran a copy baked into it, the
+run ends as an error instead of reporting that copy's results.
 
 `check` defaults to Docker. Add `sandbox_files` to your config: an explicit list
 of project-relative files needed to run the app. Only those files and the config
@@ -215,9 +488,32 @@ comparisons, not proof that changed requirements or environments are equivalent.
 Use `--flow F001` to rerun one selected journey; the report records selected and
 configured counts. Reports also bind the configuration and explicitly declared
 `sandbox_files` to hashes; this is not a fingerprint of undeclared project files.
-Exit codes: 0 all configured checks pass; 1 observed flow failure; 2 a step could
-not run (`not_checked`) or an infrastructure error. Output folders must be empty, so
-reruns never erase earlier evidence.
+Output folders must be empty, so reruns never erase earlier evidence.
+
+### Exit codes
+
+`ct.py init`, `check` and `verify` follow one rule: 0 is ok, 1 is a finding about
+the product or its evidence, 2 means the command could not run or was given bad
+input. A typo in `clickthrough.json` is therefore never reported as a failing
+product. Messages for 1 and 2 go to standard error and start with `Clickthrough:`.
+
+| Command | Situation | Exit code |
+|---|---|---|
+| `check` | every selected journey passed | 0 |
+| `check` | a journey failed | 1 |
+| `check` | a step could not run (`not_checked`) and no journey failed | 2 |
+| `check` | the app or the browser could not be started | 2 |
+| `check` | no `clickthrough.json` | 2 |
+| `check` | invalid `clickthrough.json` | 2 |
+| `check` | unknown `--flow` | 2 |
+| `check` | the `--output` folder is not empty | 2 |
+| `check` | under `ct.py run` without `--flow`, or with another flow's ID | 2 |
+| `check` | unknown option | 2 |
+| `init` | the file was created | 0 |
+| `init` | the file already exists | 2 |
+| `verify` | the run passed and every artifact matches its hash | 0 |
+| `verify` | the run did not pass, or evidence is missing or altered | 1 |
+| `verify` | no `summary.json` in the folder | 2 |
 
 A step that could not run, such as an accessibility check whose pinned axe-core
 could not be installed, a clock step on a Playwright without the clock API, a
@@ -261,7 +557,9 @@ is refused, never overwritten):
 - one assertion per `text`, `count`, `usable`, `accessibility` and `denied` step:
   `expected` is the step's description, `observed` is `done`, the error, `not run:
   step N failed` or the not-checked reason, and `passed` is true only for a step
-  that was done. A step that could not run, and the assertions it kept from
+  that was done (for an `accessibility` step, `done:` is followed by its counts,
+  including checks that need review and frames that were not checked; unchecked
+  frames are recorded there and do not fail the assertion). A step that could not run, and the assertions it kept from
   running, also carry `"outcome": "not_checked"`;
 - one failing assertion when the journey failed outside an assertion step, such as
   an unexpected browser error or an injected fault that never fired;
@@ -277,6 +575,11 @@ Add `case_ids` and `check_ids` (lists of strings) to an assertion step in
 needs `--flow` (one journey per receipt; without it the command exits 2 and runs
 nothing). Without `--output`, evidence goes to `browser/` inside the runner's
 `CT_EVIDENCE_DIR`, so the runner hashes it into the receipt.
+
+The journey's `id` in `clickthrough.json` must be the registered flow's ID. The
+runner exports the flow it is recording as `CT_FLOW_ID`; a `check --flow` that
+names another journey exits 2, runs nothing and writes nothing to the assertions
+file, so one flow's journey can never become another flow's evidence.
 
 Things to know:
 

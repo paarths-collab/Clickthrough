@@ -46,6 +46,48 @@ one entry per configured step with `actor`, `description`, `status` (`done`,
 A failure message names the actor: `Step 5 [bob]: denied: ...`.
 `verify` requires a trace and a video for every declared actor.
 
+### Starting an actor signed in
+
+Signing in is usually the first steps of each actor. To do it once per run
+instead, declare named `sessions` at the top of the configuration and map actors
+to them with the flow's `signed_in` object:
+
+```json
+{"id": "F002", "actors": ["alice", "carol"], "signed_in": {"alice": "alice", "carol": "carol"}, "steps": ["..."]}
+```
+
+A sign-in that types a password should read it with `value_env` (see
+[Credentials](quickstart.md#keyboard-duplicate-submit-and-signed-in-sessions)), so
+it is not written to the configuration or the evidence. Each named session is signed in once, in its own context, and its cookies and
+storage are copied, in memory only, into the context of every actor that names
+it. Actors not named start signed out. Two actors may name the same session:
+they then share one server-side session, which is what two tabs of one user look
+like, not two users. A failed sign-in fails the run and leaves the journeys that
+need it `not_checked`. Fields and limits are in
+[quickstart.md](quickstart.md#keyboard-duplicate-submit-and-signed-in-sessions).
+
+### Sign-out really ends the session
+
+A sign-out that only deletes the browser's cookie leaves the session usable by
+anyone who copied the cookie. After a normal sign-out the browser has no cookie
+left to prove it with, so save the cookies first and put them back afterwards:
+
+```json
+{"actor": "alice", "action": "goto", "path": "/login?as=alice"},
+{"actor": "alice", "action": "save_cookies", "label": "signed-in"},
+{"actor": "alice", "action": "click", "selector": "#signout"},
+{"actor": "alice", "action": "text", "selector": "h1", "value": "Sign in"},
+{"actor": "alice", "action": "restore_cookies", "label": "signed-in"},
+{"actor": "alice", "action": "denied", "path": "/notes/2", "redirect_to": "/login"}
+```
+
+If the server still accepts the old session, the last step fails: the note opens
+instead of the sign-in page. The snapshot lives in memory for that journey and
+that actor only, and is not written to the run folder. `clear_cookies` is the
+other direction: the browser loses its session while the server keeps it, to
+test a submit after the session was lost. Neither step changes anything on the
+server, and `back` and `forward` are available to every actor.
+
 ## `denied`: a real denial, not a missing element
 
 `count` of 0 only shows that an element is missing; a broken page, a slow load or
@@ -228,17 +270,23 @@ Sources: <https://playwright.dev/python/docs/clock>,
 
 ## Example
 
-`examples/multi-user/` is a stdlib-only synthetic app with three seeded defects
+`examples/multi-user/` is a stdlib-only synthetic app with four seeded defects
 (another team's note can be opened and changed by URL, two simultaneous saves
-both succeed, no warning before the session expires) and a control flow:
+both succeed, no warning before the session expires, signing out leaves the
+session valid on the server) and a control flow:
 
 ```bash
 .venv/bin/python examples/multi-user/verify_demo.py
 ```
 
-Expected: F001, F003 and F004 fail in the broken variant, F002 passes; all four
-pass in the corrected variant, and F004's last assertion is flagged browser clock
-only because it follows a request made after the browser clock moved. Sign-in in
+Expected: F001, F003, F004 and F005 fail in the broken variant, F002 passes; all
+five pass in the corrected variant, and F004's last assertion is flagged browser clock
+only because it follows a request made after the browser clock moved. F002 and
+F003 start with alice and carol already signed in, from two `sessions` that are
+signed in once per run; the others sign in inside the journey. carol's session
+signs in through the form with a passphrase read from the environment
+(`value_env`), and the demo script checks that the passphrase is in no file of
+the run folder, traces included. Sign-in in
 the demo is a bare `/login?as=NAME` link, not a real authentication
 implementation.
 

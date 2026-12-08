@@ -21,11 +21,16 @@ import shutil
 
 IMPACTS = ('minor', 'moderate', 'serious', 'critical')
 METHODS = ('GET', 'POST', 'PUT', 'PATCH', 'DELETE')
-REQUEST_FAULTS = ('fail_request', 'drop_response', 'delay_request')
+REQUEST_FAULTS = ('fail_request', 'drop_response', 'delay_request', 'error_response')
 FAULT_FIELDS = {'offline': {'expect_errors'}, 'online': set(), 'clear_faults': set(),
-                'fail_request': {'method', 'path', 'expect_errors'}, 'drop_response': {'method', 'path', 'expect_errors'},
-                'delay_request': {'method', 'path', 'ms'}, 'accessibility': {'impact'}}
-ASSERTIONS = ('text', 'count', 'usable', 'accessibility', 'denied')
+                'fail_request': {'method', 'path', 'expect_errors', 'times'},
+                'drop_response': {'method', 'path', 'expect_errors', 'times'},
+                'delay_request': {'method', 'path', 'ms', 'times'},
+                'error_response': {'method', 'path', 'status', 'expect_errors', 'times'}, 'accessibility': {'impact'}}
+# Statuses error_response may inject: the server or a proxy in front of it having a bad moment.
+ERROR_STATUSES = (408, 429, 500, 502, 503, 504)
+MAX_FAULT_TIMES = 10
+ASSERTIONS = ('text', 'count', 'usable', 'accessibility', 'denied', 'focused', 'fits')
 ERROR_KINDS = ('pageerror', 'console', 'network', 'http')
 # Optional on assertion steps: passed through to CT_ASSERTIONS_FILE so a receipt can cover cases and checks.
 ID_FIELDS = ('case_ids', 'check_ids')
@@ -34,9 +39,46 @@ MAX_DELAY_MS = 10000
 DEFAULT_ACTOR = 'user'
 MAX_ACTORS = 5
 ACTOR_STEPS = ('goto', 'fill', 'click', 'reload', 'text', 'count', 'usable', 'accessibility', 'denied',
-               'clock_install', 'clock_advance')
+               'clock_install', 'clock_advance', 'press', 'focused', 'submit_twice',
+               'back', 'forward', 'clear_cookies', 'save_cookies', 'restore_cookies', 'select', 'upload', 'fits')
 STEP_FIELDS = {'denied': {'path', 'method', 'status', 'redirect_to', 'selector', 'value', 'absent_text', 'body'},
-               'together': {'steps', 'expect_status'}, 'clock_install': {'time'}, 'clock_advance': {'by'}}
+               'together': {'steps', 'expect_status'}, 'clock_install': {'time'}, 'clock_advance': {'by'},
+               'press': {'key', 'times'}, 'focused': {'selector'}, 'submit_twice': {'selector', 'expect_status'},
+               'back': set(), 'forward': set(), 'clear_cookies': {'name'}, 'save_cookies': {'label'},
+               'restore_cookies': {'label'}, 'select': {'selector', 'value'}, 'upload': {'selector', 'files'}, 'fits': set()}
+SECRET_NOTE = ('A value read from the environment (value_env) is typed into the page but is not written to the '
+               'configuration, step log, events or report. A Playwright trace would store it, so that actor\'s trace '
+               'stops at the first such step: the trace file holds the steps before it, and the steps from it on are '
+               'recorded by screenshots, video, events and the step log only. Screenshots and video can show the value '
+               'if the field displays it: password fields are masked by the browser, text fields are not.')
+MAX_VIEWPORTS = 4
+FITS_SCRIPT = '() => ({content: document.documentElement.scrollWidth, viewport: document.documentElement.clientWidth})'
+# Playwright refuses in-memory uploads above 50 MB in total; larger files need a fixture path.
+MAX_UPLOAD_BYTES = 50_000_000
+MAX_UPLOAD_FILES = 5
+UPLOAD_PATTERN = b'Clickthrough synthetic upload. '
+COOKIE_LABEL = 'default'
+COOKIE_NOTE = ('Cookie steps act on the browser only. clear_cookies simulates the browser losing its session; the '
+               'server-side session is unchanged. restore_cookies puts back cookies saved earlier in the same journey, '
+               'to show whether the server still accepts them. Saved cookies are held in memory and are not written to '
+               'the step log, events or summary; the trace and video of a journey can still show cookies.')
+# Keyboard steps press named keys only; text is entered with fill.
+KEY = (r'((Shift|Control|Alt|Meta)\+){0,3}(Tab|Enter|Space|Escape|ArrowUp|ArrowDown|ArrowLeft|ArrowRight|Home|End|PageUp|'
+       r'PageDown|Backspace|Delete|[A-Za-z0-9])')
+MAX_PRESSES = 50
+KEYBOARD_NOTE = ('Keyboard steps show that the listed keys reached and operated the listed controls in this journey. '
+                 'They are not a keyboard-accessibility audit: focus visibility, focus traps elsewhere and screen '
+                 'reader behaviour need a person.')
+SUBMIT_NOTE = ('Duplicate submit: two real clicks on the same control, back to back, as a double click. What the app '
+               'does with the second one depends on timing in this run, so the later count or text check decides the '
+               'result, not the step itself.')
+# A named sign-in, run once per started app; its cookies and storage are reused by every journey that names it.
+SESSION_STEPS = ('goto', 'fill', 'click', 'press', 'text', 'count', 'usable', 'focused')
+SESSION_PREFIX = 'session.'     # evidence folder; flow IDs cannot contain a dot
+MAX_SESSIONS = 5
+SESSION_NOTE = ('Signed in once per run and reused: the cookies and storage after these steps were copied, in memory only, '
+                'into each journey that names this session. A journey that signs out or changes the account ends the '
+                'shared server session for the journeys after it.')
 RACE_NOTE = ('Best-effort ordering, not a guaranteed race: the prepared clicks are released one after another, '
              'in the listed order, as fast as the browser driver allows. The server may still handle them in any order '
              'or one at a time, so a pass shows what happened in this run only.')
@@ -53,6 +95,10 @@ AXE_NOTE = 'Automated checks cover only part of accessibility. A clean result do
 MAX_DENIAL_BODY = 2 * 1024 * 1024
 # Statuses of a page's own fetch/XHR calls that are part of a correct denial (a single-page app asking its API).
 API_DENIAL_STATUSES = (401, 403, 404)
+
+
+class Finding(Exception):
+    """verify looked at a finished run and it does not hold: exit 1, unlike a command that could not run (2)."""
 
 
 class NotChecked(AssertionError):
@@ -115,6 +161,74 @@ def validate_denied(step):
         raise ValueError('denied: body must be a JSON object and only applies to POST, PUT, PATCH or DELETE')
 
 
+def validate_input_step(step):
+    action = step['action']
+    if not (isinstance(step.get('selector'), str) and step['selector'].strip()):
+        raise ValueError(f'{action}: selector must be a nonempty string')
+    if action == 'select':
+        value = step.get('value')
+        values = value if isinstance(value, list) else [value]
+        if not values or len(values) > 20 or not all(isinstance(v, str) and len(v) <= 500 for v in values):
+            raise ValueError('select: value must be an option value or label, or a list of up to 20 of them')
+        return
+    files = step.get('files')
+    if not isinstance(files, list) or not 1 <= len(files) <= MAX_UPLOAD_FILES or not all(isinstance(f, dict) for f in files):
+        raise ValueError(f'upload: files must be a list of 1 to {MAX_UPLOAD_FILES} objects')
+    total = 0
+    for file in files:
+        if set(file) == {'path'}:
+            path = file['path']
+            if not isinstance(path, str) or not path or path.startswith(('/', '~')) or '\\' in path \
+                    or '..' in Path(path).parts or len(path) > 500:
+                raise ValueError('upload: path must be a project-relative file inside the project, listed in sandbox_files')
+        elif set(file) == {'name', 'mime', 'bytes'}:
+            name, size = file['name'], file['bytes']
+            if not isinstance(name, str) or not name.strip() or len(name) > 200 or name in ('.', '..') \
+                    or any(c in name for c in '/\\') or any(ord(c) < 32 or ord(c) == 127 for c in name):
+                raise ValueError('upload: name must be a file name of at most 200 characters without / or \\')
+            if not isinstance(file['mime'], str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9.+-]{0,63}/[A-Za-z0-9][A-Za-z0-9.+-]{0,63}', file['mime']):
+                raise ValueError('upload: mime must be a media type such as image/png or text/csv')
+            if isinstance(size, bool) or not isinstance(size, int) or not 0 <= size <= MAX_UPLOAD_BYTES:
+                raise ValueError(f'upload: bytes must be an integer from 0 to {MAX_UPLOAD_BYTES}')
+            total += size
+        else:
+            raise ValueError('upload: each file is either {"path"} (a fixture in the project) or {"name", "mime", "bytes"} '
+                             '(generated in memory)')
+    if total > MAX_UPLOAD_BYTES:
+        raise ValueError(f'upload: generated files in one step may total at most {MAX_UPLOAD_BYTES} bytes')
+
+
+def upload_payload(step, root):
+    """Arguments for set_input_files: generated files as in-memory buffers, fixtures as absolute paths that were
+    checked to be regular files inside the project."""
+    root = Path(root).resolve()
+    payload = []
+    for file in step['files']:
+        if 'path' in file:
+            target = (root / file['path']).resolve()
+            if not target.is_relative_to(root) or not target.is_file():
+                raise NotChecked(f'upload: not checked: {file["path"]} is not a file inside the project')
+            payload.append(str(target))
+        else:
+            size = file['bytes']
+            data = (UPLOAD_PATTERN * (size // len(UPLOAD_PATTERN) + 1))[:size]
+            payload.append({'name': file['name'], 'mimeType': file['mime'], 'buffer': data})
+    if not all(isinstance(item, str) for item in payload) and not all(isinstance(item, dict) for item in payload):
+        # Playwright takes paths or buffers in one call, not both: read the fixtures into memory.
+        payload = [item if isinstance(item, dict) else
+                   {'name': Path(item).name, 'mimeType': 'application/octet-stream', 'buffer': Path(item).read_bytes()}
+                   for item in payload]
+    return payload
+
+
+def describe_upload(step):
+    def one(file):
+        if 'path' in file:
+            return file['path']
+        return f'{file.get("name")} ({file.get("bytes")} bytes, {file.get("mime")}, generated)'
+    return f'Attach {", ".join(one(f) for f in step.get("files", []) if isinstance(f, dict))} to {step.get("selector", "")}'
+
+
 def validate_step(step):
     action = step.get('action')
     if action not in ('goto', 'fill', 'click', 'reload', 'text', 'count', 'usable', *FAULT_FIELDS, *STEP_FIELDS):
@@ -134,6 +248,36 @@ def validate_step(step):
         extra = set(step) - {'action', 'actor', *ID_FIELDS} - STEP_FIELDS[action]
         if extra:
             raise ValueError(f'{action}: unsupported fields {sorted(extra)}')
+    if action == 'fill':
+        if ('value' in step) == ('value_env' in step):
+            raise ValueError('fill: needs exactly one of value (text in the configuration) or value_env (the name of an '
+                             'environment variable that holds it, for credentials)')
+        if 'value' in step and not isinstance(step['value'], str):
+            raise ValueError('fill: value must be a string')
+        if 'value_env' in step and not (isinstance(step['value_env'], str)
+                                        and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]{0,63}', step['value_env'])):
+            raise ValueError('fill: value_env must be the name of an environment variable, such as CT_TEST_PASSWORD')
+    if action in ('select', 'upload'):
+        validate_input_step(step)
+    if action in ('focused', 'submit_twice') and not (isinstance(step.get('selector'), str) and step['selector'].strip()):
+        raise ValueError(f'{action}: selector must be a nonempty string')
+    if action == 'press':
+        if not isinstance(step.get('key'), str) or not re.fullmatch(KEY, step['key']):
+            raise ValueError('press: key must be a key name such as Tab, Shift+Tab, Enter, Space, Escape or ArrowDown '
+                             '(use fill to enter text)')
+        times = step.get('times', 1)
+        if isinstance(times, bool) or not isinstance(times, int) or not 1 <= times <= MAX_PRESSES:
+            raise ValueError(f'press: times must be an integer from 1 to {MAX_PRESSES}')
+    if action == 'clear_cookies' and 'name' in step and not (
+            isinstance(step['name'], str) and re.fullmatch(r'[A-Za-z0-9_.-]{1,100}', step['name'])):
+        raise ValueError('clear_cookies: name must be one cookie name of letters, digits, _ . or -')
+    if action in ('save_cookies', 'restore_cookies') and not (
+            isinstance(step.get('label', COOKIE_LABEL), str) and re.fullmatch(r'[a-z][a-z0-9_-]{0,19}', step.get('label', COOKIE_LABEL))):
+        raise ValueError(f'{action}: label must be lowercase letters, digits, - or _, such as "signed-in"')
+    if action == 'submit_twice' and 'expect_status' in step:
+        code = step['expect_status']
+        if isinstance(code, bool) or not isinstance(code, int) or not 400 <= code <= 599:
+            raise ValueError('submit_twice: expect_status must be a 400-599 status code, such as 409 for a refused duplicate')
     if action == 'denied':
         validate_denied(step)
     elif action == 'clock_install' and 'time' in step:
@@ -151,6 +295,12 @@ def validate_step(step):
             raise ValueError(f'{action}: method must be one of {", ".join(METHODS)}')
         if not isinstance(pattern, str) or not re.fullmatch(r'/[A-Za-z0-9/_.~%*-]{0,199}', pattern) or pattern.startswith('//'):
             raise ValueError(f'{action}: path must be a path on the configured app, such as /items or /items/*')
+    if action == 'error_response' and (isinstance(step.get('status'), bool) or step.get('status') not in ERROR_STATUSES):
+        raise ValueError(f'error_response: status must be one of {", ".join(map(str, ERROR_STATUSES))}')
+    if 'times' in step:
+        times = step['times']
+        if isinstance(times, bool) or not isinstance(times, int) or not 1 <= times <= MAX_FAULT_TIMES:
+            raise ValueError(f'{action}: times must be an integer from 1 to {MAX_FAULT_TIMES}')
     if action == 'delay_request':
         ms = step.get('ms')
         if isinstance(ms, bool) or not isinstance(ms, int) or not 1 <= ms <= MAX_DELAY_MS:
@@ -204,7 +354,7 @@ def validate_actors(flow):
     if 'timezone' in flow and (not isinstance(flow['timezone'], str)
                                or not re.fullmatch(r'UTC|[A-Za-z_]+(/[A-Za-z0-9_+-]+){1,2}', flow['timezone'])):
         raise ValueError(f'{fid}: timezone must be an IANA name such as UTC or Europe/Berlin')
-    installed, navigated, clock_steps = set(), set(), 0
+    installed, navigated, clock_steps, saved = set(), set(), 0, set()
     for number, step in enumerate(flow['steps'], 1):
         action = step['action']
         where = f'{fid} step {number} ({action})'
@@ -232,6 +382,10 @@ def validate_actors(flow):
             if isinstance(code, bool) or not isinstance(code, int) or not 400 <= code <= 599:
                 raise ValueError(f'{where}: expect_status must be a 400-599 status code, such as 409 for a refused conflicting edit')
         for actor in step_actors(flow, step):
+            if action == 'save_cookies':
+                saved.add((actor, step.get('label', COOKIE_LABEL)))
+            elif action == 'restore_cookies' and (actor, step.get('label', COOKIE_LABEL)) not in saved:
+                raise ValueError(f'{where}: needs an earlier save_cookies by {actor} with the same label')
             if action == 'clock_install':
                 clock_steps += 1
                 if actor in installed:
@@ -251,6 +405,110 @@ def validate_actors(flow):
         if not clock_steps or not isinstance(note, str) or not 10 <= len(note.strip()) <= 300:
             raise ValueError(f'{fid}: server_time must describe in 10 to 300 characters how the server clock or '
                              'server-side expiry was moved, and needs clock steps in the flow')
+
+
+def validate_viewports(flow):
+    fid = flow.get('id')
+    if 'viewports' not in flow:
+        return
+    if 'viewport' in flow:
+        raise ValueError(f'{fid}: use viewport (one size) or viewports (the journey once per size), not both')
+    entries = flow['viewports']
+    if not isinstance(entries, list) or not 1 <= len(entries) <= MAX_VIEWPORTS or not all(isinstance(v, dict) for v in entries):
+        raise ValueError(f'{fid}: viewports must be a list of 1 to {MAX_VIEWPORTS} objects')
+    for entry in entries:
+        size_ok = all(isinstance(entry.get(k), int) and not isinstance(entry.get(k), bool) and 200 <= entry[k] <= 4000
+                      for k in ('width', 'height'))
+        if set(entry) - {'name', 'width', 'height', 'mobile'} or not isinstance(entry.get('name'), str) \
+                or not re.fullmatch(r'[a-z][a-z0-9_-]{0,19}', entry['name']) or not size_ok \
+                or not isinstance(entry.get('mobile', False), bool):
+            raise ValueError(f'{fid}: each viewport is {{"name", "width", "height"}} with a lowercase name, sizes from 200 '
+                             'to 4000 and an optional "mobile": true')
+    if len({v['name'] for v in entries}) != len(entries):
+        raise ValueError(f'{fid}: viewport names must be unique')
+
+
+def expand_viewports(flows):
+    """One flow per declared viewport, with the ID JOURNEY@NAME; other flows are returned as they are. Each
+    variant is a separate result with its own folder, evidence and step log."""
+    out = []
+    for flow in flows:
+        if 'viewports' not in flow:
+            out.append(flow)
+            continue
+        names = [v['name'] for v in flow['viewports']]
+        for entry in flow['viewports']:
+            variant = {k: v for k, v in flow.items() if k != 'viewports'}
+            variant.update(id=f'{flow["id"]}@{entry["name"]}', journey=flow['id'], journey_viewports=names,
+                           viewport={'width': entry['width'], 'height': entry['height']},
+                           variant={'name': entry['name'], 'width': entry['width'], 'height': entry['height'],
+                                    'mobile': bool(entry.get('mobile'))})
+            out.append(variant)
+    return out
+
+
+def secret_names(config):
+    """Environment variables the selected journeys, and the sessions they use, read with value_env."""
+    used = {name for flow in config['flows'] for name in flow_sessions(flow).values()}
+    steps = [s for flow in config['flows'] for s in flow['steps']]
+    steps += [s for name, session in config.get('sessions', {}).items() if name in used for s in session['steps']]
+    return sorted({s['value_env'] for s in steps if s.get('action') == 'fill' and 'value_env' in s})
+
+
+def redact(value, secrets):
+    """value with every secret string replaced, through lists and dicts. secrets: {env name: value}."""
+    if isinstance(value, str):
+        for name, secret in secrets.items():
+            if secret:
+                value = value.replace(secret, f'<value of {name}>')
+        return value
+    if isinstance(value, list):
+        return [redact(v, secrets) for v in value]
+    if isinstance(value, dict):
+        return {k: redact(v, secrets) for k, v in value.items()}
+    return value
+
+
+def flow_sessions(flow):
+    """{actor: session name} for a flow's signed_in field (a name for a single-user flow, or an object per actor)."""
+    chosen = flow.get('signed_in')
+    if isinstance(chosen, str):
+        return {flow_actors(flow)[0]: chosen}
+    return dict(chosen or {})
+
+
+def validate_sessions(data):
+    """Top-level sessions (named sign-in steps) and each flow's signed_in reference. Runs before any browser starts."""
+    sessions = data.get('sessions', {})
+    if 'sessions' in data and (not isinstance(sessions, dict) or not 1 <= len(sessions) <= MAX_SESSIONS):
+        raise ValueError(f'sessions must be an object of 1 to {MAX_SESSIONS} named sign-ins')
+    for name, session in sessions.items():
+        where = f'session {name}'
+        if not re.fullmatch(r'[a-z][a-z0-9_-]{0,19}', name):
+            raise ValueError(f'{where}: the name must be lowercase letters, digits, - or _, such as "admin"')
+        steps = session.get('steps') if isinstance(session, dict) else None
+        if not isinstance(steps, list) or not 1 <= len(steps) <= 30 or set(session) - {'steps', 'title'} \
+                or not all(isinstance(x, dict) for x in steps):
+            raise ValueError(f'{where}: needs steps (1 to 30 step objects) and at most a title')
+        for step in steps:
+            if step.get('action') not in SESSION_STEPS or 'actor' in step or set(step) & set(ID_FIELDS):
+                raise ValueError(f'{where}: sign-in steps are {", ".join(SESSION_STEPS)}, without actor, case_ids or check_ids')
+            validate_step(step)
+        if not any(x['action'] in ASSERTIONS for x in steps):
+            raise ValueError(f'{where}: needs an assertion that shows the sign-in worked, such as text on the signed-in page')
+    for flow in data['flows']:
+        if 'signed_in' not in flow:
+            continue
+        chosen, fid = flow['signed_in'], flow.get('id')
+        if 'actors' in flow and not isinstance(chosen, dict) or 'actors' not in flow and not isinstance(chosen, str) \
+                or not chosen:
+            raise ValueError(f'{fid}: signed_in must be a session name, or with actors an object such as '
+                             '{"alice": "admin"}')
+        for actor, name in flow_sessions(flow).items():
+            if actor not in flow_actors(flow):
+                raise ValueError(f'{fid}: signed_in names an undeclared actor {actor!r}')
+            if not isinstance(name, str) or name not in sessions:
+                raise ValueError(f'{fid}: signed_in names an unknown session {name!r}; declared sessions are {sorted(sessions)}')
 
 
 def read_config(path):
@@ -280,6 +538,18 @@ def read_config(path):
             validate_step(step)
         validate_fault_order(flow['steps'])
         validate_actors(flow)
+        validate_viewports(flow)
+    validate_sessions(data)
+    if data.get('isolation', 'run') not in ISOLATION:
+        raise ValueError('isolation must be "run" (one app process for the whole run, the default) or "per_flow" '
+                         '(a fresh app process and data folder for each journey)')
+    declared = data.get('sandbox_files', [])
+    for flow in data['flows']:
+        for step in flow['steps']:
+            for file in step.get('files', []) if step.get('action') == 'upload' else []:
+                # A fixture is part of the test: listing it binds its hash into the report and copies it into the sandbox.
+                if 'path' in file and file['path'] not in declared:
+                    raise ValueError(f'{flow["id"]}: upload fixture {file["path"]} must be listed in sandbox_files')
     return data
 
 
@@ -310,11 +580,19 @@ class Faults:
 
     def declare(self, step):
         fault = {'id': len(self.faults) + 1, 'action': step['action'], 'start': self.step, 'end': None, 'hits': 0,
-                 'urls': [], 'requests': [], 'expect_errors': list(step.get('expect_errors', []))}
-        fault.update({k: step[k] for k in ('method', 'path', 'ms') if k in step})
+                 'claimed': 0, 'urls': [], 'requests': [], 'expect_errors': list(step.get('expect_errors', []))}
+        fault.update({k: step[k] for k in ('method', 'path', 'ms', 'status', 'times') if k in step})
         self.faults.append(fault)
         self.events.append({'kind': 'fault', 'step': self.step, 'id': fault['id'], 'fault': fault['action'],
-                            **{k: fault[k] for k in ('method', 'path', 'ms', 'expect_errors') if fault.get(k)}})
+                            **{k: fault[k] for k in ('method', 'path', 'ms', 'status', 'times', 'expect_errors') if fault.get(k)}})
+        return fault
+
+    def claim(self, method, path):
+        """The fault for this request, counted against its times limit at once: a request that arrives while an
+        earlier one is still being handled must not also get a fault that was declared to fire once."""
+        fault = self.match(method, path)
+        if fault:
+            fault['claimed'] += 1
         return fault
 
     def lift(self, action):
@@ -329,7 +607,7 @@ class Faults:
     def match(self, method, path):
         for fault in self.faults:
             if fault['end'] is None and fault['action'] in REQUEST_FAULTS and fault['method'] == method \
-                    and fnmatch.fnmatchcase(path, fault['path']):
+                    and fnmatch.fnmatchcase(path, fault['path']) and fault['claimed'] < fault.get('times', float('inf')):
                 return fault
 
     def hit(self, fault, url, request=None, **extra):
@@ -361,11 +639,23 @@ class Faults:
                 if caused:
                     event['expected_by'] = fault['id']
                     break
+        # The response an error_response fault itself fulfilled, by request identity. Any other HTTP error, such as
+        # a real 500 from the server while the fault is active, stays unexpected.
+        for event in (e for e in errors if e['kind'] == 'http'):
+            request = self._requests.get(id(event))
+            for fault in self.faults:
+                if fault['action'] == 'error_response' and request is not None \
+                        and any(r is request for r in fault['requests']) and event.get('status') == fault['status']:
+                    event['expected_by'] = fault['id']
+                    break
         for event in (e for e in errors if e['kind'] in ('console', 'pageerror')):
             message = str(event.get('message'))
             candidates = [f for f in self.faults if f['hits'] and self._active(f, event['step'])]
-            if message.startswith('Failed to load resource') and 'net::ERR_' in message:
+            if message.startswith('Failed to load resource') and ('net::ERR_' in message or 'a status of ' in message):
                 for fault in candidates:
+                    injected = fault['action'] == 'error_response'
+                    if injected != ('net::ERR_' not in message) or (injected and f'a status of {fault["status"]}' not in message):
+                        continue     # a network-failure message is never explained by an injected status, or the reverse
                     if event.get('url') in fault['urls']:
                         fault['urls'].remove(event['url'])  # one browser message per failed request
                         event['expected_by'] = fault['id']
@@ -390,7 +680,7 @@ class Faults:
         self.resolve()   # offline hits are counted here
         quiet = 'no request was made (or failed) while the browser was offline, so the offline scenario was not exercised'
         return [{'id': f['id'], 'action': f['action'], 'from_step': f['start'], 'until_step': f['end'], 'hits': f['hits'],
-                 **{k: f[k] for k in ('method', 'path', 'ms') if k in f},
+                 **{k: f[k] for k in ('method', 'path', 'ms', 'status', 'times') if k in f},
                  **({'warning': quiet} if f['action'] == 'offline' and not f['hits'] else {})} for f in self.faults]
 
 
@@ -572,6 +862,10 @@ def write_denial_warnings(flow):
             warnings[number] = (f'step {number}: denied {step["method"]} {step["path"]} has no later text or count check '
                                 + ('by another actor ' if 'actors' in flow else '')
                                 + 'that the data is unchanged; a refusal status does not prove the write was not applied')
+    for number, step in enumerate(steps, 1):
+        if step.get('action') == 'submit_twice' and not any(s.get('action') in ('text', 'count') for s in steps[number:]):
+            warnings[number] = (f'step {number}: submit_twice on {step["selector"]} has no later text or count check, so '
+                                'nothing shows whether the second submit was applied')
     return warnings
 
 
@@ -648,7 +942,8 @@ def axe_script(source):
             '  return {error: "the vendored axe-core " + pinned + " could not be installed on this page; window.axe is "'
             ' + (mine && mine.version ? "axe-core " + mine.version + " from the page" : typeof mine)};\n}\n'
             'const r = await mine.run(document, {resultTypes: ["violations", "incomplete"]});\n'
-            'return {version: mine.version, violations: r.violations, incomplete: r.incomplete};\n}')
+            'return {version: mine.version, violations: r.violations, incomplete: r.incomplete,\n'
+            '        frames: document.querySelectorAll("iframe, frame").length};\n}')
 
 
 def run_axe(page, source, folder, index, impact, results):
@@ -659,11 +954,32 @@ def run_axe(page, source, folder, index, impact, results):
     failing = failing_violations(artifact['violations'], impact)
     name = f'step-{index}-axe.json'
     (folder / name).write_text(json.dumps(artifact, indent=2))
+    frames = raw.get('frames')
     results.append({'step': index, 'artifact': name, 'impact_threshold': impact, 'axe_version': AXE_VERSION,
-                    'violations': len(artifact['violations']), 'failing': len(failing)})
+                    'violations': len(artifact['violations']), 'failing': len(failing),
+                    'needs_review': len(artifact['needs_review']), 'page_url': page.url,
+                    'frames_not_checked': frames if isinstance(frames, int) and not isinstance(frames, bool) else None})
     if failing:
         found = ', '.join(f'{v["id"]} ({v["impact"]})' for v in failing)
         raise AssertionError(f'accessibility: {len(failing)} violation(s) at or above {impact}: {found}; see {name}')
+
+
+def frame_warning(entry):
+    """Warning for an accessibility result whose page had frames (axe ran in the top document only), or None."""
+    frames = entry.get('frames_not_checked')
+    if frames:
+        return (f'step {entry["step"]}: accessibility checked the top document of {entry.get("page_url")} only; '
+                f'{frames} frame(s) on it were not checked')
+
+
+def axe_line(entry):
+    """One report line for an accessibility result: what was found, and what was not decided or not checked."""
+    text = f'{entry["violations"]} violation(s), {entry["failing"]} at or above {entry["impact_threshold"]}'
+    if 'needs_review' in entry:
+        text += f', {entry["needs_review"]} need review by a person'
+    if entry.get('frames_not_checked') is not None:
+        text += f', {entry["frames_not_checked"]} frame(s) not checked'
+    return text + (f', on {entry["page_url"]}' if entry.get('page_url') else '')
 
 
 def stop(process):
@@ -711,14 +1027,32 @@ def describe_step(step):
     if action == 'clock_advance':
         by = step.get('by')
         return f'Move the browser clock forward {f"{by} ms" if isinstance(by, int) else by} ({BROWSER_CLOCK_ONLY}; the server clock is not moved)'
+    limit = f' (first {step["times"]} matching request{"s" if step["times"] != 1 else ""} only)' if step.get('times') else ''
+    if action == 'error_response':
+        return f'Fault: answer {target} with status {step.get("status", "")} without contacting the server' + limit
+    if action in REQUEST_FAULTS:
+        return {'fail_request': f'Fault: fail {target} before it reaches the server',
+                'drop_response': f'Fault: let {target} reach the server, then drop the response',
+                'delay_request': f'Fault: delay {target} by {step.get("ms", "")} ms'}[action] + limit
     return {'offline': 'Fault: take the browser offline', 'online': 'Fault cleared: bring the browser back online',
             'clear_faults': 'Fault cleared: remove all request faults',
-            'fail_request': f'Fault: fail {target} before it reaches the server',
-            'drop_response': f'Fault: let {target} reach the server, then drop the response',
-            'delay_request': f'Fault: delay {target} by {step.get("ms", "")} ms',
             'accessibility': f'Run axe-core on the current page; fail on {step.get("impact", "serious")} or worse. Covers only part of accessibility',
+            'press': f'Press {step.get("key", "")}' + (f' {step["times"]} times' if step.get('times', 1) != 1 else ''),
+            'focused': f'Confirm keyboard focus is on {selector}',
+            'submit_twice': f'Submit twice: two clicks on {selector}, back to back'
+                            + (f'; one refusal with status {step["expect_status"]} is expected' if 'expect_status' in step else ''),
+            'fits': 'Confirm the page is no wider than the viewport (no sideways scrolling)',
+            'select': f'Choose {"; ".join(f"“{v}”" for v in (value if isinstance(value, list) else [value]))} in {selector}',
+            'upload': describe_upload(step),
+            'back': 'Go back one page in the browser history', 'forward': 'Go forward one page in the browser history',
+            'clear_cookies': ('Remove the browser cookie ' + step['name'] if step.get('name') else 'Remove all browser cookies')
+                             + ' (the server-side session is unchanged)',
+            'save_cookies': f'Remember the browser cookies as “{step.get("label", COOKIE_LABEL)}” (in memory only)',
+            'restore_cookies': f'Put back the cookies remembered as “{step.get("label", COOKIE_LABEL)}”',
             'goto': f'Open {step.get("path", "")}', 'reload': 'Reload the page',
-            'fill': f'Enter “{value}” into {selector}', 'click': f'Click {selector}',
+            'fill': (f'Enter <value of {step["value_env"]}> into {selector}' if 'value_env' in step
+                     else f'Enter “{value}” into {selector}'),
+            'click': f'Click {selector}',
             'text': f'Confirm {selector} displays “{value}”',
             'count': f'Confirm {value} matching elements for {selector}',
             'usable': f'Confirm {selector} is visible and unobstructed'}.get(action, str(step))
@@ -738,7 +1072,7 @@ def save_report(out, report):
     (out / 'summary.json').write_text(json.dumps(report, indent=2))
     esc = lambda x: html.escape(str(x))
     cards = []
-    for flow in report['flows']:
+    for flow in report.get('sessions', []) + report['flows']:
         evidence = ''.join(f'<a href="{esc(p)}">{esc("Recording" if p.endswith(".webm") else Path(p).name)}</a> ' for p in flow.get('artifacts', {}))
         screenshots = [p for p in flow.get('artifacts', {}) if p.endswith('.png')]
         preview = next((p for p in screenshots if Path(p).name.startswith('failure')), max(screenshots, key=lambda p: int(re.search(r'step-(\d+)', p).group(1)) if re.search(r'step-(\d+)', p) else 0) if screenshots else None)
@@ -746,7 +1080,8 @@ def save_report(out, report):
         if flow.get('step_log'):
             label = (lambda e: f'[{e["actor"]}] ') if flow.get('actors') else (lambda e: '')
             steps = ''.join(f'<li>{esc(label(e) + e["description"])} · {esc(e["status"])}'
-                            + (f' · <strong>{esc(e["flag"])}</strong>' if e.get('flag') else '') + '</li>' for e in flow['step_log'])
+                            + (f' · <strong>{esc(e["flag"])}</strong>' if e.get('flag') else '')
+                            + (' · not in the trace' if e.get('trace') else '') + '</li>' for e in flow['step_log'])
         else:
             steps = ''.join(f'<li>{esc(describe_step(s))}</li>' for s in flow.get('steps', []))
         actors = f'<p>Actors, each in its own browser context (separate cookies and storage): {esc(", ".join(flow["actors"]))}. Evidence files are named after the actor.</p>' if flow.get('actors') else ''
@@ -756,23 +1091,38 @@ def save_report(out, report):
         clock = (f'<p>Clock. {esc(CLOCK_NOTE)}' + (f' Server time, as declared by the journey and not verified: {esc(clock["server_time_declared"])}' if clock.get('server_time_declared') else '') + '</p>') if clock else ''
         faults = ''.join(f'<li>{esc(describe_step(f))} (steps {f["from_step"]}–{esc(f["until_step"] or "end")}; triggered {f["hits"]}×)</li>' for f in flow.get('faults', []))
         faults = f'<p>Injected faults, each recorded in events.json. Errors they caused are marked expected there; all other errors still fail the flow.</p><ul>{faults}</ul>' if faults else ''
-        axe = ''.join(f'<li>Step {a["step"]}: {a["violations"]} violation(s), {a["failing"]} at or above {esc(a["impact_threshold"])} (axe-core {esc(a["axe_version"])}; <a href="{esc(a["artifact"])}">details</a>)</li>' for a in flow.get('accessibility', []))
+        axe = ''.join(f'<li>Step {a["step"]}: {esc(axe_line(a))} (axe-core {esc(a["axe_version"])}; <a href="{esc(a["artifact"])}">details</a>)</li>' for a in flow.get('accessibility', []))
         axe = f'<p>Accessibility checks. {esc(AXE_NOTE)}</p><ul>{axe}</ul>' if axe else ''
+        notes = ''.join(f'<p>{esc(n)}</p>' for n in flow.get('notes', []))
+        if flow.get('name'):     # a sign-in, shown before the journeys that reuse it
+            notes += f'<p>{esc(flow.get("note", ""))} Used by: {esc(", ".join(flow.get("used_by", [])))}.</p>'
+        if flow.get('viewport'):
+            v = flow['viewport']
+            notes += (f'<p>Viewport {esc(v["name"])}: {v["width"]}×{v["height"]}'
+                      + (', mobile emulation (touch input, mobile viewport rules)' if v.get('mobile') else '')
+                      + f'. One of {len(flow.get("journey_viewports", []))} runs of journey {esc(flow.get("journey"))}.</p>')
+        if flow.get('signed_in'):
+            who = ', '.join(f'{a} as session {n}' for a, n in flow['signed_in'].items())
+            notes += f'<p>Signed-in session reused, not signed in again in this journey: {esc(who)}.</p>'
         warnings = ''.join(f'<li>{esc(w)}</li>' for w in flow.get('warnings', []))
         warnings = f'<p><strong>Warnings</strong></p><ul>{warnings}</ul>' if warnings else ''
-        cards.append(f'<article><h2>{esc(flow["id"])} · {esc(flow["title"])} — {esc(status_label(flow["status"]))}</h2><p>{esc(flow.get("error", "All configured assertions passed."))}</p>{warnings}{actors}{clock}<ol>{steps}</ol>{together}{faults}{axe}<p>{evidence}</p>{visual}</article>')
+        cards.append(f'<article><h2>{esc(flow["id"])} · {esc(flow["title"])} — {esc(status_label(flow["status"]))}</h2><p>{esc(flow.get("error", "All configured assertions passed."))}</p>{warnings}{actors}{notes}{clock}<ol>{steps}</ol>{together}{faults}{axe}<p>{evidence}</p>{visual}</article>')
     changes = ''.join(f'<li>{esc(c["id"])}: {esc(c["before"])} → {esc(c["after"])}</li>' for c in report.get('changes', []))
     (out / 'report.html').write_text('''<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Clickthrough evidence</title><style>body{font:16px system-ui;max-width:960px;margin:40px auto;padding:0 20px;color:#172535;background:#f4f6fa}article{background:white;border:1px solid #ccd5e0;border-radius:12px;padding:20px;margin:20px 0}h1{font-size:36px}a{color:#145cc2}li{margin:8px 0}code{overflow-wrap:anywhere}</style>'''
-        + f'<h1>Clickthrough · {esc(status_label(report["status"]))}</h1><p>Configured browser checks only. This is not a whole-product readiness verdict.</p><p>Mode: {esc(report["mode"])}</p><p>{esc(report.get("error", ""))}</p><p>Private evidence: traces and recordings may contain sensitive data. Review before sharing.</p><p>{len(report["flows"])} journeys checked · {sum(f["status"] == "pass" for f in report["flows"])} passed</p><h2>Changes since previous run</h2><ul>{changes or "<li>No previous run supplied.</li>"}</ul>' + ''.join(cards) + '</html>')
+        + f'<h1>Clickthrough · {esc(status_label(report["status"]))}</h1><p>Configured browser checks only. This is not a whole-product readiness verdict.</p><p>Mode: {esc(report["mode"])}</p>' + (f'<p>Runner {esc(report["runner_sha256"][:12])}' + (f', image {esc(report.get("image"))} ({esc(str(report["image_id"])[:19])})' if report.get('image_id') else '') + '</p>' if report.get('runner_sha256') else '') + (f'<p>App isolation: {esc(report["isolation"])}. {esc(ISOLATION_NOTE.get(report["isolation"], ""))}</p>' if report.get('isolation') else '') + f'<p>{esc(report.get("error", ""))}</p><p>Private evidence: traces and recordings may contain sensitive data. Review before sharing.</p><p>{len(report["flows"])} journeys checked · {sum(f["status"] == "pass" for f in report["flows"])} passed</p><h2>Changes since previous run</h2><ul>{changes or "<li>No previous run supplied.</li>"}</ul>' + ''.join(cards) + '</html>')
 
 
-def open_actor(browser, flow, folder, name, faults, clocks, origin):
+def open_actor(browser, flow, folder, name, faults, clocks, origin, state=None):
     """A fresh browser context for one actor: own cookies, storage, clock, trace and video. The same origin rule
     applies to every actor's context."""
     options = {'viewport': flow.get('viewport', {'width': 1280, 'height': 800}), 'record_video_dir': str(folder),
                'service_workers': 'block'}
     if 'timezone' in flow:
         options['timezone_id'] = flow['timezone']
+    if flow.get('variant', {}).get('mobile'):
+        options.update(is_mobile=True, has_touch=True)
+    if state is not None:
+        options['storage_state'] = state     # a signed-in session, copied in memory; the context is still its own
     context = browser.new_context(**options)
     context.set_default_timeout(4000)
     tag = {'actor': name} if 'actors' in flow else {}
@@ -784,10 +1134,15 @@ def open_actor(browser, flow, folder, name, faults, clocks, origin):
         if not request.url.startswith(origin + '/'):
             return route.abort()
         clocks.request(name, faults.step)
-        fault = faults.match(request.method, urlparse(request.url).path)
+        fault = faults.claim(request.method, urlparse(request.url).path)
         if not fault:
             return route.continue_()
         try:
+            if fault['action'] == 'error_response':
+                # Answered here; the request never reaches the server.
+                faults.hit(fault, request.url, request, status=fault['status'])
+                return route.fulfill(status=fault['status'], content_type='text/plain; charset=utf-8',
+                                     body=f'Injected by Clickthrough: HTTP {fault["status"]}')
             if fault['action'] == 'delay_request':
                 faults.hit(fault, request.url)
                 holder['page'].wait_for_timeout(fault['ms'])
@@ -811,14 +1166,15 @@ def open_actor(browser, flow, folder, name, faults, clocks, origin):
 
     def on_response(res):
         if res.status >= 400:
-            faults.record({'kind': 'http', 'url': res.url, 'status': res.status, **tag})
+            faults.record({'kind': 'http', 'url': res.url, 'status': res.status, **tag}, getattr(res, 'request', None))
         if faults.responses is not None and res.url.startswith(origin + '/'):
             faults.responses.append((name, res))
     page.on('response', on_response)
     return context, page
 
 
-def run_step(step, index, flow, actors, origin, expect, faults, clocks, folder, axe_source, result, expected):
+def run_step(step, index, flow, actors, origin, expect, faults, clocks, folder, axe_source, result, expected, memory):
+    """memory: state that lives only for this journey and is never written anywhere, such as saved cookies."""
     action = step['action']
     if action == 'together':
         prepared = []
@@ -841,6 +1197,20 @@ def run_step(step, index, flow, actors, origin, expect, faults, clocks, folder, 
     locator = page.locator(step['selector']) if 'selector' in step and action != 'denied' else None
     if action == 'goto': page.goto(origin + step['path'])
     elif action == 'reload': page.reload()
+    elif action == 'fill' and 'value_env' in step:
+        name = step['value_env']
+        if name not in os.environ:
+            raise NotChecked(f'fill: not checked: the environment variable {name} is not set')
+        memory['secrets'][name] = os.environ[name]
+        if actor not in memory['trace_cut']:
+            # A trace stores the typed value (checked against Playwright 1.58), so it ends before the first secret.
+            context.tracing.stop_chunk(path=str(memory['trace_path'](actor)))
+            memory['trace_cut'][actor] = index
+            result.setdefault('trace_gaps', []).append({'actor': actor, 'from_step': index, 'reason': f'value_env {name}'})
+            faults.events.append({'kind': 'trace_stopped', 'step': index, 'actor': actor, 'reason': f'value_env {name}'})
+            if SECRET_NOTE not in result.setdefault('notes', []):
+                result['notes'].append(SECRET_NOTE)
+        locator.fill(os.environ[name])
     elif action == 'fill': locator.fill(step['value'])
     elif action == 'click': locator.click()
     elif action == 'text': expect(locator).to_have_text(step['value'])
@@ -848,6 +1218,57 @@ def run_step(step, index, flow, actors, origin, expect, faults, clocks, folder, 
     elif action == 'usable':
         expect(locator).to_be_visible()
         locator.click(trial=True)  # Checks occlusion and actionability without activation.
+    elif action == 'fits':
+        try:
+            size = page.evaluate(FITS_SCRIPT)
+            content, viewport = int(size['content']), int(size['viewport'])
+        except Exception as exc:
+            raise NotChecked(f'fits: not checked: the page width could not be read: {exc}')
+        faults.events.append({'kind': 'fits', 'step': index, 'actor': actor, 'content_width': content, 'viewport_width': viewport})
+        if content > viewport:
+            raise AssertionError(f'fits: the page is {content}px wide but the viewport is {viewport}px wide, so it scrolls '
+                                 'sideways')
+    elif action == 'select':
+        locator.select_option(step['value'])
+    elif action == 'upload':
+        locator.set_input_files(upload_payload(step, memory['root']))
+    elif action in ('back', 'forward'):
+        before = page.url
+        response = page.go_back() if action == 'back' else page.go_forward()
+        # A new tab starts on about:blank, so going back from the first page "succeeds" and leaves the app.
+        if response is None and (page.url == before or not page.url.startswith(origin + '/')):
+            raise NotChecked(f'{action}: not checked: there is no page of the app to go {action} to in this actor\'s history')
+    elif action in ('clear_cookies', 'save_cookies', 'restore_cookies'):
+        label = step.get('label', COOKIE_LABEL)
+        event = {'kind': 'cookies', 'step': index, 'actor': actor, 'action': action}
+        if action == 'clear_cookies':
+            event['removed'] = step.get('name', 'all')
+            context.clear_cookies(**({'name': step['name']} if 'name' in step else {}))
+        elif action == 'save_cookies':
+            memory[(actor, label)] = context.cookies()
+            event.update(label=label, count=len(memory[(actor, label)]))
+        else:
+            context.clear_cookies()
+            context.add_cookies(memory[(actor, label)])
+            event.update(label=label, count=len(memory[(actor, label)]))
+        faults.events.append(event)     # names and counts only, never a cookie value
+        if COOKIE_NOTE not in result.setdefault('notes', []):
+            result['notes'].append(COOKIE_NOTE)
+    elif action == 'press':
+        for _ in range(step.get('times', 1)):
+            page.keyboard.press(step['key'])
+        faults.events.append({'kind': 'keys', 'step': index, 'actor': actor, 'key': step['key'], 'times': step.get('times', 1)})
+    elif action == 'focused':
+        expect(locator).to_be_focused()
+    elif action == 'submit_twice':
+        locator.dblclick()     # real input: if the first click disables or replaces the control, the second does nothing
+        faults.events.append({'kind': 'submit_twice', 'step': index, 'actor': actor, 'selector': step['selector'], 'clicks': 2})
+        result.setdefault('notes', [])
+        if SUBMIT_NOTE not in result['notes']:
+            result['notes'].append(SUBMIT_NOTE)
+        if 'expect_status' in step:
+            # The first submit must be allowed to win, so at most one refusal is expected.
+            expected.append((index, step['expect_status'], 1, True, f'submit_twice step {index}'))
     elif action == 'offline':
         faults.declare(step)
         context.set_offline(True)
@@ -911,21 +1332,39 @@ def run_step(step, index, flow, actors, origin, expect, faults, clocks, folder, 
         clocks.assertion(actor, index)
 
 
-def run_flow(browser, expect, flow, origin, out, report, axe_source):
-    folder = out / flow['id']
-    folder.mkdir()
+def run_flow(browser, expect, flow, origin, out, report, axe_source, states=None, results=None, capture=None, root=None):
+    """Run one journey. states: {session name: storage state} of the sessions signed in for this app process.
+    results: the list the result joins (the report's flows unless this is a session sign-in). capture: called with
+    the storage state after a sign-in whose every step passed."""
     multi = 'actors' in flow
     result = {'id': flow['id'], 'title': flow.get('title', flow['id']), 'status': 'pass', 'steps': flow['steps']}
     if multi:
         result['actors'] = flow_actors(flow)
-    report['flows'].append(result)
+    if 'variant' in flow:
+        result.update(journey=flow['journey'], viewport=flow['variant'], journey_viewports=flow['journey_viewports'])
+    (report['flows'] if results is None else results).append(result)
+    signed_in = flow_sessions(flow)
+    if signed_in:
+        result['signed_in'] = signed_in
+        missing = sorted({name for name in signed_in.values() if name not in (states or {})})
+        if missing:
+            # Nothing about this journey was observed; the failed sign-in is reported on the session itself.
+            result.update(status='not_checked', step_log=step_log(flow, 0), artifacts={}, accessibility=[], faults=[],
+                          error=f'not checked: session {missing[0]} could not be signed in, so this journey did not run')
+            save_report(out, report)
+            return
+    folder = out / flow['id']
+    folder.mkdir()
     faults = Faults()
     clocks = Clocks(flow.get('server_time'))
     result['accessibility'] = []
+    trace_path = lambda name: folder / (f'trace-{name}.zip' if multi else 'trace.zip')
     actors, expected = {}, []
+    memory = {'root': root or Path.cwd(), 'secrets': {}, 'trace_cut': {}, 'trace_path': trace_path}
     try:
         for name in flow_actors(flow):
-            actors[name] = open_actor(browser, flow, folder, name, faults, clocks, origin)
+            actors[name] = open_actor(browser, flow, folder, name, faults, clocks, origin,
+                                      states[signed_in[name]] if name in signed_in else None)
     except Exception:
         for context, _ in actors.values():
             context.close()
@@ -935,7 +1374,7 @@ def run_flow(browser, expect, flow, origin, out, report, axe_source):
     try:
         for index, step in enumerate(flow['steps'], 1):
             faults.step = index
-            run_step(step, index, flow, actors, origin, expect, faults, clocks, folder, axe_source, result, expected)
+            run_step(step, index, flow, actors, origin, expect, faults, clocks, folder, axe_source, result, expected, memory)
             for name in step_actors(flow, step):
                 actors[name][1].screenshot(path=str(folder / (f'step-{index}-{name}.png' if multi else f'step-{index}.png')), full_page=True)
             done = index
@@ -946,6 +1385,11 @@ def run_flow(browser, expect, flow, origin, out, report, axe_source):
             raise AssertionError(f'Browser errors were observed ({len(unexpected)} not caused by an injected fault); inspect events.json')
         if unused:
             raise AssertionError('An injected fault never triggered, so its scenario was not exercised: ' + describe_step(unused[0]) + f' (declared at step {unused[0]["start"]})')
+        if capture:
+            try:
+                capture(actors[DEFAULT_ACTOR][0].storage_state())    # kept in memory, never written to the run folder
+            except Exception as exc:
+                raise NotChecked(f'not checked: the signed-in state could not be read from the browser: {exc}')
     except Exception as exc:
         result['status'] = 'fail'
         if isinstance(exc, NotChecked):
@@ -956,7 +1400,7 @@ def run_flow(browser, expect, flow, origin, out, report, axe_source):
                 result['status'] = 'not_checked'
         failed_at = index if index > done else None
         who = f' [{", ".join(step_actors(flow, flow["steps"][index - 1]))}]' if multi and failed_at else ''
-        result['error'] = f'Step {index}{who}: {exc}'
+        result['error'] = redact(f'Step {index}{who}: {exc}', memory['secrets'])
         for name, (_, page) in actors.items():
             try:
                 page.screenshot(path=str(folder / (f'failure-{name}.png' if multi else 'failure.png')), full_page=True)
@@ -964,7 +1408,10 @@ def run_flow(browser, expect, flow, origin, out, report, axe_source):
                 pass   # the failure is already recorded; a missing screenshot is visible in the artifact list
     finally:
         for name, (context, page) in actors.items():
-            context.tracing.stop(path=str(folder / (f'trace-{name}.zip' if multi else 'trace.zip')))
+            if name in memory['trace_cut']:
+                context.tracing.stop()      # the part before the secret was saved when the trace was cut
+            else:
+                context.tracing.stop(path=str(trace_path(name)))
             video = page.video
             context.close()
             if multi and video:
@@ -972,38 +1419,80 @@ def run_flow(browser, expect, flow, origin, out, report, axe_source):
         faults.resolve()
         result['faults'] = faults.summary()
         unchecked = write_denial_warnings(flow)
-        warnings = faults.warnings() + clocks.warnings() + list(unchecked.values())
+        warnings = faults.warnings() + clocks.warnings() + list(unchecked.values()) \
+            + [w for w in map(frame_warning, result['accessibility']) if w]
         if warnings:
             result['warnings'] = warnings
         if any(s['action'] in ('clock_install', 'clock_advance') for s in flow['steps']):
             result['clock'] = clocks.summary()
+        if any(s['action'] in ('press', 'focused') for s in flow['steps']):
+            result.setdefault('notes', []).append(KEYBOARD_NOTE)
         result['step_log'] = step_log(flow, done, failed_at, clocks.flags, unchecked,
                                       'not checked' if result['status'] == 'not_checked' else 'failed')
-        (folder / 'events.json').write_text(json.dumps(faults.events, indent=2))
+        for gap in result.get('trace_gaps', []):
+            for entry in result['step_log']:
+                if entry['step'] >= gap['from_step'] and gap['actor'] in entry['actor'].split(', '):
+                    entry['trace'] = 'not recorded'
+        (folder / 'events.json').write_text(json.dumps(redact(faults.events, memory['secrets']), indent=2))
         (folder / 'steps.json').write_text(json.dumps(result['step_log'], indent=2))
         result['artifacts'] = {str(p.relative_to(out)): hashlib.sha256(p.read_bytes()).hexdigest() for p in folder.iterdir() if p.is_file()}
         save_report(out, report)
 
 
-def run_browser(config, root, out, report):
-    from playwright.sync_api import sync_playwright, expect
-    axe_source = load_axe() if any(s['action'] == 'accessibility' for f in config['flows'] for s in f['steps']) else None
+def sign_in(browser, expect, config, origin, out, report, axe_source, flows=None, tag=None, root=None):
+    """Run each named sign-in that one of the given journeys (default: all selected) uses, once, and return
+    {name: storage state} for those that passed. Each has its own evidence folder and its own entry under the
+    report's sessions. tag: with per-flow isolation the sign-in is repeated for each app start, and the tag (the
+    flow ID) keeps the evidence of each apart."""
+    states = {}
+    used = {}
+    for flow in config['flows'] if flows is None else flows:
+        for name in flow_sessions(flow).values():
+            used.setdefault(name, []).append(flow['id'])
+    for name, session in config.get('sessions', {}).items():
+        if name not in used:
+            continue
+        entry = {'id': SESSION_PREFIX + name + (f'.{tag}' if tag else ''), 'title': session.get('title', f'Sign in as {name}'),
+                 'steps': session['steps']}
+        results = report.setdefault('sessions', [])
+        run_flow(browser, expect, entry, origin, out, report, axe_source, results=results, root=root,
+                 capture=lambda state, name=name: states.__setitem__(name, state))
+        results[-1].update(name=name, used_by=used[name], note=SESSION_NOTE)
+    save_report(out, report)
+    return states
+
+
+INSTALL_BROWSER = 'python3 -m playwright install chromium (or use --mode docker)'
+NO_PLAYWRIGHT = ('Playwright is not installed in this Python: python3 -m pip install -r '
+                 '.clickthrough/browser-requirements.txt && ' + INSTALL_BROWSER)
+NO_DOCKER = 'Docker is not installed or not on PATH: start Docker, or run with --mode local (trusted code only)'
+HEALTH_SECONDS = 20
+ISOLATION = ('run', 'per_flow')
+ISOLATION_NOTE = {'run': 'One app process and one data folder for the whole run: journeys see what earlier journeys left.',
+                  'per_flow': 'A fresh app process and an empty data folder for each journey, so no journey depends on '
+                              'another. Data the app keeps outside CT_DATA_DIR is not reset.'}
+
+
+def start_app(config, root, out, log_name='server.log', data_dir=None):
+    """Start the configured app and wait for its health check. Returns (process, open log file); the caller stops
+    the process and closes the log."""
+    import socket
+    # Never adopt an already-running service as the configured application.
+    address = urlparse(config['base_url'])
+    with socket.socket() as probe:
+        if probe.connect_ex(('127.0.0.1', address.port)) == 0:
+            raise ValueError('configured port already in use; choose an unused port')
+    log = (out / log_name).open('w')
     process = None
-    log = (out / 'server.log').open('w')
     try:
-        # Never adopt an already-running service as the configured application.
-        import socket
-        address = urlparse(config['base_url'])
-        with socket.socket() as probe:
-            if probe.connect_ex(('127.0.0.1', address.port)) == 0:
-                raise ValueError('configured port already in use; choose an unused port')
         env = {k: os.environ[k] for k in ('PATH', 'SYSTEMROOT', 'TMPDIR') if k in os.environ}
-        env.update(HOME=str(out), CT_DATA_DIR=str(out / 'data'), PYTHONDONTWRITEBYTECODE='1')
+        env.update(HOME=str(out), CT_DATA_DIR=str(data_dir or out / 'data'), PYTHONDONTWRITEBYTECODE='1')
         process = subprocess.Popen(config['start'], cwd=root, env=env, stdout=log, stderr=log, start_new_session=True)
-        deadline = time.monotonic() + 20
+        deadline = time.monotonic() + HEALTH_SECONDS
         while True:
             if process.poll() is not None:
-                raise ValueError('application exited before health check; inspect server.log')
+                raise ValueError(f'the application exited with status {process.returncode} before its health check '
+                                 f'answered; its output is in {out / log_name}')
             try:
                 with urllib.request.urlopen(config['base_url'] + '/health', timeout=1) as response:
                     if response.status == 200:
@@ -1011,24 +1500,108 @@ def run_browser(config, root, out, report):
             except OSError:
                 pass
             if time.monotonic() >= deadline:
-                raise ValueError('application health check timed out')
+                raise ValueError(f'application health check timed out: {config["base_url"]}/health did not answer 200 '
+                                 f'within {HEALTH_SECONDS} seconds. The start command must serve that route with status '
+                                 f'200 on the configured port; its output is in {out / log_name}')
             time.sleep(.1)
+    except BaseException:
+        stop(process)
+        log.close()
+        raise
+    return process, log
+
+
+def launch(pw):
+    try:
+        return pw.chromium.launch()
+    except Exception as exc:
+        if "Executable doesn't exist" in str(exc):
+            raise ValueError('Chromium for this Playwright is not installed: ' + INSTALL_BROWSER)
+        raise
+
+
+def run_browser(config, root, out, report):
+    try:
+        from playwright.sync_api import sync_playwright, expect
+    except ImportError:
+        raise ValueError(NO_PLAYWRIGHT)
+    axe_source = load_axe() if any(s['action'] == 'accessibility' for f in config['flows'] for s in f['steps']) else None
+    origin = config['base_url']
+    isolation = report['isolation'] = config.get('isolation', 'run')
+    process = log = None
+    try:
+        if isolation == 'run':
+            process, log = start_app(config, root, out)
         with sync_playwright() as pw:
-            browser = pw.chromium.launch()
-            for flow in config['flows']:
-                run_flow(browser, expect, flow, config['base_url'], out, report, axe_source)
+            browser = launch(pw)
+            if isolation == 'run':
+                states = sign_in(browser, expect, config, origin, out, report, axe_source, root=root)
+                for flow in config['flows']:
+                    run_flow(browser, expect, flow, origin, out, report, axe_source, states, root=root)
+            for flow in config['flows'] if isolation == 'per_flow' else []:
+                # A fresh process and data folder per journey; sessions are signed in again on each fresh app.
+                process, log = start_app(config, root, out, f'server-{flow["id"]}.log', out / 'data' / flow['id'])
+                try:
+                    states = sign_in(browser, expect, config, origin, out, report, axe_source, [flow], flow['id'], root)
+                    run_flow(browser, expect, flow, origin, out, report, axe_source, states, root=root)
+                finally:
+                    stop(process)
+                    log.close()
+                    process = log = None
             browser.close()
     finally:
         stop(process)
-        log.close()
+        if log:
+            log.close()
 
 
-def docker_command(root, config, out, image):
+RUNNER_DIR = '.clickthrough-runner'
+BUILD_HINT = ('build it once with: docker build -f .clickthrough/sandbox/Dockerfile -t clickthrough-browser:1.58.0 '
+              '.clickthrough/sandbox (from the Clickthrough repository: docker build -f sandbox/Dockerfile '
+              '-t clickthrough-browser:1.58.0 .)')
+
+
+def runner_sha256():
+    return hashlib.sha256(Path(__file__).resolve().read_bytes()).hexdigest()
+
+
+def stage_runner(stage):
+    """Copy this runner and its vendored files into the project snapshot, so the container runs exactly the code
+    that started it and never a copy baked into an older image. Returns the staged runner's SHA-256."""
+    here = Path(__file__).resolve().parent
+    target = Path(stage) / RUNNER_DIR
+    if target.exists():
+        raise ValueError(f'sandbox_files must not use the folder {RUNNER_DIR}: it is reserved for the runner')
+    target.mkdir(parents=True)
+    shutil.copyfile(here / 'ct_quick.py', target / 'ct_quick.py')
+    if (here / 'vendor').is_dir():
+        shutil.copytree(here / 'vendor', target / 'vendor')
+    return hashlib.sha256((target / 'ct_quick.py').read_bytes()).hexdigest()
+
+
+def image_id(image):
+    """The local image's content ID, so a report says which image ran. Raises ValueError with the next step."""
+    try:
+        result = subprocess.run(['docker', 'image', 'inspect', '--format', '{{.Id}}', image],
+                                capture_output=True, text=True, timeout=30)
+    except FileNotFoundError:
+        raise ValueError(NO_DOCKER)
+    except subprocess.TimeoutExpired:
+        raise ValueError('Docker did not answer within 30 seconds: start Docker, or run with --mode local (trusted code only)')
+    if result.returncode or not result.stdout.strip():
+        raise ValueError(f'browser image {image} is not available: start Docker if it is not running, then {BUILD_HINT}')
+    return result.stdout.strip()
+
+
+def docker_command(root, config, out, image, env_names=()):
+    """env_names: variables read by value_env steps. Only the names go on the command line; docker reads each value
+    from this process's environment, so a credential never appears in the argument list."""
+    passed = [arg for name in env_names for arg in ('-e', name)]
     return ['docker', 'run', '--rm', '--init', '--network=none', '--read-only', '--cap-drop=ALL',
             '--security-opt=no-new-privileges', '--pids-limit=256', '--memory=2g', '--cpus=2',
-            '--shm-size=256m', '--tmpfs=/tmp:rw,nosuid,size=512m', f'--user={os.getuid()}:{os.getgid()}', '-e', 'HOME=/tmp',
+            '--shm-size=256m', '--tmpfs=/tmp:rw,nosuid,size=512m', f'--user={os.getuid()}:{os.getgid()}', '-e', 'HOME=/tmp', *passed,
             '-v', f'{root}:/project:ro', '-v', f'{out}:/evidence:rw', '-w', '/project', image,
-            'python', '/opt/clickthrough/ct_quick.py', 'check', '--config', '/project/' + str(config.relative_to(root)),
+            'python', f'/project/{RUNNER_DIR}/ct_quick.py', 'check', '--config', '/project/' + str(config.relative_to(root)),
             '--mode', 'local', '--output', '/evidence']
 
 
@@ -1038,9 +1611,15 @@ def verify(out):
         raise ValueError('run is incomplete or did not pass')
     if report.get('selected_flows', len(report['flows'])) != len(report['flows']):
         raise ValueError('selected flow results are missing')
-    for flow in report['flows']:
+    for flow in report['flows'] + report.get('sessions', []):
         if flow.get('status') != 'pass':
             raise ValueError('flow did not pass')
+        for name in flow.get('signed_in', {}).values():
+            if not any(s.get('name') == name for s in report.get('sessions', [])):
+                raise ValueError(f'missing the sign-in result for session {name}')
+        for name in flow.get('journey_viewports', []):
+            if not any(f.get('id') == f'{flow["journey"]}@{name}' for f in report['flows']):
+                raise ValueError(f'missing the result of {flow["journey"]} at viewport {name}')
         artifacts = flow.get('artifacts', {})
         for suffix in ('.png', '.zip', '.webm', '.json'):
             if not any(p.endswith(suffix) for p in artifacts):
@@ -1055,17 +1634,8 @@ def verify(out):
                 raise ValueError('missing or altered evidence: ' + name)
 
 
-def flow_assertions(report, flow_id):
-    """Observed assertions for one configured journey, in the form ct.py run expects in CT_ASSERTIONS_FILE.
-
-    One per assertion step (passed only when the step was done), one for a flow that failed outside an assertion
-    step (unexpected browser errors, a fault that never fired, a step that is not an assertion), one failing entry
-    per warning other than a "browser clock only" flag (a declared scenario that was not exercised must not pass),
-    and one for a run that ended in an error. A flagged step carries flag: "browser clock only"."""
-    flow = next((f for f in report.get('flows', []) if f.get('id') == flow_id), None)
-    if flow is None or not flow.get('step_log'):
-        return [{'expected': f'configured journey {flow_id} runs', 'passed': False,
-                 'observed': 'not run: ' + (report.get('error') or 'no result was recorded')}]
+def one_flow_assertions(flow):
+    """Assertions for one result (a journey, or one viewport variant of it)."""
     log = flow['step_log']
     stopped = next((e for e in log if e['status'] in ('failed', 'not checked')), None)
     out = []
@@ -1074,23 +1644,54 @@ def flow_assertions(report, flow_id):
             continue
         item = {'expected': describe_step(step), 'step': entry['step'], 'passed': entry['status'] == 'done'}
         if entry['status'] == 'done':
-            item['observed'] = 'done'
+            # What an accessibility step left undecided or unchecked stays on its assertion.
+            axe = next((a for a in flow.get('accessibility', []) if a['step'] == entry['step']), None)
+            item['observed'] = 'done' + (': ' + axe_line(axe) if axe and 'needs_review' in axe else '')
         elif entry['status'] in ('failed', 'not checked'):
             item['observed'] = flow.get('error') or entry['status']
         else:
             item['observed'] = f'not run: step {stopped["step"]} {stopped["status"]}' if stopped else 'not run'
-        if (stopped and stopped['status'] == 'not checked' and entry['status'] in ('not checked', 'not run')):
+        if entry['status'] in ('not checked', 'not run') and (stopped['status'] == 'not checked' if stopped
+                                                               else flow['status'] == 'not_checked'):
             item['outcome'] = 'not_checked'
         if entry.get('flag'):
             item['flag'] = entry['flag']
         item.update({k: step[k] for k in ID_FIELDS if k in step})
         out.append(item)
     if flow['status'] != 'pass' and not any(not a['passed'] and a['observed'] == flow.get('error') for a in out):
-        out.append({'expected': f'journey {flow_id} runs to the end with no unexpected browser error and every injected '
+        out.append({'expected': f'journey {flow["id"]} runs to the end with no unexpected browser error and every injected '
                                 'fault triggered', 'observed': flow.get('error') or flow['status'], 'passed': False})
-    flags = {f.get('message') for f in (flow.get('clock') or {}).get('flags', [])}
+    # Recorded, not failed: clock flags stay on their assertion, unchecked frames on the accessibility assertion.
+    flags = {f.get('message') for f in (flow.get('clock') or {}).get('flags', [])} \
+        | {frame_warning(a) for a in flow.get('accessibility', [])}
     out += [{'expected': 'every declared scenario is exercised and checked', 'observed': 'warning: ' + w, 'passed': False}
             for w in flow.get('warnings', []) if w not in flags]
+    return out
+
+
+def flow_assertions(report, flow_id):
+    """Observed assertions for one configured journey, in the form ct.py run expects in CT_ASSERTIONS_FILE.
+
+    One per assertion step (passed only when the step was done), one for a flow that failed outside an assertion
+    step (unexpected browser errors, a fault that never fired, a step that is not an assertion), one failing entry
+    per warning other than a "browser clock only" flag (a declared scenario that was not exercised must not pass),
+    and one for a run that ended in an error. A flagged step carries flag: "browser clock only"."""
+    flows = [f for f in report.get('flows', []) if flow_id in (f.get('id'), f.get('journey'))]
+    missing = {'expected': f'configured journey {flow_id} runs', 'passed': False,
+               'observed': 'not run: ' + (report.get('error') or 'no result was recorded')}
+    if not any(f.get('step_log') for f in flows):
+        return [missing]
+    out = [] if all(f.get('step_log') for f in flows) else [missing]
+    for flow in flows:
+        if flow.get('step_log'):
+            # A journey run at several viewports contributes every variant's assertions, each labelled.
+            label = f'[{flow["viewport"]["name"]}] ' if flow.get('viewport') else ''
+            out += [dict(item, expected=label + item['expected']) for item in one_flow_assertions(flow)]
+    present = {f.get('id') for f in flows}
+    for name in (flows[0].get('journey_viewports', []) if flows else []):
+        if f'{flow_id}@{name}' not in present:
+            out.append({'expected': f'configured journey {flow_id} runs at viewport {name}', 'passed': False,
+                        'observed': 'not run: no result was recorded for this viewport'})
     if report.get('status') == 'error':
         out.append({'expected': 'the configured run completes', 'observed': 'error: ' + str(report.get('error')), 'passed': False})
     return out
@@ -1122,6 +1723,21 @@ def append_assertions(path, items):
 
 
 def main(argv=None):
+    """Exit status. 0: ok. 1: a finding (a journey failed; verify found a run that did not pass or evidence that is
+    missing or altered). 2: could not run or bad input (setup and configuration errors, a refused command, a step
+    that could not run, an infrastructure error). docs/quickstart.md has the table; a test keeps it true."""
+    try:
+        return run(argv)
+    except Finding as exc:
+        print('Clickthrough: ' + str(exc), file=sys.stderr)
+        return 1
+    except (ValueError, OSError, KeyError) as exc:
+        # A typo in clickthrough.json is not a failing product: setup errors are never exit 1.
+        print('Clickthrough: ' + str(exc), file=sys.stderr)
+        return 2
+
+
+def run(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('action', choices=['init', 'check', 'verify'])
     parser.add_argument('--config', default='clickthrough.json')
@@ -1140,8 +1756,15 @@ def main(argv=None):
             print('Clickthrough: CT_ASSERTIONS_FILE is set (a ct.py run receipt), so check needs --flow: one configured '
                   'journey per receipt. Nothing was run.', file=sys.stderr)
             return 2
-        if not args.output and os.environ.get('CT_EVIDENCE_DIR'):
-            args.output = str(Path(os.environ['CT_EVIDENCE_DIR']) / 'browser')
+    # `ct.py run --flow X` exports CT_FLOW_ID=X: evidence of another journey must never land on X's receipt.
+    receipt_flow = os.environ.get('CT_FLOW_ID') if args.action == 'check' else None
+    if receipt_flow and args.flow and args.flow != receipt_flow:
+        print(f'Clickthrough: this command runs under ct.py run for flow {receipt_flow} (CT_FLOW_ID), but check was '
+              f'given --flow {args.flow}. A journey is evidence only for the flow with the same ID. Nothing was run '
+              'and nothing was written to the assertions file.', file=sys.stderr)
+        return 2
+    if assertions_file and not args.output and os.environ.get('CT_EVIDENCE_DIR'):
+        args.output = str(Path(os.environ['CT_EVIDENCE_DIR']) / 'browser')
     if args.action == 'init':
         with path.open('x') as stream:
             json.dump({'version': 1, 'base_url': 'http://127.0.0.1:4318', 'start': ['python3', 'app.py'],
@@ -1149,15 +1772,33 @@ def main(argv=None):
         print('Created ' + str(path) + '; edit the start command, port and expected behavior before running.')
         return 0
     if args.action == 'verify':
-        verify(Path(args.output or '.'))
+        folder = Path(args.output or '.')
+        if not (folder / 'summary.json').is_file():
+            raise ValueError(f'no summary.json in {folder}: pass --output with the folder of a finished check')
+        try:
+            verify(folder)
+        except (ValueError, KeyError, TypeError, AttributeError) as exc:
+            raise Finding(str(exc))
         print('Recorded artifacts match their hashes. This does not certify assertion truth.')
         return 0
-    config = read_config(path)
+    if not path.is_file():
+        raise ValueError(f'no {path.name} here: run python3 .clickthrough/bin/ct.py init, then edit it'
+                         + ('' if args.config == 'clickthrough.json' else f' (looked for {path})'))
+    try:
+        config = read_config(path)
+    except (TypeError, AttributeError):
+        raise ValueError(f'{path.name} is malformed: flows must be objects with an id and a list of step objects')
+    configured = [f['id'] for f in config['flows']]
+    config['flows'] = expand_viewports(config['flows'])     # a journey with viewports is one result per viewport
     total_flows = len(config['flows'])
     if args.flow:
-        config['flows'] = [f for f in config['flows'] if f['id'] == args.flow]
+        config['flows'] = [f for f in config['flows'] if f.get('journey', f['id']) == args.flow]
         if not config['flows']:
-            raise ValueError('unknown flow ID')
+            raise ValueError(f'unknown flow ID {args.flow}: {path.name} has ' + ', '.join(configured[:20]))
+    unset = [name for name in secret_names(config) if not os.environ.get(name)]
+    if unset:
+        raise ValueError(f'value_env: the environment variable {unset[0]} is not set (or is empty); set it before '
+                         'running, it is never read from a file')
     source_files = {}
     for name in [str(path.relative_to(root)), *config.get('sandbox_files', [])]:
         file = (root / name).resolve()
@@ -1172,7 +1813,7 @@ def main(argv=None):
     if list(out.iterdir()):
         raise ValueError('output directory must be empty; prior evidence is never overwritten')
     started = time.monotonic()
-    report = {'run_id': uuid.uuid4().hex, 'recorded_at': datetime.now(timezone.utc).isoformat(), 'source_files': source_files, 'version': 1, 'status': 'running', 'mode': args.mode, 'config_sha256': hashlib.sha256(path.read_bytes()).hexdigest(), 'flows': [], 'configured_flows': total_flows, 'selected_flows': len(config['flows']), 'config_file': str(path.relative_to(root))}
+    report = {'run_id': uuid.uuid4().hex, 'recorded_at': datetime.now(timezone.utc).isoformat(), 'source_files': source_files, 'version': 1, 'status': 'running', 'mode': args.mode, 'config_sha256': hashlib.sha256(path.read_bytes()).hexdigest(), 'flows': [], 'configured_flows': total_flows, 'selected_flows': len(config['flows']), 'config_file': str(path.relative_to(root)), 'runner_sha256': runner_sha256()}
     if args.mode == 'docker':
         # Explicitly prebuilt image: no installs or credential forwarding during execution.
         snapshot = tempfile.TemporaryDirectory(prefix='ct-project-')
@@ -1184,18 +1825,24 @@ def main(argv=None):
             dest = stage / source.relative_to(root)
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(source, dest)
-        command = docker_command(stage, stage / path.relative_to(root), out, args.image)
+        staged = stage_runner(stage)
+        command = docker_command(stage, stage / path.relative_to(root), out, args.image, secret_names(config))
         if args.flow:
             command += ['--flow', args.flow]
         name = 'ct-' + uuid.uuid4().hex
         command[2:2] = ['--name', name]
         try:
+            image = image_id(args.image)
             result = subprocess.run(command, timeout=600)
             if not (out / 'summary.json').exists():
-                raise ValueError('sandbox did not produce results; start Docker and build sandbox/Dockerfile first')
+                raise ValueError(f'the sandbox produced no results; check that Docker is running and the image is current: {BUILD_HINT}')
             report = json.loads((out / 'summary.json').read_text())
-            report['mode'] = 'docker'
-            if result.returncode and report['status'] == 'pass':
+            report.update(mode='docker', image=args.image, image_id=image)
+            if report.get('runner_sha256') != staged:
+                # Results from any other runner, such as a copy baked into the image, are not this pack's results.
+                report.update(status='error', error='the sandbox did not run the runner that started it '
+                              f'(expected runner_sha256 {staged}, the results say {report.get("runner_sha256")})')
+            elif result.returncode and report['status'] == 'pass':
                 report.update(status='error', error='sandbox exited unsuccessfully')
         except (OSError, subprocess.TimeoutExpired, ValueError) as exc:
             report.update(status='error', error=str(exc))
@@ -1209,7 +1856,7 @@ def main(argv=None):
         print('LOCAL MODE: executes trusted project code on this host; no OS network isolation.', flush=True)
         try:
             run_browser(config, root, out, report)
-            report['status'] = run_status(report['flows'])
+            report['status'] = run_status(report['flows'] + report.get('sessions', []))
         except Exception as exc:
             report.update(status='error', error=str(exc))
     report['duration_seconds'] = round(time.monotonic() - started, 2)
@@ -1231,7 +1878,4 @@ def main(argv=None):
 
 
 if __name__ == '__main__':
-    try:
-        sys.exit(main())
-    except (ValueError, OSError, KeyError) as exc:
-        sys.exit('Clickthrough: ' + str(exc))
+    sys.exit(main())

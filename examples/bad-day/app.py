@@ -4,6 +4,7 @@ Seeded defects in the default (broken) mode:
   1. A save whose response is lost, then retried, creates a duplicate record.
   2. The settings dialog has an unlabelled field and an unnamed close button.
   3. A slow save shows no progress message.
+  4. A double-clicked Save creates two records.
 """
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -46,6 +47,7 @@ async function send() {
   }
 }
 document.getElementById('save').onclick = () => {
+  __GUARD__
   pending = {text: document.getElementById('note').value, key: __KEY__};
   send();
 };
@@ -62,6 +64,8 @@ ICON = '<svg width="16" height="16" aria-hidden="true"><path d="M2 2l12 12M14 2L
 CLOSE_BUTTON = {False: '<button id="close-settings">' + ICON + '</button>',
                 True: '<button id="close-settings" aria-label="Close settings">' + ICON + '</button>'}
 PROGRESS = {False: '', True: "statusEl.textContent = 'Saving…';"}
+# Fixed: a second click on Save while one is still being sent is ignored.
+GUARD = {False: '', True: 'if (pending) return;'}
 # Fixed: every save attempt carries a key, so a retry is recognised by the server.
 KEY = {False: 'null', True: 'Date.now() + "-" + Math.random()'}
 
@@ -79,7 +83,7 @@ class Handler(BaseHTTPRequestHandler):
         if path.path == '/health': return self.send('{}')
         if path.path == '/items': return self.send(json.dumps([r for r in records if r['user'] == user]))
         page = PAGE.replace('__NAME_FIELD__', NAME_FIELD[fixed]).replace('__CLOSE_BUTTON__', CLOSE_BUTTON[fixed])
-        self.send(page.replace('__PROGRESS__', PROGRESS[fixed]).replace('__KEY__', KEY[fixed]), 'text/html')
+        self.send(page.replace('__PROGRESS__', PROGRESS[fixed]).replace('__KEY__', KEY[fixed]).replace('__GUARD__', GUARD[fixed]), 'text/html')
 
     def do_POST(self):
         user = parse_qs(urlparse(self.path).query).get('user', ['alice'])[0]

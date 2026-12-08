@@ -1,12 +1,14 @@
 """Synthetic loopback demo for multi-user and time checks. --fixed enables corrections; never use as a real service.
 
 Three synthetic users: alice and carol are on team "acme", bob is on team "globex". Signing in is a bare
-/login?as=NAME link that sets a session cookie: an illustration, not a real authentication implementation.
+/login?as=NAME link that sets a session cookie, or the form on /login with the fixed synthetic passphrase below:
+an illustration, not a real authentication implementation.
 
 Seeded defects in the default (broken) mode:
   1. Tenant isolation: anyone signed in can open and change another team's note by its URL.
   2. Lost update: two people saving the same note at once both "win"; the second silently overwrites the first.
   3. The page never warns that the session is about to expire; it only says so once it has.
+  4. Signing out only removes the browser's cookie; the server keeps accepting the old session.
 """
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import html
@@ -20,6 +22,8 @@ from urllib.parse import urlparse, parse_qs
 fixed = '--fixed' in sys.argv
 TEAMS = {'alice': 'acme', 'carol': 'acme', 'bob': 'globex'}
 SESSION_MS = 15 * 60 * 1000
+# Not a secret: a fixed value so the demo can show a credential that is read from the environment by the check.
+PASSPHRASE = 'synthetic-demo-passphrase'
 lock = threading.Lock()
 sessions = {}
 notes = {n: {'team': 'acme', 'text': text, 'version': 1, 'revisions': [text]}
@@ -54,8 +58,8 @@ save.onclick = async () => {
 def page(title, body, user=None):
     banner = ''
     if user:
-        banner = (f'<p id="session" role="status">Signed in as {user}</p><a id="signin" href="/login" hidden>Sign in again</a>'
-                  + SESSION_SCRIPT)
+        banner = (f'<p id="session" role="status">Signed in as {user}</p><a id="signout" href="/logout">Sign out</a> '
+                  '<a id="signin" href="/login" hidden>Sign in again</a>' + SESSION_SCRIPT)
     return (f'<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width">'
             f'<title>{html.escape(title)}</title>{STYLE}<main>{body}</main>{banner}</html>')
 
@@ -72,13 +76,36 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data.encode())
 
-    def user(self):
+    def token(self):
         for part in self.headers.get('Cookie', '').split(';'):
             name, _, value = part.strip().partition('=')
-            session = sessions.get(value) if name == 'sid' else None
-            if session and time.time() * 1000 - session['since'] < SESSION_MS:   # the server enforces real time
-                return session['user']
+            if name == 'sid':
+                return value
         return None
+
+    def user(self):
+        session = sessions.get(self.token())
+        if session and time.time() * 1000 - session['since'] < SESSION_MS:   # the server enforces real time
+            return session['user']
+        return None
+
+    def login_page(self, error=''):
+        links = ''.join(f'<li><a href="/login?as={n}">{n} ({t})</a></li>' for n, t in TEAMS.items())
+        form = ('<form method="post" action="/login"><label for="name">Name</label> <input id="name" name="name"> '
+                '<label for="passphrase">Passphrase</label> <input id="passphrase" name="passphrase" type="password"> '
+                f'<button id="submit">Sign in</button></form><p id="error" role="alert">{error}</p>')
+        return page('Sign in', f'<h1>Sign in</h1><p>Synthetic demo · no real accounts</p><ul>{links}</ul>{form}')
+
+    def do_POST(self):
+        if urlparse(self.path).path != '/login':
+            return self.send(404, '{}', 'application/json')
+        form = parse_qs(self.rfile.read(int(self.headers.get('Content-Length', 0))).decode())
+        name = form.get('name', [''])[0]
+        if name not in TEAMS or form.get('passphrase', [''])[0] != PASSPHRASE:
+            return self.send(200, self.login_page('Wrong name or passphrase'))
+        token = secrets.token_hex(16)
+        sessions[token] = {'user': name, 'since': time.time() * 1000}
+        self.send(303, '', headers=[('Location', '/'), ('Set-Cookie', f'sid={token}; Path=/; HttpOnly; SameSite=Lax')])
 
     def note_for(self, user, number):
         note = notes.get(number)
@@ -96,8 +123,11 @@ class Handler(BaseHTTPRequestHandler):
                 token = secrets.token_hex(16)
                 sessions[token] = {'user': name, 'since': time.time() * 1000}
                 return self.send(302, '', headers=[('Location', '/'), ('Set-Cookie', f'sid={token}; Path=/; HttpOnly; SameSite=Lax')])
-            links = ''.join(f'<li><a href="/login?as={n}">{n} ({t})</a></li>' for n, t in TEAMS.items())
-            return self.send(200, page('Sign in', f'<h1>Sign in</h1><p>Synthetic demo · no real accounts</p><ul>{links}</ul>'))
+            return self.send(200, self.login_page())
+        if url.path == '/logout':
+            if fixed:
+                sessions.pop(self.token(), None)   # broken: the session stays valid for anyone who kept the cookie
+            return self.send(302, '', headers=[('Location', '/login'), ('Set-Cookie', 'sid=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax')])
         user = self.user()
         if not user:
             return self.send(302, '', headers=[('Location', '/login')])

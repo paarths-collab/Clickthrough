@@ -5,6 +5,53 @@
     "python3",
     "examples/multi-user/app.py"
   ],
+  "sandbox_files": [
+    "examples/multi-user/app.py"
+  ],
+  "sessions": {
+    "alice": {
+      "title": "Sign in as alice",
+      "steps": [
+        {
+          "action": "goto",
+          "path": "/login?as=alice"
+        },
+        {
+          "action": "text",
+          "selector": "#session",
+          "value": "Signed in as alice"
+        }
+      ]
+    },
+    "carol": {
+      "title": "Sign in as carol with the form",
+      "steps": [
+        {
+          "action": "goto",
+          "path": "/login"
+        },
+        {
+          "action": "fill",
+          "selector": "#name",
+          "value": "carol"
+        },
+        {
+          "action": "fill",
+          "selector": "#passphrase",
+          "value_env": "CT_DEMO_PASSPHRASE"
+        },
+        {
+          "action": "click",
+          "selector": "#submit"
+        },
+        {
+          "action": "text",
+          "selector": "#session",
+          "value": "Signed in as carol"
+        }
+      ]
+    }
+  },
   "flows": [
     {
       "id": "F001",
@@ -80,16 +127,6 @@
       ],
       "steps": [
         {
-          "actor": "alice",
-          "action": "goto",
-          "path": "/login?as=alice"
-        },
-        {
-          "actor": "carol",
-          "action": "goto",
-          "path": "/login?as=carol"
-        },
-        {
           "actor": "carol",
           "action": "goto",
           "path": "/notes/2"
@@ -132,7 +169,11 @@
           "selector": "#body",
           "value": "Weekly agenda v2"
         }
-      ]
+      ],
+      "signed_in": {
+        "alice": "alice",
+        "carol": "carol"
+      }
     },
     {
       "id": "F003",
@@ -142,16 +183,6 @@
         "carol"
       ],
       "steps": [
-        {
-          "actor": "alice",
-          "action": "goto",
-          "path": "/login?as=alice"
-        },
-        {
-          "actor": "carol",
-          "action": "goto",
-          "path": "/login?as=carol"
-        },
         {
           "actor": "alice",
           "action": "goto",
@@ -212,7 +243,11 @@
           "selector": "#revisions li",
           "value": 2
         }
-      ]
+      ],
+      "signed_in": {
+        "alice": "alice",
+        "carol": "carol"
+      }
     },
     {
       "id": "F004",
@@ -271,9 +306,78 @@
           "value": "Sign in"
         }
       ]
+    },
+    {
+      "id": "F005",
+      "title": "Signing out ends the session on the server, not only in the browser",
+      "actors": [
+        "alice"
+      ],
+      "steps": [
+        {
+          "actor": "alice",
+          "action": "goto",
+          "path": "/login?as=alice"
+        },
+        {
+          "actor": "alice",
+          "action": "goto",
+          "path": "/notes/2"
+        },
+        {
+          "actor": "alice",
+          "action": "back"
+        },
+        {
+          "actor": "alice",
+          "action": "text",
+          "selector": "h1",
+          "value": "acme notes"
+        },
+        {
+          "actor": "alice",
+          "action": "forward"
+        },
+        {
+          "actor": "alice",
+          "action": "text",
+          "selector": "h1",
+          "value": "Note 2"
+        },
+        {
+          "actor": "alice",
+          "action": "save_cookies",
+          "label": "signed-in"
+        },
+        {
+          "actor": "alice",
+          "action": "click",
+          "selector": "#signout"
+        },
+        {
+          "actor": "alice",
+          "action": "text",
+          "selector": "h1",
+          "value": "Sign in"
+        },
+        {
+          "actor": "alice",
+          "action": "denied",
+          "path": "/notes/2",
+          "redirect_to": "/login"
+        },
+        {
+          "actor": "alice",
+          "action": "restore_cookies",
+          "label": "signed-in"
+        },
+        {
+          "actor": "alice",
+          "action": "denied",
+          "path": "/notes/2",
+          "redirect_to": "/login"
+        }
+      ]
     }
-  ],
-  "sandbox_files": [
-    "examples/multi-user/app.py"
   ]
 }

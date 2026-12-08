@@ -111,7 +111,7 @@
         {
           "action": "text",
           "selector": "#status",
-          "value": "Saving…"
+          "value": "Saving\u2026"
         },
         {
           "action": "text",
@@ -164,6 +164,124 @@
           "action": "text",
           "selector": "#status",
           "value": "Saved"
+        },
+        {
+          "action": "count",
+          "selector": "#items li",
+          "value": 1
+        }
+      ]
+    },
+    {
+      "id": "F005",
+      "title": "A double-clicked Save creates exactly one note",
+      "steps": [
+        {
+          "action": "goto",
+          "path": "/?user=f5"
+        },
+        {
+          "action": "fill",
+          "selector": "#note",
+          "value": "Once only"
+        },
+        {
+          "action": "submit_twice",
+          "selector": "#save"
+        },
+        {
+          "action": "text",
+          "selector": "#status",
+          "value": "Saved"
+        },
+        {
+          "action": "reload"
+        },
+        {
+          "action": "count",
+          "selector": "#items li",
+          "value": 1
+        }
+      ]
+    },
+    {
+      "id": "F006",
+      "title": "Control: the settings dialog opens and closes from the keyboard and focus returns",
+      "steps": [
+        {
+          "action": "goto",
+          "path": "/?user=f6"
+        },
+        {
+          "action": "press",
+          "key": "Tab",
+          "times": 3
+        },
+        {
+          "action": "focused",
+          "selector": "#open-settings"
+        },
+        {
+          "action": "press",
+          "key": "Enter"
+        },
+        {
+          "action": "focused",
+          "selector": "#settings-name"
+        },
+        {
+          "action": "press",
+          "key": "Escape"
+        },
+        {
+          "action": "focused",
+          "selector": "#open-settings"
+        }
+      ]
+    },
+    {
+      "id": "F007",
+      "title": "Control: a save answered 503 once can be retried and creates exactly one note",
+      "steps": [
+        {
+          "action": "goto",
+          "path": "/?user=f7"
+        },
+        {
+          "action": "error_response",
+          "method": "POST",
+          "path": "/items",
+          "status": 503,
+          "times": 1,
+          "expect_errors": [
+            "Save failed"
+          ]
+        },
+        {
+          "action": "fill",
+          "selector": "#note",
+          "value": "Busy server"
+        },
+        {
+          "action": "click",
+          "selector": "#save"
+        },
+        {
+          "action": "text",
+          "selector": "#status",
+          "value": "Could not confirm the save. Press Retry."
+        },
+        {
+          "action": "click",
+          "selector": "#retry"
+        },
+        {
+          "action": "text",
+          "selector": "#status",
+          "value": "Saved"
+        },
+        {
+          "action": "reload"
         },
         {
           "action": "count",

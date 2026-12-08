@@ -1,5 +1,7 @@
+import contextlib
 import hashlib
 import importlib.util
+import io
 import json
 from pathlib import Path
 import shutil
@@ -67,6 +69,101 @@ class QuickTests(unittest.TestCase):
         self.assertNotIn('--privileged', cmd)
         self.assertNotIn('/var/run/docker.sock', ' '.join(cmd))
 
+    def test_sandbox_runs_the_staged_copy_of_this_runner(self):
+        cmd = quick.docker_command(Path('/project'), Path('/project/config.json'), Path('/out'), 'image')
+        self.assertIn('/project/.clickthrough-runner/ct_quick.py', cmd)
+        self.assertNotIn('/opt/clickthrough/ct_quick.py', cmd)       # never the copy baked into an image
+        host = hashlib.sha256((ROOT / 'scripts/ct_quick.py').read_bytes()).hexdigest()
+        with tempfile.TemporaryDirectory() as tmp:
+            staged = quick.stage_runner(Path(tmp))
+            runner = Path(tmp) / '.clickthrough-runner'
+            self.assertEqual(staged, host)
+            self.assertEqual(hashlib.sha256((runner / 'ct_quick.py').read_bytes()).hexdigest(), host)
+            self.assertEqual((runner / 'vendor/axe.min.js').read_bytes(), (ROOT / 'scripts/vendor/axe.min.js').read_bytes())
+            with self.assertRaises(ValueError):       # a project file cannot take the runner's place
+                quick.stage_runner(Path(tmp))
+
+    def docker_main(self, inner_summary, inspect_code=0, docker_missing=False):
+        """main in Docker mode with the docker binary replaced. inner_summary(staged runner path) -> dict or None."""
+        import os
+        calls = []
+
+        def fake_run(command, **kw):
+            calls.append(command)
+            if docker_missing:
+                raise FileNotFoundError(2, 'No such file or directory', 'docker')
+            if command[:3] == ['docker', 'image', 'inspect']:
+                return subprocess.CompletedProcess(command, inspect_code, 'sha256:abc123\n' if not inspect_code else '', '')
+            if command[:2] == ['docker', 'run']:
+                project = next(v.split(':')[0] for v in command if v.endswith(':/project:ro'))
+                evidence = next(v.split(':')[0] for v in command if v.endswith(':/evidence:rw'))
+                summary = inner_summary(Path(project) / '.clickthrough-runner/ct_quick.py')
+                if summary is not None:
+                    (Path(evidence) / 'summary.json').write_text(json.dumps(summary))
+                return subprocess.CompletedProcess(command, 1, '', '')
+            return subprocess.CompletedProcess(command, 0, '', '')
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name).resolve()
+        (root / 'clickthrough.json').write_text(json.dumps(config_with(
+            [{'action': 'goto', 'path': '/'}, {'action': 'text', 'selector': 'h1', 'value': 'x'}])))
+        original, cwd = quick.subprocess.run, Path.cwd()
+        quick.subprocess.run = fake_run
+        stderr = io.StringIO()
+        try:
+            os.chdir(root)
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(stderr):
+                code = quick.main(['check', '--mode', 'docker', '--output', str(root / 'out')])
+        finally:
+            os.chdir(cwd)
+            quick.subprocess.run = original
+        return code, json.loads((root / 'out/summary.json').read_text()), calls
+
+    def test_docker_summary_records_the_runner_and_image_that_ran(self):
+        flow = {'id': 'F001', 'title': 'x', 'status': 'fail', 'error': 'Step 2: nope', 'steps': []}
+        current = lambda runner: {'status': 'fail', 'mode': 'local', 'flows': [flow],
+                                  'runner_sha256': hashlib.sha256(runner.read_bytes()).hexdigest()}
+        code, report, calls = self.docker_main(current)
+        self.assertEqual((code, report['status'], report['mode']), (1, 'fail', 'docker'))
+        self.assertEqual(report['runner_sha256'], hashlib.sha256((ROOT / 'scripts/ct_quick.py').read_bytes()).hexdigest())
+        self.assertEqual((report['image'], report['image_id']), ('clickthrough-browser:1.58.0', 'sha256:abc123'))
+        run = next(c for c in calls if c[:2] == ['docker', 'run'])
+        self.assertIn('/project/.clickthrough-runner/ct_quick.py', run)
+        self.assertIn('--network=none', run)
+
+    def test_results_from_a_stale_runner_in_the_image_are_refused(self):
+        # An image built before a pack update answers with its own older runner: no hash, or another one.
+        for stale in ({}, {'runner_sha256': 'f' * 64}):
+            with self.subTest(stale=stale):
+                code, report, _ = self.docker_main(lambda runner: {'status': 'pass', 'mode': 'local', 'flows': [], **stale})
+                self.assertEqual((code, report['status']), (2, 'error'))
+                self.assertIn('did not run the runner that started it', report['error'])
+
+    def test_docker_not_installed_names_the_way_out(self):
+        code, report, calls = self.docker_main(lambda runner: None, docker_missing=True)
+        self.assertEqual((code, report['status']), (2, 'error'))
+        self.assertIn('Docker is not installed or not on PATH', report['error'])
+        self.assertIn('--mode local', report['error'])
+        self.assertNotIn('Errno', report['error'])
+
+    def test_a_missing_config_names_the_init_command(self):
+        import os
+        import sys
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {k: v for k, v in os.environ.items() if not k.startswith('CT_')}
+            result = subprocess.run([sys.executable, str(ROOT / 'scripts/ct.py'), 'check', '--mode', 'local'], cwd=tmp,
+                                    env=env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn('no clickthrough.json here: run python3 .clickthrough/bin/ct.py init, then edit it', result.stderr)
+        self.assertNotIn('Errno', result.stderr)
+
+    def test_a_missing_image_says_how_to_build_it_from_an_installed_project(self):
+        code, report, calls = self.docker_main(lambda runner: None, inspect_code=1)
+        self.assertEqual((code, report['status']), (2, 'error'))
+        self.assertIn('docker build -f .clickthrough/sandbox/Dockerfile -t clickthrough-browser:1.58.0 .clickthrough/sandbox',
+                      report['error'])
+        self.assertFalse(any(c[:2] == ['docker', 'run'] for c in calls))     # nothing ran without the image
+
 def config_with(steps):
     return {'version': 1, 'base_url': 'http://127.0.0.1:4319', 'start': ['python3', 'app.py'],
             'flows': [{'id': 'F001', 'title': 'x', 'steps': steps}]}
@@ -91,8 +188,8 @@ class BadDayConfigTests(unittest.TestCase):
             {'action': 'delay_request', 'method': 'POST', 'path': '/items', 'ms': 2500},
             {'action': 'clear_faults'}, {'action': 'accessibility', 'impact': 'critical'}])
         self.assertEqual(len(data['flows'][0]['steps']), 8)
-        self.assertEqual(len(quick.read_config(ROOT / 'examples/bad-day/broken.json')['flows']), 4)
-        self.assertEqual(len(quick.read_config(ROOT / 'examples/bad-day/fixed.json')['flows']), 4)
+        self.assertEqual(len(quick.read_config(ROOT / 'examples/bad-day/broken.json')['flows']), 7)
+        self.assertEqual(len(quick.read_config(ROOT / 'examples/bad-day/fixed.json')['flows']), 7)
 
     def test_invalid_fault_and_accessibility_steps_are_rejected(self):
         bad = [
@@ -228,6 +325,105 @@ class FaultBookkeepingTests(unittest.TestCase):
         self.assertEqual(faults.warnings(), [])
         self.assertNotIn('warning', faults.summary()[0])
 
+    URL = 'http://127.0.0.1:1/items'
+
+    def test_error_response_is_expected_only_for_its_own_request(self):
+        faults, (fault,) = self.faults_with({'action': 'error_response', 'method': 'POST', 'path': '/items', 'status': 503})
+        injected, real = object(), object()
+        console = lambda status: {'kind': 'console', 'url': self.URL,
+                                  'message': f'Failed to load resource: the server responded with a status of {status} ()'}
+        faults.step = 4
+        faults.hit(fault, self.URL, injected, status=503)
+        faults.record({'kind': 'http', 'url': self.URL, 'status': 503}, injected)
+        faults.record(console(503))
+        # A real 500 from the server while the fault is active, and a second 503 the fault did not send.
+        faults.record({'kind': 'http', 'url': self.URL, 'status': 500}, real)
+        faults.record(console(500))
+        faults.record({'kind': 'http', 'url': self.URL, 'status': 503}, object())
+        faults.record(console(503))
+        faults.record({'kind': 'console', 'url': self.URL, 'message': 'Failed to load resource: net::ERR_FAILED'})
+        unexpected, unused = faults.resolve()
+        marks = [e.get('expected_by') for e in faults.events if e['kind'] in ('http', 'console')]
+        self.assertEqual(marks, [1, 1, None, None, None, None, None])
+        self.assertEqual(len(unexpected), 5)
+        self.assertEqual(unused, [])
+        self.assertEqual(faults.summary()[0]['status'], 503)
+        # A fail_request fault does not explain a status message for its URL.
+        faults, (fault,) = self.faults_with({'action': 'fail_request', 'method': 'POST', 'path': '/items'})
+        faults.hit(fault, self.URL, injected)
+        faults.record(console(503))
+        self.assertEqual(len(faults.resolve()[0]), 1)
+
+    def route_handler(self, *steps):
+        """The real request router of an actor's context, with the given faults declared."""
+        app = FakeApp()
+        faults, clocks = quick.Faults(), quick.Clocks()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        context, _ = quick.open_actor(FakeBrowser(app), {'id': 'F001', 'steps': []}, Path(tmp.name), 'user', faults, clocks, app.origin)
+        faults.step = 2
+        for step in steps:
+            faults.declare(step)
+        return context.route_handler, faults
+
+    def test_times_limits_hits_then_requests_pass_through(self):
+        handler, faults = self.route_handler(
+            {'action': 'error_response', 'method': 'POST', 'path': '/items', 'status': 503, 'times': 2})
+        outcomes = []
+        for _ in range(4):
+            route = FakeRoute(FakeApp.origin + '/items', 'POST')
+            handler(route)
+            outcomes.append(route.outcome)
+        self.assertEqual(outcomes, [('fulfilled', 503), ('fulfilled', 503), 'continued', 'continued'])
+        summary = faults.summary()[0]
+        self.assertEqual((summary['hits'], summary['times'], summary['status']), (2, 2, 503))
+        self.assertEqual(faults.resolve()[1], [])           # it fired, so it is not an unused fault
+        self.assertEqual([e['status'] for e in faults.events if e['kind'] == 'fault_hit'], [503, 503])
+        # The same limit on a fault that fails the request.
+        handler, faults = self.route_handler({'action': 'fail_request', 'method': 'GET', 'path': '/items', 'times': 1})
+        outcomes = []
+        for _ in range(2):
+            route = FakeRoute(FakeApp.origin + '/items')
+            handler(route)
+            outcomes.append(route.outcome)
+        self.assertEqual(outcomes, ['aborted', 'continued'])
+
+    def test_a_fault_that_fires_once_is_not_given_to_a_request_that_arrives_meanwhile(self):
+        faults, (fault,) = self.faults_with({'action': 'drop_response', 'method': 'POST', 'path': '/items', 'times': 1})
+        self.assertIs(faults.claim('POST', '/items'), fault)     # still being handled: no hit recorded yet
+        self.assertEqual(fault['hits'], 0)
+        self.assertIsNone(faults.claim('POST', '/items'))
+
+    def test_invalid_error_response_fields_are_rejected(self):
+        base = {'action': 'error_response', 'method': 'POST', 'path': '/items', 'status': 503}
+        read_steps([{'action': 'goto', 'path': '/'}, dict(base, times=1, expect_errors=['Save failed']),
+                    {'action': 'clear_faults'}, {'action': 'count', 'selector': 'li', 'value': 1}])
+        for bad, message in ((dict(base, status=200), 'status must be one of 408, 429, 500, 502, 503, 504'),
+                             (dict(base, status=404), 'status must be one of'),
+                             ({k: v for k, v in base.items() if k != 'status'}, 'status must be one of'),
+                             (dict(base, status=True), 'status must be one of'),
+                             (dict(base, times=0), 'times must be an integer from 1 to 10'),
+                             (dict(base, times=11), 'times must be an integer'),
+                             (dict(base, times='1'), 'times must be an integer'),
+                             (dict(base, ms=5), 'unsupported fields'),
+                             ({'action': 'fail_request', 'method': 'GET', 'path': '/x', 'times': 0}, 'times must be an integer'),
+                             ({'action': 'delay_request', 'method': 'GET', 'path': '/x', 'ms': 5, 'times': 99}, 'times must be'),
+                             ({'action': 'offline', 'times': 1}, 'unsupported fields')):
+            with self.subTest(bad=bad), self.assertRaises(ValueError) as caught:
+                read_steps([{'action': 'goto', 'path': '/'}, bad, {'action': 'count', 'selector': 'li', 'value': 1}])
+            self.assertIn(message, str(caught.exception))
+
+    def test_error_response_that_never_fires_fails_the_flow(self):
+        steps = [{'action': 'goto', 'path': '/'},
+                 {'action': 'error_response', 'method': 'POST', 'path': '/items', 'status': 429, 'times': 1},
+                 {'action': 'text', 'selector': 'h1', 'value': 'Notes'}]
+        flow, _, _, tmp = run_fake({'id': 'F001', 'title': 't', 'steps': steps}, FakeApp({'/': (200, '/', {'h1': 'Notes'})}))
+        self.addCleanup(tmp.cleanup)
+        self.assertEqual(flow['status'], 'fail')
+        self.assertIn('An injected fault never triggered', flow['error'])
+        self.assertIn('answer POST /items with status 429 without contacting the server (first 1 matching request only)',
+                      flow['error'])
+
     def test_declared_request_fault_that_never_fires_is_reported(self):
         faults, (fault,) = self.faults_with({'action': 'delay_request', 'method': 'GET', 'path': '/items', 'ms': 100})
         self.assertEqual(faults.resolve(), ([], [fault]))
@@ -309,7 +505,7 @@ class AccessibilityTests(unittest.TestCase):
             for label, (setup, version, expected) in cases.items():
                 with self.subTest(label):
                     script = Path(tmp) / 'run.js'
-                    script.write_text('const window = {document: {}, getComputedStyle() {}};\nconst document = window.document;\n' + setup + '\n'
+                    script.write_text('const window = {document: {querySelectorAll: () => [1, 2]}, getComputedStyle() {}};\nconst document = window.document;\n' + setup + '\n'
                                       'const f = ' + quick.axe_script(fake % version) + ';\n'
                                       'f(%s).then(r => process.stdout.write(JSON.stringify(r)));\n' % json.dumps(quick.AXE_VERSION))
                     out = json.loads(subprocess.run(['node', str(script)], capture_output=True, text=True, timeout=30, check=True).stdout)
@@ -317,6 +513,43 @@ class AccessibilityTests(unittest.TestCase):
                         self.assertIn('could not be installed', out['error'])
                     else:
                         self.assertEqual((out['version'], out['violations'][0]['id']), (quick.AXE_VERSION, 'vendored'))
+
+    def axe_flow(self, frames):
+        """A passing journey whose accessibility step saw two undecided checks and the given number of frames."""
+        raw = {'version': quick.AXE_VERSION, 'violations': [], 'frames': frames,
+               'incomplete': [{'id': 'color-contrast', 'impact': 'serious', 'help': 'h', 'nodes': [{}, {}]},
+                              {'id': 'aria-hidden-focus', 'impact': 'serious', 'help': 'h', 'nodes': [{}]}]}
+        original = FakePage.evaluate if hasattr(FakePage, 'evaluate') else None
+        FakePage.evaluate = lambda page, expression, arg=None: raw
+        self.addCleanup(lambda: setattr(FakePage, 'evaluate', original) if original else delattr(FakePage, 'evaluate'))
+        flow = {'id': 'F001', 'title': 't', 'steps': [{'action': 'goto', 'path': '/'}, {'action': 'accessibility'}]}
+        browser = FakeBrowser(FakeApp({'/': (200, '/', {'h1': 'Notes'})}))
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        report = {'status': 'running', 'mode': 'local', 'flows': []}
+        quick.run_flow(browser, fake_expect, flow, FakeApp.origin, Path(tmp.name), report, 'AXE')
+        return report['flows'][0], Path(tmp.name)
+
+    def test_summary_and_report_show_needs_review_and_frames(self):
+        flow, out = self.axe_flow(frames=1)
+        entry = json.loads((out / 'summary.json').read_text())['flows'][0]['accessibility'][0]
+        self.assertEqual((entry['needs_review'], entry['frames_not_checked'], entry['page_url']), (2, 1, FakeApp.origin + '/'))
+        page = (out / 'report.html').read_text()
+        self.assertIn('0 violation(s), 0 at or above serious, 2 need review by a person, 1 frame(s) not checked, '
+                      'on ' + FakeApp.origin + '/', page)
+
+    def test_unchecked_frames_add_a_warning_without_failing(self):
+        flow, out = self.axe_flow(frames=2)
+        self.assertEqual(flow['status'], 'pass', flow.get('error'))
+        self.assertEqual(flow['warnings'], [f'step 2: accessibility checked the top document of {FakeApp.origin}/ only; '
+                                            '2 frame(s) on it were not checked'])
+        self.assertIn('2 frame(s) on it were not checked', (out / 'report.html').read_text())
+        # On a receipt the assertion still passes, and says what it did not cover.
+        entries = quick.flow_assertions({'status': 'pass', 'flows': [flow]}, 'F001')
+        self.assertEqual([e['passed'] for e in entries], [True])
+        self.assertIn('2 need review by a person, 2 frame(s) not checked', entries[0]['observed'])
+        flow, _ = self.axe_flow(frames=0)
+        self.assertNotIn('warnings', flow)
 
     def test_report_lists_faults_and_the_accessibility_caveat(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -372,7 +605,7 @@ class MultiUserConfigTests(unittest.TestCase):
     def test_example_journeys_are_valid_and_existing_journeys_are_unchanged(self):
         for variant in ('broken', 'fixed'):
             flows = quick.read_config(ROOT / f'examples/multi-user/{variant}.json')['flows']
-            self.assertEqual([f['id'] for f in flows], ['F001', 'F002', 'F003', 'F004'])
+            self.assertEqual([f['id'] for f in flows], ['F001', 'F002', 'F003', 'F004', 'F005'])
         flow = quick.read_config(ROOT / 'examples/quickstart/broken.json')['flows'][0]
         self.assertEqual(quick.flow_actors(flow), [quick.DEFAULT_ACTOR])
         self.assertEqual(quick.step_actors(flow, flow['steps'][0]), [quick.DEFAULT_ACTOR])
@@ -481,9 +714,11 @@ class MultiUserConfigTests(unittest.TestCase):
             try:
                 import os
                 os.chdir(root)
-                with self.assertRaises(ValueError) as caught:
-                    quick.main(['check', '--mode', 'local', '--config', str(config), '--output', str(root / 'out')])
-                self.assertIn('unknown actor', str(caught.exception))
+                stderr = io.StringIO()
+                with contextlib.redirect_stderr(stderr):
+                    code = quick.main(['check', '--mode', 'local', '--config', str(config), '--output', str(root / 'out')])
+                self.assertEqual(code, 2)    # a configuration error, not a failing product
+                self.assertIn('unknown actor', stderr.getvalue())
                 self.assertFalse((root / 'out').exists())
             finally:
                 os.chdir(cwd)
@@ -637,9 +872,12 @@ class FakeResponse:
 
 
 class FakeRoute:
-    def __init__(self, url):
-        self.request = type('Request', (), {'url': url, 'method': 'GET'})()
+    def __init__(self, url, method='GET'):
+        self.request = type('Request', (), {'url': url, 'method': method})()
         self.outcome = None
+
+    def fulfill(self, status, **kw):
+        self.outcome = ('fulfilled', status)
 
     def abort(self, *args):
         self.outcome = 'aborted'
@@ -662,10 +900,27 @@ class FakeLocator:
 
     def fill(self, value):
         self.page.dom[self.selector] = value
+        if self.page.context.tracing_on:
+            self.page.context.traced.append(value)
+        if self.selector in self.page.app.fill_errors:      # as a Playwright timeout whose call log echoes the value
+            raise RuntimeError(f'Locator.fill: Timeout 4000ms exceeded. Call log: fill("{value}")')
 
     def click(self, trial=False):
         if not trial:
             self.page.app.clicks.append((self.page.actor, self.selector))
+
+    def select_option(self, value):
+        self.page.app.selected.append((self.selector, value))
+
+    def set_input_files(self, files):
+        self.page.app.uploads.append((self.selector, files))
+
+    def dblclick(self):
+        for _ in range(2):
+            self.page.app.clicks.append((self.page.actor, self.selector))
+        after = self.page.app.after_click.get(self.selector)
+        if after:
+            after(self.page)
 
     def element_handle(self):
         return FakeElement(self.page, self.selector)
@@ -675,6 +930,8 @@ class FakePage:
     def __init__(self, context):
         self.context, self.app, self.actor = context, context.app, context.index
         self.url, self.dom, self.handlers = 'about:blank', {}, {}
+        self.focus, self.keys = None, []
+        self.keyboard = type('Keyboard', (), {'press': lambda _, key: self.press(key)})()
         self.video = type('Video', (), {'path': lambda _: str(context.video)})()
 
     def on(self, event, handler):
@@ -684,6 +941,7 @@ class FakePage:
         route = FakeRoute(url)
         self.context.route_handler(route)
         self.app.requests.append((self.context.index, url, route.outcome))
+        self.app.history.setdefault(self.actor, []).append(url)
         status, final, dom, *raw = self.app.pages.get(urlparse(url).path, (200, urlparse(url).path, {}))
         previous = None
         for hop_path, hop_status in self.app.hops.get(urlparse(url).path, []):   # redirect hops, body unreadable
@@ -708,8 +966,41 @@ class FakePage:
     def wait_for_load_state(self, state):
         self.app.waited.append(state)
 
+    def evaluate(self, expression, arg=None):
+        """The page width, as the app's content width against this context's viewport."""
+        assert expression == quick.FITS_SCRIPT, expression
+        if self.app.content_width is None:
+            raise RuntimeError('Execution context was destroyed')
+        return {'content': self.app.content_width(self.context.options['viewport']['width']),
+                'viewport': self.context.options['viewport']['width']}
+
+    def press(self, key):
+        """Tab and Shift+Tab move through the app's tab order; Enter clicks the focused control."""
+        self.keys.append(key)
+        order = self.app.tab_order
+        if key in ('Tab', 'Shift+Tab') and order:
+            at = order.index(self.focus) if self.focus in order else (-1 if key == 'Tab' else 0)
+            self.focus = order[(at + (1 if key == 'Tab' else -1)) % len(order)]
+        elif key == 'Enter' and self.focus:
+            self.app.clicks.append((self.actor, self.focus))
+
     def reload(self):
         return self.goto(self.url)
+
+    def go_back(self):
+        return self.travel(-1)
+
+    def go_forward(self):
+        return self.travel(1)
+
+    def travel(self, by):
+        """As in Chromium: the tab's history starts with about:blank, and going back to it gives no response."""
+        history = ['about:blank'] + self.app.history.setdefault(self.actor, [])
+        at = history.index(self.url) if self.url in history else len(history) - 1
+        if not 0 <= at + by < len(history):
+            return None
+        self.url = history[at + by]
+        return None if self.url == 'about:blank' else FakeResponse(self.url, 200)
 
     def content(self):
         return ' '.join(self.dom.values())
@@ -725,13 +1016,48 @@ class FakeContext:
     def __init__(self, app, options, index):
         self.app, self.options, self.index = app, options, index
         self.clock = FakeClock()
+        self.calls = []
+        self.jar = [{'name': 'sid', 'value': f'secret-cookie-{index}', 'domain': '127.0.0.1', 'path': '/'},
+                    {'name': 'theme', 'value': 'dark', 'domain': '127.0.0.1', 'path': '/'}]
         self.video = Path(options['record_video_dir']) / f'random-{index}.webm'
-        self.tracing = type('Tracing', (), {'start': lambda *a, **k: None,
-                                            'stop': lambda _, path: Path(path).write_bytes(b'zip')})()
+        self.trace_calls = []
+        self.traced = []           # what a real trace would store: every value typed while tracing was on
+        self.tracing_on = True
+        this = self
+
+        class Tracing:
+            def start(self, **kw):
+                pass
+
+            def stop_chunk(self, path=None):
+                this.trace_calls.append(('tracing.stop_chunk', Path(path).name))
+                Path(path).write_bytes(b'zip:' + '|'.join(this.traced).encode())
+                this.tracing_on = False
+
+            def stop(self, path=None):
+                this.trace_calls.append(('tracing.stop', Path(path).name if path else None))
+                if path:
+                    Path(path).write_bytes(b'zip:' + '|'.join(this.traced).encode())
+        self.tracing = Tracing()
         self.request = type('Request', (), {'fetch': lambda _, url, **kw: app.fetch(self, url, **kw)})()
 
     def set_default_timeout(self, ms):
         pass
+
+    def cookies(self):
+        return [dict(c) for c in self.jar]
+
+    def clear_cookies(self, name=None):
+        self.calls.append(('clear_cookies', name))
+        self.jar = [c for c in self.jar if name is not None and c['name'] != name]
+
+    def add_cookies(self, cookies):
+        self.calls.append(('add_cookies', cookies))
+        self.jar += [dict(c) for c in cookies]
+
+    def storage_state(self):
+        return {'cookies': [{'name': 'sid', 'value': f'secret-cookie-{self.index}', 'domain': '127.0.0.1', 'path': '/'}],
+                'origins': []}
 
     def route(self, pattern, handler):
         self.route_handler = handler
@@ -761,6 +1087,10 @@ class FakeApp:
         self.pages, self.fetch_status = pages or {}, fetch_status
         self.requests, self.clicks, self.fetches, self.waited = [], [], [], []
         self.hops, self.xhr, self.fetch_bodies = {}, {}, {}
+        self.tab_order, self.after_click, self.history = [], {}, {}
+        self.selected, self.uploads = [], []
+        self.content_width = lambda viewport: viewport      # the page fits unless a test says otherwise
+        self.fill_errors = set()
 
     def fetch(self, context, url, **kw):
         self.fetches.append((context.index, url, kw))
@@ -775,6 +1105,10 @@ def fake_expect(locator):
 
         def to_have_count(self, value):
             pass
+
+        def to_be_focused(self):
+            if locator.page.focus != locator.selector:
+                raise AssertionError(f'expected focus on {locator.selector!r}, it is on {locator.page.focus!r}')
     return Expectation()
 
 
@@ -787,6 +1121,22 @@ def run_fake(flow, app):
     return report['flows'][0], out, browser, tmp
 
 
+def run_config_fake(test, config, app, browser=None):
+    """Sign in the config's sessions, then run its flows, as run_browser does after the app is up.
+    Returns (report, out, browser)."""
+    browser = browser or FakeBrowser(app)
+    tmp = tempfile.TemporaryDirectory()
+    test.addCleanup(tmp.cleanup)
+    out = Path(tmp.name)
+    report = {'status': 'running', 'mode': 'local', 'flows': []}
+    states = quick.sign_in(browser, fake_expect, config, app.origin, out, report, None)
+    for flow in config['flows']:
+        quick.run_flow(browser, fake_expect, flow, app.origin, out, report, None, states)
+    report['status'] = quick.run_status(report['flows'] + report.get('sessions', []))
+    quick.save_report(out, report)
+    return report, out, browser
+
+
 class NoClockBrowser(FakeBrowser):
     """Contexts without a clock API, as in a Playwright release before 1.45."""
     def new_context(self, **options):
@@ -796,19 +1146,22 @@ class NoClockBrowser(FakeBrowser):
         return context
 
 
-def run_main_with_fakes(test, flows, browser_cls=FakeBrowser, app=None, args=(), env=None):
+def run_main_with_fakes(test, flows, browser_cls=FakeBrowser, app=None, args=(), env=None, extra=None):
     """Run quick.main('check') in a temporary project with run_browser replaced by fakes. Returns (summary, exit, root)."""
     import os
     tmp = tempfile.TemporaryDirectory()
     test.addCleanup(tmp.cleanup)
     root = Path(tmp.name).resolve()
     config = root / 'clickthrough.json'
-    config.write_text(json.dumps({'version': 1, 'base_url': 'http://127.0.0.1:4319', 'start': ['python3', 'app.py'], 'flows': flows}))
+    config.write_text(json.dumps({'version': 1, 'base_url': 'http://127.0.0.1:4319', 'start': ['python3', 'app.py'],
+                                  'flows': flows, **(extra or {})}))
     app = app or FakeApp()
 
     def fake_run_browser(config_data, project, out, report):
+        browser = browser_cls(app)
+        states = quick.sign_in(browser, fake_expect, config_data, app.origin, out, report, None)
         for flow in config_data['flows']:
-            quick.run_flow(browser_cls(app), fake_expect, flow, app.origin, out, report, None)
+            quick.run_flow(browser, fake_expect, flow, app.origin, out, report, None, states)
     original, cwd, saved_env = quick.run_browser, Path.cwd(), dict(os.environ)
     quick.run_browser = fake_run_browser
     try:
@@ -1202,6 +1555,35 @@ class MultiUserRunTests(unittest.TestCase):
             self.assertEqual(target.read_text(), '[]')
             self.assertFalse((root / 'out').exists())
 
+    def test_a_journey_for_another_flow_is_refused_under_ct_flow_id(self):
+        steps = [{'action': 'goto', 'path': '/'}, {'action': 'text', 'selector': 'h1', 'value': 'Hi'}]
+        flows = [{'id': fid, 'title': 't', 'steps': steps} for fid in ('F001', 'F002')]
+        app = FakeApp({'/': (200, '/', {'h1': 'Hi'})})
+        with tempfile.TemporaryDirectory() as tmp:
+            evidence = Path(tmp).resolve()
+            target = evidence / 'assertions.json'
+            target.write_text('[]')
+            env = {'CT_ASSERTIONS_FILE': str(target), 'CT_EVIDENCE_DIR': str(evidence), 'CT_FLOW_ID': 'F001'}
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                report, code, _ = run_main_with_fakes(self, flows, app=app, args=['--flow', 'F002'], env=env)
+            self.assertEqual(code, 2)
+            self.assertIsNone(report)
+            self.assertEqual(target.read_text(), '[]')            # nothing written
+            self.assertFalse((evidence / 'browser').exists())     # nothing run
+            self.assertEqual(app.requests, [])
+            self.assertIn('F001', stderr.getvalue())
+            self.assertIn('--flow F002', stderr.getvalue())
+            # Without the assertions file the mismatch is still refused: the command is running for another flow.
+            with contextlib.redirect_stderr(io.StringIO()):
+                _, code, root = run_main_with_fakes(self, flows, app=app, args=['--flow', 'F002'], env={'CT_FLOW_ID': 'F001'})
+            self.assertEqual(code, 2)
+            self.assertFalse((root / 'out').exists())
+            # The matching journey runs and is recorded.
+            report, code, _ = run_main_with_fakes(self, flows, app=app, args=['--flow', 'F001'], env=env)
+            self.assertEqual((code, report['status']), (0, 'pass'))
+            self.assertEqual([e['passed'] for e in json.loads(target.read_text())], [True])
+
     def test_evidence_defaults_under_ct_evidence_dir(self):
         with tempfile.TemporaryDirectory() as tmp:
             evidence = Path(tmp).resolve()
@@ -1226,8 +1608,11 @@ class MultiUserRunTests(unittest.TestCase):
             self.assertIsNone(ct_core.assertion_problem(entries))
             target.write_text('{"not": "a list"}')   # an invalid existing file is refused, never overwritten
             (evidence / 'browser').rename(evidence / 'browser-1')
-            with self.assertRaises(ValueError):
-                run_main_with_fakes(self, flows, app=app, args=['--flow', 'F001'], env=env)
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                _, code, _ = run_main_with_fakes(self, flows, app=app, args=['--flow', 'F001'], env=env)
+            self.assertEqual(code, 2)     # could not record: never 0, and not a product failure
+            self.assertIn('refusing to overwrite', stderr.getvalue())
             self.assertEqual(target.read_text(), '{"not": "a list"}')
 
     def test_case_and_check_ids_validated_and_passed_through(self):
@@ -1274,6 +1659,93 @@ class MultiUserRunTests(unittest.TestCase):
         self.assertEqual([e['passed'] for e in entries], [False])
         self.assertIn('health check timed out', entries[0]['observed'])
 
+    def test_documented_exit_codes_are_the_real_ones(self):
+        """Every row of the exit-code table in docs/quickstart.md is run here, and every case here is in the table."""
+        import os
+        import sys
+        section = (ROOT / 'docs/quickstart.md').read_text().split('### Exit codes')[1].split('\n## ')[0]
+        documented = {}
+        for line in section.splitlines():
+            cells = [c.strip() for c in line.strip().strip('|').split('|')]
+            if len(cells) == 3 and cells[2].isdigit():
+                documented[(cells[0].strip('`'), cells[1])] = int(cells[2])
+        good = {'id': 'F001', 'title': 't', 'steps': [{'action': 'goto', 'path': '/'}, {'action': 'text', 'selector': 'h1', 'value': 'Hi'}]}
+        bad = dict(good, id='F002', steps=[good['steps'][0], {'action': 'text', 'selector': 'h1', 'value': 'nope'}])
+        unchecked = dict(good, id='F003', steps=[{'action': 'clock_install'}, *good['steps']])
+        app = FakeApp({'/': (200, '/', {'h1': 'Hi'})})
+
+        def fakes(flows, browser=FakeBrowser, **kw):
+            with contextlib.redirect_stderr(io.StringIO()):
+                return run_main_with_fakes(self, flows, browser, app=app, **kw)[1]
+
+        def cli(*args, files=None):
+            """The installed entry point, ct.py, in a fresh project folder. No case here reaches a browser."""
+            tmp = tempfile.TemporaryDirectory()
+            self.addCleanup(tmp.cleanup)
+            for name, text in (files or {}).items():
+                (Path(tmp.name) / name).parent.mkdir(parents=True, exist_ok=True)
+                (Path(tmp.name) / name).write_text(text)
+            env = {k: v for k, v in os.environ.items() if not k.startswith('CT_')}
+            result = subprocess.run([sys.executable, str(ROOT / 'scripts/ct.py'), *args], cwd=tmp.name, env=env,
+                                    capture_output=True, text=True, timeout=60)
+            if result.returncode:
+                self.assertIn('Clickthrough:' if 'unrecognized' not in result.stderr else 'usage:', result.stderr)
+                self.assertNotIn('Traceback', result.stderr)
+            return result.returncode
+
+        def cannot_start():
+            def stub(config, root, out, report):
+                raise ValueError('application exited before health check; inspect server.log')
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                (root / 'clickthrough.json').write_text(json.dumps(dict(config_with([]), flows=[good])))
+                with contextlib.redirect_stdout(io.StringIO()):
+                    return self.run_main(root, stub, ['--output', str(root / 'out')], {})
+
+        def verified(status='pass', summary=True):
+            with tempfile.TemporaryDirectory() as tmp:
+                out, artifacts = Path(tmp), {}
+                for suffix in ('png', 'zip', 'webm', 'json'):
+                    (out / f'evidence.{suffix}').write_bytes(b'fixture')
+                    artifacts[f'evidence.{suffix}'] = hashlib.sha256(b'fixture').hexdigest()
+                if summary:
+                    (out / 'summary.json').write_text(json.dumps(
+                        {'status': status, 'flows': [{'id': 'F001', 'status': status, 'artifacts': artifacts}]}))
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    return quick.main(['verify', '--output', str(out)])
+
+        valid = json.dumps(dict(config_with([]), flows=[good]))
+        cases = {
+            ('check', 'every selected journey passed'): lambda: fakes([good]),
+            ('check', 'a journey failed'): lambda: fakes([bad, unchecked], NoClockBrowser),
+            ('check', 'a step could not run (`not_checked`) and no journey failed'): lambda: fakes([good, unchecked], NoClockBrowser),
+            ('check', 'the app or the browser could not be started'): cannot_start,
+            ('check', 'no `clickthrough.json`'): lambda: cli('check', '--mode', 'local'),
+            ('check', 'invalid `clickthrough.json`'): lambda: max(
+                cli('check', '--mode', 'local', files={'clickthrough.json': text}) for text in (
+                    json.dumps(dict(json.loads(valid), version=2)), '{not json', json.dumps(dict(json.loads(valid), flows=[1])))),
+            ('check', 'unknown `--flow`'): lambda: cli('check', '--mode', 'local', '--flow', 'F999', files={'clickthrough.json': valid}),
+            ('check', 'the `--output` folder is not empty'): lambda: cli(
+                'check', '--mode', 'local', '--output', 'out', files={'clickthrough.json': valid, 'out/earlier.txt': 'x'}),
+            ('check', 'under `ct.py run` without `--flow`, or with another flow\'s ID'): lambda: max(
+                fakes([good], env={'CT_ASSERTIONS_FILE': str(Path(tempfile.mkdtemp()) / 'a.json')}),
+                fakes([good], args=['--flow', 'F001'], env={'CT_FLOW_ID': 'F002'})),
+            ('check', 'unknown option'): lambda: cli('check', '--no-such-option'),
+            ('init', 'the file was created'): lambda: cli('init'),
+            ('init', 'the file already exists'): lambda: cli('init', files={'clickthrough.json': valid}),
+            ('verify', 'the run passed and every artifact matches its hash'): verified,
+            ('verify', 'the run did not pass, or evidence is missing or altered'): lambda: verified('fail'),
+            ('verify', 'no `summary.json` in the folder'): lambda: verified(summary=False),
+        }
+        self.assertEqual(set(documented), set(cases))
+        for key, case in cases.items():
+            with self.subTest(case=key):
+                self.assertEqual(case(), documented[key])
+        # Every setup error is 2 on its own, not only the worst of a group.
+        for text in (json.dumps(dict(json.loads(valid), version=2)), '{not json', json.dumps(dict(json.loads(valid), flows=[1]))):
+            self.assertEqual(cli('check', '--mode', 'local', files={'clickthrough.json': text}), 2, text)
+        self.assertEqual(fakes([good], env={'CT_ASSERTIONS_FILE': str(Path(tempfile.mkdtemp()) / 'a.json')}), 2)
+
     def test_verify_requires_trace_and_video_for_every_actor(self):
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp)
@@ -1290,6 +1762,818 @@ class MultiUserRunTests(unittest.TestCase):
             artifacts['video-bob.webm'] = hashlib.sha256(b'fixture').hexdigest()
             (out / 'summary.json').write_text(json.dumps(report))
             quick.verify(out)
+
+
+GOTO = {'action': 'goto', 'path': '/'}
+TITLE = {'action': 'text', 'selector': 'h1', 'value': 'Notes'}
+
+
+class KeyboardAndDuplicateSubmitTests(unittest.TestCase):
+    def app(self):
+        app = FakeApp({'/': (200, '/', {'h1': 'Notes'})})
+        app.tab_order = ['#note', '#save', '#settings']
+        return app
+
+    def test_new_steps_validate(self):
+        read_steps([GOTO, {'action': 'press', 'key': 'Tab', 'times': 2}, {'action': 'press', 'key': 'Shift+Tab'},
+                    {'action': 'focused', 'selector': '#note'}, {'action': 'submit_twice', 'selector': '#save', 'expect_status': 409},
+                    {'action': 'count', 'selector': 'li', 'value': 1}])
+        read_steps([GOTO, {'action': 'focused', 'selector': '#note'}])     # focused is an outcome assertion
+        for bad, message in (
+                ({'action': 'press', 'key': 'hello world'}, 'key must be a key name'),
+                ({'action': 'press'}, 'key must be a key name'),
+                ({'action': 'press', 'key': 'Tab', 'times': 0}, 'times must be an integer from 1 to 50'),
+                ({'action': 'press', 'key': 'Tab', 'times': 51}, 'times must be an integer'),
+                ({'action': 'press', 'key': 'Tab', 'selector': '#x'}, 'unsupported fields'),
+                ({'action': 'focused'}, 'selector must be a nonempty string'),
+                ({'action': 'focused', 'selector': '#x', 'value': 'y'}, 'unsupported fields'),
+                ({'action': 'submit_twice'}, 'selector must be a nonempty string'),
+                ({'action': 'submit_twice', 'selector': '#save', 'expect_status': 200}, 'expect_status must be a 400-599'),
+                ({'action': 'submit_twice', 'selector': '#save', 'times': 3}, 'unsupported fields')):
+            with self.subTest(bad=bad), self.assertRaises(ValueError) as caught:
+                read_steps([GOTO, bad, TITLE])
+            self.assertIn(message, str(caught.exception))
+
+    def test_keyboard_journey_presses_keys_and_checks_focus(self):
+        steps = [GOTO, {'action': 'press', 'key': 'Tab', 'times': 2}, {'action': 'focused', 'selector': '#save'},
+                 {'action': 'press', 'key': 'Enter'}, TITLE]
+        flow, out, browser, tmp = run_fake({'id': 'F001', 'title': 't', 'steps': steps}, self.app())
+        self.addCleanup(tmp.cleanup)
+        self.assertEqual(flow['status'], 'pass', flow.get('error'))
+        self.assertEqual(browser.contexts[0].page.keys, ['Tab', 'Tab', 'Enter'])
+        self.assertEqual(browser.app.clicks, [(0, '#save')])        # operated from the keyboard, no pointer click
+        self.assertEqual([e['description'] for e in flow['step_log']][1:4],
+                         ['Press Tab 2 times', 'Confirm keyboard focus is on #save', 'Press Enter'])
+        events = json.loads((out / 'F001/events.json').read_text())
+        self.assertIn({'kind': 'keys', 'step': 2, 'actor': 'user', 'key': 'Tab', 'times': 2}, events)
+        self.assertIn('not a keyboard-accessibility audit', flow['notes'][0])
+        self.assertIn('not a keyboard-accessibility audit', (out / 'report.html').read_text())
+        entries = quick.flow_assertions({'status': 'pass', 'flows': [flow]}, 'F001')
+        self.assertEqual([(e['expected'], e['passed']) for e in entries][0], ('Confirm keyboard focus is on #save', True))
+
+    def test_focus_on_the_wrong_control_fails(self):
+        steps = [GOTO, {'action': 'press', 'key': 'Tab'}, {'action': 'focused', 'selector': '#save'}]
+        flow, _, _, tmp = run_fake({'id': 'F001', 'title': 't', 'steps': steps}, self.app())
+        self.addCleanup(tmp.cleanup)
+        self.assertEqual(flow['status'], 'fail')
+        self.assertIn("it is on '#note'", flow['error'])
+        self.assertEqual(flow['step_log'][2]['status'], 'failed')
+
+    def submit_flow(self, *later, **fields):
+        return {'id': 'F001', 'title': 't', 'steps': [GOTO, {'action': 'submit_twice', 'selector': '#save', **fields}, *later]}
+
+    def test_submit_twice_clicks_twice_and_the_later_check_decides(self):
+        app = self.app()
+        flow, out, browser, tmp = run_fake(self.submit_flow(TITLE), app)
+        self.addCleanup(tmp.cleanup)
+        self.assertEqual(flow['status'], 'pass', flow.get('error'))
+        self.assertEqual(app.clicks, [(0, '#save'), (0, '#save')])
+        self.assertNotIn('warnings', flow)
+        self.assertIn('the later count or text check decides', flow['notes'][0])
+        events = json.loads((out / 'F001/events.json').read_text())
+        self.assertIn({'kind': 'submit_twice', 'step': 2, 'actor': 'user', 'selector': '#save', 'clicks': 2}, events)
+        # The app applied both submits: the later check fails the journey.
+        app = self.app()
+        app.after_click['#save'] = lambda page: page.dom.update({'h1': 'Notes (2 saved)'})
+        flow, _, _, tmp = run_fake(self.submit_flow(TITLE), app)
+        self.addCleanup(tmp.cleanup)
+        self.assertEqual(flow['status'], 'fail')
+        self.assertIn("got 'Notes (2 saved)'", flow['error'])
+
+    def test_submit_twice_without_a_later_check_is_warned_about(self):
+        flow, _, _, tmp = run_fake(self.submit_flow({'action': 'usable', 'selector': '#save'}), self.app())
+        self.addCleanup(tmp.cleanup)
+        self.assertIn('no later text or count check', flow['warnings'][0])
+        entries = quick.flow_assertions({'status': 'pass', 'flows': [flow]}, 'F001')
+        self.assertFalse(entries[-1]['passed'])      # a declared scenario with nothing checking it does not pass
+
+    def test_one_refused_duplicate_is_expected_and_a_second_is_not(self):
+        def refuse(count):
+            def after(page):
+                for _ in range(count):
+                    page.handlers['response'](FakeResponse(FakeApp.origin + '/items', 409))
+            return after
+        for refusals, status in ((1, 'pass'), (2, 'fail')):
+            with self.subTest(refusals=refusals):
+                app = self.app()
+                app.after_click['#save'] = refuse(refusals)
+                flow, out, _, tmp = run_fake(self.submit_flow(TITLE, expect_status=409), app)
+                self.addCleanup(tmp.cleanup)
+                self.assertEqual(flow['status'], status, flow.get('error'))
+                http = [e.get('expected_by') for e in json.loads((out / 'F001/events.json').read_text()) if e['kind'] == 'http']
+                self.assertEqual(http, ['submit_twice step 2'] + [None] * (refusals - 1))
+        app = self.app()      # without expect_status a refusal is an ordinary error
+        app.after_click['#save'] = refuse(1)
+        flow, _, _, tmp = run_fake(self.submit_flow(TITLE), app)
+        self.addCleanup(tmp.cleanup)
+        self.assertEqual(flow['status'], 'fail')
+
+
+class HistoryAndCookieTests(unittest.TestCase):
+    def test_back_forward_and_cookie_steps_validate(self):
+        read_steps([GOTO, {'action': 'back'}, {'action': 'forward'}, {'action': 'clear_cookies'},
+                    {'action': 'clear_cookies', 'name': 'sid'}, {'action': 'save_cookies'}, {'action': 'restore_cookies'},
+                    {'action': 'save_cookies', 'label': 'signed-in'}, {'action': 'restore_cookies', 'label': 'signed-in'}, TITLE])
+        read_flow(multi_flow([{'actor': 'bob', 'action': 'save_cookies'}, {'actor': 'bob', 'action': 'back'},
+                              {'actor': 'bob', 'action': 'restore_cookies'}, ALICE_TEXT]))
+        for bad, message in (
+                ([{'action': 'back', 'times': 2}], 'unsupported fields'),
+                ([{'action': 'forward', 'selector': '#x'}], 'unsupported fields'),
+                ([{'action': 'clear_cookies', 'name': 'a b;c'}], 'name must be one cookie name'),
+                ([{'action': 'clear_cookies', 'label': 'x'}], 'unsupported fields'),
+                ([{'action': 'save_cookies', 'label': 'Not OK'}], 'label must be lowercase'),
+                ([{'action': 'save_cookies', 'value': 'sid=1'}], 'unsupported fields'),
+                ([{'action': 'restore_cookies'}], 'needs an earlier save_cookies'),
+                ([{'action': 'save_cookies', 'label': 'a'}, {'action': 'restore_cookies', 'label': 'b'}], 'needs an earlier save_cookies'),
+                ([{'action': 'restore_cookies'}, {'action': 'save_cookies'}], 'needs an earlier save_cookies')):
+            with self.subTest(bad=bad), self.assertRaises(ValueError) as caught:
+                read_steps([GOTO, *bad, TITLE])
+            self.assertIn(message, str(caught.exception))
+        with self.assertRaises(ValueError) as caught:      # a snapshot belongs to the actor that saved it
+            read_flow(multi_flow([{'actor': 'alice', 'action': 'save_cookies'}, {'actor': 'bob', 'action': 'restore_cookies'}, ALICE_TEXT]))
+        self.assertIn('needs an earlier save_cookies by bob', str(caught.exception))
+
+    def run_steps(self, steps, app=None):
+        flow, out, browser, tmp = run_fake({'id': 'F001', 'title': 't', 'steps': steps},
+                                           app or FakeApp({'/': (200, '/', {'h1': 'Notes'}), '/a': (200, '/a', {'h1': 'A'})}))
+        self.addCleanup(tmp.cleanup)
+        return flow, out, browser
+
+    def test_restore_cookies_replays_the_snapshot_into_the_same_actor_context(self):
+        flow, out, browser = self.run_steps([GOTO, {'action': 'save_cookies'}, {'action': 'clear_cookies'},
+                                             {'action': 'restore_cookies'}, TITLE])
+        self.assertEqual(flow['status'], 'pass', flow.get('error'))
+        context = browser.contexts[0]
+        saved = [{'name': 'sid', 'value': 'secret-cookie-0', 'domain': '127.0.0.1', 'path': '/'},
+                 {'name': 'theme', 'value': 'dark', 'domain': '127.0.0.1', 'path': '/'}]
+        self.assertEqual(context.calls, [('clear_cookies', None), ('clear_cookies', None), ('add_cookies', saved)])
+        self.assertEqual(context.cookies(), saved)
+        # One named cookie can be removed, leaving the rest.
+        flow, out, browser = self.run_steps([GOTO, {'action': 'clear_cookies', 'name': 'sid'}, TITLE])
+        self.assertEqual([c['name'] for c in browser.contexts[0].cookies()], ['theme'])
+        self.assertEqual(flow['step_log'][1]['description'], 'Remove the browser cookie sid (the server-side session is unchanged)')
+        self.assertIn('the server-side session is unchanged', flow['notes'][0])
+        self.assertIn('simulates the browser losing its session', (out / 'report.html').read_text())
+
+    def test_cookie_values_are_not_written_to_events_or_summary(self):
+        flow, out, _ = self.run_steps([GOTO, {'action': 'save_cookies', 'label': 'signed-in'}, {'action': 'clear_cookies'},
+                                       {'action': 'restore_cookies', 'label': 'signed-in'}, TITLE])
+        self.assertEqual(flow['status'], 'pass', flow.get('error'))
+        for file in out.rglob('*'):
+            if file.is_file():
+                self.assertNotIn(b'secret-cookie', file.read_bytes(), file)
+        events = [e for e in json.loads((out / 'F001/events.json').read_text()) if e['kind'] == 'cookies']
+        self.assertEqual(events, [
+            {'kind': 'cookies', 'step': 2, 'actor': 'user', 'action': 'save_cookies', 'label': 'signed-in', 'count': 2},
+            {'kind': 'cookies', 'step': 3, 'actor': 'user', 'action': 'clear_cookies', 'removed': 'all'},
+            {'kind': 'cookies', 'step': 4, 'actor': 'user', 'action': 'restore_cookies', 'label': 'signed-in', 'count': 2}])
+
+    def test_back_and_forward_move_through_the_actor_history(self):
+        flow, _, browser = self.run_steps([GOTO, {'action': 'goto', 'path': '/a'}, {'action': 'back'},
+                                           {'action': 'forward'}, {'action': 'text', 'selector': 'h1', 'value': 'A'}])
+        self.assertEqual(flow['status'], 'pass', flow.get('error'))
+        self.assertEqual(browser.contexts[0].page.url, FakeApp.origin + '/a')
+
+    def test_back_without_history_is_not_checked(self):
+        for action in ('back', 'forward'):
+            with self.subTest(action=action):
+                flow, _, _ = self.run_steps([GOTO, {'action': action}, TITLE])
+                self.assertEqual(flow['status'], 'not_checked')
+                self.assertIn(f'{action}: not checked: there is no page of the app to go {action} to', flow['error'])
+                self.assertEqual([e['status'] for e in flow['step_log']], ['done', 'not checked', 'not run'])
+
+
+class SelectAndUploadTests(unittest.TestCase):
+    GENERATED = {'name': 'résumé 文書.pdf', 'mime': 'application/pdf', 'bytes': 1000}
+
+    def read(self, step, sandbox_files=('fixtures/photo.png',)):
+        with tempfile.TemporaryDirectory() as tmp:
+            file = Path(tmp) / 'config.json'
+            file.write_text(json.dumps(dict(config_with([GOTO, step, TITLE]), sandbox_files=list(sandbox_files))))
+            return quick.read_config(file)
+
+    def test_select_and_upload_validate(self):
+        upload = lambda *files: {'action': 'upload', 'selector': '#file', 'files': list(files)}
+        self.read({'action': 'select', 'selector': '#country', 'value': 'de'})
+        self.read({'action': 'select', 'selector': '#tags', 'value': ['a', 'b']})
+        self.read(upload({'path': 'fixtures/photo.png'}, self.GENERATED))
+        self.read(upload(dict(self.GENERATED, bytes=0)))
+        self.read(upload(dict(self.GENERATED, bytes=50_000_000)))
+        for bad, message in (
+                ({'action': 'select', 'selector': '#c'}, 'value must be an option value or label'),
+                ({'action': 'select', 'selector': '#c', 'value': 3}, 'value must be an option value or label'),
+                ({'action': 'select', 'selector': '#c', 'value': []}, 'value must be an option value or label'),
+                ({'action': 'select', 'value': 'de'}, 'selector must be a nonempty string'),
+                (upload(), 'files must be a list of 1 to 5'),
+                (upload(*[self.GENERATED] * 6), 'files must be a list of 1 to 5'),
+                (upload({'path': '../outside.png'}), 'path must be a project-relative file inside the project'),
+                (upload({'path': '/etc/passwd'}), 'path must be a project-relative file inside the project'),
+                (upload({'path': 'fixtures/other.png'}), 'must be listed in sandbox_files'),
+                (upload(dict(self.GENERATED, name='a/b.pdf')), 'name must be a file name'),
+                (upload(dict(self.GENERATED, name='a\\b.pdf')), 'name must be a file name'),
+                (upload(dict(self.GENERATED, name='x' * 201)), 'name must be a file name'),
+                (upload(dict(self.GENERATED, name='..')), 'name must be a file name'),
+                (upload(dict(self.GENERATED, bytes=50_000_001)), 'bytes must be an integer from 0 to 50000000'),
+                (upload(dict(self.GENERATED, bytes=-1)), 'bytes must be an integer'),
+                (upload(dict(self.GENERATED, bytes=30_000_000), dict(self.GENERATED, bytes=30_000_000)), 'may total at most'),
+                (upload(dict(self.GENERATED, mime='pdf')), 'mime must be a media type'),
+                (upload({'name': 'a.pdf'}), 'each file is either'),
+                (upload({'path': 'fixtures/photo.png', 'name': 'a.pdf'}), 'each file is either'),
+                (dict(upload(self.GENERATED), value='x'), 'unsupported fields')):
+            with self.subTest(bad=bad), self.assertRaises(ValueError) as caught:
+                self.read(bad)
+            self.assertIn(message, str(caught.exception))
+
+    def run_step(self, step, root):
+        app = FakeApp({'/': (200, '/', {'h1': 'Notes'})})
+        browser = FakeBrowser(app)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        report = {'status': 'running', 'mode': 'local', 'flows': []}
+        flow = {'id': 'F001', 'title': 't', 'steps': [GOTO, step, TITLE]}
+        quick.run_flow(browser, fake_expect, flow, app.origin, Path(tmp.name), report, None, root=root)
+        return report['flows'][0], app
+
+    def test_select_chooses_the_declared_options(self):
+        flow, app = self.run_step({'action': 'select', 'selector': '#country', 'value': 'Germany'}, Path.cwd())
+        self.assertEqual(flow['status'], 'pass', flow.get('error'))
+        self.assertEqual(app.selected, [('#country', 'Germany')])
+        self.assertEqual(flow['step_log'][1]['description'], 'Choose “Germany” in #country')
+
+    def test_synthetic_upload_passes_a_buffer_of_the_declared_size(self):
+        files = [self.GENERATED, {'name': 'empty.txt', 'mime': 'text/plain', 'bytes': 0},
+                 {'name': 'big.bin', 'mime': 'application/octet-stream', 'bytes': 2_000_001}]
+        flow, app = self.run_step({'action': 'upload', 'selector': '#file', 'files': files}, Path.cwd())
+        self.assertEqual(flow['status'], 'pass', flow.get('error'))
+        (selector, sent), = app.uploads
+        self.assertEqual(selector, '#file')
+        self.assertEqual([(f['name'], f['mimeType'], len(f['buffer'])) for f in sent],
+                         [(self.GENERATED['name'], 'application/pdf', 1000), ('empty.txt', 'text/plain', 0),
+                          ('big.bin', 'application/octet-stream', 2_000_001)])
+        self.assertTrue(all(isinstance(f['buffer'], bytes) for f in sent))
+        self.assertIn('(1000 bytes, application/pdf, generated)', flow['step_log'][1]['description'])
+
+    def test_fixture_upload_resolves_inside_the_project(self):
+        with tempfile.TemporaryDirectory() as project, tempfile.TemporaryDirectory() as elsewhere:
+            root = Path(project).resolve()
+            (root / 'fixtures').mkdir()
+            (root / 'fixtures/photo.png').write_bytes(b'png-bytes')
+            step = {'action': 'upload', 'selector': '#file', 'files': [{'path': 'fixtures/photo.png'}]}
+            flow, app = self.run_step(step, root)
+            self.assertEqual(flow['status'], 'pass', flow.get('error'))
+            self.assertEqual(app.uploads, [('#file', [str(root / 'fixtures/photo.png')])])
+            # A fixture and a generated file in one step are both sent as buffers.
+            flow, app = self.run_step(dict(step, files=[{'path': 'fixtures/photo.png'}, self.GENERATED]), root)
+            self.assertEqual([(f['name'], len(f['buffer'])) for f in app.uploads[0][1]],
+                             [('photo.png', 9), (self.GENERATED['name'], 1000)])
+            # A link that leaves the project, and a missing file, are not uploaded.
+            (Path(elsewhere) / 'secret.txt').write_text('outside')
+            (root / 'fixtures/link.txt').symlink_to(Path(elsewhere) / 'secret.txt')
+            for name in ('fixtures/link.txt', 'fixtures/missing.png'):
+                flow, app = self.run_step(dict(step, files=[{'path': name}]), root)
+                self.assertEqual(flow['status'], 'not_checked')
+                self.assertIn('is not a file inside the project', flow['error'])
+                self.assertEqual(app.uploads, [])
+
+
+class IsolationTests(unittest.TestCase):
+    """run_browser itself, with the app process, the health check and Playwright replaced."""
+    BASE = 'http://127.0.0.1:1'     # nothing listens here, so the port-in-use probe passes
+
+    def run_browser(self, isolation=None, sessions=None, signed_in=None):
+        import sys
+        import types
+        app = FakeApp({'/': (200, '/', {'h1': 'Notes'}), '/login': (200, '/login', {'h1': 'Sign in'})})
+        app.origin = self.BASE
+        started, stopped = [], []
+
+        class Process:
+            def __init__(self, command, **kw):
+                self.env, self.number = kw['env'], len(started)
+                started.append(self)
+
+            def poll(self):
+                return None
+
+        class Health:
+            status = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        class Playwright:
+            chromium = type('Chromium', (), {'launch': lambda _: browser})()
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        browser = FakeBrowser(app)
+        browser.close = lambda: None
+        module = types.ModuleType('playwright.sync_api')
+        module.sync_playwright, module.expect = Playwright, fake_expect
+        saved = {k: sys.modules.get(k) for k in ('playwright', 'playwright.sync_api')}
+        originals = (quick.subprocess.Popen, quick.urllib.request.urlopen, quick.stop)
+        sys.modules.update({'playwright': types.ModuleType('playwright'), 'playwright.sync_api': module})
+        quick.subprocess.Popen, quick.urllib.request.urlopen = Process, lambda *a, **k: Health()
+        quick.stop = lambda process: stopped.append(process) if process is not None else None
+
+        def restore():
+            quick.subprocess.Popen, quick.urllib.request.urlopen, quick.stop = originals
+            for key, value in saved.items():
+                sys.modules.pop(key, None) if value is None else sys.modules.__setitem__(key, value)
+        self.addCleanup(restore)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        out = Path(tmp.name)
+        flows = [{'id': fid, 'title': 't', 'steps': [GOTO, TITLE], **({'signed_in': signed_in} if signed_in else {})}
+                 for fid in ('F001', 'F002')]
+        config = {'version': 1, 'base_url': self.BASE, 'start': ['python3', 'app.py'], 'flows': flows}
+        if isolation:
+            config['isolation'] = isolation
+        if sessions:
+            config['sessions'] = sessions
+        report = {'status': 'running', 'mode': 'local', 'flows': []}
+        quick.run_browser(config, out, out, report)
+        quick.save_report(out, report)
+        return report, out, started, stopped, app
+
+    def test_per_flow_isolation_starts_one_process_per_flow_with_its_own_data_dir(self):
+        report, out, started, stopped, _ = self.run_browser('per_flow')
+        self.assertEqual([f['status'] for f in report['flows']], ['pass', 'pass'])
+        self.assertEqual(len(started), 2)
+        self.assertEqual([p.env['CT_DATA_DIR'] for p in started], [str(out / 'data/F001'), str(out / 'data/F002')])
+        self.assertEqual([p.number for p in stopped if p is not None][:2], [0, 1])       # each one stopped, in order
+        self.assertEqual({p.number for p in stopped}, {0, 1})
+        self.assertTrue((out / 'server-F001.log').is_file() and (out / 'server-F002.log').is_file())
+        self.assertFalse((out / 'server.log').exists())
+        self.assertEqual(json.loads((out / 'summary.json').read_text())['isolation'], 'per_flow')
+        self.assertIn('App isolation: per_flow. A fresh app process and an empty data folder for each journey',
+                      (out / 'report.html').read_text())
+
+    def test_default_isolation_is_unchanged(self):
+        for isolation in (None, 'run'):
+            with self.subTest(isolation=isolation):
+                report, out, started, stopped, _ = self.run_browser(isolation)
+                self.assertEqual([f['status'] for f in report['flows']], ['pass', 'pass'])
+                self.assertEqual(len(started), 1)
+                self.assertEqual(started[0].env['CT_DATA_DIR'], str(out / 'data'))
+                self.assertEqual({p.number for p in stopped}, {0})
+                self.assertTrue((out / 'server.log').is_file())
+                self.assertEqual(report['isolation'], 'run')
+
+    def test_invalid_isolation_value_rejected(self):
+        for value in ('per-flow', 'flow', True, ''):
+            with self.subTest(value=value), tempfile.TemporaryDirectory() as tmp:
+                file = Path(tmp) / 'config.json'
+                file.write_text(json.dumps(dict(config_with([GOTO, TITLE]), isolation=value)))
+                with self.assertRaises(ValueError) as caught:
+                    quick.read_config(file)
+                self.assertIn('isolation must be "run"', str(caught.exception))
+
+    def config(self):
+        return {'version': 1, 'base_url': self.BASE, 'start': ['python3', 'app.py'],
+                'flows': [{'id': 'F001', 'title': 't', 'steps': [GOTO, TITLE]}]}
+
+    def test_playwright_not_installed_says_what_to_install(self):
+        import sys
+        saved = {k: sys.modules.get(k) for k in ('playwright', 'playwright.sync_api')}
+        sys.modules.update({'playwright': None, 'playwright.sync_api': None})      # importing it now fails
+        self.addCleanup(lambda: [sys.modules.pop(k, None) if v is None else sys.modules.__setitem__(k, v)
+                                 for k, v in saved.items()])
+        with tempfile.TemporaryDirectory() as tmp, self.assertRaises(ValueError) as caught:
+            quick.run_browser(self.config(), Path(tmp), Path(tmp), {'flows': []})
+        message = str(caught.exception)
+        self.assertIn('.clickthrough/browser-requirements.txt', message)
+        self.assertIn('playwright install chromium', message)
+        self.assertIn('--mode docker', message)
+        self.assertNotIn('No module named', message)
+
+    def test_chromium_not_installed_says_what_to_install(self):
+        class Chromium:
+            def launch(self):
+                raise RuntimeError("BrowserType.launch: Executable doesn't exist at /cache/chromium-1208/chrome\n"
+                                   'Looks like Playwright was just installed or updated.')
+        with self.assertRaises(ValueError) as caught:
+            quick.launch(type('Playwright', (), {'chromium': Chromium()})())
+        self.assertIn('python3 -m playwright install chromium', str(caught.exception))
+
+        class Crashing:
+            def launch(self):
+                raise RuntimeError('Target page, context or browser has been closed')
+        with self.assertRaises(RuntimeError):       # any other launch failure is reported as it is
+            quick.launch(type('Playwright', (), {'chromium': Crashing()})())
+
+    def test_health_timeout_names_the_url_the_limit_and_the_log(self):
+        class Process:
+            pid = returncode = None
+
+            def __init__(self, command, **kw):
+                pass
+
+            def poll(self):
+                return self.returncode
+
+        def refused(*a, **k):
+            raise ConnectionRefusedError(61, 'Connection refused')
+        clock = iter(range(0, 10_000, 7))
+        originals = (quick.subprocess.Popen, quick.urllib.request.urlopen, quick.stop, quick.time.monotonic, quick.time.sleep)
+        quick.subprocess.Popen, quick.urllib.request.urlopen, quick.stop = Process, refused, lambda process: None
+        quick.time.monotonic, quick.time.sleep = lambda: next(clock), lambda seconds: None
+
+        def restore():
+            (quick.subprocess.Popen, quick.urllib.request.urlopen, quick.stop, quick.time.monotonic, quick.time.sleep) = originals
+        self.addCleanup(restore)
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(ValueError) as caught:
+                quick.start_app(self.config(), Path(tmp), Path(tmp))
+            message = str(caught.exception)
+            self.assertIn(self.BASE + '/health did not answer 200 within 20 seconds', message)
+            self.assertIn(str(Path(tmp) / 'server.log'), message)
+            # An app that exits at once points at the same log.
+            Process.returncode = 3
+            with self.assertRaises(ValueError) as caught:
+                quick.start_app(self.config(), Path(tmp), Path(tmp))
+            self.assertIn('exited with status 3', str(caught.exception))
+            self.assertIn(str(Path(tmp) / 'server.log'), str(caught.exception))
+
+    def test_a_session_is_signed_in_again_on_each_fresh_app(self):
+        """A fresh app has forgotten the earlier sign-in, so the saved state of another process is not reused."""
+        session = {'steps': [{'action': 'goto', 'path': '/login'}, {'action': 'text', 'selector': 'h1', 'value': 'Sign in'}]}
+        report, out, started, _, app = self.run_browser('per_flow', {'admin': session}, 'admin')
+        self.assertEqual(len([r for r in app.requests if r[1].endswith('/login')]), 2)
+        self.assertEqual([(x['id'], x['used_by'], x['status']) for x in report['sessions']],
+                         [('session.admin.F001', ['F001'], 'pass'), ('session.admin.F002', ['F002'], 'pass')])
+        self.assertTrue((out / 'session.admin.F002/trace.zip').is_file())
+        report['status'] = quick.run_status(report['flows'] + report['sessions'])
+        quick.save_report(out, report)
+        quick.verify(out)
+        # With one app process for the run it is signed in once.
+        report, _, _, _, app = self.run_browser('run', {'admin': session}, 'admin')
+        self.assertEqual(len([r for r in app.requests if r[1].endswith('/login')]), 1)
+        self.assertEqual([x['id'] for x in report['sessions']], ['session.admin'])
+
+
+class ViewportTests(unittest.TestCase):
+    PHONE = {'name': 'phone', 'width': 390, 'height': 844, 'mobile': True}
+    DESKTOP = {'name': 'desktop', 'width': 1280, 'height': 800}
+    STEPS = [GOTO, TITLE, {'action': 'fits'}]
+
+    def flow(self, fid='F001', **extra):
+        return {'id': fid, 'title': 't', 'steps': self.STEPS, **extra}
+
+    def app(self, min_width=0):
+        app = FakeApp({'/': (200, '/', {'h1': 'Notes'})})
+        app.content_width = lambda viewport: max(viewport, min_width)    # a fixed-width element of min_width px
+        return app
+
+    def test_viewports_expand_into_variant_results_with_their_own_evidence(self):
+        flows = [self.flow(viewports=[self.PHONE, self.DESKTOP]), self.flow('F002')]
+        report, code, _ = run_main_with_fakes(self, flows, app=self.app())
+        self.assertEqual((code, report['status']), (0, 'pass'))
+        self.assertEqual([f['id'] for f in report['flows']], ['F001@phone', 'F001@desktop', 'F002'])
+        self.assertEqual((report['configured_flows'], report['selected_flows']), (3, 3))
+        phone, desktop, plain = report['flows']
+        self.assertEqual(phone['viewport'], {'name': 'phone', 'width': 390, 'height': 844, 'mobile': True})
+        self.assertEqual((phone['journey'], phone['journey_viewports']), ('F001', ['phone', 'desktop']))
+        self.assertNotIn('viewport', plain)
+        out = Path(report['_out'])
+        for variant in ('F001@phone', 'F001@desktop'):
+            for name in ('trace.zip', 'steps.json', 'events.json', 'step-3.png'):
+                self.assertTrue((out / variant / name).is_file(), (variant, name))
+        self.assertTrue(all(p.startswith('F001@phone/') for p in phone['artifacts']))
+        self.assertEqual(len(phone['step_log']), 3)
+        self.assertIn('Viewport phone: 390×844, mobile emulation', (out / 'report.html').read_text())
+        quick.verify(out)
+        # A missing variant result is not a verified run.
+        summary = json.loads((out / 'summary.json').read_text())
+        summary['flows'] = [f for f in summary['flows'] if f['id'] != 'F001@desktop']
+        summary['selected_flows'] = 2
+        (out / 'summary.json').write_text(json.dumps(summary))
+        with self.assertRaises(ValueError) as caught:
+            quick.verify(out)
+        self.assertIn('F001 at viewport desktop', str(caught.exception))
+        # compare treats variants as separate IDs.
+        changes = quick.compare(report, {'flows': [{'id': 'F001', 'status': 'pass'}, {'id': 'F002', 'status': 'fail'}]})
+        self.assertIn({'id': 'F001@phone', 'before': 'not_run', 'after': 'pass'}, changes)
+        self.assertIn({'id': 'F001', 'before': 'pass', 'after': 'removed'}, changes)
+
+    def test_each_variant_context_gets_its_size_and_mobile_emulation(self):
+        flow = self.flow(viewports=[self.PHONE, self.DESKTOP])
+        options = []
+        for variant in quick.expand_viewports([flow]):
+            result, _, browser, tmp = run_fake(variant, self.app())
+            self.addCleanup(tmp.cleanup)
+            self.assertEqual(result['status'], 'pass', result.get('error'))
+            options.append(browser.contexts[0].options)
+        self.assertEqual(options[0]['viewport'], {'width': 390, 'height': 844})
+        self.assertEqual((options[0].get('is_mobile'), options[0].get('has_touch')), (True, True))
+        self.assertEqual(options[1]['viewport'], {'width': 1280, 'height': 800})
+        self.assertNotIn('is_mobile', options[1])
+        self.assertNotIn('has_touch', options[1])
+
+    def test_viewport_and_viewports_together_rejected(self):
+        ok = dict(config_with([]), flows=[self.flow(viewports=[self.PHONE])])
+        with tempfile.TemporaryDirectory() as tmp:
+            file = Path(tmp) / 'config.json'
+            file.write_text(json.dumps(ok))
+            quick.read_config(file)
+            for extra, message in (
+                    ({'viewport': {'width': 390, 'height': 844}, 'viewports': [self.PHONE]}, 'not both'),
+                    ({'viewports': []}, 'viewports must be a list of 1 to 4'),
+                    ({'viewports': [self.PHONE] * 5}, 'viewports must be a list of 1 to 4'),
+                    ({'viewports': [self.PHONE, dict(self.DESKTOP, name='phone')]}, 'names must be unique'),
+                    ({'viewports': [dict(self.PHONE, name='Phone@1')]}, 'each viewport is'),
+                    ({'viewports': [dict(self.PHONE, width=50)]}, 'each viewport is'),
+                    ({'viewports': [dict(self.PHONE, mobile='yes')]}, 'each viewport is'),
+                    ({'viewports': [dict(self.PHONE, device='iPhone')]}, 'each viewport is'),
+                    ({'viewports': [{'name': 'phone', 'width': 390}]}, 'each viewport is')):
+                with self.subTest(extra=extra), self.assertRaises(ValueError) as caught:
+                    file.write_text(json.dumps(dict(ok, flows=[self.flow(**extra)])))
+                    quick.read_config(file)
+                self.assertIn(message, str(caught.exception))
+            for bad in ({'action': 'fits', 'selector': 'body'}, {'action': 'fits', 'value': 1}):
+                with self.assertRaises(ValueError):
+                    read_steps([GOTO, bad])
+        read_steps([GOTO, {'action': 'fits'}])      # fits is an outcome assertion
+
+    def test_fits_fails_on_horizontal_overflow(self):
+        # A 600px element: fits a desktop viewport, overflows the phone.
+        flows = [self.flow(viewports=[self.PHONE, self.DESKTOP])]
+        report, code, _ = run_main_with_fakes(self, flows, app=self.app(min_width=600))
+        self.assertEqual((code, report['status']), (1, 'fail'))
+        phone, desktop = report['flows']
+        self.assertEqual((phone['status'], desktop['status']), ('fail', 'pass'))
+        self.assertIn('fits: the page is 600px wide but the viewport is 390px wide, so it scrolls sideways', phone['error'])
+        self.assertEqual(phone['step_log'][2]['status'], 'failed')
+        events = json.loads((Path(report['_out']) / 'F001@phone/events.json').read_text())
+        self.assertIn({'kind': 'fits', 'step': 3, 'actor': 'user', 'content_width': 600, 'viewport_width': 390}, events)
+        # A width that cannot be read is not a pass.
+        app = self.app()
+        app.content_width = None
+        result, _, _, tmp = run_fake(self.flow(), app)
+        self.addCleanup(tmp.cleanup)
+        self.assertEqual(result['status'], 'not_checked')
+        self.assertIn('fits: not checked: the page width could not be read', result['error'])
+
+    def test_flow_option_runs_every_variant(self):
+        flows = [self.flow(viewports=[self.PHONE, self.DESKTOP]), self.flow('F002')]
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp).resolve() / 'assertions.json'
+            env = {'CT_ASSERTIONS_FILE': str(target), 'CT_FLOW_ID': 'F001'}
+            report, code, _ = run_main_with_fakes(self, flows, app=self.app(min_width=600), args=['--flow', 'F001'], env=env)
+            self.assertEqual(code, 1)
+            self.assertEqual([f['id'] for f in report['flows']], ['F001@phone', 'F001@desktop'])
+            self.assertEqual((report['configured_flows'], report['selected_flows']), (3, 2))
+            entries = json.loads(target.read_text())
+        # One receipt for the journey carries both viewports; the phone overflow fails it.
+        self.assertEqual([(e['expected'], e['passed']) for e in entries], [
+            ('[phone] Confirm h1 displays “Notes”', True),
+            ('[phone] Confirm the page is no wider than the viewport (no sideways scrolling)', False),
+            ('[desktop] Confirm h1 displays “Notes”', True),
+            ('[desktop] Confirm the page is no wider than the viewport (no sideways scrolling)', True)])
+        self.assertIsNone(ct_core.assertion_problem(entries))
+        with contextlib.redirect_stderr(io.StringIO()):       # a variant is not selectable by itself
+            _, code, _ = run_main_with_fakes(self, flows, app=self.app(), args=['--flow', 'F001@phone'])
+        self.assertEqual(code, 2)
+        # A variant with no result is reported on the receipt as not run.
+        entries = quick.flow_assertions({'status': 'fail', 'flows': report['flows'][:1]}, 'F001')
+        self.assertEqual((entries[-1]['expected'], entries[-1]['passed']), ('configured journey F001 runs at viewport desktop', False))
+
+
+class CredentialTests(unittest.TestCase):
+    SECRET = 'correct-horse-battery'
+    STEPS = [{'action': 'goto', 'path': '/login'}, {'action': 'fill', 'selector': '#email', 'value': 'admin@example.test'},
+             {'action': 'fill', 'selector': '#password', 'value_env': 'CT_TEST_PASSWORD'},
+             {'action': 'click', 'selector': '#go'}, {'action': 'text', 'selector': 'h1', 'value': 'Sign in'}]
+
+    def app(self):
+        return FakeApp({'/login': (200, '/login', {'h1': 'Sign in'}), '/': (200, '/', {'h1': 'Notes'})})
+
+    def test_fill_needs_exactly_one_of_value_and_value_env(self):
+        read_steps(self.STEPS)
+        fill = {'action': 'fill', 'selector': '#password'}
+        for bad, message in ((dict(fill, value='x', value_env='CT_TEST_PASSWORD'), 'exactly one of value'),
+                             (fill, 'exactly one of value'),
+                             (dict(fill, value_env='not a name'), 'value_env must be the name of an environment variable'),
+                             (dict(fill, value_env=''), 'value_env must be the name'),
+                             (dict(fill, value=5), 'value must be a string')):
+            with self.subTest(bad=bad), self.assertRaises(ValueError) as caught:
+                read_steps([GOTO, bad, TITLE])
+            self.assertIn(message, str(caught.exception))
+
+    def test_a_missing_variable_is_a_configuration_error_before_the_app_starts(self):
+        import os
+        self.assertNotIn('CT_TEST_PASSWORD', os.environ)
+        flows = [{'id': 'F001', 'title': 't', 'steps': self.STEPS}]
+        app = self.app()
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            report, code, root = run_main_with_fakes(self, flows, app=app)
+        self.assertEqual((code, report), (2, None))
+        self.assertIn('the environment variable CT_TEST_PASSWORD is not set', stderr.getvalue())
+        self.assertEqual(app.requests, [])
+        self.assertFalse((root / 'out').exists())
+        # A session's variable is needed only when a selected journey uses that session.
+        sessions = {'admin': {'steps': self.STEPS}}
+        plain = {'id': 'F001', 'title': 't', 'steps': [GOTO, TITLE]}
+        report, code, _ = run_main_with_fakes(self, [plain, dict(plain, id='F002', signed_in='admin')], app=self.app(),
+                                              args=['--flow', 'F001'], extra={'sessions': sessions})
+        self.assertEqual(code, 0)
+        with contextlib.redirect_stderr(io.StringIO()):
+            _, code, _ = run_main_with_fakes(self, [plain, dict(plain, id='F002', signed_in='admin')], app=self.app(),
+                                             extra={'sessions': sessions})
+        self.assertEqual(code, 2)
+
+    def run_secret(self, app=None, flows=None, extra=None):
+        return run_main_with_fakes(self, flows or [{'id': 'F001', 'title': 't', 'steps': self.STEPS}], app=app or self.app(),
+                                   env={'CT_TEST_PASSWORD': self.SECRET}, extra=extra)
+
+    def assert_secret_absent(self, folder):
+        for file in Path(folder).rglob('*'):
+            if file.is_file():
+                self.assertNotIn(self.SECRET.encode(), file.read_bytes(), file)
+
+    def test_the_value_is_typed_but_written_nowhere_and_the_trace_stops_before_it(self):
+        app = self.app()
+        report, code, root = self.run_secret(app)
+        self.assertEqual((code, report['status']), (0, 'pass'))
+        flow = report['flows'][0]
+        self.assert_secret_absent(root)            # config, summary, report, steps, events and the trace file
+        self.assertEqual(flow['step_log'][2]['description'], 'Enter <value of CT_TEST_PASSWORD> into #password')
+        self.assertEqual(flow['trace_gaps'], [{'actor': 'user', 'from_step': 3, 'reason': 'value_env CT_TEST_PASSWORD'}])
+        self.assertEqual([e.get('trace') for e in flow['step_log']], [None, None, 'not recorded', 'not recorded', 'not recorded'])
+        trace = (Path(report['_out']) / 'F001/trace.zip').read_bytes()
+        self.assertIn(b'admin@example.test', trace)     # the steps before the secret are still traced
+        page = (Path(report['_out']) / 'report.html').read_text()
+        self.assertIn('not in the trace', page)
+        self.assertIn('password fields are masked by the browser, text fields are not', page)
+        events = json.loads((Path(report['_out']) / 'F001/events.json').read_text())
+        self.assertIn({'kind': 'trace_stopped', 'step': 3, 'actor': 'user', 'reason': 'value_env CT_TEST_PASSWORD'}, events)
+        quick.verify(Path(report['_out']))
+
+    def test_the_fake_trace_would_hold_the_value_if_it_were_not_cut(self):
+        """Guards the test above: with a literal value the same fake trace does contain what was typed."""
+        steps = [dict(s, value=self.SECRET) if s.get('value_env') else s for s in self.STEPS]
+        steps = [{k: v for k, v in s.items() if k != 'value_env'} for s in steps]
+        flow, out, _, tmp = run_fake({'id': 'F001', 'title': 't', 'steps': steps}, self.app())
+        self.addCleanup(tmp.cleanup)
+        self.assertIn(self.SECRET.encode(), (out / 'F001/trace.zip').read_bytes())
+        self.assertNotIn('trace_gaps', flow)
+
+    def test_an_error_or_console_message_that_echoes_the_value_is_redacted(self):
+        app = self.app()
+        app.fill_errors = {'#password'}
+        report, code, root = self.run_secret(app)
+        self.assertEqual((code, report['status']), (1, 'fail'))
+        self.assertIn('fill("<value of CT_TEST_PASSWORD>")', report['flows'][0]['error'])
+        self.assert_secret_absent(root)
+        # A console error from the page that prints the password.
+        app = self.app()
+        original = FakeLocator.click
+
+        def click(locator, trial=False):
+            locator.page.handlers['console'](type('Message', (), {
+                'type': 'error', 'location': {'url': ''}, 'text': 'login failed for password ' + self.SECRET})())
+        self.addCleanup(setattr, FakeLocator, 'click', original)
+        FakeLocator.click = click
+        report, code, root = self.run_secret(app)
+        self.assertEqual(report['status'], 'fail')
+        self.assert_secret_absent(root)
+        events = (Path(report['_out']) / 'F001/events.json').read_text()
+        self.assertIn('login failed for password <value of CT_TEST_PASSWORD>', events)
+
+    def test_a_signed_in_session_keeps_the_secret_out_of_every_journey_trace(self):
+        journey = {'id': 'F001', 'title': 't', 'signed_in': 'admin', 'steps': [GOTO, TITLE]}
+        report, code, root = self.run_secret(flows=[journey], extra={'sessions': {'admin': {'steps': self.STEPS}}})
+        self.assertEqual((code, report['status']), (0, 'pass'))
+        self.assert_secret_absent(root)
+        self.assertEqual(report['sessions'][0]['trace_gaps'][0]['from_step'], 3)
+        self.assertNotIn('trace_gaps', report['flows'][0])       # the journey itself is traced in full
+
+    def test_docker_gets_the_variable_name_and_never_the_value(self):
+        cmd = quick.docker_command(Path('/project'), Path('/project/config.json'), Path('/out'), 'image', ['CT_TEST_PASSWORD'])
+        at = cmd.index('CT_TEST_PASSWORD')
+        self.assertEqual(cmd[at - 1], '-e')
+        self.assertLess(at, cmd.index('image'))                  # a docker option, not an argument of the runner
+        self.assertFalse(any('CT_TEST_PASSWORD=' in part for part in cmd))
+        config = dict(config_with(self.STEPS), sessions={'admin': {'steps': [
+            {'action': 'goto', 'path': '/'}, {'action': 'fill', 'selector': '#p', 'value_env': 'CT_ADMIN_PASSWORD'},
+            {'action': 'text', 'selector': 'h1', 'value': 'x'}]}})
+        self.assertEqual(quick.secret_names(config), ['CT_TEST_PASSWORD'])       # the unused session is not passed
+        config['flows'][0]['signed_in'] = 'admin'
+        self.assertEqual(quick.secret_names(config), ['CT_ADMIN_PASSWORD', 'CT_TEST_PASSWORD'])
+
+
+SIGN_IN = {'steps': [{'action': 'goto', 'path': '/login'}, {'action': 'fill', 'selector': '#name', 'value': 'admin'},
+                     {'action': 'click', 'selector': '#go'}, {'action': 'text', 'selector': 'h1', 'value': 'Sign in'}]}
+
+
+class SessionReuseTests(unittest.TestCase):
+    def config(self, flows, sessions=None):
+        return dict(config_with([]), flows=flows, sessions={'admin': SIGN_IN} if sessions is None else sessions)
+
+    def read(self, config):
+        with tempfile.TemporaryDirectory() as tmp:
+            file = Path(tmp) / 'config.json'
+            file.write_text(json.dumps(config))
+            return quick.read_config(file)
+
+    def app(self, login_title='Sign in'):
+        return FakeApp({'/': (200, '/', {'h1': 'Notes'}), '/login': (200, '/login', {'h1': login_title})})
+
+    def flow(self, fid='F001', **extra):
+        return {'id': fid, 'title': 't', 'steps': [GOTO, TITLE], **extra}
+
+    def test_sessions_and_signed_in_validate(self):
+        self.read(self.config([self.flow(signed_in='admin')]))
+        self.read(self.config([multi_flow([{'actor': 'alice', 'action': 'goto', 'path': '/'}, ALICE_TEXT],
+                                          signed_in={'alice': 'admin'})]))
+        step = SIGN_IN['steps']
+        for config, message in (
+                (self.config([self.flow(signed_in='nobody')]), 'unknown session'),
+                (self.config([self.flow(signed_in={'user': 'admin'})]), 'signed_in must be a session name'),
+                (self.config([multi_flow([ALICE_TEXT], signed_in='admin')]), 'signed_in must be a session name'),
+                (self.config([multi_flow([ALICE_TEXT], signed_in={'mallory': 'admin'})]), 'undeclared actor'),
+                (self.config([self.flow()], {'Admin!': SIGN_IN}), 'the name must be lowercase'),
+                (self.config([self.flow()], {'admin': {'steps': step[:3]}}), 'needs an assertion that shows the sign-in worked'),
+                (self.config([self.flow()], {'admin': {'steps': []}}), 'needs steps'),
+                (self.config([self.flow()], {'admin': {'steps': step, 'cookie': 'x'}}), 'needs steps'),
+                (self.config([self.flow()], {'admin': {'steps': [*step, {'action': 'offline'}]}}), 'sign-in steps are'),
+                (self.config([self.flow()], {'admin': {'steps': [dict(step[0], actor='alice'), *step[1:]]}}), 'sign-in steps are'),
+                (self.config([self.flow()], {'admin': {'steps': [*step, {'action': 'press', 'key': 'nope!'}]}}), 'key must be'),
+                (self.config([self.flow()], {}), 'sessions must be an object')):
+            with self.subTest(message=message), self.assertRaises(ValueError) as caught:
+                self.read(config)
+            self.assertIn(message, str(caught.exception))
+
+    def test_a_session_is_signed_in_once_and_reused_by_each_actor_that_names_it(self):
+        flows = [self.flow('F001', signed_in='admin'), self.flow('F002', signed_in='admin'), self.flow('F003'),
+                 multi_flow([{'actor': 'alice', 'action': 'goto', 'path': '/'},
+                             {'actor': 'alice', 'action': 'text', 'selector': 'h1', 'value': 'Notes'},
+                             {'actor': 'bob', 'action': 'goto', 'path': '/'}], signed_in={'bob': 'admin'})]
+        app = self.app()
+        report, out, browser = run_config_fake(self, self.read(self.config(flows)), app)
+        self.assertEqual(report['status'], 'pass', report)
+        logins = [r for r in app.requests if r[1].endswith('/login')]
+        self.assertEqual(len(logins), 1)                               # signed in once, not once per journey
+        state = browser.contexts[0].storage_state()
+        given = [c.options.get('storage_state') for c in browser.contexts]
+        # contexts: the sign-in, F001, F002, F003, then alice and bob of M001
+        self.assertEqual(given, [None, state, state, None, None, state])
+        self.assertEqual(len({id(c) for c in browser.contexts}), 6)    # every journey and actor still has its own context
+        session = report['sessions'][0]
+        self.assertEqual((session['id'], session['name'], session['status'], session['used_by']),
+                         ('session.admin', 'admin', 'pass', ['F001', 'F002', 'M001']))
+        self.assertTrue((out / 'session.admin/trace.zip').is_file())
+        self.assertEqual(report['flows'][0]['signed_in'], {'user': 'admin'})
+        self.assertEqual(report['flows'][3]['signed_in'], {'bob': 'admin'})
+        self.assertNotIn('signed_in', report['flows'][2])
+        page = (out / 'report.html').read_text()
+        self.assertIn('Signed-in session reused, not signed in again in this journey: bob as session admin', page)
+        self.assertIn('Signed in once per run and reused', page)
+        quick.verify(out)
+
+    def test_the_saved_state_is_never_written_to_the_run_folder(self):
+        report, out, browser = run_config_fake(self, self.read(self.config([self.flow(signed_in='admin')])), self.app())
+        self.assertEqual(report['status'], 'pass')
+        for file in out.rglob('*'):
+            if file.is_file():
+                self.assertNotIn(b'secret-cookie', file.read_bytes(), file)
+
+    def test_a_failed_sign_in_fails_the_run_and_its_journeys_are_not_checked(self):
+        flows = [self.flow('F001', signed_in='admin'), self.flow('F002')]
+        app = self.app(login_title='Wrong password')
+        report, out, browser = run_config_fake(self, self.read(self.config(flows)), app)
+        self.assertEqual(report['sessions'][0]['status'], 'fail')
+        self.assertEqual([f['status'] for f in report['flows']], ['not_checked', 'pass'])
+        self.assertEqual(report['status'], 'fail')             # the sign-in is an observed failure
+        self.assertIn('session admin could not be signed in', report['flows'][0]['error'])
+        self.assertFalse((out / 'F001').exists())               # the journey never opened a page
+        self.assertEqual([r[1] for r in app.requests], [FakeApp.origin + '/login', FakeApp.origin + '/'])
+        entries = quick.flow_assertions(report, 'F001')
+        self.assertEqual([(e['passed'], e.get('outcome')) for e in entries][0], (False, 'not_checked'))
+        self.assertIsNone(ct_core.assertion_problem(entries))
+        with self.assertRaises(ValueError):
+            quick.verify(out)
+        self.assertIn('not checked', (out / 'report.html').read_text())
+
+    def test_only_sessions_of_the_selected_journeys_are_signed_in(self):
+        sessions = {'admin': SIGN_IN, 'member': SIGN_IN}
+        flows = [self.flow('F001', signed_in='admin'), self.flow('F002', signed_in='member')]
+        app = self.app()
+        report, code, _ = run_main_with_fakes(self, flows, app=app, args=['--flow', 'F002'], extra={'sessions': sessions})
+        self.assertEqual((code, report['status']), (0, 'pass'))
+        self.assertEqual([s['name'] for s in report['sessions']], ['member'])
+        # A failed sign-in makes the whole run exit 1.
+        with contextlib.redirect_stderr(io.StringIO()):
+            report, code, _ = run_main_with_fakes(self, flows, app=self.app('Wrong password'), extra={'sessions': sessions})
+        self.assertEqual((code, report['status']), (1, 'fail'))
 
 
 if __name__ == '__main__': unittest.main()
