@@ -97,6 +97,19 @@ CLI_LIBRARY = {
 }
 
 
+# The tool never decides "does not apply". Where it once did, the row is cannot_tell with a suggestion; the tests
+# compare against this marker, and verdict() checks that a suggestion never comes with another decision.
+SUGGESTED = "cannot_tell, suggests: likely does not apply"
+
+
+def verdict(row):
+    if row.get("suggestion"):
+        assert row["decision"] == "cannot_tell" and row["suggestion"] == "likely does not apply", row
+        assert row["evidence"] and "person" in row["to_confirm"], row
+        return SUGGESTED
+    return row["decision"]
+
+
 def write(root, files):
     for rel, text in files.items():
         path = os.path.join(root, rel)
@@ -126,7 +139,7 @@ class Fixture(unittest.TestCase):
         return json.loads(out.stdout)
 
     def decisions(self, data):
-        return {c["id"]: c["decision"] for c in data["categories"]}
+        return {c["id"]: verdict(c) for c in data["categories"]}
 
     def evidence(self, data, category):
         row = next(c for c in data["categories"] if c["id"] == category)
@@ -157,7 +170,7 @@ class TestStaticSite(Fixture):
             data = json.loads(run(root, "--json", "--dry-run").stdout)
         decided = self.decisions(data)
         for category in server_side:
-            self.assertEqual(decided[category], "does_not_apply", category)
+            self.assertEqual(decided[category], SUGGESTED, category)
         # No positive reason either way: left for a person.
         self.assertEqual(decided["performance"], "cannot_tell")
         self.assertEqual(decided["localization"], "cannot_tell")
@@ -308,7 +321,7 @@ class TestCliLibrary(Fixture):
         decided = self.decisions(data)
         self.assertEqual(decided["cli_commands"], "applies")
         for category in ("browser_journeys", "accessibility", "devices"):
-            self.assertEqual(decided[category], "does_not_apply", category)
+            self.assertEqual(decided[category], SUGGESTED, category)
         for category in ("api_calls", "network_faults", "concurrency", "background", "upgrades", "performance",
                          "external_services", "multi_user", "time_clock", "outcome_probes", "ai_agent",
                          "pairwise_config", "security", "localization"):
@@ -326,7 +339,8 @@ class TestCliLibrary(Fixture):
         write(self.root, {".clickthrough/coverage.yaml": (
             "version: 1\nchecks:\n  - {id: Q02, category: devices, status: untested, flows: []}\n")})
         notes = "\n".join(self.result()["coverage"]["notes"])
-        self.assertIn("Q02 (devices) is untested, but the detector found a reason it does not apply", notes)
+        self.assertIn("Q02 (devices) is untested; the detector suggests it likely does not apply", notes)
+        self.assertIn("A person must confirm", notes)
         self.assertIn("classified as a library or command-line tool", notes)
 
     def test_an_unrecognised_file_type_leaves_ui_open(self):
@@ -335,13 +349,13 @@ class TestCliLibrary(Fixture):
                 with tempfile.TemporaryDirectory() as root:
                     write(root, dict(CLI_LIBRARY, **{rel: "x\n"}))
                     data = json.loads(run(root, "--json").stdout)
-                    decided = {c["id"]: c["decision"] for c in data["categories"]}
+                    decided = {c["id"]: verdict(c) for c in data["categories"]}
                     self.assertEqual(decided["browser_journeys"], "cannot_tell")
                     self.assertIn("does not recognise, e.g. " + rel, data["facts"]["no_ui"]["blocked_by"][0])
 
     def test_shebang_script_is_recognised(self):
         write(self.root, {"bin/wordcount": "#!/usr/bin/env python3\nprint(1)\n"})
-        self.assertEqual(self.decisions(self.result())["browser_journeys"], "does_not_apply")
+        self.assertEqual(self.decisions(self.result())["browser_journeys"], SUGGESTED)
 
     def test_table_says_cannot_tell_means_applies(self):
         out = run(self.root)
@@ -360,7 +374,7 @@ class TestServerRenderedAndNativeUi(unittest.TestCase):
             out = run(root, "--json")
             self.assertEqual(out.returncode, 0, out.stderr)
             data = json.loads(out.stdout)
-        return {c["id"]: c["decision"] for c in data["categories"]}, data
+        return {c["id"]: verdict(c) for c in data["categories"]}, data
 
     def ui(self, decided):
         return {k: decided[k] for k in ("browser_journeys", "accessibility", "devices")}
@@ -372,7 +386,7 @@ class TestServerRenderedAndNativeUi(unittest.TestCase):
             "routes/web.php": "<?php\nRoute::get('/', fn () => view('welcome'));\n"})
         self.assertEqual(decided["browser_journeys"], "applies")
         self.assertEqual(decided["accessibility"], "applies")
-        self.assertNotEqual(decided["devices"], "does_not_apply")
+        self.assertNotEqual(decided["devices"], SUGGESTED)
         self.assertIn("resources/views/welcome.blade.php", {e["path"] for e in data["signals"]["web_ui"]["evidence"]})
 
     def test_laravel_without_views_is_cannot_tell(self):
@@ -390,7 +404,7 @@ class TestServerRenderedAndNativeUi(unittest.TestCase):
                         '{ page.Execute(w, nil) })\n\thttp.ListenAndServe(":8080", nil)\n}\n'),
             "templates/index.gohtml": "<html><body>{{ .Title }}</body></html>\n"})
         self.assertEqual(decided["browser_journeys"], "applies")
-        self.assertNotIn("does_not_apply", self.ui(decided).values())
+        self.assertNotIn(SUGGESTED, self.ui(decided).values())
 
     def test_each_server_template_family_is_ui(self):
         for rel in ("views/home.html.erb", "templates/index.tmpl", "webapp/index.jsp", "lib/web/page.html.heex",
@@ -439,7 +453,7 @@ class TestServerRenderedAndNativeUi(unittest.TestCase):
                 decided, data = self.decide(files)
                 self.assertTrue(data["signals"]["native_ui"]["found"], label)
                 self.assertEqual(decided["accessibility"], "applies", label)
-                self.assertNotEqual(decided["browser_journeys"], "does_not_apply", label)
+                self.assertNotEqual(decided["browser_journeys"], SUGGESTED, label)
 
     def test_no_manifest_is_cannot_tell(self):
         decided, data = self.decide({"tool.py": "print('hi')\n"})
@@ -461,16 +475,18 @@ class TestNoReasonMeansCannotTell(unittest.TestCase):
             with open(os.path.join(root, ".clickthrough", "applicability.yaml"), encoding="utf-8") as handle:
                 proposal = yaml.safe_load(handle)
         for row in data["categories"]:
-            if row["decision"] == "does_not_apply":
+            self.assertIn(row["decision"], ("applies", "cannot_tell"))
+            if row["suggestion"]:
                 self.assertTrue(row["evidence"], row["id"])
         for entry in proposal["coverage_proposal"]:
-            if entry["status"] == "not_applicable":
+            self.assertEqual(entry["status"], "untested")
+            if entry.get("suggestion"):
                 self.assertTrue(entry["evidence"], entry["category"])
-        return {c["id"]: c["decision"] for c in data["categories"]}, data
+        return {c["id"]: verdict(c) for c in data["categories"]}, data
 
     def assert_ui_open(self, decided, label):
         for category in self.UI:
-            self.assertNotEqual(decided[category], "does_not_apply", "%s: %s" % (label, category))
+            self.assertNotEqual(decided[category], SUGGESTED, "%s: %s" % (label, category))
 
     def test_web_apps_without_a_known_framework_keep_their_ui_checks(self):
         cases = {
@@ -529,7 +545,7 @@ class TestNoReasonMeansCannotTell(unittest.TestCase):
         out = run(root, "--json")
         self.assertEqual(out.returncode, 0, out.stderr)
         data = json.loads(out.stdout)
-        return {c["id"]: c["decision"] for c in data["categories"]}, data
+        return {c["id"]: verdict(c) for c in data["categories"]}, data
 
     def test_a_page_with_a_script_or_a_form_posting_elsewhere_is_not_static(self):
         sign_up = ('<!doctype html><html><body>\n<form id="f"><input name="email"><button>Sign up</button></form>\n'
@@ -545,7 +561,7 @@ class TestNoReasonMeansCannotTell(unittest.TestCase):
                 decided, data = self.decide({"index.html": page})
                 self.assertFalse(data["facts"]["static_only"]["holds"], label)
                 for category in ("network_faults", "external_services", "multi_user", "outcome_probes", "security"):
-                    self.assertNotEqual(decided[category], "does_not_apply", "%s: %s" % (label, category))
+                    self.assertNotEqual(decided[category], SUGGESTED, "%s: %s" % (label, category))
         decided, data = self.decide({"index.html": form})
         self.assertEqual(decided["external_services"], "applies")
         self.assertIn("forms.example.com", data["signals"]["outbound"]["evidence"][0]["match"])
@@ -555,7 +571,7 @@ class TestNoReasonMeansCannotTell(unittest.TestCase):
         static = {k: v for k, v in STATIC_SITE.items() if not k.startswith(("dist/", "build/"))}
         for files in (static, CLI_LIBRARY):
             decided, _ = self.decide(files)
-            self.assertIn("does_not_apply", decided.values())
+            self.assertIn(SUGGESTED, decided.values())
 
 
 class TestFilesThatAreNotTheInterface(unittest.TestCase):
@@ -567,7 +583,7 @@ class TestFilesThatAreNotTheInterface(unittest.TestCase):
             out = run(root, "--json")
             self.assertEqual(out.returncode, 0, out.stderr)
             data = json.loads(out.stdout)
-        return {c["id"]: c["decision"] for c in data["categories"]}, data
+        return {c["id"]: verdict(c) for c in data["categories"]}, data
 
     def test_configuration_templates_are_not_pages(self):
         decided, data = self.decide({
@@ -618,7 +634,7 @@ class TestOneWordIsNotACategory(unittest.TestCase):
             out = run(root, "--json")
             self.assertEqual(out.returncode, 0, out.stderr)
             data = json.loads(out.stdout)
-        return {c["id"]: c["decision"] for c in data["categories"]}, data
+        return {c["id"]: verdict(c) for c in data["categories"]}, data
 
     def test_a_front_end_only_site_gets_no_server_categories(self):
         decided, data = self.decide({
@@ -719,10 +735,10 @@ class TestOnlyWhatWasReadRulesOut(unittest.TestCase):
             out = run(root, "--json", "--dry-run", *args)
             self.assertNotIn("Traceback", out.stderr)
             data = json.loads(out.stdout)
-        return {c["id"]: c["decision"] for c in data["categories"]}, data, out.returncode
+        return {c["id"]: verdict(c) for c in data["categories"]}, data, out.returncode
 
     def assert_nothing_ruled_out(self, decided, data, categories=None):
-        ruled_out = [c for c, d in decided.items() if d == "does_not_apply" and (categories is None or c in categories)]
+        ruled_out = [c for c, d in decided.items() if d == SUGGESTED and (categories is None or c in categories)]
         self.assertEqual(ruled_out, [], {f: data["facts"][f]["blocked_by"] for f in data["facts"]})
 
     def test_templates_with_a_dotted_name_are_read(self):
@@ -840,7 +856,7 @@ class TestOnlyWhatWasReadRulesOut(unittest.TestCase):
             self.assertEqual(run(root).returncode, 0)
             with open(os.path.join(root, ".clickthrough", "applicability.yaml"), encoding="utf-8") as handle:
                 proposal = yaml.safe_load(handle)
-        ruled_out = [c for c in proposal["capabilities"] if c["decision"] == "does_not_apply"]
+        ruled_out = [c for c in proposal["capabilities"] if c["suggestion"]]
         self.assertTrue(ruled_out)
         for row in ruled_out:
             self.assertTrue(row.get("evidence"), row["id"])
@@ -897,12 +913,12 @@ class TestDoesNotApplyIsAnAllowList(unittest.TestCase):
                     undo()
             self.assertNotIn("Traceback", out.stderr)
             data = json.loads(out.stdout)
-        return {c["id"]: c["decision"] for c in data["categories"]}, data
+        return {c["id"]: verdict(c) for c in data["categories"]}, data
 
     def assert_open(self, files, fact, setup=None, named=None):
         decided, data = self.result(files, setup)
         self.assertFalse(data["facts"][fact]["holds"], data["facts"][fact])
-        self.assertNotIn("does_not_apply", decided.values())
+        self.assertNotIn(SUGGESTED, decided.values())
         if named:
             self.assertIn(named, " ".join(data["facts"][fact]["blocked_by"]))
 
@@ -938,7 +954,7 @@ class TestDoesNotApplyIsAnAllowList(unittest.TestCase):
 
         decided, data = self.result({"style.css": "p {}\n"}, utf16)
         self.assertTrue(data["signals"]["outbound"]["found"])
-        self.assertNotIn("does_not_apply", decided.values())
+        self.assertNotIn(SUGGESTED, decided.values())
         self.assert_open({"style.css": "p {}\n"}, "static_only", latin1, named="index.html")
 
     def test_handlers_forms_and_formaction_make_a_page_not_static(self):
@@ -1034,7 +1050,7 @@ class TestDoesNotApplyIsAnAllowList(unittest.TestCase):
             "ui/html/board.page.tmpl": ('{{define "board"}}<title>Board</title><canvas id="board"></canvas>'
                                         '<script src="/static/board.js"></script>{{end}}\n')})
         self.assertTrue(data["signals"]["web_ui"]["found"])
-        self.assertNotEqual(decided["browser_journeys"], "does_not_apply")
+        self.assertNotEqual(decided["browser_journeys"], SUGGESTED)
 
     def test_build_output_folders_are_named_not_silent(self):
         self.assert_open(dict(PLAIN_PAGE, **{"dist/index.html": "<html><body><script>fetch('/api')</script>"
@@ -1057,6 +1073,224 @@ class TestDoesNotApplyIsAnAllowList(unittest.TestCase):
                           ("tool/win.py", "import wx\nframe = wx.Frame(None)\n")):
             with self.subTest(rel):
                 self.assert_open(dict(CLI_TOOL, **{rel: text}), "no_ui")
+
+
+def run_bounded(root, *args, timeout=90):
+    """Run the script with a time limit: a hang is a failure, not a stuck suite."""
+    try:
+        return subprocess.run([sys.executable, SCRIPT, root, *args], capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise AssertionError("ct-applicable.py did not finish within %d seconds" % timeout) from None
+
+
+def fifo_or_skip(test, path):
+    if not hasattr(os, "mkfifo"):
+        test.skipTest("no named pipes here")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    os.mkfifo(path)
+
+
+class TestOnlyAppliesOrCannotTell(unittest.TestCase):
+    """The tool never rules a category out. A reason to think one does not apply is a suggestion for a person."""
+
+    def test_no_output_says_does_not_apply_or_marks_not_applicable(self):
+        static = {k: v for k, v in STATIC_SITE.items() if not k.startswith(("dist/", "build/"))}
+        for label, files in (("static site", static), ("command-line tool", CLI_LIBRARY)):
+            with self.subTest(label), tempfile.TemporaryDirectory() as root:
+                write(root, files)
+                out = run(root, "--json")
+                self.assertEqual(out.returncode, 0, out.stderr)
+                table = run(root, "--dry-run").stdout
+                with open(os.path.join(root, ".clickthrough", "applicability.yaml"), encoding="utf-8") as handle:
+                    text = handle.read()
+                proposal = yaml.safe_load(text)
+                data = json.loads(out.stdout)
+                for output in (out.stdout, table, text):
+                    self.assertNotIn("does_not_apply", output)
+                    self.assertNotIn("| does not apply |", output)
+                self.assertEqual({c["decision"] for c in data["categories"]} - {"applies", "cannot_tell"}, set())
+                suggested = [c for c in data["categories"] if c["suggestion"]]
+                self.assertTrue(suggested)
+                for row in suggested:
+                    self.assertEqual(row["decision"], "cannot_tell")
+                    self.assertEqual(row["suggestion"], "likely does not apply")
+                    self.assertTrue(row["evidence"])
+                    self.assertIn("ct-approve.py plan --by", row["to_confirm"])
+                for entry in proposal["coverage_proposal"]:
+                    self.assertEqual(entry["status"], "untested", entry)
+                    self.assertNotIn("reason", entry)
+                    self.assertIn(entry["proposed"], ("applies", "cannot_tell"))
+                with_suggestion = [e for e in proposal["coverage_proposal"] if e.get("suggestion")]
+                self.assertTrue(with_suggestion)
+                for entry in with_suggestion:
+                    self.assertTrue(entry["evidence"])
+                    self.assertIn("person", entry["to_confirm"])
+                self.assertIn("suggests: likely does not apply; a person must confirm", table)
+
+
+class TestCheapDetectionFixes(unittest.TestCase):
+    def result(self, files):
+        with tempfile.TemporaryDirectory() as root:
+            write(root, files)
+            out = run_bounded(root, "--json", "--dry-run")
+            self.assertEqual(out.returncode, 0, out.stderr)
+            data = json.loads(out.stdout)
+        return {c["id"]: verdict(c) for c in data["categories"]}, data
+
+    def test_a_file_named_like_a_licence_is_read_by_its_type(self):
+        php = ('<?php session_start(); $db = new PDO("mysql:host=x"); $db->exec("INSERT INTO orders (id) VALUES (1)");'
+               ' ?>\n<form method="post"><input type="password" name="password"></form>\n')
+        for rel, text in (("license.php", php),
+                          ("licenses.html", '<html><body><form action="https://api.stripe.com/v1/charges" '
+                                            'method="post"></form></body></html>\n')):
+            with self.subTest(rel):
+                decided, data = self.result({"index.html": PLAIN_PAGE["index.html"], rel: text})
+                self.assertFalse(data["facts"]["static_only"]["holds"], data["facts"]["static_only"])
+                self.assertNotIn(SUGGESTED, decided.values())
+        decided, data = self.result(dict(CLI_TOOL, **{"tool/license_dialog.py": (
+            "import tkinter as tk\n\ndef run():\n    root = tk.Tk()\n    root.mainloop()\n")}))
+        self.assertFalse(data["facts"]["no_ui"]["holds"])
+        self.assertNotEqual(decided["browser_journeys"], SUGGESTED)
+        # A licence text is still inert.
+        _, data = self.result(dict(PLAIN_PAGE, **{"LICENSE-MIT": "MIT License\n", "COPYING.txt": "GPL\n"}))
+        self.assertTrue(data["facts"]["static_only"]["holds"], data["facts"]["static_only"]["blocked_by"])
+
+    def test_every_name_of_a_python_import_counts(self):
+        for line, signal in (("import sys, tkinter", "native_ui"), ("try: import tkinter as tk", "native_ui"),
+                             ("import os, flask", "http_api"), ('ui = importlib.import_module("tkinter")', "native_ui"),
+                             ('ui = __import__("tkinter")', "native_ui"), ("import os; import tkinter", "native_ui"),
+                             ("    import tkinter.ttk as ttk", "native_ui")):
+            with self.subTest(line):
+                decided, data = self.result(dict(CLI_TOOL, **{"tool/gui.py": line + "\n"}))
+                self.assertTrue(data["signals"][signal]["found"], line)
+                self.assertFalse(data["facts"]["no_ui"]["holds"], line)
+                self.assertNotIn(SUGGESTED, [decided[c] for c in ("browser_journeys", "accessibility", "devices")])
+
+
+class TestNeverHangsOrCrashes(unittest.TestCase):
+    def test_a_named_pipe_at_the_registry_paths_is_invalid_input_not_a_hang(self):
+        for name in ("coverage.yaml", "flows.yaml"):
+            with self.subTest(name), tempfile.TemporaryDirectory() as root:
+                write(root, PLAIN_PAGE)
+                fifo_or_skip(self, os.path.join(root, ".clickthrough", name))
+                out = run_bounded(root, "--dry-run", timeout=30)
+                self.assertEqual(out.returncode, 1, out.stderr)
+                self.assertIn("not a regular file", out.stderr)
+
+    def test_pipes_and_links_to_pipes_are_never_opened_by_the_code_map(self):
+        # Each alone: a pipe the walk itself meets would hide these (it once turned the code map off).
+        for rel in ("site-packages/x.py", "generated/x.py", "x.py (a link to a pipe outside)"):
+            with self.subTest(rel), tempfile.TemporaryDirectory() as outside, \
+                    tempfile.TemporaryDirectory() as root:
+                if rel.startswith("x.py"):
+                    fifo_or_skip(self, os.path.join(outside, "pipe"))
+                    os.symlink(os.path.join(outside, "pipe"), os.path.join(root, "x.py"))
+                else:
+                    fifo_or_skip(self, os.path.join(root, rel))
+                write(root, {"a.py": "print(1)\n"})
+                out = run_bounded(root, "--json", "--dry-run", timeout=30)
+                self.assertEqual(out.returncode, 0, out.stderr)
+
+    def test_a_socket_or_pipe_keeps_the_code_map_and_the_contradiction(self):
+        with tempfile.TemporaryDirectory() as root:
+            write(root, {"store.py": 'def purge(db, user_id):\n    db.execute("DELETE FROM users WHERE id = ?", '
+                                     '(user_id,))\n',
+                         ".clickthrough/coverage.yaml": "version: 1\nchecks:\n  - {id: Q04, category: concurrency, "
+                                                        "status: not_applicable, reason: 'nothing is stored'}\n"})
+            fifo_or_skip(self, os.path.join(root, "tmp", "sockets", "puma.sock"))
+            out = run_bounded(root, "--json", "--dry-run", timeout=30)
+            self.assertEqual(out.returncode, 3, out.stderr)
+            data = json.loads(out.stdout)
+            self.assertTrue(data["signals"]["persistence"]["found"])
+            self.assertEqual(data["coverage"]["contradictions"][0]["check"], "Q04")
+
+    def test_long_repeated_text_does_not_make_the_scan_quadratic(self):
+        files = {"r1/index.html": "<html><head><meta " + 'name="generator" ' * 20000 + "></head><body><p>x</p>"
+                                  "</body></html>",
+                 "r2/gen.py": "# " + "code generated " * 40000,
+                 "r3/index.html": "<html><body><form 'x action=\"" + " " * 300000 + "'></form></body></html>"}
+        with tempfile.TemporaryDirectory() as root:
+            write(root, files)
+            out = run_bounded(root, "--json", "--dry-run", timeout=40)
+            self.assertEqual(out.returncode, 0, out.stderr)
+
+    def test_slow_files_in_the_code_map_are_left_out_and_named(self):
+        files = {"package.json": '{"name": "x"}\n',
+                 "r4/app.jsx": 'import {Route} from "react-router-dom";\n' + "<Route\n" * 15000,
+                 "r5/app.js": "\n" * 150000 + "const a = 1;\n",
+                 "r6/app.js": "export { a,\n" * 30000,
+                 "server.js": "const express = require('express');\nconst app = express();\napp.post('/x', h);\n"}
+        with tempfile.TemporaryDirectory() as root:
+            write(root, files)
+            out = run_bounded(root, "--json", "--dry-run", timeout=120)
+            self.assertEqual(out.returncode, 0, out.stderr)
+            data = json.loads(out.stdout)
+            left_out = {i["path"] for i in data["scanned"]["code_map_left_out"]}
+            self.assertTrue(left_out <= {"r4/app.jsx", "r5/app.js", "r6/app.js"}, left_out)
+            self.assertTrue(data["signals"]["http_api"]["found"])   # the rest still counts
+
+    def test_unexpected_shapes_and_deep_nesting_are_answers_not_tracebacks(self):
+        cases = {"package.json list": {"package.json": "[1, 2]\n", "a.js": "console.log(1)\n"},
+                 "pyproject project string": {"pyproject.toml": 'project = "x"\n', "a.py": "print(1)\n"},
+                 "poetry string": {"pyproject.toml": '[project.optional-dependencies]\ndev = "pytest"\n[tool]\n'
+                                                     'poetry = "x"\n', "a.py": "print(1)\n"},
+                 "cargo dependencies number": {"Cargo.toml": "dependencies = 1\n", "src/main.rs": "fn main() {}\n"},
+                 "vercel list": {"vercel.json": "[]\n", "a.js": "console.log(1)\n"},
+                 "vercel crons null": {"vercel.json": '{"crons": null}\n', "a.js": "console.log(1)\n"},
+                 "deep python": {"deep.py": "x = (\n" + "1+\n" * 60000 + "1)\n",
+                                 "app.py": "from flask import Flask\napp = Flask(__name__)\n"}}
+        for label, files in cases.items():
+            with self.subTest(label), tempfile.TemporaryDirectory() as root:
+                write(root, files)
+                out = run_bounded(root, "--json", "--dry-run", timeout=60)
+                self.assertNotIn("Traceback", out.stderr)
+                self.assertEqual(out.returncode, 0, out.stderr)
+                json.loads(out.stdout)
+        with tempfile.TemporaryDirectory() as root:
+            write(root, {".clickthrough/coverage.yaml": "checks: " + "[" * 5000 + "]" * 5000 + "\n"})
+            out = run_bounded(root, "--dry-run", timeout=60)
+            self.assertEqual(out.returncode, 1)
+            self.assertNotIn("Traceback", out.stderr)
+            self.assertIn("invalid input", out.stderr)
+
+    def test_a_reason_that_does_not_hold_is_always_named(self):
+        for files, fact in (({"index.html": PLAIN_PAGE["index.html"]}, "no_ui"),
+                            ({"README.md": "# hi\n", "style.css": "body{color:red}\n"}, "static_only"),
+                            ({}, "static_only")):
+            with self.subTest(fact=fact, files=sorted(files)), tempfile.TemporaryDirectory() as root:
+                write(root, files)
+                data = json.loads(run_bounded(root, "--json", "--dry-run").stdout)
+                self.assertFalse(data["facts"][fact]["holds"])
+                self.assertTrue(data["facts"][fact]["blocked_by"])
+
+
+class TestTheProposalIsWrittenOnlyInsideTheProject(unittest.TestCase):
+    def test_a_linked_proposal_file_or_folder_is_refused(self):
+        with tempfile.TemporaryDirectory() as outside, tempfile.TemporaryDirectory() as root:
+            victim = os.path.join(outside, "victim.txt")
+            with open(victim, "w", encoding="utf-8") as handle:
+                handle.write("precious\n")
+            write(root, PLAIN_PAGE)
+            os.makedirs(os.path.join(root, ".clickthrough"))
+            os.symlink(victim, os.path.join(root, ".clickthrough", "applicability.yaml"))
+            out = run_bounded(root)
+            self.assertEqual(out.returncode, 2, out.stderr)
+            self.assertIn("symbolic link", out.stderr)
+            with open(victim, encoding="utf-8") as handle:
+                self.assertEqual(handle.read(), "precious\n")
+        with tempfile.TemporaryDirectory() as outside, tempfile.TemporaryDirectory() as root:
+            write(root, PLAIN_PAGE)
+            os.symlink(outside, os.path.join(root, ".clickthrough"))
+            out = run_bounded(root)
+            self.assertEqual(out.returncode, 2, out.stderr)
+            self.assertEqual(os.listdir(outside), [])
+
+    def test_an_ordinary_run_replaces_the_proposal_and_leaves_no_temporary_file(self):
+        with tempfile.TemporaryDirectory() as root:
+            write(root, PLAIN_PAGE)
+            self.assertEqual(run_bounded(root).returncode, 0)
+            self.assertEqual(run_bounded(root).returncode, 0)
+            self.assertEqual(os.listdir(os.path.join(root, ".clickthrough")), ["applicability.yaml"])
 
 
 class TestInvalidInput(unittest.TestCase):

@@ -11,9 +11,10 @@ screens to read with a screen reader. The rule is:
 2. A person signs off on everything marked not applicable.
 
 `ct-approve.py plan` covers the second half (see `docs/approved-rules.md`).
-`ct-applicable.py` covers the first: it reads the repository and proposes, for
-each category, whether it applies and why, with the files and lines that
-decided it.
+`ct-applicable.py` helps with the first: it reads the repository and says, for
+each category, whether it applies, with the files and lines that show it, or
+that it cannot tell. It never decides that a category does not apply; that
+decision belongs to the person in the second step.
 
 ```bash
 python3 .clickthrough/bin/ct-applicable.py            # readable table
@@ -22,39 +23,43 @@ python3 .clickthrough/bin/ct-applicable.py --dry-run  # print it, write nothing
 ```
 
 It is deterministic, makes no network or model calls, and writes exactly one
-file: `.clickthrough/applicability.yaml`, a proposal. With `--dry-run` it
-writes nothing (use it on a read-only checkout or someone else's repository).
-It never edits `coverage.yaml` or `flows.yaml` and never approves anything.
+file: `.clickthrough/applicability.yaml`, a proposal. It refuses to write when
+`.clickthrough` or that file is a symbolic link (a link committed in a
+repository could point anywhere), and writes through a temporary file in the
+same folder. With `--dry-run` it writes nothing (use it on a read-only checkout
+or someone else's repository). It never edits `coverage.yaml` or `flows.yaml`
+and never approves anything.
 
-## Three answers, and why "cannot tell" is not "no"
+## Two answers and a suggestion: why "cannot tell" is not "no"
 
 | Answer | When | What it means for the audit |
 |---|---|---|
-| `applies` | At least one signal for the category was found. | Plan checks for it. |
-| `does_not_apply` | No signal, **and** a positive reason holds (below), **and** that reason's evidence is listed. | Proposed as `not_applicable` with that reason and its evidence. A person still has to accept it. |
-| `cannot_tell` | No signal, and no positive reason with evidence. | Counts as **applies** until a person decides. Proposed as `untested`. |
+| `applies` | At least one signal for the category was found. | Plan checks for it. The evidence is listed. |
+| `cannot_tell` | No signal was found. | Counts as **applies** until a person decides. Proposed as `untested`. |
+| `cannot_tell` with `suggestion: likely does not apply` | No signal, **and** a positive reason holds (below), with its evidence. | Still `cannot_tell`, still proposed as `untested`. The row carries `suggestion_reason`, the evidence and `to_confirm`: only a person may rule the category out. |
 
 The detector works from patterns. Not finding a pattern is not proof that the
 thing is absent: the code may use a library it does not know, or do the work
 in a way no pattern describes. A wrong "does not apply" is the serious
-mistake, because it removes checks; a wrong "cannot tell" only asks a person.
-So "does not apply" is only concluded from something the detector can
-establish about the repository as a whole, and only with the files that
-establish it listed as the row's evidence. A proposal never contains a
-`not_applicable` entry with an empty evidence list; with no evidence the
-answer is `cannot_tell`.
+mistake, because it removes checks. So the tool never answers
+`does_not_apply` and never proposes `status: not_applicable`, in the table,
+the JSON or the written proposal. Where it can establish something about the
+repository as a whole that makes a category unlikely, it says so as advice,
+with the files that establish it.
 
-"Does not apply" is an allow-list verdict. A positive reason holds only when
-every file and folder in the project was walked and each one is positively
-one of a short list of inert kinds. Anything else leaves `cannot_tell` and is
-named under `blocked_by`: a skipped folder (`out`, `target`, `env`, `vendor`,
+The suggestion is an allow-list. A positive reason holds only when every file
+and folder in the project was walked and each one is positively one of a short
+list of inert kinds. Anything else means no suggestion, and is named under
+`blocked_by`: a skipped folder (`out`, `target`, `env`, `vendor`,
 `generated`, a hidden folder), a symbolic link (never followed), a folder that
 cannot be listed, a test or story file, a dot file not on the list
 (`.htaccess`), a PowerShell, batch or other script the scan has no patterns
 for, a CI workflow, a file that is not UTF-8 (or UTF-16/32 with a byte-order
 mark), a file over the size limit or with lines over 600 characters, a file of
-any other type, and anything that is not a regular file (a named pipe is never
-opened). When unsure, a signal counts as present: a template holding any
+any other type, and anything that is not a regular file. A named pipe, socket,
+device or link to one is never opened, anywhere: not by the walk, not by the
+code map, and not at `.clickthrough/coverage.yaml` or `flows.yaml` (there it is
+invalid input, exit 1). When unsure, a signal counts as present: a template holding any
 element is a page, and a string with a SQL statement is never read as a
 regular expression.
 
@@ -65,14 +70,15 @@ Build output (`dist`, `build`, `.next`, `out`, `target`, `coverage`, ...) is
 not read but is named under `blocked_by`: a committed build can hold the whole
 UI, bundled scripts and forms included. `bin/` is read like any other folder.
 
-| Positive reason | Holds when (every file is one of these) | Evidence listed |
+| Positive reason (for the suggestion) | Holds when (every file is one of these) | Evidence listed |
 |---|---|---|
 | `no_ui` | The repository is positively classified as a library or command-line tool: a recognised package manifest; a command-line entry point or background worker; no server web framework or HTTP handler (including `http.server`, Go `net/http`, Node `createServer`, `Deno.serve`, `Bun.serve`, edge `fetch` handlers); no UI file, UI, game or terminal toolkit, site generator, markup written by code or style sheet. Every file is one of: source in a language the scan reads (Python, JavaScript/TypeScript, Go, Ruby, Rust, Java/Kotlin, C#, PHP, shell, ...), read in full; an extensionless `#!` script naming one of those languages; a manifest whose every declared dependency the scan knows (`requirements*.txt`, `pyproject.toml`, `Cargo.toml`, `package.json`, `Gemfile` and `go.mod` are parsed; other manifests block); configuration and data (`.json`, `.toml`, `.yaml` outside CI workflows, `.ini`, `.cfg`, `.xml`, `.csv`, ...); plain text, documentation and licences; test files read in full that show no interface or server. A declared dependency the scan has no entry for could be a UI toolkit, so it blocks. | The manifest and the command-line or worker lines. |
-| `static_only` | Every file is one of: a plain page (`.html`, `.htm`, `.xhtml`), decoded in full, with no `<script>`, no `on...=` event handler, no `<form>` at all, no `formaction`, no `javascript:` URL and no `<iframe>`, `<object>` or `<embed>`; CSS; an SVG with none of those; media, captions, archives and feeds (`.png`, `.jpg`, `.webp`, `.ico`, fonts, `.mp4`, `.mov`, `.m4a`, `.mp3`, `.vtt`, `.srt`, `.zip`, `.tar.gz`, `.rss`, `.atom`, `.webmanifest`, ...); plain text, Markdown and licences, `CNAME`, `sitemap.xml`, `.gitignore`, `.nojekyll`, `Thumbs.db`. Not PDF or office documents: they can carry scripts and forms. Not templates, components, Sass, manifests, YAML or JSON: something builds or serves them. | The plain pages. |
+| `static_only` | Every file is one of: a plain page (`.html`, `.htm`, `.xhtml`), decoded in full, with no `<script>`, no `on...=` event handler, no `<form>` at all, no `formaction`, no `javascript:` URL and no `<iframe>`, `<object>` or `<embed>`; CSS; an SVG with none of those; media, captions, archives and feeds (`.png`, `.jpg`, `.webp`, `.ico`, fonts, `.mp4`, `.mov`, `.m4a`, `.mp3`, `.vtt`, `.srt`, `.zip`, `.tar.gz`, `.rss`, `.atom`, `.webmanifest`, ...); plain text, Markdown and licences (a file named `LICENSE...` or `COPYING...` counts as one only with no extension or a text one: `license.php` is read as PHP), `CNAME`, `sitemap.xml`, `.gitignore`, `.nojekyll`, `Thumbs.db`. Not PDF or office documents: they can carry scripts and forms. Not templates, components, Sass, manifests, YAML or JSON: something builds or serves them. | The plain pages. |
 
-An empty repository has neither, so every category is `cannot_tell`. When a
-reason does not hold, the facts in the JSON output list why under
-`blocked_by`, and the affected categories' reasons repeat it.
+An empty repository has neither, so every category is `cannot_tell` with no
+suggestion. When a reason does not hold, the facts in the JSON output always
+list at least one reason under `blocked_by` (a user interface that was found,
+no plain page at all, ...), and the affected categories' reasons repeat it.
 
 What `no_ui` establishes is narrow: within this repository, the scan found
 an interface that is not a user interface, nothing that could be one, and
@@ -85,6 +91,17 @@ UI, or `http_api`); time and expiry needs a user interface. An SDK's
 `organization_id` parameter or a cache's `ttl` is not a flow, so without one
 of those the answer is `cannot_tell` rather than `applies`.
 
+The `ct-inventory.py` code map reads whole files. It is given only regular
+files in folders this scan reads, and each file gets five seconds (where the
+platform has interval timers; not on Windows). A file that takes longer, or
+that the code map cannot handle (deeply nested source, a `vercel.json` of an
+unexpected shape), is left out and named under `scanned.code_map_left_out`
+and in a note under the table; the rest of the code map still counts. Losing a
+file's code-map signals can only turn an `applies` into a `cannot_tell`, never
+the reverse. A manifest that is valid but not of the expected shape (a
+`package.json` that is a list, a `pyproject.toml` whose `project` is not a
+table) has its dependencies treated as not listed.
+
 ## Signals
 
 Each signal records every file and line that raised it (the first eight per
@@ -92,8 +109,9 @@ signal are shown in each category). Sources: dependency manifests (`package.json
 dependencies, `requirements*.txt`, `pyproject.toml`, `setup.cfg`, `setup.py`,
 `Pipfile`, `Gemfile`, `go.mod`, `Cargo.toml`, `composer.json`, `pom.xml`,
 `build.gradle(.kts)`, `build.sbt`, `*.csproj`, `mix.exs`, `pubspec.yaml`,
-`Package.swift`), import lines, a short list of code patterns, file types, and
-the `ct-inventory.py` code map.
+`Package.swift`), import lines (in Python every name of `import a, b`, imports after `try:` or
+`;`, and `importlib.import_module("x")` / `__import__("x")`), a short list of
+code patterns, file types, and the `ct-inventory.py` code map.
 
 | Signal | Raised by (examples) |
 |---|---|
@@ -141,8 +159,8 @@ templates; each one is read to decide), and development requirements files
 ...), whose dependencies are tools, not the product. Generated source files (a generator's header in the
 first lines: `@generated`, `Code generated ... DO NOT EDIT`, `This file was
 auto-generated`, `auto-generated by ...`) and TypeScript declaration files
-(`.d.ts`) are still read, but only for what could block a "does not apply" (a
-UI, a possible UI or a server); their parameter names raise nothing else. The
+(`.d.ts`) are still read, but only for what could block a suggestion (a UI, a
+possible UI or a server); their parameter names raise nothing else. The
 header check applies to source files only: a page, a manifest (a pip-compile or
 uv `requirements.txt`) or a word in prose ("the auto-generated reports") is
 read in full. Hidden folders are skipped except `.github`;
@@ -152,10 +170,11 @@ read in full. Hidden folders are skipped except `.github`;
 
 A category applies when any of its signals was found (for multi-user, time
 and expiry, and security, only when there is also a surface to exercise them;
-see above). Otherwise it does not apply only when its positive reason holds
-with evidence; else the detector cannot tell.
+see above). Otherwise the detector cannot tell; when the category's positive
+reason holds with evidence, the row adds the suggestion "likely does not
+apply" for a person to confirm.
 
-| Category | Coverage category | Applies if any of | Does not apply if | Covered by | Needs |
+| Category | Coverage category | Applies if any of | Suggests "likely does not apply" if | Covered by | Needs |
 |---|---|---|---|---|---|
 | Browser journeys | (flows) | `web_ui` | `no_ui` | `ct.py init/check/verify`, `docs/quickstart.md` | browser, running stack |
 | Accessibility | `accessibility` | `web_ui`, `native_ui` | `no_ui` | accessibility steps, `docs/quickstart.md` | browser, running stack |
@@ -189,21 +208,21 @@ together.
 
 - `coverage_proposal`: one entry per coverage category, shaped like a
   `coverage.yaml` check (`id`, `category`, `status`, `flows`, `expected`), plus
-  `proposed`, `why` or `reason`, and `evidence`. A `does_not_apply` category is
-  proposed as `status: not_applicable` with the positive reason; `applies` and
-  `cannot_tell` are proposed as `status: untested`.
-- `capabilities`: every category with its decision, reason, evidence, tool,
-  doc and needs (the evidence for a `does_not_apply` is listed here too, also
-  for categories with no coverage entry).
+  `proposed`, `why` and `evidence`. Every entry is `status: untested`, and
+  none has a `reason`: the proposal never rules a category out. An entry with
+  a suggestion also has `suggestion`, `suggestion_reason` and `to_confirm`.
+- `capabilities`: every category with its decision, reason, suggestion,
+  evidence, tool, doc and needs (also for categories with no coverage entry).
 - `disagreements_with_coverage`: the comparison below, or `null` when there is
   no `coverage.yaml` yet.
 
 A person reads it, then copies the entries they accept into
 `.clickthrough/coverage.yaml` (splitting them into specific checks and
-rewriting `expected` for the product), and marks not applicable anything they
-know does not apply, including `cannot_tell` entries the detector could not
-rule out. Then they approve the plan, which pins every not-applicable entry
-and its reason:
+rewriting `expected` for the product). Marking a check not applicable is
+their decision alone, suggested or not: they set `status: not_applicable` and
+write their own `reason` (a suggestion's evidence can help them write it, but
+it is not copied in for them). Then they approve the plan, which records who
+approved it and pins every not-applicable entry and its reason:
 
 ```bash
 python3 .clickthrough/bin/ct-approve.py plan --by "product owner, in chat"
@@ -220,7 +239,7 @@ decision for its category:
 |---|---|---|
 | `not_applicable` | `applies` | **Contradiction**, with the evidence. Exit 3. This is the important one: something was skipped that the code says is there. |
 | `not_applicable` | `cannot_tell` | Note: the skip rests on the person's decision alone. |
-| anything else | `does_not_apply` | Note: it could be marked not applicable. |
+| anything else | `cannot_tell` with a suggestion | Note: the detector suggests it likely does not apply; a person must confirm before marking it not applicable. |
 | category missing | any | Note. |
 
 A contradiction is not automatically right. The signal may be a false match
@@ -233,8 +252,8 @@ mean what it seems; the person approving the plan sees both.
 | Code | Meaning |
 |---|---|
 | 0 | Proposal written (with `--dry-run`: printed, nothing written). |
-| 1 | Invalid input: not a folder, or `coverage.yaml` / `flows.yaml` cannot be read or has the wrong shape (including a check whose `id`, `category` or `status` is not a single name). Nothing written. |
-| 2 | The proposal cannot be written, for example the folder is read-only. A one-line message names the folder and suggests `--dry-run`; nothing is left behind. |
+| 1 | Invalid input: not a folder, or `coverage.yaml` / `flows.yaml` is not a regular file, cannot be read, is nested too deeply or has the wrong shape (including a check whose `id`, `category` or `status` is not a single name). Nothing written. |
+| 2 | The proposal cannot be written, for example the folder is read-only, or `.clickthrough` or `.clickthrough/applicability.yaml` is a symbolic link. A one-line message names the folder and suggests `--dry-run`; nothing is left behind. |
 | 3 | Proposal written (or printed), and `coverage.yaml` marks a category not applicable that the signals say applies. |
 
 ## Limits
@@ -246,17 +265,18 @@ mean what it seems; the person approving the plan sees both.
   categories at `cannot_tell`. A declared dependency it has no entry for blocks `no_ui`,
   but an undeclared import cannot be checked: a command-line repository whose
   code draws a window with a library that is neither declared nor known (a
-  vendored copy, a system package) would still get `no_ui`. That is why
-  `does_not_apply` always lists the evidence it rests on, and why a person
-  accepts it.
-- **"Does not apply" is rare by design.** Most real repositories carry a CI
+  vendored copy, a system package) would still get the `no_ui` suggestion.
+  Server code the patterns miss (a standard-library server in a language
+  without a pattern, a server started from a Makefile or a compose file) can
+  do the same. That is why a suggestion lists the evidence it rests on, and
+  why only a person can turn it into a not-applicable entry.
+- **Suggestions are rare by design.** Most real repositories carry a CI
   workflow, a Dockerfile, a test folder or a dependency the scan does not
-  know, and each of those leaves `cannot_tell`. Only a plain static site or a
-  small, fully read command-line tool gets `does_not_apply`; a person closes
-  the rest.
+  know, and each of those means no suggestion. Only a plain static site or a
+  small, fully read command-line tool gets one; a person closes the rest.
 - **Build output is not read.** `dist/`, `build/` and similar folders give no
   signals, so a project whose only copy of its scripts is there gets
-  `cannot_tell` rather than `applies`. They also mean no `does_not_apply`.
+  `cannot_tell` rather than `applies`. They also mean no suggestion.
 - **It cannot understand intent.** It does not know what the product is for,
   which roles matter or which failures would hurt. A signal says code is
   present, not that it is reachable or important; a missing signal says
@@ -267,13 +287,13 @@ mean what it seems; the person approving the plan sees both.
   signals. Sample apps, examples and fixtures inside the repository look like
   the product: a repository that ships demo apps gets their categories. Read
   the evidence lines. False matches only ever add checks or `applies`; they
-  never produce `does_not_apply`.
+  never remove one.
 - **One repository at a time.** A UI or worker that lives in another
-  repository is invisible: a command-line repository gets `no_ui` even when a
-  web app elsewhere wraps it. The person reviewing the proposal knows this;
+  repository is invisible: a command-line repository gets the `no_ui`
+  suggestion even when a web app elsewhere wraps it. The person reviewing the proposal knows this;
   the detector does not.
 - **Libraries are mostly `cannot_tell`.** A library with no command-line
-  entry point or worker does not get `no_ui`: nothing positive shows it has
-  no interface, so the UI categories stay open for a person to close.
+  entry point or worker gets no `no_ui` suggestion: nothing positive shows it
+  has no interface, so the UI categories stay open for a person to close.
 - **Coverage categories are fixed.** Only the eight categories `ct-check.py`
   accepts become `coverage.yaml` entries; the rest are planning guidance.

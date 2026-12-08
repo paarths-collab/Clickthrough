@@ -6,21 +6,20 @@ Usage:
 
 Reads the repository (and the ct-inventory.py code map), records which signals
 it found with file and line, and maps them to check categories with the rule
-table in RULES. Each category is "applies", "does not apply" or "cannot tell".
-"Does not apply" needs a positive reason with evidence, and the proposal lists
-that evidence; without it the answer is "cannot tell". For the UI categories the
-reason is a command-line entry point or background worker in a repository with a
-recognised package manifest, no server or HTTP handler (framework or standard
-library), no UI files, templates, UI, game or terminal toolkit, no markup written
-by code, and every scanned file of a recognised non-UI type. For the other
-categories it is a site of static pages only: no script files, no page scripts
-and no form posting to another site. A signal that is merely absent gives
-"cannot tell", which counts as applies until a person decides.
+table in RULES. Each category is "applies" (with the evidence) or "cannot tell".
+Pattern reading cannot prove that something is absent, so this tool never decides
+that a category does not apply. Where it finds a positive reason to think so (a
+library or command-line tool with nothing else in it, or a site of plain static
+pages only), the row stays "cannot tell" and carries the suggestion "likely does
+not apply" with that evidence, for a person to confirm or reject. "Cannot tell"
+counts as applies until a person decides.
 
 Writes one file, .clickthrough/applicability.yaml: a proposal for a person to
-review (--dry-run prints the result and writes nothing). It never edits coverage.yaml or flows.yaml and never approves anything.
-After review, a person copies the entries they accept into coverage.yaml and
-runs ct-approve.py plan. See docs/applicability.md.
+review (--dry-run prints the result and writes nothing). It refuses to write
+through a symbolic link. It never edits coverage.yaml or flows.yaml and never
+approves anything. Marking a category not applicable is a person's decision:
+they set the check's status and their own reason in coverage.yaml and approve
+the plan with ct-approve.py plan --by. See docs/applicability.md.
 
 Deterministic, no network, no model calls. Pattern-based: it cannot tell what
 the product is for, and it misses what it has no pattern for.
@@ -31,10 +30,12 @@ changed. 3: the existing coverage.yaml marks a category not applicable that the
 signals say applies.
 """
 import argparse
+import errno
 import importlib.util
 import json
 import os
 import re
+import signal as os_signal
 import stat
 import sys
 import tomllib
@@ -75,7 +76,7 @@ DOC_GENERATOR = re.compile(r"(generated\s+(?:by|with|using)|<meta[^<>]+name=[\"'
 GENERATED_CODE = re.compile(r"(@generated\b|\bcode generated\b.*\bdo not edit\b|"
                             r"\b(file|code|module|class)\s+(is|was|has\s+been)\s+(automatically\s+|auto-?)?generated\b|"
                             r"\bauto-?generated\s+(by|from|with|using)\b)", re.I)
-# Signals that can block a "does not apply": kept even in generated code.
+# Signals that can block a "likely does not apply" suggestion: kept even in generated code.
 BLOCKING_SIGNALS = {"web_ui", "native_ui", "ui_hint", "http_api"}
 # Plain static pages: the only UI files that are inspected for scripts and forms and can be "static".
 STATIC_PAGE_EXT = {".html", ".htm", ".xhtml"}
@@ -84,9 +85,9 @@ OTHER_CODE_EXT = {".pl", ".pm", ".cgi", ".lua", ".r", ".jl", ".hs", ".ml", ".mli
                   ".asm", ".s", ".f90", ".vim", ".el", ".ipynb", ".tcl", ".cr", ".clj", ".cljs", ".groovy", ".fs",
                   ".fsx", ".vb", ".m", ".mm", ".ps1", ".psm1", ".psd1", ".bat", ".cmd", ".vbs", ".awk"}
 
-# "Does not apply" is an allow-list verdict: it holds only when every file and folder was walked and each one is
-# one of these inert kinds. Anything else (a skipped or linked folder, an unknown or script-like type, a dot file,
-# a CI workflow, a file that is not UTF-8 or not a regular file) leaves "cannot tell" and is named in blocked_by.
+# The "likely does not apply" suggestion is an allow-list: it is made only when every file and folder was walked and
+# each one is one of these inert kinds. Anything else (a skipped or linked folder, an unknown or script-like type, a
+# dot file, a CI workflow, a file that is not UTF-8 or not a regular file) means no suggestion, named in blocked_by.
 # Inert for both: plain text, documentation and licences.
 INERT_TEXT_EXT = {".txt", ".md", ".markdown", ".rst", ".adoc"}
 INERT_NAMES = {"LICENSE", "LICENCE", "COPYING", "NOTICE", "AUTHORS", "README", "CHANGELOG", "CONTRIBUTING",
@@ -133,7 +134,12 @@ PAGE_NOT_PLAIN = [("a script", re.compile(r"<script\b", re.I)),
                   ("an embedded frame or object", re.compile(r"<(iframe|object|embed)\b", re.I))]
 # Form tags with their attributes (quoted values may hold ">"), and action / formaction values.
 FORM_TAG = re.compile(r"<(form|button|input)\b((?:\"[^\"<]*\"|'[^'<]*'|[^<>\"'])*)>", re.I)
-ACTION_ATTR = re.compile(r"(?<![\w-])(form)?action\s*=\s*(?:\"\s*([^\"]*)\"|'\s*([^']*)'|([^\s>\"']+))", re.I)
+# No "\s*" inside the quotes: with an unclosed quote it would backtrack over every space (quadratic). The value is
+# stripped afterwards.
+ACTION_ATTR = re.compile(r"(?<![\w-])(form)?action\s*=\s*(?:\"([^\"]*)\"|'([^']*)'|([^\s>\"']+))", re.I)
+# Generator banners are looked for only at the start of a line: a repeated phrase in one long line would make the
+# search quadratic.
+BANNER_CHARS = 1000
 # Extensionless scripts: read as the language their #! line names.
 SHEBANG_LANG = [(re.compile(r"python"), ".py"), (re.compile(r"\b(node|deno|bun)\b"), ".js"),
                 (re.compile(r"\bruby\b"), ".rb"), (re.compile(r"\b(ba|z|da|k|fi)?sh\b"), ".sh"),
@@ -357,8 +363,9 @@ SURFACES = ["web_ui", "native_ui", "ui_hint", "http_api"]
 STATIC_ONLY = "static_only"
 
 # The rule table. A category applies when any `applies_if` signal was found.
-# Otherwise it does not apply only when one of its `not_if` facts holds (a
-# positive reason); else the detector cannot tell. Keep it small and explicit.
+# Otherwise the detector cannot tell; when one of its `not_if` facts holds (a
+# positive reason) it adds the suggestion "likely does not apply" for a person to
+# confirm. It never rules a category out itself. Keep it small and explicit.
 RULES = [
     {"id": "browser_journeys", "label": "Browser journeys", "coverage": None,
      "applies_if": ["web_ui"], "not_if": [NO_UI],
@@ -446,8 +453,10 @@ EXPECTED = {  # the same starting text as templates/coverage.yaml
     "performance": "Record agreed latency/queue limits and representative data volumes before testing",
     "external_services": "Separate double contract checks from provider sandbox verification",
 }
-CANNOT_TELL_NOTE = ("cannot tell = no signal was found, but the detector may have missed it. It counts as applies "
-                    "until a person decides; marking it not applicable is that person's call.")
+CANNOT_TELL_NOTE = ("This tool answers only applies or cannot tell. cannot tell = no signal was found, but the detector "
+                    "may have missed it; it counts as applies until a person decides. A 'likely does not apply' "
+                    "suggestion is advice with its evidence, not a decision: marking a category not applicable is "
+                    "that person's call, recorded in coverage.yaml and approved with ct-approve.py plan --by.")
 
 
 def skipped(rel):
@@ -472,7 +481,9 @@ def dep_signals(name):
     return hits
 
 
-PY_IMPORT = re.compile(r"^\s*(?:from|import)\s+([A-Za-z_][\w]*)")
+# A Python import statement (also after "try:" and the like, or after ";"), and imports by name at run time.
+PY_IMPORT = re.compile(r"^\s*(?:(?:try|else|finally)\s*:\s*)?(from|import)\s+(.*)")
+PY_DYNAMIC_IMPORT = re.compile(r"\b(?:import_module|__import__)\(\s*['\"]([A-Za-z_][\w.]*)['\"]")
 JS_IMPORT = re.compile(r"(?:require\(\s*|\bfrom\s+|^\s*import\s+)['\"](@[\w.-]+/[\w.-]+|[\w.-]+)")
 RB_IMPORT = re.compile(r"^\s*(?:require|gem)\s+['\"]([\w./-]+)['\"]")
 MANIFEST_LINE = [re.compile(r"^\s*\"(@?[\w./-]+)\"\s*:\s*\""),                    # package.json / composer.json
@@ -487,7 +498,7 @@ def json_dependencies(path):
     try:
         with open(path, encoding="utf-8") as handle:
             data = json.load(handle)
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return set()
     if not isinstance(data, dict):
         return set()
@@ -537,10 +548,26 @@ def manifest_names(name, line, declared=()):
     return names + ([m.group(1)] if m else [])
 
 
+def python_imports(line):
+    """Every top-level module a Python line imports: each name of "import a, b as c", "from a import x", an import
+    after "try:" or ";", and importlib.import_module("a") / __import__("a")."""
+    names = [m.group(1).split(".")[0] for m in PY_DYNAMIC_IMPORT.finditer(line)]
+    for part in line.split(";"):
+        m = PY_IMPORT.match(part)
+        if not m:
+            continue
+        rest = m.group(2).split("#")[0]
+        items = [rest] if m.group(1) == "from" else rest.strip().strip("()\\").split(",")
+        for item in items:
+            name = re.match(r"\s*([A-Za-z_]\w*)", item)   # "from . import x" names no package
+            if name:
+                names.append(name.group(1))
+    return names
+
+
 def import_names(ext, line):
     if ext in (".py", ".pyx"):
-        m = PY_IMPORT.match(line)
-        return [m.group(1)] if m else []
+        return python_imports(line)
     if ext in (".js", ".mjs", ".cjs", ".ts", ".mts", ".cts", ".jsx", ".tsx", ".vue", ".svelte", ".astro"):
         return [m.group(1) for m in JS_IMPORT.finditer(line)]
     if ext in (".rb", ".rake"):
@@ -627,7 +654,10 @@ def forms_elsewhere(text):
 
 def inert_kind(rel, name, ext):
     """The inert kinds that need no reading: (for static_only, for no_ui), or None when the file is something else."""
-    if name in INERT_NAMES or name.upper().startswith(("LICENSE", "LICENCE", "COPYING")) or ext in INERT_TEXT_EXT:
+    # A licence text by name (LICENSE-MIT, COPYING.LESSER): only with no extension or a text one. license.php or
+    # copying.js is read as what its extension says.
+    licence = name.upper().startswith(("LICENSE", "LICENCE", "COPYING")) and ("." not in name or ext in INERT_TEXT_EXT)
+    if name in INERT_NAMES or licence or ext in INERT_TEXT_EXT:
         return True, True
     if ext in INERT_MEDIA_EXT:
         return True, False   # for no_ui an image or font may belong to an interface
@@ -652,18 +682,20 @@ def gather(root):
               # Files and folders that are not on the inert list for each fact, by group, in the order found.
               "not_inert": {STATIC_ONLY: {}, NO_UI: {}}}
 
+    marked = set()   # (fact, group, path): a set, so that each check is constant time on a large tree
+
     def block(rel, group, facts=(STATIC_ONLY, NO_UI)):
         for fact in facts:
-            paths = counts["not_inert"][fact].setdefault(group, [])
-            if rel not in paths:
-                paths.append(rel)
+            if (fact, group, rel) not in marked:
+                marked.add((fact, group, rel))
+                counts["not_inert"][fact].setdefault(group, []).append(rel)
 
     def walk_error(exc):
         rel = os.path.relpath(exc.filename or root, root).replace(os.sep, "/")
         block(rel + "/", "folder")
 
     ignored = set()   # non-page templates and generated docs: the code map's findings in them do not count
-    generated = set()   # generated source: only signals that could block a "does not apply" count
+    generated = set()   # generated source: only signals that could block a suggestion count
     redis, queue = [], False   # Redis entries, and whether a job queue (which uses Redis as its broker) was found
     for dirpath, dirnames, filenames in os.walk(root, onerror=walk_error):
         rel_dir = os.path.relpath(dirpath, root)
@@ -724,7 +756,7 @@ def gather(root):
                 ignored.add(rel)
                 block(rel, "template")   # a configuration or code template (read: no markup), not inert either
                 continue
-            if ext in (".html", ".htm") and any(DOC_GENERATOR.search(line) for line in (read_lines(path) or [])[:40]):
+            if ext in (".html", ".htm") and any(DOC_GENERATOR.search(line[:BANNER_CHARS]) for line in (read_lines(path) or [])[:40]):
                 ignored.add(rel)
                 block(rel, "generated_docs")
                 continue   # generated API documentation: not the product's interface, but not inert
@@ -772,7 +804,7 @@ def gather(root):
                 block(rel, "encoding" if lines is not None else "unread")
             if lines is None:
                 continue
-            if ext in SCRIPT_EXT and (name.endswith(".d.ts") or any(GENERATED_CODE.search(line) for line in lines[:5])):
+            if ext in SCRIPT_EXT and (name.endswith(".d.ts") or any(GENERATED_CODE.search(line[:BANNER_CHARS]) for line in lines[:5])):
                 generated.add(rel)   # type declarations and generated code: parameter names, not behaviour
             if manifest and DEV_REQUIREMENTS.match(name):
                 continue   # development tools, not the product
@@ -842,11 +874,9 @@ def gather(root):
 
     if queue and signals["persistence"] and all((e["path"], e["line"]) in redis for e in signals["persistence"]):
         signals["persistence"] = []   # Redis here is the job queue's broker, not evidence of stored product data
-    if counts["special"]:
-        # ct-inventory.py opens every file it lists; a named pipe would block it. The facts are already blocked.
-        return signals, counts
-    diagnostics, texts, config_vars = [], {}, []
-    for item in sorted(inventory.scan(root, diagnostics), key=lambda i: i["where"]):
+    texts, config_vars = {}, []
+    items, counts["code_map_left_out"] = code_map(root)
+    for item in sorted(items, key=lambda i: i["where"]):
         path, _, line = item["where"].rpartition(":")
         if item.get("test") or skipped(path) or path in ignored:
             continue
@@ -867,6 +897,103 @@ def gather(root):
     return signals, counts
 
 
+# The code map (ct-inventory.py) analyses whole files. Each file gets this many seconds; one that takes longer, or that
+# the code map cannot handle, is left out and named, and the rest still count.
+CODE_MAP_SECONDS = 5.0
+CODE_MAP_MAX_LEFT_OUT = 25
+
+
+class CodeMapTimeout(Exception):
+    pass
+
+
+def regular_target(path):
+    """True when the path, followed through any link, is a regular file."""
+    try:
+        return stat.S_ISREG(os.stat(path).st_mode)
+    except OSError:
+        return False
+
+
+def code_map(root):
+    """(items, left out) from ct-inventory's scan. It sees only regular files (never a link, pipe, socket or device)
+    in folders this scan reads, and each file is bounded in time where the platform allows it (not on Windows). A
+    file that times out or fails is left out and the scan runs again without it."""
+    left_out = []
+    excluded = set()
+    current = [None]
+    timer = hasattr(os_signal, "setitimer")
+    real_walk = os.walk
+
+    def alarm(*_):
+        raise CodeMapTimeout()
+
+    def arm(what):
+        current[0] = what
+        if timer:
+            os_signal.setitimer(os_signal.ITIMER_REAL, CODE_MAP_SECONDS)
+
+    def walk(top, *args, **kwargs):
+        for dirpath, dirnames, filenames in real_walk(top):
+            rel_dir = os.path.relpath(dirpath, root)
+            dirnames[:] = [d for d in dirnames if not os.path.islink(os.path.join(dirpath, d))
+                           and d not in SILENT_DIRS
+                           and not skipped(os.path.normpath(os.path.join(rel_dir, d, "x")).replace(os.sep, "/"))]
+            names = [n for n in filenames if regular(os.path.join(dirpath, n))
+                     and os.path.relpath(os.path.join(dirpath, n), root).replace(os.sep, "/") not in excluded]
+            if not names:
+                yield dirpath, dirnames, []
+            for name in names:   # one file at a time, so that each one has its own time bound
+                arm(os.path.relpath(os.path.join(dirpath, name), root).replace(os.sep, "/"))
+                yield dirpath, dirnames, [name]
+        arm("(joining the client-side routes)")
+
+    def safe_open(path, *args, **kwargs):
+        if not regular_target(path):
+            raise OSError(errno.EINVAL, "not a regular file", path)
+        return open(path, *args, **kwargs)
+
+    previous = None
+    if timer:
+        try:
+            previous = os_signal.signal(os_signal.SIGALRM, alarm)
+        except ValueError:   # not the main thread: no time bound
+            timer = False
+    os.walk, inventory.open = walk, safe_open
+    try:
+        while True:
+            try:
+                return inventory.scan(root, []), left_out
+            except Exception as exc:   # a time-out, or RecursionError, MemoryError or a shape error in one file
+                if timer:
+                    os_signal.setitimer(os_signal.ITIMER_REAL, 0)
+                what = current[0] or "(the code map)"
+                reason = ("took over %g seconds" % CODE_MAP_SECONDS if isinstance(exc, CodeMapTimeout)
+                          else "the code map failed on it (%s)" % type(exc).__name__)
+                left_out.append({"path": what, "reason": reason})
+                if what.startswith("(joining") and inventory.add_client_routes is not _no_client_routes:
+                    inventory.add_client_routes = _no_client_routes   # again, without joining the routes
+                    continue
+                if what in excluded or what.startswith("(") or len(left_out) >= CODE_MAP_MAX_LEFT_OUT:
+                    left_out.append({"path": "(the code map)", "reason": "not used at all: it could not finish"})
+                    return [], left_out
+                excluded.add(what)
+    finally:
+        if timer:
+            os_signal.setitimer(os_signal.ITIMER_REAL, 0)
+            os_signal.signal(os_signal.SIGALRM, previous)
+        os.walk = real_walk
+        del inventory.open
+        inventory.add_client_routes = _client_routes
+
+
+_client_routes = inventory.add_client_routes
+
+
+def _no_client_routes(*args, **kwargs):
+    return None
+
+
 REQUIREMENT_NAME = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)")
 
 
@@ -878,23 +1005,34 @@ def declared_dependencies(name, path, lines):
     if name in ("pyproject.toml", "Cargo.toml"):
         try:
             data = tomllib.loads("".join(lines))
-        except (tomllib.TOMLDecodeError, UnicodeError):
+        except (tomllib.TOMLDecodeError, UnicodeError, RecursionError):
             return None
+
+        def table(value, *keys):   # a nested table, or None when any level has another shape
+            for key in keys:
+                value = value.get(key, {}) if isinstance(value, dict) else None
+            return value if isinstance(value, dict) else None
+
         if name == "Cargo.toml":
-            return list(data.get("dependencies", {}))
-        project = data.get("project", {})
-        reqs = list(project.get("dependencies", []))
-        for extra in project.get("optional-dependencies", {}).values():
-            reqs += extra
-        poetry = data.get("tool", {}).get("poetry", {}).get("dependencies", {})
+            deps = table(data, "dependencies")
+            return None if deps is None else list(deps)
+        project, poetry = table(data, "project"), table(data, "tool", "poetry", "dependencies")
+        extras = table(project or {}, "optional-dependencies")
+        reqs = (project or {}).get("dependencies", [])
+        if project is None or poetry is None or extras is None or not isinstance(reqs, list) or \
+                any(not isinstance(v, list) for v in extras.values()):
+            return None   # not the shape this scan reads: its dependencies are not listed
+        reqs = reqs + [r for extra in extras.values() for r in extra]
         return [m.group(1) for r in reqs if isinstance(r, str) for m in [REQUIREMENT_NAME.match(r)] if m] + \
             list(poetry)
     if name == "package.json":
         try:
             with open(path, encoding="utf-8") as handle:
                 data = json.load(handle)
-        except (OSError, ValueError):
+        except (OSError, ValueError, RecursionError):
             return None
+        if not isinstance(data, dict):
+            return None   # valid JSON, but not a package manifest: its dependencies are not listed
         return [d for key in ("dependencies", "peerDependencies", "optionalDependencies")
                 for d in (data.get(key) or {}) if isinstance(data.get(key), dict)]
     if name == "Gemfile":
@@ -968,13 +1106,19 @@ def shebang_ext(path):
 
 
 def read_yaml(path, label):
-    if not os.path.exists(path):
+    if not os.path.lexists(path):
         return None
+    if not regular_target(path):   # a named pipe or a device would block or never end
+        raise ValueError("%s is not a regular file" % label)
     try:
+        if os.path.getsize(path) > MAX_BYTES:
+            raise ValueError("%s is over %d bytes" % (label, MAX_BYTES))
         with open(path, encoding="utf-8") as handle:
             data = yaml.safe_load(handle)
-    except (OSError, yaml.YAMLError) as exc:
+    except (OSError, UnicodeError, yaml.YAMLError) as exc:
         raise ValueError("%s cannot be read: %s" % (label, exc))
+    except (RecursionError, MemoryError):
+        raise ValueError("%s is nested too deeply to read" % label)
     if data is None:
         return {}
     if not isinstance(data, dict):
@@ -1048,7 +1192,7 @@ NOT_INERT = {
 
 
 def not_inert(groups, keys, fact):
-    """A "does not apply" may only rest on files that were read and found inert: name the ones that were not."""
+    """A suggestion may only rest on files that were read and found inert: name the ones that were not."""
     out = []
     for key in keys:
         if groups.get(key):
@@ -1058,16 +1202,22 @@ def not_inert(groups, keys, fact):
 
 
 def facts_from(counts, signals):
-    """Positive reasons a category does not apply. Each holds only with evidence, which the proposal lists, and only
-    when every file and folder was walked and found inert."""
+    """Positive reasons to suggest a category likely does not apply. Each holds only with evidence, which the
+    proposal lists, and only when every file and folder was walked and found inert."""
     ui = counts["web_ui"] or counts["native_ui"] or signals["web_ui"] or signals["native_ui"]
-    blockers = [] if ui else ui_blockers(counts, signals)
+    if ui:
+        e = (signals["web_ui"] or signals["native_ui"] or [{"path": (counts["ui_files"] or ["?"])[0], "line": 1}])[0]
+        blockers = ["a user interface was found (%s:%s)" % (e["path"], e["line"])]
+    else:
+        blockers = ui_blockers(counts, signals)
     no_ui = bool(counts["files"]) and not ui and not blockers
     interface = [dict(e, signal=s) for s in ("cli", "jobs") for e in signals[s][:3]]
     no_ui_evidence = [{"path": m, "line": 1, "match": "package manifest", "signal": NO_UI}
                       for m in counts["manifests"][:2]] + interface if no_ui else []
     groups = counts["not_inert"][STATIC_ONLY]
     static_blockers = not_inert(groups, list(groups), STATIC_ONLY)
+    if not counts["pages"]:
+        static_blockers.insert(0, "no plain HTML page was found, so a site of static pages is not established")
     if signals["outbound"]:
         e = signals["outbound"][0]
         static_blockers.append("an outbound call (%s:%s %s)" % (e["path"], e["line"], e["match"]))
@@ -1091,13 +1241,22 @@ def facts_from(counts, signals):
     }
 
 
+SUGGESTION = "likely does not apply"
+TO_CONFIRM = ("A suggestion, not a decision: reading patterns cannot prove that something is absent. Only a person "
+              "may rule this category out: they set the check's status to not_applicable with their own reason in "
+              ".clickthrough/coverage.yaml, then approve the plan with ct-approve.py plan --by \"<who>\".")
+
+
 def decide(signals, facts):
+    """applies (signals found, with evidence) or cannot_tell. Never "does not apply": where a positive reason to think
+    so holds, the row stays cannot_tell and carries a suggestion, its reason and evidence, for a person to confirm."""
     rows = []
     for rule in RULES:
         found = [s for s in rule["applies_if"] if signals[s]]
-        holding = [f for f in rule["not_if"] if facts[f]["holds"]]
+        holding = [f for f in rule["not_if"] if facts[f]["holds"] and facts[f]["evidence"]]
         evidence = [dict(e, signal=s) for s in found for e in signals[s][:MAX_EVIDENCE]]
         surface = [s for s in rule.get("needs_surface", []) if signals[s]]
+        suggestion = suggestion_reason = None
         if found and rule.get("needs_surface") and not surface:
             decision = "cannot_tell"
             because = ("signals found: %s, but no user interface or server was found to exercise them (an SDK's "
@@ -1105,35 +1264,37 @@ def decide(signals, facts):
         elif found:
             decision = "applies"
             because = "signals found: " + ", ".join(found)
-        elif holding and facts[holding[0]]["evidence"]:
-            # Never "does not apply" without the evidence for it in the proposal.
-            decision = "does_not_apply"
-            because = facts[holding[0]]["reason"]
-            evidence = facts[holding[0]]["evidence"]
         else:
             decision = "cannot_tell"
             because = "no signal found for: %s; that is not proof of absence" % ", ".join(rule["applies_if"])
-            blocked = [b for f in rule["not_if"] for b in facts[f].get("blocked_by", [])]
-            if blocked:
-                because += "; no reason it does not apply could be established: " + "; ".join(blocked)
+            if holding:
+                suggestion, suggestion_reason = SUGGESTION, facts[holding[0]]["reason"]
+                evidence = facts[holding[0]]["evidence"]
+            else:
+                blocked = [b for f in rule["not_if"] for b in facts[f].get("blocked_by", [])]
+                if blocked:
+                    because += "; no reason to suggest it does not apply: " + "; ".join(blocked)
         rows.append({"id": rule["id"], "label": rule["label"], "decision": decision, "because": because,
+                     "suggestion": suggestion, "suggestion_reason": suggestion_reason,
+                     "to_confirm": TO_CONFIRM if suggestion else None,
                      "coverage_category": rule["coverage"], "signals": found, "evidence": evidence,
                      "tool": rule["tool"], "doc": rule["doc"], "needs": rule["needs"]})
     return rows
 
 
 def coverage_proposal(rows):
+    """Every entry is untested: the proposal never rules a category out. A suggestion is carried as advice, with
+    its evidence and what a person must do to confirm it."""
     out = []
     for row in rows:
         if not row["coverage_category"]:
             continue
         entry = {"id": COVERAGE_IDS[row["coverage_category"]], "category": row["coverage_category"],
-                 "status": "not_applicable" if row["decision"] == "does_not_apply" else "untested",
-                 "flows": [], "expected": EXPECTED[row["coverage_category"]], "proposed": row["decision"]}
-        if row["decision"] == "does_not_apply":
-            entry["reason"] = "ct-applicable: " + row["because"]
-        else:
-            entry["why"] = row["because"]
+                 "status": "untested", "flows": [], "expected": EXPECTED[row["coverage_category"]],
+                 "proposed": row["decision"], "why": row["because"]}
+        if row["suggestion"]:
+            entry.update(suggestion=row["suggestion"], suggestion_reason=row["suggestion_reason"],
+                         to_confirm=row["to_confirm"])
         entry["evidence"] = ["%s:%s %s" % (e["path"], e["line"], e["match"]) for e in row["evidence"][:MAX_EVIDENCE]]
         out.append(entry)
     return out
@@ -1165,30 +1326,67 @@ def compare(root, rows):
                                    "signals": row["signals"],
                                    "evidence": ["%s:%s %s" % (e["path"], e["line"], e["match"])
                                                 for e in row["evidence"][:MAX_EVIDENCE]]})
-        elif status == "not_applicable" and row["decision"] == "cannot_tell":
-            notes.append("%s (%s) is marked not applicable; the detector found no signal either way, so this rests "
-                         "on the person's decision" % (cid, check.get("category")))
-        elif status != "not_applicable" and row["decision"] == "does_not_apply":
-            notes.append("%s (%s) is %s, but the detector found a reason it does not apply: %s"
-                         % (cid, check.get("category"), status, row["because"]))
+        elif status == "not_applicable":
+            notes.append("%s (%s) is marked not applicable; the detector found no signal either way%s, so this "
+                         "rests on the person's decision" % (cid, check.get("category"),
+                                                             " (it suggests: %s)" % row["suggestion"]
+                                                             if row["suggestion"] else ""))
+        elif row["suggestion"]:
+            notes.append("%s (%s) is %s; the detector suggests it %s (%s). A person must confirm that before it "
+                         "is marked not applicable" % (cid, check.get("category"), status, row["suggestion"],
+                                                       row["suggestion_reason"]))
     present = {c.get("category") for c in checks}
     for category in sorted(set(by_category) - present):
-        notes.append("coverage.yaml has no check for category %s (detector: %s)"
-                     % (category, by_category[category]["decision"]))
+        row = by_category[category]
+        notes.append("coverage.yaml has no check for category %s (detector: %s%s)"
+                     % (category, row["decision"], ", suggests: " + row["suggestion"] if row["suggestion"] else ""))
     return {"contradictions": contradictions, "notes": notes}
 
 
 def table(rows):
-    marks = {"applies": "applies", "does_not_apply": "does not apply", "cannot_tell": "cannot tell -> applies"}
+    marks = {"applies": "applies", "cannot_tell": "cannot tell -> applies"}
     out = ["| Category | Decision | Why | Covered by | Needs |", "|---|---|---|---|---|"]
     for r in rows:
-        why = r["because"]
+        mark, why = marks[r["decision"]], r["because"]
+        if r["suggestion"]:
+            mark += " (suggests: %s; a person must confirm)" % r["suggestion"]
+            why += "; suggested because: " + r["suggestion_reason"]
         if r["evidence"]:
             e = r["evidence"][0]
             why += " (e.g. %s:%s)" % (e["path"], e["line"])
-        out.append("| %s | %s | %s | %s (%s) | %s |" % (r["label"], marks[r["decision"]], why.replace("|", "/"),
+        out.append("| %s | %s | %s | %s (%s) | %s |" % (r["label"], mark, why.replace("|", "/"),
                                                      r["tool"], r["doc"], ", ".join(r["needs"])))
     return "\n".join(out)
+
+
+def write_proposal(root, proposal):
+    """Write .clickthrough/applicability.yaml inside the project, never through a symbolic link: a link committed in
+    a repository could point anywhere. Written to a temporary file, then moved into place."""
+    out_dir = os.path.join(root, ".clickthrough")
+    target = os.path.join(out_dir, "applicability.yaml")
+    if os.path.islink(out_dir) or (os.path.lexists(out_dir) and not os.path.isdir(out_dir)):
+        raise OSError(errno.EEXIST, ".clickthrough is a symbolic link or not a folder; refusing to write through it")
+    if os.path.lexists(target) and not regular(target):
+        raise OSError(errno.EEXIST, ".clickthrough/applicability.yaml is a symbolic link or not a regular file; "
+                                    "refusing to write through it")
+    created = not os.path.isdir(out_dir)
+    temp = os.path.join(out_dir, ".applicability.yaml.%d.tmp" % os.getpid())
+    try:
+        os.makedirs(out_dir, exist_ok=True)
+        if os.path.realpath(out_dir) != os.path.join(os.path.realpath(root), ".clickthrough"):
+            raise OSError(errno.EXDEV, ".clickthrough does not resolve inside the project; refusing to write")
+        fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write("# Proposal from ct-applicable.py. Review it; it approves nothing and rules nothing out. "
+                         "See docs/applicability.md.\n")
+            yaml.safe_dump(proposal, handle, sort_keys=False, width=120, allow_unicode=True)
+        os.replace(temp, target)
+    except OSError:
+        if os.path.lexists(temp):
+            os.remove(temp)
+        if created and os.path.isdir(out_dir) and not os.listdir(out_dir):
+            os.rmdir(out_dir)
+        raise
 
 
 def main(argv=None):
@@ -1220,26 +1418,21 @@ def main(argv=None):
         "status": "proposal: not reviewed, not approved",
         "note": CANNOT_TELL_NOTE,
         "how_to_accept": "A person reviews each entry, copies the ones they accept into .clickthrough/coverage.yaml "
-                         "(keeping or rewriting expected outcomes), then runs ct-approve.py plan --by \"<who>\".",
+                         "(keeping or rewriting expected outcomes), then runs ct-approve.py plan --by \"<who>\". "
+                         "Every entry is proposed as untested. A 'likely does not apply' suggestion rules nothing "
+                         "out: only that person may mark a check not_applicable, with their own reason.",
         "coverage_proposal": coverage_proposal(rows),
-        "capabilities": [dict({k: r[k] for k in ("id", "decision", "because", "tool", "doc", "needs")},
+        "capabilities": [dict({k: r[k] for k in ("id", "decision", "because", "suggestion", "suggestion_reason",
+                                                 "tool", "doc", "needs")},
                               evidence=["%s:%s %s" % (e["path"], e["line"], e["match"])
                                         for e in r["evidence"][:MAX_EVIDENCE]])
                          for r in rows],
         "disagreements_with_coverage": comparison,
     }
     if not args.dry_run:
-        out_dir = os.path.join(root, ".clickthrough")
-        created = not os.path.isdir(out_dir)
         try:
-            os.makedirs(out_dir, exist_ok=True)
-            with open(os.path.join(out_dir, "applicability.yaml"), "w", encoding="utf-8") as handle:
-                handle.write("# Proposal from ct-applicable.py. Review it; it approves nothing. "
-                             "See docs/applicability.md.\n")
-                yaml.safe_dump(proposal, handle, sort_keys=False, width=120, allow_unicode=True)
+            write_proposal(root, proposal)
         except OSError as exc:
-            if created and os.path.isdir(out_dir) and not os.listdir(out_dir):
-                os.rmdir(out_dir)
             print("cannot write .clickthrough/applicability.yaml in %s (%s). Nothing was written; run again with "
                   "--dry-run to print the result without writing." % (root, exc.strerror or exc), file=sys.stderr)
             return 2
@@ -1254,6 +1447,8 @@ def main(argv=None):
     else:
         print(table(rows))
         print("\n" + CANNOT_TELL_NOTE)
+        for item in counts["code_map_left_out"]:
+            print("note: the code map left out %s: %s" % (item["path"], item["reason"]))
         if comparison:
             for c in comparison["contradictions"]:
                 print("\nCONTRADICTION: %s (%s) is marked not applicable (%s), but signals say it applies: %s"
