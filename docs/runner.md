@@ -108,6 +108,10 @@ python3 .clickthrough/bin/ct.py run --flow F001 --run-id RUN_ID \
   --timeout 300 -- python3 clickthrough-tests/F001.py
 ```
 
+The runner sets `CT_FLOW_ID` to the `--flow` value for the command, replacing
+any inherited value, so a test that covers several journeys can check that it
+is recording the one the receipt names.
+
 Arguments after `--` are executed as an argument vector, without a shell. For a
 shell pipeline, explicitly invoke `bash -c`. `--artifact PATH` attaches another
 project-relative file. Without `--update`, the command prints the registry patch

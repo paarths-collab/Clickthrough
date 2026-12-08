@@ -321,7 +321,10 @@ def main():
     attempt = root / '.clickthrough/runs' / args.run_id / 'evidence' / uuid.uuid4().hex
     attempt.mkdir(mode=0o700)
     assertion_path = attempt / 'assertions.json'
-    env = {**os.environ, 'CT_ASSERTIONS_FILE': str(assertion_path), 'CT_EVIDENCE_DIR': str(attempt), 'CT_RECORD': '1'}
+    # CT_FLOW_ID names the flow this receipt is for, so a test that covers several
+    # journeys (ct.py check --flow) can refuse to record one under another's id.
+    env = {**os.environ, 'CT_ASSERTIONS_FILE': str(assertion_path), 'CT_EVIDENCE_DIR': str(attempt), 'CT_RECORD': '1',
+           'CT_FLOW_ID': args.flow}
     # Before the test: each probe's expected state must be absent, or it proves nothing.
     before = ct_probe.run_phase(root, probes, 'before') if probes else {}
     output = attempt / 'output.txt'
