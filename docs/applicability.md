@@ -44,17 +44,30 @@ establish it listed as the row's evidence. A proposal never contains a
 `not_applicable` entry with an empty evidence list; with no evidence the
 answer is `cannot_tell`.
 
-A "does not apply" also rests only on files that were read. A file the scan
-skipped or could not read in full never counts as evidence of absence: a file
-over the size limit, a file with lines over 600 characters, source in a
-language the scan has no patterns for (Perl, Lua, R, Haskell, Erlang, ...), or
-a file of a type it does not read. Each of these blocks both positive reasons
-and is listed under `blocked_by`.
+"Does not apply" is an allow-list verdict. A positive reason holds only when
+every file and folder in the project was walked and each one is positively
+one of a short list of inert kinds. Anything else leaves `cannot_tell` and is
+named under `blocked_by`: a skipped folder (`out`, `target`, `env`, `vendor`,
+`generated`, a hidden folder), a symbolic link (never followed), a folder that
+cannot be listed, a test or story file, a dot file not on the list
+(`.htaccess`), a PowerShell, batch or other script the scan has no patterns
+for, a CI workflow, a file that is not UTF-8 (or UTF-16/32 with a byte-order
+mark), a file over the size limit or with lines over 600 characters, a file of
+any other type, and anything that is not a regular file (a named pipe is never
+opened). When unsure, a signal counts as present: a template holding any
+element is a page, and a string with a SQL statement is never read as a
+regular expression.
 
-| Positive reason | Holds when | Evidence listed |
+Folders left out without blocking: version control (`.git`), installed
+dependencies (`node_modules`, `.venv`, `venv`, `site-packages`), build output
+(`dist`, `build`, `.next`), caches, editor settings, and this tool's own
+`.clickthrough` and `clickthrough-tests`. `bin/` is read like any other
+folder.
+
+| Positive reason | Holds when (every file is one of these) | Evidence listed |
 |---|---|---|
-| `no_ui` | The repository is positively classified as a library or command-line tool. All of these must hold: a recognised package manifest; a positive sign of another interface, a command-line entry point or a background worker (a library with neither is `cannot_tell`: the absence of a user interface is not established); no server web framework and no HTTP handler, including standard-library and framework-less servers (`http.server`, `BaseHTTPRequestHandler`, Go `net/http`, Node `http.createServer`, `Deno.serve`, `Bun.serve`, an edge worker's `fetch` handler); no UI file of any kind (HTML, JSX/TSX, Vue, Svelte, Astro, server templates, PHP files that emit HTML, native app sources and layouts); no page in the `ct-inventory.py` code map; no web, native, game or terminal UI toolkit and no static site generator; no markup written by code (`<html`, `<body`, `<form` in a string); no style sheets; and every file was read and is of a type the scan recognises as non-UI. Extensionless `#!` scripts are read as the language they name (Python, Node, Ruby, shell, PHP); one naming another interpreter blocks `no_ui`. One image, font, unknown file type, unread file or source in another language is enough to leave the answer at `cannot_tell`. | The manifest and the command-line or worker lines. |
-| `static_only` | Every UI file is a plain page (`.html`, `.htm`, `.xhtml`), read whole; there is no server or script code at all (no `.py`, `.js`, `.ts`, `.mts`, `.go`, `.rb`, `.sql`, extensionless `#!` script, source in another language, ...); no `<script>` in any page (inline or with `src`, on any line however long); no form posting to another site (`action="https://..."` or `"//host/..."`, also when the tag spans several lines); and no file of an unknown type other than images, fonts and media. Templates and components (JSP, Liquid, Jinja, JSX, Vue, ...) are rendered by a server or a build, so they are never static. A page script can sign people in, store data with a hosted backend or call out; a form can send data elsewhere. | The static pages. |
+| `no_ui` | The repository is positively classified as a library or command-line tool: a recognised package manifest; a command-line entry point or background worker; no server web framework or HTTP handler (including `http.server`, Go `net/http`, Node `createServer`, `Deno.serve`, `Bun.serve`, edge `fetch` handlers); no UI file, UI, game or terminal toolkit, site generator, markup written by code or style sheet. Every file is one of: source in a language the scan reads (Python, JavaScript/TypeScript, Go, Ruby, Rust, Java/Kotlin, C#, PHP, shell, ...), read in full; an extensionless `#!` script naming one of those languages; a manifest whose every declared dependency the scan knows (`requirements*.txt`, `pyproject.toml`, `Cargo.toml`, `package.json`, `Gemfile` and `go.mod` are parsed; other manifests block); configuration and data (`.json`, `.toml`, `.yaml` outside CI workflows, `.ini`, `.cfg`, `.xml`, `.csv`, ...); plain text, documentation and licences; test files read in full that show no interface or server. A declared dependency the scan has no entry for could be a UI toolkit, so it blocks. | The manifest and the command-line or worker lines. |
+| `static_only` | Every file is one of: a plain page (`.html`, `.htm`, `.xhtml`), decoded in full, with no `<script>`, no `on...=` event handler, no `<form>` at all, no `formaction`, no `javascript:` URL and no `<iframe>`, `<object>` or `<embed>`; CSS; an SVG with none of those; media, captions, archives and feeds (`.png`, `.jpg`, `.webp`, `.ico`, fonts, `.mp4`, `.mov`, `.m4a`, `.mp3`, `.vtt`, `.srt`, `.zip`, `.tar.gz`, `.rss`, `.atom`, `.webmanifest`, ...); plain text, Markdown and licences, `CNAME`, `sitemap.xml`, `.gitignore`, `.nojekyll`, `Thumbs.db`. Not PDF or office documents: they can carry scripts and forms. Not templates, components, Sass, manifests, YAML or JSON: something builds or serves them. | The plain pages. |
 
 An empty repository has neither, so every category is `cannot_tell`. When a
 reason does not hold, the facts in the JSON output list why under
@@ -84,8 +97,8 @@ the `ct-inventory.py` code map.
 | Signal | Raised by (examples) |
 |---|---|
 | `web_ui` | UI files and server-side templates: HTML, JSX/TSX, Vue, Svelte, Astro; ERB/Haml/Slim, Jinja/Django, Twig, Razor (`.cshtml`), Blade (`.blade.php`), Go templates (`.gohtml`), JSP, Phoenix (`.heex`, `.eex`), Handlebars, EJS, Pug, Mako, FreeMarker (`.ftlh`), ASP.NET pages; generic template files (`.j2`, `.jinja`, `.tpl`, `.tmpl`, `.mustache`, `.liquid`, ...) only when the name says HTML (`page.html.j2`) or the file holds markup, because most are configuration templates; PHP files that emit HTML markup; inventory pages; React, Vue, Svelte, Angular, Next, Streamlit, ... |
-| `native_ui` | `.storyboard`, `.xib`, XAML, QML, Qt `.ui`, FXML; Android `res/layout` and `AndroidManifest.xml`; in Kotlin, Java, Swift or Dart code: Jetpack Compose (`androidx.compose`, `@Composable`), SwiftUI/UIKit/AppKit imports, `package:flutter`; Flutter, Electron, Tauri, React Native, Qt, Tk, Kivy, MAUI, WPF, WinForms. A `.swift` or `.dart` file alone is not a UI (command-line tools and servers are written in both). |
-| `ui_hint` | A possible user interface the categories cannot confirm: markup written by code (`<html`, `<body`, `<form` in a source string), game and terminal toolkits (pygame, pyglet, arcade, Textual, urwid, prompt-toolkit, ...), static site generators (MkDocs, Sphinx, Docusaurus, Hugo, Jekyll, Eleventy, mdBook configuration), and `<script>` in a page. It raises nothing on its own; it blocks `no_ui` and `static_only` and counts as a surface (below). |
+| `native_ui` | `.storyboard`, `.xib`, XAML, QML, Qt `.ui`, FXML; Android `res/layout` and `AndroidManifest.xml`; in Kotlin, Java, Swift or Dart code: Jetpack Compose (`androidx.compose`, `@Composable`), SwiftUI/UIKit/AppKit imports, `package:flutter`; Flutter, Electron, Tauri, React Native, Qt, Tk, Kivy, MAUI, WPF, WinForms, wxPython, CustomTkinter, Dear PyGui, GTK, Fyne, Gio, egui, iced, Slint, Wails. A `.swift` or `.dart` file alone is not a UI (command-line tools and servers are written in both). |
+| `ui_hint` | A possible user interface the categories cannot confirm: markup written by code (`<html`, `<body`, `<form` in a source string), game and terminal toolkits (pygame, pyglet, arcade, Textual, urwid, prompt-toolkit, curses, Bubble Tea, tview, Ratatui, ...; `.mainloop()`, `ShowAndRun()`, `ui.run(`), static site generators (MkDocs, Sphinx, Docusaurus, Hugo, Jekyll, Eleventy, mdBook configuration), and `<script>` in a page. It raises nothing on its own; it blocks `no_ui` and `static_only` and counts as a surface (below). |
 | `responsive` | CSS `@media` width rules, `<meta name="viewport">`, a Tailwind config |
 | `http_api` | inventory routes and webhooks; server web frameworks in any ecosystem: Express, Fastify, NestJS, Hapi; Flask, Django, FastAPI, Pyramid, Tornado; Rails, Sinatra, Hanami; Laravel, Symfony, Slim, CakePHP; Gin, Echo, Fiber, Chi; Spring Boot, Ktor, Micronaut, Quarkus, Javalin; Phoenix; ASP.NET Core; Actix, Axum, Rocket; Vapor, ...; standard-library and framework-less servers: `http.server`, `BaseHTTPRequestHandler`, `HTTPServer(`, Go `http.HandleFunc(`/`http.ListenAndServe(`, Node `http.createServer(`, `Deno.serve`, `Bun.serve`, edge workers (`addEventListener('fetch'`, `export default { fetch(`, Wrangler) |
 | `cli` | inventory commands; `argparse`, Click, Typer, Commander; `[project.scripts]`, `bin` |
@@ -107,23 +120,24 @@ A match is not counted when it is only mentioned, not used:
 - on a source line that is only a comment (`# ...`, `// ...`, `/* ... */`);
 - inside a quoted string that is a regular expression (it has escapes such as
   `\b`, a `(?:`, `(?=`, `(?!`, `(?<` or `(?P` group, or `a|b` alternation; a
-  SQL placeholder such as `VALUES (?, ?)` is not one);
+  SQL placeholder such as `VALUES (?, ?)` or cast such as `(?::jsonb)` is not
+  one, and a string holding a written-out SQL statement always counts);
 - inside a run of three or more quoted names separated by commas (a table of
   names: a tool's own pattern lists, a fixture, documentation).
 
 So the detector run on its own repository does not find payments, messaging or
 uploads in its pattern tables.
 
-Not scanned: test code (same rule as `ct-inventory.py`), minified files, and
-vendored, dependency and generated folders (`node_modules`, `.venv`, `venv`,
-`dist`, `build`, `out`, `target`, `.next`, `vendor`, `site-packages`,
-`generated`, `_generated`, `third_party` and the rest of `ct-inventory.py`'s
-skip list). Also ignored: generated API documentation pages (pdoc, Sphinx,
-Javadoc, TypeDoc, Doxygen, rustdoc, ...), generic templates that hold no
-markup (configuration and code templates; each one is read to decide), and
-development requirements files (`requirements-dev.txt`,
-`requirements-test.txt`, `requirements-docs.txt`, ...), whose dependencies are
-tools, not the product. Generated source files (a generator's header in the
+Not read for signals (and, apart from the silent folders above, named under
+`blocked_by` as not inert): test code (same rule as `ct-inventory.py`; read
+only to check it shows no interface or server), minified files, the rest of
+`ct-inventory.py`'s skip list (`out`, `target`, `env`, `obj`, `vendor`,
+`generated`, `third_party`, hidden folders other than `.github`), generated
+API documentation pages (pdoc, Sphinx, Javadoc, TypeDoc, Doxygen, rustdoc,
+...), generic templates that hold no element (configuration and code
+templates; each one is read to decide), and development requirements files
+(`requirements-dev.txt`, `requirements-test.txt`, `requirements-docs.txt`,
+...), whose dependencies are tools, not the product. Generated source files (a generator's header in the
 first lines: `@generated`, `Code generated ... DO NOT EDIT`, `This file was
 auto-generated`, `auto-generated by ...`) and TypeScript declaration files
 (`.d.ts`) are still read, but only for what could block a "does not apply" (a
@@ -228,11 +242,20 @@ mean what it seems; the person approving the plan sees both.
   few code idioms. It does not run the product, resolve dynamic imports or
   follow configuration. A framework or provider it has no pattern for usually
   gives `cannot_tell`, and any file type it does not recognise keeps the UI
-  categories at `cannot_tell`. It cannot rule out an unknown framework written
-  in a recognised language: a command-line repository whose `.js` files
-  quietly render a UI with a library the detector does not know would get
-  `no_ui`. That is why `does_not_apply` always lists the evidence it rests on,
-  and why a person accepts it.
+  categories at `cannot_tell`. A declared dependency it has no entry for blocks `no_ui`,
+  but an undeclared import cannot be checked: a command-line repository whose
+  code draws a window with a library that is neither declared nor known (a
+  vendored copy, a system package) would still get `no_ui`. That is why
+  `does_not_apply` always lists the evidence it rests on, and why a person
+  accepts it.
+- **"Does not apply" is rare by design.** Most real repositories carry a CI
+  workflow, a Dockerfile, a test folder or a dependency the scan does not
+  know, and each of those leaves `cannot_tell`. Only a plain static site or a
+  small, fully read command-line tool gets `does_not_apply`; a person closes
+  the rest.
+- **Build output is not read.** `dist/` and `build/` are skipped without
+  blocking, on the assumption that they are built from source elsewhere in the
+  repository. A site whose only copy of its scripts is in `dist/` is not seen.
 - **It cannot understand intent.** It does not know what the product is for,
   which roles matter or which failures would hurt. A signal says code is
   present, not that it is reachable or important; a missing signal says
