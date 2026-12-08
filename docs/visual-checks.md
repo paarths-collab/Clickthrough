@@ -84,11 +84,26 @@ cannot point outside the run or baselines folder.
 Commit `.clickthrough/baselines/`. Unlike `.clickthrough/runs/` it is not
 Git-ignored: baselines are expectations, like approved case cards.
 
-### Protect the folder with ct-guard
+### Protect the folder: the approval is only as good as that protection
 
 A baseline defines what "looks right" means. An agent that replaces a baseline
-with a screenshot of the broken page makes every comparison pass. Add the folder
-to the protected paths in CI:
+with a screenshot of the broken page makes every comparison pass, and
+`ct-visual.py` cannot tell. Two ways need no special skill:
+
+- `baseline approve --replace --by "<any text>" --image <broken page>`. `--by`
+  is free text; nothing checks that a person looked.
+- Copy an image over a baseline and recompute `sha256` and `record_sha256` in
+  the index: a few lines of code. The tool then compares against the new image
+  and reports `same`.
+
+So `.clickthrough/baselines/` must be a protected path: changes to it reviewed
+by a person (CODEOWNERS and branch protection) and flagged in CI by ct-guard.
+It is **not** in ct-guard's default path set and not in the CI template's
+`CT_GUARD_PATHS`, so it is unprotected until you add it. Treat a baseline
+approval as exactly as trustworthy as the review of that folder: without it, a
+`same` verdict says only that the page matches whatever image is in the folder.
+
+Add the folder to the protected paths in CI:
 
 ```bash
 git show "$BASE_SHA:.clickthrough/bin/ct-guard.py" > "$RUNNER_TEMP/ct-guard.py" && python3 "$RUNNER_TEMP/ct-guard.py" --base "$BASE_SHA" --path .clickthrough/baselines
@@ -104,7 +119,7 @@ The index also makes a hand edit visible without CI:
 | Index not valid YAML or wrong shape | invalid input, exit 1 |
 
 Anyone can recompute a SHA-256, so the hashes catch accidents and careless
-edits; ct-guard review is what stops a deliberate swap.
+edits, not a deliberate swap. Only review of the protected folder stops that.
 
 ### Baselines and the product fingerprint
 
@@ -219,3 +234,28 @@ compared as whole byte strings and as big integers, not pixel by pixel, and
 Paeth-filtered rows take the per-byte path only at edges. An image that is
 detailed everywhere, such as a full-screen photograph, can take several seconds
 per image to decode, and longer for very tall full-page screenshots.
+
+## What has been checked with a real browser
+
+Run against real screenshots from Playwright 1.58.0 with Chromium 145 in the
+Docker sandbox image, on one machine, using the quickstart demo app (its notes
+page after four steps, plus a 1280x3702 long page and a page with a clock, a
+random id and a CSS animation added to the same app), at 1280x800 and 390x844:
+
+- Five captures of the same pages were bit-identical: zero changed pixels at
+  tolerance 0.
+- Moved, hidden, overlapping, truncated and recoloured elements were reported,
+  down to a single changed pixel at the bottom of the long page, a one-pixel
+  shift and a one-step font size change. With the old default tolerance (16),
+  colour changes of up to 16/255 per channel passed; the default is now 2.
+- On the dynamic page, masking the clock, the id and the spinner with ignore
+  regions gave `same` on every capture; the changed regions reported before
+  masking showed where to put the masks.
+- A screenshot of another viewport size is reported as a size change, never
+  resized.
+
+Not checked: other machines, other Chromium builds or operating systems (so
+how much rendering moves between environments is unmeasured), the 16384 px and
+128 MiB limits, and pages from apps other than the quickstart demo. A pixel
+baseline pins what a page looked like when approved; it does not know whether
+that look was right.
