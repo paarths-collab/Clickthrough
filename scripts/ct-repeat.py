@@ -10,7 +10,9 @@ Exit codes: 0 stable_pass, 1 infrastructure error, 2 usage error,
 """
 import argparse
 import json
+import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import yaml
@@ -18,6 +20,7 @@ import yaml
 HERE = Path(__file__).resolve().parent
 EXIT = {'stable_pass': 0, 'error': 1, 'flaky': 3, 'stable_fail': 4}
 MIN_TIMES, MAX_TIMES = 2, 20
+OUTER_SLACK = 120  # seconds ct.py gets beyond --timeout before ct-repeat gives up on it
 
 
 def times(value):
@@ -28,26 +31,87 @@ def times(value):
 
 
 def declared_reset(root):
+    """Return (reset command or None, problem or None). A problem means flows.yaml cannot be read."""
     try:
         registry = yaml.safe_load((root / '.clickthrough/flows.yaml').read_text())
+    except yaml.YAMLError as exc:
+        return None, f'cannot parse .clickthrough/flows.yaml: {exc}'
+    except (OSError, ValueError):
+        return None, None
+    try:
         reset = registry['run']['reset']
-    except (OSError, ValueError, KeyError, TypeError):
-        return None
-    return reset.strip() if isinstance(reset, str) and reset.strip() else None
+    except (KeyError, TypeError):
+        return None, None
+    return (reset.strip() if isinstance(reset, str) and reset.strip() else None), None
 
 
 def tail(text):
-    return text.strip()[-500:]
+    return (text or '').strip()[-500:]
+
+
+def process_groups(root_pid):
+    """Process groups of root_pid and all its descendants (best effort, via ps)."""
+    try:
+        listing = subprocess.run(['ps', '-A', '-o', 'pid=,ppid=,pgid='], capture_output=True, text=True, timeout=10).stdout
+        rows = [tuple(int(x) for x in line.split()) for line in listing.splitlines() if len(line.split()) == 3]
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return set(), False
+    children = {}
+    for pid, ppid, pgid in rows:
+        children.setdefault(ppid, []).append((pid, pgid))
+    groups, todo = set(), [root_pid]
+    while todo:
+        for pid, pgid in children.get(todo.pop(), []):
+            groups.add(pgid)
+            todo.append(pid)
+    return groups, True
+
+
+def kill_tree(process):
+    """Stop a child we started in its own session, and the test process groups below it.
+
+    ct.py starts the test in a session of its own, so killing ct.py's group alone
+    would orphan the test. Returns True when the descendants could be enumerated.
+    """
+    groups, complete = process_groups(process.pid)
+    groups.add(process.pid)  # ct.py's own session leader group
+    groups.discard(os.getpgrp())
+    for pgid in sorted(groups, key=lambda g: g != process.pid):  # ct.py first, so it cannot start more
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except OSError:
+            pass
+    try:
+        process.communicate(timeout=10)
+    except (subprocess.SubprocessError, OSError):
+        pass
+    return complete
+
+
+def run_group(cmd, timeout, **kwargs):
+    """subprocess.run for a command that may spawn children: on timeout the whole group is killed.
+
+    Returns (CompletedProcess, None), or (None, groups_complete) on timeout.
+    """
+    process = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True, **kwargs)
+    try:
+        out, err = process.communicate(timeout=timeout)
+    except BaseException as exc:
+        complete = kill_tree(process)
+        if isinstance(exc, subprocess.TimeoutExpired):
+            return None, complete
+        raise
+    return subprocess.CompletedProcess(cmd, process.returncode, out, err), None
 
 
 def one_attempt(root, args, command, seen):
     """Run ct.py once. Returns (attempt record, registry patch) or raises RuntimeError for infrastructure errors."""
     cmd = [sys.executable, str(HERE / 'ct.py'), '--project', str(root), 'run', '--flow', args.flow, '--run-id', args.run_id,
            '--target', args.target, '--environment', args.environment, '--timeout', str(args.timeout), '--', *command]
-    try:
-        done = subprocess.run(cmd, capture_output=True, text=True, timeout=args.timeout + 120)
-    except subprocess.TimeoutExpired:
-        raise RuntimeError('ct.py did not return in time')
+    done, complete = run_group(cmd, args.timeout + OUTER_SLACK)
+    if done is None:
+        note = 'its test process group was stopped too' if complete else 'could not list its processes, so the test may still be running'
+        raise RuntimeError(f'ct.py did not return in time and was killed; {note}')
     try:
         patch = json.loads(done.stdout)
         receipt_rel = patch['last_run']['result']
@@ -71,6 +135,7 @@ def main():
     parser.add_argument('--target', required=True, choices=('local', 'staging', 'production'))
     parser.add_argument('--environment', required=True)
     parser.add_argument('--timeout', type=float, default=300)
+    parser.add_argument('--reset-timeout', type=float, default=300, help='seconds the reset command may run before it is killed')
     parser.add_argument('--reset-between', action='store_true', help="run the registry's run.reset command between attempts")
     parser.add_argument('--update', action='store_true', help='not supported; see docs/flaky.md')
     parser.add_argument('command', nargs=argparse.REMAINDER)
@@ -81,7 +146,13 @@ def main():
     if not command:
         parser.error('supply the test command after --')
     root = Path(args.project).resolve()
-    reset = declared_reset(root) if args.reset_between else None
+    reset, problem = declared_reset(root) if args.reset_between else (None, None)
+    if problem:
+        print(json.dumps({'flow': args.flow, 'run_id': args.run_id, 'times_requested': args.times, 'attempts_run': 0,
+                          'attempts': [], 'passed': 0, 'failed': 0, 'verdict': 'error', 'registry_updated': False,
+                          'error': problem, 'next_action': 'Fix flows.yaml and repeat the run. No attempt was run.'}, indent=2))
+        print(f'Clickthrough: {problem}. No attempt was run.', file=sys.stderr)
+        return EXIT['error']
     if args.reset_between and not reset:
         print('Clickthrough: --reset-between needs run.reset in .clickthrough/flows.yaml; none is declared. No attempt was run.', file=sys.stderr)
         return EXIT['error']
@@ -89,7 +160,10 @@ def main():
     attempts, seen, patch, error = [], set(), None, None
     for number in range(1, args.times + 1):
         if reset and number > 1:
-            done = subprocess.run(reset, shell=True, cwd=root, capture_output=True, text=True)
+            done, _ = run_group(reset, args.reset_timeout, shell=True, cwd=root)
+            if done is None:
+                error = f'reset command timed out after {args.reset_timeout:g}s before attempt {number} and was killed'
+                break
             if done.returncode:
                 error = f'reset command failed before attempt {number} (exit {done.returncode}): {tail(done.stderr or done.stdout)}'
                 break
@@ -102,7 +176,7 @@ def main():
 
     passed = sum(1 for a in attempts if a['status'] == 'pass')
     failed = len(attempts) - passed
-    if error:
+    if error and not (passed and failed):
         verdict = 'error'
         next_action = ('Infrastructure error, not a product result. Fix the cause and repeat the run. '
                        'The attempts listed here are kept and still count as evidence.')
@@ -117,7 +191,8 @@ def main():
     else:
         verdict = 'flaky'
         next_action = (f'Registry NOT updated and no pass may be recorded: {passed} of {len(attempts)} attempts passed, '
-                       f'{failed} failed. A flow that passes sometimes is a failing flow. Register the instability as a finding: '
+                       f'{failed} failed' + (', then the run stopped on an infrastructure error (see error)' if error else '') +
+                       '. A flow that passes sometimes is a failing flow. Register the instability as a finding: '
                        'set the flow to status fail with a failure_class (SOFTWARE_BUG, or TEST_DEFECT if the test is racy), '
                        'a finding naming the passing and failing receipts below, last_run.result pointing at a failing receipt, '
                        'and a bugs.yaml entry. Do not delete or hide any receipt.')

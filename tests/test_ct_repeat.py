@@ -1,10 +1,14 @@
 """ct-repeat.py: repeat a flow, keep every receipt, never let a flaky flow read as a pass."""
+import argparse
+import importlib.util
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 import yaml
 
@@ -155,6 +159,74 @@ class RepeatTest(unittest.TestCase):
         self.assertEqual(report['attempts_run'], 1)
         self.assertIn('reset command failed', report['error'])
         self.assert_receipts_kept(report)
+
+    def test_pass_fail_then_failing_reset_is_flaky_with_the_error_attached(self):
+        counter = self.outside / 'reset-count.txt'
+        # First reset succeeds, every later one fails.
+        self.write_registry(reset=f"n=$(cat '{counter}' 2>/dev/null || echo 0); echo $((n+1)) > '{counter}'; [ $n -lt 1 ]")
+        out, report = self.repeat(5, 'PF', extra=['--reset-between'])
+        self.assertEqual(out.returncode, 3, out.stderr)
+        self.assertEqual(report['verdict'], 'flaky')
+        self.assertEqual([a['status'] for a in report['attempts']], ['pass', 'fail'])
+        self.assertIn('reset command failed', report['error'])
+        self.assertNotIn('registry_patch', report)
+        self.assert_receipts_kept(report)
+
+    def test_error_without_both_outcomes_stays_an_error(self):
+        self.write_registry(reset='exit 7')
+        out, report = self.repeat(4, 'F', extra=['--reset-between'])
+        self.assertEqual(out.returncode, 1)
+        self.assertEqual(report['verdict'], 'error')
+
+    def test_malformed_registry_with_reset_between_is_reported_cleanly(self):
+        (self.root / '.clickthrough/flows.yaml').write_text('flows: [unclosed\n  run: {')
+        out, report = self.repeat(3, 'P', extra=['--reset-between'])
+        self.assertEqual(out.returncode, 1)
+        self.assertNotIn('Traceback', out.stderr)
+        self.assertIsNotNone(report)
+        self.assertEqual(report['verdict'], 'error')
+        self.assertEqual(report['attempts_run'], 0)
+        self.assertIn('flows.yaml', report['error'])
+        self.assertEqual(self.evidence_dirs(), [])
+
+    def assert_gone(self, pid):
+        for _ in range(50):
+            try:
+                os.kill(pid, 0)
+            except OSError:
+                return
+            time.sleep(0.1)
+        os.kill(pid, signal.SIGKILL)
+        self.fail(f'process {pid} is still running')
+
+    def test_hanging_reset_times_out_and_is_killed(self):
+        pidfile = self.outside / 'reset.pid'
+        self.write_registry(reset=f"echo $$ > '{pidfile}'; exec sleep 120")
+        started = time.time()
+        out, report = self.repeat(3, 'P', extra=['--reset-between', '--reset-timeout', '2'])
+        self.assertLess(time.time() - started, 60)
+        self.assertEqual(out.returncode, 1)
+        self.assertEqual(report['verdict'], 'error')
+        self.assertEqual(report['attempts_run'], 1)
+        self.assertIn('reset command timed out', report['error'])
+        self.assert_gone(int(pidfile.read_text()))
+
+    def test_outer_timeout_stops_the_tests_process_group_too(self):
+        spec = importlib.util.spec_from_file_location('ct_repeat_under_test', REPEAT)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        pidfile = self.outside / 'test.pid'
+        (self.outside / 'hang_test.py').write_text(
+            'import os, sys, time\nopen(sys.argv[1], "w").write(str(os.getpid()))\ntime.sleep(120)\n')
+        args = argparse.Namespace(flow='F1', run_id=self.run_id, target='local', environment='local fixture', timeout=60)
+        module.OUTER_SLACK = -55  # ct.py's own timeout is 60s; give up on it after 5s
+        command = [sys.executable, str(self.outside / 'hang_test.py'), str(pidfile)]
+        started = time.time()
+        with self.assertRaises(RuntimeError) as caught:
+            module.one_attempt(self.root, args, command, set())
+        self.assertLess(time.time() - started, 30)
+        self.assertIn('did not return in time', str(caught.exception))
+        self.assert_gone(int(pidfile.read_text()))
 
 
 if __name__ == '__main__':

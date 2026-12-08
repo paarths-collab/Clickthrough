@@ -47,6 +47,7 @@ class CtPruneTest(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.project = Path(self.tmp.name) / "project"
         (self.project / ".clickthrough").mkdir(parents=True)
+        write_registry(self.project, "flows.yaml", "flows: []\n")  # required by ct-prune
 
     def test_dry_run_lists_old_unreferenced_run_and_keeps_it(self):
         run = make_run(self.project, "old1", 90)
@@ -143,6 +144,109 @@ class CtPruneTest(unittest.TestCase):
             result = prune(self.project, "--older-than", value, "--delete")
             self.assertNotEqual(result.returncode, 0, value)
         self.assertTrue(run.exists())
+
+    def test_scan_failure_deletes_nothing_and_says_so(self):
+        old = make_run(self.project, "a_old", 90)
+        bad = make_run(self.project, "b_bad", 90)
+        locked = bad / "evidence"
+        locked.chmod(0)
+        self.addCleanup(locked.chmod, 0o700)
+        if os.access(locked, os.R_OK):
+            self.skipTest("permissions are not enforced (running as root)")
+        result = prune(self.project, "--older-than", "30", "--delete")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("refused", result.stderr)
+        self.assertIn("b_bad", result.stderr)
+        self.assertIn("nothing was deleted", result.stderr)
+        self.assertTrue(old.exists())
+        self.assertTrue(bad.exists())
+
+    def test_delete_failure_still_prints_what_was_removed(self):
+        first = make_run(self.project, "a_old", 90)
+        stuck = make_run(self.project, "b_stuck", 90)
+        last = make_run(self.project, "c_old", 90)
+        locked = stuck / "evidence"
+        locked.chmod(0o500)  # readable, but its files cannot be unlinked
+        self.addCleanup(locked.chmod, 0o700)
+        if os.access(locked, os.W_OK):
+            self.skipTest("permissions are not enforced (running as root)")
+        result = prune(self.project, "--older-than", "30", "--delete")
+        self.assertEqual(result.returncode, 1)
+        data = report(result)
+        runs = by_id(data)
+        self.assertEqual(runs["a_old"]["status"], "removed")
+        self.assertEqual(runs["b_stuck"]["status"], "error")
+        self.assertEqual(runs["c_old"]["status"], "removed")
+        self.assertEqual(data["summary"]["errors"], 1)
+        self.assertFalse(first.exists())
+        self.assertFalse(last.exists())
+
+    def assert_refused_untouched(self, run, *args):
+        result = prune(self.project, "--older-than", "30", "--delete", *args)
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("refused", result.stderr)
+        self.assertEqual(result.stdout, "")
+        self.assertTrue(run.exists())
+        return result
+
+    def test_missing_flows_registry_refuses_deletion(self):
+        run = make_run(self.project, "old1", 90)
+        (self.project / ".clickthrough" / "flows.yaml").unlink()
+        result = self.assert_refused_untouched(run)
+        self.assertIn("flows.yaml", result.stderr)
+
+    def test_empty_flows_registry_refuses_deletion(self):
+        run = make_run(self.project, "old1", 90)
+        write_registry(self.project, "flows.yaml", "")
+        self.assert_refused_untouched(run)
+
+    def test_flows_registry_without_flows_list_refuses_deletion(self):
+        run = make_run(self.project, "old1", 90)
+        write_registry(self.project, "flows.yaml",
+                       "flow:\n  - id: F001\n    last_run: {run_id: old1}\n")
+        self.assert_refused_untouched(run)
+        write_registry(self.project, "flows.yaml", "flows:\n")
+        self.assert_refused_untouched(run)
+
+    def test_bugs_registry_without_bugs_list_refuses_deletion(self):
+        run = make_run(self.project, "old1", 90)
+        write_registry(self.project, "bugs.yaml", "bug:\n  - id: B001\n    proof: [old1]\n")
+        self.assert_refused_untouched(run)
+
+    def test_missing_bugs_registry_is_fine(self):
+        run = make_run(self.project, "old1", 90)
+        result = prune(self.project, "--older-than", "30", "--delete")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(run.exists())
+
+    def test_runs_symlink_is_refused_and_target_untouched(self):
+        src = self.project / "src"
+        src.mkdir()
+        product = src / "app.py"
+        product.write_text("print('product code')")
+        sub = src / "old_module"
+        sub.mkdir()
+        (sub / "x.py").write_text("x")
+        when = time.time() - 90 * DAY
+        for path in (product, sub / "x.py", sub, src):
+            os.utime(path, (when, when))
+        os.symlink("../src", self.project / ".clickthrough" / "runs")
+        result = self.assert_refused_untouched(sub)
+        self.assertIn("symlink", result.stderr)
+        self.assertTrue(product.exists())
+
+    def test_clickthrough_symlink_is_refused(self):
+        other = Path(self.tmp.name) / "elsewhere"
+        make_run(other.parent / "elsewhere_project", "old1", 90)
+        real = other.parent / "elsewhere_project" / ".clickthrough"
+        write_registry(other.parent / "elsewhere_project", "flows.yaml", "flows: []\n")
+        project = Path(self.tmp.name) / "linked_project"
+        project.mkdir()
+        os.symlink(real, project / ".clickthrough")
+        result = prune(project, "--older-than", "30", "--delete")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("symlink", result.stderr)
+        self.assertTrue((real / "runs" / "old1").exists())
 
 
 if __name__ == "__main__":
