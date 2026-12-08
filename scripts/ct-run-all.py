@@ -16,6 +16,11 @@ One command for CI, a self-hosted machine and a pre-push hook. It does, in order
   4. `ct-env.py down`, always, also after an error, Ctrl-C or SIGTERM. A stack
      that was already up before this command started is left running.
 
+A project that declares no stack (neither `run.boot` nor `run.base_url`, for
+example a command-line tool) has steps 1 and 4 skipped, and says so; `stack` is
+null in the schedule. When a step of `ct-env.py` fails, its own last message is
+part of the error.
+
 `{test_file}` and `{flow_id}` in the command are replaced for each flow. A command
 with neither gets the test file appended (`-- node` runs `node <test_file>`).
 `--runner` takes the same command as one string, split like a shell would split
@@ -95,10 +100,13 @@ class Children:
     def __init__(self):
         self.current = None
 
-    def run(self, argv, cwd, capture=False):
-        """(exit code, captured stdout or ''). The child's other output goes to standard error."""
+    def run(self, argv, cwd, capture=False, merge=False):
+        """(exit code, captured stdout or ''). The child's other output goes to standard error.
+
+        With `merge`, standard output and error are both captured, then copied to standard error."""
         self.current = subprocess.Popen(argv, cwd=cwd, stdin=subprocess.DEVNULL,
-                                        stdout=subprocess.PIPE if capture else sys.stderr, stderr=sys.stderr,
+                                        stdout=subprocess.PIPE if capture or merge else sys.stderr,
+                                        stderr=subprocess.STDOUT if merge else sys.stderr,
                                         text=True, start_new_session=True)
         try:
             out, _ = self.current.communicate()
@@ -137,6 +145,20 @@ def needed_env(registry, target):
         if isinstance(persona, dict) and isinstance(persona.get('env'), list):
             names += [n for n in persona['env'] if isinstance(n, str) and VAR.fullmatch(n)]
     return list(dict.fromkeys(names))
+
+
+def env_step(children, env_tool, step, root):
+    """Run one ct-env.py step; (exit code, its last line of output, for the error)."""
+    code, out = children.run(env_tool + [step], root, merge=True)
+    if out:
+        sys.stderr.write(out if out.endswith('\n') else out + '\n')
+        sys.stderr.flush()
+    lines = [line.strip() for line in out.splitlines() if line.strip()]
+    return code, (lines[-1] if lines else '')
+
+
+def failed(what, step, code, reason):
+    return '%s (ct-env.py %s exited %s%s)' % (what, step, code, ': ' + reason if reason else '')
 
 
 def tool(name):
@@ -221,11 +243,12 @@ def main(argv=None):
     except Exception as exc:
         parser.error('cannot read .clickthrough/flows.yaml in %s: %s' % (root, exc))
     run_block = registry.get('run') if isinstance(registry.get('run'), dict) else {}
+    has_stack = bool(run_block.get('boot') or run_block.get('base_url'))
     chosen, skipped = select(registry, args.target)
 
     schedule = {'version': 1, 'run_id': None, 'target': args.target, 'harness': args.harness,
                 'flows': [], 'not_run': skipped, 'missing_env': [],
-                'stack': {'started_here': False, 'stopped': None},
+                'stack': {'started_here': False, 'stopped': None} if has_stack else None,
                 'error': None, 'interrupted': False, 'exit_code': None, 'note': NOTE}
     # Empty counts as missing: `${{ secrets.NAME }}` is '' in a fork's pull request, not unset.
     missing = [n for n in needed_env(registry, args.target) if not os.environ.get(n)] if chosen else []
@@ -253,15 +276,19 @@ def main(argv=None):
     signal.signal(signal.SIGINT, on_signal)
     pending = list(chosen)
     try:
-        # A stack that is already up was started by someone else: use it, and leave it up.
-        schedule['stack']['started_here'] = not state_file.exists()
-        code, _ = children.run(env_tool + ['up'], root)
-        if code != 0:
-            raise RuntimeError('the test stack did not start (ct-env.py up exited %s)' % code)
-        if run_block.get('seed'):
-            code, _ = children.run(env_tool + ['seed'], root)
+        if has_stack:
+            # A stack that is already up was started by someone else: use it, and leave it up.
+            schedule['stack']['started_here'] = not state_file.exists()
+            code, reason = env_step(children, env_tool, 'up', root)
             if code != 0:
-                raise RuntimeError('seeding failed (ct-env.py seed exited %s)' % code)
+                raise RuntimeError(failed('the test stack did not start', 'up', code, reason))
+        else:
+            say('no stack is declared (no run.boot or run.base_url in flows.yaml): running the flows without '
+                'starting one')
+        if run_block.get('seed'):
+            code, reason = env_step(children, env_tool, 'seed', root)
+            if code != 0:
+                raise RuntimeError(failed('seeding failed', 'seed', code, reason))
         code, out = children.run(tool('ct-new-run.py') + ['--project', str(root), '--mode', 'recheck',
                                                           '--harness', args.harness], root, capture=True)
         run_dir = out.strip().splitlines()[-1] if out.strip() else ''
@@ -271,11 +298,11 @@ def main(argv=None):
         while pending:
             flow = pending[0]
             if run_block.get('reset'):  # known data before each flow
-                code, _ = children.run(env_tool + ['reset'], root)
+                code, reason = env_step(children, env_tool, 'reset', root)
                 if code != 0:
                     pending.pop(0)
                     schedule['flows'].append({'id': flow['id'], 'outcome': 'error', 'exit_code': None,
-                                              'reason': 'not run: reset failed (ct-env.py reset exited %s)' % code})
+                                              'reason': 'not run: ' + failed('reset failed', 'reset', code, reason)})
                     continue
             result = run_flow(children, root, args, schedule['run_id'], flow, command)
             pending.pop(0)
@@ -292,7 +319,7 @@ def main(argv=None):
         children.stop()
         why = 'interrupted before it ran' if schedule['interrupted'] else 'not reached: ' + str(schedule['error'])
         schedule['not_run'] += [{'id': f['id'], 'reason': why} for f in pending]
-        if schedule['stack']['started_here']:
+        if schedule['stack'] and schedule['stack']['started_here']:
             try:
                 code, _ = children.run(env_tool + ['down'], root)
                 schedule['stack']['stopped'] = code == 0
