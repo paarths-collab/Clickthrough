@@ -21,7 +21,10 @@ python3 .clickthrough/bin/ct-parallel.py --run-id RUN_ID --target local \
   ```
 
   When ct-affected says it cannot narrow the change (`run_all`), ct-parallel
-  refuses and asks for `--all`.
+  refuses and asks for `--all`. A report with `"verdict": "ERROR"` is refused
+  as "ct-affected failed: <its error>"; fix that error (often a bad base ref)
+  rather than running everything. `--affected-since REF` (below) does both
+  steps in one command.
 - After `--` comes the test command. `{flow_id}` and `{test_file}` are replaced
   for each flow; at least one of them must appear. Arguments are passed without
   a shell, as with `ct.py run`. The values come from flows.yaml as read just
@@ -41,9 +44,35 @@ python3 .clickthrough/bin/ct-parallel.py --run-id RUN_ID --target local \
 - `--update` is passed to every `ct.py run`. Each run writes only its own flow's
   `status`, `last_run` and `finding`, under the registry lock, so results of
   flows finishing at the same moment all survive.
-- `--run-id` must be an existing run (`new-run.sh` / `ct-new-run.py`). All flows
-  record under it; each gets its own attempt folder and receipt.
+- `--run-id` must be an existing run (`new-run.sh` / `ct-new-run.py`), or give
+  `--new-run` to create one (`ct-new-run.py --mode recheck`); exactly one of the
+  two. All flows record under it; each gets its own attempt folder and receipt.
 - Flows without a `test_file` are not run and are reported as `not_run`.
+
+## One command: run what a change affects, then the gate
+
+```bash
+python3 .clickthrough/bin/ct-parallel.py --affected-since main --new-run --gate --update \
+  --target local --environment 'local stack v1' -- python3 '{test_file}'
+```
+
+- `--affected-since REF` runs the flows `ct-affected.py --base REF` selects.
+  When it cannot narrow the change, every flow runs and the summary records
+  `selection.verdict: "CANNOT NARROW"` with the files that caused it. When
+  ct-affected fails (a ref that does not exist, no Git repository), ct-parallel
+  exits 2 with its error and starts nothing.
+- `--needs-run` runs the `next_flows` of `ct.py resume`: flows that are not
+  passing, and passes whose receipt is no longer valid. After a full passing run
+  with no product change it runs nothing.
+- `--gate` runs `ct-check.py --json` after the batch (not after Ctrl-C) and adds
+  `gate: {verdict, errors, exit_code}`, with the verdict copied word for word,
+  and `change_check: {selected, passed, failed, no_result, not_reverified,
+  statement}`. The statement reads like "The 3 selected flow(s) passed, and 9
+  flow(s) were not re-verified by this batch." It says READY only when the gate
+  does. After a change-focused run the gate is usually `CANNOT TELL`: the
+  unselected flows' receipts were recorded before the change.
+- `--gate` does not change the exit code. Add `--require-ready` to exit at least
+  2 when the gate verdict is not READY.
 
 ## Flows that share data: `serial_group`
 
@@ -71,7 +100,8 @@ ct-parallel prints a JSON summary:
 
 ```json
 {
-  "version": 1, "run_id": "...", "target": "local", "jobs": 3, "timeout_seconds": 300,
+  "version": 1, "run_id": "...", "target": "local", "selection": {"by": "all"},
+  "jobs": 3, "timeout_seconds": 300,
   "update": true, "interrupted": false, "error": null, "exit_code": 1,
   "counts": {"pass": 5, "fail": 1, "error": 0, "not_run": 0},
   "note": "Schedule log, not evidence: ...",

@@ -661,6 +661,147 @@ class ParallelSafetyTest(unittest.TestCase):
             self.assertNotIn('clickthrough-tests/F.py', receipt['command'])
 
 
+GIT_ENV = {'GIT_AUTHOR_NAME': 'Test Fixture', 'GIT_AUTHOR_EMAIL': 'fixture@example.com',
+           'GIT_COMMITTER_NAME': 'Test Fixture', 'GIT_COMMITTER_EMAIL': 'fixture@example.com'}
+
+
+class ChangeCheckTest(unittest.TestCase):
+    """One command: select by change or by need, run, and report the gate next to what was re-verified."""
+
+    def parallel(self, root, *args, stdin=None):
+        return subprocess.run([sys.executable, PARALLEL, '--project', str(root), '--target', 'local',
+                               '--environment', 'local fixture', *args, '--', sys.executable, '{test_file}', '{flow_id}'],
+                              cwd=root, text=True, capture_output=True, input=stdin, timeout=scaled(180))
+
+    def git(self, root, *args):
+        out = call(root, 'git', *args, env=GIT_ENV)
+        self.assertEqual(out.returncode, 0, out.stderr)
+
+    def git_project(self, tmp):
+        """Flows FA1 and FA2 cover a/, FB1 covers b/; all three pass once and the result is committed."""
+        root = Path(tmp)
+        for folder in ('a', 'b', 'c', 'clickthrough-tests', '.clickthrough'):
+            (root / folder).mkdir()
+        (root / 'a/page.py').write_text('A = 1\n')
+        (root / 'b/page.py').write_text('B = 1\n')
+        (root / 'clickthrough-tests/F.py').write_text(FIXTURE_TEST)
+        (root / '.gitignore').write_text('.clickthrough/runs/\nclickthrough-tests/state/\n')
+        surfaces = [{'id': sid, 'type': 'page', 'name': sid, 'location': '/' + sid, 'source': 'code', 'covers': [cover]}
+                    for sid, cover in (('SA', 'a/*'), ('SB', 'b/*'))]
+        flows = [{'id': fid, 'status': 'untested', 'test_file': 'clickthrough-tests/F.py', 'surfaces': [sid]}
+                 for fid, sid in (('FA1', 'SA'), ('FA2', 'SA'), ('FB1', 'SB'))]
+        registry = {'version': 2, 'targets': [{'name': 'local', 'data': 'writable-test', 'confirmed_by': 'fixture'}],
+                    'surfaces': surfaces, 'flows': flows}
+        (root / '.clickthrough/flows.yaml').write_text(yaml.safe_dump(registry, sort_keys=False))
+        self.git(root, 'init', '-q')
+        out = self.parallel(root, '--all', '--new-run', '--update')
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.git(root, 'add', '-A')
+        self.git(root, '-c', 'commit.gpgsign=false', 'commit', '-q', '-m', 'base')
+        return root
+
+    def runs(self, root):
+        return sorted(p.name for p in (Path(root) / '.clickthrough/runs').iterdir())
+
+    def test_affected_since_runs_only_the_selected_flows_and_reports_the_rest(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self.git_project(tmp)
+            (root / 'a/page.py').write_text('A = 2\n')
+            out = self.parallel(root, '--affected-since', 'HEAD', '--new-run', '--gate')
+            self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+            summary = json.loads(out.stdout)
+            self.assertEqual([f['id'] for f in summary['flows']], ['FA1', 'FA2'])
+            self.assertEqual(summary['selection'], {'by': 'affected-since', 'base': 'HEAD', 'verdict': 'SELECTED'})
+            check = summary['change_check']
+            self.assertEqual((check['selected'], check['passed'], check['not_reverified']), (['FA1', 'FA2'],) * 2 + (['FB1'],))
+            self.assertTrue(summary['gate']['verdict'].startswith('CANNOT TELL'), summary['gate'])
+            self.assertIn('The 2 selected flow(s) passed, and 1 flow(s) were not re-verified', check['statement'])
+            self.assertNotIn('READY', check['statement'])
+            # The run was created for this batch, and the gate verdict is ct-check's own.
+            self.assertTrue((root / '.clickthrough/runs' / summary['run_id'] / 'run.json').is_file())
+            alone = json.loads(call(root, sys.executable, str(ROOT / 'scripts/ct-check.py'), '--json').stdout)
+            self.assertEqual(summary['gate']['verdict'], alone['verdict'])
+            # Without --gate the summary has neither field, and --require-ready turns a gate that is not READY into exit 2.
+            out = self.parallel(root, '--affected-since', 'HEAD', '--new-run')
+            self.assertEqual(out.returncode, 0, out.stderr)
+            self.assertNotIn('gate', json.loads(out.stdout))
+            out = self.parallel(root, '--affected-since', 'HEAD', '--new-run', '--gate', '--require-ready')
+            self.assertEqual(out.returncode, 2, out.stderr)
+            self.assertEqual(json.loads(out.stdout)['exit_code'], 2)
+
+    def test_affected_since_runs_every_flow_when_the_change_cannot_be_narrowed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self.git_project(tmp)
+            (root / 'c/other.py').write_text('C = 1\n')
+            out = self.parallel(root, '--affected-since', 'HEAD', '--new-run', '--gate')
+            self.assertNotEqual(out.returncode, 2, out.stdout + out.stderr)
+            summary = json.loads(out.stdout)
+            self.assertEqual([f['id'] for f in summary['flows']], ['FA1', 'FA2', 'FB1'])
+            self.assertEqual(summary['selection']['verdict'], 'CANNOT NARROW')
+            self.assertTrue(any('c/other.py' in reason for reason in summary['selection']['reasons']), summary['selection'])
+            self.assertEqual(summary['change_check']['not_reverified'], [])
+
+    def test_affected_since_an_unknown_ref_starts_nothing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self.git_project(tmp)
+            logs = sorted((root / '.clickthrough/runs').glob('*/parallel/*'))
+            before = self.runs(root)
+            out = self.parallel(root, '--affected-since', 'no-such-ref', '--new-run', '--gate')
+            self.assertEqual(out.returncode, 2, out.stdout + out.stderr)
+            self.assertIn('no-such-ref', out.stderr)
+            self.assertIn('ct-affected failed', out.stderr)
+            self.assertNotIn('--all', out.stderr)
+            self.assertEqual(out.stdout, '')
+            self.assertEqual(self.runs(root), before)
+            self.assertEqual(sorted((root / '.clickthrough/runs').glob('*/parallel/*')), logs)
+
+    def test_affected_error_on_stdin_is_reported_as_an_error_not_run_everything(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run_id = make_project(tmp, [('F1', {}), ('F2', {})])
+            for report in ({'version': 1, 'verdict': 'ERROR', 'run_all': True, 'error': 'x'},
+                           {'version': 1, 'verdict': 'ERROR', 'run_all': False, 'error': 'x'}):
+                with self.subTest(report=report):
+                    out = self.parallel(tmp, '--run-id', run_id, '-', stdin=json.dumps(report))
+                    self.assertEqual(out.returncode, 2, out.stdout)
+                    self.assertIn('ct-affected failed: x', out.stderr)
+                    self.assertNotIn('--all', out.stderr)
+            self.assertFalse((Path(tmp) / '.clickthrough/runs' / run_id / 'parallel').exists())
+
+    def test_needs_run_after_a_full_passing_run_starts_nothing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run_id = make_project(tmp, [('F1', {}), ('F2', {})])
+            out = self.parallel(tmp, '--run-id', run_id, '--all', '--update')
+            self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+            out = self.parallel(tmp, '--needs-run', '--new-run', '--gate')
+            self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+            summary = json.loads(out.stdout)
+            self.assertEqual((summary['flows'], summary['selection']), ([], {'by': 'needs-run'}))
+            self.assertEqual(summary['change_check']['not_reverified'], ['F1', 'F2'])
+            alone = json.loads(call(tmp, sys.executable, str(ROOT / 'scripts/ct-check.py'), '--json').stdout)
+            self.assertEqual(summary['gate']['verdict'], alone['verdict'])
+            self.assertEqual(summary['gate']['errors'], alone['errors'])
+            # A flow that is no longer passing is listed again.
+            path = Path(tmp) / '.clickthrough/flows.yaml'
+            path.write_text(path.read_text().replace('status: pass', 'status: untested', 1))
+            out = self.parallel(tmp, '--needs-run', '--new-run')
+            self.assertEqual([f['id'] for f in json.loads(out.stdout)['flows']], ['F1'], out.stderr)
+
+    def test_run_selection_and_gate_options_are_checked(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run_id = make_project(tmp, [('F1', {})])
+            before = self.runs(tmp)
+            for args, words in ((['--run-id', run_id, '--new-run', '--all'], 'exactly one of --run-id'),
+                                (['--all'], 'exactly one of --run-id'),
+                                (['--new-run', '--all', '--needs-run'], 'one selection'),
+                                (['--new-run', 'F1', '--affected-since', 'HEAD'], 'one selection'),
+                                (['--new-run', '--all', '--require-ready'], '--require-ready needs --gate')):
+                with self.subTest(args=args):
+                    out = self.parallel(tmp, *args)
+                    self.assertEqual(out.returncode, 2, out.stdout)
+                    self.assertIn(words, out.stderr)
+            self.assertEqual(self.runs(tmp), before)
+
+
 def stop_tool(process):
     """Cleanup for a tool started with Popen: a failed assertion must not leave it running."""
     if process.poll() is None:
