@@ -67,6 +67,27 @@ def digest(path):
     return h.hexdigest()
 
 
+def directory_value(path, name, git):
+    """Value for a listed path that is a directory: a submodule or a nested repository."""
+    top = subprocess.run(['git', '-C', str(path), 'rev-parse', '--show-toplevel'], capture_output=True)
+    if top.returncode == 0 and Path(os.fsdecode(top.stdout).strip()).resolve() == path.resolve():
+        nested = identity(path)
+        return 'repo:' + nested['commit'] + ':' + nested['product_sha256']
+    linked = git('ls-files', '-s', '-z', '--', name).stdout.decode(errors='replace')
+    for entry in linked.split('\0'):
+        mode, _, rest = entry.partition(' ')
+        if mode == '160000':  # recorded submodule that is not checked out
+            return 'gitlink-missing:' + rest.split(' ')[0]
+    h = hashlib.sha256()
+    for directory, dirs, files in os.walk(path):
+        dirs[:] = sorted(d for d in dirs if d not in IGNORED)
+        for f in sorted(files):
+            file = Path(directory) / f
+            value = ('symlink:' + os.readlink(file)) if file.is_symlink() else digest(file)
+            h.update(str(file.relative_to(path)).encode() + b'\0' + value.encode() + b'\0')
+    return 'dir:' + h.hexdigest()
+
+
 def identity(root):
     """Hash product files separately from audit artifacts; never expose contents."""
     root = Path(root).resolve()
@@ -87,7 +108,10 @@ def identity(root):
         if set(Path(name).parts) & skipped:
             continue
         path = root / name
-        value = ('symlink:' + os.readlink(path)) if path.is_symlink() else (digest(path) if path.is_file() else 'deleted')
+        if path.is_dir() and not path.is_symlink():
+            value = directory_value(path, name, git)
+        else:
+            value = ('symlink:' + os.readlink(path)) if path.is_symlink() else (digest(path) if path.is_file() else 'deleted')
         h.update(name.encode() + b'\0' + value.encode() + b'\0')
     head = git('rev-parse', 'HEAD')
     return {'commit': head.stdout.decode().strip() if head.returncode == 0 else 'none',
