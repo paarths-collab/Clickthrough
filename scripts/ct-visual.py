@@ -12,9 +12,15 @@ pixel by pixel, writes a diff PNG into the run folder and prints JSON with
 runner assertions (expected / observed / passed); when CT_ASSERTIONS_FILE is
 set they are appended to it.
 
-Verdicts: same, changed, cannot compare, no baseline. Only "same" passes.
+Verdicts: same, changed, cannot compare, no baseline. Only "same" passes. A step that is
+"same" only because --tolerance, --max-changed or --max-ignored was loosened beyond the defaults
+is labelled loosened (verdict "same", "loosened": true), and its recorded assertion carries
+"flag": "loosened settings" for the readiness gate: never a plain "same". A passing step
+compared on a screenshot given with --image is flagged "screenshot supplied by --image";
+an approved baseline is refused as --image.
 Exit 0: every step is the same. 4: a change, a step that cannot be compared or
-has no baseline. 1: invalid input. Standard library and PyYAML only; PNG is
+has no baseline. 1: invalid input, or CT_ASSERTIONS_FILE cannot be written (the
+report is still printed). Standard library and PyYAML only; PNG is
 decoded here (8-bit greyscale, grey+alpha, RGB, RGBA, palette; not interlaced).
 See docs/visual-checks.md.
 """
@@ -45,11 +51,22 @@ MAX_PIXELS = 16 * 1024 * 1024  # e.g. 1280 x 13107: a long full-page screenshot
 MAX_FILE_BYTES = 128 * 1024 * 1024   # checked before reading: an uncompressed 16-bit RGBA PNG at MAX_PIXELS fits
 CHANNELS = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}
 NAME = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.-]*$')
+# A flow id, or JOURNEY@VIEWPORT as a flow with `viewports` names its variants (long@desktop). One folder name:
+# no slash, no backslash, no "..", so the id can never point outside the run or the baselines folder.
+FLOW = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.-]*(@[A-Za-z0-9][A-Za-z0-9_.-]*)?$')
 STEP = re.compile(r'^[0-9]+(?:-[A-Za-z0-9_.-]+)?$')
 SHOT = re.compile(r'^step-([0-9]+(?:-[A-Za-z0-9_.-]+)?)\.png$')
 VIEWPORT = re.compile(r'^([1-9][0-9]{0,4})x([1-9][0-9]{0,4})$')
 IGNORE = re.compile(r'^\s*([0-9]+)\s*,\s*([0-9]+)\s*,\s*([0-9]+)\s*,\s*([0-9]+)\s+(\S.*?)\s*$')
 CELL = 16                    # changed pixels are clustered on a 16 px grid
+# Per-channel difference not counted as a change. Repeated captures of the same page in one browser image
+# were bit-identical, so this is only room for rounding; a difference a person could see is counted.
+DEFAULT_TOLERANCE = 2
+DEFAULT_MAX_IGNORED = 0.25
+# On a passing assertion reached only with loosened settings, as ct_quick.py flags "browser clock only".
+LOOSENED_FLAG = 'loosened settings'
+# On a passing assertion whose screenshot was given with --image instead of taken from the run folder.
+IMAGE_FLAG = 'screenshot supplied by --image'
 DIM = bytes(255 - (255 - v) // 4 for v in range(256))   # faded baseline under the diff marks
 BYTE = (255).__and__
 FLAT = re.compile(b'\\x00{16,}')
@@ -337,6 +354,10 @@ def regions(cells, limit):
     return boxes[:limit], len(boxes)
 
 
+def crop(image, width, height):
+    return Image(width, height, [row[:width * 4] for row in image.rows[:height]])
+
+
 def compare_images(base, cur, tolerance, rects, max_regions):
     """Count changed pixels outside ignore regions; returns (result, diff rows)."""
     spans, ignored = ignore_spans(rects, base.width, base.height)
@@ -372,7 +393,7 @@ def compare_images(base, cur, tolerance, rects, max_regions):
     result = {'changed_pixels': changed, 'compared_pixels': compared,
               'changed_fraction': round(changed / compared, 6) if compared else 0.0,
               'ignored_pixels': ignored, 'ignored_fraction': round(ignored / total, 6),
-              'regions': boxes, 'regions_total': count}
+              'regions': boxes, 'regions_total': count, 'first_changed_row': min(marks) if marks else None}
     diff = []
     for y in range(base.height):
         row = bytearray(base.rows[y].translate(DIM))
@@ -429,7 +450,7 @@ def load_index(root):
         if not all(isinstance(e[k], str) for k in ('flow', 'step', 'viewport', 'file', 'sha256', 'approved_by',
                                                     'approved_on', 'record_sha256')):
             raise InputError(f'{where}: flow, step, viewport, file, hashes, approver and date must be strings')
-        if not NAME.match(e['flow']) or not STEP.match(e['step']) or not VIEWPORT.match(e['viewport']):
+        if not valid_flow(e['flow']) or not STEP.match(e['step']) or not VIEWPORT.match(e['viewport']):
             raise InputError(f'{where}: invalid flow, step or viewport')
         if e['file'] != baseline_file(e['flow'], e['step'], e['viewport']):
             raise InputError(f'{where}: file must be {baseline_file(e["flow"], e["step"], e["viewport"])}')
@@ -442,6 +463,14 @@ def load_index(root):
             raise InputError(f'{where}: duplicate baseline for flow {key[0]} step {key[1]} at {key[2]}')
         seen.add(key)
     return data['baselines']
+
+
+FLOW_RULE = ('--flow must be a flow id (letters, digits, _ . -), or JOURNEY@VIEWPORT as a flow with viewports '
+             'names its variants, e.g. checkout@phone')
+
+
+def valid_flow(flow):
+    return bool(FLOW.match(flow)) and '..' not in flow
 
 
 def baseline_file(flow, step, viewport):
@@ -470,8 +499,8 @@ def parse_viewport(text):
 
 
 def approve(root, args):
-    if not NAME.match(args.flow) or '..' in args.flow:
-        raise InputError('--flow must be a flow id (letters, digits, _ . -)')
+    if not valid_flow(args.flow):
+        raise InputError(FLOW_RULE)
     if not STEP.match(args.step):
         raise InputError('--step must be a step number, optionally with an actor: 3 or 3-alice')
     viewport = parse_viewport(args.viewport)
@@ -567,8 +596,8 @@ def load_baseline(root, entry, max_ignored):
 
 
 def compare(root, args):
-    if not NAME.match(args.flow) or '..' in args.flow:
-        raise InputError('--flow must be a flow id (letters, digits, _ . -)')
+    if not valid_flow(args.flow):
+        raise InputError(FLOW_RULE)
     if not NAME.match(args.run) or '..' in args.run:
         raise InputError('--run must be a run id: a folder name under .clickthrough/runs/')
     viewport = parse_viewport(args.viewport)
@@ -583,7 +612,7 @@ def compare(root, args):
         if not STEP.match(step):
             raise InputError(f'--step {step}: must be a step number, optionally with an actor')
     entries = {e['step']: e for e in load_index(root) if e['flow'] == args.flow and e['viewport'] == viewport}
-    shots = {}
+    shots, supplied = {}, set()
     flow_dir = run / args.flow
     if flow_dir.is_dir():
         for p in flow_dir.iterdir():
@@ -594,7 +623,13 @@ def compare(root, args):
         step, sep, path = pair.partition('=')
         if not sep or not STEP.match(step) or not path:
             raise InputError('--image must look like STEP=PATH, e.g. 3=shots/step-3.png')
-        shots[step] = Path(path)
+        shot = Path(path)
+        if shot.resolve().is_relative_to((root / BASELINES).resolve()):
+            # Comparing a baseline with itself proves nothing about the run.
+            raise InputError(f'--image {step}={path}: that is an approved baseline under {BASELINES}, not a '
+                             'screenshot of this run')
+        shots[step] = shot
+        supplied.add(step)
     steps = sorted(set(shots) | set(entries), key=step_key)
     if args.step:
         steps = list(dict.fromkeys(args.step))
@@ -608,6 +643,8 @@ def compare(root, args):
         shot = shots.get(step)
         if shot is not None:
             item['image'] = str(shot.resolve().relative_to(root)) if shot.resolve().is_relative_to(root) else shot.name
+            if step in supplied:
+                item['image_supplied'] = True
         if entry is None:
             item.update(verdict='no baseline',
                         reason=f'no approved baseline for this step at {viewport}; a person approves one with '
@@ -632,25 +669,88 @@ def compare(root, args):
         item['baseline_size'] = [base.width, base.height]
         item['image_size'] = [cur.width, cur.height]
         if (base.width, base.height) != (cur.width, cur.height):
-            item.update(verdict='changed', reason=f'size changed: baseline {base.width}x{base.height}, '
-                                                  f'screenshot {cur.width}x{cur.height}')
+            # Still say where: compare the area both images cover, so a defect that changes the page
+            # height (a hidden paragraph, a larger font) is located, not only reported as two sizes.
+            # The step is "changed" whatever the settings, so it is located at no looser tolerance than the
+            # default: a loosened --tolerance must not point the reader away from a real difference.
+            width, height = min(base.width, cur.width), min(base.height, cur.height)
+            tolerance = min(args.tolerance, DEFAULT_TOLERANCE)
+            found, diff = compare_images(crop(base, width, height), crop(cur, width, height), tolerance,
+                                         entry['ignore'], args.max_regions)
+            overlap = {'width': width, 'height': height, 'tolerance': tolerance, **found}
+            reason = f'size changed: baseline {base.width}x{base.height}, screenshot {cur.width}x{cur.height}'
+            if not found['compared_pixels']:
+                reason += f'; nothing in the {width}x{height} area both cover was compared (all of it is ignored)'
+            elif found['changed_pixels']:
+                written = write_diff(root, out_dir, step, width, height, diff, item)
+                if written:
+                    overlap['diff'] = written
+                reason += (f'; in the {width}x{height} area both cover, the pages first differ at row '
+                           f'{found["first_changed_row"]} ({found["changed_pixels"]} changed pixels, '
+                           + (f'diff {written})' if written else f'{item["diff_error"]})'))
+            else:
+                reason += (f'; the {width}x{height} area both cover is the same, so the difference is in the '
+                           'rows or columns only one of them has')
+            item.update(verdict='changed', reason=reason, overlap=overlap)
             results.append(item)
             continue
         found, diff = compare_images(base, cur, args.tolerance, entry['ignore'], args.max_regions)
         item.update(found)
         # Decide on the integer counts: changed_fraction is rounded for display and can round a few
         # changed pixels in a large image down to 0.0.
-        over = found['changed_pixels'] > args.max_changed * found['compared_pixels']
-        item['verdict'] = 'changed' if over else 'same'
+        limit = args.max_changed * found['compared_pixels']
+        # For a whole count, "more than limit" is "more than floor(limit)": the most changed pixels still "same".
+        item.update(tolerance=args.tolerance, max_changed_pixels=int(limit))
+        item['verdict'] = 'changed' if found['changed_pixels'] > limit else 'same'
+        if item['verdict'] == 'same':
+            # Would the defaults have refused it? Then "same" is only the loosened settings' doing.
+            loosened_by = []
+            if found['ignored_pixels'] > DEFAULT_MAX_IGNORED * base.width * base.height:
+                loosened_by.append('--max-ignored')   # at the defaults: cannot compare
+            if args.tolerance > DEFAULT_TOLERANCE or args.max_changed > 0:
+                strict = found['changed_pixels']
+                if args.tolerance != DEFAULT_TOLERANCE:   # a stricter one counts what the defaults do not
+                    strict = compare_images(base, cur, DEFAULT_TOLERANCE, entry['ignore'], 0)[0]['changed_pixels']
+                if strict:
+                    item['changed_pixels_at_defaults'] = strict
+                    loosened_by += [name for name, on in (('--tolerance', args.tolerance > DEFAULT_TOLERANCE),
+                                                          ('--max-changed', args.max_changed > 0)) if on]
+            if loosened_by:
+                item.update(loosened=True, loosened_by=loosened_by)
         if found['changed_pixels']:
-            out_dir.mkdir(parents=True, exist_ok=True)
-            target = out_dir / f'step-{step}-diff.png'
-            target.write_bytes(png_bytes(base.width, base.height, diff))
-            item['diff'] = str(target.relative_to(root))
+            write_diff(root, out_dir, step, base.width, base.height, diff, item)
         results.append(item)
-    return {'flow': args.flow, 'run': args.run, 'viewport': viewport, 'tolerance': args.tolerance,
-            'max_changed_fraction': args.max_changed, 'max_ignored_fraction': args.max_ignored,
+    loosened = [r['step'] for r in results if r.get('loosened')]
+    report = {'flow': args.flow, 'run': args.run, 'viewport': viewport, 'tolerance': args.tolerance,
+              'default_tolerance': DEFAULT_TOLERANCE, 'max_changed_fraction': args.max_changed,
+              'max_ignored_fraction': args.max_ignored}
+    if loosened:
+        report['loosened_steps'] = loosened
+        report['notice'] = (f'step(s) {", ".join(loosened)} are "same" only with loosened settings (--tolerance '
+                            f'{args.tolerance}, --max-changed {args.max_changed}, --max-ignored {args.max_ignored}); '
+                            f'with the defaults (tolerance {DEFAULT_TOLERANCE}, no changed pixel, at most '
+                            f'{DEFAULT_MAX_IGNORED:.0%} ignored) they are not "same"')
+    given = [r['step'] for r in results if r.get('image_supplied') and r['verdict'] == 'same']
+    if given:
+        report['supplied_image_steps'] = given
+        report['image_notice'] = (f'step(s) {", ".join(given)} are "same" on a screenshot supplied by --image, '
+                                  "not the run's own; the recorded assertions say so")
+    return {**report,
             'steps': results, 'assertions': [assertion(args.flow, r, args) for r in results]}
+
+
+def write_diff(root, out_dir, step, width, height, diff, item):
+    """Write the diff PNG and name it in item; a folder that cannot be written is reported, not fatal,
+    so the verdict and its assertion are still recorded."""
+    try:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        target = out_dir / f'step-{step}-diff.png'
+        target.write_bytes(png_bytes(width, height, diff))
+    except OSError as exc:
+        item['diff_error'] = f'diff not written: {exc.strerror or exc}'
+        return None
+    item['diff'] = str(target.relative_to(root))
+    return item['diff']
 
 
 def assertion(flow, r, args):
@@ -659,20 +759,41 @@ def assertion(flow, r, args):
         expected = f'{label} screenshot matches an approved baseline'
         observed = 'NO BASELINE: ' + r['reason']
     else:
+        allowed = (f'at most {r["max_changed_pixels"]} changed pixel(s)' if 'max_changed_pixels' in r
+                   else f'at most {args.max_changed:.4%} of pixels changed')
         expected = (f'{label} screenshot matches the baseline approved by {r["approved_by"]} on {r["approved_on"]} '
-                    f'(per-channel tolerance {args.tolerance}, at most {args.max_changed:.4%} of pixels changed)')
+                    f'(per-channel tolerance {args.tolerance}, {allowed})')
         if r['verdict'] == 'cannot compare':
             observed = 'CANNOT COMPARE: ' + r['reason']
         elif 'changed_pixels' not in r:
             observed = 'CHANGED: ' + r['reason']
         else:
-            observed = (f'{r["verdict"].upper()}: {r["changed_pixels"]} of {r["compared_pixels"]} compared pixels '
+            verdict = 'SAME ONLY WITH LOOSENED SETTINGS' if r.get('loosened') else r['verdict'].upper()
+            observed = (f'{verdict}: {r["changed_pixels"]} of {r["compared_pixels"]} compared pixels '
                         f'changed ({r["changed_fraction"]:.4%}) in {r["regions_total"]} region(s); '
                         f'{r["ignored_fraction"]:.1%} of the image ignored ({r["ignore_regions"]} region(s))')
+            if r.get('changed_pixels_at_defaults'):
+                observed += (f'; with the defaults (tolerance {DEFAULT_TOLERANCE}, no changed pixel) '
+                             f'{r["changed_pixels_at_defaults"]} pixel(s) changed')
+            if '--max-ignored' in r.get('loosened_by', ()):
+                observed += (f'; more than the default {DEFAULT_MAX_IGNORED:.0%} of the image is ignored, so with the '
+                             'defaults it cannot be compared')
             if r.get('diff'):
                 observed += f'; diff {r["diff"]}'
-    return {'expected': expected, 'observed': observed, 'passed': r['verdict'] == 'same',
-            'outcome': r['verdict'].replace(' ', '_'), 'flow': flow, 'step': r['step']}
+            if r.get('diff_error'):
+                observed += f'; {r["diff_error"]}'
+        if r.get('image_supplied'):
+            observed += f"; compared {r['image']}, supplied by --image instead of the run's own screenshot"
+    outcome = 'same_loosened' if r.get('loosened') else r['verdict'].replace(' ', '_')
+    record = {'expected': expected, 'observed': observed, 'passed': r['verdict'] == 'same',
+              'outcome': outcome, 'flow': flow, 'step': r['step']}
+    if r.get('image_supplied'):
+        record['image_supplied'] = r['image']
+        if record['passed']:
+            record['flag'] = IMAGE_FLAG
+    if r.get('loosened'):
+        record.update(flag=LOOSENED_FLAG, loosened_by=r['loosened_by'])   # wins: both mean "not a plain pass"
+    return record
 
 
 def append_assertions(path, items):
@@ -689,6 +810,10 @@ def append_assertions(path, items):
             if not isinstance(existing, list) or (existing and assertion_problem(existing)):
                 raise AssertionsFileError('CT_ASSERTIONS_FILE is not a list of assertions; refusing to overwrite it')
         atomic_json(path, existing + items)
+
+
+def unwritable(target, exc):
+    return f'cannot write CT_ASSERTIONS_FILE {target}: {exc.strerror or exc}'
 
 
 def main(argv=None):
@@ -714,12 +839,15 @@ def main(argv=None):
     cmp_.add_argument('--step', action='append', help='compare only this step (repeatable)')
     cmp_.add_argument('--image', action='append', metavar='STEP=PATH', help='use this screenshot for STEP (repeatable)')
     cmp_.add_argument('--viewport', default='1280x800', help='viewport of the run (default 1280x800)')
-    cmp_.add_argument('--tolerance', type=int, default=16,
-                      help='per-channel difference (0-255) treated as anti-aliasing noise (default 16)')
+    cmp_.add_argument('--tolerance', type=int, default=DEFAULT_TOLERANCE,
+                      help=f'per-channel difference (0-255) not counted as a change (default {DEFAULT_TOLERANCE}); '
+                           'a step that is "same" only because of a higher value is labelled loosened')
     cmp_.add_argument('--max-changed', type=float, default=0.0,
-                      help='fraction of compared pixels allowed to change and still be "same" (default 0)')
-    cmp_.add_argument('--max-ignored', type=float, default=0.25,
-                      help='cannot compare when ignore regions cover more than this fraction (default 0.25)')
+                      help='fraction of compared pixels allowed to change and still be "same" (default 0); '
+                           'a step that is "same" only because of it is labelled loosened')
+    cmp_.add_argument('--max-ignored', type=float, default=DEFAULT_MAX_IGNORED,
+                      help=f'cannot compare when ignore regions cover more than this fraction (default '
+                           f'{DEFAULT_MAX_IGNORED}); a step that is "same" only because of a higher value is labelled loosened')
     cmp_.add_argument('--max-regions', type=int, default=20, help='changed regions listed per step (default 20)')
     args = parser.parse_args(argv)
     root = Path(args.root).resolve()
@@ -740,13 +868,24 @@ def main(argv=None):
                         'passed': False, 'outcome': 'invalid_input'}])
                 except InputError as also:
                     raise InputError(f'{exc}; and {also}')
+                except OSError as also:
+                    raise InputError(f'{exc}; and {unwritable(target, also)}')
             raise
-        if target:
-            append_assertions(target, report['assertions'])
     except InputError as exc:
         print(json.dumps({'error': str(exc)}), file=sys.stderr)
         return 1
     print(json.dumps(report, indent=2))
+    for notice in ('notice', 'image_notice'):
+        if report.get(notice):
+            print('Clickthrough: ' + report[notice], file=sys.stderr)
+    if target:
+        try:
+            append_assertions(target, report['assertions'])
+        except (InputError, OSError) as exc:
+            # The verdicts are printed above; never exit 0 when they were not recorded.
+            problem = str(exc) if isinstance(exc, InputError) else unwritable(target, exc)
+            print(json.dumps({'error': f'{problem}; the verdicts above were not recorded'}), file=sys.stderr)
+            return 1
     return 0 if all(r['verdict'] == 'same' for r in report['steps']) else 4
 
 
