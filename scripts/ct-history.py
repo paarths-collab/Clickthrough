@@ -2,7 +2,7 @@
 """Per-flow stability history and bug-fix verification from run receipts.
 
   ct-history.py flows [--flow ID] [--json] [--fail-on flaky]
-  ct-history.py bugs [--json] [--fail-on regressed]
+  ct-history.py bugs [--json] [--fail-on regressed,unverified_fix,test_changed]
   ct-history.py snapshot [--json]
 
 Read-only over .clickthrough/ except `snapshot`, which appends to its own
@@ -28,7 +28,8 @@ from ct_core import (AGENT_REPORTED, ARTIFACT_TYPES, EXECUTED, assertion_problem
 
 LEDGER = '.clickthrough/history.jsonl'
 STABLE_MIN = 3  # consecutive executed receipts of one outcome before a flow reads as stable
-FAIL_ON = ('regressed', 'flaky')
+FAIL_ON = ('regressed', 'flaky', 'unverified_fix', 'test_changed')
+TEST_CHANGED = ('changed', 'missing', 'moved')  # regression_test statuses that --fail-on test_changed reports
 # Worst first. The overall verdict of a bug that names several flows is the worst of its flows.
 BUG_ORDER = ('regressed', 'fix_not_on_record', 'no_failing_run_before_fix', 'no_passing_run_after_fix',
              'fix_unproven_same_fingerprint', 'fixed_but_unstable', 'fix_agent_reported_only', 'fix_verified')
@@ -43,6 +44,13 @@ BUG_TEXT = {
     'regressed': 'regressed (a failing run after the fix passed)',
     'fix_not_on_record': 'fix point not on record (no receipt for this flow in fixed_in.run or at fixed_in.commit)',
     'fix_unproven_same_fingerprint': 'not verified: every pass after the fix has the same product fingerprint as the last failure',
+}
+REGRESSION_TEXT = {
+    'unchanged': 'regression test unchanged since the proving run',
+    'changed': 'regression test changed since the fix: review the diff',
+    'missing': 'regression test missing: flows.yaml names no test_file for this flow, or the file is gone',
+    'moved': 'regression test moved: flows.yaml names a different file than the one that proved the fix',
+    'unknown': 'regression test not comparable: no executed passing run after the fix recorded a test hash',
 }
 FACT_FIELDS = ('flow_id', 'run_id', 'attempt', 'recorded_at', 'status', 'product_sha256', 'test_sha256',
                'evidence_source', 'commit')
@@ -182,7 +190,11 @@ def make_fact(root, path):
     problems = receipt_problems(root, receipt, run_id)
     if problems:
         return None, {'path': rel, 'flow_id': flow_id, 'problems': problems}
+    executed = receipt.get('evidence_source', EXECUTED) == EXECUTED
+    test_file = receipt.get('test_file')
     fact = {'key': rel, 'flow_id': flow_id, 'run_id': run_id, 'attempt': attempt,
+            # Not a ledger field (the ledger format is unchanged), so a ledger-only fact has no test_file.
+            'test_file': test_file if executed and isinstance(test_file, str) and test_file else None,
             'recorded_at': receipt['recorded_at'], 'status': receipt['status'],
             'product_sha256': receipt['product_sha256'],
             'test_sha256': receipt.get('test_sha256') if receipt.get('evidence_source', EXECUTED) == EXECUTED else None,
@@ -412,7 +424,7 @@ def read_bugs(root):
 
 
 def fixed_in_of(bug):
-    """(run, commit) named by fixed_in. The template shows {commit, run}; the ct-fix skill says a bare commit."""
+    """(run, commit) named by fixed_in. The template and the ct-fix skill use {commit, run}; a bare string is read as a commit."""
     fixed = bug.get('fixed_in')
     if isinstance(fixed, dict):
         run, commit = fixed.get('run'), fixed.get('commit')
@@ -486,9 +498,33 @@ def assess_flow_fix(seq, run, commit):
     return result
 
 
+def regression_test(root, registry_test_file, proving):
+    """Is the test on disk the test that proved the fix? `proving` is the passing_after_fix fact, or None."""
+    result = {'test_file': registry_test_file or None, 'proving_test_file': None, 'proving_test_sha256': None,
+              'current_test_sha256': None, 'status': 'unknown'}
+    if proving:
+        result['proving_test_file'] = proving.get('test_file')
+        result['proving_test_sha256'] = proving.get('test_sha256')
+    try:
+        # An emptied test file is still a file (nonempty=False): it reports as changed, not missing.
+        result['current_test_sha256'] = digest(local_file(root, registry_test_file, nonempty=False))
+    except (OSError, ValueError):
+        result['status'] = 'missing'
+        return result
+    old_file, old_hash = result['proving_test_file'], result['proving_test_sha256']
+    if not old_hash:
+        return result  # nothing recorded the proving test's hash: agent-reported, or no passing run to compare
+    if old_file and os.path.normpath(old_file) != os.path.normpath(registry_test_file):
+        result['status'] = 'moved'
+    else:
+        result['status'] = 'unchanged' if result['current_test_sha256'] == old_hash else 'changed'
+    return result
+
+
 def bugs_report(root):
     facts, invalid, ledger_problems, conflicts = merged_history(root)
     bugs = read_bugs(root)
+    registry = {f['id']: f for f in read_registry_flows(root) or [] if isinstance(f.get('id'), str)}
     by_flow = {}
     for fact in facts.values():
         by_flow.setdefault(fact['flow_id'], []).append(fact)
@@ -510,11 +546,16 @@ def bugs_report(root):
         for flow_id in flows:
             seq = sorted(by_flow.get(flow_id, []), key=order)
             results[flow_id] = assess_flow_fix(seq, run, commit)
+            shown = results[flow_id].get('passing_after_fix')
+            proving = next((f for f in seq if shown and (f['run_id'], f['attempt']) == (shown['run_id'], shown['attempt'])), None)
+            test_file = registry.get(flow_id, {}).get('test_file')
+            results[flow_id]['regression_test'] = regression_test(root, test_file if isinstance(test_file, str) else None, proving)
         overall = min((r['verdict'] for r in results.values()), key=BUG_ORDER.index)
         entry = {'id': bug_id, 'status': bug.get('status'), 'fixed_in': {'run': run, 'commit': commit},
                  'verdict': overall, 'text': BUG_TEXT[overall], 'flows': results}
         if not bug.get('fixed_in') and bug.get('status') == 'fixed':
             entry['note'] = 'status is fixed but fixed_in is empty'
+        entry['regression_test_changed'] = [fid for fid, r in results.items() if r['regression_test']['status'] in TEST_CHANGED]
         out.append(entry)
     return {'bugs': out, 'not_assessable': skipped, 'unattributed_invalid_receipts': [i for i in invalid if not i['flow_id']],
             'invalid_receipts': len(invalid), 'ledger_problems': ledger_problems, 'ledger_conflicts': conflicts}
@@ -612,6 +653,8 @@ def print_bugs(report):
                     print(f"    {label}: {x['run_id']} {x['recorded_at']} product={short(x['product_sha256'])} {x['evidence_source']}{extra}")
             if r.get('uses_ledger_only_facts'):
                 print(f'    some of these facts come from {LEDGER} only')
+            rt = r['regression_test']
+            print(f"    {REGRESSION_TEXT[rt['status']]}" + (f" ({rt['test_file']})" if rt['test_file'] else ''))
     for s in report['not_assessable']:
         print(f"{s['id']}: not assessed; missing {'; '.join(s['missing'])}")
     if report['invalid_receipts']:
@@ -630,8 +673,8 @@ def main(argv=None):
     for sub in (flows, bugs, snap):
         sub.add_argument('--json', action='store_true')
     for sub in (flows, bugs):
-        sub.add_argument('--fail-on', default='', help='comma list of regressed, flaky: exit 3 when present '
-                         '(flaky is checked by `flows`, regressed by `bugs`)')
+        sub.add_argument('--fail-on', default='', help='comma list of regressed, flaky, unverified_fix, test_changed: '
+                         'exit 3 when present (flaky is checked by `flows`, the others by `bugs`)')
     args = parser.parse_args(argv)
     root = Path(args.project).resolve()
     try:
@@ -662,8 +705,16 @@ def main(argv=None):
             printer = print_flows
         else:
             report = bugs_report(root)
-            if 'regressed' in wanted:
-                present = [b['id'] for b in report['bugs'] if b['verdict'] == 'regressed']
+            fixed = [b for b in report['bugs'] if b['status'] == 'fixed']
+            by_condition = {
+                'regressed': [b['id'] for b in report['bugs'] if b['verdict'] == 'regressed'],
+                'unverified_fix': [b['id'] for b in fixed if b['verdict'] != 'fix_verified']
+                + [s['id'] for s in report['not_assessable'] if s['status'] == 'fixed'],
+                'test_changed': [b['id'] for b in fixed if b['regression_test_changed']]}
+            conditions = {name: by_condition[name] for name in wanted if name in by_condition}
+            for ids in conditions.values():
+                present.extend(i for i in ids if i not in present)
+            report['fail_on_conditions'] = conditions
             printer = print_bugs
         report['fail_on'] = {'requested': wanted, 'present': present}
         if args.json:
@@ -671,7 +722,11 @@ def main(argv=None):
         else:
             printer(report)
             if present:
-                print(f"--fail-on: present in {', '.join(map(str, present))}")
+                for name, ids in report.get('fail_on_conditions', {}).items():
+                    if ids:
+                        print(f"--fail-on {name}: {', '.join(map(str, ids))}")
+                if args.command == 'flows':
+                    print(f"--fail-on: present in {', '.join(map(str, present))}")
         return 3 if present else 0
     except (Invalid, OSError) as exc:
         print(f'ct-history: {exc}', file=sys.stderr)
