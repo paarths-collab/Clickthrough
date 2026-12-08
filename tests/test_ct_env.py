@@ -198,6 +198,15 @@ class EnvTest(unittest.TestCase):
             'postgres://u:pw@127.0.0.1/app?host=db.example.com': ('db.example.com',),
             'mysql://u:pw@10.0.0.5:3306/app': ('10.0.0.5',),
             'redis://localhost:6379,cache.example.com:6379': ('cache.example.com',),
+            # A bare host value (a *_HOST variable), with or without a port, and an address.
+            'prod-db.example.com': ('prod-db.example.com',),
+            'prod-db.example.com:5432': ('prod-db.example.com',),
+            '10.0.0.5': ('10.0.0.5',),
+            # Stacked scheme prefixes, and an @ after the authority that must not replace the host.
+            'jdbc:postgresql://prod.example.com:5432/app': ('prod.example.com',),
+            'postgres://prod.example.com/app?options=a@b': ('prod.example.com',),
+            'https://api.prod.example.com/v1?from=ops@corp': ('api.prod.example.com',),
+            'postgres://u@prod.example.com#@x': ('prod.example.com',),
         }
         self.write(run={'env': ['CT_TEST_ALLOWED', 'DATABASE_URL']})
         for value, hidden in refused.items():
@@ -221,7 +230,8 @@ class EnvTest(unittest.TestCase):
         for value in ('postgres://u:p@127.0.0.1/app', 'postgres://u:p@db:5432/app', 'redis://localhost:6379',
                       'postgres://u:p@[::1]:5432/app', 'postgres:///app?host=%2Fvar%2Frun%2Fpostgresql',
                       'sqlite:///tmp/app.db', 'host=localhost dbname=x', 'http://mail.test:8025',
-                      'http://host.docker.internal:9000', 'plain-value'):
+                      'http://host.docker.internal:9000', 'plain-value', 'db:5432', '127.0.0.1:5432', 'v1.2.3',
+                      'jdbc:postgresql://localhost:5432/app'):
             with self.subTest(value=value):
                 seed = self.ct('seed', env={'DATABASE_URL': value})
                 self.assertEqual(seed.returncode, 0, seed.stderr)
@@ -519,6 +529,70 @@ class EnvTest(unittest.TestCase):
         result = self.ct('personas')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('P1', result.stdout)
+
+
+class HealthCheckRedirectTest(unittest.TestCase):
+    """A GET health check never follows a redirect off the machine."""
+
+    def setUp(self):
+        import importlib.util
+        import threading
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        sys.path.insert(0, str(ROOT / 'scripts'))
+        self.addCleanup(sys.path.remove, str(ROOT / 'scripts'))
+        spec = importlib.util.spec_from_file_location('ct_env_mod', SCRIPT)
+        self.env = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.env)
+        self.hits = []
+        hits = self.hits
+
+        class Remote(BaseHTTPRequestHandler):
+            def do_GET(self):
+                hits.append(self.path)
+                self.send_response(200)
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        self.remote = HTTPServer(('127.0.0.1', 0), Remote)
+        remote_port = self.remote.server_address[1]
+
+        class App(BaseHTTPRequestHandler):
+            def do_GET(self):
+                where = (f'http://remote.example.com:{remote_port}/landed' if self.path == '/away'
+                         else '/health-ok' if self.path == '/local' else None)
+                self.send_response(302 if where else 200)
+                if where:
+                    self.send_header('Location', where)
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        self.app = HTTPServer(('127.0.0.1', 0), App)
+        for server in (self.remote, self.app):
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            self.addCleanup(server.server_close)
+            self.addCleanup(server.shutdown)
+        # remote.example.com resolves to the local "remote" server, so following the redirect is observable.
+        real = socket.getaddrinfo
+
+        def fake(host, *args, **kwargs):
+            return real('127.0.0.1' if host == 'remote.example.com' else host, *args, **kwargs)
+        socket.getaddrinfo = fake
+        self.addCleanup(setattr, socket, 'getaddrinfo', real)
+        self.base = f'http://127.0.0.1:{self.app.server_address[1]}'
+
+    def test_redirect_off_the_machine_is_not_followed(self):
+        ok, detail = self.env.check_service({'name': 'api', 'check': 'GET /away'}, self.base, False)
+        self.assertFalse(ok)
+        self.assertIn('redirect', detail)
+        self.assertEqual(self.hits, [])
+
+    def test_redirect_on_the_machine_is_followed(self):
+        ok, detail = self.env.check_service({'name': 'api', 'check': 'GET /local'}, self.base, False)
+        self.assertTrue(ok, detail)
 
 
 if __name__ == '__main__':

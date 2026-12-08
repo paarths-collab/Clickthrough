@@ -55,7 +55,8 @@ personas:
   anything else answering on the port.
 - **`services`** are checked until all pass or `--wait` expires. `GET /path` is
   relative to `base_url` and must answer 200 to 399; `TCP localhost:PORT` must
-  accept a connection. Hosts are loopback only. With no `services`, `GET /` on
+  accept a connection. Hosts are loopback only, and a redirect to another host is
+not followed: the check fails instead. With no `services`, `GET /` on
   `base_url` must answer with anything below 500. A failure prints each failing
   check and the tail of the boot log, and stops what `up` started.
 - **`stop`**: `down` always stops the process group `up` started. Only an
@@ -120,9 +121,13 @@ reads it when present, so adding it to the template is the only change needed.
 ## Where allow-listed variables point
 
 Before `up`, `seed` and `reset`, every `run.env` value that is a URL with a host
-(`scheme://[user[:pw]@]host...`, including a `?host=` parameter and
-comma-separated host lists) or a key/value DSN with `host=`, `hostaddr=`,
-`server=` or `data source=` is checked. These are allowed: `localhost`,
+(`scheme://[user[:pw]@]host...`, stacked schemes such as `jdbc:postgresql://`,
+a `?host=` parameter and comma-separated host lists), a key/value DSN with
+`host=`, `hostaddr=`, `server=` or `data source=`, or a bare dotted host name or
+address with an optional port (`DB_HOST=db.example.com`, `db.example.com:5432`,
+`10.0.0.5`) is checked. An `@` in the path, query or fragment never stands in
+for the host. A bare dotted value is treated as a host even when it is a file
+name such as `app.db`; write a file path with a slash (`./app.db`). These are allowed: `localhost`,
 `127.0.0.0/8`, `::1`, Unix socket paths, single-label names (compose services
 such as `db`), `host.docker.internal`, and names ending in `.localhost` or
 `.test`. Anything else is refused, and the error names the variable only, never
@@ -138,9 +143,8 @@ targets:
 ```
 
 Each declared name that points off the machine is printed as `remote dependency
-(declared): NAME`. Limits: a value that is a bare host name (`DB_HOST=db.example.com`)
-rather than a URL or DSN is not recognised, and a single-label name is trusted to
-be a local container even if your DNS search domain resolves it elsewhere.
+(declared): NAME`. Limit: a single-label name (`db`, `plain-value`) is trusted
+to be a local container even if your DNS search domain resolves it elsewhere.
 
 A stack that runs through service doubles proves the product calls the service
 correctly, not that the real service behaves the same (see
