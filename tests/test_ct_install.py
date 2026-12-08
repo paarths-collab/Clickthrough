@@ -2,6 +2,7 @@
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -223,6 +224,8 @@ class MigrationTest(unittest.TestCase):
             root = Path(tmp)
             (root / '.clickthrough').mkdir()
             (root / '.clickthrough/flows.yaml').write_text(OLD_FLOWS)
+            # An earlier install created the tests folder; the command names it.
+            (root / 'clickthrough-tests').mkdir()
             out = install(root, 'claude')
             self.assertEqual(out.returncode, 0, out.stderr)
             self.assertEqual((root / '.clickthrough/flows.yaml').read_text(), NEW_FLOWS)
@@ -252,6 +255,193 @@ class MigrationTest(unittest.TestCase):
                 self.assertNotEqual(out.returncode, 0)
                 self.assertIn('both %s/ and %s/ exist' % (old, new), out.stderr)
                 self.assertEqual(snapshot(root), before)
+
+
+ANCHORED_FLOWS = (
+    'tf: &tf userflow-tests/F1.spec.ts\n'
+    'run:\n'
+    '  test_command: &c "npx playwright test userflow-tests/"\n'
+    '  ci_command: *c\n'
+    'flows:\n'
+    '  - id: F1\n'
+    '    test_file: *tf\n'
+    '  - id: F2\n'
+    '    test_file: *tf\n')
+
+
+def load_install_module():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location('ct_install', ROOT / 'scripts/ct-install.py')
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def project_files(state):
+    return {k: v for k, v in state.items() if v[0] != 'dir' and not k.startswith('.clickthrough-backups')}
+
+
+class PathRewriteTest(unittest.TestCase):
+    """The registry path migration: anchors, command tokens, safety, line endings, locking."""
+
+    def migrate(self, root, flows, newline='\n'):
+        (root / '.userflow').mkdir()
+        with open(root / '.userflow/flows.yaml', 'w', newline='') as stream:
+            stream.write(flows.replace('\n', newline))
+        (root / 'userflow-tests').mkdir(exist_ok=True)
+        (root / 'userflow-tests/F1.spec.ts').write_text('test\n')
+        return install(root, 'claude')
+
+    def test_value_shared_through_an_anchor_is_rewritten_once(self):
+        import yaml
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out = self.migrate(root, ANCHORED_FLOWS)
+            self.assertEqual(out.returncode, 0, out.stderr)
+            text = (root / '.clickthrough/flows.yaml').read_text()
+            self.assertEqual(text, ANCHORED_FLOWS.replace('userflow-tests/', 'clickthrough-tests/'))
+            data = yaml.safe_load(text)
+            self.assertEqual([f['test_file'] for f in data['flows']], ['clickthrough-tests/F1.spec.ts'] * 2)
+            self.assertEqual(data['run']['ci_command'], 'npx playwright test clickthrough-tests/')
+
+    def test_line_endings_are_kept(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out = self.migrate(root, ANCHORED_FLOWS, newline='\r\n')
+            self.assertEqual(out.returncode, 0, out.stderr)
+            raw = (root / '.clickthrough/flows.yaml').read_bytes()
+            self.assertEqual(raw, ANCHORED_FLOWS.replace('userflow-tests/', 'clickthrough-tests/')
+                             .replace('\n', '\r\n').encode())
+
+    def test_command_tokens_are_rewritten_only_when_they_name_an_existing_path(self):
+        flows = ('run:\n'
+                 '  test_command: pytest -k userflow-tests/login --config=userflow-tests/pw.config.ts userflow-tests/F1.spec.ts\n'
+                 'flows: []\n')
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'userflow-tests').mkdir()
+            (root / 'userflow-tests/pw.config.ts').write_text('config\n')
+            out = self.migrate(root, flows)
+            self.assertEqual(out.returncode, 0, out.stderr)
+            self.assertEqual((root / '.clickthrough/flows.yaml').read_text(), flows.replace(
+                '=userflow-tests/pw', '=clickthrough-tests/pw').replace(' userflow-tests/F1', ' clickthrough-tests/F1'))
+
+    def test_edit_that_cannot_be_verified_fails_the_install_and_restores_everything(self):
+        # The escape names an existing file in the value but not in the text, so a
+        # text edit cannot produce the new value: nothing may be written.
+        flows = 'run:\n  test_command: "run userflow-tests/F\\x31.spec.ts"\nflows: []\n'
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / '.userflow').mkdir()
+            (root / '.userflow/flows.yaml').write_text(flows)
+            (root / 'userflow-tests').mkdir()
+            (root / 'userflow-tests/F1.spec.ts').write_text('test\n')
+            before = snapshot(root)
+            out = install(root, 'claude')
+            self.assertNotEqual(out.returncode, 0)
+            self.assertIn('could not update old folder paths in flows.yaml safely', out.stderr)
+            self.assertIn('restored from', out.stderr)
+            self.assertEqual(project_files(snapshot(root)), project_files(before))
+
+    def test_reinstall_of_a_migrated_project_is_quiet_and_changes_nothing(self):
+        flows = OLD_FLOWS.replace('test_command: "npx playwright test userflow-tests/', 'test_command: "pytest -k userflow-tests/x')
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out = self.migrate(root, flows)
+            self.assertEqual(out.returncode, 0, out.stderr)
+            first = (root / '.clickthrough/flows.yaml').read_bytes()
+            self.assertIn(b'pytest -k userflow-tests/x', first)   # names no path: left alone
+            out = install(root, 'claude')
+            self.assertEqual(out.returncode, 0, out.stderr)
+            self.assertNotIn('paths    ->', out.stdout + out.stderr)
+            self.assertEqual((root / '.clickthrough/flows.yaml').read_bytes(), first)
+
+    def test_rewrite_waits_for_the_registry_lock(self):
+        import fcntl
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / '.clickthrough/runs').mkdir(parents=True)
+            (root / '.clickthrough/flows.yaml').write_text(OLD_FLOWS)
+            (root / 'clickthrough-tests').mkdir()
+            with open(root / '.clickthrough/runs/.registry.lock', 'a') as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                process = subprocess.Popen(['bash', str(ROOT / 'install.sh'), 'claude', str(root)],
+                                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                time.sleep(1.5)
+                self.assertIsNone(process.poll())
+                self.assertEqual((root / '.clickthrough/flows.yaml').read_text(), OLD_FLOWS)
+            stdout, stderr = process.communicate(timeout=60)
+            self.assertEqual(process.returncode, 0, stderr)
+            self.assertEqual((root / '.clickthrough/flows.yaml').read_text(), NEW_FLOWS)
+
+
+class LockSupportTest(unittest.TestCase):
+    def test_file_system_without_locks_is_not_reported_as_a_running_install(self):
+        import errno
+        module = load_install_module()
+        for number in (errno.ENOTSUP, errno.ENOLCK):
+            with self.subTest(errno=number), tempfile.TemporaryDirectory() as tmp:
+                def flock(fd, flags, number=number):
+                    raise OSError(number, os.strerror(number))
+                module.fcntl = type('fcntl', (), {'flock': staticmethod(flock), 'LOCK_EX': 2, 'LOCK_NB': 4})
+                with self.assertRaises(ValueError) as caught:
+                    module.acquire_lock(Path(tmp) / '.ct-install.lock')
+                self.assertIn('does not support file locks', str(caught.exception))
+                self.assertNotIn('another install', str(caught.exception))
+                self.assertEqual(os.listdir(tmp), [])
+
+
+def scripted_pack(base, script):
+    """A pack whose install step is `script` (bash, $2 is the project)."""
+    pack = base / 'pack'
+    (pack / 'scripts').mkdir(parents=True)
+    (pack / 'skills/ct-run').mkdir(parents=True)
+    shutil.copy2(ROOT / 'scripts/ct-install.py', pack / 'scripts/ct-install.py')
+    (pack / 'install.sh').write_text(script)
+    return pack
+
+
+class RecoveryMessageTest(unittest.TestCase):
+    def test_failed_restore_names_the_backup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root = base / 'project'
+            root.mkdir()
+            # The step fails after leaving a folder the rollback cannot delete.
+            pack = scripted_pack(base, 'mkdir -p "$2/.clickthrough/bin/locked"\ntouch "$2/.clickthrough/bin/locked/f"\n'
+                                       'chmod 500 "$2/.clickthrough/bin/locked"\nexit 1\n')
+            try:
+                out = run(root, sys.executable, str(pack / 'scripts/ct-install.py'), 'claude', str(root))
+            finally:
+                locked = root / '.clickthrough/bin/locked'
+                if locked.exists():
+                    locked.chmod(0o700)
+            self.assertNotEqual(out.returncode, 0)
+            backups = list((root / '.clickthrough-backups').iterdir())
+            self.assertEqual(len(backups), 1)
+            self.assertIn(str(backups[0]), out.stderr)
+            self.assertIn('by hand', out.stderr)
+
+    def test_sigterm_during_install_rolls_back_and_names_the_backup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root = base / 'project'
+            root.mkdir()
+            (root / 'CLAUDE.md').write_text('my rules\n')
+            pack = scripted_pack(base, 'echo changed >> "$2/CLAUDE.md"\ntouch "$2/started"\nwhile :; do sleep 0.05; done\n')
+            process = subprocess.Popen([sys.executable, str(pack / 'scripts/ct-install.py'), 'claude', str(root)],
+                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            deadline = time.time() + 20
+            while not (root / 'started').exists():
+                self.assertLess(time.time(), deadline, 'install never started')
+                time.sleep(0.05)
+            process.send_signal(signal.SIGTERM)
+            _, stderr = process.communicate(timeout=30)
+            self.assertEqual(process.returncode, 130, stderr)
+            self.assertEqual((root / 'CLAUDE.md').read_text(), 'my rules\n')
+            self.assertIn('interrupted', stderr)
+            self.assertIn(str(next((root / '.clickthrough-backups').iterdir())), stderr)
+            self.assertFalse((root / '.ct-install.lock').exists())
 
 
 if __name__ == '__main__':

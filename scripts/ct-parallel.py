@@ -10,7 +10,9 @@ Every flow is an ordinary `ct.py run` with its own receipt, its own evidence
 folder and the same pass/fail rules; this tool only starts them, at most
 `--jobs` at a time. `-` reads flow ids from stdin: plain ids (one per line or
 space-separated) or the JSON printed by `ct-affected.py --json`. `{flow_id}`
-and `{test_file}` in the command are replaced for each flow.
+and `{test_file}` in the command are replaced for each flow, from flows.yaml as
+read just before that flow starts; `ct.py run` refuses if the flow changes
+after that read.
 
 Flows with the same `serial_group` in flows.yaml never run at the same time
 (use it for flows that change the same data, account or service). Flows without
@@ -23,7 +25,8 @@ Exit codes (the worst flow outcome wins):
     0    every selected flow ran and passed (or none were selected)
     1    at least one flow ran and failed (its receipt says why)
     2    a flow was not run, or the runner refused or crashed without a receipt,
-         or the arguments or selection were invalid
+         or the arguments or selection were invalid, or ct-parallel itself hit an
+         error (it then stops every running flow and still prints the summary)
     130  interrupted (Ctrl-C or SIGTERM): every running flow was stopped
 
 Needs PyYAML.
@@ -40,7 +43,7 @@ import time
 import uuid
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from ct_core import read_registry  # noqa: E402
+from ct_core import flow_digest, read_registry  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
 RANK = {'pass': 0, 'fail': 1, 'error': 2, 'not_run': 2}
@@ -84,18 +87,37 @@ def selected_ids(args, registry):
 
 
 def launch(job, args, root, folder, command):
-    flow = job['flow']
-    argv = [arg.replace('{flow_id}', flow['id']).replace('{test_file}', flow['test_file']) for arg in command]
-    name = f"{flow['id']}-{uuid.uuid4().hex[:8]}"
+    """Start one flow. Its command is built from flows.yaml as read now, not at
+    startup, and `ct.py run` refuses if the flow changes after this read, so the
+    receipt always names the test file the command ran. Returns False (with a
+    reason) when the flow can no longer be run."""
+    fid = job['flow']['id']
+    try:
+        current = [f for f in read_registry(root)['flows'] if isinstance(f, dict) and f.get('id') == fid]
+    except Exception as exc:  # unreadable or invalid YAML: this flow cannot start, the others go on
+        job['outcome'], job['reason'] = 'error', f'flows.yaml could not be read before start: {exc}'
+        return False
+    if len(current) != 1:
+        job['outcome'], job['reason'] = 'error', f'flow {fid} is no longer in flows.yaml exactly once'
+        return False
+    flow = current[0]
+    if not isinstance(flow.get('test_file'), str) or not flow['test_file']:
+        job['reason'] = 'flow has no test_file (blocked or not written yet)'
+        return False
+    job['flow'] = flow
+    argv = [arg.replace('{flow_id}', fid).replace('{test_file}', flow['test_file']) for arg in command]
+    name = f"{fid}-{uuid.uuid4().hex[:8]}"
     job['stdout'] = folder / (name + '.out')
     job['log'] = folder / (name + '.log')
-    runner = [sys.executable, str(HERE / 'ct.py'), '--project', str(root), 'run', '--flow', flow['id'],
+    runner = [sys.executable, str(HERE / 'ct.py'), '--project', str(root), 'run', '--flow', fid,
               '--run-id', args.run_id, '--target', args.target, '--environment', args.environment,
-              '--timeout', str(args.timeout), *(['--update'] if args.update else []), '--', *argv]
+              '--timeout', str(args.timeout), '--expect-flow-sha256', flow_digest(flow),
+              *(['--update'] if args.update else []), '--', *argv]
     with job['stdout'].open('w') as out, job['log'].open('w') as err:
         # Own process group, so stopping it never touches this tool or its siblings.
         job['process'] = subprocess.Popen(runner, cwd=root, stdout=out, stderr=err, start_new_session=True)
     job['started'], job['clock'] = datetime.now(timezone.utc), time.monotonic()
+    return True
 
 
 def finish(job, root):
@@ -116,7 +138,10 @@ def finish(job, root):
         job['outcome'] = 'pass' if printed['status'] == 'pass' and process.returncode == 0 else 'fail'
     else:
         job['outcome'] = 'error'
-        lines = job['log'].read_text(errors='replace').strip().splitlines()
+        try:
+            lines = job['log'].read_text(errors='replace').strip().splitlines()
+        except OSError:
+            lines = []
         job['reason'] = lines[-1] if lines else f'runner exited {process.returncode} without a result'
 
 
@@ -173,9 +198,16 @@ def main():
         ids = selected_ids(args, registry)
         flows = {f.get('id'): f for f in registry['flows'] if isinstance(f, dict)}
         for fid in ids:
+            # Checked here, before anything starts: a bad value found mid-run would
+            # otherwise stop the tool with flows already running.
+            if not isinstance(fid, str) or not fid.strip():
+                raise Usage(f'flow id {fid!r} in flows.yaml must be a nonempty string; quote it (id: "{fid}")')
             group = flows[fid].get('serial_group')
             if group is not None and (not isinstance(group, str) or not group.strip()):
                 raise Usage(f'{fid}: serial_group must be a nonempty string')
+            test_file = flows[fid].get('test_file')
+            if test_file is not None and not isinstance(test_file, str):
+                raise Usage(f'{fid}: test_file must be a project-relative path string')
     except (Usage, ValueError, OSError) as exc:
         print('ct-parallel: ' + str(exc), file=sys.stderr)
         return 2
@@ -192,6 +224,7 @@ def main():
     pending = [job for job in jobs if job['reason'] is None]
     running = []
     interrupted = False
+    error = None
     try:
         while pending or running:
             busy = {job['flow'].get('serial_group') for job in running} - {None}
@@ -202,29 +235,39 @@ def main():
                     continue
                 pending.remove(job)
                 running.append(job)     # before launching, so an interrupt always finds it
-                launch(job, args, root, folder, command)
+                if not launch(job, args, root, folder, command):
+                    running.remove(job)
+                    continue
                 busy.add(job['flow'].get('serial_group'))
             time.sleep(0.05)
             for job in list(running):
                 if job['process'].poll() is not None:
                     running.remove(job)
                     finish(job, root)
-    except KeyboardInterrupt:
-        interrupted = True
+    except BaseException as exc:  # Ctrl-C, SIGTERM or a bug here: never leave runners behind.
         signal.signal(signal.SIGINT, signal.SIG_IGN)
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        if isinstance(exc, KeyboardInterrupt):
+            interrupted, why = True, 'interrupted'
+        else:
+            error = f'{type(exc).__name__}: {exc}'
+            why = 'stopped after a ct-parallel error'
+            print('ct-parallel: ' + error + '; stopping every running flow', file=sys.stderr)
         stop_all(running)
         for job in running:
+            if 'process' not in job:
+                job['outcome'], job['reason'] = 'error', why + ' while starting'
+                continue
             finish(job, root)
             if job['outcome'] == 'error':
-                job['reason'] = 'interrupted; ' + job['reason']
+                job['reason'] = why + '; ' + job['reason']
         for job in pending:
-            job['reason'] = 'interrupted before it started'
+            job['reason'] = why + ' before it started'
 
     worst = max([RANK[job['outcome']] for job in jobs] or [0])
-    code = 130 if interrupted else worst
+    code = 130 if interrupted else (2 if error else worst)
     summary = {'version': 1, 'run_id': args.run_id, 'target': args.target, 'jobs': args.jobs,
-               'timeout_seconds': args.timeout, 'update': args.update, 'interrupted': interrupted,
+               'timeout_seconds': args.timeout, 'update': args.update, 'interrupted': interrupted, 'error': error,
                'counts': {k: sum(job['outcome'] == k for job in jobs) for k in ('pass', 'fail', 'error', 'not_run')},
                'exit_code': code, 'note': NOTE,
                'flows': [{'id': job['flow']['id'], 'serial_group': job['flow'].get('serial_group'),

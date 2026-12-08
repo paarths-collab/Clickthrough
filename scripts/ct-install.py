@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
 """Validate and back up managed paths before invoking the installer; roll back errors."""
+import contextlib
 from datetime import datetime, timezone
+import errno
 import fcntl
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import uuid
@@ -23,11 +26,21 @@ def acquire_lock(lock):
         fd = os.open(lock, os.O_CREAT | os.O_RDWR | getattr(os, 'O_NOFOLLOW', 0), 0o600)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            owner = os.read(fd, 200).decode(errors='replace').strip()
+        except OSError as exc:
+            if exc.errno in (errno.EWOULDBLOCK, errno.EAGAIN):
+                owner = os.read(fd, 200).decode(errors='replace').strip()
+                os.close(fd)
+                raise ValueError('another install is running in this project (%s); wait for it to finish, then rerun'
+                                 % (owner or 'owner unknown'))
+            # ENOTSUP, ENOLCK and the like: this file system cannot lock files at all.
             os.close(fd)
-            raise ValueError('another install is running in this project (%s); wait for it to finish, then rerun'
-                             % (owner or 'owner unknown'))
+            if not left_behind:
+                with contextlib.suppress(OSError):
+                    os.unlink(lock)
+            raise ValueError('the file system holding %s does not support file locks (%s). The installer will not run '
+                             'without one, because two installs at once could leave the project half-updated. '
+                             'No files changed. Install into a copy of the project on a local disk, then move it back'
+                             % (lock.parent, os.strerror(exc.errno) if exc.errno else exc))
         try:
             current = os.stat(lock)
         except FileNotFoundError:
@@ -63,21 +76,50 @@ def rule_target(root, name):
     return real.relative_to(root).as_posix()
 
 
+class RewriteError(ValueError):
+    pass
+
+
 def old_path_pattern(old):
     # A path token that starts with the old folder: at the start of the value or after
     # whitespace, a quote, `=`, `:`, `,`, `(` or `[`; optionally written as ./old/.
-    return re.compile(r'''(?<![^\s'"=:,(\[])(\./)?''' + re.escape(old) + '/')
+    # Group 2 is the rest of the token, up to whitespace, a quote or a bracket.
+    return re.compile(r'''(?<![^\s'"=:,(\[])(\./)?''' + re.escape(old) + r'''/([^\s'",()\[\]{}]*)''')
 
 
-def rewrite_old_paths(text, renames):
+def rewrite_old_paths(text, renames, root):
     """Rewrite path values that start with a renamed folder, keeping comments and layout.
-    Commands (keys ending in `command`) have each such path token rewritten; any other
-    string is rewritten only when the whole value is one path. Returns (text, changes)."""
+
+    A value that is one path is rewritten. In a command (a key ending in `command`)
+    only tokens naming the folder itself or something that exists under it (at the
+    old or the new name) are rewritten, so other arguments that merely start with
+    the old name stay. A value shared through a YAML anchor is edited once, at the
+    anchor. The result must parse to the old data with exactly those strings
+    changed, or RewriteError is raised and nothing should be written.
+    Returns (text, changes)."""
     import yaml  # Only needed when there is a registry to migrate.
-    patterns = [(old_path_pattern(old), new) for old, new in renames]
-    edits = []
+    root = Path(root)
+    patterns = [(old_path_pattern(old), old, new) for old, new in renames]
+
+    def exists(old, new, rest):
+        parts = PurePosixPath(rest).parts
+        if '..' in parts or (parts and parts[0] == '/'):
+            return False
+        return any(os.path.lexists(root / folder / rest) for folder in (old, new))
+
+    def substitute(value, command):
+        for pattern, old, new in patterns:
+            value = pattern.sub(lambda m, old=old, new=new: m.group(0) if command and not exists(old, new, m.group(2))
+                                else (m.group(1) or '') + new + '/' + m.group(2), value)
+        return value
+
+    edits = {}     # id(node) -> (node, new raw text, old value, new value)
+    seen = set()
 
     def visit(node, key):
+        if id(node) in seen:  # An alias returns the anchored node again: visit it once.
+            return
+        seen.add(id(node))
         if isinstance(node, yaml.MappingNode):
             for k, v in node.value:
                 visit(v, k.value if isinstance(k, yaml.ScalarNode) else None)
@@ -86,23 +128,66 @@ def rewrite_old_paths(text, renames):
                 visit(item, key)
         elif isinstance(node, yaml.ScalarNode) and node.tag == 'tag:yaml.org,2002:str':
             command = isinstance(key, str) and key.endswith('command')
-            if not command and re.search(r'\s', node.value.strip()):
-                return  # Prose, not a path.
-            start, end = node.start_mark.index, node.end_mark.index
-            raw = new_raw = text[start:end]
-            for pattern, new in patterns:
-                if command or pattern.match(node.value.strip()):
-                    new_raw = pattern.sub(lambda m, new=new: (m.group(1) or '') + new + '/', new_raw)
-            if new_raw != raw:
-                edits.append((start, end, new_raw, node.start_mark.line + 1, node.value))
+            if not command and (re.search(r'\s', node.value.strip())
+                                or not any(p.match(node.value.strip()) for p, _, _ in patterns)):
+                return  # Prose, or not a path in a renamed folder.
+            raw = text[node.start_mark.index:node.end_mark.index]
+            new_raw, new_value = substitute(raw, command), substitute(node.value, command)
+            if new_raw != raw or new_value != node.value:
+                edits[id(node)] = (node, new_raw, node.value, new_value)
 
-    visit(yaml.compose(text), None)
-    changes = []
-    for start, end, new_raw, line, value in sorted(edits, reverse=True):
+    document = yaml.compose(text, Loader=yaml.SafeLoader)
+    if document is not None:
+        visit(document, None)
+    if not edits:
+        return text, []
+    spans = sorted((node.start_mark.index, node.end_mark.index, new_raw) for node, new_raw, _, _ in edits.values())
+    for before, after in zip(spans, spans[1:]):
+        if after[0] < before[1]:
+            raise RewriteError('two edits overlap')
+    for start, end, new_raw in reversed(spans):  # right to left: earlier offsets stay valid
         text = text[:start] + new_raw + text[end:]
-    for start, end, new_raw, line, value in sorted(edits):
-        changes.append('line %d: %s -> %s' % (line, value, yaml.safe_load(new_raw)))
+    # What the file must now say: the old document with exactly these strings changed.
+    for node, _, _, new_value in edits.values():
+        node.value = new_value
+    expected = yaml.SafeLoader('').construct_document(document)
+    try:
+        actual = yaml.safe_load(text)
+    except yaml.YAMLError as exc:
+        raise RewriteError('the edited file would not parse (%s)' % str(exc).splitlines()[0])
+    if actual != expected:
+        raise RewriteError('the edited file would change more than the old folder paths')
+    changes = []
+    for node, _, old_value, new_value in sorted(edits.values(), key=lambda e: e[0].start_mark.index):
+        changes.append('line %d: %s -> %s' % (node.start_mark.line + 1, old_value, new_value))
     return text, changes
+
+
+class Failed(ValueError):
+    """An install that stopped; `code` is the exit status (130 when interrupted)."""
+    def __init__(self, message, code=1):
+        super().__init__(message)
+        self.code = code
+
+
+def stop(signum, frame):
+    raise KeyboardInterrupt  # SIGTERM takes the same path as Ctrl-C: roll back, then report
+
+
+@contextlib.contextmanager
+def interrupts_held():
+    """Hold Ctrl-C and SIGTERM so a rollback cannot stop halfway; one that arrives meanwhile is dropped."""
+    held = (signal.SIGINT, signal.SIGTERM)
+    previous = signal.pthread_sigmask(signal.SIG_BLOCK, held)
+    handlers = [(number, signal.getsignal(number)) for number in held]
+    try:
+        yield
+    finally:
+        for number, _ in handlers:
+            signal.signal(number, signal.SIG_IGN)  # discards one that is pending
+        signal.pthread_sigmask(signal.SIG_SETMASK, previous)
+        for number, handler in handlers:
+            signal.signal(number, signal.SIG_DFL if handler is None else handler)
 
 
 def main():
@@ -118,6 +203,76 @@ def main():
     finally:
         lock.unlink()  # Remove while still holding the lock, then release it.
         os.close(lock_fd)
+
+
+def migrate_registry_paths(root, registry, renamed):
+    """Rewrite old folder paths in flows.yaml under the registry lock runners use.
+
+    Quiet and a no-op when the file names no old folder (every reinstall of a
+    migrated project). Raises RewriteError, before writing anything, when the
+    edit cannot be made safely. Returns the change lines to print."""
+    lock_path = registry.parent / 'runs' / '.registry.lock'
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(lock_path, 'a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        with open(registry, encoding='utf-8', newline='') as stream:  # newline='': keep CRLF as it is
+            text = stream.read()
+        if not any(old + '/' in text for old, _ in renamed):
+            return []
+        try:
+            import yaml
+        except ImportError:
+            raise ValueError('PyYAML is needed to update old paths in flows.yaml: pip install pyyaml')
+        try:
+            new_text, changes = rewrite_old_paths(text, renamed, root)
+        except yaml.YAMLError as exc:  # A registry YAML cannot parse is left for ct-check to report.
+            print('paths    -> WARNING: could not read flows.yaml (%s); old folder paths in it were not updated'
+                  % str(exc).splitlines()[0], file=sys.stderr)
+            return []
+        except RewriteError as exc:
+            raise RewriteError('could not update old folder paths in flows.yaml safely: %s. Change them to the new '
+                               'folder names by hand, then rerun' % exc)
+        if changes:
+            tmp = registry.parent / ('.flows-' + uuid.uuid4().hex)
+            try:
+                with open(tmp, 'w', encoding='utf-8', newline='') as stream:
+                    stream.write(new_text)
+                os.chmod(tmp, registry.stat().st_mode & 0o7777)
+                tmp.replace(registry)
+            finally:
+                if tmp.exists():
+                    tmp.unlink()
+        return changes
+
+
+def run_transaction(pack, target, root):
+    """Run install.sh in its own process group, so an interrupt stops all of it before rollback."""
+    process = subprocess.Popen(['bash', str(pack / 'install.sh'), target, str(root), '--transaction'],
+                               start_new_session=True)
+    try:
+        return process.wait()
+    except BaseException:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(process.pid, signal.SIGKILL)
+        process.wait()
+        raise
+
+
+def rollback(root, backup, paths, existed, migrations):
+    # Undo renames first; pre-existing migrated audit data is never deleted.
+    for old, new in reversed(migrations):
+        if not (root / old).exists() and (root / new).exists():
+            (root / new).rename(root / old)
+    for name in reversed(paths):
+        dst = root / name
+        if dst.is_dir() and not dst.is_symlink():
+            shutil.rmtree(dst)
+        elif dst.exists() or dst.is_symlink():
+            dst.unlink()
+        if name in existed:
+            src = backup / name
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copytree(src, dst, symlinks=True) if src.is_dir() else shutil.copy2(src, dst)
 
 
 def install(target, root, pack):
@@ -181,47 +336,39 @@ def install(target, root, pack):
         backed_up = True
         changes = []
         if renamed and registry.is_file() and not registry.is_symlink():
-            text = registry.read_text(encoding='utf-8')
-            try:
-                new_text, changes = rewrite_old_paths(text, renamed)
-            except ImportError:
-                raise ValueError('PyYAML is needed to update old paths in flows.yaml: pip install pyyaml')
-            except Exception as exc:  # A registry YAML cannot parse is left for ct-check to report.
-                print('paths    -> WARNING: could not read flows.yaml (%s); old folder paths in it were not updated'
-                      % str(exc).splitlines()[0], file=sys.stderr)
-            else:
-                if changes:
-                    registry.write_text(new_text, encoding='utf-8')
-        result = subprocess.run(['bash', str(pack / 'install.sh'), target, str(root), '--transaction'])
-        if result.returncode:
+            changes = migrate_registry_paths(root, registry, renamed)
+        if run_transaction(pack, target, root):
             raise ValueError('installer step failed')
     except BaseException as exc:
+        interrupted = isinstance(exc, KeyboardInterrupt)
+        what = 'was interrupted' if interrupted else 'failed (%s)' % (str(exc) or type(exc).__name__)
+        code = 130 if interrupted else 1
         if not backed_up:
-            raise  # Nothing in the project changed yet; a partial backup must not be restored.
-        # Undo renames first; pre-existing migrated audit data is never deleted.
-        for old, new in reversed(migrations):
-            if not (root / old).exists() and (root / new).exists():
-                (root / new).rename(root / old)
-        for name in reversed(paths):
-            dst = root / name
-            if dst.is_dir() and not dst.is_symlink():
-                shutil.rmtree(dst)
-            elif dst.exists() or dst.is_symlink():
-                dst.unlink()
-            if name in existed:
-                src = backup / name
-                dst.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copytree(src, dst, symlinks=True) if src.is_dir() else shutil.copy2(src, dst)
-        if isinstance(exc, ValueError):
-            raise ValueError('installation failed (%s); managed paths restored from %s' % (exc, backup))
-        raise
+            # Nothing in the project changed yet; a partial backup must not be restored.
+            raise Failed('installation %s before any project file changed; the incomplete backup in %s can be deleted'
+                         % (what, backup), code)
+        try:
+            with interrupts_held():
+                rollback(root, backup, paths, existed, migrations)
+        except Exception as error:
+            raise Failed('installation %s, and restoring the managed paths from the backup stopped part-way (%s). '
+                         'Your files as they were before this install are in %s (manifest.json lists them): '
+                         'copy back what is missing or changed by hand' % (what, error, backup), code)
+        raise Failed('installation %s; managed paths restored from %s' % (what, backup), code)
     for change in changes:
         print('paths    -> .clickthrough/flows.yaml ' + change)
     print('Backup of replaced files: ' + str(backup))
 
 
 if __name__ == '__main__':
+    signal.signal(signal.SIGTERM, stop)
     try:
         main()
+    except Failed as exc:
+        print('Install error: ' + str(exc), file=sys.stderr)
+        sys.exit(exc.code)
     except (ValueError, OSError) as exc:
         sys.exit('Install error: ' + str(exc))
+    except KeyboardInterrupt:
+        print('Install error: interrupted before any project file changed', file=sys.stderr)
+        sys.exit(130)
