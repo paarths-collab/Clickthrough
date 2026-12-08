@@ -1,6 +1,7 @@
 ---
 name: ct-run
 description: Check whether a product actually works for the people who use it. Use when asked if a project is ready, done, working, shippable or safe to release; when asked to evaluate, QA, review or find what is broken; or after an agent claims a build is complete. Runs the product for real and tests every user flow end to end (frontend, backend, database, MCP), instead of reviewing code.
+argument-hint: "[auto|discover|continue|recheck|update|fix]"
 ---
 
 # ct-run: is this product usable?

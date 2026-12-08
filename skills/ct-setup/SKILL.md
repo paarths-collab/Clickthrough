@@ -1,6 +1,6 @@
 ---
 name: ct-setup
-description: Set up Clickthrough in the current project - creates the .clickthrough folder (registry, guide, helper scripts), adds the readiness rules to CLAUDE.md or AGENTS.md, and can enable the plugin for every session on this repo, including cloud sessions. Use when asked to set up or install Clickthrough, or when ct-run finds no .clickthrough folder.
+description: Set up Clickthrough in the current project - creates the .clickthrough folder (registry, guide, helper scripts), adds the readiness rules to CLAUDE.md or AGENTS.md, and copies the skills into the repository (claude mode, the default under Claude Code) or enables the Clickthrough plugin for collaborators who install it (plugin mode, not loaded in cloud sessions). Use when asked to set up or install Clickthrough, or when ct-run finds no .clickthrough folder.
 ---
 
 # Set up Clickthrough in this project
@@ -23,14 +23,15 @@ The installer is `install.sh` in the root of the Clickthrough pack.
 
 | Mode | What it does | Use when |
 |---|---|---|
-| `plugin` | `.clickthrough/`, rules in `CLAUDE.md`, and `.claude/settings.json` entries that enable this plugin for the repo. Skills are not copied. The entry does not download the plugin: each collaborator trusts the folder and runs `claude plugin install clickthrough@clickthrough --scope project` once per clone ([install scopes](https://code.claude.com/docs/en/discover-plugins)). Anthropic-hosted cloud sessions do not add the marketplace from the repository, so the skills are absent there ([what carries over](https://code.claude.com/docs/en/cloud-environments)). | Claude Code on machines whose users run that install, and the plugin is how you got these skills. Default there. |
-| `claude` | Copies the skills into `.claude/skills/`, rules in `CLAUDE.md`. These travel with the clone, so cloud sessions get them. Do not also enable the plugin: the skills would load twice. | Claude Code without the plugin, or when cloud sessions need the skills. |
+| `plugin` | `.clickthrough/`, rules in `CLAUDE.md`, and `.claude/settings.json` entries that enable this plugin for the repo. Skills are not copied. The entry does not download the plugin: each collaborator trusts the folder and runs `claude plugin install clickthrough@clickthrough --scope project` once per clone ([install scopes](https://code.claude.com/docs/en/discover-plugins)). Anthropic-hosted cloud sessions do not add the marketplace from the repository, so the skills are absent there ([what carries over](https://code.claude.com/docs/en/cloud-environments)). | Personal or local use of Claude Code, where each collaborator installs the plugin once per clone and nobody needs the skills in cloud sessions. |
+| `claude` | Copies the skills into `.claude/skills/`, rules in `CLAUDE.md`. These travel with the clone, so cloud sessions get them. Do not also enable the plugin: the skills would load twice. | Claude Code. Default there: works for every collaborator and in cloud sessions with no extra install. |
 | `codex` | Copies the skills into `.agents/skills/`, rules in `AGENTS.md`. | Codex. |
 | `cursor` | Same files as `codex`: Cursor reads `.agents/skills/` and `AGENTS.md`. | Cursor. |
 | `both` | `claude` and `codex` together; covers Cursor too. | More than one agent works on this repo. |
 
-If the human named a mode, use it. Otherwise use `plugin` under Claude
-Code, `codex` under Codex, `cursor` under Cursor.
+If the human named a mode, use it. Otherwise use `claude` under Claude
+Code, `codex` under Codex, `cursor` under Cursor. Use `plugin` only when
+the human asks for it.
 
 ## 3. Run it
 
@@ -52,11 +53,18 @@ created or changed (typically `.clickthrough/`, `CLAUDE.md` or `AGENTS.md`,
 
 Tell the human the three ways to use it:
 
-- release check, in a **new** session: "Is this project ready for real
-  users? Use ct-run." (add `auto` to run without stopping for review);
+- release check, in a **new** session: in Claude Code type `/ct-run auto` (runs without
+  stopping for review), `/ct-run` (stops for review after the map and the
+  flow list), `/ct-run discover` (map only, no testing) or `/ct-run recheck`
+  (after fixes). Words after the command reach the skill as its mode. Or
+  ask in words: "Is this project ready for real users? Use ct-run.";
 - quick bug hunt: "Find what is broken for users. Use ct-patterns.";
-- the building session runs `ct-ready-check` before it says "done" (the
+- the building session runs `/ct-ready-check` before it says "done" (the
   rules now say so).
+
+With the plugin the commands are also `/clickthrough:ct-run` and
+`/clickthrough:ct-ready-check`; the short form works unless another
+command already uses that name.
 
 Optional, Claude Code only, and not enabled by the installer: a Stop hook
 (`.clickthrough/bin/ct-hook.py`) that sends the agent back when evidence is

@@ -57,5 +57,32 @@ class MemoryFilesTests(unittest.TestCase):
         self.assertIn("never to the test file", step)
 
 
+class SlashEntryPointTests(unittest.TestCase):
+    def test_setup_defaults_to_copied_skills_and_does_not_promise_cloud_plugin(self):
+        text = read("skills/ct-setup/SKILL.md")
+        self.assertNotIn("including cloud sessions", frontmatter("skills/ct-setup/SKILL.md")["description"])
+        self.assertIn("Otherwise use `claude` under Claude\nCode", text)
+        row = next(line for line in text.splitlines() if line.startswith("| `plugin` |"))
+        self.assertNotIn("Default there", row)
+
+    def test_run_skill_shows_its_modes_in_autocomplete(self):
+        hint = frontmatter("skills/ct-run/SKILL.md")["argument-hint"]
+        modes = section(read("skills/ct-run/SKILL.md"), "Before you start")
+        for mode in re.findall(r"[a-z]+", hint):
+            self.assertIn("- `%s`" % mode, modes)
+
+    def test_readme_and_setup_name_the_slash_entry_points(self):
+        for rel in ("README.md", "skills/ct-setup/SKILL.md"):
+            text = read(rel)
+            self.assertIn("/ct-run auto", text, rel)
+            self.assertIn("/ct-ready-check", text, rel)
+
+    def test_readme_gives_the_two_step_plugin_install(self):
+        text = read("README.md")
+        self.assertIn("/plugin marketplace add paarths-collab/Clickthrough", text)
+        self.assertIn("/plugin install clickthrough@clickthrough", text)
+        self.assertIn("v2.1.275", text)
+
+
 if __name__ == "__main__":
     unittest.main()

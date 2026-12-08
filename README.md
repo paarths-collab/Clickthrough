@@ -44,8 +44,13 @@ It preserves audit records, validates instruction markers, and backs up replaced
 **2. Ask.** In a new session (not the one that built the product):
 
 ```
-Is this project ready for real users? Use ct-run. auto
+/ct-run auto
 ```
+
+That is the Claude Code slash command; `/ct-run` alone stops for your review
+after the map and the flow list. Before a building session says "done", it
+runs `/ct-ready-check`. In other agents, or in words, ask: "Is this project
+ready for real users? Use ct-run. auto"
 
 For a large product, do it in two steps, so you see the whole map before
 any testing starts.
@@ -76,6 +81,12 @@ You may build a local test copy of the product and download the tools it needs, 
 ```
 
 Prefer the Claude Code plugin? `/plugin install clickthrough --marketplace paarths-collab/Clickthrough`
+(Claude Code v2.1.275 or later). On an older version use two steps:
+`/plugin marketplace add paarths-collab/Clickthrough`, then
+`/plugin install clickthrough@clickthrough`. The plugin is per person: cloud
+sessions do not load it, so for a team use the install command above.
+With the plugin the commands are also `/clickthrough:ct-run` and
+`/clickthrough:ct-ready-check`.
 
 **Set up before the rename (user-flow-qa, `uf-*` skills)?** Run the install
 again. It moves `.userflow/` to `.clickthrough/` and `userflow-tests/` to
