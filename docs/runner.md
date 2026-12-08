@@ -39,9 +39,14 @@ python3 .clickthrough/bin/ct.py recheck
 Keep the printed run ID: `CURRENT` is only a convenience for interactive use.
 All seven modes are accepted: review, auto, discover, continue, update, fix,
 recheck. Starting a run never executes tests or changes the product.
-`resume` lists unfinished flows; validation errors also identify stale passes.
-`recheck` lists all flows, conservatively: a changed product invalidates old
-receipts. It does not silently narrow a full release verdict to changed files.
+`status`, `resume` and `recheck` list in `next_flows` every flow that has not
+passed, plus every flow marked `pass` whose receipt is stale, missing, altered
+or whose declared probes did not pass. Those passes are also named in
+`untrusted_passes` (flow id to reasons), `stale_flows` and `evidence_problems`.
+`recheck` also prints `reused_receipts`: passes whose receipts are still valid,
+which it does not rerun. A changed product makes every receipt stale, so
+`recheck` then lists every flow. It does not silently narrow a full release
+verdict to changed files.
 
 Generate inventory after preparing test tooling and before starting the test run:
 

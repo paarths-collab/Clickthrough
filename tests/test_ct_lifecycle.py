@@ -147,12 +147,70 @@ class LifecycleTest(unittest.TestCase):
             ct, runner, run_id = self.ready_project(root)
             out = self.call(root, sys.executable, runner, 'status', '--save', '.clickthrough/runs/' + run_id + '/summary.json')
             self.assertEqual(out.returncode, 0, out.stderr)
+            # A no-op recheck reuses receipts that are still valid (this used to list every flow).
             out = self.call(root, sys.executable, runner, 'recheck')
-            self.assertEqual(json.loads(out.stdout)['next_flows'], ['F1'])
+            self.assertEqual(json.loads(out.stdout)['next_flows'], [])
             (root / 'value.txt').write_text('broken')
             out = self.call(root, sys.executable, str(ct / 'bin/ct-check.py'), '--json', '--require-ready')
             self.assertEqual(out.returncode, 1)
             self.assertTrue(any('stale' in e for e in json.loads(out.stdout)['errors']))
+
+    def summary(self, root, runner, action):
+        out = self.call(root, sys.executable, runner, action)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        return json.loads(out.stdout)
+
+    def test_untouched_ready_project_has_nothing_to_resume(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _, runner, _ = self.ready_project(root)
+            for action in ('status', 'resume'):
+                result = self.summary(root, runner, action)
+                self.assertEqual(result['next_flows'], [])
+                self.assertEqual(result['untrusted_passes'], {})
+                self.assertEqual(result['stale_flows'], [])
+            result = self.summary(root, runner, 'recheck')
+            self.assertEqual((result['next_flows'], result['reused_receipts']), ([], ['F1']))
+
+    def test_stale_pass_is_listed_to_rerun_by_every_action(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _, runner, _ = self.ready_project(root)
+            (root / 'value.txt').write_text('changed product')
+            for action in ('status', 'resume', 'recheck'):
+                result = self.summary(root, runner, action)
+                self.assertEqual(result['next_flows'], ['F1'], action)
+                self.assertEqual(result['stale_flows'], ['F1'], action)
+                self.assertIn('stale', ' '.join(result['untrusted_passes']['F1']), action)
+                self.assertIn('F1', result['evidence_problems'], action)
+                self.assertIn('1 flow', result['next_action'], action)
+            self.assertEqual(self.summary(root, runner, 'recheck')['reused_receipts'], [])
+
+    def test_pass_with_missing_receipt_is_listed_to_rerun(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ct, runner, _ = self.ready_project(root)
+            flow = yaml.safe_load((ct / 'flows.yaml').read_text())['flows'][0]
+            (root / flow['last_run']['result']).unlink()
+            result = self.summary(root, runner, 'resume')
+            self.assertEqual(result['next_flows'], ['F1'])
+            self.assertIn('F1', result['untrusted_passes'])
+
+    def test_pass_whose_probes_did_not_verify_is_listed_to_rerun(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ct, runner, _ = self.ready_project(root)
+            # Stand in for a gate that reports unverified probes while the receipt is valid.
+            (ct / 'bin/ct-check.py').write_text(
+                'import json, subprocess, sys\n'
+                'out = subprocess.run([sys.executable, %r] + sys.argv[1:], capture_output=True, text=True)\n'
+                'data = json.loads(out.stdout)\n'
+                'data["probes_not_verified"] = {"F1": "probe did not pass"}\n'
+                'print(json.dumps(data))\n' % str(ROOT / 'scripts/ct-check.py'))
+            result = self.summary(root, runner, 'resume')
+            self.assertEqual(result['next_flows'], ['F1'])
+            self.assertIn('probe did not pass', ' '.join(result['untrusted_passes']['F1']))
+            self.assertEqual(result['stale_flows'], [])
 
     def gate(self, root, ct):
         out = self.call(root, sys.executable, str(ct / 'bin/ct-check.py'), '--json', '--require-ready')
