@@ -165,8 +165,10 @@ One policy applies to reports and CI:
   the same product fingerprint and flow definition: `CANNOT TELL
   (agent-reported pass after an executed failure on the same product: ...)`.
   Live receipts and the `ct-history.py` ledger are both read, so pruning the
-  failed run does not hide it. An executed pass after such a failure is a
-  warning: rerun with ct-repeat.
+  failed run does not hide it. A failing receipt that no longer validates (a
+  changed artifact, a deleted `run.json`) still counts, as does a ledger record
+  whatever the receipt on disk now says; the gate warns that it was changed.
+  An executed pass after such a failure is a warning: rerun with ct-repeat.
 - Fresh-session review records (`ct-review.py`, see `docs/fresh-review.md`)
   are read from every run folder, not only the current run. An edited or
   malformed record is invalid data. An open critical/high review finding

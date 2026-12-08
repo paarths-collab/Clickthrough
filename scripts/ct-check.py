@@ -551,10 +551,16 @@ def main():
                 failures = []
             for f in passing:
                 fid, definition = f.get("id"), flow_digest(f)
-                same = [x["key"] for x in failures if x["flow_id"] == fid
-                        and x["product_sha256"] == current["product_sha256"] and x["flow_sha256"] in (None, definition)]
-                if not same:
+                matched = [x for x in failures if x["flow_id"] == fid
+                           and x["product_sha256"] == current["product_sha256"] and x["flow_sha256"] in (None, definition)]
+                if not matched:
                     continue
+                same = [x["key"] for x in matched]
+                for x in matched:
+                    # A failing receipt that stopped validating still counts: say so, since it was changed.
+                    if x["problems"]:
+                        warn(f"{fid}: executed failing receipt {x['key']} no longer validates "
+                             f"({'; '.join(x['problems'][:3])}); it still counts as a failure on this product")
                 if sources[fid] == AGENT_REPORTED:
                     overridden[fid] = same
                     warn(f"{fid}: agent-reported pass, but an executed test of this flow failed on the same product "

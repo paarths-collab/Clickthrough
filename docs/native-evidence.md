@@ -165,7 +165,10 @@ product: ...)` and `--json` lists the failing receipts under
 `agent_reported_over_executed_failure`. The gate reads the live receipts and
 the `ct-history.py snapshot` ledger, so pruning the failed run does not hide it;
 a ledger record keeps no flow digest, so it matches on product and flow alone.
-`ct.py record` prints the same warning when it records such a pass. Fix the
+Editing the failed run does not hide it either: a failing receipt that no
+longer validates (a changed artifact, a deleted `run.json`) still counts, as
+does a ledger record whatever the receipt on disk now says, and the gate warns
+that the receipt was changed. `ct.py record` prints the same warning when it records such a pass. Fix the
 product (a new fingerprint) or the test, and run it again.
 
 `--accept-agent-reported` is a choice made by whoever runs the gate, for that

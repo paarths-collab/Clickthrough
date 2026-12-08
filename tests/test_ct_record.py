@@ -395,6 +395,60 @@ class RecordTest(unittest.TestCase):
             self.assertEqual(code, 2, result)
             self.assertIn('agent-reported pass after an executed failure on the same product: F1', result['verdict'])
 
+    def tampered_failure_then_walk(self, root, tamper, snapshot=False):
+        """An executed failure, optionally snapshotted into the ledger, then tampered with; then a walked pass
+        in a new run on the same product. Returns the gate's (code, result)."""
+        failed_run = self.project(root, test_file=True)
+        self.execute(root, failed_run, passing=False)
+        failing = self.receipt_path(root)
+        if snapshot:
+            out = self.call(root, sys.executable, str(ROOT / 'scripts/ct-history.py'), 'snapshot', '--json')
+            self.assertEqual(json.loads(out.stdout)['appended'], 1, out.stdout + out.stderr)
+        tamper(root, failed_run, failing)
+        run_id = self.new_run(root)
+        out = self.record(root, run_id, *self.walk(root, run_id))
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn('failed in an executed test on the same product', out.stderr)
+        return self.gate(root, '--require-ready', '--accept-agent-reported')
+
+    def assert_still_blocked(self, code, result):
+        self.assertEqual(code, 2, result)
+        self.assertIn('agent-reported pass after an executed failure on the same product: F1', result['verdict'])
+        self.assertTrue(any('no longer validates' in w and 'still counts as a failure' in w
+                            for w in result['warnings']), result['warnings'])
+
+    @staticmethod
+    def edit_output(root, run_id, receipt):
+        output = receipt.parent / 'output.txt'
+        output.write_bytes(output.read_bytes() + b'x')
+
+    @staticmethod
+    def delete_run_json(root, run_id, receipt):
+        (root / '.clickthrough/runs' / run_id / 'run.json').unlink()
+
+    def test_changing_the_failing_runs_output_does_not_hide_the_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assert_still_blocked(*self.tampered_failure_then_walk(Path(tmp), self.edit_output))
+
+    def test_deleting_the_failing_runs_run_json_does_not_hide_the_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assert_still_blocked(*self.tampered_failure_then_walk(Path(tmp), self.delete_run_json))
+
+    def test_a_ledger_failure_counts_when_its_live_receipt_was_tampered_with(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assert_still_blocked(*self.tampered_failure_then_walk(Path(tmp), self.edit_output, snapshot=True))
+
+    def test_a_ledger_failure_counts_when_its_receipt_was_rewritten_as_a_pass(self):
+        def rewrite(root, run_id, receipt):
+            data = json.loads(receipt.read_text())
+            data.update(status='pass', exit_code=0, assertions=[dict(a, passed=True) for a in data['assertions']])
+            receipt.write_text(json.dumps(data))
+        with tempfile.TemporaryDirectory() as tmp:
+            code, result = self.tampered_failure_then_walk(Path(tmp), rewrite, snapshot=True)
+            self.assertEqual(code, 2, result)
+            self.assertTrue(any('no longer matches its ct-history ledger record' in w for w in result['warnings']),
+                            result['warnings'])
+
     def test_update_edits_only_this_flows_result_in_place(self):
         # Comments and other changes made while the walk was recorded survive;
         # the old whole-file rewrite dropped the comments and refused any change.
