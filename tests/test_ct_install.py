@@ -1,4 +1,5 @@
 """Installer recovery, symlinked rule files, run defaults and rename migration."""
+import json
 import os
 from pathlib import Path
 import shutil
@@ -546,6 +547,213 @@ class HonestPluginInstallTest(unittest.TestCase):
             pins = (root / '.clickthrough/browser-requirements.txt').read_text()
             self.assertIn('playwright==1.58.0', pins)
             self.assertIn('v1.58.0', (root / '.clickthrough/sandbox/Dockerfile').read_text())
+
+
+def example_stop_entries():
+    return json.loads((ROOT / 'hooks/claude-code-stop-hook.example.json').read_text())['hooks']['Stop']
+
+
+def install_with(root, mode, *flags, pack=ROOT):
+    return run(root, 'bash', str(Path(pack) / 'install.sh'), mode, str(root), *flags)
+
+
+def clickthrough_stop_entries(settings):
+    return [group for group in settings['hooks']['Stop']
+            if any('ct-hook.py' in ' '.join([h.get('command', '')] + h.get('args', [])) for h in group['hooks'])]
+
+
+class WithHookTest(unittest.TestCase):
+    """--with-hook merges the Stop hook into project settings; nothing else ever touches them."""
+
+    def test_fresh_project_gets_exactly_the_example_entry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out = install_with(root, 'claude', '--with-hook')
+            self.assertEqual(out.returncode, 0, out.stderr)
+            settings = json.loads((root / '.claude/settings.json').read_text())
+            self.assertEqual(settings, {'hooks': {'Stop': example_stop_entries()}})
+            self.assertIn('added the Clickthrough Stop hook', out.stdout)
+
+    def test_existing_settings_and_hooks_are_kept_and_a_rerun_changes_nothing(self):
+        other = {'matcher': '', 'hooks': [{'type': 'command', 'command': 'echo other-stop-hook'}]}
+        before = {'permissions': {'allow': ['Bash(npm test)']}, 'model': 'some-model',
+                  'hooks': {'PreToolUse': [{'matcher': 'Bash', 'hooks': [{'type': 'command', 'command': 'true'}]}],
+                            'Stop': [other]}}
+        for mode in ('claude', 'both', 'plugin'):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / '.claude').mkdir()
+                (root / '.claude/settings.json').write_text(json.dumps(before))
+                out = install_with(root, mode, '--with-hook')
+                self.assertEqual(out.returncode, 0, out.stderr)
+                after = json.loads((root / '.claude/settings.json').read_text())
+                for key in ('permissions', 'model'):
+                    self.assertEqual(after[key], before[key])
+                self.assertEqual(after['hooks']['PreToolUse'], before['hooks']['PreToolUse'])
+                self.assertEqual(after['hooks']['Stop'][0], other)
+                self.assertEqual(clickthrough_stop_entries(after), example_stop_entries())
+                if mode == 'plugin':
+                    self.assertTrue(after['enabledPlugins']['clickthrough@clickthrough'])
+                first = (root / '.claude/settings.json').read_bytes()
+                out = install_with(root, mode, '--with-hook')
+                self.assertEqual(out.returncode, 0, out.stderr)
+                self.assertIn('already in', out.stdout)
+                self.assertEqual((root / '.claude/settings.json').read_bytes(), first)
+
+    def test_a_hook_already_naming_the_script_is_not_added_again(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / '.claude').mkdir()
+            own = '{"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "python3 .clickthrough/bin/ct-hook.py"}]}]}}'
+            (root / '.claude/settings.json').write_text(own)
+            self.assertEqual(install_with(root, 'claude', '--with-hook').returncode, 0)
+            self.assertEqual((root / '.claude/settings.json').read_text(), own)
+
+    def test_settings_the_merge_cannot_handle_are_refused_before_any_change(self):
+        for text in ('{"hooks": []}', '{"hooks": {"Stop": {}}}', '{not json', '[]'):
+            with self.subTest(text=text), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                self.assertEqual(install(root, 'claude').returncode, 0)
+                (root / '.claude/settings.json').write_text(text)
+                (root / 'CLAUDE.md').write_text('changed rules, must survive\n')
+                state = snapshot(root)
+                out = install_with(root, 'claude', '--with-hook')
+                self.assertNotEqual(out.returncode, 0)
+                self.assertIn('No files changed', out.stderr)
+                self.assertEqual(snapshot(root), state)
+
+    def test_failure_after_the_merge_restores_the_settings(self):
+        for existing in (None, '{"model": "kept"}'):
+            with self.subTest(existing=existing), tempfile.TemporaryDirectory() as tmp:
+                base = Path(tmp)
+                root = base / 'project'
+                root.mkdir()
+                if existing is not None:
+                    (root / '.claude').mkdir()
+                    (root / '.claude/settings.json').write_text(existing)
+                # The step fails only once it has seen the merged hook, so the merge did happen.
+                pack = scripted_pack(base, 'grep -q ct-hook.py "$2/.claude/settings.json" || exit 9\nexit 1\n')
+                (pack / 'hooks').mkdir()
+                shutil.copy2(ROOT / 'hooks/claude-code-stop-hook.example.json', pack / 'hooks')
+                out = run(root, sys.executable, str(pack / 'scripts/ct-install.py'), 'claude', str(root), '--with-hook')
+                self.assertNotEqual(out.returncode, 0)
+                self.assertIn('restored', out.stderr)
+                settings = root / '.claude/settings.json'
+                if existing is None:
+                    self.assertFalse(settings.exists())
+                else:
+                    self.assertEqual(settings.read_text(), existing)
+
+    def test_without_the_flag_settings_are_never_created_or_changed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.assertEqual(install(root, 'claude').returncode, 0)
+            self.assertFalse((root / '.claude/settings.json').exists())
+            (root / '.claude/settings.json').write_text('{"model": "x"}')
+            self.assertEqual(install(root, 'both').returncode, 0)
+            self.assertEqual((root / '.claude/settings.json').read_text(), '{"model": "x"}')
+
+    def test_flag_is_refused_for_modes_without_claude_code(self):
+        for mode in ('codex', 'cursor'):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
+                out = install_with(Path(tmp), mode, '--with-hook')
+                self.assertNotEqual(out.returncode, 0)
+                self.assertIn('No files changed', out.stderr)
+                self.assertEqual(os.listdir(tmp), [])
+
+    def test_unknown_option_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = install_with(Path(tmp), 'claude', '--with-hoook')
+            self.assertNotEqual(out.returncode, 0)
+            self.assertIn('--with-hook', out.stderr)
+            self.assertEqual(os.listdir(tmp), [])
+
+    def test_usage_lists_the_option(self):
+        out = run(ROOT, 'bash', str(ROOT / 'install.sh'))
+        self.assertEqual(out.returncode, 2)
+        self.assertIn('--with-hook', out.stdout)
+
+
+MCP_ENTRY = {'command': 'python3', 'args': ['${CLAUDE_PROJECT_DIR:-.}/.clickthrough/bin/ct-mcp.py',
+                                            '--project', '${CLAUDE_PROJECT_DIR:-.}']}
+
+
+class WithMcpTest(unittest.TestCase):
+    """--with-mcp registers the read-only server in the project's .mcp.json and nowhere else."""
+
+    def test_fresh_project_gets_exactly_the_entry_and_a_rerun_changes_nothing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out = install_with(root, 'claude', '--with-mcp')
+            self.assertEqual(out.returncode, 0, out.stderr)
+            self.assertEqual(json.loads((root / '.mcp.json').read_text()), {'mcpServers': {'clickthrough': MCP_ENTRY}})
+            self.assertIn('approve', out.stdout)
+            self.assertFalse((root / '.claude/settings.json').exists())
+            first = (root / '.mcp.json').read_bytes()
+            out = install_with(root, 'claude', '--with-mcp')
+            self.assertEqual(out.returncode, 0, out.stderr)
+            self.assertEqual((root / '.mcp.json').read_bytes(), first)
+
+    def test_other_servers_and_keys_are_kept(self):
+        other = {'command': 'node', 'args': ['server.js'], 'env': {'A': '1'}}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / '.mcp.json').write_text(json.dumps({'mcpServers': {'other': other}, 'extra': True}))
+            self.assertEqual(install_with(root, 'both', '--with-mcp', '--with-hook').returncode, 0)
+            data = json.loads((root / '.mcp.json').read_text())
+            self.assertEqual(data, {'mcpServers': {'other': other, 'clickthrough': MCP_ENTRY}, 'extra': True})
+            self.assertEqual(clickthrough_stop_entries(json.loads((root / '.claude/settings.json').read_text())),
+                             example_stop_entries())
+
+    def test_conflicting_or_unreadable_file_is_refused_before_any_change(self):
+        for text in ('{"mcpServers": {"clickthrough": {"command": "something-else"}}}', '{"mcpServers": []}', '{nope'):
+            with self.subTest(text=text), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                self.assertEqual(install(root, 'claude').returncode, 0)
+                (root / '.mcp.json').write_text(text)
+                state = snapshot(root)
+                out = install_with(root, 'claude', '--with-mcp')
+                self.assertNotEqual(out.returncode, 0)
+                self.assertIn('No files changed', out.stderr)
+                self.assertEqual(snapshot(root), state)
+
+    def test_without_the_flag_no_mcp_file_is_written(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.assertEqual(install_with(root, 'claude', '--with-hook').returncode, 0)
+            self.assertFalse((root / '.mcp.json').exists())
+
+    def test_failure_after_the_merge_removes_the_new_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root = base / 'project'
+            root.mkdir()
+            pack = scripted_pack(base, 'grep -q ct-mcp.py "$2/.mcp.json" || exit 9\nexit 1\n')
+            out = run(root, sys.executable, str(pack / 'scripts/ct-install.py'), 'claude', str(root), '--with-mcp')
+            self.assertNotEqual(out.returncode, 0)
+            self.assertIn('restored', out.stderr)
+            self.assertFalse((root / '.mcp.json').exists())
+
+    def test_registered_command_starts_the_server_and_lists_its_tools(self):
+        from test_ct_mcp import Session
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.assertEqual(install_with(root, 'claude', '--with-mcp').returncode, 0)
+            entry = json.loads((root / '.mcp.json').read_text())['mcpServers']['clickthrough']
+            args = [a.replace('${CLAUDE_PROJECT_DIR:-.}', str(root)) for a in entry['args']]
+            self.assertEqual(entry['command'], 'python3')
+            session = Session.__new__(Session)  # the MCP tests' harness, started with this exact command line
+            session.process = subprocess.Popen([sys.executable, *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                               stderr=subprocess.PIPE, text=True)
+            session.lines, session.next_id = [], 0
+            self.addCleanup(session.dispose)
+            self.assertEqual(session.handshake()['result']['serverInfo']['name'], 'clickthrough')
+            names = {tool['name'] for tool in session.request('tools/list')['result']['tools']}
+            self.assertIn('ct_status', names)
+            self.assertIn('ct_check', names)
+
+    def test_usage_lists_the_option(self):
+        self.assertIn('--with-mcp', run(ROOT, 'bash', str(ROOT / 'install.sh')).stdout)
 
 
 if __name__ == '__main__':

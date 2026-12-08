@@ -162,6 +162,14 @@ class HookTest(unittest.TestCase):
         self.assertEqual(hook['type'], 'command')
         self.assertTrue(hook['args'][0].endswith('.clickthrough/bin/ct-hook.py'))
 
+    def test_example_configuration_is_valid_session_start_hook_json(self):
+        config = json.loads((ROOT / 'hooks/claude-code-session-start-hook.example.json').read_text())
+        group = config['hooks']['SessionStart'][0]
+        self.assertEqual(group['matcher'], 'startup|resume|compact')
+        hook = group['hooks'][0]
+        self.assertEqual(hook['type'], 'command')
+        self.assertTrue(hook['args'][0].endswith('.clickthrough/bin/ct-hook.py'))
+
 
 def stub_checker(errors=(), flows=()):
     """A checker script that prints a fixed report, so the test can tell which copy ran."""
@@ -291,6 +299,96 @@ class HookWorktreeTest(unittest.TestCase):
         result = self.hook(a, cwd=a / 'vendor/lib', project_dir=self.base)
         self.assertEqual(result.get('decision'), 'block', result)
         self.assertIn('FA', result['reason'])
+
+
+class HookSessionStartTest(unittest.TestCase):
+    """SessionStart adds a short resume note, or `{}`; it never blocks, fails or writes."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+
+    def project(self, checker, registry=True):
+        root = self.root
+        (root / '.clickthrough/bin').mkdir(parents=True)
+        (root / 'app.py').write_text('print(1)\n')
+        if registry:
+            (root / '.clickthrough/flows.yaml').write_text(yaml.safe_dump({'version': 2, 'flows': [{'id': 'F1', 'status': 'untested'}]}))
+        shutil.copy2(ROOT / 'scripts/ct-hook.py', root / '.clickthrough/bin/ct-hook.py')
+        shutil.copy2(ROOT / 'scripts/ct_core.py', root / '.clickthrough/bin/ct_core.py')
+        (root / '.clickthrough/bin/ct-check.py').write_text(checker)
+        (root / '.clickthrough/bin/ct.py').write_text('print("stub")\n')
+        return root
+
+    def hook(self, **env):
+        payload = {'session_id': 's1', 'cwd': str(self.root), 'hook_event_name': 'SessionStart', 'source': 'startup'}
+        full = {k: v for k, v in os.environ.items() if k != 'CLAUDE_PROJECT_DIR'}
+        full.update(env)
+        out = subprocess.run([sys.executable, str(self.root / '.clickthrough/bin/ct-hook.py')], cwd=self.root, text=True,
+                             capture_output=True, env=full, input=json.dumps(payload))
+        self.assertEqual(out.returncode, 0, out.stderr)
+        return json.loads(out.stdout)
+
+    def audit(self):
+        return stub_checker(errors=['F3: stale result; product content changed'],
+                            flows=[{'id': 'F1', 'status': 'untested'}, {'id': 'F2', 'status': 'untested'},
+                                   {'id': 'F3', 'status': 'pass'}])
+
+    def test_reports_counts_ids_and_resume_command(self):
+        self.project(self.audit())
+        result = self.hook()
+        output = result['hookSpecificOutput']
+        self.assertEqual(output['hookEventName'], 'SessionStart')
+        text = output['additionalContext']
+        for needle in ('audit is in progress', 'F1', 'F2', 'F3', '2 untested', '1 stale', '0 failing',
+                       'python3 .clickthrough/bin/ct.py resume'):
+            self.assertIn(needle, text)
+        self.assertLessEqual(len(text), 1500)
+
+    def test_without_an_installed_runner_the_command_points_next_to_the_hook(self):
+        root = self.project(self.audit())
+        (root / '.clickthrough/bin/ct.py').unlink()
+        text = self.hook()['hookSpecificOutput']['additionalContext']
+        self.assertIn(str(Path(self.root / '.clickthrough/bin').resolve() / 'ct.py') + ' resume', text)
+
+    def test_next_notes_are_mentioned_only_when_the_file_exists(self):
+        root = self.project(self.audit())
+        self.assertNotIn('next.md', self.hook()['hookSpecificOutput']['additionalContext'])
+        (root / '.clickthrough/next.md').write_text('pick up at F2\n')
+        text = self.hook()['hookSpecificOutput']['additionalContext']
+        self.assertIn('.clickthrough/next.md', text)
+        self.assertIn('last session', text)
+
+    def test_no_registry_or_nothing_to_do_prints_empty_object(self):
+        self.project(self.audit(), registry=False)
+        self.assertEqual(self.hook(), {})
+        (self.root / '.clickthrough/bin/ct-check.py').write_text(stub_checker(flows=[{'id': 'F1', 'status': 'pass'}]))
+        (self.root / '.clickthrough/flows.yaml').write_text(yaml.safe_dump({'version': 2, 'flows': [{'id': 'F1', 'status': 'pass'}]}))
+        self.assertEqual(self.hook(), {})
+
+    def test_checker_crash_garbage_and_timeout_print_empty_object(self):
+        root = self.project('raise SystemExit(5)\n')
+        checker = root / '.clickthrough/bin/ct-check.py'
+        for body, env in (('raise SystemExit(5)\n', {}), ('print("not json")\n', {}),
+                          ('import time\ntime.sleep(60)\n', {'CT_HOOK_TIMEOUT': '1'})):
+            with self.subTest(body=body):
+                checker.write_text(body)
+                self.assertEqual(self.hook(**env), {})
+
+    def test_writes_nothing(self):
+        self.project(self.audit())
+        self.assertIn('hookSpecificOutput', self.hook())
+        self.assertFalse((self.root / '.clickthrough/runs').exists())
+
+    def test_many_flows_stay_within_the_cap_and_list_five_ids(self):
+        flows = [{'id': f'FLOW-{n:03d}-' + 'x' * 80, 'status': 'untested'} for n in range(300)]
+        self.project(stub_checker(flows=flows))
+        text = self.hook()['hookSpecificOutput']['additionalContext']
+        self.assertLessEqual(len(text), 1500)
+        self.assertIn('300 untested', text)
+        self.assertEqual(text.count('FLOW-'), 5)
+        self.assertNotIn('x' * 41, text)  # each id is cut to 40 characters
 
 
 FAKE_CHECKER = '''import json, os

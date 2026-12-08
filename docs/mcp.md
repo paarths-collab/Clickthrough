@@ -67,44 +67,80 @@ Three review nits, each decided:
 
 The server speaks MCP over stdio: the client starts it as a child process and
 exchanges newline-delimited JSON-RPC messages on its standard input and output.
-Point `--project` at the product root (the directory that contains
-`.clickthrough/`). The project is fixed when the server starts. The command
-below uses the copy the installer puts in the product,
-`.clickthrough/bin/ct-mcp.py`; use the path to `scripts/ct-mcp.py` of a pack
-checkout instead if you run it from there.
+`--project` names the product root (the directory that contains
+`.clickthrough/`); it is fixed when the server starts. The installer copies the
+server into the product as `.clickthrough/bin/ct-mcp.py` in every mode.
 
-Claude Code (syntax from <https://code.claude.com/docs/en/mcp>: options first,
-then `--`, then the server command):
+### With the installer (Claude Code, project scope)
 
 ```bash
-claude mcp add --transport stdio clickthrough -- python3 /path/to/product/.clickthrough/bin/ct-mcp.py --project /path/to/product
+./install.sh claude /path/to/product --with-mcp
 ```
 
-Add `--scope project` to write it to the product's `.mcp.json` for the team
-(Claude Code asks each person to approve a project-scoped server), or
-`--scope user` to make it available in every project. Then run `/mcp` in a
-session, or `claude mcp list`, to see whether it connected.
-
-The same entry as a `.mcp.json` file at the product root. Claude Code sets
-`CLAUDE_PROJECT_DIR` for the servers it starts but not in its own environment,
-so a `${...}` reference in a project file needs a default:
+(`both` and `plugin` mode take the flag too; it can be combined with
+`--with-hook`.) This adds one entry to `.mcp.json` at the product root, the
+file Claude Code uses for project-scoped servers ("storing configurations in a
+`.mcp.json` file at your project's root directory",
+<https://code.claude.com/docs/en/mcp>, project scope):
 
 ```json
 {
   "mcpServers": {
     "clickthrough": {
       "command": "python3",
-      "args": [".clickthrough/bin/ct-mcp.py", "--project", "${CLAUDE_PROJECT_DIR:-.}"]
+      "args": ["${CLAUDE_PROJECT_DIR:-.}/.clickthrough/bin/ct-mcp.py", "--project", "${CLAUDE_PROJECT_DIR:-.}"]
     }
   }
 }
 ```
 
-Relative paths resolve against the directory the client starts the server in,
-which is not guaranteed to be the product root; an absolute path to the script
-is the safer choice, and a client that does not expand `${...}` needs an
-absolute `--project` too. Use the Python that has PyYAML installed.
-`--timeout SECONDS` (default 60) bounds each child command.
+- **Why `${CLAUDE_PROJECT_DIR:-.}`.** Claude Code sets `CLAUDE_PROJECT_DIR` in
+  the server's environment but not in its own, so a reference to it in the
+  `command` or `args` of a project `.mcp.json` "requires a default such as
+  `${CLAUDE_PROJECT_DIR:-.}`" (same page, environment variable expansion). The
+  entry therefore points at the installed copy wherever the product is cloned,
+  with no machine-specific path in a committed file.
+- **Approval.** Claude Code "prompts for approval in interactive sessions before
+  using project-scoped servers from `.mcp.json` files" (same page). Each person
+  approves `clickthrough` once; `claude mcp reset-project-choices` resets the
+  choice. The same page says `claude -p` runs, Agent SDK sessions and cloud
+  sessions outside a project's threads load project servers without asking.
+- **Cloud sessions.** A committed `.mcp.json` is loaded by a cloud session with
+  one repository, while servers added with `claude mcp add` at the default local
+  scope or the user scope live in `~/.claude.json` on your machine and are not
+  (<https://code.claude.com/docs/en/cloud-environments>, "What carries over from
+  your setup"). Commit `.mcp.json` to get the server there.
+- **Python and PyYAML.** The entry runs `python3` from `PATH`. The server imports
+  PyYAML when it starts and exits with a one-line message if it is missing, so
+  that `python3` needs PyYAML (`python3 .clickthrough/bin/ct.py doctor` checks
+  it). If your PyYAML lives in another interpreter, change `command` to it.
+- **Safe to rerun.** Other servers and keys in `.mcp.json` are kept. When the
+  same `clickthrough` entry is already there nothing is written, so a rerun leaves
+  the file byte-identical. A `clickthrough` entry with different contents, a file
+  that is not valid JSON, or an `mcpServers` that is not an object is refused
+  before anything changes ("No files changed"). The file is backed up with the
+  other managed paths, written in one step, and restored if the install fails.
+  Without `--with-mcp` the installer never writes `.mcp.json`, and it never
+  writes `~/.claude.json`.
+
+Run `/mcp` in a session, or `claude mcp list`, to see whether it connected.
+
+### By hand, or in another client
+
+The same entry can be added with the CLI (syntax from
+<https://code.claude.com/docs/en/mcp>: options first, then `--`, then the
+server command), run from the product root:
+
+```bash
+claude mcp add --scope project --transport stdio clickthrough -- python3 .clickthrough/bin/ct-mcp.py --project .
+```
+
+Without `--scope project` the entry goes to `~/.claude.json` for you alone and
+does not reach cloud sessions. Relative paths resolve against the directory the
+client starts the server in, which is not guaranteed to be the product root;
+prefer the `${CLAUDE_PROJECT_DIR:-.}` form above, or absolute paths in a client
+that does not expand `${...}`. `--timeout SECONDS` (default 60) bounds each
+child command.
 
 Other MCP clients take the same command and arguments in their own
 configuration. Nothing is written to standard output except protocol messages;

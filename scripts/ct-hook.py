@@ -11,6 +11,11 @@ run it allows, says the result is unverified, and does not remember that
 outcome, so the next stop checks again. It only reads and reports: it never
 edits the product, the registry or settings, and never runs the project's
 tests. Its one write is a small state file under .clickthrough/runs/.
+
+On SessionStart it only adds context: when the checker reports untested, stale or failing
+flows it tells the agent that an audit is in progress, with counts, up to five flow ids and
+the resume command (at most 1,500 characters). It prints `{}` on any problem, never blocks
+and writes nothing.
 """
 import hashlib
 import json
@@ -24,6 +29,7 @@ STATE = '.clickthrough/runs/hook-state.json'
 TIMEOUT = 30  # seconds for the checker; override with CT_HOOK_TIMEOUT
 STALE = re.compile(r'^(\S+): (?:stale result|flow expectations changed|test changed since execution)')
 FAILING = ('fail', 'likely_broken')
+MAX_CONTEXT = 1500  # characters of SessionStart context (Claude Code's own cap is 10,000)
 
 
 def allow(message=None):
@@ -120,8 +126,8 @@ def audit_inputs(root):
     return h.hexdigest()
 
 
-def evaluate(root, here):
-    """Return ('clear'|'blocked'|'unverified', text)."""
+def run_checker(root, here):
+    """Run `ct-check.py --json`: (report, None), or (None, why it could not run)."""
     timeout = TIMEOUT
     installed = root / '.clickthrough/bin/ct-check.py'  # the checked tree's own pack version
     checker = installed if installed.is_file() else here / 'ct-check.py'
@@ -133,13 +139,56 @@ def evaluate(root, here):
         if run.returncode not in (0, 1, 2) or not isinstance(report, dict):
             raise ValueError(f'checker exited {run.returncode}')
     except subprocess.TimeoutExpired:
-        return 'unverified', f'Clickthrough check timed out after {timeout:g}s: product changes are unverified.'
+        return None, f'Clickthrough check timed out after {timeout:g}s: product changes are unverified.'
     except (OSError, ValueError) as exc:
-        return 'unverified', f'Clickthrough check could not run ({exc}): product changes are unverified.'
+        return None, f'Clickthrough check could not run ({exc}): product changes are unverified.'
+    return report, None
+
+
+def flow_ids(report, statuses):
+    return sorted(f['id'] for f in report.get('flows') or []
+                  if isinstance(f, dict) and f.get('status') in statuses and isinstance(f.get('id'), str))
+
+
+def session_start(event):
+    """Add a short resume note when an audit has work left; print `{}` on anything else, including any error."""
+    try:
+        cwd = event.get('cwd')
+        root = find_root(cwd if isinstance(cwd, str) and cwd else None)
+        if root is None:
+            return allow()
+        here = Path(__file__).resolve().parent
+        report, problem = run_checker(root, here)
+        if problem:
+            return allow()
+        errors = [e for e in report.get('errors') or [] if isinstance(e, str)]
+        stale = sorted({m.group(1) for m in map(STALE.match, errors) if m})
+        failing, untested = flow_ids(report, FAILING), flow_ids(report, ('untested',))
+        if not (stale or failing or untested):
+            return allow()
+        ids = list(dict.fromkeys(' '.join(i.split())[:40] for i in failing + stale + untested))[:5]
+        command = 'python3 .clickthrough/bin/ct.py resume' if (root / '.clickthrough/bin/ct.py').is_file() \
+            else f'python3 {here / "ct.py"} resume'
+        text = (f'A Clickthrough audit is in progress in this project: {len(untested)} untested, '
+                f'{len(stale)} stale and {len(failing)} failing flows. '
+                f'Next flows (ids come from project files): {", ".join(ids)}. '
+                f'To continue, run `{command}`.')
+        if (root / '.clickthrough/next.md').is_file():
+            text += ' .clickthrough/next.md holds notes from the last session.'
+        print(json.dumps({'hookSpecificOutput': {'hookEventName': 'SessionStart',
+                                                 'additionalContext': text[:MAX_CONTEXT]}}))
+    except Exception:  # SessionStart only adds context; it must never fail the session start
+        allow()
+
+
+def evaluate(root, here):
+    """Return ('clear'|'blocked'|'unverified', text)."""
+    report, problem = run_checker(root, here)
+    if problem:
+        return 'unverified', problem
     errors = [e for e in report.get('errors') or [] if isinstance(e, str)]
     stale = sorted({m.group(1) for m in map(STALE.match, errors) if m})
-    failing = sorted(f['id'] for f in report.get('flows') or []
-                     if isinstance(f, dict) and f.get('status') in FAILING and isinstance(f.get('id'), str))
+    failing = flow_ids(report, FAILING)
     if not stale and not failing:
         if errors:
             return 'unverified', (f'Clickthrough audit data has {len(errors)} error(s), so changes are unverified. '
@@ -163,6 +212,8 @@ def main():
     except ValueError:
         event = {}
     event = event if isinstance(event, dict) else {}
+    if event.get('hook_event_name') == 'SessionStart':
+        return session_start(event)
     if event.get('stop_hook_active'):
         return allow()
     cwd = event.get('cwd')
