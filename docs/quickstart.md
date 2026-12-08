@@ -220,7 +220,13 @@ checks axe could not decide (`needs_review`). axe-core is vendored in
 `scripts/vendor/axe-core.LICENSE`) and checked against a pinned SHA-256 hash
 before each use. It is injected through the browser debugging protocol, so it
 works offline in the container and under a page Content-Security-Policy. It checks
-the top document, not content inside iframes. The vendored copy is injected at
+the top document, not content inside iframes. Each result in `summary.json` and
+its line in the report give the page URL that was checked, how many checks need
+review by a person (`needs_review`) and how many `iframe` or `frame` elements on
+the page were not checked (`frames_not_checked`), for example "0 violation(s),
+0 at or above serious, 20 need review by a person, 2 frame(s) not checked". A
+page with frames also gets a warning on the flow. Neither changes pass or fail:
+only violations at or above `impact` fail the step. The vendored copy is injected at
 every accessibility step and run directly, even if the page bundles its own axe
 or has an element with `id="axe"`; if the page keeps its own `window.axe` or the
 installed copy does not report version 4.10.3, the step ends as not checked
@@ -368,7 +374,9 @@ is refused, never overwritten):
 - one assertion per `text`, `count`, `usable`, `accessibility` and `denied` step:
   `expected` is the step's description, `observed` is `done`, the error, `not run:
   step N failed` or the not-checked reason, and `passed` is true only for a step
-  that was done. A step that could not run, and the assertions it kept from
+  that was done (for an `accessibility` step, `done:` is followed by its counts,
+  including checks that need review and frames that were not checked; unchecked
+  frames are recorded there and do not fail the assertion). A step that could not run, and the assertions it kept from
   running, also carry `"outcome": "not_checked"`;
 - one failing assertion when the journey failed outside an assertion step, such as
   an unexpected browser error or an injected fault that never fired;

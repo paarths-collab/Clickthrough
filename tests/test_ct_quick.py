@@ -311,7 +311,7 @@ class AccessibilityTests(unittest.TestCase):
             for label, (setup, version, expected) in cases.items():
                 with self.subTest(label):
                     script = Path(tmp) / 'run.js'
-                    script.write_text('const window = {document: {}, getComputedStyle() {}};\nconst document = window.document;\n' + setup + '\n'
+                    script.write_text('const window = {document: {querySelectorAll: () => [1, 2]}, getComputedStyle() {}};\nconst document = window.document;\n' + setup + '\n'
                                       'const f = ' + quick.axe_script(fake % version) + ';\n'
                                       'f(%s).then(r => process.stdout.write(JSON.stringify(r)));\n' % json.dumps(quick.AXE_VERSION))
                     out = json.loads(subprocess.run(['node', str(script)], capture_output=True, text=True, timeout=30, check=True).stdout)
@@ -319,6 +319,43 @@ class AccessibilityTests(unittest.TestCase):
                         self.assertIn('could not be installed', out['error'])
                     else:
                         self.assertEqual((out['version'], out['violations'][0]['id']), (quick.AXE_VERSION, 'vendored'))
+
+    def axe_flow(self, frames):
+        """A passing journey whose accessibility step saw two undecided checks and the given number of frames."""
+        raw = {'version': quick.AXE_VERSION, 'violations': [], 'frames': frames,
+               'incomplete': [{'id': 'color-contrast', 'impact': 'serious', 'help': 'h', 'nodes': [{}, {}]},
+                              {'id': 'aria-hidden-focus', 'impact': 'serious', 'help': 'h', 'nodes': [{}]}]}
+        original = FakePage.evaluate if hasattr(FakePage, 'evaluate') else None
+        FakePage.evaluate = lambda page, expression, arg=None: raw
+        self.addCleanup(lambda: setattr(FakePage, 'evaluate', original) if original else delattr(FakePage, 'evaluate'))
+        flow = {'id': 'F001', 'title': 't', 'steps': [{'action': 'goto', 'path': '/'}, {'action': 'accessibility'}]}
+        browser = FakeBrowser(FakeApp({'/': (200, '/', {'h1': 'Notes'})}))
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        report = {'status': 'running', 'mode': 'local', 'flows': []}
+        quick.run_flow(browser, fake_expect, flow, FakeApp.origin, Path(tmp.name), report, 'AXE')
+        return report['flows'][0], Path(tmp.name)
+
+    def test_summary_and_report_show_needs_review_and_frames(self):
+        flow, out = self.axe_flow(frames=1)
+        entry = json.loads((out / 'summary.json').read_text())['flows'][0]['accessibility'][0]
+        self.assertEqual((entry['needs_review'], entry['frames_not_checked'], entry['page_url']), (2, 1, FakeApp.origin + '/'))
+        page = (out / 'report.html').read_text()
+        self.assertIn('0 violation(s), 0 at or above serious, 2 need review by a person, 1 frame(s) not checked, '
+                      'on ' + FakeApp.origin + '/', page)
+
+    def test_unchecked_frames_add_a_warning_without_failing(self):
+        flow, out = self.axe_flow(frames=2)
+        self.assertEqual(flow['status'], 'pass', flow.get('error'))
+        self.assertEqual(flow['warnings'], [f'step 2: accessibility checked the top document of {FakeApp.origin}/ only; '
+                                            '2 frame(s) on it were not checked'])
+        self.assertIn('2 frame(s) on it were not checked', (out / 'report.html').read_text())
+        # On a receipt the assertion still passes, and says what it did not cover.
+        entries = quick.flow_assertions({'status': 'pass', 'flows': [flow]}, 'F001')
+        self.assertEqual([e['passed'] for e in entries], [True])
+        self.assertIn('2 need review by a person, 2 frame(s) not checked', entries[0]['observed'])
+        flow, _ = self.axe_flow(frames=0)
+        self.assertNotIn('warnings', flow)
 
     def test_report_lists_faults_and_the_accessibility_caveat(self):
         with tempfile.TemporaryDirectory() as tmp:

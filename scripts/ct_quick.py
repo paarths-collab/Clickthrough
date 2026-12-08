@@ -730,7 +730,8 @@ def axe_script(source):
             '  return {error: "the vendored axe-core " + pinned + " could not be installed on this page; window.axe is "'
             ' + (mine && mine.version ? "axe-core " + mine.version + " from the page" : typeof mine)};\n}\n'
             'const r = await mine.run(document, {resultTypes: ["violations", "incomplete"]});\n'
-            'return {version: mine.version, violations: r.violations, incomplete: r.incomplete};\n}')
+            'return {version: mine.version, violations: r.violations, incomplete: r.incomplete,\n'
+            '        frames: document.querySelectorAll("iframe, frame").length};\n}')
 
 
 def run_axe(page, source, folder, index, impact, results):
@@ -741,11 +742,32 @@ def run_axe(page, source, folder, index, impact, results):
     failing = failing_violations(artifact['violations'], impact)
     name = f'step-{index}-axe.json'
     (folder / name).write_text(json.dumps(artifact, indent=2))
+    frames = raw.get('frames')
     results.append({'step': index, 'artifact': name, 'impact_threshold': impact, 'axe_version': AXE_VERSION,
-                    'violations': len(artifact['violations']), 'failing': len(failing)})
+                    'violations': len(artifact['violations']), 'failing': len(failing),
+                    'needs_review': len(artifact['needs_review']), 'page_url': page.url,
+                    'frames_not_checked': frames if isinstance(frames, int) and not isinstance(frames, bool) else None})
     if failing:
         found = ', '.join(f'{v["id"]} ({v["impact"]})' for v in failing)
         raise AssertionError(f'accessibility: {len(failing)} violation(s) at or above {impact}: {found}; see {name}')
+
+
+def frame_warning(entry):
+    """Warning for an accessibility result whose page had frames (axe ran in the top document only), or None."""
+    frames = entry.get('frames_not_checked')
+    if frames:
+        return (f'step {entry["step"]}: accessibility checked the top document of {entry.get("page_url")} only; '
+                f'{frames} frame(s) on it were not checked')
+
+
+def axe_line(entry):
+    """One report line for an accessibility result: what was found, and what was not decided or not checked."""
+    text = f'{entry["violations"]} violation(s), {entry["failing"]} at or above {entry["impact_threshold"]}'
+    if 'needs_review' in entry:
+        text += f', {entry["needs_review"]} need review by a person'
+    if entry.get('frames_not_checked') is not None:
+        text += f', {entry["frames_not_checked"]} frame(s) not checked'
+    return text + (f', on {entry["page_url"]}' if entry.get('page_url') else '')
 
 
 def stop(process):
@@ -842,7 +864,7 @@ def save_report(out, report):
         clock = (f'<p>Clock. {esc(CLOCK_NOTE)}' + (f' Server time, as declared by the journey and not verified: {esc(clock["server_time_declared"])}' if clock.get('server_time_declared') else '') + '</p>') if clock else ''
         faults = ''.join(f'<li>{esc(describe_step(f))} (steps {f["from_step"]}–{esc(f["until_step"] or "end")}; triggered {f["hits"]}×)</li>' for f in flow.get('faults', []))
         faults = f'<p>Injected faults, each recorded in events.json. Errors they caused are marked expected there; all other errors still fail the flow.</p><ul>{faults}</ul>' if faults else ''
-        axe = ''.join(f'<li>Step {a["step"]}: {a["violations"]} violation(s), {a["failing"]} at or above {esc(a["impact_threshold"])} (axe-core {esc(a["axe_version"])}; <a href="{esc(a["artifact"])}">details</a>)</li>' for a in flow.get('accessibility', []))
+        axe = ''.join(f'<li>Step {a["step"]}: {esc(axe_line(a))} (axe-core {esc(a["axe_version"])}; <a href="{esc(a["artifact"])}">details</a>)</li>' for a in flow.get('accessibility', []))
         axe = f'<p>Accessibility checks. {esc(AXE_NOTE)}</p><ul>{axe}</ul>' if axe else ''
         notes = ''.join(f'<p>{esc(n)}</p>' for n in flow.get('notes', []))
         if flow.get('name'):     # a sign-in, shown before the journeys that reuse it
@@ -1100,7 +1122,8 @@ def run_flow(browser, expect, flow, origin, out, report, axe_source, states=None
         faults.resolve()
         result['faults'] = faults.summary()
         unchecked = write_denial_warnings(flow)
-        warnings = faults.warnings() + clocks.warnings() + list(unchecked.values())
+        warnings = faults.warnings() + clocks.warnings() + list(unchecked.values()) \
+            + [w for w in map(frame_warning, result['accessibility']) if w]
         if warnings:
             result['warnings'] = warnings
         if any(s['action'] in ('clock_install', 'clock_advance') for s in flow['steps']):
@@ -1228,7 +1251,9 @@ def flow_assertions(report, flow_id):
             continue
         item = {'expected': describe_step(step), 'step': entry['step'], 'passed': entry['status'] == 'done'}
         if entry['status'] == 'done':
-            item['observed'] = 'done'
+            # What an accessibility step left undecided or unchecked stays on its assertion.
+            axe = next((a for a in flow.get('accessibility', []) if a['step'] == entry['step']), None)
+            item['observed'] = 'done' + (': ' + axe_line(axe) if axe and 'needs_review' in axe else '')
         elif entry['status'] in ('failed', 'not checked'):
             item['observed'] = flow.get('error') or entry['status']
         else:
@@ -1243,7 +1268,9 @@ def flow_assertions(report, flow_id):
     if flow['status'] != 'pass' and not any(not a['passed'] and a['observed'] == flow.get('error') for a in out):
         out.append({'expected': f'journey {flow_id} runs to the end with no unexpected browser error and every injected '
                                 'fault triggered', 'observed': flow.get('error') or flow['status'], 'passed': False})
-    flags = {f.get('message') for f in (flow.get('clock') or {}).get('flags', [])}
+    # Recorded, not failed: clock flags stay on their assertion, unchecked frames on the accessibility assertion.
+    flags = {f.get('message') for f in (flow.get('clock') or {}).get('flags', [])} \
+        | {frame_warning(a) for a in flow.get('accessibility', [])}
     out += [{'expected': 'every declared scenario is exercised and checked', 'observed': 'warning: ' + w, 'passed': False}
             for w in flow.get('warnings', []) if w not in flags]
     if report.get('status') == 'error':
