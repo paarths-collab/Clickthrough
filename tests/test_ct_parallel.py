@@ -661,6 +661,75 @@ class ParallelSafetyTest(unittest.TestCase):
             self.assertNotIn('clickthrough-tests/F.py', receipt['command'])
 
 
+class DeadlineTest(unittest.TestCase):
+    """--deadline limits the whole batch. (SIGHUP: ParallelTest.test_sigterm_and_sighup_stop_every_running_flow.)"""
+
+    def parallel(self, root, run_id, *args, env=None, script=None):
+        return call(root, sys.executable, script or PARALLEL, '--project', str(root), '--run-id', run_id,
+                    '--target', 'local', '--environment', 'local fixture', *args, '--',
+                    sys.executable, 'clickthrough-tests/F.py', '{flow_id}', env=env, timeout=scaled(180))
+
+    def test_no_flow_starts_without_its_timeout_plus_the_margin_left(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run_id = make_project(tmp, [('F1', {}), ('F2', {}), ('F3', {})])
+            # Product limits, not waits: `slack` is how long this machine may take to start
+            # the batch. F1 starts with timeout + 15 s + slack left and runs longer than
+            # `slack`, so afterwards less than timeout + 15 s is left for F2 and F3.
+            slack = scaled(3)
+            timeout = slack + 5
+            out = self.parallel(tmp, run_id, '--all', '--jobs', '1', '--timeout', str(timeout),
+                                '--deadline', str(timeout + 15 + slack), '--update', env={'CT_FIXTURE_SLEEP': str(slack + 1)})
+            self.assertEqual(out.returncode, 2, out.stdout + out.stderr)
+            summary = json.loads(out.stdout)
+            self.assertTrue(summary['deadline_reached'])
+            self.assertEqual(summary['exit_code'], 2)
+            outcomes = {f['id']: f for f in summary['flows']}
+            self.assertEqual(outcomes['F1']['outcome'], 'pass', outcomes['F1'])
+            for fid in ('F2', 'F3'):
+                self.assertEqual((outcomes[fid]['outcome'], outcomes[fid]['reason']), ('not_run', 'deadline: not enough time left'))
+            self.assertEqual(sorted(p.name for p in (Path(tmp) / 'clickthrough-tests/state').glob('*.pid')), ['F1.pid'])
+            # A deadline shorter than one flow's timeout plus the margin starts nothing.
+            out = self.parallel(tmp, run_id, 'F2', '--timeout', '60', '--deadline', '3')
+            self.assertEqual(out.returncode, 2, out.stderr)
+            item = json.loads(out.stdout)['flows'][0]
+            self.assertEqual((item['outcome'], item['reason']), ('not_run', 'deadline: not enough time left'))
+            self.assertFalse((Path(tmp) / 'clickthrough-tests/state/F2.pid').exists())
+            # Without --deadline the summary says so.
+            out = self.parallel(tmp, run_id, 'F2')
+            self.assertEqual(out.returncode, 0, out.stderr)
+            self.assertEqual((json.loads(out.stdout)['deadline_seconds'], json.loads(out.stdout)['deadline_reached']), (None, False))
+
+    def test_flows_still_running_at_the_deadline_are_stopped(self):
+        # A started flow normally ends by its own timeout well before the deadline; a
+        # runner that overruns is the case this stop is for. The driver removes the start
+        # margin so that a flow with a long timeout is running when the deadline passes.
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as scripts:
+            run_id = make_project(tmp, [('HANG1', {})])
+            script = driver(scripts, (
+                'import importlib.util\n'
+                'spec = importlib.util.spec_from_file_location("ct_parallel", %r)\n'
+                'tool = importlib.util.module_from_spec(spec)\n'
+                'spec.loader.exec_module(tool)\n'
+                'tool.DEADLINE_MARGIN = -1000\n'
+                'sys.argv = ["ct-parallel.py"] + sys.argv[1:]\n'
+                'sys.exit(tool.main())\n') % PARALLEL)
+            # Long enough for the test to start on this machine, far shorter than HANG1's 60 s.
+            limit = scaled(3)
+            started = time.monotonic()
+            out = self.parallel(tmp, run_id, 'HANG1', '--timeout', '60', '--deadline', str(limit), '--update', script=script)
+            self.assertLess(time.monotonic() - started, limit + scaled(30))
+            self.assertEqual(out.returncode, 2, out.stdout + out.stderr)
+            summary = json.loads(out.stdout)
+            self.assertTrue(summary['deadline_reached'])
+            item = summary['flows'][0]
+            self.assertEqual(item['outcome'], 'error', item)
+            self.assertIn('deadline', item['reason'])
+            self.assertIsNone(item['result'])
+            pid = int((Path(tmp) / 'clickthrough-tests/state/HANG1.pid').read_text())
+            wait_for(lambda: not pid_alive(pid), 'the test process to be gone after the deadline', 10)
+            self.assertEqual(registry(tmp)['flows'][0]['status'], 'untested')
+
+
 GIT_ENV = {'GIT_AUTHOR_NAME': 'Test Fixture', 'GIT_AUTHOR_EMAIL': 'fixture@example.com',
            'GIT_COMMITTER_NAME': 'Test Fixture', 'GIT_COMMITTER_EMAIL': 'fixture@example.com'}
 

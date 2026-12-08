@@ -41,6 +41,15 @@ python3 .clickthrough/bin/ct-parallel.py --run-id RUN_ID --target local \
   most 4). More jobs than the machine or the product can carry produce
   timeouts that look like bugs; rerun a failure alone before it counts.
 - `--timeout` is passed to every `ct.py run` (per flow, in seconds).
+- `--deadline SECONDS` limits the whole batch. A flow starts only while its
+  `--timeout` plus 15 seconds is left; the rest become `not_run` with reason
+  `deadline: not enough time left`. A flow still running when the deadline
+  passes is stopped as for SIGTERM and becomes `error` with reason `deadline`.
+  Either way the summary has `deadline_reached: true` and the exit code is 2.
+  An agent should set `--deadline` below its own tool-call time limit (stopping
+  can take up to 10 more seconds), or run ct-parallel in the background:
+  a harness that kills ct-parallel hard leaves its runners going, and they
+  record results nobody reports.
 - `--update` is passed to every `ct.py run`. Each run writes only its own flow's
   `status`, `last_run` and `finding`, under the registry lock, so results of
   flows finishing at the same moment all survive.
@@ -101,7 +110,7 @@ ct-parallel prints a JSON summary:
 ```json
 {
   "version": 1, "run_id": "...", "target": "local", "selection": {"by": "all"},
-  "jobs": 3, "timeout_seconds": 300,
+  "jobs": 3, "timeout_seconds": 300, "deadline_seconds": null, "deadline_reached": false,
   "update": true, "interrupted": false, "error": null, "exit_code": 1,
   "counts": {"pass": 5, "fail": 1, "error": 0, "not_run": 0},
   "note": "Schedule log, not evidence: ...",
@@ -121,11 +130,12 @@ ct-parallel prints a JSON summary:
 | `pass`    | `ct.py run` recorded a passing receipt |
 | `fail`    | `ct.py run` recorded a failing receipt (assertion failed, crash, timeout = exit 124) |
 | `error`   | the runner refused or stopped without a receipt (bad target, missing test file, flow changed before it started, registry could not be updated, interrupted, stopped after a ct-parallel error); `reason` has its last error line |
-| `not_run` | never started (no `test_file`, or interrupted or stopped before its turn) |
+| `not_run` | never started (no `test_file`, not enough time left before `--deadline`, or interrupted or stopped before its turn) |
 
 `exit_code` per flow is the `ct.py run` exit code. The tool's own exit code is
 the worst outcome: `0` all passed (or nothing selected), `1` at least one
-failure, `2` any `error` or `not_run`, or invalid arguments, `130` interrupted.
+failure, `2` any `error` or `not_run`, the deadline reached, or invalid arguments,
+`130` interrupted.
 One flow crashing or failing never stops the others.
 
 If ct-parallel itself hits an error while flows run (for example it cannot
@@ -140,7 +150,8 @@ was refused (see below) is an `error`: its receipt is kept and named in `reason`
 
 ## Ctrl-C
 
-Ctrl-C (or SIGTERM) stops every running flow: ct-parallel signals each runner's
+Ctrl-C (or SIGTERM, or SIGHUP when the terminal closes; under nohup SIGHUP
+stays ignored) stops every running flow: ct-parallel signals each runner's
 process group, and each `ct.py run` kills its test command's process group
 before exiting, including when the signal lands while the test is starting.
 The summary is still printed, with exit code 130.

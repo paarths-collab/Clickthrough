@@ -4,7 +4,7 @@
 Usage:
     python3 ct-parallel.py (--run-id RUN_ID | --new-run) --target local --environment TEXT
         (FLOW_ID ... | --all | - | --affected-since REF | --needs-run)
-        [--jobs N] [--timeout SECONDS] [--update] [--gate [--require-ready]]
+        [--jobs N] [--timeout SECONDS] [--deadline SECONDS] [--update] [--gate [--require-ready]]
         -- COMMAND ... {flow_id} ... {test_file} ...
 
 One command for "run what my change affects and say where that leaves me":
@@ -25,6 +25,13 @@ and `{test_file}` in the command are replaced for each flow, from flows.yaml as
 read just before that flow starts; `ct.py run` refuses if the flow changes
 after that read.
 
+`--deadline SECONDS` limits the whole batch. A flow starts only while its
+`--timeout` plus 15 s is left; later flows are `not_run` ("deadline: not enough
+time left"). Flows still running when the deadline passes are stopped as for
+SIGTERM (`error`, reason "deadline"). Either way the summary says
+`deadline_reached: true` and the exit code is 2. Set it below the tool-call
+limit of the agent that runs this, or run the tool in the background.
+
 Flows with the same `serial_group` in flows.yaml never run at the same time
 (use it for flows that change the same data, account or service). Flows without
 a test_file are not run.
@@ -36,7 +43,7 @@ Exit codes (the worst flow outcome wins):
     0    every selected flow ran and passed (or none were selected); --gate
          changes this only with --require-ready
     1    at least one flow ran and failed (its receipt says why)
-    2    a flow was not run, or the runner refused or crashed without a receipt,
+    2    a flow was not run, the --deadline was reached, or the runner refused or crashed without a receipt,
          or the arguments or selection were invalid, or ct-parallel itself hit an
          error (it then stops every running flow and still prints the summary),
          or (with --gate --require-ready) the release gate is not READY
@@ -67,6 +74,15 @@ NOTE = ('Schedule log, not evidence: each flow has its own receipt from ct.py ru
 
 class Usage(Exception):
     pass
+
+
+class DeadlineReached(Exception):
+    pass
+
+
+# With --deadline, a flow starts only while its --timeout plus this much is left, so
+# the runner has time to stop its test and write the receipt before the deadline.
+DEADLINE_MARGIN = 15
 
 
 def stop(signum, frame):
@@ -317,7 +333,11 @@ def main():
     parser.add_argument('--jobs', type=int, default=max(1, min(4, (os.cpu_count() or 2) - 1)),
                         help='flows running at once (default: CPU cores minus one, at most 4)')
     parser.add_argument('--timeout', type=float, default=300, help='per-flow timeout, passed to ct.py run')
+    parser.add_argument('--deadline', type=float,
+                        help='total seconds for the batch: no flow starts with less than --timeout plus 15 s left, '
+                             'and flows still running at the deadline are stopped')
     parser.add_argument('--update', action='store_true', help='pass --update to every ct.py run')
+    began = time.monotonic()
     argv = sys.argv[1:]
     command = []
     if '--' in argv:
@@ -335,8 +355,8 @@ def main():
             raise Usage('give the test command after --')
         if not any('{flow_id}' in a or '{test_file}' in a for a in command):
             raise Usage('the command must contain {flow_id} or {test_file}; otherwise every flow runs the same test')
-        if args.jobs < 1 or args.timeout <= 0:
-            raise Usage('--jobs must be at least 1 and --timeout positive')
+        if args.jobs < 1 or args.timeout <= 0 or (args.deadline is not None and args.deadline <= 0):
+            raise Usage('--jobs must be at least 1, and --timeout and --deadline positive')
         if (args.run_id is None) == (not args.new_run):
             raise Usage('give exactly one of --run-id RUN_ID and --new-run')
         if args.require_ready and not args.gate:
@@ -379,8 +399,16 @@ def main():
     running = []
     interrupted = False
     error = None
+    deadline_reached = False
+    end = None if args.deadline is None else began + args.deadline
     try:
         while pending or running:
+            if end is not None and pending and end - time.monotonic() < args.timeout + DEADLINE_MARGIN:
+                for job in pending:
+                    job['reason'] = 'deadline: not enough time left'
+                pending, deadline_reached = [], True
+            if end is not None and running and time.monotonic() >= end:
+                raise DeadlineReached(f'deadline of {args.deadline:g}s reached')
             busy = {job['flow'].get('serial_group') for job in running} - {None}
             for job in list(pending):
                 if len(running) >= args.jobs:
@@ -404,6 +432,8 @@ def main():
         signal.signal(signal.SIGHUP, signal.SIG_IGN)
         if isinstance(exc, KeyboardInterrupt):
             interrupted, why = True, 'interrupted'
+        elif isinstance(exc, DeadlineReached):
+            deadline_reached, why = True, 'deadline'
         else:
             error = f'{type(exc).__name__}: {exc}'
             why = 'stopped after a ct-parallel error'
@@ -420,7 +450,7 @@ def main():
             job['reason'] = why + ' before it started'
 
     worst = max([RANK[job['outcome']] for job in jobs] or [0])
-    code = 130 if interrupted else (2 if error else worst)
+    code = 130 if interrupted else (2 if error or deadline_reached else worst)
     extra = {}
     if args.gate:
         skipped = 'the batch was interrupted' if interrupted else ('ct-parallel hit an error' if error else None)
@@ -429,7 +459,8 @@ def main():
         if args.require_ready and not (result and is_ready(result['verdict'])):
             code = max(code, 2)
     summary = {'version': 1, 'run_id': args.run_id, 'target': args.target, 'selection': selection, 'jobs': args.jobs,
-               'timeout_seconds': args.timeout, 'update': args.update, 'interrupted': interrupted, 'error': error,
+               'timeout_seconds': args.timeout, 'deadline_seconds': args.deadline, 'deadline_reached': deadline_reached,
+               'update': args.update, 'interrupted': interrupted, 'error': error,
                'counts': {k: sum(job['outcome'] == k for job in jobs) for k in ('pass', 'fail', 'error', 'not_run')},
                'exit_code': code, 'note': NOTE,
                'flows': [{'id': job['flow']['id'], 'serial_group': job['flow'].get('serial_group'),
