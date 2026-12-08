@@ -154,7 +154,9 @@ environment, command, observations and artifact hashes. Product/test changes
 or altered artifacts invalidate the receipt. The Git revision is recorded for
 reference; committing unchanged files does not invalidate a receipt. In a Git
 repository every tracked or un-ignored file outside the audit folders is product
-content. Git-ignored runtime data is not part of the product fingerprint;
+content, except `.mcp.json` at the project root (agent configuration written
+when an MCP server is registered for the project; one deeper in the tree
+counts). Git-ignored runtime data is not part of the product fingerprint;
 describe the dataset, services and stubs in the environment. A run that times
 out, crashes or writes no valid assertions is recorded as a failure, and with
 `--update` it replaces any earlier pass.

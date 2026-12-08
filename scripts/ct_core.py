@@ -16,6 +16,9 @@ CATEGORIES = ('accessibility', 'devices', 'recovery', 'concurrency', 'background
 # Audit tooling and records: never part of the product fingerprint.
 OWN = {'.clickthrough-backups', '.ct-install.lock', '.git', '.clickthrough', '.userflow', 'clickthrough-tests', 'userflow-tests',
        '.agents', '.claude'}
+# Agent configuration at the project root, written when an MCP server is registered at project scope
+# (install.sh --with-mcp, claude mcp add --scope project). Only this exact root path: anywhere else it counts.
+OWN_ROOT_FILES = {'.mcp.json'}
 # Usually generated. Skipped only when Git cannot say what is ignored: a tracked
 # or un-ignored file under one of these names is product code.
 GENERATED = {'node_modules', '__pycache__', '.venv', 'venv', 'dist', 'build', '.next', 'coverage'}
@@ -106,7 +109,7 @@ def product_files(root):
         for directory, dirs, files in os.walk(root):
             dirs[:] = [d for d in dirs if d not in IGNORED]
             names.update(str((Path(directory) / f).relative_to(root)) for f in files)
-    return [name for name in sorted(names) if not set(Path(name).parts) & skipped]
+    return [name for name in sorted(names) if not set(Path(name).parts) & skipped and name not in OWN_ROOT_FILES]
 
 
 def identity(root):

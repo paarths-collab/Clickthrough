@@ -199,6 +199,30 @@ class RealReceiptTest(unittest.TestCase):
         self.assertNotIn('suite_command', self.receipt())
 
 
+class AgentConfigurationTest(unittest.TestCase):
+    """Registering an MCP server at project scope writes .mcp.json in the root: configuration, not product."""
+    Lifecycle = test_ct_lifecycle.LifecycleTest
+    call, install, git, ready_project = Lifecycle.call, Lifecycle.install, Lifecycle.git, Lifecycle.ready_project
+
+    def gate(self, root, ct):
+        out = self.call(root, sys.executable, str(ct / 'bin/ct-check.py'), '--json', '--require-ready')
+        return out.returncode, json.loads(out.stdout)
+
+    def test_a_root_mcp_json_does_not_stale_a_pass_but_a_nested_one_does(self):
+        for git in (False, True):
+            with self.subTest(git=git), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                ct, _, _ = self.ready_project(root, git=git)
+                (root / '.mcp.json').write_text('{"mcpServers": {"clickthrough": {"command": "python3"}}}\n')
+                code, data = self.gate(root, ct)
+                self.assertEqual((code, data['verdict']), (0, 'READY'), data)
+                (root / 'app').mkdir()
+                (root / 'app/.mcp.json').write_text('{}\n')
+                code, data = self.gate(root, ct)
+                self.assertEqual(code, 1, data)
+                self.assertTrue(any('stale' in e for e in data['errors']), data['errors'])
+
+
 class CommandNamesTestFileTest(unittest.TestCase):
     def test_forms_that_name_the_test_file(self):
         with tempfile.TemporaryDirectory() as tmp:
