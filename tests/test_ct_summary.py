@@ -516,6 +516,13 @@ class TemplateTests(unittest.TestCase):
         self.assertNotIn("pull_request_target", self.text.replace("never `pull_request_target`", ""))
         self.assertNotIn("workflow_run", triggers)
 
+    def test_pushes_to_the_default_branch_give_a_baseline(self):
+        # Only the default branch: a push run of any branch would carry that branch's secrets.
+        triggers = self.doc.get("on", self.doc.get(True))
+        self.assertEqual(triggers["push"], {"branches": ["main"]})
+        self.assertIn("workflow_dispatch", triggers)
+        self.assertEqual(self.doc["jobs"]["protected-paths"]["if"], "${{ github.event_name == 'pull_request' }}")
+
     def test_check_name_is_distinct_from_the_status_a_developer_can_post(self):
         self.assertEqual(self.job["name"], "clickthrough-ci")
         shown = subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "ct-github.py"), "--help"],

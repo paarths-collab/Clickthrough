@@ -26,12 +26,16 @@ name: user flows
 
 on:
   pull_request:
+  # A run on every push to the default branch is the baseline a pull request is
+  # compared with by eye. FILL IN if your default branch is not called main.
+  push:
+    branches: [main]
   workflow_dispatch:
 
 permissions:
   contents: read
 
-# A newer push to the same pull request replaces the run in progress.
+# A newer push to the same pull request, or to main, replaces the run in progress.
 concurrency:
   group: clickthrough-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true

@@ -31,6 +31,11 @@ The `flows` job does what you would do by hand:
 3. `junit.xml` is uploaded as an artifact; the raw runs folder only in a
    private repository or when you opt in (see "Safety choices").
 
+It runs on every pull request, on every push to `main` (the baseline: change
+the branch name in the template if your default branch is called something
+else), and by hand (`workflow_dispatch`). The `protected-paths` job runs on
+pull requests only, because a push has no base revision to compare with.
+
 `ct-run-all.py` is the same command outside Actions: on your own machine, on a
 self-hosted box or in a pre-push hook. See "Verify, then post" in
 [GitHub checks](github-checks.md).
