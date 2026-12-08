@@ -192,6 +192,164 @@ class CtPairsTest(unittest.TestCase):
         warnings = json.loads(result.stdout)["warnings"]
         self.assertEqual(len(warnings), 2)
 
+    def check_card(self, dims, cases, possible=None):
+        """Card text with dimensions, selection.possible and cases (JSON is valid YAML)."""
+        text = card_text(dims)
+        if possible is not None:
+            text += f"selection:\n  possible: {possible}\n"
+        return text + f"cases: {json.dumps(cases)}\n"
+
+    def covering_cases(self, dims):
+        chosen = self.pairwise(dims)["chosen"]
+        return [{"id": f"S001-C{n:02d}", "values": combo} for n, combo in enumerate(chosen, 1)]
+
+    def test_check_reports_uncovered_pairs(self):
+        dims = {"role": ["owner", "member", "other"], "plan": ["free", "paid"]}
+        cases = [
+            {"id": "S001-C01", "values": {"role": "owner", "plan": "free"}},
+            {"id": "S001-C02", "values": {"role": "member", "plan": "paid"}},
+        ]
+        result = self.run_script(self.check_card(dims, cases, 6), "--check")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertEqual(report["possible"], 6)
+        self.assertEqual(report["mode"], "pairwise")
+        self.assertEqual(
+            report["check"]["uncovered"],
+            [
+                {"role": "owner", "plan": "paid"},
+                {"role": "member", "plan": "free"},
+                {"role": "other", "plan": "free"},
+                {"role": "other", "plan": "paid"},
+            ],
+        )
+        self.assertTrue(report["check"]["possible_matches"])
+        self.assertEqual(report["check"]["cases_without_values"], [])
+        self.assertIn("ct-pairs: check: 4 pair(s) no case covers", result.stderr)
+
+    def test_check_all_reports_uncovered_combinations(self):
+        dims = {"role": ["owner", "member"], "plan": ["free", "paid"], "device": ["web", "mobile"]}
+        cases = [
+            {"id": "S001-C01", "values": {"role": "owner", "plan": "free", "device": "web"}},
+            {"id": "S001-C02", "values": {"role": "member", "plan": "paid", "device": "mobile"}},
+            {"id": "S001-C03", "values": {"role": "owner", "plan": "paid"}},
+        ]
+        result = self.run_script(self.check_card(dims, cases, 8), "--all", "--check")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertEqual(report["mode"], "all")
+        self.assertEqual(report["count"], 8)
+        uncovered = report["check"]["uncovered"]
+        self.assertEqual(len(uncovered), 6)
+        self.assertEqual(uncovered[0], {"role": "owner", "plan": "free", "device": "mobile"})
+        self.assertNotIn({"role": "owner", "plan": "free", "device": "web"}, uncovered)
+        self.assertNotIn({"role": "member", "plan": "paid", "device": "mobile"}, uncovered)
+        self.assertIn({"role": "owner", "plan": "paid", "device": "web"}, uncovered)
+        self.assertIn("6 combination(s) no case covers", result.stderr)
+
+    def test_check_flags_wrong_possible(self):
+        dims = {"role": ["owner", "member", "other"], "plan": ["free", "paid"]}
+        cases = self.covering_cases(dims)
+        result = self.run_script(self.check_card(dims, cases, 4), "--check")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        check = json.loads(result.stdout)["check"]
+        self.assertFalse(check["possible_matches"])
+        self.assertEqual(check["uncovered"], [])
+        self.assertIn("selection.possible is 4, the dimensions give 6", result.stderr)
+        missing = self.run_script(self.check_card(dims, cases), "--check")
+        self.assertEqual(missing.returncode, 1, missing.stderr)
+        self.assertFalse(json.loads(missing.stdout)["check"]["possible_matches"])
+        self.assertIn("selection.possible is missing", missing.stderr)
+
+    def test_check_rejects_unknown_dimension_value(self):
+        dims = {"role": ["owner", "member"], "plan": ["free", "paid"]}
+        cases = [
+            {"id": "S001-C01", "values": {"role": "owner", "plan": "free"}},
+            {"id": "S001-C02", "values": {"role": "admin", "plan": "paid"}},
+        ]
+        result = self.run_script(self.check_card(dims, cases, 4), "--check")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("case S001-C02: role=admin is not a value of dimension 'role'", result.stderr)
+        self.assertEqual(result.stdout, "")
+
+    def test_check_value_comparison_is_type_aware(self):
+        text = 'dimensions:\n  flag: ["true", "false"]\n  role: [a, b]\n'
+        text += 'cases: [{id: S001-C01, values: {flag: true, role: a}}]\n'
+        result = self.run_script(text, "--check")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("case S001-C01: flag=True is not a value of dimension 'flag'", result.stderr)
+        self.assertEqual(result.stdout, "")
+
+    def test_check_rejects_unknown_dimension_name(self):
+        dims = {"role": ["owner", "member"], "plan": ["free", "paid"]}
+        cases = [{"id": "S001-C01", "values": {"colour": "red"}}]
+        result = self.run_script(self.check_card(dims, cases, 4), "--check")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("case S001-C01: colour is not a dimension of the card", result.stderr)
+        self.assertEqual(result.stdout, "")
+
+    def test_check_rejects_malformed_cases(self):
+        dims = {"role": ["owner", "member"], "plan": ["free", "paid"]}
+        for cases, message in (
+            ("cases: not-a-list\n", "'cases' must be a list"),
+            ("cases: [just-text]\n", "case #1 is not a mapping"),
+            ("cases: [{id: S001-C01, values: [owner]}]\n", "case S001-C01: 'values' must map"),
+        ):
+            result = self.run_script(card_text(dims) + cases, "--check")
+            self.assertNotEqual(result.returncode, 0, cases)
+            self.assertIn(message, result.stderr)
+            self.assertEqual(result.stdout, "")
+
+    def test_check_lists_cases_without_values(self):
+        dims = {"role": ["owner", "member"], "plan": ["free", "paid"]}
+        cases = self.covering_cases(dims) + [{"id": "S001-C99", "flow": "unrelated"}]
+        result = self.run_script(self.check_card(dims, cases, 4), "--check")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        check = json.loads(result.stdout)["check"]
+        self.assertEqual(check["cases_without_values"], ["S001-C99"])
+        self.assertEqual(check["uncovered"], [])
+        bare = [{"id": "S001-C01"}, {"id": "S001-C02", "values": {}}]
+        result = self.run_script(self.check_card(dims, bare, 4), "--check")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        check = json.loads(result.stdout)["check"]
+        self.assertEqual(check["cases_without_values"], ["S001-C01", "S001-C02"])
+        self.assertEqual(len(check["uncovered"]), 4)
+
+    def test_check_single_dimension_reports_uncovered_values(self):
+        dims = {"role": ["owner", "member", "other"]}
+        cases = [{"id": "S001-C01", "values": {"role": "member"}}]
+        result = self.run_script(self.check_card(dims, cases, 3), "--check")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(
+            json.loads(result.stdout)["check"]["uncovered"],
+            [{"role": "owner"}, {"role": "other"}],
+        )
+        self.assertIn("2 value(s) no case covers", result.stderr)
+
+    def test_check_passes_for_a_card_covering_its_pairwise_set(self):
+        cases = self.covering_cases(FOUR_BY_THREE)
+        possible = product_size(FOUR_BY_THREE)
+        result = self.run_script(self.check_card(FOUR_BY_THREE, cases, possible), "--check")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertEqual(report["check"]["uncovered"], [])
+        self.assertTrue(report["check"]["possible_matches"])
+        self.assertEqual(report["check"]["cases_without_values"], [])
+        self.assertEqual(result.stderr, "")
+
+    def test_output_without_check_is_unchanged(self):
+        # A card with cases and values prints exactly what the script printed before --check existed.
+        dims = {"role": ["owner", "member"], "plan": ["free", "paid"], "device": ["web", "mobile"]}
+        text = self.check_card(dims, [{"id": "S001-C01", "values": {"role": "owner"}}], 99)
+        result = self.run_script(text)
+        expected = {"possible": 8, "mode": "pairwise", "count": 4, "warnings": [], "chosen": [
+            {"role": "owner", "plan": "free", "device": "web"},
+            {"role": "owner", "plan": "paid", "device": "mobile"},
+            {"role": "member", "plan": "free", "device": "mobile"},
+            {"role": "member", "plan": "paid", "device": "web"}]}
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assertEqual(result.stdout, json.dumps(expected, indent=2) + "\n")
+
 
 if __name__ == "__main__":
     unittest.main()

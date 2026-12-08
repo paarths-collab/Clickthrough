@@ -21,6 +21,37 @@ lets a deleted file that only routes point to still be attributed.
 
 A renamed file counts under both its old and its new path.
 
+## Without guessing a base: `--since-receipts`
+
+The right base for a flow is the product its last receipt was recorded on, not
+a ref you pick. `HEAD` looks safe but misses every change you committed since
+the last run.
+
+```bash
+python3 .clickthrough/bin/ct-affected.py --since-receipts --json
+```
+
+`ct-new-run.py` writes `dirty` into each `run.json`: every product file that
+differed from `HEAD` (or was untracked and not ignored) when the run started,
+with its sha256 or `deleted`. `--since-receipts` groups flows by the run in
+their `last_run.run_id`. For each run, the changes are `git diff <run commit>`
+plus untracked files, plus the run's `dirty` files whose content differs now,
+minus `dirty` files whose content is still what the run recorded. Each flow is
+judged only against its own run's changes.
+
+- A flow with no receipt is selected (`no receipt`); so is a flow whose receipt
+  cannot be read.
+- `CANNOT NARROW` names the run when its `run.json` is missing or has no
+  `dirty` (a run made by an older `ct-new-run.py`), when the run was started
+  outside Git or before the first commit, when its commit is not in the
+  repository, or when a receipt's product state differs from the run's (the
+  product changed after the run started). Start a new run after changing code.
+- JSON `base` is `"receipts"`, `per_run` lists each run's commit, flows,
+  verdict, selected flows and changed files, and `run_problems` lists the runs
+  that could not be worked out.
+
+`--base` and `--since-receipts` cannot be used together.
+
 A flow whose `surfaces` is empty or names no known surface cannot be mapped to
 code. Every product change selects it (it is listed under "Flows with no
 surfaces" and in `unmapped_flows` in JSON). Add `surfaces` to narrow it.
@@ -45,6 +76,16 @@ surfaces" and in `unmapped_flows` in JSON). Add `surfaces` to narrow it.
 In JSON, `flows_to_run` is always the safe list: every flow when `run_all` is
 true.
 
+An error is not a selection. With `--json` it prints only
+
+```json
+{"version": 1, "verdict": "ERROR", "run_all": null, "flows_to_run": null, "error": "base ref `x` is not a commit in this repository (...)"}
+```
+
+and exits 2. `run_all` and `flows_to_run` are `null`, never "every flow": a
+mistyped ref must be fixed, not answered by running everything. Check the
+exit code or `verdict` before reading `flows_to_run`.
+
 ## When it refuses to narrow
 
 The verdict is `CANNOT NARROW` if any changed product file:
@@ -63,7 +104,9 @@ The verdict is `CANNOT NARROW` if any changed product file:
   `alembic`; `schema.prisma`, `schema.sql`, `schema.rb`);
 - is matched by more than 3 surfaces that are not excluded (a glob that broad
   is shared code, not attribution);
-- maps to a surface that no flow uses.
+- maps to a surface that no flow uses;
+- is imported, directly or not, by a file that matches no surface, or through
+  a path alias or computed import the tool cannot resolve (see "Imports").
 
 It also refuses when:
 
@@ -79,6 +122,55 @@ covering `docs/**`, excluded because users never see it) is explained and
 selects nothing, unless a flow lists that surface: then it selects that flow.
 Excluding a surface no flow uses is the reviewed way to tell the tool a file
 does not affect any flow.
+
+## Imports
+
+Before a changed product file is narrowed to its own surfaces, the tool finds
+every file that imports it, directly or through other files, and treats each
+importer as if it had changed too. A helper under one surface's `covers` that
+another surface's page imports therefore selects both surfaces' flows. Each
+such flow's `because` entry says `imported by <file>` and carries the
+`import_chain` in JSON.
+
+It reads static imports without running anything:
+
+- JavaScript and TypeScript (also `.vue`, `.svelte`, `.astro`, `.mdx`):
+  `import ... from`, `export ... from`, `import "x"`, `require("x")` and
+  `import("x")` with a literal path. Relative paths are resolved with extension
+  and `index.*` probing (`./x.js` also finds `x.ts`). A bare name that is a
+  package in the same repository (a `package.json` `name`) counts as importing
+  every file in that package.
+- Python: `import a.b`, `from a.b import c`, relative imports such as
+  `from .x import y`, and `importlib.import_module("a.b")`. An absolute module
+  name matches any file whose path ends in it (`app.util` matches both
+  `app/util.py` and `src/app/util.py`), and importing `a.b` counts as importing
+  `a/__init__.py` too.
+
+When it cannot see every importer, it widens:
+
+- An importer that matches no surface, is build or global configuration, or
+  declares a route no surface covers gives `CANNOT NARROW` ("imported by X,
+  which matches no surface's location or covers").
+- The changed file and its importers together matching more than 3 surfaces,
+  or more than 500 importers, counts as shared code.
+- The project declares path aliases (`paths` or `baseUrl` in a
+  `tsconfig*.json`/`jsconfig*.json`, `alias` in a `*.config.*` file or
+  `.babelrc`, or `imports` in a `package.json`) and some non-relative import
+  that is not a listed dependency could name the file: `CANNOT NARROW`
+  ("may be imported through a path alias").
+- A product file loads a computed path (`import(name)`, `require(dir + x)`,
+  `importlib.import_module(name)`): every file of that language widens. A
+  computed path with a literal relative folder (`` import(`./pages/${n}`) ``)
+  counts as importing every file in that folder instead.
+
+Importers that are unit tests (`*.test.*`, `*.spec.*`, `test_*.py`, files in
+`tests/` and similar) or tooling are followed further but never widen the
+selection. A flow's own `test_file` that imports the changed file selects that
+flow.
+
+In an app whose entry file (for example `src/App.jsx` or a router) imports
+every page, every page change reaches that entry file. Map it to a surface,
+or every change will be `CANNOT NARROW`.
 
 ## Test, audit and tooling changes
 
@@ -132,10 +224,11 @@ the product content changed, and this tool does not change that.
 - **File-based mapping cannot see dynamic dispatch.** Routes built at runtime,
   plugin registries, feature flags, dependency injection and string-based
   lookups connect code that shares no path.
-- **Shared helpers defeat it.** A utility imported by many screens is only
-  caught if it matches no surface (unmatched) or more than 3 surfaces. A
-  helper listed under one surface's `covers` but used by others will select
-  too few flows.
+- **Imports are read, not run.** Static imports are followed (see "Imports"),
+  but loading by string that is not an import call (plugin registries,
+  dependency injection, Django-style dotted paths in settings, templates
+  named by string) is invisible. An `extends` in `tsconfig.json` that
+  pulls `paths` from a package outside the repository is not seen.
 - It reads files, not behaviour: data, environment and third-party changes are
   invisible to it.
 - A selected run is a change-focused check. Flows it does not select were not
