@@ -8,8 +8,10 @@ from datetime import datetime, timezone
 import json
 from pathlib import Path
 import uuid
-from ct_core import (AGENT_REPORTED, ARTIFACT_TYPES, assertion_problem, atomic_json, capture_problem, digest,
-                     flow_digest, hash_artifacts, local_file, read_registry, redact, run_guard, save_flow_result)
+import contextlib
+from ct_core import (AGENT_REPORTED, ARTIFACT_TYPES, assertion_problem, atomic_json, capture_problem, flow_digest,
+                     hash_artifacts, interrupts_held, local_file, read_registry, redact, registry_lock, result_fields,
+                     run_guard, run_inputs, save_result_in_place)
 
 
 def read_observations(root, relative):
@@ -32,8 +34,8 @@ def read_observations(root, relative):
 def record(root, args):
     root = Path(root)
     registry = read_registry(root)
-    registry_hash = digest(root / '.clickthrough/flows.yaml')
     flow, source = run_guard(root, registry, args.flow, args.target, args.run_id)
+    started_with = run_inputs(registry, flow, args.target)
     # Observations and the environment are kept in the receipt; strip secrets the
     # agent may have copied from the screen (tokens, passwords, API keys).
     observations = redact(read_observations(root, args.observations))
@@ -59,10 +61,18 @@ def record(root, args):
                'environment': {'target': args.target, 'description': environment, 'stubs': registry.get('run', {}).get('stubs', [])},
                'assertions': assertions, 'artifacts': artifacts}
     receipt_path = attempt / 'result.json'
-    atomic_json(receipt_path, receipt)
     update = {'status': status, 'last_run': {'commit': source['commit'], 'run_id': args.run_id,
               'result': str(receipt_path.relative_to(root)), 'evidence': [a['path'] for a in artifacts], 'target': args.target}}
-    if args.update:
-        save_flow_result(root, registry, registry_hash, flow, update)
-    print(json.dumps({**update, 'evidence_source': AGENT_REPORTED}, indent=2))
+    with contextlib.ExitStack() as stack:
+        if args.update:
+            stack.enter_context(registry_lock(root))   # waiting here can still be interrupted
+        # From the receipt to the printed result nothing stops halfway (see ct.py run).
+        stack.enter_context(interrupts_held(drop=True))
+        atomic_json(receipt_path, receipt)
+        if args.update:
+            # Only this flow's result fields change, in place; other flows' results,
+            # comments and layout survive (the same edit as `ct.py run --update`).
+            save_result_in_place(root, args.flow, args.target, started_with, result_fields(update),
+                                 receipt_path.relative_to(root), locked=True)
+        print(json.dumps({**update, 'evidence_source': AGENT_REPORTED}, indent=2))
     return 0 if status == 'pass' else 1

@@ -7,7 +7,15 @@ raw runs and bug recordings are private and ignored by Git.
 
 Only one install runs in a project at a time. A second one is refused while the
 first is running; a `.ct-install.lock` left behind by an install that stopped is
-taken over automatically. If `CLAUDE.md` or `AGENTS.md` is a symlink to a file
+taken over automatically. On a file system that cannot lock files at all, the
+installer says so and refuses, changing nothing.
+
+If the install fails, or is stopped with Ctrl-C or SIGTERM, the files it manages
+are restored from the backup and the error names the backup folder. If restoring
+itself fails part-way, the error says so and names the backup folder, so the
+files can be copied back by hand (`manifest.json` in it lists them).
+
+If `CLAUDE.md` or `AGENTS.md` is a symlink to a file
 inside the project, the installer edits (and backs up) that file and leaves the
 link as it is; a link that points outside the project or at nothing is refused
 before anything changes.
@@ -158,9 +166,17 @@ sensitive content is removed. Never commit raw traces or session logs.
 Reinstalling preserves existing flows, bugs and coverage. A project set up before
 the rename to Clickthrough has `.userflow/` and `userflow-tests/` moved to
 `.clickthrough/` and `clickthrough-tests/`. Path values in `flows.yaml` that start
-with an old folder (such as `test_file`, evidence paths and the paths inside
-`test_command`) are rewritten to the new folder, and each change is printed; prose
-is left alone. Other files that mention the old folders, such as case cards and
+with an old folder (such as `test_file` and evidence paths) are rewritten to the
+new folder, and each change is printed; prose is left alone. Inside a command
+(`test_command` and other keys ending in `command`) only arguments that name the
+old folder itself or something that exists in it are rewritten, so an argument
+such as `-k userflow-tests/login` that names no file stays as it is. A value
+shared through a YAML anchor is rewritten once, at the anchor. The edit keeps
+comments, layout and line endings, is made under the registry lock runners use,
+and is checked before it is written: if the edited file would not read back as
+the old registry with exactly those paths changed, nothing is written, the
+install fails and everything is restored. When nothing is left to rewrite, a
+reinstall leaves `flows.yaml` alone and prints nothing about it. Other files that mention the old folders, such as case cards and
 your own test code, are not changed. If both the old and the new folder already
 exist, the installer stops without changing anything: keep what you need in the
 new folder, move the old one out of the project, and rerun. Version-1 records can

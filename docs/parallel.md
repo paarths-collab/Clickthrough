@@ -24,7 +24,16 @@ python3 .clickthrough/bin/ct-parallel.py --run-id RUN_ID --target local \
   refuses and asks for `--all`.
 - After `--` comes the test command. `{flow_id}` and `{test_file}` are replaced
   for each flow; at least one of them must appear. Arguments are passed without
-  a shell, as with `ct.py run`.
+  a shell, as with `ct.py run`. The values come from flows.yaml as read just
+  before that flow starts, not when ct-parallel started, and ct-parallel passes
+  that flow's definition digest to `ct.py run --expect-flow-sha256`: if the flow
+  (its `test_file` or any other field) changes between that read and the start,
+  the runner refuses and nothing is recorded, so a receipt never names a test
+  file the command did not run. Independently, `ct.py run` refuses any command
+  with an argument naming another flow's `test_file` (one that is not this
+  flow's own).
+- Flow ids must be strings and `test_file` a path string; anything else is a
+  usage error (exit 2) before any flow starts.
 - `--jobs N` is how many flows run at once (default: CPU cores minus one, at
   most 4). More jobs than the machine or the product can carry produce
   timeouts that look like bugs; rerun a failure alone before it counts.
@@ -63,7 +72,7 @@ ct-parallel prints a JSON summary:
 ```json
 {
   "version": 1, "run_id": "...", "target": "local", "jobs": 3, "timeout_seconds": 300,
-  "update": true, "interrupted": false, "exit_code": 1,
+  "update": true, "interrupted": false, "error": null, "exit_code": 1,
   "counts": {"pass": 5, "fail": 1, "error": 0, "not_run": 0},
   "note": "Schedule log, not evidence: ...",
   "flows": [
@@ -81,13 +90,17 @@ ct-parallel prints a JSON summary:
 |-----------|---------|
 | `pass`    | `ct.py run` recorded a passing receipt |
 | `fail`    | `ct.py run` recorded a failing receipt (assertion failed, crash, timeout = exit 124) |
-| `error`   | the runner refused or stopped without a receipt (bad target, missing test file, registry could not be updated, interrupted); `reason` has its last error line |
-| `not_run` | never started (no `test_file`, or interrupted before its turn) |
+| `error`   | the runner refused or stopped without a receipt (bad target, missing test file, flow changed before it started, registry could not be updated, interrupted, stopped after a ct-parallel error); `reason` has its last error line |
+| `not_run` | never started (no `test_file`, or interrupted or stopped before its turn) |
 
 `exit_code` per flow is the `ct.py run` exit code. The tool's own exit code is
 the worst outcome: `0` all passed (or nothing selected), `1` at least one
 failure, `2` any `error` or `not_run`, or invalid arguments, `130` interrupted.
 One flow crashing or failing never stops the others.
+
+If ct-parallel itself hits an error while flows run (for example it cannot
+create a log file), it stops every running flow as for Ctrl-C, still prints the
+summary with the message in `error`, and exits `2`.
 
 The summary is a log of what was started, not evidence. It never changes a
 flow's result and says nothing about speed; the receipts and
@@ -99,17 +112,34 @@ was refused (see below) is an `error`: its receipt is kept and named in `reason`
 
 Ctrl-C (or SIGTERM) stops every running flow: ct-parallel signals each runner's
 process group, and each `ct.py run` kills its test command's process group
-before exiting. Interrupted flows record no result and leave the registry
-unchanged; their partial output stays in the attempt folder. The summary is
-still printed, with exit code 130.
+before exiting, including when the signal lands while the test is starting.
+The summary is still printed, with exit code 130.
+
+What an interrupted `ct.py run` may leave behind is exact:
+
+- Interrupted before its result was written (while the test or the outcome
+  checks run, or while it waits for the registry lock): no `result.json`, the
+  registry unchanged, and the runner prints "no result recorded" and exits 130.
+  The attempt folder keeps what the test wrote so far: `output.txt`, its own
+  files in `CT_EVIDENCE_DIR`, `assertions.json`, and `probes.json` if outcome
+  checks ran. None of these is a receipt and nothing points at them.
+- Once the runner starts writing `result.json`, Ctrl-C and SIGTERM are held
+  until the registry update (with `--update`) and the printed result are done,
+  and then ignored: the run finishes and reports normally. A result is never
+  written without being reported, or reported as missing after being written.
+
+SIGKILL cannot be held. A runner killed that way after writing `result.json`
+can leave a receipt that no flow points at; with `--update` the registry is
+either unchanged or fully updated, never half-written.
 
 ## How `--update` edits flows.yaml
 
 `ct.py run --update` (alone or through ct-parallel) takes the registry lock,
 re-reads flows.yaml, and rewrites only this flow's `status`, `last_run` and
-`finding` values in the text. Comments, blank lines, quoting and key order
-elsewhere stay as they were; a missing key is added at the end of the flow's
-entry. A `last_run` written as a block keeps block layout, but comments inside
+`finding` values in the text. Comments, blank lines, quoting, key order and
+line endings (CRLF stays CRLF) elsewhere stay as they were; a missing key is
+added at the end of the flow's entry, also when that entry ends the file with an
+empty value and no final newline. `ct.py record --update` makes the same edit. A `last_run` written as a block keeps block layout, but comments inside
 the old `last_run` block are replaced with it.
 
 It refuses, leaving flows.yaml untouched and the receipt in place, when:

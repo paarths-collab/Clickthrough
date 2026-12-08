@@ -259,6 +259,40 @@ class RecordTest(unittest.TestCase):
             self.assertNotEqual(out.returncode, 0)
             self.assertIn('confirmed_by', out.stderr)
 
+    def test_update_edits_only_this_flows_result_in_place(self):
+        # Comments and other changes made while the walk was recorded survive;
+        # the old whole-file rewrite dropped the comments and refused any change.
+        import argparse
+        import contextlib
+        import io
+        import ct_record
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            run_id = self.project(root)
+            path = root / '.clickthrough/flows.yaml'
+            path.write_text('# keep this comment\n' + path.read_text())
+            args = self.walk(root, run_id)
+            real = ct_record.hash_artifacts
+
+            def hash_and_edit(*a):
+                with path.open('a') as stream:
+                    stream.write('# written by another tool meanwhile\n')
+                return real(*a)
+            ct_record.hash_artifacts = hash_and_edit
+            try:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    code = ct_record.record(root, argparse.Namespace(
+                        flow='F1', run_id=run_id, target='local', environment='local fixture v1',
+                        observations=args[1], artifact=[args[3]], update=True))
+            finally:
+                ct_record.hash_artifacts = real
+            self.assertEqual(code, 0)
+            text = path.read_text()
+            self.assertTrue(text.startswith('# keep this comment\n'))
+            self.assertTrue(text.endswith('# written by another tool meanwhile\n'))
+            self.assertEqual(self.flow(root)['status'], 'pass')
+            self.assertEqual(json.loads(self.receipt_path(root).read_text())['evidence_source'], 'agent_reported')
+
 
 if __name__ == '__main__':
     unittest.main()

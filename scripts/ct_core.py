@@ -1,4 +1,5 @@
 """Shared local artifact, identity and privacy helpers. No network calls."""
+import contextlib
 import fnmatch
 import hashlib
 import json
@@ -189,22 +190,224 @@ def hash_artifacts(root, paths):
     return [{'path': p, 'sha256': digest(local_file(root, p))} for p in sorted(paths)]
 
 
-def save_flow_result(root, registry, registry_hash, flow, update):
-    """Write a receipt's result into flows.yaml unless the registry moved meanwhile."""
+FAILED_FINDING = 'Execution failed; inspect the receipt, classify product versus test defect, and register the cause.'
+REGISTRY_LOCK = '.clickthrough/runs/.registry.lock'
+
+
+def result_fields(update):
+    """The registry fields a receipt writes: status and last_run, plus a finding for a failure."""
+    fields = dict(update)
+    if update['status'] == 'fail':
+        fields['finding'] = FAILED_FINDING
+    return fields
+
+
+def run_inputs(registry, flow, target_name):
+    """What a receipt depends on in the registry: the flow definition and its probes, its target and the stubs."""
+    target = next((t for t in registry.get('targets') or [] if isinstance(t, dict) and t.get('name') == target_name), None)
+    return flow_digest(flow), flow.get('probes'), target, (registry.get('run') or {}).get('stubs', [])
+
+
+@contextlib.contextmanager
+def registry_lock(root):
+    """Hold the lock every writer of flows.yaml takes (runner updates, installer path migration)."""
     import fcntl
+    path = Path(root) / REGISTRY_LOCK
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+@contextlib.contextmanager
+def interrupts_held(drop=False):
+    """Hold Ctrl-C and SIGTERM until the block ends, so it cannot stop halfway.
+
+    A signal that arrived meanwhile is delivered when the block ends; with
+    drop=True it is discarded instead (use it once the result is committed and
+    only reporting it is left, so a late stop cannot hide a recorded result)."""
+    import signal
+    held = (signal.SIGINT, signal.SIGTERM)
+    previous = signal.pthread_sigmask(signal.SIG_BLOCK, held)
+    try:
+        yield
+    finally:
+        handlers = [(number, signal.getsignal(number)) for number in held] if drop else []
+        for number, _ in handlers:
+            signal.signal(number, signal.SIG_IGN)   # discards one that is pending
+        signal.pthread_sigmask(signal.SIG_SETMASK, previous)
+        for number, handler in handlers:
+            signal.signal(number, signal.SIG_DFL if handler is None else handler)
+
+
+def unblock_interrupts():
+    """For preexec_fn: a child started inside interrupts_held() must not inherit the held mask."""
+    import signal
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGINT, signal.SIGTERM})
+
+
+class UnsafeEdit(ValueError):
+    pass
+
+
+def save_result_in_place(root, flow_id, target_name, started_with, fields, receipt, locked=False):
+    """Write one flow's result fields into flows.yaml, under the registry lock.
+
+    The registry is re-read while the lock is held and only this flow's `status`,
+    `last_run` and `finding` values are rewritten in the text, so concurrent runs
+    of other flows survive and the user's comments, layout and line endings stay
+    as they were. The edit is accepted only if the edited file parses to exactly
+    the registry read under the lock with those fields changed; otherwise nothing
+    is written. Pass locked=True when the caller already holds registry_lock.
+    """
+    if not locked:
+        with registry_lock(root):
+            return save_result_in_place(root, flow_id, target_name, started_with, fields, receipt, locked=True)
+    import copy
     import uuid
     import yaml
-    root = Path(root)
-    flow.update(update)
-    if update['status'] == 'fail':
-        flow['finding'] = 'Execution failed; inspect the receipt, classify product versus test defect, and register the cause.'
-    with (root / '.clickthrough/runs/.registry.lock').open('a') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        if digest(root / '.clickthrough/flows.yaml') != registry_hash:
-            raise ValueError('registry changed during execution; receipt retained, merge its result explicitly')
-        tmp = root / '.clickthrough' / ('.flows-' + uuid.uuid4().hex)
-        tmp.write_text(yaml.safe_dump(registry, sort_keys=False))
-        tmp.replace(root / '.clickthrough/flows.yaml')
+    path = Path(root) / '.clickthrough/flows.yaml'
+    # newline='': keep CRLF (or mixed) line endings exactly as they are.
+    with open(path, encoding='utf-8', newline='') as stream:
+        text = stream.read()
+    data = yaml.safe_load(text)
+    try:
+        if not isinstance(data, dict) or not isinstance(data.get('flows'), list):
+            raise UnsafeEdit('flows.yaml must be an object containing flows')
+        matches = [f for f in data['flows'] if isinstance(f, dict) and f.get('id') == flow_id]
+        if len(matches) != 1:
+            raise UnsafeEdit(f'flow {flow_id} appears {len(matches)} times')
+        if run_inputs(data, matches[0], target_name) != started_with:
+            raise ValueError(f'flow definition changed during execution (flow {flow_id}, its target or stubs); '
+                             f'receipt retained at {receipt}, merge its result explicitly')
+        new_text = edit_flow_text(text, flow_id, fields)
+        expected = copy.deepcopy(data)
+        next(f for f in expected['flows'] if isinstance(f, dict) and f.get('id') == flow_id).update(fields)
+        try:
+            edited = yaml.safe_load(new_text)
+        except yaml.YAMLError:
+            edited = None
+        if edited != expected:
+            raise UnsafeEdit("a targeted edit would change more than this flow's result fields")
+    except UnsafeEdit as exc:
+        raise ValueError(f'cannot update flows.yaml safely: {exc}; receipt retained at {receipt}; '
+                         'registry unchanged, merge the result by hand') from None
+    tmp = path.parent / ('.flows-' + uuid.uuid4().hex)
+    try:
+        with open(tmp, 'w', encoding='utf-8', newline='') as stream:
+            stream.write(new_text)
+        os.chmod(tmp, path.stat().st_mode & 0o7777)
+        tmp.replace(path)
+    finally:
+        if tmp.exists():
+            tmp.unlink()
+
+
+def _walk_nodes(node, seen=None):
+    import yaml
+    seen = set() if seen is None else seen
+    if id(node) in seen:
+        return
+    seen.add(id(node))
+    yield node
+    if isinstance(node, (yaml.MappingNode, yaml.SequenceNode)):
+        for child in node.value:
+            for part in (child if isinstance(child, tuple) else (child,)):
+                yield from _walk_nodes(part, seen)
+
+
+def edit_flow_text(text, flow_id, fields):
+    """Return `text` with `fields` set in flow `flow_id`, leaving every other byte alone."""
+    import yaml
+    nl = '\r\n' if '\r\n' in text else '\n'   # new lines follow the file's own line endings
+    document = yaml.compose(text, Loader=yaml.SafeLoader)
+    flows = None
+    if isinstance(document, yaml.MappingNode):
+        flows = next((v for k, v in document.value if k.value == 'flows'), None)
+    if not isinstance(flows, yaml.SequenceNode):
+        raise UnsafeEdit('flows is not a plain list')
+    node = next((n for n in flows.value if isinstance(n, yaml.MappingNode)
+                 and any(k.value == 'id' and isinstance(v, yaml.ScalarNode) and v.value == flow_id for k, v in n.value)), None)
+    if node is None:
+        raise UnsafeEdit(f'flow {flow_id} is not a plain mapping')
+    # An alias makes the composer hand back the anchored node object again, so a
+    # node met twice is shared: editing it in place would change another entry too.
+    counts = {}
+    def count(n):
+        counts[id(n)] = counts.get(id(n), 0) + 1
+        if counts[id(n)] == 1 and isinstance(n, (yaml.MappingNode, yaml.SequenceNode)):
+            for child in n.value:
+                for part in (child if isinstance(child, tuple) else (child,)):
+                    count(part)
+    count(document)
+    if any(counts[id(n)] > 1 for n in _walk_nodes(node)):
+        raise UnsafeEdit(f'flow {flow_id} uses YAML anchors or aliases')
+    if any(k.value == '<<' or k.tag == 'tag:yaml.org,2002:merge' for k, _ in node.value):
+        raise UnsafeEdit(f'flow {flow_id} uses a YAML merge key')
+    # (start, order, end, replacement). At one offset an appended key (order 1) is
+    # applied before a value filled in there (order 0), so the value lands first.
+    edits = []
+    missing = []
+    for name, value in fields.items():
+        pairs = [v for k, v in node.value if k.value == name]
+        if len(pairs) > 1:
+            raise UnsafeEdit(f'flow {flow_id} repeats the key {name}')
+        if not pairs:
+            missing.append((name, value))
+            continue
+        old = pairs[0]
+        start, end = old.start_mark.index, _node_end(old)
+        if isinstance(old, yaml.MappingNode) and not old.flow_style and isinstance(value, dict):
+            new = _block(value, old.start_mark.column, nl)
+        else:
+            new = _inline(value)
+        if start == end:
+            new = ' ' + new
+        if end > start and text[end - 1] == '\n':
+            new += '\r\n' if text[end - 2:end] == '\r\n' else '\n'
+        edits.append((start, 0, end, new))
+    if missing:
+        if node.flow_style:
+            close = node.end_mark.index - 1
+            if text[close] != '}':
+                raise UnsafeEdit(f'flow {flow_id} has an unexpected inline layout')
+            edits.append((close, 1, close, ''.join(f', {k}: {_inline(v)}' for k, v in missing)))
+        else:
+            indent = ' ' * node.value[0][0].start_mark.column
+            lines = ''.join(f'{indent}{k}: {_inline(v)}{nl}' for k, v in missing)
+            at = _node_end(node.value[-1][1])
+            if at == 0 or text[at - 1] != '\n':
+                newline = text.find('\n', at)
+                if newline < 0:
+                    at, lines = len(text), nl + lines
+                else:
+                    at = newline + 1
+            edits.append((at, 1, at, lines))
+    for start, _, end, new in sorted(edits, key=lambda e: (e[0], e[1]), reverse=True):
+        text = text[:start] + new + text[end:]
+    return text
+
+
+def _node_end(node):
+    """End offset of a node's own text; a block collection ends at its last value, not at what follows."""
+    import yaml
+    if isinstance(node, yaml.MappingNode) and not node.flow_style and node.value:
+        return _node_end(node.value[-1][1])
+    if isinstance(node, yaml.SequenceNode) and not node.flow_style and node.value:
+        return _node_end(node.value[-1])
+    return node.end_mark.index
+
+
+def _inline(value):
+    """One-line YAML for a value, safe inside a flow mapping."""
+    import yaml
+    return yaml.safe_dump([value], default_flow_style=True, sort_keys=False, width=10 ** 9).strip()[1:-1]
+
+
+def _block(value, column, nl='\n'):
+    import yaml
+    lines = yaml.safe_dump(value, default_flow_style=False, sort_keys=False, width=10 ** 9).rstrip('\n').split('\n')
+    return (nl + ' ' * column).join(lines)
 
 
 def receipt_source(root, flow):

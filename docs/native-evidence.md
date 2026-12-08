@@ -55,6 +55,14 @@ The same target guards as `run` apply: the target needs `confirmed_by` and
 `data` rules, production needs a read-only target and a `read_only: true` flow,
 and security/attack variants are local only.
 
+With `--update`, `record` edits flows.yaml the same way as `run --update`: under
+the registry lock it rewrites only this flow's `status`, `last_run` and
+`finding` values in place, keeping comments, layout and line endings, and other
+flows' results written meanwhile survive. It refuses, leaving flows.yaml
+untouched and the receipt in place, if this flow's definition, its target or the
+stubs changed while the walk was recorded, or if the entry cannot be edited
+safely (see [parallel.md](parallel.md#how---update-edits-flowsyaml)).
+
 ## Observations file
 
 ```json

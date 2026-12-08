@@ -326,6 +326,240 @@ class ParallelTest(unittest.TestCase):
             self.assertTrue(all(f['status'] == 'untested' for f in registry(tmp)['flows']))
 
 
+def driver(tmp, body):
+    """A Python script outside the project (so the product does not change) that
+    imports a tool, patches it and runs it, to place a signal or error exactly."""
+    path = Path(tmp) / 'driver.py'
+    path.write_text('import os, signal, subprocess, sys\nsys.path.insert(0, %r)\n' % str(ROOT / 'scripts') + body)
+    return str(path)
+
+
+def evidence_files(root, name):
+    return list((Path(root) / '.clickthrough/runs').glob('*/evidence/*/' + name))
+
+
+class RunnerSafetyTest(unittest.TestCase):
+    """ct.py run: launch guards, line endings, layouts and interrupts around the result."""
+
+    def test_crlf_registry_keeps_its_line_endings(self):
+        text = COMMENTED_REGISTRY.replace('\n', '\r\n')
+        with tempfile.TemporaryDirectory() as tmp:
+            run_id = make_project(tmp, text=COMMENTED_REGISTRY)
+            with open(Path(tmp) / '.clickthrough/flows.yaml', 'w', newline='') as stream:
+                stream.write(text)
+            for flow in ('F1', 'F2'):
+                out = run_flow(tmp, run_id, flow)
+                self.assertEqual(out.returncode, 0, out.stderr)
+            raw = (Path(tmp) / '.clickthrough/flows.yaml').read_bytes()
+            self.assertEqual(raw.count(b'\n'), raw.count(b'\r\n'))
+            self.assertTrue(raw.startswith(text.split('flows:')[0].encode()))
+            self.assertEqual([f.get('status') for f in registry(tmp)['flows']], ['pass', 'pass', 'untested'])
+
+    def test_empty_last_value_at_end_of_file_without_newline(self):
+        base = ('version: 2\ntargets:\n  - {name: local, data: writable-test, confirmed_by: "fixture"}\n'
+                'flows:\n  - id: CRASH1\n    test_file: "clickthrough-tests/F.py"\n')
+        for last in ('finding:', 'status:', 'last_run:'):
+            with self.subTest(last=last), tempfile.TemporaryDirectory() as tmp:
+                run_id = make_project(tmp, text=base + '    ' + last)
+                out = run_flow(tmp, run_id, 'CRASH1')
+                self.assertEqual(out.returncode, 3, out.stderr)
+                flow = registry(tmp)['flows'][0]
+                self.assertEqual(flow['status'], 'fail')
+                self.assertIn('Execution failed', flow['finding'])
+                self.assertEqual(flow['last_run']['run_id'], run_id)
+                self.assertTrue((Path(tmp) / '.clickthrough/flows.yaml').read_text().startswith(base))
+
+    def test_expected_flow_digest_must_match(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run_id = make_project(tmp, [('F1', {})])
+            args = [sys.executable, RUNNER, 'run', '--flow', 'F1', '--run-id', run_id, '--target', 'local',
+                    '--environment', 'local fixture', '--expect-flow-sha256', '0' * 64,
+                    '--', sys.executable, 'clickthrough-tests/F.py', 'F1']
+            out = call(tmp, *args)
+            self.assertNotEqual(out.returncode, 0)
+            self.assertIn('changed after the command was built', out.stderr)
+            self.assertEqual(evidence_files(tmp, 'output.txt'), [])
+
+    def test_command_running_another_flows_test_file_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run_id = make_project(tmp, [('F1', {}), ('F2', {'test_file': 'clickthrough-tests/G.py'})])
+            (Path(tmp) / 'clickthrough-tests/G.py').write_text(FIXTURE_TEST)
+            for command in (['clickthrough-tests/G.py'], ['./clickthrough-tests/G.py'],
+                            ['--file=clickthrough-tests/G.py'], [str(Path(tmp) / 'clickthrough-tests/G.py')]):
+                with self.subTest(command=command):
+                    out = call(tmp, sys.executable, RUNNER, 'run', '--flow', 'F1', '--run-id', run_id, '--target', 'local',
+                               '--environment', 'local fixture', '--update', '--', sys.executable, *command, 'F1')
+                    self.assertNotEqual(out.returncode, 0)
+                    self.assertIn('the test file of another flow', out.stderr)
+                    self.assertEqual(evidence_files(tmp, 'output.txt'), [])
+            self.assertEqual(run_flow(tmp, run_id, 'F1').returncode, 0)
+
+    def test_sigterm_while_waiting_for_the_registry_lock_leaves_no_receipt(self):
+        import fcntl
+        with tempfile.TemporaryDirectory() as tmp:
+            run_id = make_project(tmp, [('F1', {})])
+            before = (Path(tmp) / '.clickthrough/flows.yaml').read_text()
+            lock_path = Path(tmp) / '.clickthrough/runs/.registry.lock'
+            with open(lock_path, 'a') as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                process = subprocess.Popen([sys.executable, RUNNER, 'run', '--flow', 'F1', '--run-id', run_id,
+                                            '--target', 'local', '--environment', 'local fixture', '--update', '--',
+                                            sys.executable, 'clickthrough-tests/F.py', 'F1'],
+                                           cwd=tmp, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                deadline = time.time() + 30
+                while not evidence_files(tmp, 'assertions.json') and time.time() < deadline:
+                    time.sleep(0.05)
+                time.sleep(1)   # the test is done; the runner now waits for the lock
+                self.assertIsNone(process.poll())
+                process.send_signal(signal.SIGTERM)
+                stdout, stderr = process.communicate(timeout=30)
+            self.assertEqual(process.returncode, 130, stderr)
+            self.assertIn('no result recorded', stderr)
+            self.assertEqual(evidence_files(tmp, 'result.json'), [])
+            self.assertEqual(stdout, '')
+            self.assertEqual((Path(tmp) / '.clickthrough/flows.yaml').read_text(), before)
+
+    def test_sigterm_after_the_registry_is_written_still_reports_the_result(self):
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as scripts:
+            run_id = make_project(tmp, [('F1', {})])
+            script = driver(scripts, (
+                'import ct\n'
+                'real = ct.save_result_in_place\n'
+                'def save(*args, **kwargs):\n'
+                '    real(*args, **kwargs)\n'
+                '    os.kill(os.getpid(), signal.SIGTERM)\n'
+                'ct.save_result_in_place = save\n'
+                'signal.signal(signal.SIGTERM, ct.stop)\n'
+                'sys.argv = ["ct.py"] + sys.argv[1:]\n'
+                'try:\n'
+                '    sys.exit(ct.main())\n'
+                'except KeyboardInterrupt:\n'
+                '    print("Clickthrough: interrupted; no result recorded", file=sys.stderr)\n'
+                '    sys.exit(130)\n'))
+            out = call(tmp, sys.executable, script, 'run', '--flow', 'F1', '--run-id', run_id, '--target', 'local',
+                       '--environment', 'local fixture', '--update', '--', sys.executable, 'clickthrough-tests/F.py', 'F1')
+            self.assertEqual(out.returncode, 0, out.stderr)
+            self.assertNotIn('no result recorded', out.stderr)
+            printed = json.loads(out.stdout)
+            self.assertEqual(printed['status'], 'pass')
+            self.assertEqual(registry(tmp)['flows'][0]['last_run']['result'], printed['last_run']['result'])
+
+    def test_sigterm_as_the_test_starts_still_stops_its_process_group(self):
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as scripts:
+            run_id = make_project(tmp, [('HANG1', {})])
+            script = driver(scripts, (
+                'import ct\n'
+                'real = subprocess.Popen\n'
+                'def popen(args, *rest, **kwargs):\n'
+                '    process = real(args, *rest, **kwargs)\n'
+                '    if any("F.py" in str(a) for a in args):\n'
+                '        os.kill(os.getpid(), signal.SIGTERM)   # lands as Popen returns\n'
+                '    return process\n'
+                'subprocess.Popen = popen\n'
+                'signal.signal(signal.SIGTERM, ct.stop)\n'
+                'sys.argv = ["ct.py"] + sys.argv[1:]\n'
+                'try:\n'
+                '    sys.exit(ct.main())\n'
+                'except KeyboardInterrupt:\n'
+                '    sys.exit(130)\n'))
+            out = call(tmp, sys.executable, script, 'run', '--flow', 'HANG1', '--run-id', run_id, '--target', 'local',
+                       '--environment', 'local fixture', '--', sys.executable, 'clickthrough-tests/F.py', 'HANG1')
+            self.assertEqual(out.returncode, 130, out.stderr)
+            pid_file = Path(tmp) / 'clickthrough-tests/state/HANG1.pid'
+            deadline = time.time() + 3
+            while not pid_file.exists() and time.time() < deadline:
+                time.sleep(0.05)
+            if pid_file.exists():   # it may have been stopped before it wrote its pid
+                pid = int(pid_file.read_text())
+                deadline = time.time() + 5
+                while _alive(pid) and time.time() < deadline:
+                    time.sleep(0.05)
+                self.assertFalse(_alive(pid), 'test process survived the interrupted runner')
+
+
+class ParallelSafetyTest(unittest.TestCase):
+    def parallel(self, root, run_id, *args, env=None, command=None):
+        command = command or [sys.executable, '{test_file}', '{flow_id}']
+        return subprocess.run([sys.executable, PARALLEL, '--project', str(root), '--run-id', run_id, '--target', 'local',
+                               '--environment', 'local fixture', *args, '--', *command],
+                              cwd=root, text=True, capture_output=True, timeout=180, env={**os.environ, **(env or {})})
+
+    def test_bad_flow_ids_and_test_files_are_usage_errors_before_anything_starts(self):
+        for name, flows in (('integer id', [('F1', {}), ('X', {'id': 7})]),
+                            ('list test_file', [('F1', {}), ('F2', {'test_file': ['clickthrough-tests/F.py']})])):
+            with self.subTest(name), tempfile.TemporaryDirectory() as tmp:
+                run_id = make_project(tmp, flows)
+                out = self.parallel(tmp, run_id, '--all', '--jobs', '1')
+                self.assertEqual(out.returncode, 2, out.stderr)
+                self.assertTrue(out.stderr.startswith('ct-parallel: '), out.stderr)
+                self.assertNotIn('Traceback', out.stderr)
+                self.assertFalse((Path(tmp) / 'clickthrough-tests/state').exists())
+
+    def test_internal_error_stops_running_flows_and_prints_the_summary(self):
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as scripts:
+            run_id = make_project(tmp, [('HANG1', {}), ('HANG2', {}), ('HANG3', {})])
+            script = driver(scripts, (
+                'import importlib.util\n'
+                'spec = importlib.util.spec_from_file_location("ct_parallel", %r)\n'
+                'tool = importlib.util.module_from_spec(spec)\n'
+                'spec.loader.exec_module(tool)\n'
+                'real, calls = tool.launch, []\n'
+                'def launch(*args):\n'
+                '    calls.append(1)\n'
+                '    if len(calls) == 2:\n'
+                '        import time\n'
+                '        time.sleep(2)   # let the first flow start its test\n'
+                '        raise OSError("simulated: cannot open the log")\n'
+                '    return real(*args)\n'
+                'tool.launch = launch\n'
+                'sys.argv = ["ct-parallel.py"] + sys.argv[1:]\n'
+                'sys.exit(tool.main())\n') % PARALLEL)
+            out = call(tmp, sys.executable, script, '--project', tmp, '--run-id', run_id, '--target', 'local',
+                       '--environment', 'local fixture', '--all', '--jobs', '2', '--update', '--',
+                       sys.executable, 'clickthrough-tests/F.py', '{flow_id}')
+            self.assertEqual(out.returncode, 2, out.stderr)
+            summary = json.loads(out.stdout)
+            self.assertIn('simulated', summary['error'])
+            self.assertEqual(summary['exit_code'], 2)
+            outcomes = {f['id']: f for f in summary['flows']}
+            self.assertEqual([outcomes[f]['outcome'] for f in ('HANG1', 'HANG2', 'HANG3')], ['error', 'error', 'not_run'])
+            self.assertIn('ct-parallel error', outcomes['HANG1']['reason'])
+            pid_file = Path(tmp) / 'clickthrough-tests/state/HANG1.pid'
+            self.assertTrue(pid_file.exists())
+            pid = int(pid_file.read_text())
+            deadline = time.time() + 10
+            while _alive(pid) and time.time() < deadline:
+                time.sleep(0.1)
+            self.assertFalse(_alive(pid), 'a started flow kept running after ct-parallel stopped')
+            self.assertTrue(all(f['status'] == 'untested' for f in registry(tmp)['flows']))
+
+    def test_command_is_built_from_the_flow_as_it_is_when_it_starts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run_id = make_project(tmp, [('F1', {}), ('F2', {})])
+            (Path(tmp) / 'clickthrough-tests/G.py').write_text(FIXTURE_TEST)
+            process = subprocess.Popen([sys.executable, PARALLEL, '--project', tmp, '--run-id', run_id, '--target', 'local',
+                                        '--environment', 'local fixture', '--all', '--jobs', '1', '--update', '--',
+                                        sys.executable, '{test_file}', '{flow_id}'],
+                                       cwd=tmp, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                       env={**os.environ, 'CT_FIXTURE_SLEEP': '2'})
+            state = Path(tmp) / 'clickthrough-tests/state'
+            deadline = time.time() + 30
+            while not (state / 'F1.pid').exists() and time.time() < deadline:
+                time.sleep(0.05)
+            # F2 waits in the queue while its test file is changed.
+            path = Path(tmp) / '.clickthrough/flows.yaml'
+            data = yaml.safe_load(path.read_text())
+            data['flows'][1]['test_file'] = 'clickthrough-tests/G.py'
+            path.write_text(yaml.safe_dump(data, sort_keys=False))
+            stdout, stderr = process.communicate(timeout=120)
+            self.assertEqual(process.returncode, 0, stdout + stderr)
+            item = next(f for f in json.loads(stdout)['flows'] if f['id'] == 'F2')
+            receipt = json.loads((Path(tmp) / item['result']).read_text())
+            self.assertEqual(receipt['test_file'], 'clickthrough-tests/G.py')
+            self.assertIn('clickthrough-tests/G.py', receipt['command'])
+            self.assertNotIn('clickthrough-tests/F.py', receipt['command'])
+
+
 def _alive(pid):
     try:
         os.kill(pid, 0)
