@@ -158,6 +158,10 @@ jobs:
           # warn: a changed protected path gives a warning and a summary; the job passes.
           # fail: the same, and the job fails. "Could not verify" fails in both modes.
           CT_GUARD_MODE: warn
+          # Protected by default: .clickthrough/approvals.yaml, flows.yaml and bugs.yaml,
+          # .clickthrough/bin, clickthrough-tests, userflow-tests, clickthrough.json and
+          # .github/workflows. .clickthrough/history.jsonl is append-only: new lines at its
+          # end pass; a deleted ledger or a removed or altered line is a change.
           # Extra protected paths, one per line, literal and relative to the repository
           # root (for example .clickthrough/baselines). A path that exists nowhere fails.
           CT_GUARD_PATHS: ""

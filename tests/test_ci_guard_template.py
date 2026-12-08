@@ -150,6 +150,31 @@ class ExecutionTests(unittest.TestCase):
         self.assertIn('## Independent review required', summary)
         self.assertIn('.clickthrough/approvals.yaml', summary)
 
+    def test_ledger_may_grow_but_a_rewrite_or_deletion_fails_in_fail_mode(self):
+        ledger = '.clickthrough/history.jsonl'
+        self.write(ledger, '{"key": "a", "status": "fail"}\n')
+        self.write('.clickthrough/bugs.yaml', 'bugs: []\n')
+        self.install_guard_and_commit_base()
+        self.write(ledger, '{"key": "a", "status": "fail"}\n{"key": "b", "status": "pass"}\n')
+        self.commit('snapshot')
+        code, log, summary = self.run_job('fail')
+        self.assertEqual(code, 0, log)
+        self.assertIn('Protected paths match the base revision.', summary)
+        for change in ('rewrite', 'delete', 'bugs'):
+            with self.subTest(change):
+                if change == 'rewrite':
+                    self.write(ledger, '{"key": "b", "status": "pass"}\n')
+                elif change == 'delete':
+                    (self.root / ledger).unlink()
+                else:
+                    self.write('.clickthrough/bugs.yaml', 'bugs: [{id: B001, status: fixed}]\n')
+                self.commit(change)
+                code, log, summary = self.run_job('fail')
+                self.assertNotEqual(code, 0, log)
+                self.assertIn('## Independent review required', summary)
+                self.assertIn('.clickthrough/bugs.yaml' if change == 'bugs' else ledger, summary)
+                self.git('reset', '-q', '--hard', 'HEAD~1')
+
     def test_edited_approvals_fail_in_fail_mode_and_in_any_unknown_mode(self):
         self.install_guard_and_commit_base()
         self.write('.clickthrough/approvals.yaml', 'approved: rewritten\n')

@@ -10,11 +10,19 @@ directory is. No pathspec magic or globs. In an installed project (a
 `.clickthrough/` directory at the root, in the working tree or at the base
 revision) these are protected by default:
 .clickthrough/approvals.yaml, .clickthrough/flows.yaml (the flow list: a flow
-deleted there is never run), .clickthrough/bin, clickthrough-tests,
+deleted there is never run), .clickthrough/bugs.yaml (a bug marked fixed or
+removed there is no longer open), .clickthrough/bin, clickthrough-tests,
 userflow-tests (legacy), clickthrough.json (the quick-check journeys and their
 assertions) and .github/workflows. A team that adds a flow or a journey is
-flagged for review too: the guard does not guess which changes weaken a check. `--path` adds to them and
-`--only` uses just the given paths.
+flagged for review too: the guard does not guess which changes weaken a check.
+
+The history ledger, .clickthrough/history.jsonl, is protected as append-only:
+it is the only record of a failure whose run was pruned or deleted. Lines added
+at its end are not flagged; a deleted ledger, or a line removed or altered, is.
+A ledger that did not exist at the base is not flagged.
+
+`--path` adds to the defaults and `--only` uses just the given paths (no
+ledger rule).
 
 A new file under a protected path counts as a change even before it is tracked
 by Git: it is listed with `??`. Files that Git ignores are not listed.
@@ -26,8 +34,9 @@ import subprocess
 import sys
 
 CHANGED, UNVERIFIED = 1, 2
-DEFAULT_PATHS = ('.clickthrough/approvals.yaml', '.clickthrough/flows.yaml', '.clickthrough/bin', 'clickthrough-tests',
-                 'userflow-tests', 'clickthrough.json', '.github/workflows')
+DEFAULT_PATHS = ('.clickthrough/approvals.yaml', '.clickthrough/flows.yaml', '.clickthrough/bugs.yaml', '.clickthrough/bin',
+                 'clickthrough-tests', 'userflow-tests', 'clickthrough.json', '.github/workflows')
+LEDGER = '.clickthrough/history.jsonl'
 
 
 class Unverified(Exception):
@@ -51,6 +60,33 @@ def clean_path(raw):
     if path == '.':
         raise Unverified('protected path %r names the whole repository; name specific paths' % raw)
     return path
+
+
+def ledger_change(top, base):
+    """(status line or None, label) for the append-only ledger against the base revision."""
+    try:
+        old = subprocess.run(['git', '--literal-pathspecs', 'show', '%s:%s' % (base, LEDGER)], cwd=top,
+                             capture_output=True)
+    except OSError as exc:
+        raise Unverified('cannot run git: %s' % exc)
+    path = os.path.join(top, LEDGER)
+    if old.returncode != 0:
+        if git(top, 'cat-file', '-e', '%s:%s' % (base, LEDGER), check=False).returncode == 0:
+            raise Unverified('cannot read %s at %s' % (LEDGER, base))
+        return None, '%s (not present at the base)' % LEDGER
+    if not os.path.lexists(path):
+        return 'D\t%s (the ledger was deleted)\n' % LEDGER, LEDGER + ' (append-only)'
+    if os.path.islink(path) or not os.path.isfile(path):
+        return 'M\t%s (no longer a regular file)\n' % LEDGER, LEDGER + ' (append-only)'
+    with open(path, 'rb') as handle:
+        new = handle.read()
+    base_text = old.stdout
+    # Appending means the base bytes are an exact prefix that ends a line.
+    appended = new == base_text or (new.startswith(base_text) and (not base_text or base_text.endswith(b'\n')))
+    if appended:
+        return None, LEDGER + ' (append-only)'
+    return ('M\t%s (lines removed or altered; the ledger may only gain lines at its end)\n' % LEDGER,
+            LEDGER + ' (append-only)')
 
 
 def run(args):
@@ -82,9 +118,12 @@ def run(args):
             raise Unverified('protected path %r exists neither at %s nor in the working tree (typo?)' % (path, args.base))
         else:
             absent.append(path)
+    ledger, ledger_label = ledger_change(top, base) if defaults else (None, None)
     print('Protected paths checked against %s:' % args.base)
     for path in checked:
         print('  ' + path)
+    if ledger_label:
+        print('  ' + ledger_label)
     for path in absent:
         print('  %s (not present)' % path)
     if not checked:
@@ -94,6 +133,7 @@ def run(args):
     # `git add`ed is still in the tree the candidate runs, so it is reported too.
     untracked = git(top, 'ls-files', '--others', '--exclude-standard', '--', *checked).stdout
     changed += ''.join('??\t%s\n' % line for line in untracked.splitlines())
+    changed += ledger or ''
     if changed:
         print('Protected tests or policy changed. Independent review required; do not waive automatically.\n' + changed)
         return CHANGED

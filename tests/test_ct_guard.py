@@ -166,6 +166,16 @@ class DefaultSetTests(GuardTestCase):
         self.assertIn('M\t.clickthrough/flows.yaml', result.stdout)
         self.assertIn('M\tclickthrough.json', result.stdout)
 
+    def test_bug_list_is_protected(self):
+        # Marking a bug fixed or deleting it changes what the gate counts as open.
+        self.installed_project()
+        write(self.root, '.clickthrough/bugs.yaml', 'bugs:\n  - id: B001\n    status: open\n')
+        self.commit()
+        write(self.root, '.clickthrough/bugs.yaml', 'bugs:\n  - id: B001\n    status: fixed\n')
+        result = self.guard('--base', 'HEAD')
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn('M\t.clickthrough/bugs.yaml', result.stdout)
+
     def test_missing_defaults_are_listed_as_not_present(self):
         self.installed_project()
         result = self.guard('--base', 'HEAD')
@@ -212,6 +222,73 @@ class DefaultSetTests(GuardTestCase):
         # A relative path means the root's file, not one beside the current directory.
         result = self.guard('--base', 'HEAD', '--path', 'clickthrough-tests', '--only', cwd=self.root / 'src')
         self.assertEqual(result.returncode, 0)
+
+
+LEDGER = '.clickthrough/history.jsonl'
+LINES = ['{"key": "a", "status": "fail"}\n', '{"key": "b", "status": "pass"}\n']
+
+
+class LedgerTests(GuardTestCase):
+    """The history ledger may only gain lines at the end: it is the only record of a pruned failure."""
+
+    def ledger_project(self, lines=LINES):
+        write(self.root, LEDGER, ''.join(lines))
+        self.installed_project()
+
+    def test_appending_lines_is_not_flagged(self):
+        self.ledger_project()
+        write(self.root, LEDGER, ''.join(LINES) + '{"key": "c", "status": "pass"}\n')
+        result = self.guard('--base', 'HEAD')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(LEDGER + ' (append-only)', result.stdout)
+        self.commit()                                    # committed appends too
+        self.assertEqual(self.guard('--base', 'HEAD~1').returncode, 0)
+
+    def test_deleting_removing_or_altering_lines_is_flagged(self):
+        cases = {'deleted': None,
+                 'line removed': LINES[1:],
+                 'last line removed': LINES[:1],
+                 'line altered': [LINES[0].replace('fail', 'pass'), LINES[1]],
+                 'emptied': [],
+                 'inserted before the end': [LINES[0], '{"key": "x"}\n', LINES[1]]}
+        self.ledger_project()
+        for name, lines in cases.items():
+            with self.subTest(name):
+                path = self.root / LEDGER
+                if lines is None:
+                    path.unlink()
+                else:
+                    path.write_text(''.join(lines))
+                result = self.guard('--base', 'HEAD')
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn('Protected tests or policy changed', result.stdout)
+                self.assertIn(('D' if lines is None else 'M') + '\t' + LEDGER, result.stdout)
+                path.write_text(''.join(LINES))
+
+    def test_committed_deletion_is_flagged(self):
+        self.ledger_project()
+        git(self.root, 'rm', '-q', LEDGER)
+        git(self.root, 'commit', '-qm', 'drop the ledger')
+        result = self.guard('--base', 'HEAD~1')
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn('D\t' + LEDGER, result.stdout)
+
+    def test_extending_an_unterminated_last_line_is_an_alteration(self):
+        self.ledger_project([LINES[0], LINES[1].rstrip('\n')])
+        write(self.root, LEDGER, LINES[0] + LINES[1].rstrip('\n') + 'tail\n')
+        self.assertEqual(self.guard('--base', 'HEAD').returncode, 1)
+
+    def test_a_new_ledger_is_not_flagged(self):
+        self.installed_project()
+        write(self.root, LEDGER, ''.join(LINES))
+        result = self.guard('--base', 'HEAD')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(LEDGER + ' (not present at the base)', result.stdout)
+
+    def test_only_skips_the_ledger_rule(self):
+        self.ledger_project()
+        (self.root / LEDGER).unlink()
+        self.assertEqual(self.guard('--base', 'HEAD', '--path', 'src/app.py', '--only').returncode, 0)
 
 
 if __name__ == '__main__':

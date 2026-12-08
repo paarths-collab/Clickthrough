@@ -106,11 +106,19 @@ What it does:
    `.clickthrough/bin/ct-guard.py` is still checked by the old one.
 3. Compares the default protected set against the base commit:
    `.clickthrough/approvals.yaml`, `.clickthrough/flows.yaml` (the flow list:
-   a flow deleted there is simply never run), `.clickthrough/bin`,
+   a flow deleted there is simply never run), `.clickthrough/bugs.yaml` (a bug
+   marked fixed or removed there no longer counts as open), `.clickthrough/bin`,
    `clickthrough-tests`, `userflow-tests` (legacy name), `clickthrough.json`
    (the quick-check journeys and their assertions) and `.github/workflows`.
    Changed, added and deleted files are all listed. Add more with `CT_GUARD_PATHS`, one literal
    path per line (for example `.clickthrough/baselines`).
+4. Checks the history ledger, `.clickthrough/history.jsonl`, as append-only.
+   It is the only record of a failure whose run folder was pruned or deleted,
+   and the gate uses it to refuse a pass that follows such a failure. New lines
+   at its end are not flagged (that is what `ct-history.py snapshot` does). A
+   deleted ledger, or a line removed or altered, is listed as a change. The
+   rule protects only what the base branch holds: the installer does not ignore
+   the ledger, but it exists only after the first `snapshot`, so commit it.
 
 `CT_GUARD_MODE` in the step's `env:` picks what a change does:
 
@@ -148,6 +156,8 @@ request cannot change:
   ```
   /.clickthrough/approvals.yaml  @your-org/test-reviewers
   /.clickthrough/flows.yaml      @your-org/test-reviewers
+  /.clickthrough/bugs.yaml       @your-org/test-reviewers
+  /.clickthrough/history.jsonl   @your-org/test-reviewers
   /.clickthrough/bin/            @your-org/test-reviewers
   /clickthrough-tests/           @your-org/test-reviewers
   /clickthrough.json             @your-org/test-reviewers
@@ -156,7 +166,9 @@ request cannot change:
   ```
 
   Owners need write access to the repository. With several owners, approval
-  from any one of them is enough.
+  from any one of them is enough. CODEOWNERS cannot tell an append from a
+  rewrite, so owning `history.jsonl` asks for a review on every committed
+  snapshot too; drop that line if the guard's append-only check is enough.
 - Branch protection or a ruleset on the target branch that requires review from
   code owners. Without that setting CODEOWNERS only requests a review.
 
