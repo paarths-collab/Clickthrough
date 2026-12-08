@@ -79,7 +79,7 @@ _spec.loader.exec_module(check)
 yaml = check.yaml
 # The comment-keeping, parse-verified text edit of flows.yaml (ct_core.save_result_in_place)
 # only edits flows, so the case edit below reuses its helpers rather than copying them.
-from ct_core import UnsafeEdit, _inline, _node_end, content_digest, identity, support_digest  # noqa: E402  (ct-check already put scripts/ on sys.path)
+from ct_core import UnsafeEdit, _inline, _node_end, content_digest, content_digests, identity, support_digest  # noqa: E402  (ct-check already put scripts/ on sys.path)
 
 
 def write_atomic(path, text):
@@ -379,17 +379,32 @@ def list_approvals(root, registry, approvals):
         plan = {"status": "not_approved"}
     return {"cases": cases, "not_approved": not_approved, "unreadable_cards": [p for p, _, _ in problems],
             "plan": plan, "inventory_review": inventory_review_status(root, registry),
-            "tests": test_approval_status(root, registry, approvals), "tests_waiting": tests_waiting(root, registry, approvals)}
+            **test_approvals(root, registry, approvals)}
 
 
-def test_approval_status(root, registry, approvals):
-    """Each recorded test approval: flow, test file, approver, date, and whether it still matches the test
-    file and shared helpers as they are now (what the gate compares)."""
+def test_approvals(root, registry, approvals):
+    """{"tests": each recorded test approval with whether the gate counts it, "tests_waiting": flows whose
+    changed test the gate holds until a person approves it, or None when the history cannot be read}."""
+    try:
+        changes = gate_test_changes(root, registry, approvals)
+    except (OSError, ValueError, TypeError, AttributeError, yaml.YAMLError):
+        changes = None
+    waiting = None if changes is None else sorted({c["flow"] for c in changes if not c["approved_by"]})
+    return {"tests": test_approval_status(root, registry, approvals, changes), "tests_waiting": waiting}
+
+
+def test_approval_status(root, registry, approvals, changes=None):
+    """Each recorded test approval: flow, test file, approver, date, and whether the gate counts it, decided by
+    the gate's own rule (ct-history.py test_pin_problem) on the same hashes. For a flow the gate pins now
+    (changes, from gate_test_changes) the helpers are compared when the gate compares them; otherwise when the
+    approval recorded them."""
     pins = approvals.get("tests")
     if not isinstance(pins, dict):
         return []
+    history = check.load_history()
     flows = {f.get("id"): f for f in registry.get("flows") or [] if isinstance(f, dict)}
-    support = support_digest(root, registry)
+    pinned_now = {c["flow"]: c for c in changes or []}
+    supports = set(check.support_digests(root, registry))
     out = []
     for fid, pin in sorted(pins.items(), key=lambda item: str(item[0])):
         if not isinstance(pin, dict):
@@ -398,31 +413,26 @@ def test_approval_status(root, registry, approvals):
                  "approved_on": str(pin.get("approved_on") or "")}
         flow = flows.get(fid)
         if flow is None:
-            status = "flow_missing"
-        elif flow.get("test_file") != pin.get("test_file"):
-            status = "test_file_changed"
+            out.append({**entry, "status": "flow_missing"})
+            continue
+        try:
+            currents = content_digests(check.local_file(root, flow.get("test_file"), nonempty=False))
+        except ValueError:
+            currents = None
+        except OSError:
+            out.append({**entry, "status": "test_unreadable"})
+            continue
+        gate = pinned_now.get(fid)
+        helpers_checked = gate["helpers_differ"] if gate else bool(pin.get("test_support_sha256"))
+        problem = history.test_pin_problem(pin, flow.get("test_file"), currents or set(), supports, helpers_checked)
+        if problem is None:
+            status = "current"
+        elif problem in ("no_approver", "test_file_changed") or currents is not None:
+            status = problem
         else:
-            try:
-                same = content_digest(check.local_file(root, pin.get("test_file"), nonempty=False)) == pin.get("test_sha256")
-            except ValueError:
-                same = None
-            if same is None:
-                status = "test_missing"
-            elif not same:
-                status = "test_changed"
-            else:
-                status = "current" if pin.get("test_support_sha256") == support else "helpers_changed"
+            status = "test_missing"
         out.append({**entry, "status": status})
     return out
-
-
-def tests_waiting(root, registry, approvals):
-    """Flows whose changed test the gate holds until a person approves it, or None when the history cannot
-    be read (then nobody can tell from here)."""
-    try:
-        return changed_tests(root, registry, approvals)
-    except (OSError, ValueError, TypeError, AttributeError, yaml.YAMLError):
-        return None
 
 
 def inventory_review_status(root, registry):
@@ -488,6 +498,8 @@ def print_list(data):
           + ("" if tests else " none recorded"))
     for t in tests:
         state = {"current": "current", "test_changed": "NOT CURRENT: the test file changed since",
+                 "no_approver": "NOT CURRENT: no approver is recorded, so the gate does not count it",
+                 "test_unreadable": "cannot tell: the test file cannot be read",
                  "helpers_changed": "NOT CURRENT: the shared test helpers changed since",
                  "test_file_changed": "NOT CURRENT: the flow names another test file now",
                  "test_missing": "NOT CURRENT: the test file is gone",
@@ -526,6 +538,11 @@ def approve_test(root, registry, approvals, flow_id, by, on):
 def changed_tests(root, registry, approvals):
     """Flow ids whose test or shared helpers changed since they ran with a failure on record (or as a fixed
     bug's regression test) and that no person approved: what the gate blocks on (ct-history.py rules)."""
+    return sorted({c["flow"] for c in gate_test_changes(root, registry, approvals) if not c["approved_by"]})
+
+
+def gate_test_changes(root, registry, approvals):
+    """The gate's regression_changes() entries for this project (ct-history.py), approved or not."""
     history = check.load_history()
     try:
         bugs = (yaml.safe_load(open(os.path.join(root, ".clickthrough", "bugs.yaml"), encoding="utf-8")) or {}).get("bugs")
@@ -537,8 +554,7 @@ def changed_tests(root, registry, approvals):
         facts = history.observed_facts(Path(root))
     except history.Invalid as exc:
         raise ValueError(str(exc))
-    changes = history.regression_changes(root, facts, flows, approvals, check.support_digests(root, registry), bugs)
-    return sorted({c["flow"] for c in changes if not c["approved_by"]})
+    return history.regression_changes(root, facts, flows, approvals, check.support_digests(root, registry), bugs)
 
 
 def main():
