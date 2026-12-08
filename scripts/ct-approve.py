@@ -16,6 +16,9 @@ cannot be edited that way is refused and left unchanged. Cards, then
 approvals.yaml, are each replaced through a temp file, so an interrupted run
 never leaves a half-written file. A case whose `source` is missing or
 `assumption` is refused: record where the expectation comes from first.
+When `source` (before any `#`) names a project file, the pin also records
+`source_path` and `source_sha256`, that document as it was when approved;
+ct-check.py warns when it later changes or disappears.
 A case whose card is outside .clickthrough/ is refused too: writing into a
 product file would change the product fingerprint. If any case card cannot
 be read, nothing is approved.
@@ -160,6 +163,18 @@ def edit_card(root, path, approved):
     return text
 
 
+def source_pin(root, source):
+    """`source_path` and `source_sha256` of the project file a case cites (the part of `source`
+    before `#`), as it is now; empty when the source is not a readable project file (a URL, a
+    meeting, free text). They sit outside the pin's own hash, so the gate can report a cited
+    document that changed after approval without invalidating the approval."""
+    path = source.split("#", 1)[0].strip()
+    try:
+        return {"source_path": path, "source_sha256": check.digest(check.local_file(root, path, nonempty=False))}
+    except (OSError, ValueError):
+        return {}
+
+
 def approve_cases(root, registry, approvals, cards, ids, everything, by, on):
     """Pin the approved cases and return (refused ids, {card path: new card text}).
 
@@ -192,7 +207,9 @@ def approve_cases(root, registry, approvals, cards, ids, everything, by, on):
                 continue
             fields = {"approved_by": by, "approved_on": on}
             note = " (re-approved: changed since the last approval)" if pin is not None and not current else ""
-            pending[cid] = (fields, {"approved_by": by, "approved_on": on, "sha256": check.case_pin({**case, **fields})},
+            new_pin = {"approved_by": by, "approved_on": on, "sha256": check.case_pin({**case, **fields}),
+                       **source_pin(root, source)}
+            pending[cid] = (fields, new_pin,
                             f"approved {cid}{note}: {case['expectation']!r} [source: {source}]")
         if not pending:
             continue

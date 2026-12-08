@@ -2,6 +2,7 @@
 import contextlib
 import importlib.util
 import io
+import json
 import os
 import subprocess
 import sys
@@ -199,6 +200,46 @@ class ApproveTest(unittest.TestCase):
                                 capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.card.read_text().count("approved_by: product owner"), 2)
+
+    # ---- the cited document is pinned, and the gate reports when it changes ----
+    def gate_approvals(self):
+        result = subprocess.run([sys.executable, str(ROOT / "scripts" / "ct-check.py"), "--stage", "flows", "--json"],
+                                cwd=self.root, capture_output=True, text=True)
+        return json.loads(result.stdout)
+
+    def test_cited_document_is_pinned_and_a_change_reaches_the_gate(self):
+        prd = self.root / "docs" / "prd.md"
+        prd.parent.mkdir()
+        prd.write_text("Items are saved.\n")
+        self.write_card(CARD.replace('source: "docs/prd.md"   #', 'source: "docs/prd.md#saving"   #'))
+        result = subprocess.run([sys.executable, str(APPROVE), "cases", "--all", "--by", "product owner",
+                                 "--file", str(self.root / ".clickthrough" / "flows.yaml")], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        pins = yaml.safe_load(self.approvals.read_text())["cases"]
+        for cid in ("S1-C1", "S1-C2"):
+            self.assertEqual(pins[cid]["source_path"], "docs/prd.md")
+            self.assertEqual(pins[cid]["source_sha256"], approve.check.digest(prd))
+        data = self.gate_approvals()
+        self.assertEqual((data["approvals"]["source_changed"], data["approvals"]["source_unpinned"]), ([], 0))
+
+        prd.write_text("Items are saved twice.\n")
+        data = self.gate_approvals()
+        self.assertEqual(data["approvals"]["source_changed"], ["S1-C1", "S1-C2"])
+        self.assertTrue(any("S1-C1 was approved against docs/prd.md" in w for w in data["warnings"]), data["warnings"])
+        self.assertEqual(data["approvals"]["unapproved_cases"], [])   # a warning, the approvals still stand
+
+        prd.unlink()
+        self.assertEqual(self.gate_approvals()["approvals"]["source_changed"], ["S1-C1", "S1-C2"])
+
+    def test_source_that_is_not_a_project_file_records_no_document_pin(self):
+        self.write_card("id: S1\ncases:\n  - id: S1-C1\n    flow: F1\n    expectation: \"Item saved\"\n"
+                        "    source: \"docs/prd.md\"\n  - id: S1-C2\n    flow: F1\n    expectation: x\n"
+                        "    source: \"https://example.com/spec#saving\"\n")
+        self.run_main("cases", "--all")
+        pins = yaml.safe_load(self.approvals.read_text())["cases"]
+        self.assertEqual(pins["S1-C1"]["sha256"], OLD_PIN)   # the case pin itself is unchanged
+        for cid in ("S1-C1", "S1-C2"):
+            self.assertNotIn("source_sha256", pins[cid])
 
 
 if __name__ == "__main__":
