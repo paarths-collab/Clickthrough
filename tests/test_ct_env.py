@@ -102,6 +102,9 @@ class EnvTest(unittest.TestCase):
             return True
         except ProcessLookupError:
             return False
+        except PermissionError:
+            # macOS answers EPERM while the group holds only processes that have exited but are not yet reaped.
+            return True
 
     def test_up_seed_reset_down_leaves_nothing_running(self):
         self.write()
