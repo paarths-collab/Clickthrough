@@ -661,6 +661,320 @@ class ParallelSafetyTest(unittest.TestCase):
             self.assertNotIn('clickthrough-tests/F.py', receipt['command'])
 
 
+class DeclaredTargetTest(unittest.TestCase):
+    def test_flow_declared_for_another_target_is_not_run_not_an_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run_id = make_project(tmp, [('F1', {}), ('F2', {'target': 'local'}), ('F3', {'target': 'staging'}),
+                                        ('F4', {'target': 'code'})])
+            path = Path(tmp) / '.clickthrough/flows.yaml'
+            data = yaml.safe_load(path.read_text())
+            data['targets'].append({'name': 'staging', 'data': 'writable-test', 'confirmed_by': 'fixture'})
+            path.write_text(yaml.safe_dump(data, sort_keys=False))
+            base = [sys.executable, PARALLEL, '--project', tmp, '--run-id', run_id, '--target', 'local',
+                    '--environment', 'local fixture', '--update']
+            command = ['--', sys.executable, '{test_file}', '{flow_id}']
+            out = call(tmp, *base, '--all', *command)
+            self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+            outcomes = {f['id']: f for f in json.loads(out.stdout)['flows']}
+            self.assertEqual([outcomes[f]['outcome'] for f in ('F1', 'F2')], ['pass', 'pass'])
+            for fid, declared in (('F3', 'staging'), ('F4', 'code')):
+                self.assertEqual((outcomes[fid]['outcome'], outcomes[fid]['exit_code'], outcomes[fid]['log']),
+                                 ('not_run', None, None))
+                self.assertEqual(outcomes[fid]['reason'], f'declared for target {declared}, not local')
+            self.assertEqual({f['id']: f['status'] for f in registry(tmp)['flows']},
+                             {'F1': 'pass', 'F2': 'pass', 'F3': 'untested', 'F4': 'untested'})
+            # Asked for by id, it is still not run, and the batch says it could not do what was asked.
+            out = call(tmp, *base, 'F1', 'F3', *command)
+            self.assertEqual(out.returncode, 2, out.stdout + out.stderr)
+            item = next(f for f in json.loads(out.stdout)['flows'] if f['id'] == 'F3')
+            self.assertEqual((item['outcome'], item['reason']), ('not_run', 'declared for target staging, not local'))
+
+
+class StackLockTest(unittest.TestCase):
+    """Every flow of a batch uses the one stack: nothing may reset it while a batch runs."""
+
+    def project(self, tmp, flows):
+        run_id = make_project(tmp, [(f, {}) for f in flows])
+        path = Path(tmp) / '.clickthrough/flows.yaml'
+        data = yaml.safe_load(path.read_text())
+        data['run'] = {'base_url': 'http://127.0.0.1:1',
+                       'reset': [sys.executable, '-c', 'open("reset-ran", "a").write("x")']}
+        path.write_text(yaml.safe_dump(data, sort_keys=False))
+        return run_id
+
+    def start(self, tmp, run_id, flow, gate):
+        process = subprocess.Popen([sys.executable, PARALLEL, '--project', tmp, '--run-id', run_id, '--target', 'local',
+                                    '--environment', 'local fixture', flow, '--update', '--',
+                                    sys.executable, 'clickthrough-tests/F.py', '{flow_id}'],
+                                   cwd=tmp, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                   env={**os.environ, 'CT_FIXTURE_GATE': str(gate)})
+        self.addCleanup(stop_tool, process)
+        return process
+
+    def reset(self, tmp):
+        return call(tmp, sys.executable, str(ROOT / 'scripts/ct-env.py'), '--project', tmp, 'reset')
+
+    def test_reset_is_refused_while_a_batch_runs_and_allowed_after(self):
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as gates:
+            run_id = self.project(tmp, ['F1'])
+            gate = Path(gates) / 'gate'
+            gate.touch()
+            process = self.start(tmp, run_id, 'F1', gate)
+            wait_for(lambda: (Path(tmp) / 'clickthrough-tests/state/F1.pid').exists(), 'F1 to start its test', 30)
+            out = self.reset(tmp)
+            self.assertNotEqual(out.returncode, 0, out.stdout)
+            self.assertIn('a ct-parallel batch or another ct-env command is using this target', out.stderr)
+            self.assertFalse((Path(tmp) / 'reset-ran').exists())
+            gate.unlink()
+            stdout, stderr = process.communicate(timeout=scaled(120))
+            self.assertEqual(process.returncode, 0, stdout + stderr)
+            out = self.reset(tmp)
+            self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+            self.assertTrue((Path(tmp) / 'reset-ran').exists())
+
+    def test_two_batches_on_one_target_run_together(self):
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as gates:
+            run_id = self.project(tmp, ['F1', 'F2'])
+            gate = Path(gates) / 'gate'
+            gate.touch()
+            first, second = self.start(tmp, run_id, 'F1', gate), self.start(tmp, run_id, 'F2', gate)
+            state = Path(tmp) / 'clickthrough-tests/state'
+            wait_for(lambda: (state / 'F1.pid').exists() and (state / 'F2.pid').exists(), 'both batches to start', 30)
+            gate.unlink()
+            for process in (first, second):
+                stdout, stderr = process.communicate(timeout=scaled(120))
+                self.assertEqual(process.returncode, 0, stdout + stderr)
+
+    def test_batch_refuses_to_start_while_ct_env_holds_the_stack(self):
+        import fcntl
+        with tempfile.TemporaryDirectory() as tmp:
+            run_id = self.project(tmp, ['F1'])
+            folder = Path(tmp) / '.clickthrough/runs/env'
+            folder.mkdir()
+            # The lock ct-env up, seed, reset and down take, held as they hold it.
+            with open(folder / 'local.lock', 'a') as handle:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                out = call(tmp, sys.executable, PARALLEL, '--project', tmp, '--run-id', run_id, '--target', 'local',
+                           '--environment', 'local fixture', 'F1', '--', sys.executable, '{test_file}', '{flow_id}')
+            self.assertEqual(out.returncode, 2, out.stdout + out.stderr)
+            self.assertIn('a ct-env command (up, seed, reset or down) is changing the local stack', out.stderr)
+            self.assertFalse((Path(tmp) / 'clickthrough-tests/state').exists())
+            self.assertFalse((Path(tmp) / '.clickthrough/runs' / run_id / 'parallel').exists())
+            out = call(tmp, sys.executable, PARALLEL, '--project', tmp, '--run-id', run_id, '--target', 'local',
+                       '--environment', 'local fixture', 'F1', '--', sys.executable, '{test_file}', '{flow_id}')
+            self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+
+
+class DeadlineTest(unittest.TestCase):
+    """--deadline limits the whole batch. (SIGHUP: ParallelTest.test_sigterm_and_sighup_stop_every_running_flow.)"""
+
+    def parallel(self, root, run_id, *args, env=None, script=None):
+        return call(root, sys.executable, script or PARALLEL, '--project', str(root), '--run-id', run_id,
+                    '--target', 'local', '--environment', 'local fixture', *args, '--',
+                    sys.executable, 'clickthrough-tests/F.py', '{flow_id}', env=env, timeout=scaled(180))
+
+    def test_no_flow_starts_without_its_timeout_plus_the_margin_left(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run_id = make_project(tmp, [('F1', {}), ('F2', {}), ('F3', {})])
+            # Product limits, not waits: `slack` is how long this machine may take to start
+            # the batch. F1 starts with timeout + 15 s + slack left and runs longer than
+            # `slack`, so afterwards less than timeout + 15 s is left for F2 and F3.
+            slack = scaled(3)
+            timeout = slack + 5
+            out = self.parallel(tmp, run_id, '--all', '--jobs', '1', '--timeout', str(timeout),
+                                '--deadline', str(timeout + 15 + slack), '--update', env={'CT_FIXTURE_SLEEP': str(slack + 1)})
+            self.assertEqual(out.returncode, 2, out.stdout + out.stderr)
+            summary = json.loads(out.stdout)
+            self.assertTrue(summary['deadline_reached'])
+            self.assertEqual(summary['exit_code'], 2)
+            outcomes = {f['id']: f for f in summary['flows']}
+            self.assertEqual(outcomes['F1']['outcome'], 'pass', outcomes['F1'])
+            for fid in ('F2', 'F3'):
+                self.assertEqual((outcomes[fid]['outcome'], outcomes[fid]['reason']), ('not_run', 'deadline: not enough time left'))
+            self.assertEqual(sorted(p.name for p in (Path(tmp) / 'clickthrough-tests/state').glob('*.pid')), ['F1.pid'])
+            # A deadline shorter than one flow's timeout plus the margin starts nothing.
+            out = self.parallel(tmp, run_id, 'F2', '--timeout', '60', '--deadline', '3')
+            self.assertEqual(out.returncode, 2, out.stderr)
+            item = json.loads(out.stdout)['flows'][0]
+            self.assertEqual((item['outcome'], item['reason']), ('not_run', 'deadline: not enough time left'))
+            self.assertFalse((Path(tmp) / 'clickthrough-tests/state/F2.pid').exists())
+            # Without --deadline the summary says so.
+            out = self.parallel(tmp, run_id, 'F2')
+            self.assertEqual(out.returncode, 0, out.stderr)
+            self.assertEqual((json.loads(out.stdout)['deadline_seconds'], json.loads(out.stdout)['deadline_reached']), (None, False))
+
+    def test_flows_still_running_at_the_deadline_are_stopped(self):
+        # A started flow normally ends by its own timeout well before the deadline; a
+        # runner that overruns is the case this stop is for. The driver removes the start
+        # margin so that a flow with a long timeout is running when the deadline passes.
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as scripts:
+            run_id = make_project(tmp, [('HANG1', {})])
+            script = driver(scripts, (
+                'import importlib.util\n'
+                'spec = importlib.util.spec_from_file_location("ct_parallel", %r)\n'
+                'tool = importlib.util.module_from_spec(spec)\n'
+                'spec.loader.exec_module(tool)\n'
+                'tool.DEADLINE_MARGIN = -1000\n'
+                'sys.argv = ["ct-parallel.py"] + sys.argv[1:]\n'
+                'sys.exit(tool.main())\n') % PARALLEL)
+            # Long enough for the test to start on this machine, far shorter than HANG1's 60 s.
+            limit = scaled(3)
+            started = time.monotonic()
+            out = self.parallel(tmp, run_id, 'HANG1', '--timeout', '60', '--deadline', str(limit), '--update', script=script)
+            self.assertLess(time.monotonic() - started, limit + scaled(30))
+            self.assertEqual(out.returncode, 2, out.stdout + out.stderr)
+            summary = json.loads(out.stdout)
+            self.assertTrue(summary['deadline_reached'])
+            item = summary['flows'][0]
+            self.assertEqual(item['outcome'], 'error', item)
+            self.assertIn('deadline', item['reason'])
+            self.assertIsNone(item['result'])
+            pid = int((Path(tmp) / 'clickthrough-tests/state/HANG1.pid').read_text())
+            wait_for(lambda: not pid_alive(pid), 'the test process to be gone after the deadline', 10)
+            self.assertEqual(registry(tmp)['flows'][0]['status'], 'untested')
+
+
+GIT_ENV = {'GIT_AUTHOR_NAME': 'Test Fixture', 'GIT_AUTHOR_EMAIL': 'fixture@example.com',
+           'GIT_COMMITTER_NAME': 'Test Fixture', 'GIT_COMMITTER_EMAIL': 'fixture@example.com'}
+
+
+class ChangeCheckTest(unittest.TestCase):
+    """One command: select by change or by need, run, and report the gate next to what was re-verified."""
+
+    def parallel(self, root, *args, stdin=None):
+        return subprocess.run([sys.executable, PARALLEL, '--project', str(root), '--target', 'local',
+                               '--environment', 'local fixture', *args, '--', sys.executable, '{test_file}', '{flow_id}'],
+                              cwd=root, text=True, capture_output=True, input=stdin, timeout=scaled(180))
+
+    def git(self, root, *args):
+        out = call(root, 'git', *args, env=GIT_ENV)
+        self.assertEqual(out.returncode, 0, out.stderr)
+
+    def git_project(self, tmp):
+        """Flows FA1 and FA2 cover a/, FB1 covers b/; all three pass once and the result is committed."""
+        root = Path(tmp)
+        for folder in ('a', 'b', 'c', 'clickthrough-tests', '.clickthrough'):
+            (root / folder).mkdir()
+        (root / 'a/page.py').write_text('A = 1\n')
+        (root / 'b/page.py').write_text('B = 1\n')
+        (root / 'clickthrough-tests/F.py').write_text(FIXTURE_TEST)
+        (root / '.gitignore').write_text('.clickthrough/runs/\nclickthrough-tests/state/\n')
+        surfaces = [{'id': sid, 'type': 'page', 'name': sid, 'location': '/' + sid, 'source': 'code', 'covers': [cover]}
+                    for sid, cover in (('SA', 'a/*'), ('SB', 'b/*'))]
+        flows = [{'id': fid, 'status': 'untested', 'test_file': 'clickthrough-tests/F.py', 'surfaces': [sid]}
+                 for fid, sid in (('FA1', 'SA'), ('FA2', 'SA'), ('FB1', 'SB'))]
+        registry = {'version': 2, 'targets': [{'name': 'local', 'data': 'writable-test', 'confirmed_by': 'fixture'}],
+                    'surfaces': surfaces, 'flows': flows}
+        (root / '.clickthrough/flows.yaml').write_text(yaml.safe_dump(registry, sort_keys=False))
+        self.git(root, 'init', '-q')
+        out = self.parallel(root, '--all', '--new-run', '--update')
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.git(root, 'add', '-A')
+        self.git(root, '-c', 'commit.gpgsign=false', 'commit', '-q', '-m', 'base')
+        return root
+
+    def runs(self, root):
+        return sorted(p.name for p in (Path(root) / '.clickthrough/runs').iterdir())
+
+    def test_affected_since_runs_only_the_selected_flows_and_reports_the_rest(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self.git_project(tmp)
+            (root / 'a/page.py').write_text('A = 2\n')
+            out = self.parallel(root, '--affected-since', 'HEAD', '--new-run', '--gate')
+            self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+            summary = json.loads(out.stdout)
+            self.assertEqual([f['id'] for f in summary['flows']], ['FA1', 'FA2'])
+            self.assertEqual(summary['selection'], {'by': 'affected-since', 'base': 'HEAD', 'verdict': 'SELECTED'})
+            check = summary['change_check']
+            self.assertEqual((check['selected'], check['passed'], check['not_reverified']), (['FA1', 'FA2'],) * 2 + (['FB1'],))
+            self.assertTrue(summary['gate']['verdict'].startswith('CANNOT TELL'), summary['gate'])
+            self.assertIn('The 2 selected flow(s) passed, and 1 flow(s) were not re-verified', check['statement'])
+            self.assertNotIn('READY', check['statement'])
+            # The run was created for this batch, and the gate verdict is ct-check's own.
+            self.assertTrue((root / '.clickthrough/runs' / summary['run_id'] / 'run.json').is_file())
+            alone = json.loads(call(root, sys.executable, str(ROOT / 'scripts/ct-check.py'), '--json').stdout)
+            self.assertEqual(summary['gate']['verdict'], alone['verdict'])
+            # Without --gate the summary has neither field, and --require-ready turns a gate that is not READY into exit 2.
+            out = self.parallel(root, '--affected-since', 'HEAD', '--new-run')
+            self.assertEqual(out.returncode, 0, out.stderr)
+            self.assertNotIn('gate', json.loads(out.stdout))
+            out = self.parallel(root, '--affected-since', 'HEAD', '--new-run', '--gate', '--require-ready')
+            self.assertEqual(out.returncode, 2, out.stderr)
+            self.assertEqual(json.loads(out.stdout)['exit_code'], 2)
+
+    def test_affected_since_runs_every_flow_when_the_change_cannot_be_narrowed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self.git_project(tmp)
+            (root / 'c/other.py').write_text('C = 1\n')
+            out = self.parallel(root, '--affected-since', 'HEAD', '--new-run', '--gate')
+            self.assertNotEqual(out.returncode, 2, out.stdout + out.stderr)
+            summary = json.loads(out.stdout)
+            self.assertEqual([f['id'] for f in summary['flows']], ['FA1', 'FA2', 'FB1'])
+            self.assertEqual(summary['selection']['verdict'], 'CANNOT NARROW')
+            self.assertTrue(any('c/other.py' in reason for reason in summary['selection']['reasons']), summary['selection'])
+            self.assertEqual(summary['change_check']['not_reverified'], [])
+
+    def test_affected_since_an_unknown_ref_starts_nothing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self.git_project(tmp)
+            logs = sorted((root / '.clickthrough/runs').glob('*/parallel/*'))
+            before = self.runs(root)
+            out = self.parallel(root, '--affected-since', 'no-such-ref', '--new-run', '--gate')
+            self.assertEqual(out.returncode, 2, out.stdout + out.stderr)
+            self.assertIn('no-such-ref', out.stderr)
+            self.assertIn('ct-affected failed', out.stderr)
+            self.assertNotIn('--all', out.stderr)
+            self.assertEqual(out.stdout, '')
+            self.assertEqual(self.runs(root), before)
+            self.assertEqual(sorted((root / '.clickthrough/runs').glob('*/parallel/*')), logs)
+
+    def test_affected_error_on_stdin_is_reported_as_an_error_not_run_everything(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run_id = make_project(tmp, [('F1', {}), ('F2', {})])
+            for report in ({'version': 1, 'verdict': 'ERROR', 'run_all': True, 'error': 'x'},
+                           {'version': 1, 'verdict': 'ERROR', 'run_all': False, 'error': 'x'}):
+                with self.subTest(report=report):
+                    out = self.parallel(tmp, '--run-id', run_id, '-', stdin=json.dumps(report))
+                    self.assertEqual(out.returncode, 2, out.stdout)
+                    self.assertIn('ct-affected failed: x', out.stderr)
+                    self.assertNotIn('--all', out.stderr)
+            self.assertFalse((Path(tmp) / '.clickthrough/runs' / run_id / 'parallel').exists())
+
+    def test_needs_run_after_a_full_passing_run_starts_nothing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run_id = make_project(tmp, [('F1', {}), ('F2', {})])
+            out = self.parallel(tmp, '--run-id', run_id, '--all', '--update')
+            self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+            out = self.parallel(tmp, '--needs-run', '--new-run', '--gate')
+            self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+            summary = json.loads(out.stdout)
+            self.assertEqual((summary['flows'], summary['selection']), ([], {'by': 'needs-run'}))
+            self.assertEqual(summary['change_check']['not_reverified'], ['F1', 'F2'])
+            alone = json.loads(call(tmp, sys.executable, str(ROOT / 'scripts/ct-check.py'), '--json').stdout)
+            self.assertEqual(summary['gate']['verdict'], alone['verdict'])
+            self.assertEqual(summary['gate']['errors'], alone['errors'])
+            # A flow that is no longer passing is listed again.
+            path = Path(tmp) / '.clickthrough/flows.yaml'
+            path.write_text(path.read_text().replace('status: pass', 'status: untested', 1))
+            out = self.parallel(tmp, '--needs-run', '--new-run')
+            self.assertEqual([f['id'] for f in json.loads(out.stdout)['flows']], ['F1'], out.stderr)
+
+    def test_run_selection_and_gate_options_are_checked(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run_id = make_project(tmp, [('F1', {})])
+            before = self.runs(tmp)
+            for args, words in ((['--run-id', run_id, '--new-run', '--all'], 'exactly one of --run-id'),
+                                (['--all'], 'exactly one of --run-id'),
+                                (['--new-run', '--all', '--needs-run'], 'one selection'),
+                                (['--new-run', 'F1', '--affected-since', 'HEAD'], 'one selection'),
+                                (['--new-run', '--all', '--require-ready'], '--require-ready needs --gate')):
+                with self.subTest(args=args):
+                    out = self.parallel(tmp, *args)
+                    self.assertEqual(out.returncode, 2, out.stdout)
+                    self.assertIn(words, out.stderr)
+            self.assertEqual(self.runs(tmp), before)
+
+
 def stop_tool(process):
     """Cleanup for a tool started with Popen: a failed assertion must not leave it running."""
     if process.poll() is None:

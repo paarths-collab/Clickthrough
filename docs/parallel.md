@@ -21,7 +21,10 @@ python3 .clickthrough/bin/ct-parallel.py --run-id RUN_ID --target local \
   ```
 
   When ct-affected says it cannot narrow the change (`run_all`), ct-parallel
-  refuses and asks for `--all`.
+  refuses and asks for `--all`. A report with `"verdict": "ERROR"` is refused
+  as "ct-affected failed: <its error>"; fix that error (often a bad base ref)
+  rather than running everything. `--affected-since REF` (below) does both
+  steps in one command.
 - After `--` comes the test command. `{flow_id}` and `{test_file}` are replaced
   for each flow; at least one of them must appear. Arguments are passed without
   a shell, as with `ct.py run`. The values come from flows.yaml as read just
@@ -38,12 +41,68 @@ python3 .clickthrough/bin/ct-parallel.py --run-id RUN_ID --target local \
   most 4). More jobs than the machine or the product can carry produce
   timeouts that look like bugs; rerun a failure alone before it counts.
 - `--timeout` is passed to every `ct.py run` (per flow, in seconds).
+- `--deadline SECONDS` limits the whole batch. A flow starts only while its
+  `--timeout` plus 15 seconds is left; the rest become `not_run` with reason
+  `deadline: not enough time left`. A flow still running when the deadline
+  passes is stopped as for SIGTERM and becomes `error` with reason `deadline`.
+  Either way the summary has `deadline_reached: true` and the exit code is 2.
+  An agent should set `--deadline` below its own tool-call time limit (stopping
+  can take up to 10 more seconds), or run ct-parallel in the background:
+  a harness that kills ct-parallel hard leaves its runners going, and they
+  record results nobody reports.
 - `--update` is passed to every `ct.py run`. Each run writes only its own flow's
   `status`, `last_run` and `finding`, under the registry lock, so results of
   flows finishing at the same moment all survive.
-- `--run-id` must be an existing run (`new-run.sh` / `ct-new-run.py`). All flows
-  record under it; each gets its own attempt folder and receipt.
+- `--run-id` must be an existing run (`new-run.sh` / `ct-new-run.py`), or give
+  `--new-run` to create one (`ct-new-run.py --mode recheck`); exactly one of the
+  two. All flows record under it; each gets its own attempt folder and receipt.
 - Flows without a `test_file` are not run and are reported as `not_run`.
+- A flow whose `target:` in flows.yaml is not `--target` (`ct.py run` refuses
+  it) is not run either: `not_run` with reason `declared for target staging, not
+  local`. Picked up by `--all`, `--affected-since` or `--needs-run`, it does not
+  change the exit code; named by id (or on stdin), it gives exit 2 like any flow
+  that was asked for and not run.
+
+## One command: run what a change affects, then the gate
+
+```bash
+python3 .clickthrough/bin/ct-parallel.py --affected-since main --new-run --gate --update \
+  --target local --environment 'local stack v1' -- python3 '{test_file}'
+```
+
+- `--affected-since REF` runs the flows `ct-affected.py --base REF` selects.
+  When it cannot narrow the change, every flow runs and the summary records
+  `selection.verdict: "CANNOT NARROW"` with the files that caused it. When
+  ct-affected fails (a ref that does not exist, no Git repository), ct-parallel
+  exits 2 with its error and starts nothing.
+- `--needs-run` runs the `next_flows` of `ct.py resume`: flows that are not
+  passing, and passes whose receipt is no longer valid. After a full passing run
+  with no product change it runs nothing.
+- `--gate` runs `ct-check.py --json` after the batch (not after Ctrl-C) and adds
+  `gate: {verdict, errors, exit_code}`, with the verdict copied word for word,
+  and `change_check: {selected, passed, failed, no_result, not_reverified,
+  statement}`. The statement reads like "The 3 selected flow(s) passed, and 9
+  flow(s) were not re-verified by this batch." It says READY only when the gate
+  does. After a change-focused run the gate is usually `CANNOT TELL`: the
+  unselected flows' receipts were recorded before the change.
+- `--gate` does not change the exit code. Add `--require-ready` to exit at least
+  2 when the gate verdict is not READY.
+
+## One stack, shared data
+
+Parallel flows do not get their own stack. They all use the one stack of
+`--target`: the same port, the same database, the same seeded accounts, and the
+same service doubles (a `ct-double.py` inbox is shared by every flow reading it).
+So:
+
+- For the whole batch ct-parallel holds a shared lock on
+  `.clickthrough/runs/env/<target>.lock`. `ct-env.py up`, `seed`, `reset` and
+  `down` take that lock exclusively, so they refuse to run while a batch runs
+  ("a ct-parallel batch or another ct-env command is using this target"), and
+  ct-parallel refuses to start while one of them runs. Two batches on one target
+  may run together. Seed or reset before the batch, not during it.
+- A flow that needs data no other flow touches creates its own (a fresh account,
+  tenant or record); flows that change the same data get one `serial_group`.
 
 ## Flows that share data: `serial_group`
 
@@ -71,7 +130,8 @@ ct-parallel prints a JSON summary:
 
 ```json
 {
-  "version": 1, "run_id": "...", "target": "local", "jobs": 3, "timeout_seconds": 300,
+  "version": 1, "run_id": "...", "target": "local", "selection": {"by": "all"},
+  "jobs": 3, "timeout_seconds": 300, "deadline_seconds": null, "deadline_reached": false,
   "update": true, "interrupted": false, "error": null, "exit_code": 1,
   "counts": {"pass": 5, "fail": 1, "error": 0, "not_run": 0},
   "note": "Schedule log, not evidence: ...",
@@ -91,11 +151,12 @@ ct-parallel prints a JSON summary:
 | `pass`    | `ct.py run` recorded a passing receipt |
 | `fail`    | `ct.py run` recorded a failing receipt (assertion failed, crash, timeout = exit 124) |
 | `error`   | the runner refused or stopped without a receipt (bad target, missing test file, flow changed before it started, registry could not be updated, interrupted, stopped after a ct-parallel error); `reason` has its last error line |
-| `not_run` | never started (no `test_file`, or interrupted or stopped before its turn) |
+| `not_run` | never started (no `test_file`, declared for another target, not enough time left before `--deadline`, or interrupted or stopped before its turn) |
 
 `exit_code` per flow is the `ct.py run` exit code. The tool's own exit code is
 the worst outcome: `0` all passed (or nothing selected), `1` at least one
-failure, `2` any `error` or `not_run`, or invalid arguments, `130` interrupted.
+failure, `2` any `error` or `not_run`, the deadline reached, or invalid arguments,
+`130` interrupted.
 One flow crashing or failing never stops the others.
 
 If ct-parallel itself hits an error while flows run (for example it cannot
@@ -110,7 +171,8 @@ was refused (see below) is an `error`: its receipt is kept and named in `reason`
 
 ## Ctrl-C
 
-Ctrl-C (or SIGTERM) stops every running flow: ct-parallel signals each runner's
+Ctrl-C (or SIGTERM, or SIGHUP when the terminal closes; under nohup SIGHUP
+stays ignored) stops every running flow: ct-parallel signals each runner's
 process group, and each `ct.py run` kills its test command's process group
 before exiting, including when the signal lands while the test is starting.
 The summary is still printed, with exit code 130.

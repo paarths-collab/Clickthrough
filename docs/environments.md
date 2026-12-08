@@ -81,13 +81,15 @@ not followed: the check fails instead. With no `services`, `GET /` on
 - **`env`** is a list of variable NAMES. These are the only variables copied from
   your shell into the child, on top of `PATH HOME USER LANG LC_ALL TMPDIR TERM`
   and `CT_BASE_URL`. `up` prints which allow-listed names were passed and which
-  were not set, never values. Put local test values in your shell or a git-ignored
+  were unset or empty, never values. An empty value counts as not set (CI gives
+  a secret it cannot provide, as on a fork's pull request, as an empty string);
+  it is still copied to the child as your shell has it. Put local test values in your shell or a git-ignored
   file you export from; do not put them in the registry.
 - **`personas`** lists the variable names each persona's `auth` hint, `env` list
   or the target's `accounts` refer to, and marks a name that is not in `run.env`
   as "not passed to seed/boot": seed would create that account without it.
   `personas --check` exits 1 when a persona names no variable, or a named
-  variable is unset in this shell or missing from `run.env`.
+  variable is unset or empty in this shell or missing from `run.env`.
 
 `env` is not part of the current `templates/flows.yaml` `run:` block. The tool
 reads it when present, so adding it to the template is the only change needed.
@@ -108,12 +110,17 @@ reads it when present, so adding it to the template is the only change needed.
   port still answers afterwards. When a foreground `boot` has exited, `status`
   reports `healthy: false` even if something now answers on the port, and `up`
   refuses instead of printing "already up".
+- **No reset under a running batch.** `up`, `seed`, `reset` and `down` lock
+  `.clickthrough/runs/env/<target>.lock` exclusively and do not wait for it:
+  while a `ct-parallel.py` batch (which holds it shared) or another of these
+  commands runs, they exit non-zero with "a ct-parallel batch or another ct-env
+  command is using this target". Run them again when the batch has finished.
 - **No unbounded waits.** Defaults: install 600 s, seed 120 s, reset 120 s,
   stop 30 s, health wait 60 s. A step that overruns, or is interrupted with
   Ctrl-C, has its process group killed. Processes a step leaves running in its
   group after it exits are killed too, and the tool says so.
 - **No secrets on screen.** Step failures show the log tail through the pack's
-  redaction. `personas` prints variable names and "set"/"unset", never values.
+  redaction. `personas` prints variable names and "set"/"empty"/"unset", never values.
   A free-text `auth` hint that appears to contain a credential is withheld, and
   values of the named variables are scrubbed from hints. Hints are free text:
   write "password in `CT_OWNER_PASSWORD`", not the password.

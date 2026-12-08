@@ -2,9 +2,20 @@
 """Run several registered flows at the same time, each through `ct.py run`.
 
 Usage:
-    python3 ct-parallel.py --run-id RUN_ID --target local --environment TEXT
-        (FLOW_ID ... | --all | -) [--jobs N] [--timeout SECONDS] [--update]
+    python3 ct-parallel.py (--run-id RUN_ID | --new-run) --target local --environment TEXT
+        (FLOW_ID ... | --all | - | --affected-since REF | --needs-run)
+        [--jobs N] [--timeout SECONDS] [--deadline SECONDS] [--update] [--gate [--require-ready]]
         -- COMMAND ... {flow_id} ... {test_file} ...
+
+One command for "run what my change affects and say where that leaves me":
+    python3 ct-parallel.py --affected-since main --new-run --gate --update \
+        --target local --environment TEXT -- python3 {test_file}
+`--affected-since REF` runs the flows `ct-affected.py --base REF` selects (every
+flow when it cannot narrow the change); `--needs-run` runs the flows `ct.py
+resume` lists (not passing, or a pass whose receipt is no longer valid).
+`--new-run` creates the run (`ct-new-run.py --mode recheck`). `--gate` runs
+`ct-check.py --json` afterwards and adds its verdict, word for word, and a
+`change_check` that says which flows passed and which were not re-verified.
 
 Every flow is an ordinary `ct.py run` with its own receipt, its own evidence
 folder and the same pass/fail rules; this tool only starts them, at most
@@ -14,19 +25,35 @@ and `{test_file}` in the command are replaced for each flow, from flows.yaml as
 read just before that flow starts; `ct.py run` refuses if the flow changes
 after that read.
 
+`--deadline SECONDS` limits the whole batch. A flow starts only while its
+`--timeout` plus 15 s is left; later flows are `not_run` ("deadline: not enough
+time left"). Flows still running when the deadline passes are stopped as for
+SIGTERM (`error`, reason "deadline"). Either way the summary says
+`deadline_reached: true` and the exit code is 2. Set it below the tool-call
+limit of the agent that runs this, or run the tool in the background.
+
+Every flow uses the one stack of --target. For the whole batch ct-parallel holds
+a shared lock on it, so `ct-env reset`, `seed`, `up` and `down` refuse to run
+until the batch ends, and ct-parallel refuses to start while one of them runs.
+Two batches on one target may run together.
+
 Flows with the same `serial_group` in flows.yaml never run at the same time
 (use it for flows that change the same data, account or service). Flows without
-a test_file are not run.
+a test_file are not run, nor are flows whose `target:` is not --target (`ct.py
+run` would refuse them); both are reported as `not_run` with the reason.
 
 Prints a JSON summary. The summary is a schedule log, not evidence: it never
 changes a flow's result, and it says nothing about speed.
 
 Exit codes (the worst flow outcome wins):
-    0    every selected flow ran and passed (or none were selected)
+    0    every selected flow ran and passed (or none were selected); --gate
+         changes this only with --require-ready
     1    at least one flow ran and failed (its receipt says why)
-    2    a flow was not run, or the runner refused or crashed without a receipt,
+    2    a flow was not run (except a flow declared for another target that
+         --all, --affected-since or --needs-run selected), the --deadline was reached, or the runner refused or crashed without a receipt,
          or the arguments or selection were invalid, or ct-parallel itself hit an
-         error (it then stops every running flow and still prints the summary)
+         error (it then stops every running flow and still prints the summary),
+         or (with --gate --require-ready) the release gate is not READY
     130  interrupted (Ctrl-C, SIGTERM, or SIGHUP when the terminal closes): every
          running flow was stopped. Under nohup, SIGHUP stays ignored.
 
@@ -34,6 +61,7 @@ Needs PyYAML.
 """
 import argparse
 from datetime import datetime, timezone
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -56,35 +84,186 @@ class Usage(Exception):
     pass
 
 
+class DeadlineReached(Exception):
+    pass
+
+
+# With --deadline, a flow starts only while its --timeout plus this much is left, so
+# the runner has time to stop its test and write the receipt before the deadline.
+DEADLINE_MARGIN = 15
+
+
 def stop(signum, frame):
     raise KeyboardInterrupt
 
 
-def selected_ids(args, registry):
+def tool_json(argv, root):
+    """Run another Clickthrough tool: (the JSON object it printed, or None; the finished process)."""
+    process = subprocess.run([sys.executable, *argv], cwd=root, capture_output=True, text=True)
+    try:
+        report = json.loads(process.stdout)
+    except ValueError:
+        report = None
+    return (report if isinstance(report, dict) else None), process
+
+
+def last_line(text, default):
+    lines = (text or '').strip().splitlines()
+    return lines[-1] if lines else default
+
+
+def affected_failure(report, process=None):
+    """The error text when a ct-affected report (or run) failed, else None.
+    `verdict: "ERROR"` is a failure whatever `run_all` says."""
+    if report is None:
+        return last_line(process.stderr if process else '', 'it printed no JSON report')
+    if report.get('verdict') == 'ERROR':
+        return str(report.get('error') or 'no error text')
+    if process is not None and process.returncode not in (0, 3):
+        return str(report.get('error') or f'exit {process.returncode}')
+    return None
+
+
+def from_affected(report, known):
+    """Flow ids and the selection record for a ct-affected report that is not an error."""
+    selection = {'verdict': report.get('verdict')}
+    if report.get('run_all'):
+        reasons = [f"{item.get('file')}: {item.get('reason')}" for key in ('unmatched_files', 'whole_product_files')
+                   for item in report.get(key) or [] if isinstance(item, dict)]
+        return list(known), dict(selection, reasons=reasons)
+    affected = report.get('affected')
+    if not isinstance(affected, list) or not all(isinstance(item, dict) and 'id' in item for item in affected):
+        raise Usage('the ct-affected report has no "affected" list of {"id": ...} entries')
+    return [item['id'] for item in affected], selection
+
+
+def selected_ids(args, registry, root):
+    """(flow ids, the selection record for the summary)."""
     known = [f.get('id') for f in registry['flows'] if isinstance(f, dict)]
+    chosen = [name for name, on in (('flow ids', bool(args.flows)), ('--all', args.all),
+                                    ('--affected-since', args.affected_since is not None),
+                                    ('--needs-run', args.needs_run)) if on]
+    if len(chosen) > 1:
+        raise Usage('give one selection, not ' + ' and '.join(chosen))
+    if not chosen:
+        raise Usage('give flow ids, - for stdin, --all, --affected-since REF or --needs-run')
     if args.all:
-        if args.flows:
-            raise Usage('give flow ids or --all, not both')
-        return known
-    if args.flows == ['-']:
+        return known, {'by': 'all'}
+    if args.affected_since is not None:
+        report, process = tool_json([str(HERE / 'ct-affected.py'), '--project', str(root),
+                                     '--base', args.affected_since, '--json'], root)
+        failure = affected_failure(report, process)
+        if failure:
+            raise Usage(f'ct-affected failed for --affected-since {args.affected_since}: {failure}')
+        ids, found = from_affected(report, known)
+        selection = {'by': 'affected-since', 'base': args.affected_since, **found}
+    elif args.needs_run:
+        report, process = tool_json([str(HERE / 'ct.py'), '--project', str(root), 'resume'], root)
+        if process.returncode != 0 or report is None or not isinstance(report.get('next_flows'), list):
+            raise Usage('ct.py resume failed: ' + last_line(process.stderr, f'exit {process.returncode}, no next_flows'))
+        ids, selection = report['next_flows'], {'by': 'needs-run'}
+    elif args.flows == ['-']:
         text = sys.stdin.read()
+        selection = {'by': 'stdin'}
         if text.lstrip().startswith('{'):
             report = json.loads(text)
+            if not isinstance(report, dict):
+                raise Usage('stdin JSON must be the object ct-affected.py --json prints')
+            failure = affected_failure(report)
+            if failure:
+                raise Usage('ct-affected failed: ' + failure)
             if report.get('run_all'):
-                raise Usage('ct-affected could not narrow this change; run every flow with --all')
-            ids = [item['id'] for item in report.get('affected', [])]
+                raise Usage('ct-affected could not narrow this change; run every flow with --all '
+                            '(or use --affected-since REF, which does that itself)')
+            ids, found = from_affected(report, known)
+            selection.update(found)
         else:
             ids = text.replace(',', ' ').split()
     elif '-' in args.flows:
         raise Usage('- (read ids from stdin) cannot be mixed with flow ids')
     else:
-        ids = args.flows
-    if not args.flows:
-        raise Usage('give flow ids, - for stdin, or --all')
+        ids, selection = args.flows, {'by': 'ids'}
     unknown = [i for i in ids if i not in known]
     if unknown:
-        raise Usage('not in flows.yaml: ' + ', '.join(unknown))
-    return list(dict.fromkeys(ids))
+        raise Usage('not in flows.yaml: ' + ', '.join(map(str, unknown)))
+    return list(dict.fromkeys(ids)), selection
+
+
+def hold_stack(root, target):
+    """A shared lock on the target's stack for the whole batch. Every flow uses the one stack,
+    so `ct-env up`, `seed`, `reset` and `down` (which lock it exclusively) wait until the
+    batch ends, and the batch does not start while one of them runs. Batches share it."""
+    folder = root / '.clickthrough/runs/env'
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    handle = open(folder / (target + '.lock'), 'a')
+    try:
+        fcntl.flock(handle, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except BlockingIOError:
+        handle.close()
+        raise Usage(f'a ct-env command (up, seed, reset or down) is changing the {target} stack; '
+                    'run this again when it has finished') from None
+    return handle
+
+
+def new_run(root):
+    process = subprocess.run([sys.executable, str(HERE / 'ct-new-run.py'), '--project', str(root), '--mode', 'recheck'],
+                             cwd=root, capture_output=True, text=True)
+    if process.returncode != 0 or not process.stdout.strip():
+        raise Usage('ct-new-run.py failed: ' + last_line(process.stderr, f'exit {process.returncode}'))
+    return Path(process.stdout.strip()).name
+
+
+def gate(root):
+    """`ct-check.py --json` as it prints by itself. The verdict is copied, never rewritten."""
+    report, process = tool_json([str(HERE / 'ct-check.py'), '--json'], root)
+    if report is None:
+        return {'verdict': None, 'exit_code': process.returncode,
+                'errors': [f'ct-check.py printed no JSON report (exit {process.returncode}): '
+                           + last_line(process.stderr, 'no output')]}
+    return {'verdict': report.get('verdict'), 'errors': report.get('errors') or [], 'exit_code': process.returncode}
+
+
+def is_ready(verdict):
+    return isinstance(verdict, str) and (verdict == 'READY' or verdict.startswith('READY ('))
+
+
+def change_check(jobs, known, result, skipped):
+    """What this batch re-verified, in one sentence that never says READY unless the gate does."""
+    selected = [job['flow']['id'] for job in jobs]
+    passed = [job['flow']['id'] for job in jobs if job['outcome'] == 'pass']
+    failed = [job['flow']['id'] for job in jobs if job['outcome'] == 'fail']
+    no_result = [fid for fid in selected if fid not in passed and fid not in failed]
+    not_reverified = [fid for fid in known if fid not in selected]
+    if not selected:
+        text = 'No flow was selected'
+    elif len(passed) == len(selected):
+        text = f'The {len(selected)} selected flow(s) passed'
+    else:
+        text = (f'Of the {len(selected)} selected flow(s), {len(passed)} passed, {len(failed)} failed '
+                f'and {len(no_result)} have no result')
+    text += (f', and {len(not_reverified)} flow(s) were not re-verified by this batch.' if not_reverified
+             else ', and no other flow is in flows.yaml.')
+    if skipped:
+        text += f' The release gate was not run: {skipped}.'
+    elif result['verdict'] is None:
+        text += ' The release gate gave no verdict: see gate.errors.'
+    elif is_ready(result['verdict']):
+        text += ' The release gate says READY.'
+    else:
+        text += ' This is a change check, not a release verdict: see gate.verdict.'
+    return {'selected': selected, 'passed': passed, 'failed': failed, 'no_result': no_result,
+            'not_reverified': not_reverified, 'statement': text}
+
+
+def not_runnable(flow, target):
+    """Why a flow is not run on this target (it is then `not_run`, not an error), or None."""
+    if not isinstance(flow.get('test_file'), str) or not flow['test_file']:
+        return 'flow has no test_file (blocked or not written yet)'
+    declared = flow.get('target')
+    if declared is not None and declared != target:
+        # `ct.py run` refuses it; saying so here keeps it from reading as a failed run.
+        return f'declared for target {declared}, not {target}'
+    return None
 
 
 def launch(job, args, root, folder, command):
@@ -102,8 +281,8 @@ def launch(job, args, root, folder, command):
         job['outcome'], job['reason'] = 'error', f'flow {fid} is no longer in flows.yaml exactly once'
         return False
     flow = current[0]
-    if not isinstance(flow.get('test_file'), str) or not flow['test_file']:
-        job['reason'] = 'flow has no test_file (blocked or not written yet)'
+    job['reason'] = not_runnable(flow, args.target)
+    if job['reason']:
         return False
     job['flow'] = flow
     argv = [arg.replace('{flow_id}', fid).replace('{test_file}', flow['test_file']) for arg in command]
@@ -174,13 +353,26 @@ def main():
     parser.add_argument('flows', nargs='*', help='flow ids, or - to read ids (or ct-affected --json output) from stdin')
     parser.add_argument('--all', action='store_true', help='every flow in flows.yaml')
     parser.add_argument('--project', default='.')
-    parser.add_argument('--run-id', required=True, help='an existing run (ct-new-run.py); every flow records under it')
+    parser.add_argument('--affected-since', metavar='REF',
+                        help='the flows ct-affected.py --base REF selects (every flow when it cannot narrow the change)')
+    parser.add_argument('--needs-run', action='store_true',
+                        help='the next_flows of ct.py resume: not passing, or a pass whose receipt is no longer valid')
+    parser.add_argument('--run-id', help='an existing run (ct-new-run.py); every flow records under it')
+    parser.add_argument('--new-run', action='store_true', help='create the run (ct-new-run.py --mode recheck) instead')
+    parser.add_argument('--gate', action='store_true',
+                        help='afterwards run ct-check.py --json and add its verdict and a change_check to the summary')
+    parser.add_argument('--require-ready', action='store_true',
+                        help='with --gate: exit at least 2 when the gate verdict is not READY')
     parser.add_argument('--target', required=True, choices=('local', 'staging', 'production'))
     parser.add_argument('--environment', required=True, help='non-secret environment/version description')
     parser.add_argument('--jobs', type=int, default=max(1, min(4, (os.cpu_count() or 2) - 1)),
                         help='flows running at once (default: CPU cores minus one, at most 4)')
     parser.add_argument('--timeout', type=float, default=300, help='per-flow timeout, passed to ct.py run')
+    parser.add_argument('--deadline', type=float,
+                        help='total seconds for the batch: no flow starts with less than --timeout plus 15 s left, '
+                             'and flows still running at the deadline are stopped')
     parser.add_argument('--update', action='store_true', help='pass --update to every ct.py run')
+    began = time.monotonic()
     argv = sys.argv[1:]
     command = []
     if '--' in argv:
@@ -198,13 +390,19 @@ def main():
             raise Usage('give the test command after --')
         if not any('{flow_id}' in a or '{test_file}' in a for a in command):
             raise Usage('the command must contain {flow_id} or {test_file}; otherwise every flow runs the same test')
-        if args.jobs < 1 or args.timeout <= 0:
-            raise Usage('--jobs must be at least 1 and --timeout positive')
+        if args.jobs < 1 or args.timeout <= 0 or (args.deadline is not None and args.deadline <= 0):
+            raise Usage('--jobs must be at least 1, and --timeout and --deadline positive')
+        if (args.run_id is None) == (not args.new_run):
+            raise Usage('give exactly one of --run-id RUN_ID and --new-run')
+        if args.require_ready and not args.gate:
+            raise Usage('--require-ready needs --gate')
         root = Path(args.project).resolve()
-        if '/' in args.run_id or args.run_id in ('', '.', '..') or not (root / '.clickthrough/runs' / args.run_id / 'run.json').is_file():
-            raise Usage('--run-id must name an existing run under .clickthrough/runs/ (start one with ct-new-run.py)')
+        if args.run_id is not None and ('/' in args.run_id or args.run_id in ('', '.', '..')
+                                        or not (root / '.clickthrough/runs' / args.run_id / 'run.json').is_file()):
+            raise Usage('--run-id must name an existing run under .clickthrough/runs/ '
+                        '(start one with ct-new-run.py, or use --new-run)')
         registry = read_registry(root)
-        ids = selected_ids(args, registry)
+        ids, selection = selected_ids(args, registry, root)
         flows = {f.get('id'): f for f in registry['flows'] if isinstance(f, dict)}
         for fid in ids:
             # Checked here, before anything starts: a bad value found mid-run would
@@ -217,6 +415,9 @@ def main():
             test_file = flows[fid].get('test_file')
             if test_file is not None and not isinstance(test_file, str):
                 raise Usage(f'{fid}: test_file must be a project-relative path string')
+        stack_lock = hold_stack(root, args.target)   # held until this process exits
+        if args.new_run:
+            args.run_id = new_run(root)     # only now: a refused selection leaves nothing behind
     except (Usage, ValueError, OSError) as exc:
         print('ct-parallel: ' + str(exc), file=sys.stderr)
         return 2
@@ -226,16 +427,23 @@ def main():
     jobs = [{'flow': flows[fid], 'outcome': 'not_run', 'exit_code': None, 'status': None, 'duration': None,
              'started': None, 'ended': None, 'result': None, 'log': None, 'reason': None} for fid in ids]
     for job in jobs:
-        if not job['flow'].get('test_file'):
-            job['reason'] = 'flow has no test_file (blocked or not written yet)'
+        job['reason'] = not_runnable(job['flow'], args.target)
     folder = root / '.clickthrough/runs' / args.run_id / 'parallel'
     folder.mkdir(mode=0o700, exist_ok=True)
     pending = [job for job in jobs if job['reason'] is None]
     running = []
     interrupted = False
     error = None
+    deadline_reached = False
+    end = None if args.deadline is None else began + args.deadline
     try:
         while pending or running:
+            if end is not None and pending and end - time.monotonic() < args.timeout + DEADLINE_MARGIN:
+                for job in pending:
+                    job['reason'] = 'deadline: not enough time left'
+                pending, deadline_reached = [], True
+            if end is not None and running and time.monotonic() >= end:
+                raise DeadlineReached(f'deadline of {args.deadline:g}s reached')
             busy = {job['flow'].get('serial_group') for job in running} - {None}
             for job in list(pending):
                 if len(running) >= args.jobs:
@@ -259,6 +467,8 @@ def main():
         signal.signal(signal.SIGHUP, signal.SIG_IGN)
         if isinstance(exc, KeyboardInterrupt):
             interrupted, why = True, 'interrupted'
+        elif isinstance(exc, DeadlineReached):
+            deadline_reached, why = True, 'deadline'
         else:
             error = f'{type(exc).__name__}: {exc}'
             why = 'stopped after a ct-parallel error'
@@ -274,10 +484,22 @@ def main():
         for job in pending:
             job['reason'] = why + ' before it started'
 
-    worst = max([RANK[job['outcome']] for job in jobs] or [0])
-    code = 130 if interrupted else (2 if error else worst)
-    summary = {'version': 1, 'run_id': args.run_id, 'target': args.target, 'jobs': args.jobs,
-               'timeout_seconds': args.timeout, 'update': args.update, 'interrupted': interrupted, 'error': error,
+    # A flow declared for another target is reported, but it fails the batch only when
+    # it was asked for by id: --all, --affected-since and --needs-run take every target's flows.
+    named = selection['by'] in ('ids', 'stdin')
+    worst = max([RANK[job['outcome']] for job in jobs
+                 if named or not (job['reason'] or '').startswith('declared for target ')] or [0])
+    code = 130 if interrupted else (2 if error or deadline_reached else worst)
+    extra = {}
+    if args.gate:
+        skipped = 'the batch was interrupted' if interrupted else ('ct-parallel hit an error' if error else None)
+        result = None if skipped else gate(root)
+        extra = {'gate': result, 'change_check': change_check(jobs, list(flows), result, skipped)}
+        if args.require_ready and not (result and is_ready(result['verdict'])):
+            code = max(code, 2)
+    summary = {'version': 1, 'run_id': args.run_id, 'target': args.target, 'selection': selection, 'jobs': args.jobs,
+               'timeout_seconds': args.timeout, 'deadline_seconds': args.deadline, 'deadline_reached': deadline_reached,
+               'update': args.update, 'interrupted': interrupted, 'error': error,
                'counts': {k: sum(job['outcome'] == k for job in jobs) for k in ('pass', 'fail', 'error', 'not_run')},
                'exit_code': code, 'note': NOTE,
                'flows': [{'id': job['flow']['id'], 'serial_group': job['flow'].get('serial_group'),
@@ -287,8 +509,9 @@ def main():
                           'ended_at': job['ended'] and job['ended'].isoformat(),
                           'run_id': args.run_id, 'result': job['result'],
                           'log': job['log'] and str(job['log'].relative_to(root)), 'reason': job['reason']}
-                         for job in jobs]}
+                         for job in jobs], **extra}
     print(json.dumps(summary, indent=2))
+    stack_lock.close()
     return code
 
 
