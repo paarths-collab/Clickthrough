@@ -513,6 +513,13 @@ def report_time(text):
     return parsed.timestamp()
 
 
+def epoch_placeholder(text):
+    """True for the exact Unix epoch (1970-01-01T00:00:00, any fraction of zero, Z or +00:00 or no zone).
+    jest-junit writes it as the timestamp of a suite that failed to load: it is a placeholder for "no time",
+    not a time this report claims. Any other old time still counts."""
+    return bool(re.fullmatch(r'\s*1970-01-01T00:00:00(\.0+)?(Z|[+-]00:?00)?\s*', text or ''))
+
+
 def refuse_older(times, since, where):
     """Refuse a report whose own recorded times say it ran before this run started (2 s slack)."""
     known = [t for t in times if t is not None]
@@ -574,7 +581,8 @@ def junit_results(data, since=None):
         raise BadInput(f'not a JUnit report: root element is <{sanitize(root.tag, 40)}>')
     if since is not None:
         suites = [root] + [s for s in root.iter('testsuite') if s is not root]
-        refuse_older([report_time(s.get('timestamp')) for s in suites if s.get('timestamp')], since,
+        refuse_older([report_time(s.get('timestamp')) for s in suites
+                      if s.get('timestamp') and not epoch_placeholder(s.get('timestamp'))], since,
                      'testsuite timestamp')
     results = []
     for case in root.iter('testcase'):

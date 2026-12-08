@@ -546,6 +546,34 @@ class ConvertTest(TempProject):
         result, data = self.convert(self.report(xml))
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_suite_that_failed_to_load_with_an_epoch_timestamp_is_an_error_not_a_stale_report(self):
+        # The shape jest-junit writes with reportTestSuiteErrors=true: the suite that could not load gets
+        # timestamp 1970-01-01T00:00:00 and one test case holding the load error.
+        fresh = time.strftime('%Y-%m-%dT%H:%M:%S', time.gmtime())
+        broken = ('<testsuite name="broken.test.js" errors="1" failures="0" skipped="0" timestamp="1970-01-01T00:00:00" '
+                  'time="0" tests="0"><testcase classname="Test suite failed to run" name="broken.test.js" time="0">'
+                  "<error>  Test suite failed to run\n\n    Cannot find module './missing' from 'broken.test.js'</error>"
+                  '</testcase></testsuite>')
+        main = (f'<testsuite name="cart" errors="0" failures="0" skipped="0" timestamp="{fresh}" time="0.1" tests="1">'
+                '<testcase classname="cart adds" name="cart adds" time="0.002"></testcase></testsuite>')
+        xml = f'<?xml version="1.0" encoding="UTF-8"?><testsuites name="jest tests" tests="1" failures="0" errors="1">{main}{broken}</testsuites>'
+        result, data = self.convert(self.report(xml))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([(a['expected'], a['passed']) for a in data], [('cart adds', True), ('broken.test.js', False)])
+        self.assertTrue(data[1]['observed'].startswith('error:'))
+        self.assertIn('Cannot find module', data[1]['observed'])
+        # A really old time next to the placeholder still makes the report stale.
+        old = time.strftime('%Y-%m-%dT%H:%M:%S+00:00', time.gmtime(time.time() - 3600))
+        result, data = self.convert(self.report(xml.replace(f'timestamp="{fresh}"', f'timestamp="{old}"')))
+        self.assertEqual(result.returncode, 3, result.stderr)
+        self.assertIn('testsuite timestamp', result.stderr)
+        # And a placeholder in an old file does not rescue it: the file time is still checked.
+        result, data = self.convert(self.report(xml, age=3600))
+        self.assertEqual(result.returncode, 3)
+        self.assertIn('older than the run start', result.stderr)
+        self.assertFalse(adopt.epoch_placeholder('1970-01-01T00:00:01'))
+        self.assertTrue(adopt.epoch_placeholder('1970-01-01T00:00:00.000Z'))
+
     def test_go_event_time_older_than_the_run_is_refused(self):
         def events(stamp):
             return '\n'.join(json.dumps(e) for e in [

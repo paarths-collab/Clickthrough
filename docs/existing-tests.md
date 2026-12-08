@@ -150,7 +150,10 @@ ct-adopt.py from-json  report.json --since 2026-01-05T10:00:00Z
   2 seconds of slack: Jest/Vitest `startTime`, Playwright `stats.startTime`, every
   JUnit `<testsuite timestamp>` and every `go test -json` event `Time`. A JUnit
   timestamp without a time zone is only called stale when it is older than
-  `--since` in every zone. RSpec JSON records no start time, so only the file time
+  `--since` in every zone. A timestamp of exactly `1970-01-01T00:00:00` is a
+  placeholder, not a time: jest-junit writes it for a test file that failed to
+  load (with `reportTestSuiteErrors`), so it is ignored, and that file's load
+  error is recorded as a failed observation. RSpec JSON records no start time, so only the file time
   is checked for it. Because the wrapper deletes the old report before the run, a
   report that is present afterwards was written by this run even when it is
   within the same second as the start.
