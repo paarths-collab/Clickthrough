@@ -12,6 +12,9 @@ import time
 import unittest
 import yaml
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _support import default_sigint, pid_alive, read_ints, scaled, wait_for  # noqa: E402
+
 ROOT = Path(__file__).resolve().parent.parent
 REPEAT = str(ROOT / 'scripts/ct-repeat.py')
 
@@ -24,6 +27,23 @@ counter, sequence = Path(sys.argv[1]), sys.argv[2]
 k = int(counter.read_text()) if counter.exists() else 0
 counter.write_text(str(k + 1))
 ok = sequence[k % len(sequence)] == 'P'
+Path(os.environ['CT_ASSERTIONS_FILE']).write_text(json.dumps(
+    [{'expected': 'value is correct', 'observed': 'attempt %d' % k, 'passed': ok}]))
+sys.exit(0 if ok else 1)
+"""
+
+# Like SEQUENCE_TEST, but once the sequence is used up the attempt writes its pid
+# and hangs, so a test can stop ct-repeat in the middle of that attempt.
+HANGING_TEST = """import json, os, sys, time
+from pathlib import Path
+counter, sequence, pidfile = Path(sys.argv[1]), sys.argv[2], Path(sys.argv[3])
+k = int(counter.read_text()) if counter.exists() else 0
+counter.write_text(str(k + 1))
+if k >= len(sequence):
+    pidfile.with_name('pid.tmp').write_text(str(os.getpid()))
+    os.replace(pidfile.with_name('pid.tmp'), pidfile)
+    time.sleep(60)
+ok = sequence[k] == 'P'
 Path(os.environ['CT_ASSERTIONS_FILE']).write_text(json.dumps(
     [{'expected': 'value is correct', 'observed': 'attempt %d' % k, 'passed': ok}]))
 sys.exit(0 if ok else 1)
@@ -311,6 +331,77 @@ class RepeatTest(unittest.TestCase):
         self.assertEqual(report['attempts_run'], 0)
         self.assertIn('flows.yaml', report['error'])
         self.assertEqual(self.evidence_dirs(), [])
+
+    def interrupt(self, sequence, signum):
+        """Run --times 4 with the given outcomes first, stop ct-repeat with signum while the next
+        attempt hangs, and return (exit code, report, pid of the hanging test)."""
+        (self.outside / 'hang_test.py').write_text(HANGING_TEST)
+        pidfile = self.outside / 'test.pid'
+        command = [sys.executable, REPEAT, '--project', str(self.root), '--times', '4', '--flow', 'F1',
+                   '--run-id', self.run_id, '--target', 'local', '--environment', 'local fixture', '--timeout', '120',
+                   '--', sys.executable, str(self.outside / 'hang_test.py'), str(self.outside / 'counter.txt'),
+                   sequence, str(pidfile)]
+
+        def terminal_defaults():
+            # Start it the way a terminal does, even when this suite runs as a background job or under nohup.
+            default_sigint()
+            signal.signal(signal.SIGHUP, signal.SIG_DFL)
+        process = subprocess.Popen(command, cwd=self.root, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                   preexec_fn=terminal_defaults)
+        try:
+            pid = wait_for(lambda: (read_ints(pidfile) or [None])[0], 'the hanging attempt to write its pid', timeout=60)
+            process.send_signal(signum)
+            out, err = process.communicate(timeout=scaled(15))
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.communicate()
+        try:
+            wait_for(lambda: not pid_alive(pid), f'test process {pid} to be stopped', timeout=15)
+        except AssertionError:
+            os.kill(pid, signal.SIGKILL)
+            raise
+        try:
+            report = json.loads(out)
+        except ValueError:
+            self.fail(f'no JSON report on stdout: {out!r} {err!r}')
+        return process.returncode, report, err
+
+    def test_sigterm_stops_the_test_and_still_reports_the_attempts_so_far(self):
+        code, report, err = self.interrupt('P', signal.SIGTERM)
+        self.assertEqual(code, 130, err)
+        self.assertEqual(report['attempts_run'], 1)
+        self.assertEqual(report['error'], 'interrupted')
+        self.assertEqual(report['verdict'], 'error')
+        self.assertNotIn('registry_patch', report)
+        self.assert_interrupted_attempt_left_no_receipt(report)
+
+    def test_ctrl_c_stops_the_test_and_still_reports(self):
+        code, report, err = self.interrupt('P', signal.SIGINT)
+        self.assertEqual(code, 130, err)
+        self.assertEqual(report['attempts_run'], 1)
+        self.assertEqual(report['error'], 'interrupted')
+
+    @unittest.skipUnless(hasattr(signal, 'SIGHUP'), 'no SIGHUP on this platform')
+    def test_sighup_stops_the_test_and_still_reports(self):
+        code, report, err = self.interrupt('F', signal.SIGHUP)
+        self.assertEqual(code, 130, err)
+        self.assertEqual(report['attempts_run'], 1)
+        self.assertEqual(report['verdict'], 'error')
+
+    def test_pass_fail_then_interrupt_is_flaky(self):
+        code, report, err = self.interrupt('PF', signal.SIGTERM)
+        self.assertEqual(code, 130, err)
+        self.assertEqual(report['verdict'], 'flaky')
+        self.assertEqual(report['error'], 'interrupted')
+        self.assertEqual([a['status'] for a in report['attempts']], ['pass', 'fail'])
+        self.assert_interrupted_attempt_left_no_receipt(report)
+
+    def assert_interrupted_attempt_left_no_receipt(self, report):
+        """Every reported attempt keeps its receipt; the stopped one keeps its folder but has none."""
+        receipts = sorted(str(p.relative_to(self.root)) for d in self.evidence_dirs() for p in d.glob('result.json'))
+        self.assertEqual(receipts, sorted(a['receipt'] for a in report['attempts']))
+        self.assertEqual(len(self.evidence_dirs()), len(receipts) + 1)
 
     def assert_gone(self, pid):
         for _ in range(50):

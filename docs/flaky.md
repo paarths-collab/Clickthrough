@@ -72,6 +72,12 @@ the test command, which `ct.py` runs in a session of its own. If the process
 list cannot be read (`ps` unavailable), only `ct.py` is killed and the error says
 the test may still be running.
 
+Ctrl-C, SIGTERM and SIGHUP (a closed terminal) stop the run cleanly: the
+attempt in progress is stopped with its whole process tree, as above, and
+leaves no receipt. The report is still printed with the attempts already run
+and `error: "interrupted"`; its verdict follows the same rule (`flaky` if both
+outcomes were seen, otherwise `error`), and the exit code is 130.
+
 The output is JSON: every attempt (number, status, exit code, receipt path), the
 counts, the verdict, `registry_updated` and `next_action`.
 
