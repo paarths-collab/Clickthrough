@@ -176,8 +176,9 @@ python3 .clickthrough/bin/ct-summary.py --input check.json --exit-code "$code"
 
 Options: `--markdown FILE` (`-` for standard output; default `$GITHUB_STEP_SUMMARY`
 when set, appended, else standard output), `--annotations`, `--junit FILE`,
-`--accept-agent-reported` (with `--run`, passed to the checker),
-`--require-review` (see below). Missing parent
+`--accept-agent-reported` and `--accept-deployed-target` (with `--run`, passed
+to the checker; the second lets passes against staging or production count toward
+a qualified READY), `--require-review` (see below). Missing parent
 folders of the `--junit` file are created, so the JUnit file exists even when an
 early step failed in a fresh checkout. Passing `--exit-code` lets the script catch a checker that crashed after printing READY.
 Usage mistakes exit 1, never 2.

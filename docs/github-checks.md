@@ -149,6 +149,13 @@ a CI checkout: a CI job cannot require a review, and it cannot see a finding a
 reviewer left open on someone's machine. This script, run where the records
 are, can.
 
+## Passes against a deployed target
+
+Passes that ran against staging or production (`ct.py run --target staging`)
+make the checker answer CANNOT TELL, because it cannot tell which build answered
+there. `--accept-deployed-target` is passed on to the checker, which then counts
+them toward a READY that names them; the status is then `success`. Use it only
+when you know the deployed target runs the commit you post on.
 
 ## Gate merges
 

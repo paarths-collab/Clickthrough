@@ -91,3 +91,20 @@ def make_project(root, value, known_bug=False, registry_edit=None):
     # A fresh checkout has no receipts and no runs folder: it is Git-ignored, and
     # Git never stores an empty folder. The installer and the approvals create it here.
     shutil.rmtree(ct / 'runs')
+
+
+def record_deployed_pass(root, target='staging'):
+    """Declare `target` and record a passing receipt for F1 against it with ct.py run.
+
+    The checker then says CANNOT TELL, or a qualified READY with --accept-deployed-target."""
+    registry = yaml.safe_load((root / '.clickthrough/flows.yaml').read_text())
+    registry['targets'].append({'name': target, 'data': 'writable-test', 'confirmed_by': 'fixture'})
+    (root / '.clickthrough/flows.yaml').write_text(yaml.safe_dump(registry))
+    out = call(root, sys.executable, str(ROOT / 'scripts/ct-new-run.py'), '--project', str(root), '--mode', 'recheck',
+               '--harness', 'fixture')
+    assert out.returncode == 0, out.stdout + out.stderr
+    run_id = Path(out.stdout.strip().splitlines()[-1]).name
+    out = call(root, sys.executable, str(ROOT / 'scripts/ct.py'), '--project', str(root), 'run', '--flow', 'F1',
+               '--run-id', run_id, '--target', target, '--environment', 'fixture ' + target, '--update', '--',
+               sys.executable, 'clickthrough-tests/F1.py')
+    assert out.returncode == 0, out.stdout + out.stderr

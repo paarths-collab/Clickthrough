@@ -411,6 +411,9 @@ def parse(argv):
     parser.add_argument("--input", metavar="FILE", help="ct-check.py --json output instead of running the checker")
     parser.add_argument("--exit-code", type=int, help="the checker's exit status; required with --input")
     parser.add_argument("--accept-agent-reported", action="store_true", help="passed on to the checker")
+    parser.add_argument("--accept-deployed-target", action="store_true",
+                        help="passed on to the checker: passes against staging or production count toward a qualified "
+                             "READY (the checker does not check which build answered there)")
     parser.add_argument("--require-review", action="store_true",
                         help="a READY needs a current independent review (passed on to the checker; with --input, a "
                              "READY without one is an ERROR). Use it on the machine that holds the review records")
@@ -455,7 +458,7 @@ def main(argv=None, _api_base=None):
         if args.input:
             result, reported = load_input(args.input, args.exit_code, args.require_review)
         else:
-            result = CS.run_checker(project, args.accept_agent_reported, args.require_review)
+            result = CS.run_checker(project, args.accept_agent_reported, args.require_review, args.accept_deployed_target)
         result = redacted(result)
         after = identity(project)["product_sha256"]
         mismatch = mismatches(project, sha, before, after, reported)
