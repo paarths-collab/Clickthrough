@@ -198,6 +198,14 @@ assertion has outcome `same_loosened`, `"flag": "loosened settings"` and
 SETTINGS`, so the record a runner keeps shows the qualification, not only this
 command's output. It still passes: the person who chose the setting decides,
 and the result says what they decided.
+
+The readiness gate does not count either flag as a plain pass. A passing flow
+whose receipt holds a passing assertion flagged `loosened settings` or
+`screenshot supplied by --image` makes the verdict CANNOT TELL, naming the flow
+and the options its pass rests on (its `loosened_by`, or `--image`), as it
+does for an observation made with the browser clock only; `ct-check.py --json`
+lists them in `visual_flagged`. Compare at the defaults on the run's own
+screenshot to clear it.
 `--tolerance 255` makes every image of the right size `same`, so read such a
 result as "not compared".
 

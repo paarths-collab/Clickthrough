@@ -1013,6 +1013,49 @@ class QualifiedObservationTest(unittest.TestCase):
         code, out = self.run_check(BASE, mutate=lambda root: mutate(root, flag=False))
         self.assertEqual(self.verdict(out), "READY", out)
 
+    def visual(self, flag, **extra):
+        def mutate(root):
+            edit_receipt(root, "F1", lambda r: r["assertions"].append(
+                {"expected": "step 2 looks like its baseline", "observed": "SAME", "passed": True,
+                 "outcome": "same", "flow": "F1", "step": "2", "flag": flag, **extra}))
+        return mutate
+
+    def test_a_visual_pass_with_loosened_settings_is_cannot_tell_naming_the_options(self):
+        mutate = self.visual("loosened settings", loosened_by=["--tolerance", "--max-changed"])
+        code, out = self.run_check(BASE, mutate=mutate, extra_args=("--require-ready",))
+        self.assertEqual(code, 2, out)
+        verdict = self.verdict(out)
+        self.assertTrue(verdict.startswith("CANNOT TELL (a visual comparison passed only with"), verdict)
+        self.assertIn("F1 (--tolerance, --max-changed)", verdict)
+        code, out = self.run_check(BASE, mutate=mutate, extra_args=("--json",))
+        data = json.loads(out)
+        self.assertEqual(data["visual_flagged"], {"F1": ["--tolerance", "--max-changed"]})
+        self.assertEqual(data["errors"], [])
+
+    def test_a_visual_pass_on_a_supplied_screenshot_is_cannot_tell(self):
+        code, out = self.run_check(BASE, mutate=self.visual("screenshot supplied by --image",
+                                                             image_supplied="elsewhere/2.png"))
+        self.assertIn("F1 (--image)", self.verdict(out))
+        self.assertTrue(self.verdict(out).startswith("CANNOT TELL"), out)
+
+    def test_a_failed_visual_comparison_with_a_flag_is_not_counted_as_a_qualified_pass(self):
+        mutate = self.visual("loosened settings", loosened_by=["--tolerance"])
+        def failed(root):
+            mutate(root)
+            edit_receipt(root, "F1", lambda r: r["assertions"][-1].update(passed=False))
+        data = json.loads(self.run_check(BASE, mutate=failed, extra_args=("--json",))[1])
+        self.assertEqual(data["visual_flagged"], {})
+
+    def test_plain_pass_refuses_the_visual_flags(self):
+        import ct_core
+        self.assertEqual((ct_core.LOOSENED_FLAG, ct_core.IMAGE_FLAG),
+                         ("loosened settings", "screenshot supplied by --image"))
+        for flag in (ct_core.LOOSENED_FLAG, ct_core.IMAGE_FLAG, ct_core.BROWSER_CLOCK_ONLY):
+            self.assertFalse(ct_core.plain_pass({"passed": True, "flag": flag}), flag)
+        self.assertTrue(ct_core.plain_pass({"passed": True}))
+        self.assertEqual(ct_core.observation([{"passed": True, "flag": ct_core.LOOSENED_FLAG, "case_ids": ["C"]}],
+                                             "case_ids", "C"), "visual")
+
     def not_checked_registry(self, priority="P0"):
         reg = copy.deepcopy(BASE)
         if priority != "P0":

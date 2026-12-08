@@ -887,19 +887,39 @@ def assertion_problem(assertions):
 # Written by ct_quick.py on an assertion made after the browser clock was advanced and the app contacted,
 # when the journey does not declare how server time was moved (docs/quickstart.md).
 BROWSER_CLOCK_ONLY = 'browser clock only'
+# ct-visual.py flags a passing comparison reached only with loosened settings, or made on a screenshot
+# supplied with --image instead of the run's own: never a plain "same".
+LOOSENED_FLAG = 'loosened settings'
+IMAGE_FLAG = 'screenshot supplied by --image'
+VISUAL_FLAGS = (LOOSENED_FLAG, IMAGE_FLAG)
 NOT_CHECKED = 'not_checked'
 
 
 def plain_pass(assertion):
     """Whether an assertion is an unqualified passing observation: passed, not flagged
-    "browser clock only", and not marked as a step that could not run."""
+    "browser clock only" or with a visual flag, and not marked as a step that could not run."""
     return (isinstance(assertion, dict) and assertion.get('passed') is True
-            and assertion.get('flag') != BROWSER_CLOCK_ONLY and assertion.get('outcome') != NOT_CHECKED)
+            and assertion.get('flag') not in (BROWSER_CLOCK_ONLY, *VISUAL_FLAGS)
+            and assertion.get('outcome') != NOT_CHECKED)
+
+
+def visual_flag_options(assertion):
+    """For a passing assertion with a visual flag: the ct-visual.py options its pass rests on
+    (`loosened_by`, or --image). None for any other assertion."""
+    if not isinstance(assertion, dict) or assertion.get('passed') is not True:
+        return None
+    if assertion.get('flag') == LOOSENED_FLAG:
+        named = assertion.get('loosened_by')
+        return [str(x) for x in named] if isinstance(named, list) and named else ['loosened settings']
+    if assertion.get('flag') == IMAGE_FLAG:
+        return ['--image']
+    return None
 
 
 def observation(assertions, field, ident):
     """How a receipt's assertions observed a case or coverage check id: 'pass' when a plain passing
-    assertion names it in `field`, 'clock' when only "browser clock only" passes do, else None."""
+    assertion names it in `field`, 'clock' when only "browser clock only" passes do, 'visual' when
+    only passes with a visual flag do, else None."""
     found = None
     for a in assertions if isinstance(assertions, list) else []:
         if not isinstance(a, dict) or a.get('passed') is not True or a.get('outcome') == NOT_CHECKED:
@@ -908,7 +928,8 @@ def observation(assertions, field, ident):
             continue
         if plain_pass(a):
             return 'pass'
-        found = 'clock'
+        if found != 'clock':
+            found = 'clock' if a.get('flag') == BROWSER_CLOCK_ONLY else 'visual'
     return found
 
 

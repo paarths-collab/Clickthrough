@@ -20,7 +20,7 @@ and log a tool gap.
 """
 import argparse
 import builtins
-from ct_core import (AGENT_REPORTED, BROWSER_CLOCK_ONLY, CAPTURE_TYPES, CATEGORIES, TRACE_RULES, trace_rules_outcome,
+from ct_core import (AGENT_REPORTED, BROWSER_CLOCK_ONLY, visual_flag_options, CAPTURE_TYPES, CATEGORIES, TRACE_RULES, trace_rules_outcome,
                      trace_rules_problem, EXECUTED, command_binding, BINDING_DOC, content_digests, digest, redact, identity, evidence_errors,
                      executed_failures, item_pattern, load_review, local_file, match_pattern, not_checked_reasons,
                      observation, product_files, read_receipt, receipt_source, support_digests, surface_patterns)
@@ -898,6 +898,7 @@ def main():
     overridden = {}  # flow id -> executed failing receipts on this product behind its agent-reported pass
     not_checked = {}  # flow id -> what its unchecked steps recorded: status fail, but nothing was observed to fail
     clock_only = {}  # case or coverage check id -> the flow that observed it with the browser clock only
+    visual_flagged = {}  # passing flow -> the ct-visual.py options a passing comparison in it rests on
     targets = {}  # flow id -> environment.target of its receipt, for flows with a result
     stated_revisions = {}  # flow id -> environment.deployed_revision, as the caller of ct.py stated it; never verified
     unbound = []  # flows whose executed receipt does not record the test helpers it ran with (an error, from evidence_errors)
@@ -990,6 +991,9 @@ def main():
                     warn(f"{fid}: {len(flagged)} passing observation(s) are flagged \"{BROWSER_CLOCK_ONLY}\": the server "
                          "clock was not moved, so a server-enforced outcome was not tested; they do not cover a case "
                          "or coverage check")
+                options = [o for a in (listed if isinstance(listed, list) else []) for o in visual_flag_options(a) or ()]
+                if options:
+                    visual_flagged[fid] = list(dict.fromkeys(options))
             if status in ("pass", "fail"):
                 errors.extend(evidence_errors(root, f, current, data, support))
                 sources[fid] = receipt_source(root, f)
@@ -1725,6 +1729,11 @@ def main():
                 listing = [f"{k} ({v})" for k, v in sorted(clock_only.items())]
                 verdict = (f"CANNOT TELL (observed with the {BROWSER_CLOCK_ONLY}, so the server-enforced outcome was not "
                            "tested: " + ", ".join(listing[:10]) + (" ..." if len(listing) > 10 else "") + ")")
+            elif visual_flagged:
+                listing = [f"{k} ({', '.join(v)})" for k, v in sorted(visual_flagged.items())]
+                verdict = ("CANNOT TELL (a visual comparison passed only with loosened settings or a supplied "
+                           "screenshot: " + ", ".join(listing[:10]) + (" ..." if len(listing) > 10 else "")
+                           + "; compare at the defaults on the run's own screenshot)")
             elif untested:
                 verdict = (f"CANNOT TELL (every P0 flow passed, but tested only "
                            f"{len(flows) - len(untested)} of {len(flows)} flows)")
@@ -1866,6 +1875,7 @@ def main():
             "evidence_targets": {t: [fid for fid, ran_on in targets.items() if ran_on == t] for t in sorted(set(targets.values()))},
             "deployed_revisions_stated_by_caller": stated_revisions,
             "browser_clock_only": clock_only,
+            "visual_flagged": visual_flagged,
             "probes_not_verified": unprobed,
             "trace_rules_not_verified": untraced,
             "agent_reported_over_executed_failure": overridden,

@@ -41,7 +41,7 @@ from pathlib import Path
 import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from ct_core import atomic_json, assertion_problem  # noqa: E402
+from ct_core import IMAGE_FLAG, LOOSENED_FLAG, atomic_json, assertion_problem  # noqa: E402
 
 BASELINES = Path('.clickthrough/baselines')
 RUNS = Path('.clickthrough/runs')
@@ -63,10 +63,9 @@ CELL = 16                    # changed pixels are clustered on a 16 px grid
 # were bit-identical, so this is only room for rounding; a difference a person could see is counted.
 DEFAULT_TOLERANCE = 2
 DEFAULT_MAX_IGNORED = 0.25
-# On a passing assertion reached only with loosened settings, as ct_quick.py flags "browser clock only".
-LOOSENED_FLAG = 'loosened settings'
-# On a passing assertion whose screenshot was given with --image instead of taken from the run folder.
-IMAGE_FLAG = 'screenshot supplied by --image'
+# LOOSENED_FLAG goes on a passing assertion reached only with loosened settings, as ct_quick.py flags
+# "browser clock only"; IMAGE_FLAG on one whose screenshot was given with --image instead of taken from the
+# run folder. Both are defined in ct_core.py, which the readiness gate reads them from.
 DIM = bytes(255 - (255 - v) // 4 for v in range(256))   # faded baseline under the diff marks
 BYTE = (255).__and__
 FLAT = re.compile(b'\\x00{16,}')
