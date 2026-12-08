@@ -71,8 +71,11 @@ def ledger_change(top, base):
         raise Unverified('cannot run git: %s' % exc)
     path = os.path.join(top, LEDGER)
     if old.returncode != 0:
-        if git(top, 'cat-file', '-e', '%s:%s' % (base, LEDGER), check=False).returncode == 0:
-            raise Unverified('cannot read %s at %s' % (LEDGER, base))
+        # Presence comes from the base tree. A blobless clone has the tree entry but may be
+        # unable to fetch the content: that is "cannot tell", never "not there".
+        if git(top, 'ls-tree', base, '--', LEDGER).stdout.strip():
+            raise Unverified('%s is in %s but its content cannot be read (a partial clone without access to '
+                             'the remote?), so the append-only rule cannot be checked' % (LEDGER, base))
         return None, '%s (not present at the base)' % LEDGER
     if not os.path.lexists(path):
         return 'D\t%s (the ledger was deleted)\n' % LEDGER, LEDGER + ' (append-only)'

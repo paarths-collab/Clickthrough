@@ -285,6 +285,25 @@ class LedgerTests(GuardTestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn(LEDGER + ' (not present at the base)', result.stdout)
 
+    def test_a_base_ledger_that_cannot_be_read_is_unverified_not_absent(self):
+        # A blobless clone whose remote is gone has the base tree but not the base ledger's
+        # content. The ledger was there, so the guard cannot say it only grew.
+        self.ledger_project()
+        write(self.root, LEDGER, LINES[1])                 # the failing line removed
+        self.commit()
+        git(self.root, 'config', 'uploadpack.allowFilter', 'true')
+        work = tempfile.TemporaryDirectory()
+        self.addCleanup(work.cleanup)
+        clone = Path(work.name).resolve() / 'clone'
+        git(work.name, 'clone', '-q', '--filter=blob:none', self.root.as_uri(), str(clone))
+        gone = Path(work.name).resolve() / 'origin-gone'
+        self.root.rename(gone)
+        self.addCleanup(gone.rename, self.root)            # put it back for the fixture's own cleanup
+        result = self.guard('--base', 'HEAD~1', cwd=clone)
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn(LEDGER, result.stderr)
+        self.assertNotIn('not present at the base', result.stdout)
+
     def test_only_skips_the_ledger_rule(self):
         self.ledger_project()
         (self.root / LEDGER).unlink()
