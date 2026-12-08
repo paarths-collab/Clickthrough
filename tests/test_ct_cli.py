@@ -68,5 +68,79 @@ class FlowIdTest(unittest.TestCase):
                 self.assertEqual(json.loads(receipt['assertions'][0]['observed']), {'CT_FLOW_ID': flow})
 
 
+class NextStepTest(unittest.TestCase):
+    """An error says what to do next, not just what went wrong."""
+
+    def test_no_registry_names_the_installer_and_project_flag(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for action in (['status'], ['resume'], ['recheck'],
+                           ['run', '--flow', 'F1', '--run-id', 'r', '--target', 'local', '--environment', 'e', '--', 'true'],
+                           ['record', '--flow', 'F1', '--run-id', 'r', '--target', 'local', '--environment', 'e',
+                            '--observations', 'o.json']):
+                with self.subTest(action=action[0]):
+                    out = call(tmp, *action)
+                    self.assertEqual(out.returncode, 2, out.stderr)
+                    self.assertIn('install.sh', out.stderr)
+                    self.assertIn('--project', out.stderr)
+                    self.assertNotIn('Errno', out.stderr)
+                    self.assertNotIn('Traceback', out.stderr)
+                    self.assertEqual(out.stdout, '')
+
+    def test_run_and_record_refusals_name_the_next_step(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run_id = make_project(tmp, [('F001', {}), ('F002', {})])
+            (Path(tmp) / 'o.json').write_text('{}')
+            base = ['--environment', 'fixture']
+            cases = [
+                (['--flow', 'F404', '--run-id', run_id, '--target', 'local'], ['F404', 'F001, F002', 'flows.yaml']),
+                (['--flow', 'F001', '--run-id', run_id, '--target', 'staging'], ['staging', 'targets:', 'confirmed_by']),
+                (['--flow', 'F001', '--run-id', 'no-such-run', '--target', 'local'], ['no-such-run', 'new-run.sh', '--run-id']),
+            ]
+            for options, words in cases:
+                for action, tail in (('run', ['--', sys.executable, 'clickthrough-tests/F.py']), ('record', ['--observations', 'o.json'])):
+                    with self.subTest(action=action, options=options):
+                        out = call(tmp, action, *options, *base, *tail)
+                        self.assertEqual(out.returncode, 1, out.stderr)
+                        for word in words:
+                            self.assertIn(word, out.stderr)
+                        self.assertNotIn('Errno', out.stderr)
+            out = call(tmp, 'run', '--flow', 'F001', '--run-id', run_id, '--target', 'local', *base)
+            self.assertEqual(out.returncode, 1)
+            self.assertIn('after --', out.stderr)
+            self.assertIn('clickthrough-tests/', out.stderr)
+            self.assertEqual(receipts(tmp), [])
+            self.assertEqual(registry(tmp)['flows'][0]['status'], 'untested')
+
+    def test_export_refusal_says_what_can_be_exported(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / 'x.html').write_text('<a href="F001/trace.zip">trace</a>')
+            (Path(tmp) / 'shot.png').write_bytes(b'\x89PNG')
+            for name in ('x.html', 'shot.png'):
+                out = call(tmp, 'export', name, '--out', 'y.md')
+                self.assertEqual(out.returncode, 1)
+                self.assertNotIn('binary', out.stderr.lower())
+                self.assertIn('.json', out.stderr)
+                self.assertIn('summary', out.stderr)
+                self.assertFalse((Path(tmp) / 'y.md').exists())
+
+    def test_project_flag_works_with_the_quick_check_commands(self):
+        with tempfile.TemporaryDirectory() as project, tempfile.TemporaryDirectory() as elsewhere:
+            for order, name in ((['--project', project, 'init'], 'clickthrough.json'),
+                                (['init', '--project', project, '--config', 'second.json'], 'second.json'),
+                                (['--project=' + project, 'init', '--config', 'third.json'], 'third.json')):
+                out = call(project, *order, cwd=elsewhere)
+                self.assertEqual(out.returncode, 0, out.stderr)
+                self.assertEqual(json.loads((Path(project) / name).read_text())['version'], 1)
+            self.assertEqual(os.listdir(elsewhere), [])
+            # check reads the config of the project it was pointed at (this one is invalid on purpose).
+            (Path(project) / 'clickthrough.json').write_text('{"version": 2}')
+            out = call(project, '--project', project, 'check', '--mode', 'local', cwd=elsewhere)
+            self.assertNotEqual(out.returncode, 0)
+            self.assertIn('version: 1', out.stderr)
+            self.assertNotIn('invalid choice', out.stderr)
+            out = call(project, '--help')
+            self.assertIn('--project', out.stdout)
+
+
 if __name__ == '__main__':
     unittest.main()

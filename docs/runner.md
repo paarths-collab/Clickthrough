@@ -57,6 +57,13 @@ next stage. Every other `ct.py` command exits 2 with the install command when
 PyYAML is missing. `ct.py --help` also lists the quick-check commands `init`,
 `check` and `verify`.
 
+Run from the product root, or pass `--project DIR` before or after the command;
+`init`, `check` and `verify` accept it too and then work in `DIR`. In a folder
+without `.clickthrough/flows.yaml`, `status`, `resume`, `recheck`, `run` and
+`record` exit 2 and name the installer and `--project`. `run` and `record`
+refuse, with exit 1 and the step to take, a flow that is not registered, a
+target that is not declared and a run ID that does not exist.
+
 Keep the printed run ID: `CURRENT` is only a convenience for interactive use.
 All seven modes are accepted: review, auto, discover, continue, update, fix,
 recheck. Starting a run never executes tests or changes the product.
@@ -230,8 +237,9 @@ python3 .clickthrough/bin/ct.py export .clickthrough/runs/RUN_ID/evidence/reques
 
 Comparisons include changed statuses, removed flows and the next action. Export
 redacts credential keys recursively and known credential patterns; add
-`--redact-key` or `--redact-pattern` for project-specific fields. It refuses binary
-exports and overwriting existing files. Review the derivative for personal data
+`--redact-key` or `--redact-pattern` for project-specific fields. It copies only
+`.json`, `.jsonl`, `.txt`, `.log` and `.md` files: screenshots, recordings, traces
+and report pages stay private. It never overwrites an existing file. Review the derivative for personal data
 and unknown secrets before sharing. No pattern-based scanner can guarantee all
 sensitive content is removed. Never commit raw traces or session logs.
 

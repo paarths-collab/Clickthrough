@@ -180,12 +180,54 @@ def doctor(root):
     return report, 1 if failing else 0
 
 
+def quick_call(argv):
+    """(project, arguments) when argv is a quick-check command, else None.
+
+    ct_quick works in the current folder, so `--project DIR` (before or after
+    init, check or verify) is taken out here and becomes that folder."""
+    project, rest, index = None, [], 0
+    while index < len(argv):
+        arg = argv[index]
+        if arg == '--project' and index + 1 < len(argv):
+            project, index = argv[index + 1], index + 2
+        elif arg.startswith('--project='):
+            project, index = arg.split('=', 1)[1], index + 1
+        else:
+            rest.append(arg)
+            index += 1
+    if not rest or rest[0] not in QUICK:
+        return None
+    return project, (rest if project is not None else argv)
+
+
+def preflight(root, registry, args):
+    """Refusals for run and record that can name the next step. Nothing has run yet."""
+    flows = [f for f in registry['flows'] if isinstance(f, dict)]
+    flow = next((f for f in flows if f.get('id') == args.flow), None)
+    if flow is None:
+        known = ', '.join(str(f.get('id')) for f in flows[:20]) or 'none yet'
+        raise ValueError(f'flow {args.flow} is not in .clickthrough/flows.yaml (registered: {known}); '
+                         'correct --flow or add the flow there first')
+    target = next((t for t in registry.get('targets') or [] if isinstance(t, dict) and t.get('name') == args.target), None)
+    if not target or not target.get('confirmed_by') or not target.get('data'):
+        raise ValueError(f'target {args.target} is not declared with data and confirmed_by under targets: in '
+                         '.clickthrough/flows.yaml; add it once someone has checked where its data lives '
+                         '(.clickthrough/templates/runner.md, "Execute one flow")')
+    if not (root / '.clickthrough/runs' / args.run_id / 'run.json').is_file():
+        raise ValueError(f'no run named {args.run_id} (.clickthrough/runs/{args.run_id}/run.json is missing): start one with '
+                         'bash .clickthrough/bin/new-run.sh --mode continue and pass the folder name it prints as --run-id')
+    return flow
+
+
 def main():
-    if len(sys.argv) > 1 and sys.argv[1] in QUICK:
+    quick = quick_call(sys.argv[1:])
+    if quick:
         from ct_quick import main as quick_main
-        return quick_main(sys.argv[1:])
+        if quick[0] is not None:
+            os.chdir(quick[0])
+        return quick_main(quick[1])
     parser = argparse.ArgumentParser(description=__doc__, epilog=EPILOG, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('--project', default='.')
+    parser.add_argument('--project', default='.', help='project root (default: the current folder); also accepted by init, check and verify')
     subs = parser.add_subparsers(dest='action', required=True)
     subs.add_parser('doctor', help='first-run check: Python, PyYAML, the install, .gitignore, the registry, browser prerequisites')
     for name in ('status', 'resume', 'recheck'):
@@ -212,7 +254,7 @@ def main():
     record.add_argument('--artifact', action='append', default=[], help='project-relative capture (screenshot, video, trace, HAR)')
     record.add_argument('--update', action='store_true', help='update the flow; failures still require triage and a bug')
     export = subs.add_parser('export')
-    export.add_argument('source', help='project-relative JSON/text artifact; binary exports are refused')
+    export.add_argument('source', help='project-relative .json, .jsonl, .txt, .log or .md file; captures and report pages are refused')
     export.add_argument('--out', required=True, help='project-relative destination; never overwrites input')
     export.add_argument('--redact-key', action='append', default=[])
     export.add_argument('--redact-pattern', action='append', default=[])
@@ -227,6 +269,11 @@ def main():
         return 2
     if CORE_ERROR:
         print(f'Clickthrough: ct_core.py could not be loaded ({CORE_ERROR}); run ct.py doctor', file=sys.stderr)
+        return 2
+    if args.action != 'export' and not (root / '.clickthrough/flows.yaml').is_file():
+        print(f'Clickthrough: no .clickthrough/flows.yaml in {root}: install Clickthrough there (bash install.sh both {root}, '
+              'from a Clickthrough clone) or pass --project with the folder that has it. ct.py doctor checks the setup.',
+              file=sys.stderr)
         return 2
     if args.action in ('status', 'resume', 'recheck'):
         summary = check(root)
@@ -273,11 +320,15 @@ def main():
         return 0
     if args.action == 'record':
         from ct_record import record
+        preflight(root, read_registry(root), args)
         return record(root, args)
     if args.action == 'export':
         source = local_file(root, args.source)
         if source.suffix.lower() not in ('.json', '.jsonl', '.txt', '.log', '.md'):
-            raise ValueError('binary evidence stays private; manually review a sanitized derivative')
+            kind = source.suffix.lower() or 'a file without an extension'
+            raise ValueError(f'export copies only .json, .jsonl, .txt, .log and .md files; {kind} stays private because '
+                             'screenshots, recordings, traces and report pages show or link to private captures. To share a '
+                             'result, export its summary.json, or use ct-summary.py for the audit summary')
         destination = safe_output(root, args.out)
         if source == destination or destination.exists():
             raise ValueError('export destination must be a new file')
@@ -298,11 +349,13 @@ def main():
                           'review_required': 'Inspect for personal data and unrecognized secrets before sharing. Binary originals remain private.'}))
         return 0
     registry = read_registry(root)
-    if not args.command:
-        raise ValueError('supply a registered flow and command after --')
-    command = args.command[1:] if args.command[0] == '--' else args.command
-    if not command or args.timeout <= 0:
-        raise ValueError('command and positive timeout required')
+    command = args.command[1:] if args.command[:1] == ['--'] else args.command
+    if not command:
+        raise ValueError('no test command: give it after --, for example '
+                         f'ct.py run --flow {args.flow} ... -- python3 clickthrough-tests/{args.flow}.py')
+    if args.timeout <= 0:
+        raise ValueError('--timeout must be a positive number of seconds')
+    preflight(root, registry, args)
     flow, source = run_guard(root, registry, args.flow, args.target, args.run_id)
     if args.expect_flow_sha256 and flow_digest(flow) != args.expect_flow_sha256:
         raise ValueError(f'flow {args.flow} changed after the command was built (test_file or another field); '
