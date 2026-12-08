@@ -139,10 +139,13 @@ Each is a separate script installed into `.clickthrough/bin/`.
 | Static HTML view of the audit | `ct-dashboard.py` | [dashboard](docs/dashboard.md) |
 | Read-only audit state for MCP clients | `ct-mcp.py` | [MCP server](docs/mcp.md) |
 | Optional Claude Code stop hook | `ct-hook.py` | [hooks](docs/hooks.md) |
+| Gaps and mechanical conflicts between requirements and flows | `ct-intent.py` | [requirements check](docs/requirements-check.md) |
+| Per-flow pass and fail history; whether a fix is on record | `ct-history.py` | [history](docs/history.md) |
 | Remove old run folders that nothing references | `ct-prune.py` | [retention](docs/retention.md) |
 
 The `ct-repro` skill turns a user complaint into a reproduction, and `ct-env` and
-`ct-review` skills drive the matching tools.
+`ct-review` skills drive the matching tools. Contributors: see the
+[architecture note](docs/architecture.md).
 Raw recordings stay private and Git-ignored. Share reviewed sanitized exports.
 
 The recorded hard-demo baseline and treatment both found 25/25 planted issues;

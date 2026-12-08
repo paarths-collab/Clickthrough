@@ -38,7 +38,7 @@ updated registry. Read `.clickthrough/guide.md` first.
    cannot come back silently. Add a unit test too if the project has the
    pattern.
 6. **Record it.** In the registry: `status: pass`, new `last_run` evidence,
-   and `fixed_in: <commit>`. In `decisions.md`: what was wrong, what you
+   and `fixed_in: {commit: "<sha>", run: "<run-id>"}`. In `decisions.md`: what was wrong, what you
    changed, how you proved it.
 7. **Commit one fix per finding**, with the flow id in the message.
 

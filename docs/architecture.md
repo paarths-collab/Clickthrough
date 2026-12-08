@@ -111,7 +111,7 @@ Protect keeps approved expectations, reviewed tests and secrets from silent chan
 
 Agent-reported evidence replaces step 2: `ct.py record` writes a receipt with
 `evidence_source: agent_reported` and runs nothing. Steps 3 to 5 still apply,
-and a pass needs a captured image, video, trace or HAR file.
+and a pass needs a captured image or video inside the run folder.
 
 `ct-check.py` exits 1 for invalid data, and 2 under `--require-ready` when the
 data is valid but the verdict is not READY. Exit 0 without the flag means the
