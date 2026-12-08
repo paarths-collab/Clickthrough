@@ -148,7 +148,15 @@ at the viewport, one verdict:
 | `no baseline` | Nobody has approved what this step should look like. | no |
 
 `--step N` (repeatable) limits the comparison to chosen steps.
-`--image N=PATH` (repeatable) uses a screenshot from elsewhere for step N.
+`--image N=PATH` (repeatable) uses a screenshot from elsewhere for step N
+instead of the run's own. That is never silent either: the step carries
+`"image_supplied": true`, the report lists passing ones in
+`supplied_image_steps` with an `image_notice` (also on stderr), and the
+recorded assertion carries `image_supplied` (the path compared), says in its
+observed text that the image replaced the run's own screenshot and, when it
+passes, has `"flag": "screenshot supplied by --image"` (`loosened settings`
+when it is also loosened). A path inside `.clickthrough/baselines/` is refused
+as invalid input: comparing a baseline with itself proves nothing.
 Only `same` passes: a step with no baseline is never reported as a pass.
 
 Options and defaults:
@@ -177,7 +185,9 @@ make baselines portable; take them in the same environment instead.
 
 Loosening is allowed but never silent. A step is loosened when it is `same`
 only because of a `--tolerance` above 2 or a nonzero `--max-changed` (it would
-be `changed` with the defaults), or because a `--max-ignored` above 0.25 let
+be `changed` with the defaults; the check always recounts at tolerance 2, so a
+stricter `--tolerance` with `--max-changed` is not loosened when the defaults
+would also say `same`), or because a `--max-ignored` above 0.25 let
 ignore regions cover more than a quarter of the image (with the defaults it
 cannot be compared; with everything ignored, nothing was compared at all). The
 step then carries `"loosened": true`, `loosened_by` (the options responsible)
@@ -217,10 +227,15 @@ The output includes runner assertions:
 When `CT_ASSERTIONS_FILE` is set, they are appended to it under a lock with an
 atomic write, as `ct-trace.py` does. A file that is not a valid list of
 assertions is never overwritten (exit 1). Invalid input is also appended as a
-failing assertion, so a test that ignores the exit code cannot pass.
+failing assertion, so a test that ignores the exit code cannot pass. When the
+file cannot be written at all (its folder is missing or read-only), the report
+with every verdict is still printed, stderr says
+`cannot write CT_ASSERTIONS_FILE ...; the verdicts above were not recorded`,
+and the exit code is 1, never 0.
 
 Exit codes: `0` every step is `same`; `4` any step is `changed`, `cannot
-compare` or `no baseline`; `1` invalid input.
+compare` or `no baseline`; `1` invalid input, or `CT_ASSERTIONS_FILE` cannot
+be written.
 
 ## PNG support and limits
 

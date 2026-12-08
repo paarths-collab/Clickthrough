@@ -15,9 +15,12 @@ set they are appended to it.
 Verdicts: same, changed, cannot compare, no baseline. Only "same" passes. A step that is
 "same" only because --tolerance, --max-changed or --max-ignored was loosened beyond the defaults
 is labelled loosened (verdict "same", "loosened": true), and its recorded assertion carries
-"flag": "loosened settings" for the readiness gate: never a plain "same".
+"flag": "loosened settings" for the readiness gate: never a plain "same". A passing step
+compared on a screenshot given with --image is flagged "screenshot supplied by --image";
+an approved baseline is refused as --image.
 Exit 0: every step is the same. 4: a change, a step that cannot be compared or
-has no baseline. 1: invalid input. Standard library and PyYAML only; PNG is
+has no baseline. 1: invalid input, or CT_ASSERTIONS_FILE cannot be written (the
+report is still printed). Standard library and PyYAML only; PNG is
 decoded here (8-bit greyscale, grey+alpha, RGB, RGBA, palette; not interlaced).
 See docs/visual-checks.md.
 """
@@ -62,6 +65,8 @@ DEFAULT_TOLERANCE = 2
 DEFAULT_MAX_IGNORED = 0.25
 # On a passing assertion reached only with loosened settings, as ct_quick.py flags "browser clock only".
 LOOSENED_FLAG = 'loosened settings'
+# On a passing assertion whose screenshot was given with --image instead of taken from the run folder.
+IMAGE_FLAG = 'screenshot supplied by --image'
 DIM = bytes(255 - (255 - v) // 4 for v in range(256))   # faded baseline under the diff marks
 BYTE = (255).__and__
 FLAT = re.compile(b'\\x00{16,}')
@@ -607,7 +612,7 @@ def compare(root, args):
         if not STEP.match(step):
             raise InputError(f'--step {step}: must be a step number, optionally with an actor')
     entries = {e['step']: e for e in load_index(root) if e['flow'] == args.flow and e['viewport'] == viewport}
-    shots = {}
+    shots, supplied = {}, set()
     flow_dir = run / args.flow
     if flow_dir.is_dir():
         for p in flow_dir.iterdir():
@@ -618,7 +623,13 @@ def compare(root, args):
         step, sep, path = pair.partition('=')
         if not sep or not STEP.match(step) or not path:
             raise InputError('--image must look like STEP=PATH, e.g. 3=shots/step-3.png')
-        shots[step] = Path(path)
+        shot = Path(path)
+        if shot.resolve().is_relative_to((root / BASELINES).resolve()):
+            # Comparing a baseline with itself proves nothing about the run.
+            raise InputError(f'--image {step}={path}: that is an approved baseline under {BASELINES}, not a '
+                             'screenshot of this run')
+        shots[step] = shot
+        supplied.add(step)
     steps = sorted(set(shots) | set(entries), key=step_key)
     if args.step:
         steps = list(dict.fromkeys(args.step))
@@ -632,6 +643,8 @@ def compare(root, args):
         shot = shots.get(step)
         if shot is not None:
             item['image'] = str(shot.resolve().relative_to(root)) if shot.resolve().is_relative_to(root) else shot.name
+            if step in supplied:
+                item['image_supplied'] = True
         if entry is None:
             item.update(verdict='no baseline',
                         reason=f'no approved baseline for this step at {viewport}; a person approves one with '
@@ -696,7 +709,7 @@ def compare(root, args):
                 loosened_by.append('--max-ignored')   # at the defaults: cannot compare
             if args.tolerance > DEFAULT_TOLERANCE or args.max_changed > 0:
                 strict = found['changed_pixels']
-                if args.tolerance > DEFAULT_TOLERANCE:
+                if args.tolerance != DEFAULT_TOLERANCE:   # a stricter one counts what the defaults do not
                     strict = compare_images(base, cur, DEFAULT_TOLERANCE, entry['ignore'], 0)[0]['changed_pixels']
                 if strict:
                     item['changed_pixels_at_defaults'] = strict
@@ -717,6 +730,11 @@ def compare(root, args):
                             f'{args.tolerance}, --max-changed {args.max_changed}, --max-ignored {args.max_ignored}); '
                             f'with the defaults (tolerance {DEFAULT_TOLERANCE}, no changed pixel, at most '
                             f'{DEFAULT_MAX_IGNORED:.0%} ignored) they are not "same"')
+    given = [r['step'] for r in results if r.get('image_supplied') and r['verdict'] == 'same']
+    if given:
+        report['supplied_image_steps'] = given
+        report['image_notice'] = (f'step(s) {", ".join(given)} are "same" on a screenshot supplied by --image, '
+                                  "not the run's own; the recorded assertions say so")
     return {**report,
             'steps': results, 'assertions': [assertion(args.flow, r, args) for r in results]}
 
@@ -764,11 +782,17 @@ def assertion(flow, r, args):
                 observed += f'; diff {r["diff"]}'
             if r.get('diff_error'):
                 observed += f'; {r["diff_error"]}'
+        if r.get('image_supplied'):
+            observed += f"; compared {r['image']}, supplied by --image instead of the run's own screenshot"
     outcome = 'same_loosened' if r.get('loosened') else r['verdict'].replace(' ', '_')
     record = {'expected': expected, 'observed': observed, 'passed': r['verdict'] == 'same',
               'outcome': outcome, 'flow': flow, 'step': r['step']}
+    if r.get('image_supplied'):
+        record['image_supplied'] = r['image']
+        if record['passed']:
+            record['flag'] = IMAGE_FLAG
     if r.get('loosened'):
-        record.update(flag=LOOSENED_FLAG, loosened_by=r['loosened_by'])
+        record.update(flag=LOOSENED_FLAG, loosened_by=r['loosened_by'])   # wins: both mean "not a plain pass"
     return record
 
 
@@ -786,6 +810,10 @@ def append_assertions(path, items):
             if not isinstance(existing, list) or (existing and assertion_problem(existing)):
                 raise AssertionsFileError('CT_ASSERTIONS_FILE is not a list of assertions; refusing to overwrite it')
         atomic_json(path, existing + items)
+
+
+def unwritable(target, exc):
+    return f'cannot write CT_ASSERTIONS_FILE {target}: {exc.strerror or exc}'
 
 
 def main(argv=None):
@@ -840,15 +868,24 @@ def main(argv=None):
                         'passed': False, 'outcome': 'invalid_input'}])
                 except InputError as also:
                     raise InputError(f'{exc}; and {also}')
+                except OSError as also:
+                    raise InputError(f'{exc}; and {unwritable(target, also)}')
             raise
-        if target:
-            append_assertions(target, report['assertions'])
     except InputError as exc:
         print(json.dumps({'error': str(exc)}), file=sys.stderr)
         return 1
     print(json.dumps(report, indent=2))
-    if report.get('notice'):
-        print('Clickthrough: ' + report['notice'], file=sys.stderr)
+    for notice in ('notice', 'image_notice'):
+        if report.get(notice):
+            print('Clickthrough: ' + report[notice], file=sys.stderr)
+    if target:
+        try:
+            append_assertions(target, report['assertions'])
+        except (InputError, OSError) as exc:
+            # The verdicts are printed above; never exit 0 when they were not recorded.
+            problem = str(exc) if isinstance(exc, InputError) else unwritable(target, exc)
+            print(json.dumps({'error': f'{problem}; the verdicts above were not recorded'}), file=sys.stderr)
+            return 1
     return 0 if all(r['verdict'] == 'same' for r in report['steps']) else 4
 
 
