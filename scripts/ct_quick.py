@@ -1070,7 +1070,7 @@ def save_report(out, report):
         cards.append(f'<article><h2>{esc(flow["id"])} · {esc(flow["title"])} — {esc(status_label(flow["status"]))}</h2><p>{esc(flow.get("error", "All configured assertions passed."))}</p>{warnings}{actors}{notes}{clock}<ol>{steps}</ol>{together}{faults}{axe}<p>{evidence}</p>{visual}</article>')
     changes = ''.join(f'<li>{esc(c["id"])}: {esc(c["before"])} → {esc(c["after"])}</li>' for c in report.get('changes', []))
     (out / 'report.html').write_text('''<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Clickthrough evidence</title><style>body{font:16px system-ui;max-width:960px;margin:40px auto;padding:0 20px;color:#172535;background:#f4f6fa}article{background:white;border:1px solid #ccd5e0;border-radius:12px;padding:20px;margin:20px 0}h1{font-size:36px}a{color:#145cc2}li{margin:8px 0}code{overflow-wrap:anywhere}</style>'''
-        + f'<h1>Clickthrough · {esc(status_label(report["status"]))}</h1><p>Configured browser checks only. This is not a whole-product readiness verdict.</p><p>Mode: {esc(report["mode"])}</p>' + (f'<p>App isolation: {esc(report["isolation"])}. {esc(ISOLATION_NOTE.get(report["isolation"], ""))}</p>' if report.get('isolation') else '') + f'<p>{esc(report.get("error", ""))}</p><p>Private evidence: traces and recordings may contain sensitive data. Review before sharing.</p><p>{len(report["flows"])} journeys checked · {sum(f["status"] == "pass" for f in report["flows"])} passed</p><h2>Changes since previous run</h2><ul>{changes or "<li>No previous run supplied.</li>"}</ul>' + ''.join(cards) + '</html>')
+        + f'<h1>Clickthrough · {esc(status_label(report["status"]))}</h1><p>Configured browser checks only. This is not a whole-product readiness verdict.</p><p>Mode: {esc(report["mode"])}</p>' + (f'<p>Runner {esc(report["runner_sha256"][:12])}' + (f', image {esc(report.get("image"))} ({esc(str(report["image_id"])[:19])})' if report.get('image_id') else '') + '</p>' if report.get('runner_sha256') else '') + (f'<p>App isolation: {esc(report["isolation"])}. {esc(ISOLATION_NOTE.get(report["isolation"], ""))}</p>' if report.get('isolation') else '') + f'<p>{esc(report.get("error", ""))}</p><p>Private evidence: traces and recordings may contain sensitive data. Review before sharing.</p><p>{len(report["flows"])} journeys checked · {sum(f["status"] == "pass" for f in report["flows"])} passed</p><h2>Changes since previous run</h2><ul>{changes or "<li>No previous run supplied.</li>"}</ul>' + ''.join(cards) + '</html>')
 
 
 def open_actor(browser, flow, folder, name, faults, clocks, origin, state=None):
@@ -1472,12 +1472,48 @@ def run_browser(config, root, out, report):
             log.close()
 
 
+RUNNER_DIR = '.clickthrough-runner'
+BUILD_HINT = ('build it once with: docker build -f .clickthrough/sandbox/Dockerfile -t clickthrough-browser:1.58.0 '
+              '.clickthrough/sandbox (from the Clickthrough repository: docker build -f sandbox/Dockerfile '
+              '-t clickthrough-browser:1.58.0 .)')
+
+
+def runner_sha256():
+    return hashlib.sha256(Path(__file__).resolve().read_bytes()).hexdigest()
+
+
+def stage_runner(stage):
+    """Copy this runner and its vendored files into the project snapshot, so the container runs exactly the code
+    that started it and never a copy baked into an older image. Returns the staged runner's SHA-256."""
+    here = Path(__file__).resolve().parent
+    target = Path(stage) / RUNNER_DIR
+    if target.exists():
+        raise ValueError(f'sandbox_files must not use the folder {RUNNER_DIR}: it is reserved for the runner')
+    target.mkdir(parents=True)
+    shutil.copyfile(here / 'ct_quick.py', target / 'ct_quick.py')
+    if (here / 'vendor').is_dir():
+        shutil.copytree(here / 'vendor', target / 'vendor')
+    return hashlib.sha256((target / 'ct_quick.py').read_bytes()).hexdigest()
+
+
+def image_id(image):
+    """The local image's content ID, so a report says which image ran. Raises ValueError with the next step."""
+    try:
+        result = subprocess.run(['docker', 'image', 'inspect', '--format', '{{.Id}}', image],
+                                capture_output=True, text=True, timeout=30)
+    except subprocess.TimeoutExpired:
+        raise ValueError('Docker did not answer within 30 seconds: start Docker, or run with --mode local (trusted code only)')
+    if result.returncode or not result.stdout.strip():
+        raise ValueError(f'browser image {image} is not available: start Docker if it is not running, then {BUILD_HINT}')
+    return result.stdout.strip()
+
+
 def docker_command(root, config, out, image):
     return ['docker', 'run', '--rm', '--init', '--network=none', '--read-only', '--cap-drop=ALL',
             '--security-opt=no-new-privileges', '--pids-limit=256', '--memory=2g', '--cpus=2',
             '--shm-size=256m', '--tmpfs=/tmp:rw,nosuid,size=512m', f'--user={os.getuid()}:{os.getgid()}', '-e', 'HOME=/tmp',
             '-v', f'{root}:/project:ro', '-v', f'{out}:/evidence:rw', '-w', '/project', image,
-            'python', '/opt/clickthrough/ct_quick.py', 'check', '--config', '/project/' + str(config.relative_to(root)),
+            'python', f'/project/{RUNNER_DIR}/ct_quick.py', 'check', '--config', '/project/' + str(config.relative_to(root)),
             '--mode', 'local', '--output', '/evidence']
 
 
@@ -1682,7 +1718,7 @@ def run(argv=None):
     if list(out.iterdir()):
         raise ValueError('output directory must be empty; prior evidence is never overwritten')
     started = time.monotonic()
-    report = {'run_id': uuid.uuid4().hex, 'recorded_at': datetime.now(timezone.utc).isoformat(), 'source_files': source_files, 'version': 1, 'status': 'running', 'mode': args.mode, 'config_sha256': hashlib.sha256(path.read_bytes()).hexdigest(), 'flows': [], 'configured_flows': total_flows, 'selected_flows': len(config['flows']), 'config_file': str(path.relative_to(root))}
+    report = {'run_id': uuid.uuid4().hex, 'recorded_at': datetime.now(timezone.utc).isoformat(), 'source_files': source_files, 'version': 1, 'status': 'running', 'mode': args.mode, 'config_sha256': hashlib.sha256(path.read_bytes()).hexdigest(), 'flows': [], 'configured_flows': total_flows, 'selected_flows': len(config['flows']), 'config_file': str(path.relative_to(root)), 'runner_sha256': runner_sha256()}
     if args.mode == 'docker':
         # Explicitly prebuilt image: no installs or credential forwarding during execution.
         snapshot = tempfile.TemporaryDirectory(prefix='ct-project-')
@@ -1694,18 +1730,24 @@ def run(argv=None):
             dest = stage / source.relative_to(root)
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(source, dest)
+        staged = stage_runner(stage)
         command = docker_command(stage, stage / path.relative_to(root), out, args.image)
         if args.flow:
             command += ['--flow', args.flow]
         name = 'ct-' + uuid.uuid4().hex
         command[2:2] = ['--name', name]
         try:
+            image = image_id(args.image)
             result = subprocess.run(command, timeout=600)
             if not (out / 'summary.json').exists():
-                raise ValueError('sandbox did not produce results; start Docker and build sandbox/Dockerfile first')
+                raise ValueError(f'the sandbox produced no results; check that Docker is running and the image is current: {BUILD_HINT}')
             report = json.loads((out / 'summary.json').read_text())
-            report['mode'] = 'docker'
-            if result.returncode and report['status'] == 'pass':
+            report.update(mode='docker', image=args.image, image_id=image)
+            if report.get('runner_sha256') != staged:
+                # Results from any other runner, such as a copy baked into the image, are not this pack's results.
+                report.update(status='error', error='the sandbox did not run the runner that started it '
+                              f'(expected runner_sha256 {staged}, the results say {report.get("runner_sha256")})')
+            elif result.returncode and report['status'] == 'pass':
                 report.update(status='error', error='sandbox exited unsuccessfully')
         except (OSError, subprocess.TimeoutExpired, ValueError) as exc:
             report.update(status='error', error=str(exc))

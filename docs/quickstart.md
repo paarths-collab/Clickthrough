@@ -373,8 +373,7 @@ CT_DEMO_MODE=docker CT_DEMO_IMAGE=clickthrough-browser:1.58.0 .venv/bin/python e
 
 Expected result: the four seeded defects fail, the three control flows pass (one
 of them operates the settings dialog from the keyboard alone), then all seven
-pass in the corrected variant. Rebuild the browser image after updating the
-pack: it now contains the vendored axe-core.
+pass in the corrected variant.
 
 ## Multi-user, permission, concurrency and time checks
 
@@ -401,6 +400,16 @@ Build the browser image once from the Clickthrough repo:
 docker build -f sandbox/Dockerfile -t clickthrough-browser:1.58.0 .
 CT_DEMO_MODE=docker python examples/quickstart/verify_demo.py
 ```
+
+The image provides Python, Playwright and the browsers. The runner itself is not
+taken from the image: on every run `check` copies the `ct_quick.py` that you
+started, and its vendored axe-core, into the read-only project snapshot (as
+`.clickthrough-runner/`) and the container runs that copy. Updating the pack
+therefore needs no image rebuild; rebuild only to change the Playwright or
+browser version. `summary.json` records `runner_sha256`, the image name and its
+`image_id`, and the report shows them. If the results do not come from the
+staged runner, for example because an old image ran a copy baked into it, the
+run ends as an error instead of reporting that copy's results.
 
 `check` defaults to Docker. Add `sandbox_files` to your config: an explicit list
 of project-relative files needed to run the app. Only those files and the config

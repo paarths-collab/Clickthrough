@@ -69,6 +69,83 @@ class QuickTests(unittest.TestCase):
         self.assertNotIn('--privileged', cmd)
         self.assertNotIn('/var/run/docker.sock', ' '.join(cmd))
 
+    def test_sandbox_runs_the_staged_copy_of_this_runner(self):
+        cmd = quick.docker_command(Path('/project'), Path('/project/config.json'), Path('/out'), 'image')
+        self.assertIn('/project/.clickthrough-runner/ct_quick.py', cmd)
+        self.assertNotIn('/opt/clickthrough/ct_quick.py', cmd)       # never the copy baked into an image
+        host = hashlib.sha256((ROOT / 'scripts/ct_quick.py').read_bytes()).hexdigest()
+        with tempfile.TemporaryDirectory() as tmp:
+            staged = quick.stage_runner(Path(tmp))
+            runner = Path(tmp) / '.clickthrough-runner'
+            self.assertEqual(staged, host)
+            self.assertEqual(hashlib.sha256((runner / 'ct_quick.py').read_bytes()).hexdigest(), host)
+            self.assertEqual((runner / 'vendor/axe.min.js').read_bytes(), (ROOT / 'scripts/vendor/axe.min.js').read_bytes())
+            with self.assertRaises(ValueError):       # a project file cannot take the runner's place
+                quick.stage_runner(Path(tmp))
+
+    def docker_main(self, inner_summary, inspect_code=0, docker_missing=False):
+        """main in Docker mode with the docker binary replaced. inner_summary(staged runner path) -> dict or None."""
+        import os
+        calls = []
+
+        def fake_run(command, **kw):
+            calls.append(command)
+            if docker_missing:
+                raise FileNotFoundError(2, 'No such file or directory', 'docker')
+            if command[:3] == ['docker', 'image', 'inspect']:
+                return subprocess.CompletedProcess(command, inspect_code, 'sha256:abc123\n' if not inspect_code else '', '')
+            if command[:2] == ['docker', 'run']:
+                project = next(v.split(':')[0] for v in command if v.endswith(':/project:ro'))
+                evidence = next(v.split(':')[0] for v in command if v.endswith(':/evidence:rw'))
+                summary = inner_summary(Path(project) / '.clickthrough-runner/ct_quick.py')
+                if summary is not None:
+                    (Path(evidence) / 'summary.json').write_text(json.dumps(summary))
+                return subprocess.CompletedProcess(command, 1, '', '')
+            return subprocess.CompletedProcess(command, 0, '', '')
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name).resolve()
+        (root / 'clickthrough.json').write_text(json.dumps(config_with(
+            [{'action': 'goto', 'path': '/'}, {'action': 'text', 'selector': 'h1', 'value': 'x'}])))
+        original, cwd = quick.subprocess.run, Path.cwd()
+        quick.subprocess.run = fake_run
+        stderr = io.StringIO()
+        try:
+            os.chdir(root)
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(stderr):
+                code = quick.main(['check', '--mode', 'docker', '--output', str(root / 'out')])
+        finally:
+            os.chdir(cwd)
+            quick.subprocess.run = original
+        return code, json.loads((root / 'out/summary.json').read_text()), calls
+
+    def test_docker_summary_records_the_runner_and_image_that_ran(self):
+        flow = {'id': 'F001', 'title': 'x', 'status': 'fail', 'error': 'Step 2: nope', 'steps': []}
+        current = lambda runner: {'status': 'fail', 'mode': 'local', 'flows': [flow],
+                                  'runner_sha256': hashlib.sha256(runner.read_bytes()).hexdigest()}
+        code, report, calls = self.docker_main(current)
+        self.assertEqual((code, report['status'], report['mode']), (1, 'fail', 'docker'))
+        self.assertEqual(report['runner_sha256'], hashlib.sha256((ROOT / 'scripts/ct_quick.py').read_bytes()).hexdigest())
+        self.assertEqual((report['image'], report['image_id']), ('clickthrough-browser:1.58.0', 'sha256:abc123'))
+        run = next(c for c in calls if c[:2] == ['docker', 'run'])
+        self.assertIn('/project/.clickthrough-runner/ct_quick.py', run)
+        self.assertIn('--network=none', run)
+
+    def test_results_from_a_stale_runner_in_the_image_are_refused(self):
+        # An image built before a pack update answers with its own older runner: no hash, or another one.
+        for stale in ({}, {'runner_sha256': 'f' * 64}):
+            with self.subTest(stale=stale):
+                code, report, _ = self.docker_main(lambda runner: {'status': 'pass', 'mode': 'local', 'flows': [], **stale})
+                self.assertEqual((code, report['status']), (2, 'error'))
+                self.assertIn('did not run the runner that started it', report['error'])
+
+    def test_a_missing_image_says_how_to_build_it_from_an_installed_project(self):
+        code, report, calls = self.docker_main(lambda runner: None, inspect_code=1)
+        self.assertEqual((code, report['status']), (2, 'error'))
+        self.assertIn('docker build -f .clickthrough/sandbox/Dockerfile -t clickthrough-browser:1.58.0 .clickthrough/sandbox',
+                      report['error'])
+        self.assertFalse(any(c[:2] == ['docker', 'run'] for c in calls))     # nothing ran without the image
+
 def config_with(steps):
     return {'version': 1, 'base_url': 'http://127.0.0.1:4319', 'start': ['python3', 'app.py'],
             'flows': [{'id': 'F001', 'title': 'x', 'steps': steps}]}
