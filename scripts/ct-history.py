@@ -768,14 +768,14 @@ def test_pin_problem(pin, test_file, currents, supports, helpers_checked):
     None when it does: 'no_approver', 'test_file_changed', 'test_changed' or 'helpers_changed'. currents is
     content_digests() of the test file, supports is the set of support_digests(); the pinned helper hash is
     compared only when helpers_checked (the helpers differ from what ran), so an older pin without one counts
-    until they do."""
+    until they do. A hash that is not a string (a hand-edited file) counts as changed."""
     if not isinstance(pin, dict) or not isinstance(pin.get('approved_by'), str) or not pin['approved_by'].strip():
         return 'no_approver'
     if pin.get('test_file') != test_file:
         return 'test_file_changed'
-    if pin.get('test_sha256') not in currents:
+    if not isinstance(pin.get('test_sha256'), str) or pin['test_sha256'] not in currents:
         return 'test_changed'
-    if helpers_checked and pin.get(SUPPORT_FIELD) not in supports:
+    if helpers_checked and (not isinstance(pin.get(SUPPORT_FIELD), str) or pin[SUPPORT_FIELD] not in supports):
         return 'helpers_changed'
     return None
 
