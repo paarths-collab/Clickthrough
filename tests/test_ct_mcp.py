@@ -394,11 +394,15 @@ class McpServerTest(unittest.TestCase):
         s = self.session()
         s.handshake()
         names = {t['name'] for t in s.request('tools/list')['result']['tools']}
+        # Exactly the documented read-only tools: a new tool has to be added here on purpose.
+        self.assertEqual(sorted(names), TOOL_NAMES)
         self.assertFalse({'ct_run', 'ct_export', 'ct_recheck'} & names)
-        before = (self.root / '.clickthrough/flows.yaml').read_bytes()
+        before = tree(self.root)
         for name in sorted(names):
-            s.call(name, {'flow_id': 'F1'} if name == 'ct_flow' else {})
-        self.assertEqual((self.root / '.clickthrough/flows.yaml').read_bytes(), before)
+            reply = s.call(name, {'flow_id': 'F1'} if name == 'ct_flow' else {})
+            self.assertIn('result', reply, name)
+        # Every file in the project, not only flows.yaml: no tool may write anywhere.
+        self.assertEqual(tree(self.root), before)
         s.close()
 
 

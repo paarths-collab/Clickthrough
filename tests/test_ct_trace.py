@@ -70,7 +70,9 @@ class TraceTest(unittest.TestCase):
         rules = os.path.join(EXAMPLE, "rules.yaml")
         good = self.run_cli("check", "--trace", os.path.join(EXAMPLE, "pass.jsonl"), "--rules", rules)
         self.assertEqual(good.returncode, 0, good.stdout + good.stderr)
-        self.assertTrue(all(a["passed"] for a in json.loads(good.stdout)))
+        passed = json.loads(good.stdout)
+        self.assertEqual(len(passed), 9)   # one result per rule; all() over none would pass
+        self.assertTrue(all(a["passed"] for a in passed))
         bad = self.run_cli("check", "--trace", os.path.join(EXAMPLE, "fail.jsonl"), "--rules", rules)
         self.assertEqual(bad.returncode, 4)
         failed = {a["rule"] for a in json.loads(bad.stdout) if not a["passed"]}

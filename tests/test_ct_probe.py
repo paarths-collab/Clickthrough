@@ -205,6 +205,7 @@ class ProbeRunTest(unittest.TestCase):
         self.assertEqual(self.flow()['status'], 'fail')
         self.assertEqual(self.verdicts(), {'item-api': 'fail', 'db-row': 'fail', 'mail': 'fail'})
         test_says = [a for a in self.receipt()['assertions'] if 'source' not in a]
+        self.assertEqual(len(test_says), 1)   # all() over no assertions would pass
         self.assertTrue(all(a['passed'] for a in test_says))   # the test still claims success
         self.assert_valid_receipt()
 
