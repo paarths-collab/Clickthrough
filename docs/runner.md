@@ -96,8 +96,33 @@ automatically proven claim of completeness. Catch-all coverage globs are refused
 Declare a reviewed target in flows.yaml, including `name`, `data` and
 `confirmed_by`. Target checks are procedural guards, not network isolation:
 verify the product's database, email and storage settings before running it.
-Production additionally requires `data: read-only` and `read_only: true` on the
-flow. Security/attack variants are local-only.
+`data` must be `writable-test` (the test may write test data there) or
+`read-only`. The rules follow the data, not the name: on any target with
+`data: read-only` only a flow that declares `read_only: true` runs, and
+production must be `data: read-only`. The target named `local` means this
+machine: when its `url` (else `run.base_url`) is an http(s) URL, its host
+must be `localhost`, `127.0.0.1` or `::1`. Security/attack variants are
+local-only. `run` and `record` refuse all of these before anything runs, and
+so does a direct caller of `ct_record.record`.
+
+The test is told where it runs: `ct.py run` sets `CT_TARGET` to `--target`
+and `CT_BASE_URL` to the target's `url` (else `run.base_url` for `local`),
+with `$NAME` expanded from the environment, replacing any inherited values;
+with no URL declared, an inherited `CT_BASE_URL` is removed. A URL that names
+an unset or empty variable (also inside a longer URL, such as
+`https://$HOST/app`), or expands to nothing, is refused. Outcome probes read
+the same expanded URL, by the same rule (no `run.base_url` for a target other
+than `local`). A `local` URL must be on this machine however it is written
+(`HTTPS://`, leading space, `//host`); one with a backslash or a control
+character anywhere, the scheme included, is refused, since a browser would read
+another host there (`https://a.example\@127.0.0.1/` goes to a.example, and a
+browser drops the tab in `ht<TAB>tps://a.example`). The receipt records the URL as declared
+(unexpanded) in `environment.base_url`. For a staging or production run,
+`run` and `record` accept `--deployed-revision REV`, the revision the
+deployed target is said to run; it is recorded as
+`environment.deployed_revision` exactly as stated, and the gate repeats it
+without verifying it. A local run refuses it: the receipt already binds the
+checkout's content.
 
 The test must write a nonempty JSON array to `CT_ASSERTIONS_FILE`:
 
@@ -123,6 +148,110 @@ target runs on whichever declared target `--target` names. `ct-parallel.py`
 starts each flow through `ct.py run`, so it reports such a flow as refused and
 runs the others.
 
+### Commands that count for a flow's test file
+
+The command must run the flow's `test_file`, and the check is an allow-list:
+naming the file is not running it. A command is bound only when it has one of
+the shapes below and every word in it is accounted for. No shell is parsed, so
+`bash -c '...'`, `cd`, `make` or a script that dispatches by flow id is never
+bound.
+
+| Runner | Shape | Accepted options |
+| --- | --- | --- |
+| The test file itself | `FILE [args]` | anything after the file goes to the test |
+| Python | `python FILE [args]` | `-B -u -E -I -q -b -bb` before the file (not `-O` or `-OO`, which strip `assert` statements) |
+| pytest | `pytest FILE`, `python -m pytest FILE` | `-q -v -x -l` (also clustered, `-qx`), `--quiet --verbose --exitfirst --showlocals --no-header --strict-markers`, `--tb STYLE`, `--color yes/no/auto`, `--durations N`, `--timeout N`, `-n N`, `--numprocesses N`, `--maxfail N`, `--junitxml PATH`, and exactly `-p no:cacheprovider` |
+| unittest | `python -m unittest FILE` or its dotted module name (not when a package folder of that name exists) | `-v -q -f -b --locals` and their long forms |
+| node | `node FILE [args]`, `node --test FILE` | `--no-warnings --enable-source-maps --trace-uncaught --trace-warnings`; with `--test`: `--test-reporter` (built-in), `--test-reporter-destination PATH`, `--test-timeout N`, `--test-concurrency N` |
+| Playwright | `playwright test FILE` | `--headed --quiet -x`, `--browser NAME`, `--project NAME`, `--workers N`/`-j N`, `--reporter` (built-in), `--timeout N`, `--max-failures N`, `--trace MODE`, `--output DIR`, `--config PATH` |
+| Jest | `jest FILE` | `--ci --verbose --silent --colors --runInBand -i --detectOpenHandles --forceExit --no-cache --json`, `--maxWorkers N`/`-w N`, `--testTimeout N`, `--reporters` (built-in), `--outputFile PATH`, `--config PATH` |
+| Vitest | `vitest run FILE` | `--silent`, `--reporter` (built-in), `--testTimeout N`, `--maxWorkers N`, `--outputFile PATH`, `--config PATH` |
+| Mocha | `mocha FILE` | `--exit --colors --no-colors --bail -b --full-trace`, `--reporter`/`-R` (built-in), `--timeout N`, `--config PATH` |
+| Cypress | `cypress run --spec FILE` | `--headed --headless --quiet`, `--browser NAME`, `--reporter` (built-in), `--config-file PATH` |
+| Bun | `bun FILE`, `bun test FILE` | `bun test`: `--timeout N` |
+| Deno | `deno run FILE`, `deno test FILE` | `-A --allow-all -q --quiet` |
+| RSpec | `rspec FILE`, `bundle exec rspec FILE` | `--color --no-color --force-color -b --backtrace --fail-fast`, `--format`/`-f` (built-in), `--out PATH` |
+| Go | `go test ./DIR` (the test file's folder) or `go test FILE`, for a `*_test.go` file | `-v -race -failfast`, `-count N`, `-timeout D` |
+| Shell and others | `bash`/`sh`/`zsh FILE [args]`; `ruby`, `perl`, `tsx`, `ts-node FILE [args]` | `-e -u -x` (also `-eux`) for the shells; none for the others |
+| Quick check | the installed `ct.py check` whose configuration (`--config`, default `clickthrough.json`) is the test file | its own options, spelled out; no `--project` |
+
+Programs are named without a path (`python3`, `pytest`, `npx`, `env`): a
+program given with a path (`./python3`, `bin/pytest`, `/usr/bin/env`, any word
+with a `/`) is whatever that file does, so it does not bind. The one exception
+is the interpreter running `ct.py` itself, which the receipt names as
+`ct_interpreter`. `python -m pytest` and `python -m unittest` do not bind when
+the project root holds a `pytest.py`, `unittest.py` or a folder of that name:
+Python puts the working folder first on its path, so that file would run
+instead of the runner. Run `pytest FILE` then, or rename the file.
+
+Wrappers: `npx`, `pnpm`, `pnpm exec`, `yarn` and `bunx` in front of
+Playwright, Jest, Vitest, Mocha or Cypress; `uv run`, `poetry run` and
+`pipenv run` in front of pytest or Python; `bundle exec` in front of RSpec.
+A wrapper takes no options of its own. A leading `env NAME=VALUE ...` may set
+only `CI`, `FORCE_COLOR`, `NO_COLOR`, `TZ`, `LANG` and `LC_*`. It may not set
+the `CT_*` variables: they would override what the runner tells the test, such
+as its target, its URL or where its assertions go.
+
+A runner's `--config PATH` (Cypress: `--config-file`) must be a file of the
+project whose content a receipt binds: product content (in the product
+fingerprint) or a shared test helper under `clickthrough-tests/` (in
+`test_support_sha256`). A configuration outside the project, or ignored by
+Git, does not bind.
+
+Everything else leaves the command unbound, including:
+
+- an option not in the table, or a cluster of short options not all in it;
+- `-`, `-s` or `-c` (a program from standard input or from the command line);
+- `-r`, `--require`, `--import` or `-p PLUGIN` (code loaded before the test);
+- name, tag or line filters and collection changes: `-k`, `-m`, `-t`,
+  `--grep`, `--lf`, `--sw`, `--collectonly`, `-o`, `FILE::test`, `FILE:12`;
+- an `@argsfile`, a second test path, or the test file given as the value of
+  an option;
+- a reporter given as a path, which is code the runner loads.
+
+`ct.py run` also does not bind a run when its own environment sets a variable
+that loads other code before the test, or changes what it checks: `BASH_ENV`,
+`ENV`, `ZDOTDIR`, `NODE_OPTIONS`, `NODE_PATH`, `PYTHONPATH`, `PYTHONSTARTUP`,
+`PYTHONHOME`, `PYTHONUSERBASE`, `PYTHONOPTIMIZE` (it strips `assert`
+statements), `PYTHONINSPECT`, `PYTEST_ADDOPTS`, `PYTEST_PLUGINS`, `RUBYOPT`,
+`RUBYLIB`, `PERL5OPT`, `PERL5LIB`, `PERLLIB`, `JAVA_TOOL_OPTIONS`, `GOFLAGS`,
+`LD_PRELOAD`, `DYLD_INSERT_LIBRARIES` or `DYLD_LIBRARY_PATH`. The receipt
+records why as `binding_problem`. The test is started with no standard input.
+
+### What binding does not prove
+
+Binding is an aid to honesty, not a security boundary: it keeps a pass from
+standing for a file that did not run by mistake or by an easy shortcut. It
+does not prove any of the following, and the gate accepts them as limits:
+
+- a fully consistent forged receipt: one written by hand so that every field,
+  hash and file agrees;
+- which executable a program name resolves to: a `python3` or `pytest` earlier
+  on `PATH`, in the project, in `node_modules/.bin` or in `.venv/bin` is
+  trusted by name and is not hashed (`npx` may also download a runner);
+- files a runner loads on its own that Git ignores, such as a `conftest.py`
+  or `sitecustomize.py`: they are in no receipt hash, so they can change what
+  ran and change again afterwards;
+- a runner configuration that is hashed but narrows which tests run, and
+  variables a test sets for itself.
+
+The enforcement for all of these is review: the CI guard (`ct-guard.py`
+against a trusted base, the `protected-paths` job of `templates/ci-github.yml`)
+plus required reviewers on the pull request, as described in
+[approved rules](approved-rules.md#what-this-does-not-protect-against).
+
+An unbound command is not an error. `run` still runs it and records the
+result, and a failure still counts. It warns, naming the word that kept the
+command from binding, and records `test_file_in_command: false`. Such a pass
+does not count, since it would be another file's outcome under this flow's
+test. If one suite command runs every flow's test without naming the file,
+pass `--suite-command`: the receipt records `suite_command: true` and a READY
+verdict names those passes. The gate reads the recorded command itself, so a
+pass whose command is not bound and is not a declared suite command gives
+`CANNOT TELL (passes from a command that does not run the flow's test file:
+...)`; `--json` lists them in `command_not_running_test_file`, and declared
+suite-command passes in `suite_command_passes`.
+
 The runner sets `CT_FLOW_ID` to the `--flow` value for the command, replacing
 any inherited value, so a test that covers several journeys can check that it
 is recording the one the receipt names.
@@ -139,12 +268,30 @@ environment, command, observations and artifact hashes. Product/test changes
 or altered artifacts invalidate the receipt. The Git revision is recorded for
 reference; committing unchanged files does not invalidate a receipt. In a Git
 repository every tracked or un-ignored file outside the audit folders is product
-content. Git-ignored runtime data is not part of the product fingerprint;
+content. The audit folders (`.clickthrough/`, `clickthrough-tests/`, `.agents/`,
+`.claude/` and the older `.userflow/`, `userflow-tests/`) are left out only at
+the project root: a folder of the same name deeper in the tree, such as
+`src/.agents/`, is product. So is `.mcp.json` anywhere but the project root
+(agent configuration written when an MCP server is registered for the project;
+one deeper in the tree, including at the root of a nested repository or
+submodule, counts). Tool caches a test run writes are not product either,
+unless Git tracks them: `.pytest_cache`, `__pycache__`, `.ruff_cache` and
+`.mypy_cache` anywhere, `node_modules/.cache`, and Playwright's `test-results/`
+and `playwright-report/` at the project root only (a folder of that name deeper
+in the product counts). Once Git tracks a file in such a folder, the folder is
+product, and a new untracked file in it counts too. Without Git they are
+skipped the same way. Text files are hashed with CRLF line endings read as LF
+(test files, shared helpers and the product alike; a file with a NUL byte is
+binary and hashed as it is), so a checkout with `core.autocrlf` reads the same
+as one without; a test or helper hash recorded byte for byte before this still
+matches. Git-ignored runtime data is not part of the product fingerprint;
 describe the dataset, services and stubs in the environment. A run that times
 out, crashes or writes no valid assertions is recorded as a failure, and with
 `--update` it replaces any earlier pass.
 Ctrl-C, SIGTERM or a closed terminal (SIGHUP) stops the test's whole process
-group, exits 130 and records no result.
+group, exits 130 and records no result. Once the receipt is being written,
+all three are held until the registry is updated and the result printed, so
+a run that wrote a receipt always reports it.
 These records detect drift and missing evidence; they cannot certify the truth
 of assertions written by an agent. Secrets and binary recordings remain private.
 
@@ -155,6 +302,17 @@ A probe that fails, errors or already held before the test fails the flow. A
 probe runs only when the target is on this machine (its base URL is loopback;
 command probes also need `data: writable-test`); otherwise it is recorded as
 `skipped`. See `docs/outcome-checks.md`.
+
+A flow whose product contains an AI agent may declare `trace_rules: {rules:
+FILE, file: NAME}`: a `ct-trace.py` rules file in the project, and the name of
+the trace file the test writes to `CT_EVIDENCE_DIR`. After the test, `ct.py run`
+checks the rules against that trace itself and adds one assertion per rule with
+`source: "runner"`, so a test that stops calling `ct-trace.py check` cannot drop
+them. A missing or invalid trace, a rules file that changed while the test ran,
+or a rule not exercised is a failed assertion. The receipt records
+`trace_checks` with the hash of the rules file, and `trace_rules` is part of the
+flow digest (only when declared). (`trace` is a different field: the note on a
+flow traced in code.)
 
 ## Coverage and release policy
 
@@ -223,7 +381,13 @@ One policy applies to reports and CI:
   not checked, not as a failure: it needs no bug, failure class or finding,
   a P0 one gives `CANNOT TELL (P0 flows not checked: ...)` and any other
   counts as not tested. One observed failure in the same receipt keeps the
-  flow a failure. `--json` lists them in `not_checked`.
+  flow a failure, and so does an earlier executed failure of the same flow on
+  the same product and test that observed something: a later run whose steps
+  could not run does not take its place, so its bug and failure class stay
+  required. `--json` lists them in `not_checked`. `ct.py run` keeps
+  `outcome: not_checked` only from the browser quick check's own result
+  (exit 2 and status `not_checked` in `CT_EVIDENCE_DIR/browser/summary.json`);
+  from any other test it removes the label, warns, and records a failure.
 - A receipt is bound to the fingerprint of the local checkout, but a pass
   recorded with `--target staging` or `production` says what the deployed
   build did, and nothing ties that build to this checkout. Such a pass does
@@ -231,7 +395,9 @@ One policy applies to reports and CI:
   target whose build was not checked against this checkout: ...)`. With
   `--accept-deployed-target` it counts and READY carries that sentence. A
   receipt whose target differs from the flow's declared `target`, or from
-  `last_run.target`, is invalid data. `--json` reports `evidence_targets`,
+  `last_run.target`, is invalid data, and so is a target value that is not
+  one of `local`, `staging` and `production` (`code` too, for a flow's
+  `target`); only `local` counts as this checkout. `--json` reports `evidence_targets`,
   and `deployed_revisions_stated_by_caller` for receipts that carry
   `environment.deployed_revision`: the gate repeats that value and never
   verifies it.
@@ -239,15 +405,18 @@ One policy applies to reports and CI:
   excluded) that matches no code-map item and no product file is a warning,
   listed in `--json` as `unmatched_covers`: the code moved or was deleted, so
   update `covers` or retire the surface. It does not make any receipt wrong.
-- A receipt is stale when the shared test support changed: an executed
-  receipt that records `test_support_sha256` must match the hash of every
-  file under `clickthrough-tests/` and `userflow-tests/` that Git does not
-  ignore, leaving out generated output (`.results/`, `node_modules/`, ...) and
-  every flow's own `test_file` (bound separately, so editing one flow's test
-  does not stale the others): `F: test helpers changed since execution`. An
-  executed receipt that does not record the field is listed in a warning and
-  in `--json` as `test_support_unbound`; it does not block READY yet, because
-  a helper change cannot be detected for it. A receipt whose
+- A receipt is stale when the shared test support changed: `ct.py run`
+  records `test_support_sha256`, the hash of every file under
+  `clickthrough-tests/` and `userflow-tests/` that Git does not ignore,
+  leaving out generated output (`.results/`, `node_modules/`, ...) and every
+  flow's own `test_file` (bound separately, so editing one flow's test does
+  not stale the others). It must match those files now: `F: test helpers
+  changed since execution`. A test that writes under those folders changes
+  them, so its own receipt reads as stale (the runner warns): write test
+  output to `CT_EVIDENCE_DIR`. An executed receipt that does not record the field is invalid
+  (rerun the flow); `--json` also lists those flows in
+  `test_support_unbound`. Agent-reported receipts have no test and do not
+  record it. A receipt whose
   `environment.stubs` differs from `run.stubs` is stale too: `F: stubs
   changed since execution`.
 - A passing flow that declares `probes` counts toward READY only when its
@@ -256,6 +425,12 @@ One policy applies to reports and CI:
   (even with `--accept-agent-reported`), give `CANNOT TELL (runner probes did
   not run or did not pass: ...)`. A probe that passed with its before-check
   turned off is a warning. P0 claims no probe backs are warned about.
+- A passing flow that declares `trace_rules` counts toward READY only when its
+  receipt was executed by `ct.py run`, its runner trace checks passed and the
+  rules file still has the hash they were checked with. Otherwise, or for an
+  agent-reported pass, the verdict is `CANNOT TELL (runner-checked trace rules
+  did not run, did not pass or changed since: ...)`, and the JSON lists the
+  flow under `trace_rules_not_verified`.
 - An agent-reported pass (`ct.py record`) does not count, even with
   `--accept-agent-reported`, when an executed test of the same flow failed on
   the same product fingerprint: `CANNOT TELL
@@ -270,7 +445,9 @@ One policy applies to reports and CI:
   changed artifact, a deleted `run.json`) still counts, as does a ledger record
   whatever the receipt on disk now says; the gate warns that it was changed.
   An executed pass after such a failure, once the test file changed, is a
-  warning: rerun with ct-repeat.
+  warning: rerun with ct-repeat. A failing run whose steps could not run
+  observed nothing, so it does not block a walk (the same rule as for flaky
+  flows below).
 - A flow whose registry entry is an executed pass, but for which an executed
   failure with the same product fingerprint and the same test hash is on
   record (live receipts and the `ct-history.py` ledger), is flaky. For a P0
@@ -295,7 +472,14 @@ One policy applies to reports and CI:
   recorded later brings the finding back. READY then names the person and the
   reason. The gate cannot prove a person wrote it. A failing receipt whose
   unpassed assertions are all `outcome: not_checked` observed nothing and is
-  not counted; a failing receipt with no known test hash is counted.
+  not counted; a failing receipt with no known test hash is counted. Once
+  `ct-history.py snapshot` has put a failure in the ledger, the ledger's
+  `not_checked` value decides this, so marking an old failure not checked
+  afterwards does not remove it; a ledger record written before that field
+  existed counts as an observed failure. The ledger record is found however
+  `last_run.result` spells the path (`./`, `//`). A ledger line that cannot
+  be read gives `CANNOT TELL (.clickthrough/history.jsonl has lines that
+  cannot be read: ...)`: what it recorded is unknown, never clean.
 - When an approval pin records the document its case cites (`source_path`
   and `source_sha256` in `.clickthrough/approvals.yaml`), a document that
   changed or is gone since the approval is a warning and is listed in
@@ -320,6 +504,29 @@ One policy applies to reports and CI:
   `--require-review` says to run the gate where the records are stored.
 - Exit 1: invalid audit data. Exit 2 with `--require-ready`: valid data but not
   READY. Exit 0 without the flag means validation succeeded, not release approval.
+
+### Exit codes
+
+Across the tools, 0 is success and 130 is an interrupt. The other codes are not
+one scale: 2 means "not READY" from the gate but "could not run" from the
+runners, so read each tool's row.
+
+| Tool | 0 | 1 | 2 | Other |
+| --- | --- | --- | --- | --- |
+| `ct-check.py` | data valid (with `--require-ready`: READY) | invalid audit data | valid data, not READY (only with `--require-ready`) | |
+| `ct.py run` | the flow passed | the flow failed, or the run was refused before anything ran (the message says which) | no `flows.yaml` or PyYAML (also the test's own exit 2, which it passes through) | the test's own nonzero exit code; 130 interrupted, no result |
+| `ct.py record` | the walk passed | the walk failed, or it was refused | no `flows.yaml` or PyYAML | 130 interrupted |
+| `ct.py status`, `resume`, `recheck` | done | bad input | no `flows.yaml` or PyYAML | |
+| `ct.py export` | done | bad input or refused | PyYAML missing | |
+| `ct.py doctor` | every required check passed | a required check failed | | |
+| `ct.py check` (quick check) | every journey passed | a journey failed (observed) | a step could not run (not checked), or a setup error | |
+| `ct-review.py` | done | refused (bad packet, findings or arguments) | | |
+| `ct-summary.py` | READY | error | NOT READY or CANNOT TELL | |
+| `ct-parallel.py` | every selected flow passed | a flow failed | a flow was not run, or a refusal or error | 130 interrupted |
+| `ct-repeat.py` | stable pass | error | | 3 flaky, 4 stable fail |
+| `ct-run-all.py` | as `ct-parallel.py` | error | flows not run (for example credentials missing) | |
+| `ct-trace.py check` | every rule passed | invalid trace or rules | | 4 a rule failed |
+| `ct-guard.py` | protected paths unchanged | changed | could not verify | |
 
 ## Compare reports and share evidence
 
@@ -349,7 +556,13 @@ note that only configured checks ran, and for each journey its status, error,
 warnings, steps and accessibility counts, plus the comparison when there is
 one. Captures are counted as withheld and never named or linked. Text typed
 into the page is shown as `<entered text>`, the project and home folders as
-`<project>` and `<home>`, and credential patterns are masked as in any export. Review the derivative for personal data
+`<project>` and `<home>`, a `file:` URL and any other absolute path in error
+and warning text (one starting with a folder named exactly so at this machine's
+root, or with a usual one such as `/tmp`, `/var` or `/work`, also after a colon
+or a one-letter option such as `-I`, across spaces in folder names, and with a
+spaced file name of up to three words) as `<local path>`; the routes a journey's
+steps open, such as `/home/dashboard`, are kept, in its steps and in its title,
+error and warnings, and credential patterns are masked as in any export. Review the derivative for personal data
 and unknown secrets before sharing. No pattern-based scanner can guarantee all
 sensitive content is removed. Never commit raw traces or session logs.
 
@@ -377,3 +590,13 @@ Convert case cards to YAML, fill the coverage matrix, regenerate/reconcile inven
 and rerun flows through the runner. Do not manufacture receipts for historical runs.
 Existing tracked proof files are not automatically untracked or removed: review
 and relocate them yourself; adding an ignore rule cannot erase published history.
+
+Receipts written before the runner recorded `test_support_sha256` carry no
+hash of the shared helpers under `clickthrough-tests/`. After upgrading, rerun
+the flows once (the gate says so for each receipt). For a flow with a failure
+on record, its older runs are then compared with the helpers Git holds at the
+commit each one names: when the helpers on disk differ from that commit, or
+Git cannot show them (no repository, a run made before the first commit), a
+person approves the current test and helpers once (`ct-approve.py test`).
+In a CRLF checkout, the product fingerprint of older receipts and of the
+inventory may differ once: rerun the flows and regenerate the inventory.

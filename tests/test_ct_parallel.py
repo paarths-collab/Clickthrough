@@ -27,8 +27,9 @@ FIXTURE_TEST = r'''
 import json, os, sys, time
 from pathlib import Path
 flow = sys.argv[1]
-state = Path('clickthrough-tests/state')
-state.mkdir(exist_ok=True)
+# Under .results, which the helper hash skips: a file the test writes among the helpers would stale its own receipt.
+state = Path('clickthrough-tests/.results/state')
+state.mkdir(parents=True, exist_ok=True)
 # Written whole or not at all: a test reads this file while flows are still starting.
 (state / (flow + '.pid.writing')).write_text(str(os.getpid()))
 os.replace(state / (flow + '.pid.writing'), state / (flow + '.pid'))
@@ -246,7 +247,7 @@ class ParallelTest(unittest.TestCase):
             run_id = make_project(tmp, flows)
             out = self.parallel(tmp, run_id, '--all', '--jobs', '6', '--update', env=env)
             self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
-            state = Path(tmp) / 'clickthrough-tests/state'
+            state = Path(tmp) / 'clickthrough-tests/.results/state'
             self.assertEqual(list(state.glob('overlap-*')), [])
             times = [json.loads(line) for line in (state / 'times.jsonl').read_text().splitlines()]
             self.assertEqual(len(times), 10)
@@ -328,7 +329,7 @@ class ParallelTest(unittest.TestCase):
         process = subprocess.Popen(command, cwd=tmp, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                                    preexec_fn=preexec_fn)
         self.addCleanup(stop_tool, process)
-        state = Path(tmp) / 'clickthrough-tests/state'
+        state = Path(tmp) / 'clickthrough-tests/.results/state'
         wait_for(lambda: len(list(state.glob('*.pid'))) >= 2, 'two flows to start their tests', 30)
         pids = [int(p.read_text()) for p in state.glob('*.pid')]
         self.assertEqual(len(pids), 2)
@@ -548,7 +549,7 @@ class ParallelSafetyTest(unittest.TestCase):
                 self.assertEqual(out.returncode, 2, out.stderr)
                 self.assertTrue(out.stderr.startswith('ct-parallel: '), out.stderr)
                 self.assertNotIn('Traceback', out.stderr)
-                self.assertFalse((Path(tmp) / 'clickthrough-tests/state').exists())
+                self.assertFalse((Path(tmp) / 'clickthrough-tests/.results/state').exists())
 
     def test_internal_error_stops_running_flows_and_prints_the_summary(self):
         with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as scripts:
@@ -583,7 +584,7 @@ class ParallelSafetyTest(unittest.TestCase):
             outcomes = {f['id']: f for f in summary['flows']}
             self.assertEqual([outcomes[f]['outcome'] for f in ('HANG1', 'HANG2', 'HANG3')], ['error', 'error', 'not_run'])
             self.assertIn('ct-parallel error', outcomes['HANG1']['reason'])
-            pid_file = Path(tmp) / 'clickthrough-tests/state/HANG1.pid'
+            pid_file = Path(tmp) / 'clickthrough-tests/.results/state/HANG1.pid'
             self.assertTrue(pid_file.exists(), 'the first flow never started its test')
             pid = int(pid_file.read_text())
             wait_for(lambda: not pid_alive(pid), 'the started flow to stop after ct-parallel stopped', 10)
@@ -642,7 +643,7 @@ class ParallelSafetyTest(unittest.TestCase):
                                        cwd=tmp, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                                        env={**os.environ, 'CT_FIXTURE_GATE': str(gate)})
             self.addCleanup(stop_tool, process)
-            state = Path(tmp) / 'clickthrough-tests/state'
+            state = Path(tmp) / 'clickthrough-tests/.results/state'
             wait_for(lambda: (state / 'F1.pid').exists(), 'F1 to start its test', 30)
             # F2 waits in the queue (F1 runs until the gate file goes) while its test file is changed.
             self.assertFalse((state / 'F2.pid').exists())
@@ -720,7 +721,7 @@ class StackLockTest(unittest.TestCase):
             gate = Path(gates) / 'gate'
             gate.touch()
             process = self.start(tmp, run_id, 'F1', gate)
-            wait_for(lambda: (Path(tmp) / 'clickthrough-tests/state/F1.pid').exists(), 'F1 to start its test', 30)
+            wait_for(lambda: (Path(tmp) / 'clickthrough-tests/.results/state/F1.pid').exists(), 'F1 to start its test', 30)
             out = self.reset(tmp)
             self.assertNotEqual(out.returncode, 0, out.stdout)
             self.assertIn('a ct-parallel batch or another ct-env command is using this target', out.stderr)
@@ -738,7 +739,7 @@ class StackLockTest(unittest.TestCase):
             gate = Path(gates) / 'gate'
             gate.touch()
             first, second = self.start(tmp, run_id, 'F1', gate), self.start(tmp, run_id, 'F2', gate)
-            state = Path(tmp) / 'clickthrough-tests/state'
+            state = Path(tmp) / 'clickthrough-tests/.results/state'
             wait_for(lambda: (state / 'F1.pid').exists() and (state / 'F2.pid').exists(), 'both batches to start', 30)
             gate.unlink()
             for process in (first, second):
@@ -758,7 +759,7 @@ class StackLockTest(unittest.TestCase):
                            '--environment', 'local fixture', 'F1', '--', sys.executable, '{test_file}', '{flow_id}')
             self.assertEqual(out.returncode, 2, out.stdout + out.stderr)
             self.assertIn('a ct-env command (up, seed, reset or down) is changing the local stack', out.stderr)
-            self.assertFalse((Path(tmp) / 'clickthrough-tests/state').exists())
+            self.assertFalse((Path(tmp) / 'clickthrough-tests/.results/state').exists())
             self.assertFalse((Path(tmp) / '.clickthrough/runs' / run_id / 'parallel').exists())
             out = call(tmp, sys.executable, PARALLEL, '--project', tmp, '--run-id', run_id, '--target', 'local',
                        '--environment', 'local fixture', 'F1', '--', sys.executable, '{test_file}', '{flow_id}')
@@ -791,13 +792,13 @@ class DeadlineTest(unittest.TestCase):
             self.assertEqual(outcomes['F1']['outcome'], 'pass', outcomes['F1'])
             for fid in ('F2', 'F3'):
                 self.assertEqual((outcomes[fid]['outcome'], outcomes[fid]['reason']), ('not_run', 'deadline: not enough time left'))
-            self.assertEqual(sorted(p.name for p in (Path(tmp) / 'clickthrough-tests/state').glob('*.pid')), ['F1.pid'])
+            self.assertEqual(sorted(p.name for p in (Path(tmp) / 'clickthrough-tests/.results/state').glob('*.pid')), ['F1.pid'])
             # A deadline shorter than one flow's timeout plus the margin starts nothing.
             out = self.parallel(tmp, run_id, 'F2', '--timeout', '60', '--deadline', '3')
             self.assertEqual(out.returncode, 2, out.stderr)
             item = json.loads(out.stdout)['flows'][0]
             self.assertEqual((item['outcome'], item['reason']), ('not_run', 'deadline: not enough time left'))
-            self.assertFalse((Path(tmp) / 'clickthrough-tests/state/F2.pid').exists())
+            self.assertFalse((Path(tmp) / 'clickthrough-tests/.results/state/F2.pid').exists())
             # Without --deadline the summary says so.
             out = self.parallel(tmp, run_id, 'F2')
             self.assertEqual(out.returncode, 0, out.stderr)
@@ -829,7 +830,7 @@ class DeadlineTest(unittest.TestCase):
             self.assertEqual(item['outcome'], 'error', item)
             self.assertIn('deadline', item['reason'])
             self.assertIsNone(item['result'])
-            pid = int((Path(tmp) / 'clickthrough-tests/state/HANG1.pid').read_text())
+            pid = int((Path(tmp) / 'clickthrough-tests/.results/state/HANG1.pid').read_text())
             wait_for(lambda: not pid_alive(pid), 'the test process to be gone after the deadline', 10)
             self.assertEqual(registry(tmp)['flows'][0]['status'], 'untested')
 
@@ -858,7 +859,7 @@ class ChangeCheckTest(unittest.TestCase):
         (root / 'a/page.py').write_text('A = 1\n')
         (root / 'b/page.py').write_text('B = 1\n')
         (root / 'clickthrough-tests/F.py').write_text(FIXTURE_TEST)
-        (root / '.gitignore').write_text('.clickthrough/runs/\nclickthrough-tests/state/\n')
+        (root / '.gitignore').write_text('.clickthrough/runs/\nclickthrough-tests/.results/state/\n')
         surfaces = [{'id': sid, 'type': 'page', 'name': sid, 'location': '/' + sid, 'source': 'code', 'covers': [cover]}
                     for sid, cover in (('SA', 'a/*'), ('SB', 'b/*'))]
         flows = [{'id': fid, 'status': 'untested', 'test_file': 'clickthrough-tests/F.py', 'surfaces': [sid]}

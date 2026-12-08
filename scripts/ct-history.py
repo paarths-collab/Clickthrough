@@ -16,6 +16,7 @@ import argparse
 import fcntl
 import json
 import os
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 import sys
@@ -24,7 +25,8 @@ import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from ct_core import (AGENT_REPORTED, ARTIFACT_TYPES, EXECUTED, assertion_problem, capture_problem,  # noqa: E402
-                     digest, local_file)
+                     content_digest, content_digests, digest, identity, local_file, not_checked_reasons, support_digest_at,
+                     support_digests, support_files)
 
 LEDGER = '.clickthrough/history.jsonl'
 STABLE_MIN = 3  # consecutive executed receipts of one outcome before a flow reads as stable
@@ -54,6 +56,15 @@ REGRESSION_TEXT = {
 }
 FACT_FIELDS = ('flow_id', 'run_id', 'attempt', 'recorded_at', 'status', 'product_sha256', 'test_sha256',
                'evidence_source', 'commit')
+# Also written to the ledger, outside FACT_FIELDS so records written before it existed still match: whether a
+# failing receipt only recorded steps that could not run. The gate reads the ledger's value, not the receipt's,
+# so relabelling an old failure "not checked" afterwards does not remove it.
+NOT_CHECKED_FIELD = 'not_checked'
+# Likewise: the hash of the shared test helpers the receipt ran with, so a pruned pass stays a helper baseline.
+SUPPORT_FIELD = 'test_support_sha256'
+EXTRA_FIELDS = (NOT_CHECKED_FIELD, SUPPORT_FIELD)
+APPROVALS = '.clickthrough/approvals.yaml'
+SHA256 = re.compile(r'[0-9a-f]{64}')
 
 
 class Invalid(Exception):
@@ -199,7 +210,9 @@ def make_fact(root, path):
             'product_sha256': receipt['product_sha256'],
             'test_sha256': receipt.get('test_sha256') if receipt.get('evidence_source', EXECUTED) == EXECUTED else None,
             'evidence_source': receipt.get('evidence_source', EXECUTED),
-            'commit': receipt.get('commit') if isinstance(receipt.get('commit'), str) else None}
+            'commit': receipt.get('commit') if isinstance(receipt.get('commit'), str) else None,
+            NOT_CHECKED_FIELD: not_checked_reasons(receipt) is not None,
+            SUPPORT_FIELD: receipt.get(SUPPORT_FIELD) if executed and isinstance(receipt.get(SUPPORT_FIELD), str) else None}
     return fact, None
 
 
@@ -227,6 +240,10 @@ def ledger_problem(record):
             return f'{field} is not a string or null'
     if record['status'] not in ('pass', 'fail'):
         return 'status is not pass or fail'
+    if record.get(NOT_CHECKED_FIELD) is not None and not isinstance(record[NOT_CHECKED_FIELD], bool):
+        return f'{NOT_CHECKED_FIELD} is not true, false or null'
+    if record.get(SUPPORT_FIELD) is not None and not isinstance(record[SUPPORT_FIELD], str):
+        return f'{SUPPORT_FIELD} is not a string or null'
     if record['evidence_source'] not in (EXECUTED, AGENT_REPORTED):
         return 'unknown evidence_source'
     if parse_time(record['recorded_at']) is None:
@@ -262,7 +279,7 @@ def read_ledger(root):
         elif record['key'] in facts:
             problems.append({'line': number, 'problem': 'duplicate key; the earlier record is used'})
         else:
-            facts[record['key']] = {k: record.get(k) for k in ('key', *FACT_FIELDS)}
+            facts[record['key']] = {k: record.get(k) for k in ('key', *FACT_FIELDS, *EXTRA_FIELDS)}
     return facts, problems
 
 
@@ -298,8 +315,8 @@ def merged_history(root):
     return facts, invalid, ledger_problems, conflicts
 
 
-def read_registry_flows(root):
-    """Flow entries from flows.yaml, or None when the file does not exist."""
+def read_registry(root):
+    """flows.yaml as a mapping, or None when the file does not exist."""
     path = root / '.clickthrough' / 'flows.yaml'
     if not path.is_file():
         return None
@@ -307,7 +324,15 @@ def read_registry_flows(root):
         data = yaml.safe_load(path.read_text(encoding='utf-8'))
     except (OSError, ValueError, yaml.YAMLError) as exc:
         raise Invalid(f'cannot parse flows.yaml: {exc}')
-    flows = data.get('flows') if isinstance(data, dict) else None
+    return data if isinstance(data, dict) else {}
+
+
+def read_registry_flows(root):
+    """Flow entries from flows.yaml, or None when the file does not exist."""
+    data = read_registry(root)
+    if data is None:
+        return None
+    flows = data.get('flows')
     if not isinstance(flows, list) or any(not isinstance(f, dict) for f in flows):
         raise Invalid('flows.yaml must be an object containing a flows list')
     return flows
@@ -317,6 +342,11 @@ def read_registry_flows(root):
 
 def group_key(fact):
     return (fact['product_sha256'], fact['test_sha256'], fact['evidence_source'])
+
+
+def same_helpers(a, b):
+    """Whether two facts ran with the same shared test helpers; unknown on either side counts as the same."""
+    return a.get(SUPPORT_FIELD) is None or b.get(SUPPORT_FIELD) is None or a[SUPPORT_FIELD] == b[SUPPORT_FIELD]
 
 
 def describe(fact):
@@ -332,6 +362,7 @@ def analyse_flow(flow_id, facts):
             continue
         changed = [name for name, same in (('product', a['product_sha256'] == b['product_sha256']),
                                            ('test', a['test_sha256'] == b['test_sha256']),
+                                           ('helpers', same_helpers(a, b)),
                                            ('evidence_source', a['evidence_source'] == b['evidence_source'])) if not same]
         transitions.append({'kind': f"{a['status']}_to_{b['status']}", 'from': describe(a), 'to': describe(b),
                             'same_product_and_test': not changed,
@@ -341,7 +372,8 @@ def analyse_flow(flow_id, facts):
         groups.setdefault(group_key(fact), []).append(fact)
     mixed = [{'product_sha256': k[0], 'test_sha256': k[1], 'evidence_source': k[2],
               'passes': sum(f['status'] == 'pass' for f in g), 'fails': sum(f['status'] == 'fail' for f in g)}
-             for k, g in groups.items() if len({f['status'] for f in g}) == 2]
+             for k, g in groups.items()
+             if any(same_helpers(p, x) for p in g if p['status'] == 'pass' for x in g if x['status'] == 'fail')]
     passes = sum(f['status'] == 'pass' for f in seq)
     result = {'flow_id': flow_id, 'receipts': [describe(f) for f in seq], 'valid_receipts': len(seq),
               'passes': passes, 'fails': len(seq) - passes, 'transitions': transitions,
@@ -507,11 +539,13 @@ def regression_test(root, registry_test_file, proving):
         result['proving_test_sha256'] = proving.get('test_sha256')
     try:
         # An emptied test file is still a file (nonempty=False): it reports as changed, not missing.
-        result['current_test_sha256'] = digest(local_file(root, registry_test_file, nonempty=False))
+        path = local_file(root, registry_test_file, nonempty=False)
     except (OSError, ValueError):
         result['status'] = 'missing'
         return result
     old_file, old_hash = result['proving_test_file'], result['proving_test_sha256']
+    # Line endings normalised; a hash recorded byte for byte (before that) still matches.
+    result['current_test_sha256'] = old_hash if old_hash and old_hash in content_digests(path) else content_digest(path)
     if not old_hash:
         return result  # nothing recorded the proving test's hash: agent-reported, or no passing run to compare
     if old_file and os.path.normpath(old_file) != os.path.normpath(registry_test_file):
@@ -557,7 +591,21 @@ def bugs_report(root):
             entry['note'] = 'status is fixed but fixed_in is empty'
         entry['regression_test_changed'] = [fid for fid, r in results.items() if r['regression_test']['status'] in TEST_CHANGED]
         out.append(entry)
-    return {'bugs': out, 'not_assessable': skipped, 'unattributed_invalid_receipts': [i for i in invalid if not i['flow_id']],
+    # The readiness gate's own conclusions, from the same functions ct-check.py calls, so the two cannot disagree.
+    gate = gate_findings(root, bugs, read_registry(root) or {})
+    for entry in out:
+        entry['came_back'] = gate['came_back'].get(entry['id'])
+        entry['fixed_again'] = entry['id'] in gate['fixed_again']
+        mine = [c for c in gate['regression_tests_changed'] if c['bug'] == entry['id']]
+        entry['regression_test_changed'] = list(dict.fromkeys(
+            [fid for fid in entry['regression_test_changed'] if entry['flows'][fid]['regression_test']['status'] == 'missing']
+            + [c['flow'] for c in mine if not c['approved_by']]))
+        for fid, r in entry['flows'].items():
+            r['gate_regression_test'] = next((c for c in mine if c['flow'] == fid), None)
+        # What the readiness gate concludes for this bug, which outranks `verdict` (receipts alone).
+        entry['gate_verdict'] = ('came_back' if entry['came_back'] else
+                                 'test_changed' if entry['regression_test_changed'] else 'clear')
+    return {'bugs': out, 'gate': gate, 'not_assessable': skipped, 'unattributed_invalid_receipts': [i for i in invalid if not i['flow_id']],
             'invalid_receipts': len(invalid), 'ledger_problems': ledger_problems, 'ledger_conflicts': conflicts}
 
 
@@ -587,12 +635,243 @@ def snapshot(root):
             else:
                 conflicts.append(key)  # append-only: the earlier record stays, and the difference is reported
         if new:
-            lines = ''.join(json.dumps({'v': 1, **{k: f.get(k) for k in ('key', *FACT_FIELDS)}, 'snapshot_at': now},
+            lines = ''.join(json.dumps({'v': 1, **{k: f.get(k) for k in ('key', *FACT_FIELDS, *EXTRA_FIELDS)},
+                                        'snapshot_at': now},
                                        sort_keys=True) + '\n' for f in new)
             stream.write(('\n' if text and not text.endswith('\n') else '') + lines)
     return {'ledger': LEDGER, 'appended': len(new), 'already_in_ledger': present,
             'invalid_receipts_skipped': len(invalid), 'conflicts_not_overwritten': conflicts,
             'ledger_problems': problems}
+
+
+# ---- the readiness gate's history rules (ct-check.py uses these; `bugs --fail-on` reports them) ----------
+
+def unchecked(ledger_value, live_state):
+    """Whether a failing executed receipt only recorded steps that could not run, so it observed nothing.
+
+    ledger_value is the ledger's `not_checked` for it (True, False, or None for no record or a record written
+    before the field existed). live_state is what the receipt on disk says: None when no receipt is there,
+    'invalid' when it is there but does not validate, else its own not-checked reading (True or False).
+    Once the ledger recorded the field, it decides and the receipt must agree, so relabelling a recorded
+    failure afterwards does not remove it; a pruned not-checked run stays not checked."""
+    if isinstance(ledger_value, bool):
+        return ledger_value and live_state in (None, True)
+    return live_state is True
+
+
+def observed_facts(root):
+    """Every fact on record, live receipts and ledger, each with `_when` and `source`. Raises Invalid.
+
+    A receipt or ledger line can add facts but never remove one: a ledger record stays when the receipt at
+    its key is emptied, replaced or loses its run.json, and when a valid receipt says something else than its
+    ledger record both are kept. A failing executed receipt in which no step could run (unchecked()) observed
+    nothing and is left out, live or ledger copy alike."""
+    root = Path(root)
+    live, invalid = live_facts(root)
+    ledger = read_ledger(root)[0]
+    spoiled = {bad['path'] for bad in invalid}
+    facts = {}
+    for key, record in ledger.items():
+        here = live.get(key)
+        if here is not None and same_facts(here, record):
+            continue  # counted once, below, with the ledger's reading of not_checked
+        state = 'invalid' if key in spoiled else None  # a differing valid receipt says nothing about this record
+        if record['status'] == 'fail' and record['evidence_source'] == EXECUTED \
+                and unchecked(record.get(NOT_CHECKED_FIELD), state):
+            continue
+        facts[key + ('#ledger' if here is not None else '')] = dict(record, source='ledger', test_file=None)
+    for key, fact in live.items():
+        record = ledger.get(key)
+        same = record is not None and same_facts(fact, record)
+        if fact['status'] == 'fail' and fact['evidence_source'] == EXECUTED \
+                and unchecked(record.get(NOT_CHECKED_FIELD) if same else None, fact[NOT_CHECKED_FIELD]):
+            continue
+        merged = dict(fact, source='both' if same else 'live')
+        if same and not merged.get(SUPPORT_FIELD):
+            merged[SUPPORT_FIELD] = record.get(SUPPORT_FIELD)
+        facts[key] = merged
+    out = [dict(f, _when=parse_time(f['recorded_at'])) for f in facts.values()]
+    return sorted((f for f in out if f['_when'] is not None), key=order)
+
+
+def read_approvals(root):
+    """approvals.yaml as a mapping, or {} when it is absent or unreadable (ct-check.py reports why)."""
+    try:
+        data = yaml.safe_load((Path(root) / APPROVALS).read_text(encoding='utf-8'))
+    except (OSError, ValueError, yaml.YAMLError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def excused_receipts(approvals):
+    """{flow id: failing receipts a person excused under `flaky`} for excuses that name who, why and receipts."""
+    out = {}
+    entries = approvals.get('flaky') if isinstance(approvals.get('flaky'), dict) else {}
+    for fid, entry in entries.items():
+        if isinstance(entry, dict) and all(isinstance(entry.get(k), str) and entry[k].strip() for k in ('excused_by', 'reason')) \
+                and isinstance(entry.get('receipts'), list):
+            out[str(fid)] = {str(x) for x in entry['receipts']}
+    return out
+
+
+def fixed_bug_entries(bugs):
+    return [b for b in bugs if isinstance(b, dict) and b.get('status') == 'fixed' and isinstance(b.get('id'), str)
+            and isinstance(b.get('flows'), list)]
+
+
+def came_back(facts, bugs, current_product, excused=None):
+    """({bug id: sentence}, {bug id: way out}, {bug ids that came back and are fixed again}).
+
+    A bug marked fixed has come back when its flow failed after the first pass at or after the fix point
+    fixed_in names. It is fixed again, and no longer counted, when after the last such failure the flow passed
+    on the current product and that product is not the one that failed (a pass on the product that failed is
+    a flaky result). Failing receipts a person excused under `flaky` are not counted."""
+    excused = excused or {}
+    back, way_out, again = {}, {}, set()
+    for bug in fixed_bug_entries(bugs):
+        run, commit = fixed_in_of(bug)
+        if not run and not commit:
+            continue
+        for fid in [f for f in bug['flows'] if isinstance(f, str)]:
+            seq = [f for f in facts if f['flow_id'] == fid
+                   and not (f['status'] == 'fail' and f['key'].split('#')[0] in excused.get(fid, ()))]
+            anchor = [f for f in seq if run and f['run_id'] == run] or [f for f in seq if commit_matches(f.get('commit'), commit)]
+            if not anchor:
+                continue
+            fix_at = min(order(f) for f in anchor)
+            proving = next((f for f in seq if order(f) >= fix_at and f['status'] == 'pass'), None)
+            fails = [f for f in seq if proving and order(f) > order(proving) and f['status'] == 'fail']
+            if not fails:
+                continue
+            last = fails[-1]
+            later = [f for f in seq if order(f) > order(last) and f['status'] == 'pass']
+            if any(f['product_sha256'] == current_product != last['product_sha256'] for f in later):
+                again.add(bug['id'])
+                continue
+            back[bug['id']] = (f"bug {bug['id']} was marked fixed and has come back: flow {fid} failed in run "
+                               f"{fails[0]['run_id']} after run {proving['run_id']} proved the fix")
+            if later:
+                way_out[bug['id']] = (
+                    f"bug {bug['id']}: {fid} passed again in run {later[-1]['run_id']}, but on the product that failed "
+                    f"in run {last['run_id']}, which is a flaky result, not a fix. Fix the product and rerun {fid}, or "
+                    f"have a person excuse that failure under `flaky` in {APPROVALS} (docs/flaky.md)")
+            else:
+                way_out[bug['id']] = (
+                    f"bug {bug['id']}: if it is not fixed, set its status to open; once it is fixed again, rerun {fid}: "
+                    f"a pass on the current product after run {last['run_id']} clears this")
+            break
+    return back, way_out, again
+
+
+def regression_changes(root, facts, flows, approvals, support, bugs=()):
+    """Flows whose test differs from what ran when the flow was tested before, for every flow with an
+    observed executed failure on record, whatever bugs.yaml says (it is not pinned).
+
+    Every executed fact of such a flow, failures and passes alike, is a baseline; a later failure never removes
+    an earlier pass, and adding facts only adds baselines. The test on disk must be the same file with the same
+    content, and the shared helpers the same where a fact recorded them, as in all of them; otherwise a person
+    must have approved the current content (ct-approve.py test). Returns entries
+    {bug, flow, test_file, proving_test_file, run, status, approved_by, approved_on, restorable, versions_in}.
+    The flows of a bug marked fixed are covered too, failure on record or not.
+
+    support is support_digests() (or one hash). Test and helper hashes are line endings normalised; one recorded
+    byte for byte (before that) still matches. A fact recorded before receipts kept the helper hash is compared
+    with the helpers Git holds at its commit; when Git cannot show them, the helpers count as changed if there
+    are any, so a person approves them once (ct-approve.py test)."""
+    pins = approvals.get('tests') if isinstance(approvals.get('tests'), dict) else {}
+    supports = {support} if isinstance(support, str) else set(support)
+    at_commit = {}
+    registry = {'flows': flows}
+    out = []
+    for flow in flows:
+        fid, test_file = flow.get('id'), flow.get('test_file')
+        if not isinstance(fid, str) or not isinstance(test_file, str) or not test_file:
+            continue
+        seq = [f for f in facts if f['flow_id'] == fid and f['evidence_source'] == EXECUTED]
+        # A flow that failed, or the regression test of a bug marked fixed (found by reading, it may never have
+        # failed on record): either way its tested content is pinned by what ran.
+        if not any(f['status'] == 'fail' for f in seq) and not any(fid in b['flows'] for b in fixed_bug_entries(bugs)):
+            continue
+        try:
+            currents = content_digests(local_file(root, test_file, nonempty=False))
+        except (OSError, ValueError):
+            continue  # a missing test file is reported where the registry is checked
+        moved = [f for f in seq if f.get('test_file') and os.path.normpath(f['test_file']) != os.path.normpath(test_file)]
+        edited = [f for f in seq if SHA256.fullmatch(str(f.get('test_sha256') or '')) and f['test_sha256'] not in currents]
+        helpers = [f for f in seq if SHA256.fullmatch(str(f.get(SUPPORT_FIELD) or '')) and f[SUPPORT_FIELD] not in supports]
+        if not helpers:
+            # Recorded before receipts kept the helper hash: compare with what Git holds at that commit.
+            for f in seq:
+                if SHA256.fullmatch(str(f.get(SUPPORT_FIELD) or '')):
+                    continue
+                commit = f.get('commit')
+                if commit not in at_commit:
+                    at_commit[commit] = support_digest_at(root, registry, commit)
+                if at_commit[commit] is None:
+                    if support_files(root, registry):
+                        helpers.append(f)
+                elif at_commit[commit] not in supports:
+                    helpers.append(f)
+        status, group = next(((name, g) for name, g in (('moved', moved), ('changed', edited), ('helpers_changed', helpers)) if g),
+                             (None, None))
+        if status is None:
+            continue
+        base = next((f for f in reversed(group) if f['status'] == 'pass'), group[0])
+        pin = pins.get(fid)
+        approved = bool(isinstance(pin, dict) and isinstance(pin.get('approved_by'), str) and pin['approved_by'].strip()
+                        and pin.get('test_file') == test_file and pin.get('test_sha256') in currents
+                        and (not helpers or pin.get(SUPPORT_FIELD) in supports))
+        versions = {}
+        for f in seq:
+            if SHA256.fullmatch(str(f.get('test_sha256') or '')):
+                versions.setdefault((os.path.normpath(f.get('test_file') or test_file), f['test_sha256'],
+                                     f.get(SUPPORT_FIELD) if SHA256.fullmatch(str(f.get(SUPPORT_FIELD) or '')) else None),
+                                    []).append(f['run_id'])
+        listing = next((b for b in bugs if b in fixed_bug_entries(bugs) and fid in b['flows']), None) \
+            or next((b for b in bugs if isinstance(b, dict) and isinstance(b.get('id'), str)
+                     and isinstance(b.get('flows'), list) and fid in b['flows']), None)
+        out.append({'bug': listing['id'] if listing else None, 'flow': fid, 'test_file': test_file,
+                    'proving_test_file': base.get('test_file') or test_file, 'run': base['run_id'], 'status': status,
+                    'approved_by': pin['approved_by'].strip() if approved else None,
+                    'approved_on': str(pin.get('approved_on') or '') if approved else None,
+                    'restorable': len({(k[0], k[1]) for k in versions}) <= 1 and len({k[2] for k in versions if k[2]}) <= 1,
+                    'versions_in': sorted({runs[-1] for runs in versions.values()})[:6]})
+    return out
+
+
+def regression_note(entry):
+    """The sentence ct-check.py warns with, and `bugs` prints, for one regression_changes() entry."""
+    fid, tf, run = entry['flow'], entry['test_file'], entry['run']
+    test = 'regression test' if entry['bug'] else 'test'
+    what = {'changed': f"{test} {tf} of flow {fid} differs from the test that ran in run {run}",
+            'moved': f"flow {fid} now names {test} {tf}, but run {run} ran {entry['proving_test_file']}",
+            'helpers_changed': f"the shared test helpers that {test} {tf} of flow {fid} may use differ from those "
+                               f"of run {run}"}[entry['status']]
+    lead = f"bug {entry['bug']}: {what}" if entry['bug'] else f"{what}, and a failure of {fid} is on record"
+    if entry['approved_by']:
+        return (f"{lead}; {entry['approved_by']} approved this test content on {entry['approved_on']}. The gate "
+                "cannot judge whether the new assertions are sound")
+    every = (" or, for a helper change that touches several flows, ct-approve.py test --all-changed --by WHO"
+             if entry['status'] == 'helpers_changed' else "")
+    return (f"{lead}. The gate cannot judge whether the new assertions are sound: have a person review the change "
+            f"and approve it (ct-approve.py test {fid} --by WHO{every})"
+            + (f", or restore the test that ran in run {run}" if entry['restorable'] else
+               "; restoring an older version does not clear it, because runs on record passed or failed with different "
+               "versions (last in " + ('runs ' if len(entry['versions_in']) > 1 else 'run ')
+               + ", ".join(entry['versions_in']) + ")"))
+
+
+def gate_findings(root, bugs, flows_data):
+    """What the readiness gate concludes from history for these bugs and this flows.yaml: came back, fixed
+    again, and changed tests. `bugs --fail-on regressed,test_changed` reports exactly these."""
+    facts = observed_facts(root)
+    approvals = read_approvals(root)
+    flows = flows_data.get('flows') if isinstance(flows_data, dict) and isinstance(flows_data.get('flows'), list) else []
+    flows = [f for f in flows if isinstance(f, dict)]
+    back, way_out, again = came_back(facts, bugs, identity(root)['product_sha256'], excused_receipts(approvals))
+    changes = regression_changes(root, facts, flows, approvals, support_digests(root, flows_data), bugs)
+    return {'came_back': back, 'way_out': way_out, 'fixed_again': sorted(again), 'regression_tests_changed': changes,
+            'notes': [regression_note(c) for c in changes]}
 
 
 # ---- output -----------------------------------------------------------------
@@ -636,14 +915,22 @@ def notes(report):
         print(f'ledger disagrees with the receipt on disk (the receipt is used): {key}')
 
 
+GATE_HEADLINE = {'came_back': 'came back (readiness gate)',
+                 'test_changed': 'regression test changed and not approved by a person (readiness gate)'}
+
+
 def print_bugs(report):
+    """Text output. Where the readiness gate has a finding for a bug, the headline says it first, and the
+    receipts' own reading follows as such, so the first line never says less than the exit code."""
     for bug in report['bugs']:
         fixed = bug['fixed_in']
-        print(f"{bug['id']}: {bug['text']}  [status {bug['status']}, fixed_in run={fixed['run'] or '-'} commit={short(fixed['commit'])}]")
+        gate = GATE_HEADLINE.get(bug.get('gate_verdict'))
+        text = f"{gate}; the receipts alone read: {bug['text']}" if gate else bug['text']
+        print(f"{bug['id']}: {text}  [status {bug['status']}, fixed_in run={fixed['run'] or '-'} commit={short(fixed['commit'])}]")
         if bug.get('note'):
             print(f"  {bug['note']}")
         for flow_id, r in bug['flows'].items():
-            print(f"  {flow_id}: {BUG_TEXT[r['verdict']]}")
+            print(f"  {flow_id}: {'receipts alone: ' if gate else ''}{BUG_TEXT[r['verdict']]}")
             for label, key in (('failing before fix', 'failing_before_fix'), ('passing after fix', 'passing_after_fix'),
                                ('failing after that pass', 'failing_after_pass'),
                                ('also failing on the fixed product', 'failing_on_fixed_product')):
@@ -653,10 +940,22 @@ def print_bugs(report):
                     print(f"    {label}: {x['run_id']} {x['recorded_at']} product={short(x['product_sha256'])} {x['evidence_source']}{extra}")
             if r.get('uses_ledger_only_facts'):
                 print(f'    some of these facts come from {LEDGER} only')
-            rt = r['regression_test']
-            print(f"    {REGRESSION_TEXT[rt['status']]}" + (f" ({rt['test_file']})" if rt['test_file'] else ''))
+            rt, gated = r['regression_test'], r.get('gate_regression_test')
+            # The gate's finding replaces a receipts' test line that would contradict it (docs/history.md).
+            if not gated or gated['approved_by'] or rt['status'] in TEST_CHANGED:
+                print(f"    {REGRESSION_TEXT[rt['status']]}" + (f" ({rt['test_file']})" if rt['test_file'] else ''))
+            if gated:
+                print(f"    readiness gate: {regression_note(gated)}")
+        if bug.get('came_back'):
+            print(f"  readiness gate: {bug['came_back']}")
+            print(f"  {report['gate']['way_out'][bug['id']]}")
+        elif bug.get('fixed_again'):
+            print("  readiness gate: it came back and was fixed again (a later pass on the current product)")
     for s in report['not_assessable']:
         print(f"{s['id']}: not assessed; missing {'; '.join(s['missing'])}")
+    for c in report['gate']['regression_tests_changed']:
+        if not c['bug']:
+            print(f"{c['flow']}: {regression_note(c)}")
     if report['invalid_receipts']:
         print(f"{report['invalid_receipts']} receipt(s) failed validation and were not counted (see `flows`)")
     notes(report)
@@ -707,10 +1006,12 @@ def main(argv=None):
             report = bugs_report(root)
             fixed = [b for b in report['bugs'] if b['status'] == 'fixed']
             by_condition = {
-                'regressed': [b['id'] for b in report['bugs'] if b['verdict'] == 'regressed'],
+                # What the readiness gate counts as come back (fixed again excluded), not assess_flow_fix alone.
+                'regressed': sorted(report['gate']['came_back']),
                 'unverified_fix': [b['id'] for b in fixed if b['verdict'] != 'fix_verified']
                 + [s['id'] for s in report['not_assessable'] if s['status'] == 'fixed'],
-                'test_changed': [b['id'] for b in fixed if b['regression_test_changed']]}
+                'test_changed': [b['id'] for b in fixed if b['regression_test_changed']]
+                + [c['flow'] for c in report['gate']['regression_tests_changed'] if not c['bug'] and not c['approved_by']]}
             conditions = {name: by_condition[name] for name in wanted if name in by_condition}
             for ids in conditions.values():
                 present.extend(i for i in ids if i not in present)

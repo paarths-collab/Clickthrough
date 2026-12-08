@@ -162,11 +162,13 @@ def section(title, body):
 
 def verdict_section(check, current, stamp):
     verdict = check["verdict"]
-    ready = verdict == "READY" and not check["errors"] and check.get("exit_code") == 0
+    # A READY may carry a note in parentheses ("READY (1 lower-priority flow failing: F2)"); it is still READY.
+    said_ready = verdict == "READY" or verdict.startswith("READY (")
+    ready = said_ready and not check["errors"] and check.get("exit_code") == 0
     level = "ok" if ready else ("bad" if verdict.startswith("NOT READY") or check["errors"] else "warn")
     body = f'<p class="verdict {level}">{esc(verdict)}</p>'
     body += ('<p class="muted">This is the verdict ct-check.py reports; its reasons are in the text above and in the '
-             'checker errors.</p>' if verdict != "READY" or check["errors"] else
+             'checker errors.</p>' if not said_ready or check["errors"] else
              '<p class="muted">Reported by ct-check.py with no errors.</p>')
     reviews = check.get("reviews") if isinstance(check.get("reviews"), dict) else {}
     notice = reviews.get("notice")

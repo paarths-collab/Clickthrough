@@ -124,6 +124,76 @@ Existing audits get the warning and, when they have not-applicable or
 excluded entries (the installed coverage template has none until the agent
 fills it), a CANNOT TELL verdict until the plan is approved. No new errors.
 
+## Regression test changes
+
+A flow that failed on record, and every flow of a bug marked fixed, has its
+test pinned by what ran. Every executed run of it on record, failures and
+passes alike, ran with a particular test file, test content and set of shared
+test helpers. A later failure never removes an earlier pass, and adding a
+record to the history ledger only adds runs to compare with. Whether the rule
+applies does not depend on `bugs.yaml` either: deleting the bug, marking it
+open or wont_fix, or emptying its flows does not switch it off once a failure
+is on record. When the flow's test file now has different content than any of
+those runs, `flows.yaml` names a different file, or the shared helpers a run
+recorded (`test_support_sha256`, kept in the ledger too) have changed, the gate
+cannot tell whether the test still checks what failed: an assertion replaced by
+`True`, directly or in a helper, passes as well as a sound rewrite. The gate
+compares hashes; it cannot judge whether the new assertions are sound. So a
+person reads the change and approves it:
+
+```bash
+python3 .clickthrough/bin/ct-approve.py test F002 --by "product owner, after reading the diff"
+```
+
+This pins the test file, its SHA-256 and the hash of the shared helpers, with
+approver and date, in `.clickthrough/approvals.yaml` under `tests`. A pin of
+other content does not count, so editing the test or a helper again needs a
+new approval. A shared helper change touches every flow that uses it: one
+person approves them in one command, naming each flow
+(`ct-approve.py test F002 F003 --by ...`) or with `--all-changed`, which
+approves every flow the gate lists as changed and not approved and prints each
+one. If any named flow cannot be approved, nothing is.
+
+| Situation | What ct-check.py reports |
+|-----------|--------------------------|
+| Regression test of a fixed bug changed, moved or its helpers changed since a run on record, no matching approval | Warning naming the bug, flow and file, and the verdict cannot be READY: `CANNOT TELL (regression test changed since the fix was proven, not approved by a person: B001 F002 clickthrough-tests/F002.py)`. |
+| Same for a flow that failed on record, no bug marked fixed names it | `CANNOT TELL (test changed since its flow failed, not approved by a person: F002 clickthrough-tests/F002.py)`. |
+| Same, with an approval of the current content | Warning naming who approved it and when; READY is possible. |
+
+`--json` lists them in `regression_tests_changed` (bug, flow, test file, the
+file that proved the fix, the proving run, `changed`, `moved` or
+`helpers_changed`, and
+`approved_by`/`approved_on` or null). Once a run with the edited content is on
+record, restoring the old content no longer matches every run either, so only
+an approval clears it; the warning says which applies. `ct-history.py bugs
+--fail-on test_changed` reports the same findings, from the same function.
+
+The history these rules read is the live receipts plus the ledger
+(`.clickthrough/history.jsonl`). A ledger record stays when the receipt at its
+key is emptied, replaced or loses its `run.json`, and relabelling a recorded
+failure as not checked afterwards does not remove it. A failing receipt in which
+no step could run observed nothing: it is no failure for the flaky rule, a bug
+coming back or the fix proof, before and after pruning. A bug that came back is
+fixed again once the flow passes on the current product, which is not the one
+that failed, with an unchanged or approved test; a failure a person excused
+under `flaky` does not count. `ct.py run` lists each attempt in its run's
+`run.json`, with the flow it ran for (`attempt_flows`); a listed receipt that is
+not in the ledger and is gone, no longer reads as a valid receipt (emptied,
+broken) or names another flow makes the verdict CANNOT TELL (snapshot before
+pruning).
+
+A bug found by running needs its proof files under `.clickthrough/proof/`,
+which the installer keeps out of Git (it may hold personal data). A clone or a
+CI checkout does not have them, so commit the ledger: run `ct-history.py
+snapshot` and commit `.clickthrough/history.jsonl`. When the proof files are
+missing and the ledger file records an executed failure of one of the bug's
+flows, that record stands in for them and the gate only warns. When
+the last commit holds the ledger, the ledger on disk must be that file plus new
+lines, compared line by line (so a CRLF checkout reads the same), whatever the
+Git index says; a rewrite that was itself committed is
+caught only by `ct-guard.py` against a trusted base, so add the ledger to
+its protected paths (`--path .clickthrough/history.jsonl`).
+
 ## What this does not protect against
 
 The pin detects an edit made without re-running the approval. It does not

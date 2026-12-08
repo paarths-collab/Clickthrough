@@ -26,7 +26,10 @@ python3 .clickthrough/bin/ct-parallel.py --run-id RUN_ID --target local \
   rather than running everything. `--affected-since REF` (below) does both
   steps in one command.
 - After `--` comes the test command. `{flow_id}` and `{test_file}` are replaced
-  for each flow; at least one of them must appear. Arguments are passed without
+  for each flow; at least one of them must appear. Only `{test_file}` binds the
+  run to the flow's test: a pass from a command that names only `{flow_id}`
+  (a dispatcher script) is recorded but does not count toward READY, because
+  the receipt cannot show which test ran (see `--suite-command` in runner.md). Arguments are passed without
   a shell, as with `ct.py run`. The values come from flows.yaml as read just
   before that flow starts, not when ct-parallel started, and ct-parallel passes
   that flow's definition digest to `ct.py run --expect-flow-sha256`: if the flow
