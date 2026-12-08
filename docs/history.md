@@ -31,7 +31,11 @@ with the status (a pass has no failed assertion and, if executed, exit code 0;
 a fail has a failed assertion), and artifacts whose hashes still match the
 files on disk. An executed receipt needs its command, exit code and test hash;
 an agent-reported receipt needs its steps, must not claim a command, and a pass
-needs a captured image, video, trace or recording.
+needs a capture by the readiness gate's own rule (`capture_problem` in
+`ct_core.py`): at least one artifact that is an image or video (`.png`, `.jpg`,
+`.jpeg`, `.webm`, `.mp4`, `.mov`), saved under `.clickthrough/runs/<run>/`,
+whose first bytes match its type. Traces, HAR files, logs and other text do
+not count as a capture.
 
 This is not the readiness gate. `ct-check.py --require-ready` rejects a receipt
 as stale once the product changed; history exists to compare receipts across
@@ -96,19 +100,22 @@ used.
 **The fix point** is the earliest valid receipt of that flow in the run named by
 `fixed_in.run`; if there is none, the earliest receipt whose recorded `commit`
 equals `fixed_in.commit` (7 characters or more, prefix match). Receipts in the
-fix run itself are never "before the fix". Verdicts per flow:
+fix run itself are never "before the fix". Verdicts per flow, worst first:
 
 | Verdict | Meaning |
 |---|---|
-| `fix_verified` | the last failure before the fix and a later pass at or after it have different product fingerprints, and nothing failed after that pass |
+| `regressed` | a pass after the fix on a changed product fingerprint, and then a later failing receipt. If that failure has the same fingerprint as the pass it is marked as possibly flakiness; it is still reported |
+| `fix_not_on_record` | no valid receipt for the flow in `fixed_in.run` or at `fixed_in.commit` (pruned, never recorded, or invalid) |
 | `no_failing_run_before_fix` | no valid failing receipt before the fix point: the bug was never seen failing on record |
 | `no_passing_run_after_fix` | a failure was on record, but no pass at or after the fix point |
-| `regressed` | verified, and then a later failing receipt. If it has the same fingerprint as the verifying pass it is marked as possibly flakiness; it is still reported |
 | `fix_unproven_same_fingerprint` | passes exist after the fix, but only on the product fingerprint that failed: that is flakiness or a missing change, not a fix |
-| `fix_not_on_record` | no valid receipt for the flow in `fixed_in.run` or at `fixed_in.commit` (pruned, never recorded, or invalid) |
+| `fixed_but_unstable` | a pass after the fix on a changed fingerprint, but the flow also failed at or after the fix point on that same fingerprint (for example the fix run failed, then a rerun passed). `flows` calls this `flaky`; it is not verified |
+| `fix_agent_reported_only` | the fail-then-pass exists only with agent-reported receipts on one side or both: an executed failing receipt before the fix and an executed passing receipt after it, on different fingerprints, are missing. Not verified |
+| `fix_verified` | an **executed** failing receipt before the fix and a later **executed** passing receipt at or after it have different product fingerprints, nothing failed after the first such pass, and nothing failed after the fix on the fingerprint that passed |
 
-A bug naming several flows takes the worst verdict of its flows, in the order
-above. Attribution is by flow, not by assertion: a failure in the flow counts
+Agent-reported receipts are history and are shown, but they never make a fix
+`fix_verified`: nothing was executed by a test. A bug naming several flows
+takes the worst verdict of its flows, in the order above. Attribution is by flow, not by assertion: a failure in the flow counts
 for the bug even if a different assertion failed. Whether the bug's `status` is
 `fixed` is not checked; `ct-check.py` owns that.
 

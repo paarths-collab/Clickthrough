@@ -140,6 +140,61 @@ class VerdictTests(unittest.TestCase):
             self.assertEqual(result["kind"], CS.ERROR, label)
             self.assertNotIn("## Clickthrough: READY", CS.render_markdown(result), label)
 
+    def test_ready_with_wrong_types_or_unverified_statuses_is_an_error(self):
+        cases = {
+            "review example": {"verdict": "READY", "errors": "boom", "flows": [{"status": None}, {"status": "skipped"}]},
+            "null status": checker_json("READY", [flow("F001"), flow("F002", None, None)]),
+            "unknown status": checker_json("READY", [flow("F001"), flow("F002", "skipped", None)]),
+            "list status": checker_json("READY", [flow("F001", ["pass"])]),
+            "errors not a list": checker_json("READY", errors="boom"),
+            "flows not a list": checker_json("READY", flows={"F001": "pass"}),
+            "bugs not a list": checker_json("READY", bugs="none"),
+            "flow not an object": checker_json("READY", [flow("F001"), "F002"]),
+            "coverage not an object": checker_json("READY", coverage=[1]),
+            "reviews not an object": checker_json("READY", reviews="current"),
+            "open blocking review finding": checker_json("READY", reviews={
+                "status": "current", "notice": "current evidence review on record: R1",
+                "open_blocking": [{"finding": "R1:F1", "severity": "high", "statement": "broken"}], "open_other": []}),
+        }
+        for label, data in cases.items():
+            result = summarize(data, 0)
+            self.assertEqual(result["kind"], CS.ERROR, label)
+            self.assertNotIn("## Clickthrough: READY", CS.render_markdown(result), label)
+        # A list-valued status used to crash the flow ordering; it is an ERROR for every verdict.
+        result = summarize(checker_json("NOT READY", [flow("F001", ["fail"]), flow("F002", "fail")]), 2)
+        self.assertEqual(result["kind"], CS.ERROR)
+        CS.render_markdown(result)
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "r.json"
+            src.write_text(json.dumps(cases["review example"]))
+            done = cli("--input", str(src), "--exit-code", "0", "--markdown", "-")
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("## Clickthrough: ERROR", done.stdout)
+
+    def test_ready_shows_the_missing_review_notice_and_open_findings(self):
+        notice = ("no current independent review on record: no evidence review was recorded "
+                  "(ct-review.py packet --kind evidence)")
+        reviews = {"status": "none", "notice": notice, "open_blocking": [],
+                   "open_other": [{"finding": "R1:F2", "severity": "low", "statement": "Label is unclear"}]}
+        result = summarize(checker_json("READY", reviews=reviews, warnings=[notice]), 0)
+        self.assertEqual(result["kind"], CS.READY)
+        markdown = CS.render_markdown(result)
+        self.assertIn("Independent review: no current independent review on record", markdown)
+        self.assertIn("### Open review findings", markdown)
+        self.assertIn("Label is unclear", markdown)
+        annotations = "\n".join(CS.render_annotations(result))
+        self.assertIn("no current independent review on record", annotations)
+        self.assertIn("Label is unclear", annotations)
+        # Even when the notice text is missing, a READY without a current review says so.
+        result = summarize(checker_json("READY", reviews={"status": "stale", "open_blocking": [], "open_other": []}), 0)
+        self.assertEqual(result["kind"], CS.READY)
+        self.assertIn("no current independent review on record", CS.render_markdown(result))
+        current = {"status": "current", "notice": "current evidence review on record: R1", "open_blocking": [],
+                   "open_other": []}
+        markdown = CS.render_markdown(summarize(checker_json("READY", reviews=current), 0))
+        self.assertIn("Independent review: current evidence review on record", markdown)
+        self.assertNotIn("no current independent review", markdown)
+
     def test_checker_exit_status_overrides_a_ready_json(self):
         for code in (1, 2, 3, 137):
             result = summarize(checker_json("READY"), code)
@@ -420,8 +475,28 @@ class TemplateTests(unittest.TestCase):
         compile(match.group(1), "ci-github.yml", "exec")
 
     def test_template_does_not_gate_without_running(self):
-        # The earlier template ran only the gate against Git-ignored receipts.
-        self.assertNotIn("ct-check.py --require-ready --json", self.text)
+        # The earlier template ran only the gate against Git-ignored receipts. In every job, each
+        # step that gates (ct-check.py, or ct-summary.py in any mode) must come after an
+        # unconditional step that executes flows through the runner in a fresh run, and the
+        # summary must run the checker itself rather than read a saved result.
+        gating = 0
+        for name, job in self.doc["jobs"].items():
+            steps = job.get("steps") or []
+            runs = [i for i, s in enumerate(steps)
+                    if re.search(r"ct\.py\"?,\s*\"run\"|ct\.py run\b", s.get("run") or "")]
+            for i, step in enumerate(steps):
+                script = step.get("run") or ""
+                if "ct-check.py" in script or "ct-summary.py" in script:
+                    gating += 1
+                    earlier = [r for r in runs if r < i]
+                    self.assertTrue(earlier, "%s: step %r gates before any flow is executed" % (name, step.get("name")))
+                    runner = steps[earlier[-1]]
+                    self.assertNotIn("if", runner, "the flow-running step must not be skippable")
+                    self.assertIn("ct-new-run.py", runner["run"])
+                    if "ct-summary.py" in script:
+                        self.assertIn("--run", script)
+                        self.assertNotIn("--input", script)
+        self.assertGreater(gating, 0, "the template must gate")
 
 
 if __name__ == "__main__":

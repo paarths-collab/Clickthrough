@@ -22,7 +22,7 @@ The full report goes to stdout as JSON. A short summary goes to stderr.
 | | `unrecorded` | The file has never had its hash recorded, so the tool cannot tell whether it changed. |
 | | `changed` | The file's content differs from the hash recorded last time. Re-read it and update the registry. |
 | | `none_listed` | `intent_sources` is empty, so there is nothing to check against. |
-| | `not_checkable` | Not a file: a URL, or prose such as "described by the owner". Listed, not counted as a problem. |
+| | `not_checkable` | Not a file: a URL, or prose such as "described by the owner". Listed and counted in the summary (`summary.not_checkable`, and on stderr), not counted as a problem. When every listed source is not checkable, `summary.intent_checked` is false and stderr says that nothing was checked against stated intent: the zero counts then say nothing about the intent. |
 | `gaps` | `promised_untested` | A `source: intent` surface that no flow covers: promised and untested. |
 | | `goal_without_flow` | A goal with no flow. |
 | | `flow_unknown_goal`, `flow_unknown_surface` | A flow names a goal or surface that does not exist. |
@@ -31,7 +31,7 @@ The full report goes to stdout as JSON. A short summary goes to stderr.
 | | `case_expectation` | Two cases with the same card id and the same `when` condition expect different things. |
 | | `flow_expectation` | Two flows share a surface, persona, `start` and `preconditions`, do the same steps, and expect a different `see` at the same step. |
 | | `excluded_but_named` | An excluded surface that a readable intent source still names, by its id (exact) or its name (any case, whole words). |
-| `unchecked` | `case_card` | A case card named by a surface or goal could not be read or parsed, so its cases were not compared. |
+| `unchecked` | `case_card` | A case card named by a surface or goal could not be read or parsed, so its cases were not compared. Cards are read whatever their file name or extension, as the readiness gate reads them. |
 
 Text is compared after collapsing whitespace, ignoring case and dropping
 trailing punctuation. Nothing more: "Shows the list" and "Lists the items"
@@ -68,11 +68,14 @@ Run `--record` after the registry has been reconciled with the current intent
 (for example after `ct-discover` in update mode). It records every readable,
 nonempty file source; missing and empty sources are not recorded. The report
 then reflects the new hashes; the JSON field `recorded` lists what was written
-and each previous hash. Commit the file with the registry. A source is treated
-as a file if it has no spaces and no `://` and contains a `/` or `.` (or names
-an existing file); `#anchor` suffixes are ignored. Write a ticket or a person
-as prose ("ticket ABC-12", "described by the owner") so it is not read as a
-path.
+and each previous hash. Commit the file with the registry. A source without
+`://` is treated as a file when its hash has been recorded, when it names an
+existing file (spaces allowed, for example `Product spec.md`), or when it has
+no spaces and contains a `/` or `.`; `#anchor` suffixes are ignored. Once a
+source's hash is recorded it stays a file: if it is deleted or renamed it is
+reported `missing`, even a name such as `README` with no `/` or `.`. Write a
+ticket or a person as prose ("ticket ABC-12", "described by the owner") so it
+is not read as a path.
 
 ## Exit codes
 

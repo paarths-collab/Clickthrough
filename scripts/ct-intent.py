@@ -58,7 +58,9 @@ LIMITS = [
     "condition; flows only when they share a surface, persona, start, "
     "preconditions and the same `do` steps up to the differing `see`.",
     "Intent sources that are not project files (URLs, \"described by ...\") "
-    "cannot be read or hashed; they are listed as not checkable.",
+    "cannot be read or hashed; they are listed and counted as not checkable. A source "
+    "is a project file when its hash was recorded, when it exists, or when it looks "
+    "like a path (a / or . and no spaces); a recorded one that disappears is missing.",
 ]
 
 
@@ -120,12 +122,23 @@ def load_record(root):
     return sources
 
 
-def is_file_ref(root, source):
-    """A source is treated as a project file if it looks like a path, not prose or a URL."""
+def is_file_ref(root, source, record):
+    """The project path a source names, or None for prose or a URL.
+
+    A source with a recorded hash is always a file, so deleting it reads as
+    missing, never as not checkable. So is one that exists, spaces or not."""
     path = source.split("#", 1)[0]
-    if not path or "://" in path or re.search(r"\s", path):
+    if not path or "://" in path:
         return None
-    if "/" in path or "." in path or (root / path).exists():
+    try:
+        exists = (root / path).exists()
+    except (OSError, ValueError):
+        exists = False
+    if path in record or exists:
+        return path
+    if re.search(r"\s", path):
+        return None
+    if "/" in path or "." in path:
         return path
     return None
 
@@ -153,7 +166,7 @@ def read_source(root, path):
 def check_intent(root, sources, record):
     entries, texts = [], {}
     for source in sources:
-        path = is_file_ref(root, source)
+        path = is_file_ref(root, source, record)
         if path is None:
             entries.append({"source": source, "status": "not_checkable",
                             "detail": "not a project file; cannot be read or hashed"})
@@ -213,7 +226,8 @@ def load_cards(root, data):
     for key in ("surfaces", "goals"):
         for entity in data.get(key) or []:
             path = entity.get("cases")
-            if not path or not path.endswith((".yaml", ".yml")) or path in seen:
+            # Read whatever file name the card has, as the readiness gate does.
+            if not path or path in seen:
                 continue
             seen.add(path)
             status, content, detail = read_source(root, path)
@@ -340,6 +354,8 @@ def check(root, data, record):
         "unchecked": unchecked,
         "summary": {
             "intent_problems": len(problems), "gaps": len(gaps), "questions": len(questions),
+            "not_checkable": sum(e["status"] == "not_checkable" for e in intent),
+            "intent_checked": bool(sources) and any(e["status"] != "not_checkable" for e in intent),
             "conflicts": len(conflicts), "unchecked": len(unchecked),
             "conflict_result": ("mechanical conflicts found" if conflicts else "no mechanical conflicts found"),
         },
@@ -380,9 +396,13 @@ def main():
 
     s = report["summary"]
     lines = [f"ct-intent: {s['intent_problems']} intent-source problem(s), {s['gaps']} gap(s), "
-             f"{s['conflicts']} conflict(s), {s['questions']} question(s) for a person, {s['unchecked']} unchecked card(s)."]
+             f"{s['conflicts']} conflict(s), {s['questions']} question(s) for a person, {s['unchecked']} unchecked card(s), "
+             f"{s['not_checkable']} intent source(s) not checkable."]
+    if s["not_checkable"] and not s["intent_checked"]:
+        lines.append(f"  NOTHING CHECKED AGAINST STATED INTENT: none of the {s['not_checkable']} intent source(s) is a "
+                     "project file that can be read or hashed, so the counts above say nothing about it.")
     for entry in report["intent_sources"]:
-        if entry["status"] not in ("ok", "not_checkable"):
+        if entry["status"] != "ok":
             lines.append(f"  intent {entry['status']}: {entry['source']} - {entry.get('detail', '')}")
     for key in ("gaps", "conflicts", "unchecked", "questions"):
         lines += [f"  {key[:-1] if key != 'unchecked' else 'unchecked'}: {f['message']}" for f in report[key]]

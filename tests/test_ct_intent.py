@@ -126,6 +126,38 @@ class IntentTest(unittest.TestCase):
                                                  "docs": "unreadable", "../outside.md": "unreadable",
                                                  "https://example.com/spec": "not_checkable"})
 
+    def test_a_recorded_source_without_a_dot_or_slash_that_disappears_is_missing(self):
+        registry = copy.deepcopy(CLEAN)
+        registry["product"]["intent_sources"] = ["docs/prd.md", "README", "Product spec.md"]
+        self.write("README", "Readme text\n")
+        self.write("Product spec.md", "Spec text\n")
+        self.setup(registry)
+        code, report, _ = self.run_intent()
+        self.assertEqual(code, 0)
+        self.assertEqual(self.statuses(report)["Product spec.md"], "ok")
+        os.remove(self.root / "README")
+        os.remove(self.root / "Product spec.md")
+        code, report, _ = self.run_intent()
+        self.assertEqual(code, 3)
+        self.assertEqual(self.statuses(report)["README"], "missing")
+        self.assertEqual(self.statuses(report)["Product spec.md"], "missing")
+
+    def test_not_checkable_sources_are_counted_and_all_uncheckable_says_so(self):
+        registry = copy.deepcopy(CLEAN)
+        registry["product"]["intent_sources"] = ["https://example.com/spec", "described by the owner"]
+        self.setup(registry)
+        code, report, err = self.run_intent()
+        self.assertEqual(report["summary"]["not_checkable"], 2)
+        self.assertFalse(report["summary"]["intent_checked"])
+        self.assertIn("2 intent source(s) not checkable", err)
+        self.assertIn("NOTHING CHECKED AGAINST STATED INTENT", err)
+        self.assertIn("intent not_checkable: https://example.com/spec", err)
+        self.setup()
+        code, report, err = self.run_intent()
+        self.assertEqual(code, 0)
+        self.assertIn("1 intent source(s) not checkable", err)
+        self.assertNotIn("NOTHING CHECKED", err)
+
     def test_no_intent_sources_is_reported(self):
         registry = copy.deepcopy(CLEAN)
         registry["product"]["intent_sources"] = []
@@ -251,6 +283,31 @@ class IntentTest(unittest.TestCase):
         self.write(".clickthrough/cases/S1.yaml", "cases: [unclosed\n")
         code, report, _ = self.run_intent()
         self.assertEqual(code, 3)
+        self.assertEqual(self.kinds(report, "unchecked"), ["case_card"])
+
+    def test_case_cards_are_read_whatever_their_file_name(self):
+        registry = copy.deepcopy(CLEAN)
+        registry["surfaces"][0]["cases"] = ".clickthrough/cases/S1.cards"
+        card = copy.deepcopy(CARD)
+        card["cases"] = [
+            {"id": "S1-C01", "flow": "F1", "when": "logged out", "expectation": "Redirects to login"},
+            {"id": "S1-C02", "flow": "F1", "when": "logged out", "expectation": "Shows the page"},
+        ]
+        self.write(".clickthrough/cases/S1.cards", yaml.safe_dump(card))
+        self.setup(registry, card=None)
+        code, report, _ = self.run_intent()
+        self.assertEqual(code, 3)
+        self.assertEqual(self.kinds(report, "conflicts"), ["case_expectation"])
+        # An unreadable card with any name is listed, never skipped.
+        registry["surfaces"][0]["cases"] = ".clickthrough/cases/S1.json"
+        self.write(".clickthrough/cases/S1.json", "{not yaml: [")
+        self.setup(registry, card=None)
+        code, report, _ = self.run_intent()
+        self.assertEqual(code, 3)
+        self.assertEqual(self.kinds(report, "unchecked"), ["case_card"])
+        registry["surfaces"][0]["cases"] = ".clickthrough/cases/missing.txt"
+        self.setup(registry, card=None)
+        code, report, _ = self.run_intent()
         self.assertEqual(self.kinds(report, "unchecked"), ["case_card"])
 
     # ---- malformed input ----------------------------------------------------------

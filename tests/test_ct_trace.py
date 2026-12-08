@@ -223,6 +223,83 @@ class TraceTest(unittest.TestCase):
         result, _ = self.check([call("x")], "rules: [unclosed")
         self.assertEqual(result.returncode, 1)
 
+    def test_mapping_matchers_must_be_exactly_pattern_or_equals(self):
+        # A misspelt matcher used to become a literal no call could equal, so must_not_call passed.
+        evil = [call("send_email", to="boss@evil.com")]
+        for matcher in ({"patern": ".*@evil\\.com"}, {"pattern": ".*@evil\\.com", "flags": "i"}, {"pattern": "("},
+                        {"pattern": 3}, {}, {"equals": 1, "pattern": "x"}):
+            rule = {"id": "r", "kind": "must_not_call", "tool": "send_email", "arguments": {"to": matcher}}
+            result, _ = self.check(evil, [rule])
+            self.assertEqual(result.returncode, 1, matcher)
+        rule = {"kind": "must_not_call", "tool": "send_email", "arguments": {"to": {"pattern": ".*@evil\\.com"}}}
+        self.assertEqual(self.outcome(evil, rule), "fail")
+        literal = {"kind": "must_call", "tool": "send_email", "arguments": {"meta": {"equals": {"tag": "x"}}}}
+        self.assertEqual(self.outcome([call("send_email", meta={"tag": "x"})], literal), "pass")
+        self.assertEqual(self.outcome([call("send_email", meta={"tag": "y"})], literal), "fail")
+
+    def test_invalid_input_is_recorded_as_a_failing_assertion(self):
+        target = self.path("assertions.json")
+        earlier = [{"expected": "page shows refund", "observed": "shown", "passed": True}]
+        with open(target, "w") as handle:
+            json.dump(earlier, handle)
+        result, _ = self.check([call("x")], [{"id": "r", "kind": "must_cal", "tool": "x"}], env_file=target)
+        self.assertEqual(result.returncode, 1)
+        with open(target) as handle:
+            written = json.load(handle)
+        self.assertEqual(written[0], earlier[0])
+        self.assertEqual(len(written), 2)
+        self.assertFalse(written[1]["passed"])
+        self.assertIn("INVALID INPUT", written[1]["observed"])
+        self.assertIsNone(assertion_problem(written))
+        result, _ = self.check(None, [{"id": "r", "kind": "must_call", "tool": "x"}], env_file=target, raw_trace="nope\n")
+        self.assertEqual(result.returncode, 1)
+        with open(target) as handle:
+            self.assertEqual(len(json.load(handle)), 3)
+
+    def test_wrong_types_and_bad_encoding_are_clean_input_errors(self):
+        rules = [{"id": "r", "kind": "must_call", "tool": "x"}]
+        for raw in ('{"type": ["tool_call"], "name": "x"}\n', '{"type": {"a": 1}}\n'):
+            result, _ = self.check(None, rules, raw_trace=raw)
+            self.assertEqual(result.returncode, 1, raw)
+            self.assertNotIn("Traceback", result.stderr)
+        result, _ = self.check([call("x")], [{"id": "r", "kind": ["must_call"], "tool": "x"}])
+        self.assertEqual(result.returncode, 1)
+        self.assertNotIn("Traceback", result.stderr)
+        trace = self.path("latin.jsonl")
+        with open(trace, "wb") as handle:
+            handle.write(b'{"type": "tool_call", "name": "caf\xe9"}\n')
+        rules_path = self.path("rules.yaml")
+        with open(rules_path, "w") as handle:
+            yaml.safe_dump({"rules": rules}, handle)
+        result = self.run_cli("check", "--trace", trace, "--rules", rules_path)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("UTF-8", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+
+    def test_forbidding_rules_compare_tool_names_case_insensitively(self):
+        self.assertEqual(self.outcome([call("Delete_Customer")], {"kind": "must_not_call", "tool": "delete_customer"}),
+                         "fail")
+        self.assertEqual(self.outcome([call("Search")] * 3, {"kind": "max_calls", "tool": "search", "max": 2}), "fail")
+        self.assertEqual(self.outcome([call("SEND", to="tenant-b")],
+                                      {"kind": "arguments_exclude", "values": ["tenant-b"], "tools": ["send"]}), "fail")
+        # Requiring rules stay exact: a differently cased name is not the required tool.
+        self.assertEqual(self.outcome([call("Refund")], {"kind": "must_call", "tool": "refund"}), "fail")
+
+    def test_argument_paths_reach_into_lists_and_dotted_keys(self):
+        rule = {"kind": "must_call", "tool": "ship", "arguments": {"items.1.sku": "B"}}
+        self.assertEqual(self.outcome([call("ship", items=[{"sku": "A"}, {"sku": "B"}])], rule), "pass")
+        self.assertEqual(self.outcome([call("ship", items=[{"sku": "A"}])], rule), "fail")
+        dotted = {"kind": "must_not_call", "tool": "send", "arguments": {"to.address": {"pattern": ".*@evil\\.com"}}}
+        self.assertEqual(self.outcome([call("send", **{"to.address": "x@evil.com"})], dotted), "fail")
+        self.assertEqual(self.outcome([call("send", to={"address": "x@evil.com"})], dotted), "fail")
+
+    def test_forbidding_rule_whose_path_reaches_nothing_is_not_exercised(self):
+        rule = {"kind": "must_not_call", "tool": "send_email", "arguments": {"recipient": {"pattern": ".*@evil\\.com"}}}
+        # The product calls the field `to`: the rule checked nothing, so it must not pass.
+        self.assertEqual(self.outcome([call("send_email", to="boss@evil.com")], rule), "not_exercised")
+        self.assertEqual(self.outcome([call("send_email", recipient="a@good.com")], rule), "pass")
+        self.assertEqual(self.outcome([call("other")], rule), "pass")
+
     # --- converter -------------------------------------------------------------
 
     def test_convert_anthropic_messages(self):

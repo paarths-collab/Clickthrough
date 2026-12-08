@@ -23,7 +23,7 @@ import sys
 import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from ct_core import (AGENT_REPORTED, ARTIFACT_TYPES, CAPTURE_TYPES, EXECUTED, assertion_problem,  # noqa: E402
+from ct_core import (AGENT_REPORTED, ARTIFACT_TYPES, EXECUTED, assertion_problem, capture_problem,  # noqa: E402
                      digest, local_file)
 
 LEDGER = '.clickthrough/history.jsonl'
@@ -31,9 +31,13 @@ STABLE_MIN = 3  # consecutive executed receipts of one outcome before a flow rea
 FAIL_ON = ('regressed', 'flaky')
 # Worst first. The overall verdict of a bug that names several flows is the worst of its flows.
 BUG_ORDER = ('regressed', 'fix_not_on_record', 'no_failing_run_before_fix', 'no_passing_run_after_fix',
-             'fix_unproven_same_fingerprint', 'fix_verified')
+             'fix_unproven_same_fingerprint', 'fixed_but_unstable', 'fix_agent_reported_only', 'fix_verified')
 BUG_TEXT = {
-    'fix_verified': 'fix verified',
+    'fix_verified': 'fix verified (an executed failing run before the fix, an executed passing run after it)',
+    'fixed_but_unstable': 'not verified: fixed but unstable (the flow also failed on the passing product '
+                          'fingerprint after the fix)',
+    'fix_agent_reported_only': 'not verified: the fail before or the pass after the fix is only agent-reported; '
+                               'an executed failing run and an executed passing run are needed',
     'no_failing_run_before_fix': 'no failing run on record before the fix',
     'no_passing_run_after_fix': 'no passing run after the fix',
     'regressed': 'regressed (a failing run after the fix passed)',
@@ -139,7 +143,6 @@ def receipt_problems(root, receipt, run_id):
     if not isinstance(artifacts, list) or not artifacts:
         problems.append('no hashed artifacts')
         artifacts = []
-    suffixes = set()
     for artifact in artifacts:
         try:
             path = local_file(root, artifact['path'])
@@ -147,11 +150,13 @@ def receipt_problems(root, receipt, run_id):
                 problems.append(f"artifact type not allowed: {artifact['path']}")
             elif digest(path) != artifact.get('sha256'):
                 problems.append(f"artifact changed since the run: {artifact['path']}")
-            suffixes.add(path.suffix.lower())
         except (OSError, ValueError, TypeError, KeyError) as exc:
             problems.append(f'artifact unusable: {exc}')
-    if source == AGENT_REPORTED and receipt.get('status') == 'pass' and not suffixes & CAPTURE_TYPES:
-        problems.append('agent-reported pass has no captured image, video, trace or recording')
+    # The readiness gate's own capture rule (ct_core.capture_problem), so history and the gate agree.
+    if source == AGENT_REPORTED and receipt.get('status') == 'pass' and all(
+            capture_problem(root, run_id, a.get('path')) for a in artifacts if isinstance(a, dict)):
+        problems.append('agent-reported pass has no capture: an image or video saved under '
+                        f'.clickthrough/runs/{run_id}/ whose content matches its type')
     try:
         meta = json.loads(local_file(root, f'.clickthrough/runs/{run_id}/run.json').read_text())
         if not isinstance(meta, dict) or meta.get('run_id') != run_id or meta.get('product_sha256') != receipt.get('product_sha256'):
@@ -449,13 +454,34 @@ def assess_flow_fix(seq, run, commit):
         result['passing_after_fix'] = describe(passed[0])
         return result
     result['passing_after_fix'] = describe(proving)
+    used = [last_fail, proving]
     later = next((f for f in after if order(f) > order(proving) and f['status'] == 'fail'), None)
     if later:
         result['verdict'] = 'regressed'
         result['failing_after_pass'] = dict(describe(later), same_fingerprint_as_pass=later['product_sha256'] == proving['product_sha256'])
+        used.append(later)
     else:
-        result['verdict'] = 'fix_verified'
-    used = [last_fail, proving] + ([later] if later else [])
+        # Verified needs a runner-executed fail before the fix and a runner-executed pass after it.
+        executed_fails = [f for f in failed if f['evidence_source'] == EXECUTED]
+        executed_proof = executed_fails and next(
+            (f for f in passed if f['evidence_source'] == EXECUTED
+             and f['product_sha256'] != executed_fails[-1]['product_sha256']), None)
+        fingerprints = {proving['product_sha256']}
+        if executed_proof:
+            last_fail, proving = executed_fails[-1], executed_proof
+            result['failing_before_fix'], result['passing_after_fix'] = describe(last_fail), describe(proving)
+            used = [last_fail, proving]
+            fingerprints.add(proving['product_sha256'])
+        # A failure at or after the fix point on the product that then passed: that pass may be luck.
+        unstable = next((f for f in after if f['status'] == 'fail' and f['product_sha256'] in fingerprints), None)
+        if unstable:
+            result['verdict'] = 'fixed_but_unstable'
+            result['failing_on_fixed_product'] = describe(unstable)
+            used.append(unstable)
+        elif not executed_proof:
+            result['verdict'] = 'fix_agent_reported_only'
+        else:
+            result['verdict'] = 'fix_verified'
     result['uses_ledger_only_facts'] = any(f['source'] == 'ledger' for f in used)
     return result
 
@@ -578,7 +604,8 @@ def print_bugs(report):
         for flow_id, r in bug['flows'].items():
             print(f"  {flow_id}: {BUG_TEXT[r['verdict']]}")
             for label, key in (('failing before fix', 'failing_before_fix'), ('passing after fix', 'passing_after_fix'),
-                               ('failing after that pass', 'failing_after_pass')):
+                               ('failing after that pass', 'failing_after_pass'),
+                               ('also failing on the fixed product', 'failing_on_fixed_product')):
                 if key in r:
                     x = r[key]
                     extra = '  (same product fingerprint as the pass: may be flakiness)' if x.get('same_fingerprint_as_pass') else ''
