@@ -795,6 +795,21 @@ class ConvertTest(TempProject):
                 self.assertEqual([a['passed'] for a in data], [True, False])
                 self.assertIn(needle, data[1]['observed'])
 
+    def test_junit_root_counts_more_failures_than_it_records(self):
+        xml = ('<?xml version="1.0"?><testsuites tests="1" failures="0" errors="1">'
+               '<testsuite name="cart"><testcase name="adds"/></testsuite></testsuites>')
+        result, data = self.convert(self.report(xml))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([a['passed'] for a in data], [True, False])
+        self.assertIn('counts 1 errors and failures but only 0', data[1]['observed'])
+        # Consistent counts add nothing, and a test count that differs from the cases listed is not used
+        # (reporters disagree on whether skipped and todo tests count).
+        xml = ('<?xml version="1.0"?><testsuites tests="3" failures="1" errors="0">'
+               '<testsuite name="cart"><testcase name="adds"/><testcase name="pays"><failure>no</failure></testcase>'
+               '</testsuite></testsuites>')
+        _, data = self.convert(self.report(xml))
+        self.assertEqual([a['passed'] for a in data], [True, False])
+
     def test_json_that_is_not_a_known_report_or_has_no_tests(self):
         for label, text, code in (('unknown shape', '{"hello": 1}', 1), ('garbage', 'not json at all', 1),
                                   ('jest none', '{"testResults": []}', 3), ('rspec none', '{"examples": []}', 3),

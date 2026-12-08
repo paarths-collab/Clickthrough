@@ -626,6 +626,17 @@ def junit_suite_errors(root):
                           'outcome': 'error',
                           'message': f'the suite reports {declared} errors and failures but only {failing} '
                                      'test cases failed'})
+    if root.tag == 'testsuites':
+        # The root's own counts are the only trace some producers leave of a test file that failed outside
+        # its cases. A test count is not used: reporters disagree on whether skipped or todo tests count.
+        declared = count_attr(root, 'errors') + count_attr(root, 'failures')
+        failing = sum(1 for case in root.iter('testcase') if any(c.tag in ('error', 'failure') for c in case))
+        failing += sum(1 for suite in suites for child in suite if child.tag in ('error', 'failure'))
+        if declared > failing and not found:
+            found.append({'name': 'every test file runs without errors outside its test cases', 'group': '',
+                          'outcome': 'error',
+                          'message': f'the report counts {declared} errors and failures but only {failing} '
+                                     'are recorded in it'})
     return found
 
 

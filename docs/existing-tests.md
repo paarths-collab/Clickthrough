@@ -174,7 +174,30 @@ ct-adopt.py from-json  report.json --since 2026-01-05T10:00:00Z
   larger than the suite errors already recorded, Playwright top-level `errors`, and
   a JUnit `<error>` or `<failure>` directly under a `<testsuite>` or `errors` plus
   `failures` attributes that count more than the failing test cases in it.
+- A JUnit `<testsuites>` root whose `errors` plus `failures` count more than the
+  failures recorded in the report gets one failed observation too. A differing
+  `tests` count is not used: reporters disagree on whether skipped and todo tests
+  count.
 - `--case-id` and `--check-id` attach those ids to every assertion.
+
+**ct-adopt cannot see a test that is not in the report.** Some reporters leave
+out a test file that failed to load, and leave no count or attribute that shows
+it; the rest of the report then converts as if that file did not exist:
+
+- **jest-junit** by default writes nothing for a file that fails to load (a
+  syntax error, a missing module), and its totals do not count it. Set
+  `reportTestSuiteErrors: true` in its options (or
+  `JEST_JUNIT_REPORT_TEST_SUITE_ERRORS=true`): the file then appears as a suite
+  with an error, which is recorded as a failed observation. Better, use Jest's
+  own `--json --outputFile`, as the wrapper does: it lists the file and the
+  failure. jest-junit also leaves out `test.todo` tests.
+- **mocha-junit-reporter** leaves out pending tests unless `includePending` is
+  set, and writes no report at all when a spec file cannot load (the converter
+  then fails with "report not found").
+
+The wrapper also exits with the test command's own exit code, so a run in which
+a file failed to load still fails the flow; the converted assertions are just
+missing that file.
 
 Text from reports is untrusted. Control characters, ANSI codes and bidirectional
 overrides are removed, whitespace is collapsed, secrets are redacted with the same
