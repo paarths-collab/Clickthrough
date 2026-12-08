@@ -162,7 +162,10 @@ ct-adopt.py from-json  report.json --since 2026-01-05T10:00:00Z
   `--allow-skips` to leave them out; the count is printed on stderr, which the
   runner keeps in `output.txt`.
 - JUnit `failure` and `error` and the other runners' failed states are `passed:
-  false`, with the failure message. A Playwright test that passed only after a
+  false`, with the failure message. When a JUnit element has both a `message`
+  attribute and a body, both are kept: the attribute, then the first and last
+  line of the body (a pytest collection error's attribute is only "collection
+  failure"; the missing module is at the end of the body). A Playwright test that passed only after a
   retry (`flaky`) is `passed: false`.
 - Duplicate test names are prefixed with their class or package.
 - A suite that cannot run (a Jest syntax error, a Go build failure, a Playwright

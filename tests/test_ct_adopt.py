@@ -482,9 +482,22 @@ class ConvertTest(TempProject):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(data, [
             {'expected': 'adds a task', 'observed': 'passed', 'passed': True},
-            {'expected': 'saves', 'observed': 'failed: expected 1 got 2', 'passed': False},
-            {'expected': 'loads', 'observed': 'error: TimeoutError: page.goto', 'passed': False}])
+            {'expected': 'saves', 'observed': 'failed: expected 1 got 2: trace', 'passed': False},
+            {'expected': 'loads', 'observed': 'error: TimeoutError: page.goto: trace', 'passed': False}])
         self.assertIsNone(assertion_problem(data))
+
+    def test_a_short_message_attribute_keeps_the_cause_from_the_body(self):
+        body = ("ImportError while importing test module 'tests/test_cart.py'.\n"
+                'Hint: make sure your test modules/packages have valid Python names.\nTraceback:\n'
+                + '    frame line\n' * 40 + "E   ModuleNotFoundError: No module named 'payments'\n")
+        xml = junit(f'<testcase classname="" name="test_cart"><error message="collection failure">{body}</error></testcase>',
+                    '<testcase name="b"><failure message="test failed">[Error: test failed] {\n  code: 1\n}</failure></testcase>',
+                    '<testcase name="c"><failure message="expected 1 got 2">expected 1 got 2</failure></testcase>')
+        _, data = self.convert(self.report(xml))
+        self.assertTrue(data[0]['observed'].startswith('error: collection failure: ImportError while importing'))
+        self.assertIn("ModuleNotFoundError: No module named 'payments'", data[0]['observed'])
+        self.assertEqual(data[1]['observed'], 'failed: test failed: [Error: test failed] { ... code: 1')
+        self.assertEqual(data[2]['observed'], 'failed: expected 1 got 2')  # nothing repeated
 
     def test_testsuites_root_and_case_ids(self):
         xml = junit('<testsuite><testcase name="t1"/></testsuite><testsuite><testcase name="t2"/></testsuite>', root='testsuites')

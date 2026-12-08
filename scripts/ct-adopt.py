@@ -626,12 +626,31 @@ def junit_results(data, since=None, notes=None):
         for tag, label in (('error', 'error'), ('failure', 'failed'), ('skipped', 'skipped')):
             if tag in kids:
                 outcome = label
-                message = kids[tag].get('message') or (kids[tag].text or '')
+                message = element_message(kids[tag])
                 break
         results.append({'name': case.get('name') or '(unnamed test)', 'group': case.get('classname') or '',
                         'outcome': outcome, 'message': message})
     results.extend(junit_suite_errors(root))
     return results
+
+
+def element_message(element):
+    """The message attribute and the body of a JUnit <failure>, <error> or <skipped>, both kept.
+
+    A short attribute often says only what kind of thing failed ("collection failure", "test failed") while
+    the body holds the cause. Messages are capped later, so from the body take its first line and its last
+    line (where Python tracebacks and pytest's "E " lines put the exception), skipping what the attribute
+    already says. With no attribute, the whole body is the message, as before."""
+    message = ' '.join((element.get('message') or '').split())
+    body = element.text or ''
+    lines = [line.strip() for line in body.splitlines() if re.search(r'\w\w', line)]  # not a lone "}"
+    if not message:
+        return body
+    detail = []
+    for line in lines[:1] + lines[-1:] if len(lines) > 1 else lines:
+        if line not in message and line not in detail:
+            detail.append(line)
+    return message + (': ' + ' ... '.join(detail) if detail else '')
 
 
 def count_attr(element, name):
@@ -653,7 +672,7 @@ def junit_suite_errors(root):
             if child.tag in ('error', 'failure'):
                 found.append({'name': f'suite {label} runs without errors outside its test cases', 'group': '',
                               'outcome': 'error',
-                              'message': child.get('message') or (child.text or '') or f'<{child.tag}> on the suite'})
+                              'message': element_message(child) or f'<{child.tag}> on the suite'})
         declared = count_attr(suite, 'errors') + count_attr(suite, 'failures')
         failing = sum(1 for case in suite.iter('testcase') if any(c.tag in ('error', 'failure') for c in case))
         if declared > failing:
