@@ -6,7 +6,8 @@ Usage:
 
 Walks the source tree and lists, with file:line:
     page        UI routes and screens (see "Pages from client-side routers" below)
-    route       HTTP / RPC endpoints (method + path)
+    route       HTTP / RPC endpoints (method + path), GraphQL fields, tRPC procedures,
+                server actions, real-time message handlers
     cli         command-line commands and subcommands
     mcp_tool    tools an AI agent can call
     job         scheduled jobs, queues, workers, cron
@@ -45,10 +46,148 @@ Remix / React Router v7 also `loader` = GET and `action` = POST route items):
               Remix nested-folder (v1) routes, remix.config.js overrides, Expo
               +api and +not-found files, Vue / Nuxt auto-routes outside pages/,
               and any other router.
+
+API surfaces beyond plain HTTP routes (static text analysis, route items):
+    GRAPHQL query|mutation|subscription <field>
+              Detected  fields of `type Query/Mutation/Subscription` (also
+                        `extend type`, and the root names a `schema { }` block
+                        gives) in .graphql / .gql files and in gql`...` /
+                        graphql`...` templates; NestJS @Query / @Mutation /
+                        @Subscription methods in files importing @nestjs/graphql
+                        (name option, then a literal first argument, then the
+                        method name); `Query: {` / `Mutation: {` /
+                        `Subscription: {` resolver maps in files that mention
+                        resolvers, typeDefs, graphql or apollo. Not read as
+                        resolvers: a map inside a `typePolicies` object, any
+                        map in a file that imports a GraphQL client (@apollo/client,
+                        urql, graphql-request, relay-runtime) and no server
+                        package, and keys whose value is not a function, object
+                        or name (`merge: true`, `keyFields: []`).
+              Could not determine: a NestJS `name` option that is not a string
+                        literal, resolvers spread in from another object,
+                        computed resolver names.
+    TRPC query|mutation|subscription <key>
+              Detected  `key: <...>procedure.input(...).query|mutation|
+                        subscription(...)` call chains in files that mention
+                        trpc. Only the leaf key is used: nested router prefixes
+                        are not composed.
+    ACTION <function>
+              Detected  exported async functions of a file that starts with
+                        'use server', `export const x = wrapper(... async ...)`
+                        (also a chain such as `client.schema(s).action(async ...)`),
+                        and async functions whose first statement is 'use server'.
+              Could not determine: re-exports and unnamed default exports (also
+                        `export default wrapper(async ...)`) in a 'use server' file,
+                        and an anonymous async function or arrow that starts with
+                        'use server' (inline `action={async (fd) => { 'use server' ...`).
+    WS <event>
+              Detected  .on / .once handlers on socket / io / ws / wss / client /
+                        nsp / *Socket receivers and @SubscribeMessage handlers
+                        in files that import socket.io, ws or @nestjs/websockets
+                        (or create a WebSocketServer). Lifecycle events
+                        (connection, disconnect, error, close, ...) are skipped.
+              Could not determine: event names that are not string literals.
+
+Server route DSLs (static text analysis, route items; METHOD is ANY when the DSL does not fix one):
+    Rails     .rb files that contain `routes.draw`: get / post / put / patch / delete / match
+              with a literal path (a symbol, as in `post :archive`, is the path too), resources
+              (ANY /x and ANY /x/:id), resource, root and mount (ANY plus a note). Prefixes come
+              from the do / end blocks of the same file: namespace, scope with a path, resources
+              (children under /x/:x_id; the name minus a trailing s, or :id when it has none),
+              member and collection. Any other block adds nothing. A statement that ends in a
+              comma, an opening parenthesis or a backslash goes on with the next line. A
+              `concern :c do ... end` block lists nothing itself; `resources :x, concerns: :c` (or
+              `concerns: [:a, :b]`) lists the concern's routes under /x/:x_id, and a concern name
+              not defined in the file is reported as could not determine. `path: 'p'` on resources
+              gives /p as the URL segment (children still use :x_id).
+              Not read: only: and except: (a resources line lists its index and member path whatever
+              they narrow down), the routes of a mounted engine or app, and files pulled in by
+              draw(:name). Reported as could not determine: paths that are not string literals,
+              a path: option that is not a literal (the resource itself is not listed and its
+              children get <unresolved prefix>), concerns used inside another concern.
+    Phoenix   .ex / .exs files that contain `Phoenix.Router` or `, :router`: live (GET), get / post /
+              put / patch / delete / head / options, resources (ANY /x and ANY /x/:id), forward,
+              with scope "/prefix" and scope path: "/prefix" blocks; a statement that ends in a comma
+              goes on with the next line. Routes nested inside a resources block are listed
+              without the parent's path (reported as could not determine).
+    ASP.NET   .cs controllers: [Route] / [RoutePrefix] on the class, [HttpGet("tpl")] and the other
+              verbs or [Route] on actions, with [controller], [action] and [Area]-based [area]
+              tokens; a template starting with / or ~/ replaces the class template. In a class with a
+              route, a public method without a verb attribute (it returns IActionResult, ActionResult,
+              IResult, or the class derives from Controller / ControllerBase; not [NonAction]) is ANY at
+              the class template. A controller without a route of its own takes the [Route] of its base
+              class when a class of that name in the scan has one; a base class that is not in the scan
+              (or has a computed route) lists the actions as `METHOD <unresolved prefix>/...` and is
+              reported as could not determine. A `class XController` with no route attribute and no such
+              base is conventional routing and is reported as could not determine, as are templates that
+              are not string literals. Nested types and the word class in a string do not end a controller.
+    Go        .go files: `.GET("/x"` (gin, echo) and `.Get("/x"` (chi) and the other verbs, `.Any`,
+              `.Handle` and `.HandleFunc` (ANY; a Go 1.22 pattern such as "GET /a/{id}" gives its method),
+              only on a receiver that is a router (see "Which calls are routes"), or on http for the
+              default mux (`http.Handle`, `http.HandleFunc`). A group assigned
+              from `X.Group("/p")` or `X.PathPrefix("/p").Subrouter()` adds its prefix, so
+              `v1 := r.Group("/v1"); v1.GET("/items", h)` is GET /v1/items. Not composed: chi `.Route` and
+              `.Mount` closures and groups handed to other functions (reported as could not determine);
+              a name assigned two different prefixes in one file is listed under <unresolved prefix>. A
+              path that is not one whole string literal (`"/a/" + id`, a variable, fmt.Sprintf) on a router
+              is reported as could not determine, and so is a Group / Route / Mount prefix that is not one.
+    DRF       `router.register(r'users', ViewSet)` in .py files, when `router` is assigned from
+              DefaultRouter() or SimpleRouter() in the same file: ANY /users/ and ANY /users/{pk}/.
+              The prefix of include(router.urls) is not composed; a prefix that is not a string
+              literal is reported as could not determine. A register on a NestedSimpleRouter(parent,
+              r'p', lookup='l') whose parent is such a router of the file gives /p/{l_pk}/x/; on any
+              other router class, `ANY <unresolved prefix>/x/`; both reported as could not determine
+              unless composed. A register on a name that looks like a router and is not created from a
+              router class in the file is reported as could not determine and lists nothing.
+    Nuxt      server/api and server/routes files (Nitro) when the nearest package.json lists nuxt or
+              nitropack: the file path gives the route and a .get / .post / ... suffix the method.
+              Not read: server/middleware, [[optional]] segments, and routes added by modules.
+    SvelteKit `+server.ts` / `+server.js` under routes/: the folder path is the URL ((group) dropped,
+              [x] -> :x, [[x]] -> :x?, [...rest] -> *rest) and each exported GET / POST / PUT /
+              PATCH / DELETE / OPTIONS / HEAD is a method; `fallback` is ANY.
+
+Which calls are routes (Python, JavaScript / TypeScript, Go): a call is a route only when its receiver is
+demonstrably an app or router object, so `row.get("count")`, `cache.get("/x")` and `client.Get("/x")` are not.
+    Python    `NAME = FastAPI() | APIRouter() | Flask() | Blueprint() | Quart() | Sanic()` in the same file, or
+              a name imported from a project module that defines one (re-exports are followed). Decorators
+              `@NAME.get | post | ... | route | api_route | websocket` and the calls `add_url_rule` and
+              `add_api_route` give METHOD path (a websocket is WS). `include_router`, `register_blueprint` and
+              `mount` in non-test files compose prefixes, an app mounted twice is listed under both paths,
+              and a Flask `url_prefix` given at registration replaces the blueprint's own. A name imported
+              from a module that is not in the project counts only for a path that starts with "/" in a
+              file importing fastapi, flask, quart, sanic or starlette. Django `path(` / `re_path(` / `url(`
+              give ANY /x in files importing django.urls.
+    JS / TS   a name assigned from express(), express.Router(), Router(), fastify(), new Hono(), new Elysia(),
+              polka() or restify.createServer(), a parameter typed Express / Application / Router /
+              FastifyInstance / Hono, a parameter named fastify, or a parameter named app or router in a file
+              that imports a server framework. `NAME.route('/x').get(...).post(...)` gives one item per verb.
+              `P.use('/p', NAME)` and Hono `P.route('/p', NAME)` compose the prefix when NAME is a router of
+              the same file; a router that is imported or required, and Fastify `register(X, { prefix })`,
+              are reported as could not determine, as is a route path that is not a string literal.
+A route whose prefix cannot be followed (a router never included or mounted, a computed prefix, a mount of an
+imported router) is listed as `METHOD <unresolved prefix>/path`, never with a guessed path, and the object is
+reported as could not determine.
+
+Scan limits: a file is reported as "no static adapter" only when it can declare
+entry points that nothing here reads: OpenAPI / Swagger documents, serverless.yml,
+.proto files, GitHub workflows with a schedule, and routes.yml, cron.yaml, app.yaml.
+An OpenAPI / Swagger document is told by a top-level `openapi` or `swagger` key wherever it
+is in the file (a UTF-8 BOM is ignored; a JSON file over the size limit is searched for the key
+as text, so a nested occurrence counts too). A code file over the size limit, and a JSON or
+YAML file over MAX_STREAM, is reported as "file exceeds scan size limit".
+
+--json output is in a stable order (two scans of the same tree are byte-identical)
+and carries `items_sha256` and `items_count`: the digest and number of the non-test
+items as (kind, what, file, source), with the scan limits as (file, reason), line
+numbers left out. `ct-approve.py inventory` records them, so the review pins the digest
+and the count of the entries the reviewer saw; `ct-approve.py list` compares them with
+the current inventory. The evaluate gate does not read the pin yet: it still goes by the
+product fingerprint, so the pin does not by itself keep a review current across edits.
 """
 import argparse
 import ast
 from ct_core import identity
+import hashlib
 import json
 import os
 import posixpath
@@ -83,31 +222,17 @@ def is_test_path(rel):
         return not ROUTE_DIR.search(rel[:before + 1])
     return False
 MAX_BYTES = 1_500_000
+MAX_STREAM = 200_000_000  # a data file (JSON, YAML) is read to the end, in pieces, up to this size
 
 M = r"(get|post|put|patch|delete|options|head|all)"
-def flask_route(m):
-    """@app.route('/x', methods=['POST', 'GET']) -> one entry per method; @app.get('/x') -> GET."""
-    if m.group(1):
-        return f"{m.group(1).upper()} {m.group(2)}"
-    methods = re.search(r"methods\s*=\s*[\[(]([^\])]*)[\])]", m.string)
-    if methods:
-        names = [n.strip(" '\"").upper() for n in methods.group(1).split(",") if n.strip(" '\"")]
-        if names:
-            return f"{'|'.join(names)} {m.group(2)}"
-    return f"GET {m.group(2)}"  # Flask's default when methods is not given
-
-
 PATTERNS = [
     # ---- HTTP routes ----------------------------------------------------
     ("route", re.compile(r"\b(?:app|router|server|api|r|e|g|mux|fastify)\s*\.\s*" + M +
                          r"\s*\(\s*['\"`]([^'\"`]+)", re.I), lambda m: f"{m.group(1).upper()} {m.group(2)}"),
-    ("route", re.compile(r"@(?:app|router|bp|blueprint|api|\w+_router)\s*\.\s*(?:route|" + M +
-                         r")\s*\(\s*['\"]([^'\"]+)", re.I), flask_route),
     ("route", re.compile(r"@(Get|Post|Put|Patch|Delete|Request)Mapping\s*\(\s*(?:value\s*=\s*|path\s*=\s*)?['\"]?([^'\")]*)"),
      lambda m: f"{m.group(1).upper().replace('REQUEST', 'ANY')} {m.group(2) or '/'}"),
     ("route", re.compile(r"@(Get|Post|Put|Patch|Delete|All)\s*\(\s*['\"]?([^'\")]*)"),
      lambda m: f"{m.group(1).upper()} {m.group(2) or '/'}"),
-    ("route", re.compile(r"\b(?:path|re_path|url)\s*\(\s*r?['\"]([^'\"]*)['\"]\s*,"), lambda m: f"ANY /{m.group(1)}"),
     ("route", re.compile(r"\b(get|post|put|patch|delete)\s+['\"](/[^'\"]*)['\"]"), lambda m: f"{m.group(1).upper()} {m.group(2)}"),
     ("route", re.compile(r"\bHandleFunc\s*\(\s*\"([^\"]+)\""), lambda m: f"ANY {m.group(1)}"),
     ("route", re.compile(r"\.route\s*\(\s*\"([^\"]+)\"\s*,\s*(get|post|put|patch|delete)"),
@@ -120,8 +245,8 @@ PATTERNS = [
      lambda m: f"{m.group(1).upper()} {m.group(2)}"),
     ("route", re.compile(r"method\s*===?\s*['\"](GET|POST|PUT|PATCH|DELETE)['\"]\s*&&\s*\(?\s*\w+\s*=\s*\w+\.match\(\s*/\^?((?:\\/|[^/])+)/", re.I),
      lambda m: f"{m.group(1).upper()} {m.group(2).replace(chr(92), '')}"),
-    ("route", re.compile(r"^\s*export\s+(?:async\s+)?(?:function|const)\s+(GET|POST|PUT|PATCH|DELETE)\b"),
-     lambda m: f"{m.group(1)} <file route>"),
+    ("route", re.compile(r"^\s*export\s+(?:async\s+)?(?:function|const)\s+(GET|POST|PUT|PATCH|DELETE|OPTIONS|HEAD|fallback)\b"),
+     lambda m: f"{'ANY' if m.group(1) == 'fallback' else m.group(1)} <file route>"),
     # ---- CLI ------------------------------------------------------------
     ("cli", re.compile(r"\.add_parser\s*\(\s*['\"]([^'\"]+)"), lambda m: m.group(1)),
     ("cli", re.compile(r"@(?:\w+\.)?(?:command|group)\s*\(\s*(?:name\s*=\s*)?['\"]?([\w:-]*)"), lambda m: m.group(1) or "<command>"),
@@ -157,6 +282,15 @@ PATTERNS = [
      lambda m: m.group(1)),
 ]
 
+GENERIC_ROUTE = PATTERNS[0][1]  # any receiver named app / router / r / ...: kept for languages without a receiver reader
+JS_ROUTE_EXT = {".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs"}
+
+
+def reader_owns(ext, kind, pattern):
+    """True when a route reader (Python, JavaScript, Go), not this line pattern, finds the routes of a file of this type."""
+    return kind == "route" and (ext == ".go" or ext in JS_ROUTE_EXT | {".py"} and pattern is GENERIC_ROUTE)
+
+
 def page_from_path(rel):
     rel = rel.replace(os.sep, "/")
     m = re.search(r"(?:^|/)app/(.*?)/?page\.(tsx|jsx|ts|js|mdx)$", rel)
@@ -182,7 +316,21 @@ def api_from_path(rel):
     m = re.search(r"(?:^|/)pages/(api/.+)\.(ts|js)$", rel)
     if m:
         return "/" + re.sub(r"/?index$", "", m.group(1))
+    m = re.search(r"(?:^|/)routes/(.*?)/?\+server\.(ts|js)$", rel)
+    if m:  # SvelteKit
+        return "/" + "/".join(sveltekit_segments(m.group(1)))
     return None
+
+
+def sveltekit_segments(path):
+    """URL segments of a SvelteKit route folder: (group) dropped, [x=matcher] -> :x, [[x]] -> :x?, [...x] -> *x."""
+    parts = []
+    for seg in path.split("/"):
+        if seg and not (seg.startswith("(") and seg.endswith(")")):
+            seg = re.sub(r"\[\[(\w+)(?:=\w+)?\]\]", r":\1?", seg)
+            seg = re.sub(r"\[\.\.\.(\w+)(?:=\w+)?\]", r"*\1", seg)
+            parts.append(re.sub(r"\[(\w+)(?:=\w+)?\]", r":\1", seg))
+    return parts
 
 
 # ---- client-side routers and file-route frameworks -------------------------
@@ -336,14 +484,14 @@ def frame_base(frame, named, depth):
     return "" if ancestor is None else frame_path(ancestor, named, depth + 1)
 
 
-def match_brace(text, j, limit):
-    """Index just past the } that closes the { at text[j]."""
+def match_brace(text, j, limit, pair="{}"):
+    """Index just past the closing bracket that matches the opening one at text[j]."""
     depth = 0
     while j < limit:
         if text[j] in "'\"`":
             j = skip_string(text, j)
             continue
-        depth += 1 if text[j] == "{" else -1 if text[j] == "}" else 0
+        depth += 1 if text[j] == pair[0] else -1 if text[j] == pair[1] else 0
         j += 1
         if depth == 0:
             return j
@@ -610,39 +758,1336 @@ def add_client_routes(client, found, seen, diagnostics):
                 diagnostics.append(entry)
 
 
+# ---- GraphQL, tRPC, server actions and real-time handlers ------------------
+# Each reader returns (items, notes): items are (what, offset), notes are
+# (offset, reason) for what the text does not settle.
+SPACE = re.compile(r"\s*")
+SDL_EXT = {".graphql", ".gql"}
+JS_EXT = CLIENT_EXT | {".svelte"}
+GQL_KINDS = {"Query": "query", "Mutation": "mutation", "Subscription": "subscription"}
+RESOLVER_KEY = re.compile(r"""(?:async\s+)?\*?\s*(?:([A-Za-z_$][\w$]*)|'([^'\\\n]*)'|"([^"\\\n]*)")\s*(?=[(:,}])""")
+RESOLVER_VALUE = re.compile(r"\s*:\s*(?:async\b|function\b|\(|\{|(?!(?:true|false|null|undefined)\b)[A-Za-z_$])")  # a function, object or name
+GQL_IMPORT = r"""(?:\bfrom\s*|\brequire\s*\(\s*|\bimport\s*)['"](?:%s)(?:/[\w./-]*)?['"]"""
+GQL_CLIENT = re.compile(GQL_IMPORT % r"@apollo/client|urql|@urql/[\w.-]+|graphql-request|relay-runtime")
+GQL_SERVER = re.compile(GQL_IMPORT % r"@apollo/server|apollo-server[\w-]*|graphql-yoga|@graphql-tools/[\w.-]+|mercurius|"
+                        r"graphql-http|express-graphql|type-graphql|@nestjs/graphql")
+TYPE_POLICIES = re.compile(r"\btypePolicies\b\s*(?:(?::[^=\n{]*)?=|:)\s*\{")
+TRPC_KEY = re.compile(r"""(?:([A-Za-z_$][\w$]*)|'([^'\\\n]*)'|"([^"\\\n]*)")\s*:\s*"""
+                      r"""(?:[A-Za-z_$][\w$]*\s*\.\s*)*[\w$]*[Pp]rocedure(?![\w$])""")
+WS_IMPORT = re.compile(r"""(?:\bfrom\s*|\brequire\s*\(\s*|\bimport\s*)['"](?:socket\.io|ws|@nestjs/websockets)['"]|"""
+                       r"""\bnew\s+WebSocketServer\b|\bWebSocket\.Server\b""")
+WS_RECEIVER = re.compile(r"(?:\b(?:socket|io|ws|wss|client|nsp)\b|\b[\w$]*[sS]ocket\b|\bio\s*\.\s*of\s*\([^()]*\))"
+                         r"\s*\.\s*(?:on|once)\s*\(\s*")
+WS_LIFECYCLE = {"connection", "connect", "disconnect", "disconnecting", "error", "close", "open", "ping", "pong",
+                "upgrade", "headers", "listening", "new_namespace", "connect_error", "newListener",
+                "removeListener", "wsClientError", "redirect", "unexpected-response"}
+ADAPTER_FILES = {"serverless.yml", "serverless.yaml", "routes.yml", "routes.yaml", "cron.yaml", "app.yaml"}
+OPENAPI_YAML = re.compile(r"""^["']?(?:openapi|swagger)["']?\s*:""", re.M)
+
+
+def sdl_mask(text):
+    """GraphQL SDL with # comments and string descriptions replaced by spaces; line numbers stay valid."""
+    out, i, n = list(text), 0, len(text)
+    while i < n:
+        if text.startswith('"""', i):
+            j = text.find('"""', i + 3)
+            j = n if j < 0 else j + 3
+        elif text[i] == '"':
+            j = skip_string(text, i)
+        elif text[i] == "#":
+            j = text.find("\n", i)
+            j = n if j < 0 else j
+        else:
+            i += 1
+            continue
+        for k in range(i, j):
+            if out[k] != "\n":
+                out[k] = " "
+        i = j
+    return "".join(out)
+
+
+def sdl_fields(text):
+    """(what, offset) for each field of the Query / Mutation / Subscription types of GraphQL SDL text."""
+    text = sdl_mask(text)
+    n = len(text)
+    roots = {}
+    for m in re.finditer(r"\bschema\s*\{", text):  # a schema block names the root types and replaces the defaults
+        body = text[m.end():match_brace(text, m.end() - 1, n)]
+        roots.update({name: kind for kind, name in re.findall(r"\b(query|mutation|subscription)\s*:\s*(\w+)", body)})
+    roots = roots or GQL_KINDS
+    items = []
+    for m in re.finditer(r"\btype\s+(\w+)(?:(?!\btype\b)[^{}])*\{", text):
+        kind = roots.get(m.group(1))
+        if not kind:
+            continue
+        end, i, braces, parens = match_brace(text, m.end() - 1, n), m.end(), 0, 0
+        while i < end - 1:
+            word = IDENT.match(text, i)
+            if word:  # a field is a name followed by ( or : at the top of the block; arguments and directives are not
+                if not braces and not parens and text[i - 1] != "@" and re.compile(r"\s*[(:]").match(text, word.end()):
+                    items.append((f"GRAPHQL {kind} {word.group()}", i))
+                i = word.end()
+                continue
+            braces += 1 if text[i] == "{" else -1 if text[i] == "}" else 0
+            parens += 1 if text[i] == "(" else -1 if text[i] == ")" else 0
+            i += 1
+    return items
+
+
+def nest_method(text, i):
+    """Name of the method declared after the decorator that ends at text[i], or None (a parameter decorator)."""
+    while True:
+        i = SPACE.match(text, i).end()
+        decorator = re.compile(r"@[\w$.]+").match(text, i)
+        if not decorator:
+            break
+        i = decorator.end()
+        if text.startswith("(", i):
+            i = match_brace(text, i, len(text), "()")
+    m = re.compile(r"(?:(?:public|private|protected|static|async|override)\s+)*([A-Za-z_$][\w$]*)\s*[(<]").match(text, i)
+    return m.group(1) if m else None
+
+
+def resolver_map_fields(text, brace, kind):
+    """(items, notes) for the top-level keys of the resolver object whose { is at text[brace]."""
+    items, notes = [], []
+    end, i, depth = match_brace(text, brace, len(text)), brace + 1, 0
+    while i < end - 1:
+        c = text[i]
+        if depth == 0 and not c.isspace() and prev_significant(text, i) in ("{", ","):
+            key = RESOLVER_KEY.match(text, i)
+            if key:
+                option = text.startswith(":", key.end()) and not RESOLVER_VALUE.match(text, key.end())  # `merge: true`, `keyFields: []`
+                if not option:
+                    items.append((f"GRAPHQL {kind} " + next(g for g in key.groups() if g is not None), i))
+                i = key.end()
+                continue
+            if text.startswith("...", i):
+                notes.append((i, "resolvers are spread in from another object"))
+                i += 3
+                continue
+            if c == "[":
+                notes.append((i, "resolver field name is computed"))
+        if c in "'\"`":
+            i = skip_string(text, i)
+            continue
+        depth += 1 if c in "({[" else -1 if c in ")}]" else 0
+        i += 1
+    return items, notes
+
+
+def graphql_items(text):
+    items, notes, n = [], [], len(text)
+    for m in re.finditer(r"\b(?:gql|graphql)\s*`", text):
+        end = skip_string(text, m.end() - 1)
+        items += [(what, m.end() + offset) for what, offset in sdl_fields(text[m.end():end - 1])]
+    if "@nestjs/graphql" in text:
+        for m in re.finditer(r"^[ \t]*@(Query|Mutation|Subscription)\s*\(", text, re.M):
+            close = match_brace(text, m.end() - 1, n, "()")
+            method, args, at = nest_method(text, close), text[m.end():close - 1], m.start(1) - 1
+            if method is None:
+                continue  # @Query() as a parameter decorator, not a resolver
+            option = re.search(r"\bname\s*:\s*", args)
+            first = SPACE.match(args, 0).end()
+            if option:
+                name = literal_string(args, option.end())
+            elif args[first:first + 1] in ("'", '"', "`"):
+                name = literal_string(args, first)
+            else:
+                name = method
+            if name is None:
+                notes.append((at, "GraphQL field name is computed"))
+            else:
+                items.append((f"GRAPHQL {GQL_KINDS[m.group(1)]} {name}", at))
+    # A file that only imports a GraphQL client (Apollo Client's typePolicies, urql, relay) holds cache config, not resolvers.
+    server = GQL_SERVER.search(text) or js_imports(text, "graphql") and re.search(r"\b(?:makeExecutableSchema|buildSchema)\b", text)
+    policies = [(m.end(), match_brace(text, m.end() - 1, n)) for m in TYPE_POLICIES.finditer(text)]
+    if re.search(r"resolvers|typedefs|graphql|apollo", text, re.I) and not (GQL_CLIENT.search(text) and not server):
+        for m in re.finditer(r"\b(Query|Mutation|Subscription)\s*:\s*\{", text):
+            if prev_significant(text, m.start()) in ("{", ",") and not any(a <= m.start() < b for a, b in policies):
+                found, found_notes = resolver_map_fields(text, m.end() - 1, GQL_KINDS[m.group(1)])
+                items += found
+                notes += found_notes
+    return items, notes
+
+
+def trpc_kind(text, i):
+    """query, mutation or subscription: where the call chain that continues at text[i] ends, or None."""
+    while True:
+        i = SPACE.match(text, i).end()
+        if not text.startswith(".", i):
+            return None
+        step = IDENT.match(text, SPACE.match(text, i + 1).end())
+        if not step:
+            return None
+        i = SPACE.match(text, step.end()).end()
+        if text.startswith("(", i):
+            if step.group() in ("query", "mutation", "subscription"):
+                return step.group()
+            i = match_brace(text, i, len(text), "()")
+
+
+def trpc_items(text):
+    items = []
+    if "trpc" in text.lower():
+        for m in TRPC_KEY.finditer(text):
+            kind = trpc_kind(text, m.end()) if prev_significant(text, m.start()) in ("{", ",") else None
+            if kind:
+                items.append((f"TRPC {kind} " + next(g for g in m.groups() if g is not None), m.start()))
+    return items, []
+
+
+def has_use_server_body(text, i):
+    """True when the function whose parameter list ends at text[i] starts with a 'use server' statement."""
+    i = SPACE.match(text, i).end()
+    if text.startswith(":", i):  # TypeScript return type: the body is the first { outside <...>
+        angle = 0
+        while i < len(text) and not (text[i] == "{" and angle <= 0):
+            angle += 1 if text[i] == "<" else -1 if text[i] == ">" and text[i - 1] != "=" else 0
+            i += 1
+    i = SPACE.match(text, i).end()
+    if text.startswith("=>", i):
+        i = SPACE.match(text, i + 2).end()
+    return bool(re.compile(r"""\{\s*(['"])use server\1""").match(text, i))
+
+
+CALL = re.compile(r"\s*[A-Za-z_$][\w$]*(?:\s*\.\s*[A-Za-z_$][\w$]*)*\s*(?:<[^()]*>)?\s*\(")
+CHAINED_CALL = re.compile(r"\s*\.\s*[A-Za-z_$][\w$]*\s*(?:<[^()]*>)?\s*\(")
+
+
+def wraps_async(text, i):
+    """True when the expression at text[i] is a call, or a chain of calls (a.b(x).c(y)), with an async function among its arguments."""
+    found, call = False, CALL.match(text, i)
+    while call:
+        i = match_brace(text, call.end() - 1, len(text), "()")
+        found = found or bool(re.search(r"\basync\b", text[call.end():i]))
+        call = CHAINED_CALL.match(text, i)
+    return found
+
+
+def action_items(text):
+    items, notes, names = [], [], set()
+    if not re.search(r"""(['"])use server\1""", text):
+        return items, notes
+    n = len(text)
+
+    def add(name, offset):
+        if name not in names:
+            names.add(name)
+            items.append((f"ACTION {name}", offset))
+
+    if re.match(r"""\s*(['"])use server\1\s*;?""", text):
+        unnamed = "server action exported without a name here"
+        for m in re.finditer(r"^[ \t]*export\s+(?:default\s+)?async\s+function\s*\*?\s*([A-Za-z_$][\w$]*)?\s*[(<]", text, re.M):
+            if m.group(1):
+                add(m.group(1), m.start())
+            else:
+                notes.append((m.start(), unnamed))
+        for m in re.finditer(r"^[ \t]*export\s+(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=]+)?=\s*", text, re.M):
+            if re.compile(r"async\b").match(text, m.end()) or wraps_async(text, m.end()):  # = async () => {} or = wrapper(schema, async () => {})
+                add(m.group(1), m.start())
+        for m in re.finditer(r"^[ \t]*export\s+default\s+async\b(?!\s*function\b)|^[ \t]*export\s*[{*]", text, re.M):
+            notes.append((m.start(), unnamed))
+        for m in re.finditer(r"^[ \t]*export\s+default\s+(?!async\b)", text, re.M):
+            if wraps_async(text, m.end()):
+                notes.append((m.start(), unnamed))
+    named = set()  # where the `async` of each action named above starts
+    for m in re.finditer(r"\basync\s+function\s*\*?\s*([A-Za-z_$][\w$]*)\s*(?:<[^()]*>)?\s*\(", text):
+        if has_use_server_body(text, match_brace(text, m.end() - 1, n, "()")):
+            add(m.group(1), m.start())
+            named.add(m.start())
+    for m in re.finditer(r"\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=]+)?=\s*(async)\s*(?:(\()|[A-Za-z_$][\w$]*(?=\s*=>))", text):
+        if has_use_server_body(text, match_brace(text, m.end() - 1, n, "()") if m.group(3) else m.end()):
+            add(m.group(1), m.start())
+            named.add(m.start(2))
+    for m in re.finditer(r"\basync\s*(?:function\s*\*?\s*(?=\()|(?=\()|[A-Za-z_$][\w$]*(?=\s*=>))", text):  # no name to list
+        params = match_brace(text, m.end(), n, "()") if text.startswith("(", m.end()) else m.end()
+        if m.start() not in named and has_use_server_body(text, params):
+            notes.append((m.start(), "inline server action without a name"))
+    return items, notes
+
+
+def ws_items(text):
+    items, notes = [], []
+    if not WS_IMPORT.search(text):
+        return items, notes
+    for m in WS_RECEIVER.finditer(text):
+        event = literal_string(text, m.end())
+        if event is None:
+            notes.append((m.start(), "event name is computed"))
+        elif event not in WS_LIFECYCLE:
+            items.append((f"WS {event}", m.start()))
+    for m in re.finditer(r"@SubscribeMessage\s*\(\s*", text):
+        event = literal_string(text, m.end())
+        if event is None:
+            notes.append((m.start(), "event name is computed"))
+        else:
+            items.append((f"WS {event}", m.start()))
+    return items, notes
+
+
+# ---- JavaScript / TypeScript servers: routes only on an app or router object -
+JS_NAME = r"[A-Za-z_$][\w$]*"
+JS_VERBS = r"get|post|put|patch|delete|options|head|all"
+JS_SERVERS = ("express", "fastify", "koa", "koa-router", "@koa/router", "hono", "elysia", "polka", "restify")
+JS_ASSIGN = r"(?<![\w$.])(" + JS_NAME + r")\s*(?::[^=;()]+?)?\s*=(?!=)\s*(?:await\s+)?"
+
+
+def js_imports(text, *modules):
+    """True when the file imports or requires one of the modules (or a path inside it)."""
+    names = "|".join(re.escape(m) for m in modules)
+    return bool(re.search(r"""(?:\bfrom\s*|\brequire\s*\(\s*|\bimport\s*)['"](?:""" + names + r""")(?:/[\w./-]*)?['"]""", text))
+
+
+def js_imported_names(text):
+    """Names the file brings in with import or require."""
+    names = set()
+    for m in re.finditer(r"""\bimport\s+([^'";]+?)\s+from\s*['"]|\b(?:const|let|var)\s+(\{[^}]*\}|""" + JS_NAME + r""")\s*=\s*require\s*\(""", text):
+        names.update(set(re.findall(JS_NAME, m.group(1) or m.group(2))) - {"as", "type"})
+    return names
+
+
+def split_args(text):
+    """The top-level comma-separated arguments of a call, given the text between its parentheses."""
+    parts, depth, start, i = [], 0, 0, 0
+    while i < len(text):
+        if text[i] in "'\"`":
+            i = skip_string(text, i)
+            continue
+        depth += 1 if text[i] in "([{" else -1 if text[i] in ")]}" else 0
+        if text[i] == "," and depth == 0:
+            parts.append(text[start:i])
+            start = i + 1
+        i += 1
+    return [p.strip() for p in parts + [text[start:]] if p.strip()]
+
+
+def join_prefix(*parts):
+    """'/a/b' from path parts; '' when they are all empty."""
+    return "".join("/" + p.strip("/") for p in parts if p.strip("/"))
+
+
+def js_routers(text):
+    """name -> own prefix, for each variable or parameter of the file that holds an app or router object."""
+    routers = {}
+    constructors = [r"express\s*(?:\.\s*Router\s*)?\(", r"polka\s*\(", r"restify\s*\.\s*createServer\s*\(",
+                    r"new\s+Hono\b[^(]*\(", r"new\s+Elysia\s*\("]
+    if js_imports(text, "express", "koa-router", "@koa/router"):
+        constructors.append(r"(?:new\s+)?Router\s*\(")
+    if js_imports(text, "fastify"):
+        constructors.append(r"[Ff]astify\s*\(")
+    for m in re.finditer(JS_ASSIGN + "(?:" + "|".join(constructors) + ")", text):
+        end = match_brace(text, m.end() - 1, len(text), "()")
+        own = (re.compile(r"""\s*\.\s*basePath\s*\(\s*(['"])([^'"]*)\1""").match(text, end) if "Hono" in m.group(0)
+               else re.search(r"""\bprefix\s*:\s*(['"])([^'"]*)\1""", text[m.end():end]) if "Elysia" in m.group(0) else None)
+        routers.setdefault(m.group(1), own.group(2) if own else "")
+    for m in re.finditer(r"(?<![\w$.])(" + JS_NAME + r")\??\s*:\s*(?:\w+\s*\.\s*)?(?:Express|Application|Router|FastifyInstance|Hono)\b", text):
+        routers.setdefault(m.group(1), "")
+    names = ["fastify"] + (["app", "router"] if js_imports(text, *JS_SERVERS) else [])  # parameters named by convention
+    for m in re.finditer(r"[(,]\s*(" + "|".join(names) + r")\s*(?::[^,)=]+)?(?=[,)=])", text):
+        routers.setdefault(m.group(1), "")
+    return routers
+
+
+def js_items(text):
+    """(items, notes) of the routes registered on app and router objects of one comment-free file."""
+    routers = js_routers(text)
+    if not routers:
+        return [], []
+    n, names, imported = len(text), "|".join(map(re.escape, routers)), js_imported_names(text)
+    found, notes, edges = [], [], {}  # edges: router -> [(parent, prefix)]
+    call = lambda m: split_args(text[m.end():match_brace(text, m.end() - 1, n, "()") - 1])
+    for m in re.finditer(r"(?<![\w$.])(" + names + r")\s*\.\s*(?:(" + JS_VERBS + r")|route)\s*\(", text):
+        start = SPACE.match(text, m.end()).end()
+        path = literal_string(text, start)
+        if m.group(2) is None and len(call(m)) != 1:
+            continue  # Hono's P.route('/p', NAME) mounts a router: read below
+        if path is None and text[start:start + 1] != ")":
+            notes.append((m.start(), "route path is computed"))
+        elif path is not None and path.startswith(("/", "*")):
+            if m.group(2):
+                found.append((m.group(1), m.group(2), path, m.start()))
+                continue
+            i = match_brace(text, m.end() - 1, n, "()")  # NAME.route('/x').get(...).post(...)
+            chain = re.compile(r"\s*\.\s*(" + JS_VERBS + r")\s*\(")
+            while chain.match(text, i):
+                verb = chain.match(text, i)
+                found.append((m.group(1), verb.group(1), path, verb.start(1)))
+                i = match_brace(text, verb.end() - 1, n, "()")
+    for m in re.finditer(r"(?<![\w$.])(" + names + r")\s*\.\s*(use|route)\s*\(", text):
+        args = call(m)
+        if not args or m.group(2) == "route" and len(args) < 2:
+            continue
+        first, mounted = args[0], args[-1]
+        prefix = literal_string(first, 0) if first[:1] in "'\"`" else None if m.group(2) == "route" else ""
+        if mounted not in routers and not (mounted.startswith("require(") or mounted in imported):
+            continue
+        if prefix is None:
+            notes.append((m.start(), "routes of the router mounted here are listed without its prefix, which is computed"))
+        elif mounted in routers:
+            edges.setdefault(mounted, []).append((m.group(1), prefix))
+        elif prefix.strip("/"):
+            notes.append((m.start(), f"routes of the router mounted here are listed without the prefix {prefix}"))
+    for m in re.finditer(r"(?<![\w$.])(" + names + r")\s*\.\s*register\s*\(", text):  # Fastify plugin with a prefix
+        args = call(m)
+        option = re.search(r"\bprefix\s*:\s*", args[1]) if len(args) > 1 else None
+        if option:
+            prefix = literal_string(args[1], option.end())
+            notes.append((m.start(), "routes of the router mounted here are listed without " +
+                          (f"the prefix {prefix}" if prefix is not None else "its prefix, which is computed")))
+
+    # A Router object (not an app) only serves under the path something mounts it at. Not mounted in this
+    # file, that path is unknown: its routes carry the marker rather than a guessed path.
+    router_ctor = r"(?:express\s*\.\s*Router|(?:new\s+)?Router)\s*\(" if js_imports(text, "express", "koa-router", "@koa/router") \
+        else r"express\s*\.\s*Router\s*\("
+    subs = {m.group(1): m.start() for m in re.finditer(JS_ASSIGN + router_ctor, text)}
+    subs.update({m.group(1): m.start() for m in re.finditer(r"(?<![\w$.])(" + JS_NAME + r")\??\s*:\s*(?:\w+\s*\.\s*)?Router\b", text)
+                 if m.group(1) not in subs})
+    for name, offset in subs.items():
+        if name not in edges and any(f[0] == name for f in found):
+            notes.append((offset, f"{name} is a router that is not mounted in this file; its routes are listed without their prefix"))
+
+    def prefixes(name, seen=()):
+        if name not in edges or name in seen:
+            return [UNRESOLVED + routers[name] if name in subs and name not in edges else routers[name]]
+        return list(dict.fromkeys(join_prefix(base, prefix, routers[name]) for parent, prefix in edges[name]
+                                  for base in prefixes(parent, seen + (name,))))
+
+    items = [(f"{verb.upper()} {route_under(prefix, path)}", offset)
+             for name, verb, path, offset in found for prefix in prefixes(name)]
+    return items, notes
+
+
+# ---- server route DSLs: Rails, Phoenix, ASP.NET, Go, DRF, Nuxt ---------------
+# Same contract as the readers above: (items, notes) with offsets into the text.
+BLOCK_OPEN = re.compile(r"\bdo(?:\s*\|[^|]*\|)?$")
+RUBY_BLOCK_KEYWORD = re.compile(r"(?:if|unless|case|begin|while|until|for|def|class|module)\b")
+RAILS_VERBS = {"get", "post", "put", "patch", "delete", "match"}
+PHOENIX_VERBS = {"get", "post", "put", "patch", "delete", "head", "options"}
+RAILS_SYMBOLS = re.compile(r":\w+(?!\w)(?!\s*=>)(?:\s*,\s*:\w+(?!\w)(?!\s*=>))*")
+CS_VERBS = {"HttpGet": "GET", "HttpPost": "POST", "HttpPut": "PUT", "HttpPatch": "PATCH",
+            "HttpDelete": "DELETE", "HttpHead": "HEAD", "HttpOptions": "OPTIONS"}
+GO_ROOTS = (r"gin\.(?:Default|New)|echo\.New|chi\.(?:NewRouter|NewMux)|mux\.NewRouter|http\.NewServeMux|"
+            r"fiber\.New|httprouter\.New")
+GO_TYPES = (r"gin\.(?:Engine|RouterGroup|IRouter|IRoutes)|echo\.(?:Echo|Group)|chi\.(?:Router|Mux)|mux\.Router|"
+            r"http\.ServeMux|fiber\.(?:Router|App)|httprouter\.Router")
+GO_ROUTE = re.compile(r"""\b(\w+)\s*\.\s*(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS|Get|Post|Put|Patch|Delete|Head|"""
+                      r"""Options|Any|HandleFunc|Handle)\s*\(\s*""")
+GO_PATH = re.compile(r"""(?:"([^"\\\n]*)"|`([^`]*)`)\s*(?=[,)])""")  # a whole literal argument, not "/a/" + id
+GO_ROUTER = re.compile(r"""\b(\w+)\s*:?=(?!=)\s*(?:(""" + GO_ROOTS + r""")\s*\(|(\w+)\s*\.\s*(?:Group\s*\(([^)]*)|"""
+                       r"""PathPrefix\s*\(\s*"([^"]*)"\s*\)\s*\.\s*Subrouter\s*\())""")
+GO_DECLARED = re.compile(r"\b(\w+)\s+\*?(" + GO_TYPES + r")\b")
+GO_ROOT_TYPES = r"gin\.Engine|echo\.Echo|chi\.Mux|http\.ServeMux|fiber\.App|httprouter\.Router"
+GO_GROUP_CALL = re.compile(r"\b(\w+)\s*\.\s*(?:Group|Route|Mount)\s*\(\s*")
+GO_GROUP = re.compile(r"""\.\s*(?:Group|Route|Mount)\s*\(\s*"([^"]*)"\s*(?=[,)])""")
+DRF_REGISTER = re.compile(r"^[ \t]*(\w+)\s*\.\s*register\s*\(", re.M)
+DRF_ASSIGN = re.compile(r"^[ \t]*(\w+)\s*=\s*(?:\w+\s*\.\s*)*(\w+)\s*\(", re.M)  # NAME = module.Constructor(
+DRF_LITERAL = re.compile(r"""[rRuU]?(['"])([^'"\\\n]*)\1\s*(?:,|$)""")
+NITRO_FILE = re.compile(r"server/(api|routes)/(.+?)(?:\.(get|post|put|patch|delete|head|options))?\.(?:ts|js|mjs)")
+
+
+UNRESOLVED = "<unresolved prefix>"  # stands in for a route prefix that cannot be followed statically
+CONCERN = "<concern:"  # starts the path of a route declared inside a Rails `concern :x do` block
+
+
+def path_under(prefix, path):
+    return join_route(prefix, path.lstrip("/"))
+
+
+def route_literal(args):
+    """The quoted string at the start of args, or None when it is interpolated or not a string."""
+    m = re.match(r"""(['"])([^'"\\]*)\1""", args)
+    return None if not m or "#{" in m.group(2) else m.group(2)
+
+
+def logical_lines(text):
+    """(offset, statement) of a Ruby or Elixir file; a line that ends in a comma, ( or a backslash goes on with the next one."""
+    out, joined, begin, offset = [], "", 0, 0
+    for raw in text.splitlines(keepends=True):
+        part = re.sub(r"(?:^|\s)#(?!\{).*$", "", raw.strip())
+        if part:
+            begin = begin if joined else offset
+            joined = (joined + " " + part.removesuffix("\\")).strip()
+            if not part.endswith((",", "(", "\\")):
+                out.append((begin, joined))
+                joined = ""
+        offset += len(raw)
+    return out + ([(begin, joined)] if joined else [])
+
+
+def dsl_routes(text, statement, keyword_blocks=None):
+    """(items, notes) of a Rails or Phoenix route file; `statement` reads one statement given the current prefix.
+
+    A statement that ends in `do` opens a block and a line that is just `end` closes one, so a prefix
+    holds for the statements inside its block. Ruby also opens blocks with keywords (if, def, ...).
+    """
+    items, notes, stack = [], [], []
+    for offset, line in logical_lines(text):
+        if line == "end":
+            if stack:
+                stack.pop()
+        else:
+            prefix = stack[-1]["path"] if stack else ""
+            whats, reasons, frame = statement(line, prefix, stack)
+            items += [(what, offset) for what in whats]
+            notes += [(offset, reason) for reason in reasons]
+            if BLOCK_OPEN.search(line) or keyword_blocks and keyword_blocks.match(line):
+                stack.append(frame)
+    return items, notes
+
+
+def rails_statement(line, prefix, stack):
+    """(route items, reasons, frame the line opens) for one line of a Rails routes file."""
+    whats, reasons, frame = [], [], {"path": prefix}
+    word, rest = re.match(r"(\w*)\s*\(?\s*(.*)$", line).groups()
+    if word in RAILS_VERBS:
+        symbol = re.match(r":(\w+)", rest)
+        path = symbol.group(1) if symbol else route_literal(rest)
+        if path is None:
+            reasons.append("route path is not a string literal")
+        else:
+            whats.append(f"{'ANY' if word == 'match' else word.upper()} {path_under(prefix, path)}")
+    elif word in ("resources", "resource"):
+        names = RAILS_SYMBOLS.match(rest)
+        options = rest[names.end():] if names else ""
+        symbols = re.findall(r":(\w+)", names.group()) if names else []
+        path_option = re.search(r"""(?::path\s*=>|\bpath:)\s*(?:(['"])([^'"#]*)\1)?""", options)
+        concerns = re.search(r"""(?::concerns\s*=>|\bconcerns:)\s*(?::(\w+)|%i\[([^\]]*)\]|\[([^\]]*)\])?""", options)
+        if not names:
+            reasons.append("resource name is not a symbol literal")
+        if path_option and (not path_option.group(1) or len(symbols) > 1):
+            reasons.append("resource path option is not a string literal, or is given for several resources")
+            symbols, frame = [], {"path": UNRESOLVED}
+        if concerns and not any(concerns.groups()):
+            reasons.append("concerns option is not a list of symbols")
+        for name in symbols:
+            base = path_under(prefix, path_option.group(2) if path_option else name)
+            whats += ["ANY " + base] + (["ANY " + path_under(base, ":id")] if word == "resources" else [])
+            param = ":" + name[:-1] + "_id" if name.endswith("s") else ":id"
+            frame = {"path": path_under(base, param), "res": base} if word == "resources" else {"path": base}
+            for used in re.findall(r"\w+", next((g for g in concerns.groups() if g), "")) if concerns else []:
+                whats.append(f"CONCERN {used} {frame['path']}")  # expanded by rails_items
+        if len(symbols) > 1 and BLOCK_OPEN.search(line):
+            frame = {"path": prefix}
+            reasons.append("nested routes under several resources are listed without their parent path")
+    elif word in ("member", "collection") and BLOCK_OPEN.search(line):
+        parent = next((f for f in reversed(stack) if f.get("res")), None)
+        if parent:
+            frame = {"path": path_under(parent["res"], ":id") if word == "member" else parent["res"]}
+    elif word == "namespace":
+        name = re.match(r"""[:'"]([\w/-]+)""", rest)
+        if name:
+            frame = {"path": path_under(prefix, name.group(1))}
+    elif word == "concern" and BLOCK_OPEN.search(line):  # routes inside are recorded under a marker, listed where the concern is used
+        name = re.match(r":(\w+)", rest)
+        frame = {"path": f"{CONCERN}{name.group(1)}>"} if name else {"path": UNRESOLVED}
+        if not name:
+            reasons.append("concern name is not a symbol literal")
+    elif word == "scope":
+        path = re.match(r"""(['"])([^'"]*)\1""", rest) or re.search(r"""\bpath\s*(?::|=>)\s*(['"])([^'"]*)\1""", rest)
+        if path and path.group(2).strip("/"):
+            frame = {"path": path_under(prefix, path.group(2))}
+    elif word == "root":
+        whats.append("GET " + join_route(prefix, ""))
+    elif word == "mount":
+        path = re.search(r"""(?:=>|\bat:)\s*(['"])([^'"]*)\1""", rest)
+        if path:
+            whats.append("ANY " + path_under(prefix, path.group(2)))
+        reasons.append("routes of the mounted engine or app are not listed" if path else "mount path is not a string literal")
+    elif word == "draw":
+        reasons.append("routes drawn from another file are not listed")
+    return whats, reasons, frame
+
+
+def phoenix_statement(line, prefix, stack):
+    """(route items, reasons, frame the line opens) for one line of a Phoenix router."""
+    whats, reasons, frame = [], [], {"path": prefix}
+    word, rest = re.match(r"(\w*)\s*\(?\s*(.*)$", line).groups()
+    path = route_literal(rest) if rest.startswith('"') else None
+    if word == "scope":
+        keyword = re.search(r'''\bpath:\s*"([^"]*)"''', rest)  # scope path: "/v2", alias: AppWeb.V2 do
+        path = path or (keyword.group(1) if keyword else None)
+        if path and path.strip("/"):
+            frame = {"path": path_under(prefix, path)}
+    elif word in PHOENIX_VERBS | {"live", "forward", "resources"}:
+        if path is None:
+            reasons.append("route path is not a string literal")
+        elif word == "resources":
+            whats += ["ANY " + path_under(prefix, path), "ANY " + path_under(prefix, path + "/:id")]
+            if BLOCK_OPEN.search(line):
+                reasons.append("nested resources are listed without their parent path")
+        else:
+            method = "GET" if word == "live" else "ANY" if word == "forward" else word.upper()
+            whats.append(f"{method} {path_under(prefix, path)}")
+    return whats, reasons, frame
+
+
+def rails_items(text):
+    """Rails routes; a `concern :x do` block lists nothing itself, its routes appear under each resources line that uses it."""
+    items, notes = dsl_routes(text, rails_statement, RUBY_BLOCK_KEYWORD)
+    concerns = {}  # name -> [(method, path under the concern)]
+    for what, _ in items:
+        method, _, path = what.partition(" ")
+        if path.startswith(CONCERN):
+            name, _, rest = path[len(CONCERN):].partition(">")
+            concerns.setdefault(name, []).append((method, rest or "/"))
+    out = []
+    for what, offset in items:
+        method, _, path = what.partition(" ")
+        if path.startswith(CONCERN):
+            continue
+        if method != "CONCERN":
+            out.append((what, offset))
+            continue
+        name, _, parent = path.partition(" ")
+        if parent.startswith(CONCERN):
+            notes.append((offset, f"concern {name} is used inside another concern; its routes are not listed"))
+        elif name not in concerns and f"concern :{name}" not in text:
+            notes.append((offset, f"concern {name} is not defined in this file"))
+        out += [(f"{m} {path_under(parent, rest)}", offset) for m, rest in concerns.get(name, [])]
+    return out, notes
+
+
+def phoenix_items(text):
+    return dsl_routes(text, phoenix_statement)
+
+
+def cs_attributes(body):
+    """(name, arguments) of each attribute in the text between the brackets of one C# attribute list."""
+    found, i = [], 0
+    while True:
+        m = re.compile(r"[\s,]*([\w.]+)").match(body, i)
+        if not m:
+            return found
+        i, args = m.end(), ""
+        j = SPACE.match(body, i).end()
+        if body.startswith("(", j):
+            i = match_brace(body, j, len(body), "()")
+            args = body[j + 1:i - 1]
+        found.append((re.sub(r"Attribute$", "", m.group(1).rsplit(".", 1)[-1]), args))
+
+
+def cs_template(args):
+    """(template, ok): the string literal that starts a route attribute's arguments, None when it has none.
+
+    ok is False when there is a first argument that is not a plain string literal.
+    """
+    args = args.strip()
+    if not args or re.match(r"\w+\s*=(?!=)", args):
+        return None, True
+    value = literal_string(args, 0) if args[0] == '"' else None
+    return value, value is not None
+
+
+def cs_action(controller, offset, name, attrs, plain=False):
+    """(items, notes) of one controller action from its attributes.
+
+    plain: the method has no verb or [Route] attribute; in a controller with a class route it answers every method.
+    """
+    items, notes = [], []
+    verbs = [(CS_VERBS[a], args) for a, args in attrs if a in CS_VERBS]
+    route = next((args for a, args in attrs if a == "Route"), None)
+    controller["routed"] = controller["routed"] or bool(verbs) or route is not None
+    for verb, args in verbs or ([("ANY", route)] if route is not None else [("ANY", "")] if plain else []):
+        template, ok = cs_template(args)
+        if template is None and ok and route is not None:
+            template, ok = cs_template(route)  # [HttpGet, Route("x")]: the template sits on the Route attribute
+        if not ok:
+            notes.append((offset, "route template is not a string literal"))
+            continue
+        rooted = template is not None and template.startswith(("/", "~/"))
+        if rooted:
+            path = template.lstrip("~")  # a rooted template replaces the class template
+        elif controller["unresolved"]:
+            path = path_under(UNRESOLVED, template or "")  # the class template may come from a base class
+        else:
+            path = (controller["template"] or "") + ("/" + template if template is not None else "")
+        path = path.replace("[controller]", controller["name"].removesuffix("Controller")).replace("[action]", name)
+        if "[area]" in path and controller["area"] is None:
+            notes.append((offset, "route uses [area] but the controller has no [Area] attribute with a string literal"))
+            continue
+        path = path.replace("[area]", controller["area"] or "")
+        items.append((f"{verb} {path if controller['unresolved'] and not rooted else join_route('', path)}", offset))
+    return items, notes
+
+
+CS_CLASS = re.compile(r"\bclass\s+(?!where\b)(\w+)")
+CS_METHOD = re.compile(r"([^(=]*?)(\w+)\s*(?:<[^<>()]*>)?\s*\(")
+CS_CHAR = re.compile(r"'(?:\\(?:u[0-9a-fA-F]{4}|x[0-9a-fA-F]{1,4}|.)|[^'\\\n])'")
+
+
+def blank_cs_strings(text):
+    """C# text with string and character literals replaced by spaces: offsets and line numbers stay valid."""
+    out, i, n = list(text), 0, len(text)
+    while i < n:
+        if text[i] == '"':
+            raw = re.compile(r'"{3,}').match(text, i)
+            if raw:  # a raw string ends at a run of as many quotes
+                j = text.find(raw.group(), raw.end())
+                j = n if j < 0 else j + len(raw.group())
+            elif "@" in text[max(0, i - 2):i]:  # verbatim: a doubled quote is a quote
+                j = i + 1
+                while j < n and not (text[j] == '"' and text[j + 1:j + 2] != '"'):
+                    j += 2 if text[j] == '"' else 1
+                j = min(j + 1, n)
+            else:
+                j = i + 1
+                while j < n and text[j] not in '"\n':
+                    j += 2 if text[j] == "\\" else 1
+                j = j + 1 if text[j:j + 1] == '"' else min(j, n)
+        elif text[i] == "'" and CS_CHAR.match(text, i):
+            j = CS_CHAR.match(text, i).end()
+        else:
+            i += 1
+            continue
+        for k in range(i, j):
+            if out[k] != "\n":
+                out[k] = " "
+        i = j
+    return "".join(out)
+
+
+def cs_attribute_lists(text, i, limit):
+    """(attributes, index after the lists) of the C# attribute lists that start at text[i]."""
+    attrs = []
+    while text.startswith("[", i):
+        close = match_brace(text, i, limit, "[]")
+        attrs += cs_attributes(text[i + 1:close - 1])
+        i = SPACE.match(text, close).end()
+    return attrs, i
+
+
+def cs_base(rest):
+    """The base class a class declaration lists (rest is the text after the class name), or None.
+
+    The first name of the list is the base class unless it looks like an interface (IName).
+    """
+    while re.search(r"<[^<>]*>", rest):
+        rest = re.sub(r"<[^<>]*>", "", rest)  # generic arguments
+    listed = re.match(r"\s*:([^{]*)", rest)
+    names = [n.strip().rsplit(".", 1)[-1] for n in re.split(r"\bwhere\b", listed.group(1))[0].split(",")] if listed else []
+    return next((n for n in names if n and not re.fullmatch(r"I[A-Z]\w*", n)), None)
+
+
+def cs_parse(text):
+    """The classes of one comment-free C# file, each with its attributes, base class and the methods declared in it.
+
+    Braces are followed on a copy of the text with string and character literals blanked, so a nested type
+    ends at its own closing brace and the word "class" inside a string is not a class. A method is a
+    member header (attributes, modifiers, return type, name and parameters) directly inside a class body.
+    """
+    text = re.sub(r"^[ \t]*#[^\n]*", lambda m: " " * len(m.group()), text, flags=re.M)  # #region, #if
+    code, n = blank_cs_strings(text), len(text)
+    classes, stack, start, skip, parens = [], [], 0, None, 0  # skip: stack depth of an expression body that ends at its ;
+    for m in re.finditer(r"=>|[()\[\]{};]", code):
+        token, i = m.group(), m.start()
+        if token in ("(", "["):
+            parens += 1
+        elif token in (")", "]"):
+            parens = max(0, parens - 1)
+        elif parens:
+            continue
+        elif token == "}":
+            stack = stack[:-1]
+            start = i + 1 if skip is None else start
+        elif token == ";":
+            skip = None if skip == len(stack) else skip
+            start = i + 1 if skip is None else start
+        else:  # "{" opens a body, "=>" starts an expression body
+            top = stack[-1] if stack else None
+            plain = skip is None and (top is None or top["kind"] != "code")  # not inside a method body
+            attrs, at = cs_attribute_lists(text, SPACE.match(text, start).end(), n) if plain else ([], start)
+            header = code[at:i] if plain else ""
+            declared = CS_CLASS.search(header) if token == "{" else None
+            if declared:
+                route = next((a for a in attrs if a[0] in ("Route", "RoutePrefix")), None)
+                area = next((a for a in attrs if a[0] == "Area"), None)
+                template, ok = cs_template(route[1]) if route else (None, True)
+                frame = {"kind": "class", "name": declared.group(1), "base": cs_base(header[declared.end():]),
+                         "route": route is not None, "routed": route is not None, "template": template, "ok": ok,
+                         "area": cs_template(area[1])[0] if area else None, "offset": at + declared.start(), "methods": []}
+                classes.append(frame)
+            else:
+                frame = {"kind": "ns" if re.search(r"\bnamespace\b", header) else "code"}
+                method = CS_METHOD.match(header) if plain and top and top["kind"] == "class" else None
+                if method and method.group(2) != top["name"] and "delegate" not in method.group(1).split():
+                    top["methods"].append((SPACE.match(text, start).end(), method.group(2), attrs, method.group(1)))
+            if token == "{":
+                stack.append(frame)
+                start = i + 1 if skip is None else start
+            elif plain and top and top["kind"] == "class":
+                skip = len(stack)
+    return classes
+
+
+def cs_inherit(controller, bases):
+    """Fill in what a controller takes from its base classes.
+
+    The class route when it has none of its own, whether it derives from Controller / ControllerBase, and the
+    name of the base class that cannot be followed ("unresolved": not in this scan, or its route is computed).
+    """
+    controller.update(derives=False, unresolved=None)
+    name, seen = controller["base"], set()
+    while name and name not in seen:
+        seen.add(name)
+        if name in ("Controller", "ControllerBase"):
+            controller["derives"] = True
+            return
+        base = bases.get(name)
+        if base is None:
+            controller["unresolved"] = None if controller["routed"] else name
+            return
+        if base["route"] and not controller["routed"]:
+            if not base["ok"]:
+                controller["unresolved"] = name
+                return
+            controller["template"], controller["routed"] = base["template"], True
+        name = base["base"]
+
+
+def cs_is_action(controller, prefix, attrs):
+    """True for a public method a class route makes an action: it returns an action result, or the class is a controller."""
+    words = set(re.findall(r"\w+", prefix))
+    return ("public" in words and not words & {"static", "abstract"} and "NonAction" not in {a for a, _ in attrs}
+            and (controller["derives"] or bool(words & {"IActionResult", "ActionResult", "IResult"})))
+
+
+def aspnet_items(classes, bases):
+    """(items, notes) of the attribute-routed MVC / Web API controllers among the classes of one file (see cs_parse).
+
+    bases maps a class name to its class (cs_parse) for the whole scan: a controller without a route of its
+    own takes the [Route] of its base class.
+    """
+    items, notes = [], []
+    for c in classes:
+        if c["route"] and not c["ok"]:
+            notes.append((c["offset"], "route template is not a string literal"))
+        if not (c["name"].endswith("Controller") and c["ok"]):
+            continue
+        cs_inherit(c, bases)
+        if c["unresolved"]:
+            notes.append((c["offset"], f"route template may come from base class {c['unresolved']}"))
+        class_route = c["routed"]  # an action with a verb attribute does not make the class attribute-routed for the others
+        for offset, name, attrs, prefix in c["methods"]:
+            plain = not {a for a, _ in attrs} & (set(CS_VERBS) | {"Route"})
+            if not plain or class_route and name != "Dispose" and cs_is_action(c, prefix, attrs):
+                found, found_notes = cs_action(c, offset, name, attrs, plain)
+                items += found
+                notes += found_notes
+        if not c["routed"] and not c["unresolved"]:
+            notes.append((c["offset"], "controller uses conventional routing (MapControllerRoute)"))
+    return items, notes
+
+
+def route_under(prefix, path):
+    return path if not prefix else path_under(prefix, path)
+
+
+def go_items(text):
+    """Routes registered on a gin / echo / chi / gorilla / fiber / net/http router, group prefixes composed."""
+    prefixes, first, notes, composed = {}, {}, [], set()  # router name -> its prefixes; where it was first assigned
+    assigned = {m.group(1) for m in GO_ROUTER.finditer(text)}
+    for m in GO_DECLARED.finditer(text):
+        # A parameter or field of a top-level router type is a root; a group or router interface handed in from
+        # elsewhere may sit under any prefix, so its routes get the unresolved marker (unless assigned here).
+        if m.group(1) not in assigned:
+            root = re.fullmatch(GO_ROOT_TYPES, m.group(2))
+            prefixes.setdefault(m.group(1), set()).add("" if root else UNRESOLVED)
+            if not root:
+                first.setdefault(m.group(1), m.start())
+                notes.append((m.start(), f"{m.group(1)} is a router group passed in from elsewhere; its routes are "
+                              "listed without their prefix"))
+    prefix_of = lambda name: next(iter(prefixes[name])) if len(prefixes[name]) == 1 else UNRESOLVED
+    for m in GO_ROUTER.finditer(text):
+        name, root, parent, args, subrouter = m.groups()
+        if root:
+            prefix = ""
+        elif parent not in prefixes:
+            continue
+        elif subrouter is not None:
+            prefix = path_under(prefix_of(parent), subrouter)
+        else:
+            group = re.match(r'\s*"([^"]*)"\s*(?:,|$)', args)  # not "/a" + x
+            composed.add(text.find(".", m.end(3)))  # this .Group( is read here, not reported below
+            if not group:
+                notes.append((m.start(), "group prefix is not a string literal"))
+            prefix = path_under(prefix_of(parent), group.group(1)) if group else UNRESOLVED
+        prefixes.setdefault(name, set()).add(prefix)
+        first.setdefault(name, m.start())
+    notes += [(first[name], f"{name} is assigned more than one prefix here; its routes are listed without their prefix")
+              for name, found in prefixes.items() if len(found) > 1 and name in first]
+    items = []
+    for m in GO_ROUTE.finditer(text):
+        receiver, verb = m.groups()
+        if not (receiver in prefixes or receiver == "http" and verb in ("Handle", "HandleFunc")):
+            continue  # client.Get("/x"), cache.Delete(key): not a router
+        literal = GO_PATH.match(text, m.end())
+        if not literal:
+            notes.append((m.start(), "route path is computed"))
+            continue
+        path = literal.group(1) if literal.group(1) is not None else literal.group(2)
+        method = "ANY" if verb in ("Any", "Handle", "HandleFunc") else verb.upper()
+        pattern = re.fullmatch(r"(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS) (/.*)", path)  # Go 1.22: "GET /a/{id}"
+        method, path = pattern.groups() if pattern else (method, path)
+        if path.startswith("/"):
+            prefix = prefix_of(receiver) if receiver in prefixes else ""
+            items.append((f"{method} {route_under(prefix, path)}", m.start()))
+        else:
+            notes.append((m.start(), "route path does not start with /"))
+    for m in GO_GROUP_CALL.finditer(text):  # Group(prefix), Route(prefix, ...): a prefix this reader cannot follow
+        if m.group(1) in prefixes and not GO_PATH.match(text, m.end()) and text.find(".", m.end(1)) not in composed:
+            notes.append((m.start(), "group prefix is not a string literal"))
+    notes += [(m.start(), f"routes registered on this group are listed without its prefix {m.group(1)}")
+              for m in GO_GROUP.finditer(text) if m.group(1) not in ("", "/") and m.start() not in composed]
+    return items, notes
+
+
+def drf_items(text):
+    """`NAME.register(...)` calls of DRF routers.
+
+    A name assigned from DefaultRouter() or SimpleRouter() gives ANY /x/ and ANY /x/{pk}/. A router of any other
+    kind (NestedSimpleRouter, ...) is listed under <unresolved prefix>, or, for a nested router whose parent is
+    a plain router of this file, under the parent's prefix and {lookup}_pk.
+    """
+    items, notes, assigned = [], [], {}
+    for m in DRF_ASSIGN.finditer(text):
+        assigned.setdefault(m.group(1), m)
+    for m in DRF_REGISTER.finditer(text):
+        made = assigned.get(m.group(1))
+        kind = made.group(2) if made else ""
+        plain = kind in ("DefaultRouter", "SimpleRouter")
+        if not (plain or kind.endswith("Router") or re.search("router", m.group(1), re.I)):
+            continue  # celery.register(...), not a router
+        if not (plain or kind.endswith("Router")):
+            notes.append((m.start(), f"{m.group(1)} is not created from a router class in this file; its registrations are not listed"))
+            continue
+        args = text[m.end():match_brace(text, m.end() - 1, len(text), "()") - 1]
+        keyword = re.search(r"\bprefix\s*=\s*", args)
+        prefix = DRF_LITERAL.match(args[keyword.end() if keyword else 0:].lstrip())
+        if prefix is None:
+            notes.append((m.start(), "router prefix is not a string literal"))
+            continue
+        base = "/" + prefix.group(2).strip("/")
+        if not plain:
+            parent = drf_parent_path(text, assigned, made)
+            if parent is None:
+                notes.append((m.start(), "registrations on a nested router are listed without the parent prefix"))
+            base = UNRESOLVED + base if parent is None else parent + base
+        base = base.rstrip("/")
+        items += [(f"ANY {base}/", m.start()), (f"ANY {base}/{{pk}}/", m.start())]
+    return items, notes
+
+
+def drf_parent_path(text, assigned, made):
+    """`/domains/{domain_pk}` for `NestedSimpleRouter(router, r'domains', lookup='domain')` whose parent is a plain router here, else None."""
+    args = split_args(text[made.end():match_brace(text, made.end() - 1, len(text), "()") - 1])
+    keywords = {a.split("=", 1)[0].strip(): a.split("=", 1)[1] for a in args if re.match(r"\w+\s*=(?!=)", a)}
+    positional = [a for a in args if not re.match(r"\w+\s*=(?!=)", a)]
+    parent = assigned.get(positional[0]) if positional else None
+    prefix = DRF_LITERAL.match((positional[1] if len(positional) > 1 else keywords.get("parent_prefix", "")).strip() + ",")
+    lookup = DRF_LITERAL.match(keywords.get("lookup", "").strip() + ",")
+    if not (parent and parent.group(2) in ("DefaultRouter", "SimpleRouter") and prefix and lookup):
+        return None
+    return "/" + prefix.group(2).strip("/") + "/{" + lookup.group(2) + "_pk}"
+
+
+# ---- Python apps and routers: routes read from the syntax tree ----------------
+PY_OBJECTS = {"FastAPI": ("app", None), "Flask": ("app", None), "Quart": ("app", None), "Sanic": ("app", None),
+              "APIRouter": ("router", "prefix"), "Blueprint": ("router", "url_prefix")}  # kind, keyword of its own prefix
+PY_VERBS = {"get", "post", "put", "patch", "delete", "head", "options", "trace"}
+PY_DECORATORS = PY_VERBS | {"route", "api_route", "websocket"}
+PY_CALLS = {"add_url_rule", "add_api_route"}
+PY_FRAMEWORKS = {"fastapi", "flask", "quart", "sanic", "starlette"}
+DJANGO_URLS = {"django.urls", "django.conf.urls"}
+
+
+def find_module(files, rel, dotted, level=0):
+    """Project path of module `dotted` as file `rel` imports it (level = leading dots), or None.
+
+    An absolute name is looked for in the folder of the importing file, then in each folder above it.
+    """
+    parts, folder = [p for p in dotted.split(".") if p], posixpath.dirname(rel)
+    folders = [folder]
+    for _ in range(level - 1):
+        folders = [posixpath.dirname(folders[0])]
+    while not level and folder:
+        folder = posixpath.dirname(folder)
+        folders.append(folder)
+    for base in folders:
+        stem = posixpath.join(base, *parts)
+        for path in ([stem + ".py"] if parts else []) + [posixpath.join(stem, "__init__.py")]:
+            if path in files:
+                return path
+    return None
+
+
+def literal(node):
+    """The value of a string literal node, else None."""
+    return node.value if isinstance(node, ast.Constant) and isinstance(node.value, str) else None
+
+
+def prefix_of(node):
+    """'' when a prefix argument is absent, else its string value (None when computed)."""
+    return "" if node is None or isinstance(node, ast.Constant) and node.value is None else literal(node)
+
+
+def argument(call, index, *names):
+    """The positional argument at `index`, else the keyword argument named one of `names`, else None."""
+    if index is not None and len(call.args) > index:
+        return call.args[index]
+    return next((k.value for k in call.keywords if k.arg in names), None)
+
+
+def call_name(call):
+    func = call.func
+    return func.id if isinstance(func, ast.Name) else func.attr if isinstance(func, ast.Attribute) else None
+
+
+def ref_of(node):
+    """("n", NAME) or ("a", module, NAME) for the names this reader can follow, else None."""
+    if isinstance(node, ast.Name):
+        return ("n", node.id)
+    if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
+        return ("a", node.value.id, node.attr)
+    return None
+
+
+def route_call(call, allowed):
+    """(receiver, methods, path, line) of a route-registering call, or None. methods and path are None when computed."""
+    attr, path = call.func.attr, argument(call, 0, "path", "rule")
+    if attr not in allowed or path is None:
+        return None
+    if attr in PY_VERBS or attr == "websocket":
+        methods = ["WS" if attr == "websocket" else attr.upper()]
+    else:
+        node = argument(call, None, "methods")
+        elements = node.elts if isinstance(node, (ast.List, ast.Tuple, ast.Set)) else None
+        methods = ["GET"] if node is None else [literal(e).upper() for e in elements] if elements is not None and all(
+            literal(e) for e in elements) else None
+    return ref_of(call.func.value), methods, literal(path), call.lineno
+
+
+def link_call(call):
+    """(parent, child, static files?, prefix, prefix replaces the child's own, line) of an include / register / mount call."""
+    attr = call.func.attr
+    if attr == "mount":
+        where, child = argument(call, 0, "path"), argument(call, 1, "app")
+    elif attr in ("include_router", "register_blueprint"):
+        where, child = argument(call, None, "prefix" if attr == "include_router" else "url_prefix"), argument(call, 0, "router", "blueprint")
+    else:
+        return None
+    if child is None or attr == "mount" and where is None:
+        return None
+    given = where is not None and not (isinstance(where, ast.Constant) and where.value is None)
+    static = isinstance(child, ast.Call) and call_name(child) == "StaticFiles"
+    return ref_of(call.func.value), ref_of(child), static, prefix_of(where), attr == "register_blueprint" and given, call.lineno
+
+
+def python_facts(rel, tree, files):
+    """What one parsed Python file declares: imports, apps and routers, route calls, include / mount calls."""
+    facts = {"imports": {}, "objects": {}, "routes": [], "links": [], "django": [], "framework": False, "django_urls": False}
+    imports, defined = facts["imports"], []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                facts["framework"] |= alias.name.split(".")[0] in PY_FRAMEWORKS
+                module = find_module(files, rel, alias.name)
+                if alias.asname and module:
+                    imports[alias.asname] = ("mod", module)
+        elif isinstance(node, ast.ImportFrom):
+            module = node.module or ""
+            facts["framework"] |= not node.level and module.split(".")[0] in PY_FRAMEWORKS
+            facts["django_urls"] |= module in DJANGO_URLS
+            for alias in node.names:
+                sub = find_module(files, rel, f"{module}.{alias.name}", node.level)
+                imports[alias.asname or alias.name] = (
+                    ("mod", sub) if sub else ("attr", find_module(files, rel, module, node.level), alias.name))
+        elif isinstance(node, (ast.Assign, ast.AnnAssign)) and node.value is not None:
+            for target in node.targets if isinstance(node, ast.Assign) else [node.target]:
+                tupled = (isinstance(target, ast.Tuple) and isinstance(node.value, ast.Tuple)
+                          and len(target.elts) == len(node.value.elts))
+                for name, value in zip(target.elts, node.value.elts) if tupled else [(target, node.value)]:
+                    kind = PY_OBJECTS.get(call_name(value)) if isinstance(name, ast.Name) and isinstance(value, ast.Call) else None
+                    if kind:
+                        defined.append((value.lineno, name.id, kind[0], prefix_of(argument(value, None, kind[1])) if kind[1] else ""))
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            for decorator in node.decorator_list:
+                route = route_call(decorator, PY_DECORATORS) if isinstance(decorator, ast.Call) and isinstance(decorator.func, ast.Attribute) else None
+                if route:
+                    facts["routes"].append(route)
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            for found, key in ((route_call(node, PY_CALLS), "routes"), (link_call(node), "links")):
+                if found:
+                    facts[key].append(found)
+        elif isinstance(node, ast.Call) and call_name(node) in ("path", "re_path", "url") and node.args and literal(node.args[0]) is not None:
+            facts["django"].append((f"ANY /{literal(node.args[0])}", node.lineno))
+    for line, name, kind, prefix in sorted(defined):  # one object per name, even when a try and an except both assign it
+        facts["objects"].setdefault(name, (kind, prefix, line))
+    return facts
+
+
+def find_object(facts, path, name, hops):
+    """(file, name) of the app or router `name` of module `path`, following re-exports; "ext" when the module is not in the project."""
+    if path is None:
+        return "ext"
+    module = facts.get(path)
+    if module is None or hops > 5:
+        return None
+    if name in module["objects"]:
+        return (path, name)
+    link = module["imports"].get(name)
+    return find_object(facts, link[1], link[2], hops + 1) if link and link[0] == "attr" else None
+
+
+def resolve_object(facts, rel, ref):
+    """(file, name) of the app or router a reference names, "ext" for a name imported from outside the project, else None."""
+    if ref is None:
+        return None
+    link = facts[rel]["imports"].get(ref[1])
+    if ref[0] == "a":  # module.NAME
+        return find_object(facts, link[1], ref[2], 0) if link and link[0] == "mod" else None
+    if ref[1] in facts[rel]["objects"]:
+        return (rel, ref[1])
+    return find_object(facts, link[1], link[2], 0) if link and link[0] == "attr" else None
+
+
+def resolve_all(facts, rel, ref):
+    """Every project app or router a reference can name. A name that is both imported and assigned here
+    (`from x import app as a` in a try, `a = FastAPI()` as the fallback) names both."""
+    first = resolve_object(facts, rel, ref)
+    link = facts[rel]["imports"].get(ref[1]) if ref and ref[0] == "n" else None
+    imported = find_object(facts, link[1], link[2], 0) if link and link[0] == "attr" and first == (rel, ref[1]) else None
+    return [t for t in (first, imported) if isinstance(t, tuple)]
+
+
+def add_python_routes(pyfiles, found, seen, diagnostics):
+    """Route items for the apps and routers of Python files, with include / mount prefixes composed.
+
+    pyfiles maps a project path to (is_test, text). A router that nothing includes or mounts has an unknown
+    prefix: its routes are listed under <unresolved prefix> and the router is reported.
+    """
+    files, facts = set(pyfiles), {}
+    for rel, (_, text) in sorted(pyfiles.items()):
+        try:
+            facts[rel] = python_facts(rel, ast.parse(text), files)
+        except (SyntaxError, ValueError, RecursionError):
+            diagnostics.append({"path": rel, "reason": "Python AST or dynamic methods need runtime reconciliation"})
+
+    def note(rel, line, reason):
+        entry = {"path": f"{rel}:{line}", "reason": reason}
+        if not pyfiles[rel][0] and entry not in diagnostics:
+            diagnostics.append(entry)
+
+    objects = {(rel, name): spec for rel, f in facts.items() for name, spec in f["objects"].items()}
+    for (rel, name), (_, prefix, line) in sorted(objects.items()):
+        if prefix is None:
+            note(rel, line, "could not determine: router prefix is computed")
+    incoming = {}  # (file, name) -> [(parent or None when unknown, prefix, prefix replaces the object's own)]
+    for rel, f in sorted(facts.items()):
+        for parent_ref, child_ref, static, prefix, replace, line in [] if pyfiles[rel][0] else f["links"]:
+            parent = resolve_object(facts, rel, parent_ref)
+            if static or parent is None or parent == "ext" and not f["framework"]:
+                continue
+            children = resolve_all(facts, rel, child_ref)
+            if not children:
+                note(rel, line, "could not determine: what is mounted here is not an app or router defined in this project")
+                continue
+            if prefix is None:
+                note(rel, line, "could not determine: the prefix of what is mounted here is computed")
+            for child in children:
+                incoming.setdefault(child, []).append((None if parent == "ext" else parent, prefix, replace))
+
+    def under(prefix, segment):
+        return UNRESOLVED if segment is None else path_under(prefix, segment)
+
+    def prefixes(key, seen_keys=()):
+        kind, own, _ = objects[key]
+        if key in seen_keys:
+            return [UNRESOLVED]
+        out = []
+        for parent, prefix, replace in incoming.get(key) or [("root" if kind == "app" else None, "", False)]:
+            for base in [""] if parent == "root" else [UNRESOLVED] if parent is None else prefixes(parent, seen_keys + (key,)):
+                base = under(base, prefix)
+                out.append(base if replace else under(base, own))
+        return list(dict.fromkeys(out))
+
+    def add(rel, what, line):
+        if ("route", what, rel, line) not in seen:
+            seen.add(("route", what, rel, line))
+            found.append({"kind": "route", "what": what, "where": f"{rel}:{line}", "test": pyfiles[rel][0]})
+
+    unknown = set()  # apps and routers whose routes are listed without their full prefix
+    for rel, f in sorted(facts.items()):
+        for ref, methods, path, line in f["routes"]:
+            target = resolve_object(facts, rel, ref)
+            if target is None:
+                continue
+            if target == "ext":  # imported from outside the project: a path that looks like one, in a web framework file
+                if not (methods and path and path.startswith("/") and f["framework"]):
+                    continue
+                bases = [UNRESOLVED]
+            elif path is None or methods is None:
+                note(rel, line, "dynamic route needs runtime reconciliation")
+                continue
+            else:
+                bases = prefixes(target)
+                if any(UNRESOLVED in base for base in bases) and not pyfiles[rel][0]:
+                    unknown.add(target)
+            for base in bases:
+                for method in methods:
+                    add(rel, f"{method} {path_under(base, path)}", line)
+        for what, line in f["django"] if f["django_urls"] else []:
+            add(rel, what, line)
+    for key in sorted(unknown):
+        kind, own, line = objects[key]
+        computed = own is None or any(prefix is None for _, prefix, _ in incoming.get(key, []))
+        note(key[0], line, f"could not determine: {key[1]} " + ("has a computed prefix" if computed else
+             "is not included or mounted anywhere this scan can follow") + "; its routes are listed without their prefix")
+
+
+def nitro_route(root, rel, cache):
+    """`METHOD /path` for a Nuxt / Nitro server file under server/api or server/routes, else None."""
+    rel = rel.replace(os.sep, "/")
+    package = nearest_package(root, rel, cache)
+    if not package or not package[1] & {"nuxt", "nitropack"}:
+        return None
+    folder = package[0]
+    m = NITRO_FILE.fullmatch(rel[len(folder) + 1 if folder else 0:])
+    if not m or m.group(2).endswith(".d"):
+        return None
+    parts = [re.sub(r"\[(\w+)\]", r":\1", re.sub(r"\[\.\.\.\w*\]", "*", seg)) for seg in m.group(2).split("/")]
+    if parts[-1] == "index":
+        parts.pop()  # server/api/foo/index.get.ts is /api/foo
+    return f"{(m.group(3) or 'ANY').upper()} /" + "/".join((["api"] if m.group(1) == "api" else []) + parts)
+
+
+def add_api_items(found, seen, diagnostics, rel, is_test, text, readers):
+    """Record what the readers find in one comment-free file as route items and diagnostics."""
+    line = lambda offset: text.count("\n", 0, offset) + 1
+    for reader in readers:
+        items, notes = reader(text)
+        for what, offset in items:
+            key = ("route", what, rel, line(offset))
+            if key not in seen:
+                seen.add(key)
+                found.append({"kind": "route", "what": what, "where": f"{rel}:{key[3]}", "test": is_test})
+        for offset, reason in notes:
+            entry = {"path": f"{rel}:{line(offset)}", "reason": "could not determine: " + reason}
+            if not is_test and entry not in diagnostics:
+                diagnostics.append(entry)
+
+
+JSON_OPENAPI = re.compile(r'''"(?:openapi|swagger)"\s*:\s*"''')
+
+
+def needs_adapter(path, rel, ext):
+    """True for a file that can declare entry points but has no reader here.
+
+    An OpenAPI / Swagger document is told by a top-level openapi or swagger key, wherever in the file it
+    is (sorted keys put it last), so a large file is read to the end, in pieces; a BOM is ignored.
+    """
+    if ext == ".proto" or os.path.basename(rel).lower() in ADAPTER_FILES:
+        return True
+    with open(path, encoding="utf-8-sig", errors="replace") as handle:
+        if ext == ".json":
+            if os.path.getsize(path) > MAX_BYTES:  # too big to parse: any such key counts
+                tail, chunk = "", handle.read(1 << 20)
+                while chunk:
+                    if JSON_OPENAPI.search(tail + chunk):
+                        return True
+                    tail, chunk = chunk[-64:], handle.read(1 << 20)
+                return False
+            text = handle.read()
+            try:  # only a top-level key counts
+                data = json.loads(text) if '"openapi"' in text or '"swagger"' in text else None
+            except ValueError:
+                return False
+            return isinstance(data, dict) and bool({"openapi", "swagger"} & set(data))
+        head = handle.read(65536)
+        if re.search(r"(?:^|/)\.github/workflows/[^/]+$", rel.replace(os.sep, "/")):
+            return "schedule:" in head
+        handle.readline()  # the rest of the line the head ends in
+        return bool(OPENAPI_YAML.search(head)) or any(OPENAPI_YAML.match(line) for line in handle)
+
+
+def read_lines(path, rel, diagnostics):
+    """The file's lines, or None (with a diagnostic) when it is too large or unreadable."""
+    try:
+        if os.path.getsize(path) > MAX_BYTES:
+            diagnostics.append({"path": rel, "reason": "file exceeds scan size limit"})
+            return None
+        with open(path, encoding="utf-8", errors="replace") as handle:
+            return handle.readlines()
+    except OSError:
+        diagnostics.append({"path": rel, "reason": "unreadable file"})
+        return None
+
+
 def scan(root, diagnostics=None):
     diagnostics = diagnostics if diagnostics is not None else []
     found = []
     seen = set()
-    client, package_cache = {}, {}
+    client, package_cache, pyfiles, csfiles = {}, {}, {}, {}
     for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS and not d.startswith(".") or d in (".github",)]
-        for name in filenames:
+        dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS and not d.startswith(".") or d in (".github",))
+        for name in sorted(filenames):
             path = os.path.join(dirpath, name)
             rel = os.path.relpath(path, root)
             ext = os.path.splitext(name)[1].lower()
             if ext not in CODE_EXT and name not in ("vercel.json", "crontab"):
-                if ext in (".yaml", ".yml", ".toml", ".json", ".sh", ".graphql", ".proto"):
-                    diagnostics.append({"path": rel, "reason": "no static adapter for this file; reconcile with runtime/docs"})
+                if ext in SDL_EXT:
+                    lines = read_lines(path, rel, diagnostics)
+                    if lines is not None:
+                        add_api_items(found, seen, diagnostics, rel, is_test_path(rel), "".join(lines),
+                                      [lambda t: (sdl_fields(t), [])])
+                elif ext in (".yaml", ".yml", ".json", ".proto"):
+                    if ext != ".proto" and os.path.getsize(path) > MAX_STREAM:
+                        diagnostics.append({"path": rel, "reason": "file exceeds scan size limit"})
+                        continue
+                    try:
+                        flagged = needs_adapter(path, rel, ext)
+                    except OSError:
+                        diagnostics.append({"path": rel, "reason": "unreadable file"})
+                        continue
+                    if flagged:
+                        diagnostics.append({"path": rel, "reason": "no static adapter for this file; reconcile with runtime/docs"})
                 continue
             is_test = is_test_path(rel)
             page = page_from_path(rel)
             if page and not is_test:
                 found.append({"kind": "page", "what": page or "/", "where": f"{rel}:1", "test": False})
             api_path = api_from_path(rel)
-            try:
-                if os.path.getsize(path) > MAX_BYTES:
-                    diagnostics.append({"path": rel, "reason": "file exceeds scan size limit"})
-                    continue
-                with open(path, encoding="utf-8", errors="replace") as handle:
-                    lines = handle.readlines()
-            except OSError:
-                diagnostics.append({"path": rel, "reason": "unreadable file"})
+            lines = read_lines(path, rel, diagnostics)
+            if lines is None:
                 continue
             text = "".join(lines)
-            if ext in CLIENT_EXT:
+            dsl = None  # reader of a server route DSL that owns this file's routes; the generic route patterns skip it
+            if ext == ".rb" and "routes.draw" in text:
+                dsl = rails_items
+            elif ext in (".ex", ".exs") and ("Phoenix.Router" in text or ", :router" in text):
+                dsl = phoenix_items
+            if dsl:
+                add_api_items(found, seen, diagnostics, rel, is_test, text, [dsl])
+            elif ext == ".go":
+                add_api_items(found, seen, diagnostics, rel, is_test, blank_comments(text), [go_items])
+            elif ext == ".cs":
                 masked = blank_comments(text)
-                if ROUTER_IMPORT.search(masked) or NAVIGATION_IMPORT.search(masked):
+                csfiles[rel] = (is_test, masked, cs_parse(masked))
+            elif ext == ".py":
+                pyfiles[rel.replace(os.sep, "/")] = (is_test, text)
+                add_api_items(found, seen, diagnostics, rel, is_test, text, [drf_items])
+            elif ext in (".ts", ".js", ".mjs"):
+                what = nitro_route(root, rel, package_cache)
+                default = re.search(r"^[ \t]*export\s+default\b", text, re.M)
+                if what:
+                    add_api_items(found, seen, diagnostics, rel, is_test, text,
+                                  [lambda t: ([(what, default.start() if default else 0)], [])])
+            if ext in JS_EXT:
+                masked = blank_comments(text)
+                readers = [graphql_items, trpc_items, action_items, ws_items] + ([js_items] if ext in JS_ROUTE_EXT else [])
+                add_api_items(found, seen, diagnostics, rel, is_test, masked, readers)
+                if ext in CLIENT_EXT and (ROUTER_IMPORT.search(masked) or NAVIGATION_IMPORT.search(masked)):
                     client[rel.replace(os.sep, "/")] = (is_test, masked) + client_routes(masked)
             if ext in FILE_ROUTE_EXT and not is_test:
                 for kind, what, number in file_routes(root, rel, text, diagnostics, package_cache):
@@ -663,7 +2108,7 @@ def scan(root, diagnostics=None):
                         seen.add(("mcp_tool", tool.group(1), rel))
                         found.append({"kind": "mcp_tool", "what": tool.group(1), "where": f"{rel}:{number}", "test": False})
                 for kind, pattern, label in PATTERNS:
-                    if ext == ".sql" and kind not in ("data_write", "job"):
+                    if ext == ".sql" and kind not in ("data_write", "job") or dsl and kind == "route" or reader_owns(ext, kind, pattern):
                         continue
                     for match in pattern.finditer(line):
                         try:
@@ -672,40 +2117,22 @@ def scan(root, diagnostics=None):
                             what = match.group(0)[:60]
                         if kind == "outbound" and re.search(r"\([`'\"]/", what):
                             continue  # relative URL: the product calling itself
-                        if kind == "route" and what.endswith("<file route>") and api_path:
-                            what = what.replace("<file route>", api_path)
+                        if kind == "route" and what.endswith("<file route>"):
+                            if api_path:
+                                what = what.replace("<file route>", api_path)
+                            elif what.startswith("ANY "):
+                                continue  # a plain `fallback` export is a route only in a SvelteKit +server file
                         key = (kind, what, rel) if kind == "env" else (kind, what, rel, number)
                         if key in seen:
                             continue
                         seen.add(key)
                         found.append({"kind": kind, "what": what, "where": f"{rel}:{number}", "test": is_test})
-            if api_path and "/pages/" in "/" + rel and not is_test:
+            if api_path and "/pages/" in "/" + rel and not name.startswith("+server") and not is_test:
                 found.append({"kind": "route", "what": "ANY " + api_path, "where": f"{rel}:1", "test": False})
             if name == "crontab":
                 for number, line in enumerate(lines, 1):
                     if line.strip() and not line.lstrip().startswith("#") and (line.lstrip().startswith("@") or len(line.split()) >= 6):
                         found.append({"kind": "job", "what": line.strip(), "where": f"{rel}:{number}", "test": is_test})
-            if ext == ".py":
-                try:
-                    tree = ast.parse(text)
-                    for node in ast.walk(tree):
-                        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                            continue
-                        for dec in node.decorator_list:
-                            if not isinstance(dec, ast.Call) or not isinstance(dec.func, ast.Attribute) or dec.func.attr not in ("route", "get", "post", "put", "patch", "delete", "head", "options") or not dec.args:
-                                continue
-                            if not isinstance(dec.args[0], ast.Constant) or not isinstance(dec.args[0].value, str):
-                                diagnostics.append({"path": f"{rel}:{dec.lineno}", "reason": "dynamic route needs runtime reconciliation"})
-                                continue
-                            methods = [dec.func.attr.upper()] if dec.func.attr != "route" else ["GET"]
-                            for kw in dec.keywords:
-                                if kw.arg == "methods":
-                                    methods = ast.literal_eval(kw.value)
-                            found[:] = [i for i in found if not (i["kind"] == "route" and i["where"].startswith(rel + ":") and dec.lineno <= int(i["where"].rsplit(":", 1)[1]) <= dec.end_lineno)]
-                            for method in methods:
-                                found.append({"kind": "route", "what": str(method).upper() + " " + dec.args[0].value, "where": f"{rel}:{dec.lineno}", "test": is_test})
-                except (SyntaxError, ValueError, TypeError):
-                    diagnostics.append({"path": rel, "reason": "Python AST or dynamic methods need runtime reconciliation"})
             if name == "vercel.json":
                 try:
                     data = json.load(open(path, encoding="utf-8"))
@@ -714,8 +2141,34 @@ def scan(root, diagnostics=None):
                                       "where": f"{rel}:1", "test": False})
                 except (ValueError, OSError):
                     pass
+    add_python_routes(pyfiles, found, seen, diagnostics)
     add_client_routes(client, found, seen, diagnostics)
+    bases = {}  # a controller without a route of its own may take the one of its base class, which can be in any file
+    for _, _, classes in csfiles.values():
+        bases.update({c["name"]: c for c in classes if c["name"] not in bases or c["route"]})
+    for rel, (is_test, masked, classes) in sorted(csfiles.items()):
+        add_api_items(found, seen, diagnostics, rel, is_test, masked, [lambda _: aspnet_items(classes, bases)])
     return found
+
+
+def file_part(where):
+    """`src/a.ts` for `src/a.ts:12`: a line number moves on any edit above it."""
+    head, _, tail = where.rpartition(":")
+    return head if head and tail.isdigit() else where
+
+
+def items_digest(items, diagnostics):
+    """(SHA-256, count) of what an inventory review covers: the non-test items as
+    (kind, what, file, source) and the scan limits as (file, reason), each sorted and unique.
+
+    Line numbers are left out, so an edit that moves code but adds or removes no entry point
+    keeps the digest; an added, removed or renamed item changes it.
+    """
+    entries = sorted({(i["kind"], i["what"], file_part(i["where"]), i.get("source", "static"))
+                      for i in items if not i.get("test")})
+    limits = sorted({(file_part(d["path"]), d["reason"]) for d in diagnostics})
+    blob = json.dumps({"items": entries, "diagnostics": limits}, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(blob.encode("utf-8", errors="surrogatepass")).hexdigest(), len(entries)
 
 
 ORDER = ["page", "route", "cli", "mcp_tool", "job", "webhook", "outbound", "email", "data_write", "env"]
@@ -755,8 +2208,16 @@ def main():
             items.extend({**i, "source": "runtime", "test": False} for i in extra)
         except (OSError, ValueError, KeyError, AttributeError, TypeError) as exc:
             parser.error(f"invalid runtime inventory: {exc}")
+    # A stable order: two scans of the same tree give byte-identical output.
+    items.sort(key=lambda i: (i["kind"], i["what"], i["where"], i.get("source", ""), bool(i.get("test"))))
+    line_of = lambda path: int(path.rpartition(":")[2]) if file_part(path) != path else 0
+    diagnostics = sorted({(d["path"], d["reason"]) for d in diagnostics},
+                         key=lambda d: (file_part(d[0]), line_of(d[0]), d[1]))
+    diagnostics = [{"path": path, "reason": reason} for path, reason in diagnostics]
+    items_sha256, items_count = items_digest(items, diagnostics)
     if args.json:
-        text = json.dumps({"version": 2, **identity(root), "items": items, "diagnostics": diagnostics,
+        text = json.dumps({"version": 2, **identity(root), "items_sha256": items_sha256, "items_count": items_count,
+                           "items": items, "diagnostics": diagnostics,
                            "limits": "Heuristic inventory; reconcile skipped files, mounted/dynamic routes and runtime schemas before readiness."}, indent=2)
     else:
         out = [f"# Code inventory: {os.path.basename(root)}", "",
@@ -779,7 +2240,10 @@ def main():
                 out.append(f"- `{i['what']}`  {i['where']}")
             if len(rows) > 400:
                 out.append(f"- ... {len(rows) - 400} more (use --json for all)")
-        out += ["", "## Scan limits requiring review"] + [f"- {d['path']}: {d['reason']}" for d in diagnostics]
+        out += ["", f"## Scan limits requiring review ({len(diagnostics)})"]
+        out += [f"- {d['path']}: {d['reason']}" for d in diagnostics[:50]]
+        if len(diagnostics) > 50:
+            out.append(f"- ... {len(diagnostics) - 50} more (use --json for all)")
         text = "\n".join(out) + "\n"
     if args.out:
         with open(args.out, "w", encoding="utf-8") as handle:

@@ -58,13 +58,14 @@ class TestFrameworks(unittest.TestCase):
         "src/app/(group)/projects/page.tsx": "export default function P() {}\n",
         "src/app/(main)/engineering/tests/page.tsx": "export default function T() {}\n",
         "src/app/api/v1/items/route.ts": "export async function GET() {}\nexport async function POST() {}\n",
-        "server/express.js": "app.get('/health', h)\nrouter.post('/api/orders', h)\n",
-        "py/app.py": "@app.route('/login', methods=['POST'])\ndef login(): pass\n@router.get('/items')\ndef items(): pass\n",
+        "server/express.js": "const app = express();\nconst router = express.Router();\napp.get('/health', h)\nrouter.post('/api/orders', h)\napp.use(router)\n",
+        "py/app.py": ("from flask import Flask\napp = Flask(__name__)\n"
+                      "@app.route('/login', methods=['POST'])\ndef login(): pass\n@app.get('/items')\ndef items(): pass\n"),
         "go/main.go": 'http.HandleFunc("/ping", ping)\n',
         "cli/cli.py": "sub.add_parser('export')\n",
         "jobs/worker.ts": "cron.schedule('0 * * * *', run)\n",
         "mail/send.ts": "await resend.emails.send({to})\n",
-        "src/app/x/x.test.ts": "app.get('/should-not-count', h)\n",
+        "src/app/x/x.test.ts": "const app = express();\napp.get('/should-not-count', h)\n",
     }
 
     def test_detects_common_frameworks(self):
@@ -93,7 +94,7 @@ class TestDiscoveryGaps(unittest.TestCase):
         fixtures = {'src/pages/index.astro': '<h1>Home</h1>',
                     'src/routes/+page.svelte': '<h1>Home</h1>',
                     'src/pages/api/orders.ts': 'export default function handler(req, res) {}',
-                    'server/api.py': '@app.post(\n    "/orders"\n)\ndef orders(): pass\n',
+                    'server/api.py': 'from fastapi import FastAPI\napp = FastAPI()\n@app.post(\n    "/orders"\n)\ndef orders(): pass\n',
                     'crontab': '* * * * * /app/report\n'}
         with tempfile.TemporaryDirectory() as tmp:
             for name, text in fixtures.items():
@@ -108,7 +109,7 @@ class TestDiscoveryGaps(unittest.TestCase):
     def test_runtime_schema_and_limits_are_recorded(self):
         with tempfile.TemporaryDirectory() as tmp:
             with open(os.path.join(tmp, 'api.json'), 'w') as stream:
-                json.dump({'paths': {'/mounted/orders': {'post': {}}}}, stream)
+                json.dump({'openapi': '3.0.0', 'paths': {'/mounted/orders': {'post': {}}}}, stream)
             out = subprocess.run([sys.executable, SCRIPT, tmp, '--json', '--runtime', os.path.join(tmp, 'api.json')], capture_output=True, text=True, check=True)
             data = json.loads(out.stdout)
             self.assertTrue(any(i['what'] == 'POST /mounted/orders' and i['source'] == 'runtime' for i in data['items']))
@@ -340,13 +341,14 @@ class TestOtherProjectsUnchanged(unittest.TestCase):
         """Pins the inventory a project with none of the client-router frameworks had before they were supported."""
         files = {
             "package.json": package("express", "next"),
-            "server/express.js": "app.get('/health', h)\nrouter.post('/api/orders', h)\nconst base = { path: '/z', component: Z }\n",
+            "server/express.js": ("const app = express();\nconst router = express.Router();\n"
+                                  "app.get('/health', h)\nrouter.post('/api/orders', h)\nconst base = { path: '/z', component: Z }\napp.use(router)\n"),
             "src/app/projects/page.tsx": "export default function P() {}\n",
             "src/pages/about.tsx": "export default function A() {}\n",
             "src/routes/+page.svelte": "<h1>Home</h1>",
             "public/index.html": "<div id=root></div>",
             "app/routes/x.tsx": "export default function X() {}\n",
-            "py/app.py": "@app.route('/login', methods=['POST'])\ndef login(): pass\n",
+            "py/app.py": "from flask import Flask\napp = Flask(__name__)\n@app.route('/login', methods=['POST'])\ndef login(): pass\n",
         }
         with tempfile.TemporaryDirectory() as tmp:
             build(tmp, files)
@@ -356,11 +358,669 @@ class TestOtherProjectsUnchanged(unittest.TestCase):
             ("page", "/about", "src/pages/about.tsx:1"),
             ("page", "/index.html", "public/index.html:1"),
             ("page", "/projects", "src/app/projects/page.tsx:1"),
-            ("route", "GET /health", "server/express.js:1"),
-            ("route", "POST /api/orders", "server/express.js:2"),
-            ("route", "POST /login", "py/app.py:1"),
+            ("route", "GET /health", "server/express.js:3"),
+            ("route", "POST /api/orders", "server/express.js:4"),
+            ("route", "POST /login", "py/app.py:3"),
         ])
-        self.assertEqual(data["diagnostics"], [{"path": "package.json", "reason": "no static adapter for this file; reconcile with runtime/docs"}])
+        self.assertEqual(data["diagnostics"], [])
+
+
+class TestApiSurfaces(unittest.TestCase):
+    def test_graphql_sdl_file(self):
+        items, _ = scan_project({"schema.graphql": (
+            '# the schema\ntype Query {\n  "one user"\n  user(id: ID!, role: Role = ADMIN): User\n  users: [User!]!\n}\n'
+            'type Mutation {\n  createUser(name: String!): User @deprecated(reason: "x")\n}\n'
+            'extend type Subscription {\n  userAdded: User\n}\ntype User {\n  id: ID!\n}\n')})
+        self.assertEqual({w for k, w in items if k == "route"}, {
+            "GRAPHQL query user", "GRAPHQL query users", "GRAPHQL mutation createUser", "GRAPHQL subscription userAdded"})
+
+    def test_graphql_gql_file_and_schema_block(self):
+        items, _ = scan_project({"api/root.gql": "schema { query: RootQ mutation: RootM }\n"
+                                 "type RootQ { me: User }\ntype RootM { logout: Boolean }\ntype Query { ignored: Int }\n"})
+        self.assertEqual({w for k, w in items if k == "route"}, {"GRAPHQL query me", "GRAPHQL mutation logout"})
+
+    def test_graphql_tagged_template_and_client_document(self):
+        items, _ = scan_project({"src/typedefs.ts": (
+            "export const typeDefs = gql`\n  type Mutation {\n    createUser(name: String): User\n  }\n`;\n"
+            "export const doc = gql`mutation { createUser { id } }`;\n"
+            "export const q = gql`query GetUser { user { id } }`;\n")})
+        self.assertEqual({w for k, w in items if k == "route"}, {"GRAPHQL mutation createUser"})
+
+    def test_graphql_nestjs_resolver(self):
+        items, notes = scan_project({"src/user.resolver.ts": (
+            "import { Resolver, Mutation, Query } from '@nestjs/graphql';\n@Resolver()\nexport class R {\n"
+            "  @Mutation(() => User)\n  async createUser(@Args('name') name: string) {}\n\n"
+            "  @Query(() => Author, { name: 'author' })\n  findOne() {}\n\n"
+            "  @Query('posts')\n  getPosts() {}\n\n"
+            "  @Query(() => [User], { name: NAME })\n  computed() {}\n}\n"),
+            "src/rest.controller.ts": "import { Controller, Query } from '@nestjs/common';\nclass C {\n  list(\n    @Query() q: Dto) {}\n}\n"})
+        self.assertEqual({w for k, w in items if k == "route"}, {
+            "GRAPHQL mutation createUser", "GRAPHQL query author", "GRAPHQL query posts"})
+        self.assertEqual([n["path"] for n in notes], ["src/user.resolver.ts:13"])
+        self.assertIn("GraphQL field name is computed", notes[0]["reason"])
+
+    def test_graphql_resolver_map(self):
+        items, notes = scan_project({
+            "src/resolvers.js": ("const resolvers = {\n  Query: { users: () => [], async me(_, a) { return { a: 1 } }, 'posts': p },\n"
+                                 "  Mutation: { createUser(_, args) {}, remove, ...extra },\n};\n"),
+            "src/other.js": "const x = { Query: { notAResolver: 1 } };\n"})
+        self.assertEqual({w for k, w in items if k == "route"}, {
+            "GRAPHQL query users", "GRAPHQL query me", "GRAPHQL query posts",
+            "GRAPHQL mutation createUser", "GRAPHQL mutation remove"})
+        self.assertEqual([n["path"] for n in notes], ["src/resolvers.js:3"])
+        self.assertIn("spread", notes[0]["reason"])
+
+    def test_graphql_commented_out_resolvers_are_ignored(self):
+        items, _ = scan_project({"src/r.js": "// const resolvers = { Query: { users() {} } }\n/* gql`type Query { a: Int }` */\n"})
+        self.assertEqual({w for k, w in items if k == "route"}, set())
+
+    def test_trpc_procedures(self):
+        items, _ = scan_project({"src/router.ts": (
+            "import { router, publicProcedure, protectedProcedure } from './trpc';\nexport const appRouter = router({\n"
+            "  greeting: publicProcedure.query(() => 'hi'),\n"
+            "  create: protectedProcedure\n    .input(z.object({ title: z.string() }))\n    .mutation(async ({ input }) => {}),\n"
+            "  onAdd: t.procedure.subscription(() => observable()),\n"
+            "  nested: { list: publicProcedure.query(() => []) },\n"
+            "  helper: someProcedure,\n  other: { create: someProcedure },\n});\n")})
+        self.assertEqual({w for k, w in items if k == "route"}, {
+            "TRPC query greeting", "TRPC mutation create", "TRPC subscription onAdd", "TRPC query list"})
+
+    def test_trpc_needs_the_word_trpc(self):
+        items, _ = scan_project({"src/x.ts": "const o = { create: publicProcedure.mutation(() => 1) };\n"})
+        self.assertEqual({w for k, w in items if k == "route"}, set())
+
+    def test_server_actions(self):
+        items, notes = scan_project({
+            "src/actions.ts": ("'use server'\n\nexport async function createPost(data: FormData) {}\n"
+                               "export const removePost = async (id: string) => {};\nexport function notAsync() {}\n"
+                               "export { other } from './other';\n"),
+            "src/Page.tsx": ("export default function Page() {\n  async function save(data: FormData): Promise<{ ok: boolean }> {\n"
+                             "    'use server';\n    await db.save(data);\n  }\n  const rename = async (x) => {\n    \"use server\"\n  };\n"
+                             "  async function plain() { return 1; }\n  return null;\n}\n"),
+            "src/lib.ts": "export async function notAnAction() {}\n"})
+        self.assertEqual({w for k, w in items if k == "route"}, {
+            "ACTION createPost", "ACTION removePost", "ACTION save", "ACTION rename"})
+        self.assertEqual([n["path"] for n in notes], ["src/actions.ts:6"])
+
+    def test_socket_io_handlers(self):
+        items, notes = scan_project({
+            "server/io.ts": ("import { Server } from 'socket.io';\nconst io = new Server();\n"
+                             "io.on('connection', (socket) => {\n  socket.on('send', (m) => {});\n"
+                             "  socket.on('disconnect', () => {});\n  socket.once(`join`, () => {});\n  socket.on(name, () => {});\n});\n"
+                             "io.of('/admin').on('kick', () => {});\n"),
+            "server/gateway.ts": ("import { SubscribeMessage } from '@nestjs/websockets';\nclass G {\n"
+                                  "  @SubscribeMessage('events')\n  handle() {}\n}\n"),
+            "server/ws.js": "const WebSocket = require('ws');\nwss.on('connection', (ws) => { ws.on('message', () => {}); ws.on('close', () => {}); });\n",
+            "web/client.ts": "import { io } from 'socket.io-client';\nconst socket = io();\nsocket.on('data', () => {});\n",
+            "server/net.js": "const net = require('net');\nnet.createServer((socket) => { socket.on('data', () => {}); });\n"})
+        self.assertEqual({w for k, w in items if k == "route"}, {
+            "WS send", "WS join", "WS kick", "WS events", "WS message"})
+        self.assertEqual([n["path"] for n in notes], ["server/io.ts:7"])
+
+    def test_scan_limits_only_for_files_that_can_declare_entry_points(self):
+        files = {f"locales/{i}.json": json.dumps({"hello": "world"}) for i in range(100)}
+        files.update({"package.json": package("react"), "tsconfig.json": "{}", "openapi.yaml": "openapi: 3.0.0\npaths: {}\n"})
+        with tempfile.TemporaryDirectory() as tmp:
+            build(tmp, files)
+            data = json.loads(subprocess.run([sys.executable, SCRIPT, tmp, "--json"], capture_output=True, text=True, check=True).stdout)
+        self.assertEqual(data["diagnostics"], [{"path": "openapi.yaml", "reason": "no static adapter for this file; reconcile with runtime/docs"}])
+
+    def test_scan_limit_candidates(self):
+        files = {"swagger.json": '{\n  "swagger": "2.0"\n}', "other.json": '{"info": 1}',
+                 "min.json": '{"info":{"title":"x"},"openapi":"3.1.0","paths":{}}', "nested.json": '{"x": {"openapi": 1}}',"serverless.yml": "service: x\n",
+                 "schema/a.proto": "syntax = 'proto3';", ".github/workflows/cron.yml": "on:\n  schedule:\n    - cron: '0 0 * * *'\n",
+                 ".github/workflows/ci.yml": "on: push\n", "app.yaml": "runtime: x\n", "config.toml": "a = 1\n", "run.sh": "echo\n"}
+        with tempfile.TemporaryDirectory() as tmp:
+            build(tmp, files)
+            data = json.loads(subprocess.run([sys.executable, SCRIPT, tmp, "--json"], capture_output=True, text=True, check=True).stdout)
+        self.assertEqual(sorted(d["path"] for d in data["diagnostics"]), sorted(
+            ["swagger.json", "min.json", "serverless.yml", "schema/a.proto", ".github/workflows/cron.yml", "app.yaml"]))
+
+    def test_markdown_lists_at_most_fifty_scan_limits(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            build(tmp, {f"proto/{i:02d}.proto": "syntax = 'proto3';" for i in range(60)})
+            out = subprocess.run([sys.executable, SCRIPT, tmp], capture_output=True, text=True, check=True).stdout
+        section = out.split("## Scan limits requiring review (60)\n", 1)[1].strip().splitlines()
+        self.assertEqual(len(section), 51)
+        self.assertEqual(section[-1], "- ... 10 more (use --json for all)")
+
+
+class TestServerRouteDsls(unittest.TestCase):
+    def routes(self, files):
+        items, notes = scan_project(files)
+        return {what for kind, what in items if kind == "route"}, notes
+
+    def test_rails_routes(self):
+        routes, notes = self.routes({"config/routes.rb": (
+            "Rails.application.routes.draw do\n"
+            "  # get 'commented', to: 'x#y'\n"
+            "  root to: 'pages#home'\n"
+            "  get 'about', to: 'pages#about'\n"
+            "  post \"/contact\", to: 'pages#contact'\n"
+            "  match 'legacy', to: 'pages#legacy', via: [:get, :post]\n"
+            "  resource :profile\n"
+            "  resources :users, :teams, only: [:index]\n"
+            "  namespace :admin do\n"
+            "    resources :reports\n"
+            "    scope 'v2' do\n      get 'status', to: 'admin#status'\n    end\n"
+            "  end\n"
+            "  scope module: 'api' do\n    get 'plain', to: 'api#plain'\n  end\n"
+            "  scope path: 'shop' do\n    get 'cart', to: 'carts#show'\n  end\n"
+            "  resources :projects do\n"
+            "    member do\n      post :archive\n    end\n"
+            "    collection do\n      get :search\n    end\n"
+            "    resources :tasks\n"
+            "  end\n"
+            "  if Rails.env.development?\n    get 'dev', to: 'dev#index'\n  end\n"
+            "  constraints(subdomain: 'api') do\n    get 'ping', to: 'api#ping'\n  end\n"
+            "  mount Sidekiq::Web => '/sidekiq'\n"
+            "  get path_variable, to: 'x#y'\n"
+            "  draw(:more)\n"
+            "end\n")})
+        self.assertEqual(routes, {
+            "GET /", "GET /about", "POST /contact", "ANY /legacy", "ANY /profile",
+            "ANY /users", "ANY /users/:id", "ANY /teams", "ANY /teams/:id",
+            "ANY /admin/reports", "ANY /admin/reports/:id", "GET /admin/v2/status",
+            "GET /plain", "GET /shop/cart",
+            "ANY /projects", "ANY /projects/:id", "POST /projects/:id/archive", "GET /projects/search",
+            "ANY /projects/:project_id/tasks", "ANY /projects/:project_id/tasks/:id",
+            "GET /dev", "GET /ping", "ANY /sidekiq"})
+        self.assertEqual([(n["path"], n["reason"].split(": ", 1)[1]) for n in notes], [
+            ("config/routes.rb:36", "routes of the mounted engine or app are not listed"),
+            ("config/routes.rb:37", "route path is not a string literal"),
+            ("config/routes.rb:38", "routes drawn from another file are not listed")])
+
+    def test_rails_prefix_applies_to_root_and_nested_names_without_s(self):
+        routes, _ = self.routes({"config/routes.rb": (
+            "Rails.application.routes.draw do\n  namespace :admin do\n    root 'dash#index'\n  end\n"
+            "  resources :people do\n    resources :notes\n  end\n  resources :news do\n    get :latest\n  end\nend\n")})
+        self.assertEqual(routes, {
+            "GET /admin", "ANY /people", "ANY /people/:id", "ANY /people/:id/notes", "ANY /people/:id/notes/:id",
+            "ANY /news", "ANY /news/:id", "GET /news/:new_id/latest"})
+
+    def test_aspnet_attribute_routing(self):
+        routes, notes = self.routes({
+            "Controllers/OrdersController.cs": (
+                "using Microsoft.AspNetCore.Mvc;\n\n[ApiController]\n[Route(\"api/[controller]\")]\n"
+                "public class OrdersController : ControllerBase\n{\n"
+                "    [HttpGet]\n    public IActionResult List() => Ok();\n\n"
+                "    [HttpGet(\"{id}\")]\n    public IActionResult Get(int id) => Ok();\n\n"
+                "    [HttpPost, Route(\"new\")]\n    public IActionResult Create([FromBody] Order o) => Ok();\n\n"
+                "    [HttpGet(\"/health\")]\n    public IActionResult Health() => Ok();\n\n"
+                "    [HttpDelete(\"~/orders/{id}\", Name = \"drop\")]\n    public IActionResult Drop(int id) => Ok();\n\n"
+                "    [HttpGet(\"[action]\")]\n    public IActionResult Stats() => Ok();\n\n"
+                "    [Route(\"any\")]\n    public IActionResult Whatever() => Ok();\n\n"
+                "    [HttpGet(Routes.Computed)]\n    public IActionResult Computed() => Ok();\n\n"
+                "    // [HttpGet(\"commented\")]\n    public IActionResult Helper() => Ok();\n}\n\n"
+                "[Route(\"v2/[controller]\")]\npublic class ItemsController : ControllerBase\n{\n"
+                "    [HttpPut(\"{id}\")]\n    public IActionResult Put(int id) => Ok();\n}\n"),
+            "Controllers/PagesController.cs": (
+                "public class PagesController : Controller\n{\n    public IActionResult Index() => View();\n}\n"),
+            "Controllers/AreaController.cs": (
+                "[Area(\"billing\")]\n[Route(\"[area]/[controller]\")]\npublic class InvoicesController : Controller\n{\n"
+                "    [HttpGet]\n    public IActionResult Index() => View();\n}\n")})
+        self.assertEqual(routes, {
+            "GET /api/Orders", "GET /api/Orders/{id}", "POST /api/Orders/new", "GET /health", "DELETE /orders/{id}",
+            "GET /api/Orders/Stats", "ANY /api/Orders/any", "PUT /v2/Items/{id}", "GET /billing/Invoices",
+            "ANY /api/Orders"})  # Helper(): a public action with no verb attribute answers every method at the class route
+        self.assertEqual(sorted((n["path"].split(":")[0], n["reason"].split(": ", 1)[1]) for n in notes), [
+            ("Controllers/OrdersController.cs", "route template is not a string literal"),
+            ("Controllers/PagesController.cs", "controller uses conventional routing (MapControllerRoute)")])
+
+    def test_go_routers(self):
+        routes, notes = self.routes({
+            "main.go": ("package main\n\nfunc main() {\n\tr := gin.Default()\n\tv1 := r.Group(\"/v1\")\n"
+                        "\tv1.GET(\"/items\", h)\n\tv1.POST(\"/items\", h)\n\tr.Any(\"/any\", h)\n"
+                        "\tcr := chi.NewRouter()\n\tcr.Get(\"/x\", h)\n\tcr.Handle(\"/raw\", h)\n"
+                        "\tcr.Mount(\"/admin\", sub)\n\tr.Group(\"/\")\n"
+                        "\thttp.Get(\"/x\")\n\thttp.Post(\"/y\", \"text/plain\", nil)\n}\n"),
+            "client.js": "client.get('/x')\nclient.Get('/y')\nhttp.get('/z')\n"})
+        self.assertEqual(routes, {"GET /v1/items", "POST /v1/items", "ANY /any", "GET /x", "ANY /raw"})
+        self.assertEqual([(n["path"], n["reason"].split(": ", 1)[1]) for n in notes], [
+            ("main.go:12", "routes registered on this group are listed without its prefix /admin")])
+
+    def test_phoenix_router(self):
+        routes, notes = self.routes({
+            "lib/app_web/router.ex": (
+                "defmodule AppWeb.Router do\n  use AppWeb, :router\n\n"
+                "  pipeline :api do\n    plug :accepts, [\"json\"]\n  end\n\n"
+                "  scope \"/\", AppWeb do\n    pipe_through :browser\n    live \"/thermostat\", ThermostatLive\n"
+                "    live \"/things/:id/edit\", ThingLive, :edit\n"
+                "    live_session :admin do\n      live \"/dash\", DashLive\n    end\n  end\n\n"
+                "  scope \"/api\", AppWeb do\n    pipe_through :api\n    get \"/status\", S, :index\n"
+                "    post \"/jobs\", J, :create\n    resources \"/users\", UserController\n"
+                "    forward \"/hooks\", HookPlug\n    get path, S, :dynamic\n  end\n\n"
+                "  scope AppWeb do\n    get \"/bare\", S, :index\n  end\nend\n"),
+            "lib/app/other.ex": "defmodule App.Other do\n  def get(\"/not-a-route\"), do: 1\nend\n"})
+        self.assertEqual(routes, {
+            "GET /thermostat", "GET /things/:id/edit", "GET /dash", "GET /api/status", "POST /api/jobs",
+            "ANY /api/users", "ANY /api/users/:id", "ANY /api/hooks", "GET /bare"})
+        self.assertEqual([(n["path"], n["reason"].split(": ", 1)[1]) for n in notes],
+                         [("lib/app_web/router.ex:23", "route path is not a string literal")])
+
+    def test_drf_router_register(self):
+        routes, notes = self.routes({"api/urls.py": (
+            "from rest_framework import routers\nrouter = routers.DefaultRouter()\n"
+            "router.register(r'users', UserViewSet)\nrouter.register('teams', TeamViewSet, basename='team')\n"
+            "router.register(prefix='/orders/', viewset=OrderViewSet)\nrouter.register(PREFIX, X)\n"
+            "# router.register(r'old', Old)\ncelery.register('task', f)\n")})
+        self.assertEqual(routes, {"ANY /users/", "ANY /users/{pk}/", "ANY /teams/", "ANY /teams/{pk}/",
+                                  "ANY /orders/", "ANY /orders/{pk}/"})
+        self.assertEqual([(n["path"], n["reason"].split(": ", 1)[1]) for n in notes],
+                         [("api/urls.py:6", "router prefix is not a string literal")])
+
+    def test_nuxt_server_routes_need_nuxt(self):
+        handler = "export default defineEventHandler(() => 'ok')\n"
+        files = {"server/api/users.get.ts": handler, "server/api/users/[id].ts": handler,
+                 "server/api/users/index.post.ts": handler, "server/api/[...slug].ts": handler,
+                 "server/routes/sitemap.xml.ts": handler, "server/routes/index.js": handler,
+                 "server/middleware/log.ts": handler, "server/utils/db.ts": handler}
+        routes, _ = self.routes({"package.json": package("nuxt"), **files})
+        self.assertEqual(routes, {"GET /api/users", "ANY /api/users/:id", "POST /api/users", "ANY /api/*",
+                                  "ANY /sitemap.xml", "ANY /"})
+        routes, _ = self.routes({"package.json": package("express"), **files})
+        self.assertEqual(routes, set())
+
+    def test_sveltekit_server_files(self):
+        routes, _ = self.routes({
+            "src/routes/api/orders/+server.ts": ("export async function GET() {}\nexport const POST = async () => {};\n"
+                                                 "export const OPTIONS = () => {};\n"),
+            "src/routes/(app)/items/[id]/+server.ts": "export const GET = () => {};\n",
+            "src/routes/files/[...rest]/+server.js": "export function fallback() {}\nexport function HEAD() {}\n",
+            "src/routes/blog/[[page=integer]]/[slug=word]/+server.ts": "export const DELETE = () => {};\n",
+            "src/routes/pages/x/+server.ts": "export const GET = () => {};\n",
+            "src/lib/settings.ts": "export const fallback = 1;\n"})
+        self.assertEqual(routes, {
+            "GET /api/orders", "POST /api/orders", "OPTIONS /api/orders", "GET /items/:id",
+            "ANY /files/*rest", "HEAD /files/*rest", "DELETE /blog/:page?/:slug", "GET /pages/x"})
+
+
+class TestRouteReceivers(unittest.TestCase):
+    """A call is a route only when its receiver is demonstrably an app or router; static prefixes are composed."""
+    BACKEND = {
+        "backend/main.py": (
+            "from fastapi import FastAPI\nfrom fastapi.staticfiles import StaticFiles\n"
+            "# retired:\n# old_app = FastAPI()\n# @old_app.get(\"/old\")\n# def old(): pass\n"
+            "try:\n    reports_app = FastAPI(title=\"reports\")\n\n    @reports_app.get(\"/topics\")\n    def topics(): pass\n"
+            "except Exception:\n    reports_app = FastAPI()\n"
+            "from feeds.routers import catalog, spike\n"
+            "feed_app = FastAPI()\nfeed_app.include_router(catalog.router, prefix=\"/api\")\n\n"
+            "@feed_app.get(\"/health\")\ndef feed_health(): pass\n"
+            "from maps.app.api.routes import events as _m_events\n"
+            "maps_app = FastAPI()\nmaps_app.include_router(_m_events.router)\n"
+            "try:\n    from assistant.api import app as chat_app\nexcept ImportError:\n    chat_app = FastAPI()\n"
+            "app = FastAPI()\n\n@app.get(\"/diag\")\ndef diag(): pass\n\n"
+            "app.mount(\"/api/reports\", reports_app)\napp.mount(\"/api/feed\", feed_app)\n"
+            "app.mount(\"/api/maps\", maps_app)\napp.mount(\"/api/assistant\", chat_app)\napp.mount(\"/api\", reports_app)\n"
+            "app.mount(\"/static\", StaticFiles(directory=\"s\"))\n\n"
+            "@app.api_route(\"/health\", methods=[\"GET\", \"HEAD\"])\ndef health(): pass\n"),
+        "backend/feeds/routers/catalog.py": (
+            "from fastapi import APIRouter\nrouter = APIRouter(tags=[\"x\"])\n\n"
+            "@router.get(\"/catalog/{name}\")\ndef catalog(name): pass\n"),
+        "backend/maps/app/api/routes/events.py": (
+            "from fastapi import APIRouter\nrouter = APIRouter(prefix=\"/events\")\n\n"
+            "@router.get(\"/map\")\ndef events_map(): pass\n\n@router.get(\"/{event_id}\")\ndef one(event_id): pass\n\n"
+            "def score(rows):\n    for r in rows:\n        score = r.get(\"impact_score\")\n"),
+        "backend/assistant/api.py": "from fastapi import FastAPI\napp = FastAPI()\n\n@app.post(\"/chat\")\ndef chat(): pass\n",
+        "backend/assistant/dataset_context.py": "def f(r, row):\n    return r.get(\"author\"), row.get(\"count\")\n",
+        "scripts/verify_pipeline.py": "import requests\nr = requests.get(url)\nx = r.get(\"link\")\n",
+        "backend/tests/test_api.py": (
+            "from fastapi import FastAPI\nfrom feeds.routers import catalog\n"
+            "app = FastAPI()\napp.include_router(catalog.router, prefix=\"/zzz\")\n"),
+    }
+
+    def routes(self, files):
+        items, notes = scan_project(files)
+        return {what for kind, what in items if kind == "route"}, notes
+
+    def test_only_apps_and_routers_give_routes_with_their_mount_prefixes(self):
+        routes, notes = self.routes(self.BACKEND)
+        # One item per method: @app.api_route("/health", methods=["GET", "HEAD"]) gives GET /health and HEAD /health.
+        self.assertEqual(routes, {
+            "GET /api/reports/topics", "GET /api/topics", "GET /api/feed/health",
+            "GET /api/feed/api/catalog/{name}", "GET /api/maps/events/map", "GET /api/maps/events/{event_id}",
+            "POST /api/assistant/chat", "GET /diag", "GET /health", "HEAD /health"})
+        self.assertEqual(notes, [])
+
+    def test_a_router_that_is_never_included_is_listed_without_a_guessed_prefix(self):
+        routes, notes = self.routes({"orphan.py": (
+            "from fastapi import APIRouter\nrouter = APIRouter(prefix=\"/orphan\")\n\n@router.get(\"/x\")\ndef x(): pass\n")})
+        self.assertEqual(routes, {"GET <unresolved prefix>/orphan/x"})
+        self.assertEqual([(n["path"], n["reason"]) for n in notes], [
+            ("orphan.py:2", "could not determine: router is not included or mounted anywhere this scan can follow; "
+                            "its routes are listed without their prefix")])
+
+    def test_computed_prefixes_are_reported_not_guessed(self):
+        routes, notes = self.routes({"api.py": (
+            "from fastapi import APIRouter, FastAPI\nPREFIX = '/x'\napp = FastAPI()\nr1 = APIRouter(prefix=PREFIX)\n"
+            "r2 = APIRouter(prefix='/two')\n\n@r1.get('/a')\ndef a(): pass\n\n@r2.get('/b')\ndef b(): pass\n\n"
+            "app.include_router(r1)\napp.include_router(r2, prefix=PREFIX)\napp.mount('/m', make_app())\n"
+            "@app.get(PREFIX)\ndef dyn(): pass\n")})
+        self.assertEqual(routes, {"GET <unresolved prefix>/a", "GET <unresolved prefix>/two/b"})
+        self.assertEqual(sorted((n["path"], n["reason"].split(": ", 1)[1]) for n in notes), sorted([
+            ("api.py:4", "router prefix is computed"),
+            ("api.py:4", "r1 has a computed prefix; its routes are listed without their prefix"),
+            ("api.py:5", "r2 has a computed prefix; its routes are listed without their prefix"),
+            ("api.py:14", "the prefix of what is mounted here is computed"),
+            ("api.py:15", "what is mounted here is not an app or router defined in this project")]))
+
+    def test_flask_blueprint_registered_with_and_without_a_prefix(self):
+        routes, _ = self.routes({"app.py": (
+            "from flask import Flask, Blueprint\napp = Flask(__name__)\n"
+            "bp = Blueprint('b', __name__, url_prefix='/b')\nplain = Blueprint('p', __name__, url_prefix='/p')\n\n"
+            "@bp.route('/x', methods=['POST'])\ndef x(): pass\n\n@plain.route('/y')\ndef y(): pass\n\n"
+            "app.register_blueprint(bp, url_prefix='/v2')\napp.register_blueprint(plain)\n")})
+        self.assertEqual(routes, {"POST /v2/x", "GET /p/y"})
+
+    def test_imports_are_followed_through_packages_and_re_exports(self):
+        routes, _ = self.routes({
+            "app/__init__.py": "",
+            "app/main.py": ("from fastapi import FastAPI\nfrom .api import router\nfrom . import admin\n"
+                            "app = FastAPI()\napp.include_router(router, prefix='/v1')\napp.include_router(admin.router)\n"),
+            "app/api/__init__.py": "from .items import router\n",
+            "app/api/items.py": "from fastapi import APIRouter\nrouter = APIRouter()\n\n@router.get('/items')\ndef items(): pass\n",
+            "app/admin.py": "from fastapi import APIRouter\nrouter = APIRouter(prefix='/admin')\n\n@router.delete('/{id}')\ndef drop(id): pass\n"})
+        self.assertEqual(routes, {"GET /v1/items", "DELETE /admin/{id}"})
+
+    def test_a_receiver_imported_from_outside_the_project_needs_a_path_and_a_web_framework(self):
+        routes, _ = self.routes({"views.py": (
+            "from fastapi import Depends\nfrom somepkg import app\n\n@app.get(\"/ok\")\ndef ok(): pass\n\n"
+            "@app.get(\"not-a-path\")\ndef bad(): pass\n"),
+            "other.py": "from somepkg import app\n\n@app.get(\"/no-framework\")\ndef f(): pass\n",
+            "locals.py": "def f(app):\n    @app.get(\"/param\")\n    def g(): pass\n"})
+        self.assertEqual(routes, {"GET <unresolved prefix>/ok"})
+
+    def test_django_paths_need_django(self):
+        routes, _ = self.routes({"shop/urls.py": "from django.urls import path\nurlpatterns = [path('cart/', v), path(name, v)]\n",
+                                 "other.py": "def path(a, b): return a\nx = path('not-a-url/', 1)\n"})
+        self.assertEqual(routes, {"ANY /cart/"})
+
+    def test_drf_register_needs_a_router_assigned_in_the_file(self):
+        routes, _ = self.routes({"a.py": "router.register(r'users', V)\n",
+                                 "b.py": "from rest_framework.routers import SimpleRouter\nr = SimpleRouter()\nr.register('teams', V)\n"})
+        self.assertEqual(routes, {"ANY /teams/", "ANY /teams/{pk}/"})
+
+    def test_javascript_receivers(self):
+        routes, notes = self.routes({
+            "server/app.js": (
+                "const express = require('express');\nconst axios = require('axios');\nconst v1 = require('./v1');\n"
+                "const app = express();\nconst r = express.Router();\nconst api = axios.create();\nconst m = new Map();\n"
+                "r.get('/items', h);\napp.use('/api', r);\napp.post('/login', h);\napi.get('/users');\nm.get('x');\ncache.get('/y');\n"
+                "app.use('/v1', require('./v1'));\napp.use('/v2', v1);\nr.route('/things').get(h).post(h);\n"
+                "app.get(computed, h);\napp.get('port');\n"),
+            "server/plugin.ts": "export default async function routes(fastify) {\n  fastify.get('/ping', h);\n}\n",
+            "server/hono.ts": ("import { Hono } from 'hono';\nconst sub = new Hono();\nsub.get('/a', c => c.text('a'));\n"
+                               "const app = new Hono().basePath('/base');\napp.route('/sub', sub);\napp.get('/b', h);\n"),
+            "server/fastify.js": ("const Fastify = require('fastify');\nconst app = Fastify();\napp.get('/f', h);\n"
+                                  "app.register(require('./plugin'), { prefix: '/p' });\n"),
+            "server/other.js": "const cache = {};\ncache.get('/x');\nfunction f(app) { app.get('/no-import', h); }\n",
+            "server/v1.js": ("const express = require('express');\nconst router = express.Router();\n"
+                             "router.get('/users', h);\nmodule.exports = router;\n")})
+        self.assertEqual(routes, {"GET /api/items", "POST /login", "GET /api/things", "POST /api/things", "GET /ping",
+                                  "GET /base/sub/a", "GET /base/b", "GET /f", "GET <unresolved prefix>/users"})
+        self.assertEqual(sorted((n["path"], n["reason"].split(": ", 1)[1]) for n in notes), [
+            ("server/app.js:14", "routes of the router mounted here are listed without the prefix /v1"),
+            ("server/app.js:15", "routes of the router mounted here are listed without the prefix /v2"),
+            ("server/app.js:17", "route path is computed"),
+            ("server/fastify.js:4", "routes of the router mounted here are listed without the prefix /p"),
+            ("server/v1.js:2", "router is a router that is not mounted in this file; its routes are listed without their prefix")])
+
+    def test_a_router_used_under_two_prefixes_is_listed_under_both(self):
+        routes, _ = self.routes({"s.js": ("const express = require('express');\nconst app = express();\nconst r = express.Router();\n"
+                                          "r.get('/x', h);\napp.use('/a', r);\napp.use('/b', r);\n")})
+        self.assertEqual(routes, {"GET /a/x", "GET /b/x"})
+
+    def test_go_receivers(self):
+        routes, notes = self.routes({
+            "main.go": ("package main\n\nfunc main() {\n\tr := gin.Default()\n\tv1 := r.Group(\"/v1\")\n\tv1.GET(\"/items\", h)\n"
+                        "\tadmin := v1.Group(\"/admin\")\n\tadmin.DELETE(\"/{id}\", h)\n\tclient := http.DefaultClient\n"
+                        "\tclient.Get(\"/x\")\n\tresp.Header.Get(\"X\")\n\tmux := http.NewServeMux()\n"
+                        "\tmux.HandleFunc(\"GET /a/{id}\", h)\n\tmux.HandleFunc(\"/b\", h)\n\thttp.HandleFunc(\"/c\", h)\n}\n\n"
+                        "func reg(e *echo.Echo) {\n\te.POST(\"/x\", h)\n}\n\n"
+                        "type S struct{ router *gin.Engine }\n\nfunc (s *S) routes() {\n\ts.router.PUT(\"/p\", h)\n}\n"),
+            "twice.go": ("package main\n\nfunc a(r *gin.Engine) {\n\tg := r.Group(\"/one\")\n\tg.GET(\"/x\", h)\n}\n\n"
+                         "func b(r *gin.Engine) {\n\tg := r.Group(\"/two\")\n\tg.GET(\"/y\", h)\n}\n"),
+            "gorilla.go": "package main\n\nfunc g() {\n\tr := mux.NewRouter()\n\ts := r.PathPrefix(\"/api\").Subrouter()\n\ts.HandleFunc(\"/z\", h)\n}\n",
+            "users.go": "package api\n\nfunc RegisterUsers(g *gin.RouterGroup) {\n\tg.GET(\"/users\", h)\n}\n"})
+        self.assertEqual(routes, {"GET /v1/items", "DELETE /v1/admin/{id}", "GET /a/{id}", "ANY /b", "ANY /c", "POST /x",
+                                  "PUT /p", "GET <unresolved prefix>/x", "GET <unresolved prefix>/y", "ANY /api/z",
+                                  "GET <unresolved prefix>/users"})
+        self.assertEqual([(n["path"], n["reason"].split(": ", 1)[1]) for n in notes], [
+            ("twice.go:4", "g is assigned more than one prefix here; its routes are listed without their prefix"),
+            ("users.go:3", "g is a router group passed in from elsewhere; its routes are listed without their prefix")])
+
+
+class TestReviewFindings(unittest.TestCase):
+    """Defects found in review: each was an invented route, or a route that vanished without a diagnostic."""
+
+    def scan(self, files):
+        """(route names, the could-not-determine diagnostics as (path, reason), all items) of a fixture project."""
+        with tempfile.TemporaryDirectory() as tmp:
+            build(tmp, files)
+            diagnostics = []
+            items = [i for i in inventory.scan(tmp, diagnostics) if not i["test"]]
+        notes = sorted((d["path"], d["reason"].split(": ", 1)[1]) for d in diagnostics if d["reason"].startswith("could not determine"))
+        return {i["what"] for i in items if i["kind"] == "route"}, notes, items
+
+    # ---- ASP.NET -----------------------------------------------------------
+    BASE = ("[ApiController]\n[Route(\"api/[controller]\")]\npublic abstract class ApiControllerBase : ControllerBase\n{\n}\n")
+    TODO = ("public class TodoItemsController : ApiControllerBase\n{\n    [HttpGet]\n    public IActionResult GetAll() => Ok();\n\n"
+            "    [HttpPut(\"{id}\")]\n    public IActionResult Update(int id) => Ok();\n}\n")
+
+    def test_aspnet_controller_takes_the_route_of_its_base_class(self):
+        routes, notes, _ = self.scan({"Controllers/ApiControllerBase.cs": self.BASE, "Controllers/TodoItemsController.cs": self.TODO})
+        self.assertEqual((routes, notes), ({"GET /api/TodoItems", "PUT /api/TodoItems/{id}"}, []))
+        chained = ("[Route(\"v1/[controller]\")]\npublic class MiddleBase : ControllerBase { }\n"
+                   "public class LeafBase : MiddleBase { }\n")
+        routes, notes, _ = self.scan({"a/Chain.cs": chained, "a/Todo.cs": self.TODO.replace("ApiControllerBase", "LeafBase")})
+        self.assertEqual((routes, notes), ({"GET /v1/TodoItems", "PUT /v1/TodoItems/{id}"}, []))
+
+    def test_aspnet_base_class_that_cannot_be_followed_is_not_guessed(self):
+        routes, notes, _ = self.scan({"Controllers/TodoItemsController.cs": self.TODO})
+        self.assertEqual(routes, {"GET <unresolved prefix>", "PUT <unresolved prefix>/{id}"})
+        self.assertEqual(notes, [("Controllers/TodoItemsController.cs:1", "route template may come from base class ApiControllerBase")])
+        # a base whose [Route] is computed, or a controller with a route of its own, is not the same case
+        computed = "[Route(Routes.Api)]\npublic abstract class ApiControllerBase : ControllerBase { }\n"
+        routes, notes, _ = self.scan({"a/Base.cs": computed, "a/Todo.cs": self.TODO})
+        self.assertEqual(routes, {"GET <unresolved prefix>", "PUT <unresolved prefix>/{id}"})
+        own = "[Route(\"own\")]\n" + self.TODO
+        routes, notes, _ = self.scan({"a/Todo.cs": own})
+        self.assertEqual((routes, notes), ({"GET /own", "PUT /own/{id}"}, []))
+        rooted = self.TODO.replace("[HttpPut(\"{id}\")]", "[HttpPut(\"/root/{id}\")]")
+        routes, _, _ = self.scan({"a/Todo.cs": rooted})
+        self.assertEqual(routes, {"GET <unresolved prefix>", "PUT /root/{id}"})
+
+    def test_aspnet_nested_types_and_string_literals_do_not_end_the_controller(self):
+        source = ("[Route(\"api/y\")]\npublic class YController : ControllerBase\n{\n"
+                  "    private string Note = \"first class service\";\n"
+                  "    public class Req { public int A { get; set; } }\n\n"
+                  "    [HttpGet(\"a\")]\n    public IActionResult A()\n    {\n        return BadRequest(\"unknown class name\");\n    }\n\n"
+                  "    public class Res\n    {\n        public string Text => \"a class { with braces\";\n    }\n\n"
+                  "    [HttpPost(\"b\")]\n    public IActionResult B([FromBody] Req r) => Ok('\"');\n}\n")
+        routes, notes, _ = self.scan({"Controllers/YController.cs": source})
+        self.assertEqual((routes, notes), ({"GET /api/y/a", "POST /api/y/b"}, []))
+
+    def test_aspnet_actions_without_a_verb_attribute(self):
+        account = ("[Route(\"[controller]/[action]\")]\npublic class AccountController : Controller\n{\n"
+                   "    public IActionResult Login() => View();\n\n"
+                   "    [HttpPost]\n    public IActionResult Login(LoginModel m) => View();\n\n"
+                   "    [Authorize]\n    public IActionResult Profile() => View();\n\n"
+                   "    [NonAction]\n    public IActionResult Hidden() => View();\n\n"
+                   "    private IActionResult Helper() => View();\n\n"
+                   "    public static IActionResult Shared() => null;\n}\n")
+        routes, notes, _ = self.scan({"Controllers/AccountController.cs": account})
+        self.assertEqual((routes, notes), ({"ANY /Account/Login", "POST /Account/Login", "ANY /Account/Profile"}, []))
+        plain = ("[Route(\"api/[controller]\")]\npublic class ThingsController : ControllerBase\n{\n"
+                 "    public async Task<ActionResult<Thing>> Find() => await Load();\n    public int Count() => 1;\n"
+                 "    public void Dispose() { }\n}\n"
+                 "[Route(\"api/svc\")]\npublic class ServiceController\n{\n    public string Name() => \"x\";\n}\n")
+        routes, _, _ = self.scan({"Controllers/ThingsController.cs": plain})
+        self.assertEqual(routes, {"ANY /api/Things"})  # Count() is public in a controller class too
+        # without a class route the actions are conventional: reported once, not listed
+        routes, notes, _ = self.scan({"Controllers/HomeController.cs": "public class HomeController : Controller\n{\n    public IActionResult Index() => View();\n}\n"})
+        self.assertEqual((routes, notes), (set(), [("Controllers/HomeController.cs:1", "controller uses conventional routing (MapControllerRoute)")]))
+        mixed = ("public class MixedController : Controller\n{\n    [HttpGet(\"a\")]\n    public IActionResult A() => View();\n\n"
+                 "    public IActionResult B() => View();\n}\n")
+        routes, notes, _ = self.scan({"Controllers/MixedController.cs": mixed})  # one verb attribute does not route the whole class
+        self.assertEqual((routes, notes), ({"GET /a"}, []))
+
+    # ---- GraphQL -----------------------------------------------------------
+    def test_graphql_client_cache_config_is_not_a_resolver_map(self):
+        policies = ("import { InMemoryCache } from '@apollo/client';\n\nexport const cache = new InMemoryCache({\n  typePolicies: {\n"
+                    "    Query: {\n      fields: {\n        launches: {\n          merge(existing, incoming) { return incoming; },\n        },\n      },\n    },\n  },\n});\n")
+        options = ("import { InMemoryCache } from '@apollo/client';\nconst cache = new InMemoryCache({ typePolicies: {\n"
+                   "  Query: { keyFields: [], merge: true },\n  Mutation: { merge: false },\n} });\n")
+        variable = "// graphql cache setup\nexport const typePolicies = {\n  Query: {\n    fields: { launches: { merge: true } },\n  },\n};\n"
+        urql = "import { createClient } from 'urql';\nconst mocks = { Query: { user: () => ({ id: 1 }) } };\n"
+        routes, notes, items = self.scan({"src/apollo.ts": policies, "src/cache.ts": options, "src/policies.ts": variable, "src/urql.ts": urql})
+        self.assertEqual([i["what"] for i in items if i["what"].startswith("GRAPHQL")], [])
+
+    def test_graphql_resolver_map_is_still_read(self):
+        server = ("import { ApolloServer } from '@apollo/server';\nconst resolvers = {\n  Query: { users: () => [], posts(_, args) {}, me, merge: true, keyFields: [] },\n"
+                  "  Mutation: { addUser: async (_, a) => {}, nested: { deep: 1 } },\n};\n")
+        both = "import { gql } from '@apollo/client';\nimport { ApolloServer } from '@apollo/server';\nconst resolvers = { Query: { ping: () => 1 } };\n"
+        _, _, items = self.scan({"src/server.ts": server, "src/both.ts": both})
+        self.assertEqual(sorted(i["what"] for i in items if i["what"].startswith("GRAPHQL")),
+                         ["GRAPHQL mutation addUser", "GRAPHQL mutation nested", "GRAPHQL query me", "GRAPHQL query ping",
+                          "GRAPHQL query posts", "GRAPHQL query users"])
+
+    # ---- Rails and Phoenix -------------------------------------------------
+    def test_rails_statements_wrapped_over_lines_and_concerns(self):
+        routes, notes, items = self.scan({"config/routes.rb": (
+            "Rails.application.routes.draw do\n"
+            "  concern :commentable do\n    resources :comments\n  end\n"
+            "  concern :unused do\n    get 'ping', to: 'x#y'\n  end\n"
+            "  resources :orders,\n    only: [:index, :show] do\n    resources :items\n  end\n"
+            "  resources :posts, concerns: :commentable\n"
+            "  resources :photos, concerns: [:commentable, :ghost]\n"
+            "  resources :albums, path: 'pics'\n"
+            "  resources :videos, path: custom do\n    get 'x', to: 'v#x'\n  end\n"
+            "  get 'wrapped',\n      to: 'pages#wrapped'\n"
+            "end\n")})
+        self.assertEqual(routes, {
+            "ANY /orders", "ANY /orders/:id", "ANY /orders/:order_id/items", "ANY /orders/:order_id/items/:id",
+            "ANY /posts", "ANY /posts/:id", "ANY /posts/:post_id/comments", "ANY /posts/:post_id/comments/:id",
+            "ANY /photos", "ANY /photos/:id", "ANY /photos/:photo_id/comments", "ANY /photos/:photo_id/comments/:id",
+            "ANY /pics", "ANY /pics/:id", "GET <unresolved prefix>/x", "GET /wrapped"})
+        self.assertEqual(notes, [
+            ("config/routes.rb:13", "concern ghost is not defined in this file"),
+            ("config/routes.rb:15", "resource path option is not a string literal, or is given for several resources")])
+
+    def test_phoenix_scope_wrapped_over_lines_and_with_a_path_keyword(self):
+        routes, notes, _ = self.scan({"lib/app_web/router.ex": (
+            "defmodule AppWeb.Router do\n  use AppWeb, :router\n\n"
+            "  scope \"/admin\",\n    AppWeb.Admin,\n    as: :admin do\n    get \"/users\", UserController, :index\n  end\n\n"
+            "  scope path: \"/v2\", alias: AppWeb.V2 do\n    get \"/things\", ThingController, :index\n  end\n\n"
+            "  get \"/wrapped\",\n    PageController,\n    :index\nend\n")})
+        self.assertEqual((routes, notes), ({"GET /admin/users", "GET /v2/things", "GET /wrapped"}, []))
+
+    # ---- Go ------------------------------------------------------------------
+    def test_go_computed_paths_and_prefixes_are_reported_not_cut(self):
+        main = ("package main\n\nfunc routes(r *gin.Engine, usersPath string, id string, v int, prefix string) {\n"
+                "\tapi := r.Group(\"/api\")\n\tapi.GET(usersPath, h)\n\tapi.GET(\"/users/\" + id, h)\n"
+                "\tr.GET(fmt.Sprintf(\"/v%d/x\", v), h)\n\tg := r.Group(prefix)\n\tg.GET(\"/inner\", h)\n"
+                "\tr.Group(\"/a\" + id)\n\tapi.GET(\"/ok\", h)\n"
+                "\thttp.Handle(\"/metrics\", promhttp.Handler())\n\thttp.HandleFunc(\"GET /healthz\", h)\n\thttp.Handle(metricsPath, h)\n}\n\n"
+                "func fiberApp() {\n\tapp := fiber.New()\n\tapp.Get(fmt.Sprintf(\"/v%d/y\", 2), h)\n}\n")
+        client = ("package client\n\nfunc (c *Client) users(id string) {\n"
+                  "\tc.http.R().SetResult(&User{}).Get(\"/users/\" + id)\n\tc.resty.R().Post(\"/v1/charges\")\n"
+                  "\tc.cache.Delete(\"/tmp/key\")\n\tc.http.Get(\"/direct\")\n}\n")
+        routes, notes, _ = self.scan({"main.go": main, "internal/client/users.go": client})
+        self.assertEqual(routes, {"GET /api/ok", "GET <unresolved prefix>/inner", "ANY /metrics", "GET /healthz"})
+        self.assertEqual(notes, [
+            ("main.go:10", "group prefix is not a string literal"), ("main.go:14", "route path is computed"),
+            ("main.go:19", "route path is computed"), ("main.go:5", "route path is computed"),
+            ("main.go:6", "route path is computed"), ("main.go:7", "route path is computed"),
+            ("main.go:8", "group prefix is not a string literal")])
+
+    # ---- DRF -----------------------------------------------------------------
+    def test_drf_nested_routers(self):
+        nested = ("from rest_framework import routers\nfrom rest_framework_nested import routers as nested\n\n"
+                  "router = routers.SimpleRouter()\nrouter.register(r'domains', DomainViewSet)\n"
+                  "domains_router = nested.NestedSimpleRouter(router, r'domains', lookup='domain')\n"
+                  "domains_router.register(r'nameservers', NameserverViewSet)\n")
+        routes, notes, _ = self.scan({"api/urls.py": nested})
+        self.assertEqual((routes, notes), ({"ANY /domains/", "ANY /domains/{pk}/", "ANY /domains/{domain_pk}/nameservers/",
+                                            "ANY /domains/{domain_pk}/nameservers/{pk}/"}, []))
+        others = ("from rest_framework_nested import routers as nested\nfrom .base import router, PARENT\n\n"
+                  "deep = nested.NestedSimpleRouter(PARENT, r'domains', lookup='domain')\ndeep.register(r'nameservers', N)\n"
+                  "custom = CustomRouter()\ncustom.register(r'things', T)\nrouter.register(r'z', Z)\ncelery.register('task', f)\n")
+        routes, notes, _ = self.scan({"api/other.py": others})
+        self.assertEqual(routes, {"ANY <unresolved prefix>/nameservers/", "ANY <unresolved prefix>/nameservers/{pk}/",
+                                  "ANY <unresolved prefix>/things/", "ANY <unresolved prefix>/things/{pk}/"})
+        self.assertEqual(notes, [
+            ("api/other.py:5", "registrations on a nested router are listed without the parent prefix"),
+            ("api/other.py:7", "registrations on a nested router are listed without the parent prefix"),
+            ("api/other.py:8", "router is not created from a router class in this file; its registrations are not listed")])
+
+    # ---- server actions ------------------------------------------------------
+    def test_server_actions_through_wrappers_and_inline(self):
+        actions = ("'use server'\nexport const createPost = action(schema, async (data) => { return 1 })\n"
+                   "export const removePost = withAuth(async function (id) { return id })\n"
+                   "export const safe = actionClient.schema(s).action(async ({ parsedInput }) => { return 1 })\n"
+                   "export default withAuth(async () => {})\nexport async function plain() {}\n"
+                   "export const config = { runtime: 'edge' }\nexport const schemaOnly = defineSchema(strict)\n")
+        page = ("export default function Page() {\n  return <form action={async (formData) => {\n    'use server'\n"
+                "    await save(formData)\n  }}><button formAction={async function () { \"use server\"; await other() }}>x</button></form>\n}\n")
+        named = "export async function handler() { 'use server' }\nconst f = async () => { 'use server' }\n"
+        _, notes, items = self.scan({"app/actions.ts": actions, "app/page.tsx": page, "app/named.ts": named})
+        self.assertEqual(sorted(i["what"] for i in items if i["what"].startswith("ACTION")),
+                         ["ACTION createPost", "ACTION f", "ACTION handler", "ACTION plain", "ACTION removePost", "ACTION safe"])
+        self.assertEqual(notes, [("app/actions.ts:5", "server action exported without a name here"),
+                                 ("app/page.tsx:2", "inline server action without a name"),
+                                 ("app/page.tsx:5", "inline server action without a name")])
+
+    # ---- OpenAPI size limit ----------------------------------------------------
+    def flagged(self, files, **raw):
+        """Paths reported as "no static adapter"; raw maps a path to bytes written as they are."""
+        with tempfile.TemporaryDirectory() as tmp:
+            build(tmp, files)
+            for rel, data in raw.items():
+                os.makedirs(os.path.dirname(os.path.join(tmp, rel)), exist_ok=True)
+                with open(os.path.join(tmp, rel), "wb") as handle:
+                    handle.write(data)
+            diagnostics = []
+            inventory.scan(tmp, diagnostics)
+        return sorted((d["path"], d["reason"]) for d in diagnostics)
+
+    def test_openapi_document_is_found_wherever_its_key_is(self):
+        filler = "x" * 100_000
+        sorted_json = json.dumps({"components": {"schemas": {"X": {"description": filler}}}, "openapi": "3.0.0", "paths": {}})
+        sorted_yaml = "components:\n" + "".join(f"  s{i}: {{type: string}}\n" for i in range(6000)) + "openapi: 3.0.0\npaths: {}\n"
+        huge = json.dumps({"components": {"description": "y" * 1_700_000}, "swagger": "2.0"})
+        plain_big = json.dumps({"description": "z" * 1_700_000, "name": "not a document"})
+        flagged = self.flagged({"api/openapi.json": sorted_json, "api/openapi.yaml": sorted_yaml, "api/huge.json": huge,
+                                "api/other.json": json.dumps({"description": filler}), "api/plain-big.json": plain_big,
+                                "package.json": json.dumps({"name": "x"})},
+                               **{"api/bom.json": b"\xef\xbb\xbf{\"swagger\": \"2.0\"}", "api/bom.yaml": b"\xef\xbb\xbfopenapi: 3.0.0\n"})
+        reason = "no static adapter for this file; reconcile with runtime/docs"
+        self.assertEqual(flagged, [(f"api/{name}", reason) for name in ("bom.json", "bom.yaml", "huge.json", "openapi.json", "openapi.yaml")])
+
+    def test_data_file_too_large_to_read_has_a_size_diagnostic(self):
+        saved, inventory.MAX_STREAM = inventory.MAX_STREAM, 100
+        try:
+            flagged = self.flagged({"api/openapi.json": json.dumps({"openapi": "3.0.0", "paths": {}, "pad": "p" * 200})})
+        finally:
+            inventory.MAX_STREAM = saved
+        self.assertEqual(flagged, [("api/openapi.json", "file exceeds scan size limit")])
+
+    # ---- lone surrogates -------------------------------------------------------
+    def test_lone_surrogate_in_an_item_does_not_crash_either_output(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            export = os.path.join(tmp, "runtime.json")
+            with open(export, "w") as handle:
+                json.dump({"items": [{"kind": "route", "what": "GET /caf\udce9", "where": "runtime:1"}]}, handle)
+            project = os.path.join(tmp, "empty")
+            os.makedirs(project)
+            for extra in (["--json"], []):
+                with self.subTest(extra=extra):
+                    out = subprocess.run([sys.executable, SCRIPT, project, "--runtime", export, *extra], capture_output=True)
+                    self.assertEqual(out.returncode, 0, out.stderr[-400:].decode("utf-8", "replace"))
+        digest, count = inventory.items_digest([{"kind": "route", "what": "GET /caf\udce9", "where": "runtime:1", "source": "runtime"}], [])
+        self.assertEqual((len(digest), count), (64, 1))
+
+    def test_docstring_does_not_promise_what_the_gate_does_not_do(self):
+        self.assertNotIn("stays current", inventory.__doc__)
 
 
 if __name__ == "__main__":
