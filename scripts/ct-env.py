@@ -28,7 +28,8 @@ import sys
 import time
 import urllib.error
 import urllib.request
-from urllib.parse import urlparse
+from urllib.parse import parse_qsl, unquote, urlsplit, urlparse
+import ipaddress
 import yaml
 from ct_core import atomic_json, redact
 
@@ -70,6 +71,72 @@ def loopback_url(value, label):
     if url.hostname not in LOOPBACK:
         raise EnvError(f'refusing: {label} points at {url.hostname}, not this machine. ct-env only runs a local test stack')
     return url, url.port or (443 if url.scheme == 'https' else 80)
+
+
+URL_START = re.compile(r'[A-Za-z][A-Za-z0-9+.-]*://')
+DSN_HOST = re.compile(r'(?i)(?:^|[\s;])(?:host|hostaddr|server|data source)\s*=\s*([\'"]?)([^;\'"\s]*)\1')
+LABEL = re.compile(r'[a-z0-9_]([a-z0-9_-]*[a-z0-9_])?')
+
+
+def value_hosts(value):
+    """Hosts a URL (scheme://[user[:pw]@]host...) or key=value DSN (host=...) connects to; [] if it names none."""
+    value = value.strip()
+    found = []
+    if URL_START.match(value):
+        rest = value.split('://', 1)[1]
+        # The authority ends at the first / ? # after the LAST @, so a password holding / cannot hide the host.
+        authority = re.split(r'[/?#]', rest[rest.rfind('@') + 1:], maxsplit=1)[0]
+        found.append(authority)
+        found += [v for k, v in parse_qsl(urlsplit(value).query) if k.lower() in ('host', 'hostaddr')]
+    else:
+        found += [m.group(2) for m in DSN_HOST.finditer(value)]
+    hosts = []
+    for item in found:
+        for part in unquote(item).split(','):
+            part = part.strip().lower()
+            part = part[4:] if part.startswith('tcp:') else part
+            if part.startswith('['):
+                hosts.append(part[1:].partition(']')[0])
+            elif not part.isdigit():
+                hosts.append(re.sub(r':\d*$', '', part).rstrip('.'))
+    return hosts
+
+
+def local_host(host):
+    """Loopback, a Unix socket path, a single-label name (a compose service such as db), host.docker.internal,
+    or a name under .localhost or .test."""
+    if not host or host.startswith('/') or host == 'localhost' or host == 'host.docker.internal':
+        return True
+    if host.endswith(('.localhost', '.test')):
+        return True
+    try:
+        ip = ipaddress.ip_address(host.split('%')[0])
+    except ValueError:
+        try:  # shorthand IPv4 forms such as 127.1 or 0x7f000001
+            ip = ipaddress.ip_address(socket.inet_aton(host))
+        except OSError:
+            return bool(LABEL.fullmatch(host))
+    return ip.is_loopback or ip.is_unspecified
+
+
+def check_destinations(entry, name, env, passed):
+    """Refuse run.env values that point at a non-local host, naming the variable only, never the value."""
+    declared = entry.get('remote_dependencies') or []
+    if not isinstance(declared, list) or not all(isinstance(n, str) and VAR.fullmatch(n) for n in declared):
+        raise EnvError(f'target {name} remote_dependencies must be a list of environment variable NAMES')
+    refused = []
+    for var in passed:
+        if all(local_host(h) for h in value_hosts(env[var])):
+            continue
+        if var in declared:
+            say(f'remote dependency (declared): {var}')
+        else:
+            refused.append(var)
+    if refused:
+        raise EnvError(f'refusing: {", ".join(refused)} (from run.env) points at a host that is not this machine or a local '
+                       'container. ct-env seeds and resets data, so the stack must use local services. Point it at a local '
+                       f'service, or, if a human approved this remote test sandbox, list the name under remote_dependencies: '
+                       f'on target {name}')
 
 
 def local_target(registry, name):
@@ -253,10 +320,14 @@ class Stack:
     def __init__(self, root, name):
         self.root, self.name = root, name
         self.registry = read_registry(root)
-        _, self.run, _, self.port = local_target(self.registry, name)
+        self.target, self.run, _, self.port = local_target(self.registry, name)
         self.base_url = self.run['base_url']
         self.dir = root / '.clickthrough/runs/env'
         self.state_path = self.dir / (name + '.json')
+
+    def check_destinations(self):
+        env, passed, _ = child_env(self.run, self.base_url)
+        check_destinations(self.target, self.name, env, passed)
 
     def prepare(self):
         self.dir.mkdir(parents=True, exist_ok=True)
@@ -366,6 +437,7 @@ class Stack:
 # ---- subcommands -------------------------------------------------------------------
 
 def cmd_up(stack, args):
+    stack.check_destinations()
     state = stack.read_state()
     if state:
         current = stack.status()
@@ -484,6 +556,7 @@ def cmd_status(stack, args):
 
 def cmd_step(key):
     def run(stack, args):
+        stack.check_destinations()
         stack.step(key, args.timeout)
         if key == 'reset' and stack.read_state():
             bad = [c for c in stack.checks() if not c['ok']]

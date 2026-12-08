@@ -84,7 +84,8 @@ reads it when present, so adding it to the template is the only change needed.
 - **Only local, confirmed test data.** The target must be named in `targets:` with
   `confirmed_by` and `data: writable-test`, and `run.base_url` (and the target's
   `url`) must be `localhost`, `127.0.0.1` or `::1`. Targets named `staging` or
-  `production` are refused outright.
+  `production` are refused outright. Allow-listed variables that point at
+  another host are refused too (see below).
 - **Never adopt or kill a process it did not start.** `up` refuses when the
   `base_url` port already answers or cannot be bound. State lives in
   `.clickthrough/runs/env/<target>.json` (pid, start time, log path), with logs
@@ -104,8 +105,31 @@ reads it when present, so adding it to the template is the only change needed.
   values of the named variables are scrubbed from hints. Hints are free text:
   write "password in `CT_OWNER_PASSWORD`", not the password.
 
-Allow-listed values are not inspected. If `DATABASE_URL` in your shell points at a
-shared or production database, the child will use it; check before you export.
+## Where allow-listed variables point
+
+Before `up`, `seed` and `reset`, every `run.env` value that is a URL with a host
+(`scheme://[user[:pw]@]host...`, including a `?host=` parameter and
+comma-separated host lists) or a key/value DSN with `host=`, `hostaddr=`,
+`server=` or `data source=` is checked. These are allowed: `localhost`,
+`127.0.0.0/8`, `::1`, Unix socket paths, single-label names (compose services
+such as `db`), `host.docker.internal`, and names ending in `.localhost` or
+`.test`. Anything else is refused, and the error names the variable only, never
+its value, user, password or host. `status`, `down` and `personas` do not check.
+
+If a human approved a remote sandbox for this test target (see the ct-env skill),
+list the variable on the target:
+
+```yaml
+targets:
+  - {name: local, url: "http://127.0.0.1:3000", data: writable-test, confirmed_by: "...",
+     remote_dependencies: [PAYMENTS_SANDBOX_URL]}
+```
+
+Each declared name that points off the machine is printed as `remote dependency
+(declared): NAME`. Limits: a value that is a bare host name (`DB_HOST=db.example.com`)
+rather than a URL or DSN is not recognised, and a single-label name is trusted to
+be a local container even if your DNS search domain resolves it elsewhere.
+
 A stack that runs through service doubles proves the product calls the service
 correctly, not that the real service behaves the same (see
 `docs/service-doubles.md`).

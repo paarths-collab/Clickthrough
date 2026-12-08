@@ -190,6 +190,48 @@ class EnvTest(unittest.TestCase):
                 self.assertFalse((self.root / 'env-seen.json').exists())
                 self.assertFalse((self.root / 'data.json').exists())
 
+    def test_allow_listed_value_pointing_off_machine_is_refused_without_leaking_it(self):
+        refused = {
+            'postgres://u:s3cretpw@db.example.com/app': ('s3cretpw', 'db.example.com'),
+            'host=db.example.com dbname=x': ('db.example.com',),
+            'postgres://u:s3c/retpw@db.example.com/app': ('s3c/retpw', 'db.example.com'),
+            'postgres://u:pw@127.0.0.1/app?host=db.example.com': ('db.example.com',),
+            'mysql://u:pw@10.0.0.5:3306/app': ('10.0.0.5',),
+            'redis://localhost:6379,cache.example.com:6379': ('cache.example.com',),
+        }
+        self.write(run={'env': ['CT_TEST_ALLOWED', 'DATABASE_URL']})
+        for value, hidden in refused.items():
+            for action in ('seed', 'reset', 'up'):
+                with self.subTest(value=value, action=action):
+                    result = self.ct(action, env={'DATABASE_URL': value})
+                    self.assertNotEqual(result.returncode, 0, result.stdout)
+                    self.assertIn('DATABASE_URL', result.stderr)
+                    self.assertIn('remote_dependencies', result.stderr)
+                    for text in hidden:
+                        self.assertNotIn(text, result.stdout + result.stderr)
+                    for marker in ('data.json', 'env-seen.json', 'installs.txt'):
+                        self.assertFalse((self.root / marker).exists(), marker)
+        # Read-only commands are not refused.
+        remote = {'DATABASE_URL': 'postgres://u:s3cretpw@db.example.com/app'}
+        self.assertNotIn('refusing', self.ct('status', env=remote).stderr)
+        self.assertEqual(self.ct('personas', env=remote).returncode, 0)
+
+    def test_local_destinations_and_declared_remote_dependencies_are_allowed(self):
+        self.write(run={'env': ['CT_TEST_ALLOWED', 'DATABASE_URL']})
+        for value in ('postgres://u:p@127.0.0.1/app', 'postgres://u:p@db:5432/app', 'redis://localhost:6379',
+                      'postgres://u:p@[::1]:5432/app', 'postgres:///app?host=%2Fvar%2Frun%2Fpostgresql',
+                      'sqlite:///tmp/app.db', 'host=localhost dbname=x', 'http://mail.test:8025',
+                      'http://host.docker.internal:9000', 'plain-value'):
+            with self.subTest(value=value):
+                seed = self.ct('seed', env={'DATABASE_URL': value})
+                self.assertEqual(seed.returncode, 0, seed.stderr)
+                self.assertNotIn('remote dependency', seed.stdout)
+        self.write(run={'env': ['CT_TEST_ALLOWED', 'DATABASE_URL']}, target={'remote_dependencies': ['DATABASE_URL']})
+        seed = self.ct('seed', env={'DATABASE_URL': 'postgres://u:s3cretpw@db.example.com/app'})
+        self.assertEqual(seed.returncode, 0, seed.stderr)
+        self.assertIn('remote dependency (declared): DATABASE_URL', seed.stdout)
+        self.assertNotIn('s3cretpw', seed.stdout + seed.stderr)
+
     def test_missing_reset_fails_loudly(self):
         self.write(run={'reset': None})
         result = self.ct('reset')
