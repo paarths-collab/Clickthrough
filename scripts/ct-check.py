@@ -1020,6 +1020,7 @@ def main():
     # An expectation counts as approved only when its pin in APPROVALS matches.
     # This check never writes: approving is ct-approve.py, run for a named person.
     unapproved, unapproved_p0, assumed = [], [], []
+    source_changed, source_unpinned = [], 0  # approved cases whose cited document changed; pins that record none
     approvals = {}
     if stage >= 1:
         try:
@@ -1046,6 +1047,22 @@ def main():
                 cid = case["id"]
                 found.add(cid)
                 pin = pins.get(cid)
+                if isinstance(pin, dict) and pin.get("sha256") == case_pin(case):
+                    # The pin may also record the document the expectation cites, as it was when approved
+                    # (source_path, source_sha256; outside the pin's own hash). A rewritten requirement is
+                    # reported as a warning: it does not block READY. Pins without it cannot be compared.
+                    if not pin.get("source_sha256"):
+                        source_unpinned += 1
+                    else:
+                        try:
+                            same = digest(local_file(root, pin.get("source_path"), nonempty=False)) == pin["source_sha256"]
+                        except (OSError, ValueError):
+                            same = False
+                        if not same:
+                            source_changed.append(cid)
+                            warn(f"case {cid} was approved against {pin.get('source_path')} as it was on "
+                                 f"{pin.get('approved_on')}; it has changed or is gone: re-read it, then re-approve "
+                                 "the case or restore the document")
                 if pin is not None:
                     if not isinstance(pin, dict) or pin.get("sha256") != case_pin(case):
                         who = pin.get("approved_by") if isinstance(pin, dict) else None
@@ -1347,6 +1364,7 @@ def main():
             "agent_reported_over_executed_failure": overridden,
             "evidence_sources": {src: [fid for fid, s in sources.items() if s == src] for src in ("executed", AGENT_REPORTED)},
             "approvals": {"unapproved_cases": unapproved, "unapproved_p0_cases": unapproved_p0,
+                          "source_changed": source_changed, "source_unpinned": source_unpinned,
                           "plan": plan_state, "plan_gaps": plan_gaps},
             "bugs": [{"id": b.get("id"), "status": b.get("status"), "severity": b.get("severity")} for b in bug_list],
             "reviews": reviews,

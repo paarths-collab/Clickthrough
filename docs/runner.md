@@ -254,6 +254,12 @@ One policy applies to reports and CI:
   reason. The gate cannot prove a person wrote it. A failing receipt whose
   unpassed assertions are all `outcome: not_checked` observed nothing and is
   not counted; a failing receipt with no known test hash is counted.
+- When an approval pin records the document its case cites (`source_path`
+  and `source_sha256` in `.clickthrough/approvals.yaml`), a document that
+  changed or is gone since the approval is a warning and is listed in
+  `--json` as `approvals.source_changed`. It does not block READY. Pins that
+  record no document cannot be compared and are counted in
+  `approvals.source_unpinned`.
 - Fresh-session review records (`ct-review.py`, see `docs/fresh-review.md`)
   are read from every run folder, not only the current run. An edited or
   malformed record, an unreadable `reviews` folder, and a `reviews` folder

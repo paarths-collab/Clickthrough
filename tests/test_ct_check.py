@@ -1416,3 +1416,43 @@ class ReviewVisibilityTest(unittest.TestCase):
         reviews = json.loads(out)["reviews"]
         self.assertEqual(reviews["records_visible"], 1)
         self.assertNotIn(self.NOT_HERE, reviews["notice"])
+
+
+class ApprovedSourceTest(unittest.TestCase):
+    """A pin may record the document a case cites; a changed document is a warning, not a blocker."""
+    run_check, verdict = CheckTest.run_check, CheckTest.verdict
+
+    @staticmethod
+    def pin_source(path="README.md", sha256=None, only="S1-C1"):
+        def mutate(root):
+            approvals = yaml.safe_load((root / CT.APPROVALS).read_text())
+            approvals["cases"][only].update(source_path=path, source_sha256=sha256 or digest(root / path))
+            (root / CT.APPROVALS).write_text(yaml.safe_dump(approvals))
+        return mutate
+
+    def check(self, mutate=None):
+        code, out = self.run_check(BASE, mutate=mutate, extra_args=("--json", "--require-ready"))
+        return code, json.loads(out)
+
+    def test_pins_without_a_source_hash_are_counted_and_change_nothing(self):
+        code, data = self.check()
+        self.assertEqual((code, data["verdict"]), (0, "READY"), data)
+        self.assertEqual((data["approvals"]["source_changed"], data["approvals"]["source_unpinned"]), ([], 2))
+
+    def test_an_unchanged_source_document_gives_no_warning(self):
+        code, data = self.check(self.pin_source())
+        self.assertEqual((code, data["verdict"]), (0, "READY"), data)
+        self.assertEqual((data["approvals"]["source_changed"], data["approvals"]["source_unpinned"]), ([], 1))
+        self.assertFalse(any("was approved against" in w for w in data["warnings"]))
+
+    def test_a_source_document_changed_since_approval_is_warned_about_and_does_not_block(self):
+        code, data = self.check(self.pin_source(sha256="0" * 64))
+        self.assertEqual((code, data["verdict"]), (0, "READY"), data)
+        self.assertEqual(data["approvals"]["source_changed"], ["S1-C1"])
+        self.assertIn("case S1-C1 was approved against README.md as it was on 2026-01-01; it has changed or is gone: "
+                      "re-read it, then re-approve the case or restore the document", data["warnings"])
+
+    def test_a_source_document_that_is_gone_or_outside_the_project_is_warned_about(self):
+        for path in ("docs/gone.md", "../outside.md"):
+            code, data = self.check(self.pin_source(path=path, sha256="0" * 64))
+            self.assertEqual((code, data["approvals"]["source_changed"]), (0, ["S1-C1"]), data)
