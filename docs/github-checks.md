@@ -131,7 +131,24 @@ through. The CANNOT TELL choice for statuses:
 - **`error`**: blocks merging and reads as "the check could not run", which fits
   missing evidence less well than a real crash.
 
-## Branch protection
+## Requiring an independent review
+
+`--require-review` makes READY depend on a current independent evidence
+review. It is passed to the checker, which answers CANNOT TELL when none is on
+record, so the status is `failure` (or your `--cannot-tell-state`). With
+`--input`, a supplied READY without a current review is an ERROR, state `error`.
+
+```bash
+python3 .clickthrough/bin/ct-github.py status --require-review          # dry run
+python3 .clickthrough/bin/ct-github.py status --require-review --send
+```
+
+Use it on the machine that holds the review records. They live in
+`.clickthrough/runs/<run>/reviews/`, which is Git-ignored, so they never reach
+a CI checkout: a CI job cannot require a review, and it cannot see a finding a
+reviewer left open on someone's machine. This script, run where the records
+are, can.
+
 
 Required status checks "can be checks or commit statuses", and a required check
 must be `successful`, `skipped` or `neutral` before the branch can be merged into.

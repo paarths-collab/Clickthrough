@@ -175,10 +175,35 @@ python3 .clickthrough/bin/ct-summary.py --input check.json --exit-code "$code"
 
 Options: `--markdown FILE` (`-` for standard output; default `$GITHUB_STEP_SUMMARY`
 when set, appended, else standard output), `--annotations`, `--junit FILE`,
-`--accept-agent-reported` (with `--run`, passed to the checker). Missing parent
+`--accept-agent-reported` (with `--run`, passed to the checker),
+`--require-review` (see below). Missing parent
 folders of the `--junit` file are created, so the JUnit file exists even when an
 early step failed in a fresh checkout. Passing `--exit-code` lets the script catch a checker that crashed after printing READY.
 Usage mistakes exit 1, never 2.
+
+## Reviews: what a CI verdict cannot see
+
+Independent review records (`ct-review.py`, see [fresh review](fresh-review.md))
+are stored in `.clickthrough/runs/<run>/reviews/`. The installer Git-ignores
+that folder, so a CI checkout has no review records at all. Two consequences:
+
+- **CI cannot see open review findings.** A reviewer on a developer machine may
+  have left a blocking finding open, which makes the local verdict CANNOT TELL.
+  The CI job, with no records, can still print READY for the same commit. The
+  summary's "no current independent review on record" line is all it can say;
+  it does not mean nobody found anything.
+- **`--require-review` cannot pass in a fresh CI checkout.** `ct-summary.py
+  --run --require-review` passes the flag to the checker, which then answers
+  CANNOT TELL whenever no current evidence review is on record. In CI that is
+  always. With `--input`, a READY whose `reviews.status` is not `current` is
+  treated as an ERROR (exit 1), because the checker run with the flag would
+  never have written it.
+
+If your team gates on reviews, produce the verdict where the records are: run
+`ct-check.py --require-ready --require-review` on that machine and post it with
+`ct-github.py status --require-review --send` (see
+[GitHub checks](github-checks.md)). That status is an attestation by whoever
+posted it, not something GitHub enforces.
 
 ## Safety choices
 

@@ -334,6 +334,64 @@ class DryRunTests(Fixture):
         self.assertRegex(err, r"Clickthrough: (CANNOT TELL|NOT READY|ERROR)")
 
 
+REVIEW_NONE = {"status": "none", "notice": "no current independent review on record: no evidence review was recorded",
+               "open_blocking": [], "open_other": []}
+
+
+class RequireReviewTests(Fixture):
+    def test_supplied_ready_without_a_review_is_never_a_pass_when_required(self):
+        code, out, err = self.run_main("status", extra={"reviews": REVIEW_NONE})
+        self.assertEqual(code, 0, err)
+        self.assertIn('"state": "success"', out)
+        self.assertIn(CS.NO_CURRENT_REVIEW, out)
+        code, out, err = self.run_main("status", "--require-review", extra={"reviews": REVIEW_NONE})
+        self.assertEqual(code, 0, err)
+        self.assertIn('"state": "error"', out)
+        self.assertNotIn('"state": "success"', out)
+        self.assertIn("Clickthrough: ERROR", err)
+
+    def test_supplied_ready_with_a_current_review_still_passes(self):
+        current = dict(REVIEW_NONE, status="current", notice="")
+        code, out, err = self.run_main("status", "--require-review", extra={"reviews": current})
+        self.assertEqual(code, 0, err)
+        self.assertIn('"state": "success"', out)
+
+    def test_checker_run_with_the_flag_turns_a_ready_project_into_a_failure_status(self):
+        import sys
+        from pathlib import Path
+        sys.path.insert(0, os.path.join(ROOT, "tests"))
+        from ci_fixture import make_project
+        root = Path(self.tmp.name).resolve() / "ready"
+        root.mkdir()
+        make_project(root, "correct")
+        project = str(root)
+        git(project, "init", "-q")
+        git(project, "add", "-A")
+        git(project, "commit", "-q", "-m", "fixture")
+        git(project, "remote", "add", "origin", "https://github.com/example-org/example-app.git")
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("CT_", "GITHUB_"))}
+        ran = subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "ct-run-all.py"), "--project", project,
+                              "--", sys.executable, "{test_file}"], capture_output=True, text=True, env=env)
+        self.assertEqual(ran.returncode, 0, ran.stderr)
+
+        def status(*flags):
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = GH.main(["status", "--project", project, *flags], _api_base=self.api.base)
+            return code, out.getvalue(), err.getvalue()
+
+        code, out, err = status()
+        self.assertEqual(code, 0, err)
+        self.assertIn('"state": "success"', out)
+        self.assertIn("Clickthrough: READY", err)
+        code, out, err = status("--require-review")
+        self.assertEqual(code, 0, err)
+        self.assertIn('"state": "failure"', out)
+        self.assertIn("CANNOT TELL", out)
+        self.assertIn("Clickthrough: CANNOT TELL", err)
+        self.assertEqual(self.api.requests, [])
+
+
 class TreeBindingTests(Fixture):
     def test_uncommitted_change_refuses(self):
         with open(os.path.join(self.project, "app.txt"), "a") as handle:

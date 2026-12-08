@@ -417,6 +417,64 @@ class JUnitTests(unittest.TestCase):
             self.assertEqual(ET.parse(junit).getroot().find("testsuite").get("failures"), "0")
 
 
+REVIEW_NONE = {"status": "none", "notice": "no current independent review on record: no evidence review was recorded",
+               "open_blocking": [], "open_other": []}
+REVIEW_CURRENT = {"status": "current", "notice": "", "open_blocking": [], "open_other": []}
+
+
+class RequireReviewTests(unittest.TestCase):
+    def test_ready_without_a_current_review_is_an_error_only_when_required(self):
+        for reviews in (REVIEW_NONE, dict(REVIEW_NONE, status="stale"), None):
+            with self.subTest(reviews=reviews):
+                data = checker_json("READY", **({"reviews": reviews} if reviews else {}))
+                self.assertEqual(CS.interpret(json.dumps(data), 0)["kind"], CS.READY)
+                required = CS.interpret(json.dumps(data), 0, require_review=True)
+                self.assertEqual(required["kind"], CS.ERROR)
+                self.assertIn("--require-review", " ".join(required["problems"]))
+
+    def test_ready_with_a_current_review_stays_ready(self):
+        data = checker_json("READY", reviews=REVIEW_CURRENT)
+        self.assertEqual(CS.interpret(json.dumps(data), 0, require_review=True)["kind"], CS.READY)
+
+    def test_other_verdicts_are_unchanged_by_the_flag(self):
+        cannot = checker_json("CANNOT TELL (no current independent review on record)", reviews=REVIEW_NONE)
+        self.assertEqual(CS.interpret(json.dumps(cannot), 2, require_review=True)["kind"], CS.CANNOT_TELL)
+        failing = checker_json("NOT READY (F001 fails)", [flow("F001", "fail")], reviews=REVIEW_NONE)
+        self.assertEqual(CS.interpret(json.dumps(failing), 2, require_review=True)["kind"], CS.NOT_READY)
+
+    def test_input_file_with_ready_and_no_review_exits_1(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "check.json")
+            Path(path).write_text(json.dumps(checker_json("READY", reviews=REVIEW_NONE)))
+            plain = cli("--input", path, "--exit-code", "0", "--markdown", "-")
+            self.assertEqual(plain.returncode, 0, plain.stderr)
+            self.assertTrue(plain.stdout.startswith("## Clickthrough: READY"))
+            required = cli("--input", path, "--exit-code", "0", "--markdown", "-", "--require-review")
+            self.assertEqual(required.returncode, 1, required.stderr)
+            self.assertTrue(required.stdout.startswith("## Clickthrough: ERROR"), required.stdout)
+
+    def test_run_passes_the_flag_to_the_checker_which_then_cannot_tell(self):
+        # A project that is READY on executed evidence, with no review recorded.
+        sys.path.insert(0, os.path.join(ROOT, "tests"))
+        from ci_fixture import make_project
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve() / "project"
+            root.mkdir()
+            make_project(root, "correct")
+            env = {k: v for k, v in os.environ.items() if not k.startswith(("CT_", "GITHUB_"))}
+            ran = subprocess.run([sys.executable, RUN_ALL, "--project", str(root), "--", sys.executable, "{test_file}"],
+                                 capture_output=True, text=True, env=env)
+            self.assertEqual(ran.returncode, 0, ran.stderr)
+            plain = cli("--run", "--project", str(root), "--markdown", "-")
+            self.assertEqual(plain.returncode, 0, plain.stdout + plain.stderr)
+            self.assertTrue(plain.stdout.startswith("## Clickthrough: READY"), plain.stdout)
+            self.assertIn("no current independent review on record", plain.stdout)
+            required = cli("--run", "--project", str(root), "--markdown", "-", "--require-review")
+            self.assertEqual(required.returncode, 2, required.stdout + required.stderr)
+            self.assertTrue(required.stdout.startswith("## Clickthrough: CANNOT TELL"), required.stdout)
+            self.assertIn("no current independent review on record", required.stdout)
+
+
 class TemplateTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

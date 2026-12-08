@@ -16,7 +16,10 @@ every flow's status is pass or fail (the checker's meaning of tested), nothing
 blocking is listed, and the checker's exit status (when known) agrees. The
 checker's independent-review notice is shown next to the verdict, so READY is
 never presented without "no current independent review on record" when the
-checker said so.
+checker said so. `--require-review` goes further: READY then needs a current
+review. Review records live under .clickthrough/runs/, which is Git-ignored, so
+a fresh CI checkout has none: there the flag can only ever give CANNOT TELL,
+and without it a CI verdict cannot see findings left open on a developer machine.
 
 Exit status: 0 READY, 2 NOT READY or CANNOT TELL, 1 ERROR (or an output could not
 be written). It posts nothing to any API and needs no token. Every string that
@@ -176,8 +179,12 @@ def open_review_findings(reviews):
             for f in found]
 
 
-def interpret(text, exit_code=None, stderr=""):
-    """Turn the checker's stdout (and exit status, if known) into a result dict."""
+def interpret(text, exit_code=None, stderr="", require_review=False):
+    """Turn the checker's stdout (and exit status, if known) into a result dict.
+
+    With `require_review`, a READY without a current independent review is not trusted: the
+    checker run with --require-review never says READY then, so such output was made without
+    the flag, or altered."""
     result = {"kind": ERROR, "verdict": "", "problems": [], "errors": [], "warnings": [], "flows": [],
               "coverage": {}, "bugs": [], "approvals": {}, "reviews": None, "exit_code": exit_code, "stderr": stderr}
     problems = result["problems"]
@@ -224,17 +231,22 @@ def interpret(text, exit_code=None, stderr=""):
             problems.append("The JSON says READY but lists open critical or high bugs.")
         if result["reviews"] and dicts(result["reviews"].get("open_blocking")):
             problems.append("The JSON says READY but lists open blocking review findings.")
+        if require_review and (not isinstance(result["reviews"], dict) or result["reviews"].get("status") != "current"):
+            problems.append("The JSON says READY but a current independent review was required (--require-review) "
+                            "and none is on record.")
     if problems:
         return result
     result["kind"] = kind
     return result
 
 
-def run_checker(project, accept_agent_reported):
+def run_checker(project, accept_agent_reported, require_review=False):
     checker = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ct-check.py")
     command = [sys.executable, checker, "--json", "--require-ready"]
     if accept_agent_reported:
         command.append("--accept-agent-reported")
+    if require_review:
+        command.append("--require-review")
     try:
         done = subprocess.run(command, cwd=project, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                               stderr=subprocess.PIPE, timeout=CHECK_TIMEOUT, universal_newlines=True,
@@ -243,10 +255,10 @@ def run_checker(project, accept_agent_reported):
         return interpret("", None, "The checker did not finish within %d seconds." % CHECK_TIMEOUT)
     except OSError as exc:
         return interpret("", None, "The checker could not be started: %s" % exc)
-    return interpret(done.stdout, done.returncode, done.stderr)
+    return interpret(done.stdout, done.returncode, done.stderr, require_review)
 
 
-def load_file(path, exit_code):
+def load_file(path, exit_code, require_review=False):
     try:
         if path == "-":
             text = sys.stdin.read()
@@ -255,7 +267,7 @@ def load_file(path, exit_code):
                 text = handle.read()
     except OSError as exc:
         return interpret("", exit_code, "Cannot read the checker output: %s" % exc.strerror)
-    return interpret(text, exit_code)
+    return interpret(text, exit_code, require_review=require_review)
 
 
 # ---- derived facts -------------------------------------------------------------
@@ -504,6 +516,10 @@ def main(argv=None):
     parser.add_argument("--project", default=".", help="project root for --run (default: current directory)")
     parser.add_argument("--exit-code", type=int, help="the checker's exit status, when you used --input")
     parser.add_argument("--accept-agent-reported", action="store_true", help="--run only: passed on to the checker")
+    parser.add_argument("--require-review", action="store_true",
+                        help="a READY needs a current independent review: passed on to the checker with --run; with "
+                             "--input, a READY without one is an ERROR. Review records live in the Git-ignored runs "
+                             "folder, so use this on the machine that holds them, not in a fresh CI checkout")
     parser.add_argument("--markdown", metavar="FILE",
                         help="write Markdown here ('-' for standard output); default $GITHUB_STEP_SUMMARY, else standard output")
     parser.add_argument("--annotations", action="store_true", help="print ::error and ::warning annotations to standard output")
@@ -512,7 +528,10 @@ def main(argv=None):
     if args.run and args.exit_code is not None:
         parser.error("--exit-code goes with --input")
 
-    result = run_checker(args.project, args.accept_agent_reported) if args.run else load_file(args.input, args.exit_code)
+    if args.run:
+        result = run_checker(args.project, args.accept_agent_reported, args.require_review)
+    else:
+        result = load_file(args.input, args.exit_code, args.require_review)
     code = EXIT[result["kind"]]
     summary_env = os.environ.get("GITHUB_STEP_SUMMARY")
     md_path = args.markdown or summary_env or "-"
