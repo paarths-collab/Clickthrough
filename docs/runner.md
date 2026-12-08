@@ -141,9 +141,17 @@ One policy applies to reports and CI:
 - Invalid/missing/stale evidence, inventory, cards or coverage prevents READY.
 - Confirmed open critical/high bugs block readiness regardless of flow priority.
   `wont_fix` does not waive a critical/high finding. Unconfirmed serious findings
-  produce CANNOT TELL, likely NOT READY.
+  produce CANNOT TELL, likely NOT READY. A critical/high bug marked `fixed` is
+  invalid data unless it lists at least one flow and `fixed_in.run` names a run
+  on record (a readable `.clickthrough/runs/<run>/run.json`, or a receipt of
+  that run in the `ct-history.py` ledger once the folder is pruned). A bug only
+  traced or read is closed by adding the flow that proves the fix and running it.
 - P0 failures mean NOT READY. Every catalogued flow must actually run; blocked
   and traced flows are reported separately, never counted as executed.
+  Without a current plan approval, which is what settles flow priorities, a
+  failing flow of any priority gives `CANNOT TELL (N flows fail and flow
+  priorities are not settled by a current plan approval: ...)`, so demoting a
+  failing P0 flow does not reach READY.
 - All required coverage checks must pass (or be explicitly not applicable).
   Lower-priority failures remain visible even if they do not block the gate.
 - A passing flow that declares `probes` counts toward READY only when its
@@ -152,6 +160,13 @@ One policy applies to reports and CI:
   (even with `--accept-agent-reported`), give `CANNOT TELL (runner probes did
   not run or did not pass: ...)`. A probe that passed with its before-check
   turned off is a warning. P0 claims no probe backs are warned about.
+- An agent-reported pass (`ct.py record`) does not count, even with
+  `--accept-agent-reported`, when an executed test of the same flow failed on
+  the same product fingerprint and flow definition: `CANNOT TELL
+  (agent-reported pass after an executed failure on the same product: ...)`.
+  Live receipts and the `ct-history.py` ledger are both read, so pruning the
+  failed run does not hide it. An executed pass after such a failure is a
+  warning: rerun with ct-repeat.
 - Fresh-session review records (`ct-review.py`, see `docs/fresh-review.md`)
   are read from every run folder, not only the current run. An edited or
   malformed record is invalid data. An open critical/high review finding

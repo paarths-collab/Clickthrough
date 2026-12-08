@@ -224,6 +224,43 @@ class CheckTest(unittest.TestCase):
         code, out = self.run_check(BASE, bugs=[bug])
         self.assertIn("fixed needs fixed_in", out)
 
+    def test_serious_traced_bug_cannot_be_closed_by_declaration(self):
+        bug = {"id": "B9", "title": "Other tenants' invoices visible", "severity": "critical", "status": "fixed",
+               "how_known": "traced", "fixed_in": {"commit": "x", "run": "nope"}}
+        code, out = self.run_check(BASE, bugs=[bug], extra_args=["--require-ready"])
+        self.assertEqual(code, 1, out)
+        self.assertEqual(self.verdict(out), "CANNOT TELL (fix the errors above first)")
+        self.assertIn("bug B9: a critical bug marked fixed lists no flow; add the flow that proves the fix", out)
+        self.assertIn("bug B9: fixed_in.run 'nope' is not a run on record", out)
+        high = dict(bug, severity="high", flows=["F1"])
+        code, out = self.run_check(BASE, bugs=[high], extra_args=["--require-ready"])
+        self.assertEqual(code, 1, out)
+        self.assertNotIn("lists no flow", out)
+        self.assertIn("fixed_in.run 'nope' is not a run on record", out)
+
+    def test_serious_fixed_bug_with_a_flow_and_a_run_on_record_is_accepted(self):
+        bug = {"id": "B9", "title": "Other tenants' invoices visible", "severity": "critical", "status": "fixed",
+               "how_known": "traced", "flows": ["F1"], "fixed_in": {"commit": "x", "run": "r1"}}
+        code, out = self.run_check(BASE, bugs=[bug], extra_args=["--require-ready"])
+        self.assertEqual((code, self.verdict(out)), (0, "READY"), out)
+        # A pruned run counts when the ct-history ledger kept one of its receipts.
+        def ledger(root):
+            (root / ".clickthrough/history.jsonl").write_text(json.dumps({
+                "key": ".clickthrough/runs/r0/evidence/a1/result.json", "flow_id": "F1", "run_id": "r0",
+                "attempt": "a1", "recorded_at": "2026-01-01T00:00:00+00:00", "status": "pass",
+                "product_sha256": "old", "evidence_source": "executed", "test_sha256": "t", "commit": "x"}) + "\n")
+        bug["fixed_in"]["run"] = "r0"
+        code, out = self.run_check(BASE, bugs=[bug], extra_args=["--require-ready"])
+        self.assertIn("fixed_in.run 'r0' is not a run on record", out)
+        code, out = self.run_check(BASE, bugs=[bug], mutate=ledger, extra_args=["--require-ready"])
+        self.assertEqual((code, self.verdict(out)), (0, "READY"), out)
+
+    def test_medium_fixed_bug_keeps_its_old_rule(self):
+        bug = {"id": "B9", "title": "Typo on the home page", "severity": "medium", "status": "fixed",
+               "how_known": "read", "fixed_in": {"commit": "x", "run": "nope"}}
+        code, out = self.run_check(BASE, bugs=[bug], extra_args=["--require-ready"])
+        self.assertEqual((code, self.verdict(out)), (0, "READY"), out)
+
     def test_p0_inflation_warning(self):
         reg = copy.deepcopy(BASE)
         template = reg["flows"][0]
@@ -470,6 +507,42 @@ class CheckTest(unittest.TestCase):
         self.assertEqual((code, result['verdict']), (0, 'READY'), out)
         self.assertEqual(result['approvals']['plan'], 'not human-approved')
         self.assertIn('plan not human-approved: no plan approval in .clickthrough/approvals.yaml', result['warnings'])
+
+    def p1_failure_with_every_check_passed(self, drop_plan):
+        """A P0 flow demoted to P1 that fails, filed as a medium bug; cases approved, nothing skipped."""
+        reg = copy.deepcopy(BASE)
+        reg['flows'].append(dict(copy.deepcopy(BASE['flows'][0]), id='F2', priority='P1', status='fail',
+                                 failure_class='FLOW_BROKEN', finding='checkout broken'))
+        reg['flows'][1]['last_run'] = {'commit': 'none', 'run_id': 'r1', 'evidence': ['.clickthrough/runs/r1/evidence/F2.txt']}
+        def change(root):
+            path = root / '.clickthrough/coverage.yaml'
+            data = yaml.safe_load(path.read_text())
+            for check in data['checks']:
+                check.update(status='pass', flows=['F1'], expected='works', verification='sandbox')
+            path.write_text(yaml.safe_dump(data))
+            receipt = root / '.clickthrough/runs/r1/evidence/F1.json'
+            data = json.loads(receipt.read_text())
+            data['assertions'][0]['check_ids'] = list(CATEGORIES)
+            receipt.write_text(json.dumps(data))
+            if drop_plan:
+                self.drop_plan(root)
+            else:
+                approve_fixture(root, yaml.safe_load((root / '.clickthrough/flows.yaml').read_text()))
+        return self.run_check(reg, mutate=change, extra_args=['--json', '--require-ready'])
+
+    def test_failing_flow_blocks_ready_while_priorities_are_unsettled(self):
+        code, out = self.p1_failure_with_every_check_passed(drop_plan=True)
+        result = json.loads(out)
+        self.assertEqual(code, 2, out)
+        self.assertEqual(result['approvals']['plan'], 'not human-approved')
+        self.assertEqual(result['verdict'], 'CANNOT TELL (1 flows fail and flow priorities are not settled by a '
+                                            'current plan approval: F2)')
+
+    def test_failing_p1_flow_under_a_current_plan_approval_keeps_ready(self):
+        code, out = self.p1_failure_with_every_check_passed(drop_plan=False)
+        result = json.loads(out)
+        self.assertEqual((code, result['verdict']), (0, 'READY'), out)
+        self.assertEqual(result['approvals']['plan'], 'approved')
 
     def test_scope_change_stales_the_plan_approval(self):
         def change(root):

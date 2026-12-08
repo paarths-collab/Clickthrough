@@ -157,6 +157,17 @@ count toward READY: the verdict is CANNOT TELL and names the flows. Add
 `--accept-agent-reported` to accept them; the verdict then reads
 `READY (N of M passes agent-reported, ...)` so the reader knows.
 
+A walk never outweighs a test. If an executed test of the same flow failed on
+the same product fingerprint and flow definition, an agent-reported pass does
+not count even with `--accept-agent-reported`: the verdict is
+`CANNOT TELL (agent-reported pass after an executed failure on the same
+product: ...)` and `--json` lists the failing receipts under
+`agent_reported_over_executed_failure`. The gate reads the live receipts and
+the `ct-history.py snapshot` ledger, so pruning the failed run does not hide it;
+a ledger record keeps no flow digest, so it matches on product and flow alone.
+`ct.py record` prints the same warning when it records such a pass. Fix the
+product (a new fingerprint) or the test, and run it again.
+
 `--accept-agent-reported` is a choice made by whoever runs the gate, for that
 run only. It is not a recorded human decision: nothing in the audit says who
 accepted the agent-reported passes or when, and an agent running the gate can
