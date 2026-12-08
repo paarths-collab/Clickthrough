@@ -1,0 +1,95 @@
+# Test environments: start, seed, reset, stop
+
+`ct-env.py` runs the commands that the `run:` block of `.clickthrough/flows.yaml`
+already declares, so an audit does not re-derive how to start, seed and reset the
+product. Most failed agent test runs come from setup, sign-in and session
+problems rather than from reasoning; this makes setup one repeatable command.
+
+```bash
+python .clickthrough/bin/ct-env.py up         # install if needed, boot, wait until every service answers
+python .clickthrough/bin/ct-env.py seed
+python .clickthrough/bin/ct-env.py reset      # between flows
+python .clickthrough/bin/ct-env.py status     # JSON; exit 0 only when up and healthy
+python .clickthrough/bin/ct-env.py personas   # who can be signed in as, and which variable NAMES hold the credentials
+python .clickthrough/bin/ct-env.py down
+```
+
+Global options go before the subcommand: `--project DIR`, `--target NAME`
+(default `local`), `--timeout SECONDS` for one step. `up` also takes `--wait
+SECONDS` (default 60) and `--reinstall`.
+
+## The recipe
+
+```yaml
+run:
+  install: npm ci                      # runs once; skipped while this exact command is unchanged
+  boot: [npm, run, dev]                # must stay in the foreground
+  seed: [node, clickthrough-tests/stack/seed.js]
+  reset: [node, clickthrough-tests/stack/reset.js]
+  stop: stop the process started by boot
+  base_url: http://127.0.0.1:3000
+  services:
+    - {name: web, check: "GET /health"}
+    - {name: db,  check: "TCP localhost:5432"}
+  env: [DATABASE_URL, CT_OWNER_EMAIL, CT_OWNER_PASSWORD]   # names only
+targets:
+  - {name: local, url: "http://127.0.0.1:3000", data: writable-test, confirmed_by: "evaluator checked local test services"}
+personas:
+  - {id: P1, name: Owner, goal: "Run projects", auth: "seeded; sign in with CT_OWNER_EMAIL and CT_OWNER_PASSWORD"}
+```
+
+- **Commands.** Each of `install`, `boot`, `seed`, `reset`, `stop` is an argument
+  array (run directly, no shell) or a plain string. A string runs through
+  `bash -c`, and the tool prints that it does. Prefer arrays: no quoting surprises.
+- **`boot`** runs as a background process group (`up` returns once it is healthy).
+  Use the foreground form of the command (`docker compose up`, not `up -d`). If
+  `boot` starts detached daemons and exits 0, `up` keeps waiting for the
+  checks, and `run.stop` must be a real command that stops them.
+- **`services`** are checked until all pass or `--wait` expires. `GET /path` is
+  relative to `base_url` and must answer 200 to 399; `TCP localhost:PORT` must
+  accept a connection. Hosts are loopback only. With no `services`, `GET /` on
+  `base_url` must answer with anything below 500. A failure prints each failing
+  check and the tail of the boot log, and stops what `up` started.
+- **`stop`**: `down` always stops the process group `up` started. If `stop` is
+  an array, or a string whose first word is an executable, it also runs after
+  that (for `docker compose down`, say). Words such as the template's "stop the
+  process started by boot" are recognised as prose and not executed.
+- **`reset`** must be declared. If it is not, `ct-env.py reset` fails with an
+  error instead of skipping; if the product truly has no reset, say so in the
+  report and make every flow create its own data. After a reset, if the stack is
+  up, the service checks run again and a failure is an error.
+- **`env`** is a list of variable NAMES. These are the only variables copied from
+  your shell into the child, on top of `PATH HOME USER LANG LC_ALL TMPDIR TERM`
+  and `CT_BASE_URL`. `up` prints which allow-listed names were passed and which
+  were not set, never values. Put local test values in your shell or a git-ignored
+  file you export from; do not put them in the registry.
+
+`env` is not part of the current `templates/flows.yaml` `run:` block. The tool
+reads it when present, so adding it to the template is the only change needed.
+
+## What it will not do
+
+- **Only local, confirmed test data.** The target must be named in `targets:` with
+  `confirmed_by` and `data: writable-test`, and `run.base_url` (and the target's
+  `url`) must be `localhost`, `127.0.0.1` or `::1`. Targets named `staging` or
+  `production` are refused outright.
+- **Never adopt or kill a process it did not start.** `up` refuses when the
+  `base_url` port already answers or cannot be bound. State lives in
+  `.clickthrough/runs/env/<target>.json` (pid, start time, log path), with logs
+  beside it, in a private folder that the installer git-ignores. `down` signals the
+  group only after checking that the pid still has the recorded start time; a
+  reused pid is left alone. It sends SIGTERM, then SIGKILL, and reports if the
+  port still answers afterwards.
+- **No unbounded waits.** Defaults: install 600 s, seed 120 s, reset 120 s,
+  stop 30 s, health wait 60 s. A step that overruns has its process group killed.
+- **No secrets on screen.** Step failures show the log tail through the pack's
+  redaction. `personas` prints variable names and "set"/"unset", never values.
+  A free-text `auth` hint that appears to contain a credential is withheld, and
+  values of the named variables are scrubbed from hints. Hints are free text:
+  write "password in `CT_OWNER_PASSWORD`", not the password.
+
+Allow-listed values are not inspected. If `DATABASE_URL` in your shell points at a
+shared or production database, the child will use it; check before you export.
+A stack that runs through service doubles proves the product calls the service
+correctly, not that the real service behaves the same (see
+`docs/service-doubles.md`).
