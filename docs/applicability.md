@@ -44,10 +44,17 @@ establish it listed as the row's evidence. A proposal never contains a
 `not_applicable` entry with an empty evidence list; with no evidence the
 answer is `cannot_tell`.
 
+A "does not apply" also rests only on files that were read. A file the scan
+skipped or could not read in full never counts as evidence of absence: a file
+over the size limit, a file with lines over 600 characters, source in a
+language the scan has no patterns for (Perl, Lua, R, Haskell, Erlang, ...), or
+a file of a type it does not read. Each of these blocks both positive reasons
+and is listed under `blocked_by`.
+
 | Positive reason | Holds when | Evidence listed |
 |---|---|---|
-| `no_ui` | The repository is positively classified as a library or command-line tool. All of these must hold: a recognised package manifest; a positive sign of another interface, a command-line entry point or a background worker (a library with neither is `cannot_tell`: the absence of a user interface is not established); no server web framework and no HTTP handler, including standard-library and framework-less servers (`http.server`, `BaseHTTPRequestHandler`, Go `net/http`, Node `http.createServer`, `Deno.serve`, `Bun.serve`, an edge worker's `fetch` handler); no UI file of any kind (HTML, JSX/TSX, Vue, Svelte, Astro, server templates, PHP files that emit HTML, native app sources and layouts); no page in the `ct-inventory.py` code map; no web, native, game or terminal UI toolkit and no static site generator; no markup written by code (`<html`, `<body`, `<form` in a string); no style sheets; and every scanned file is of a type the scan recognises as non-UI. One image, font or unknown file type is enough to leave the answer at `cannot_tell`. | The manifest and the command-line or worker lines. |
-| `static_only` | There are UI files but no server or script code at all (no `.py`, `.js`, `.ts`, `.go`, `.rb`, `.sql`, ...), no `<script>` in any page (inline or with `src`), and no form posting to another site. A page script can sign people in, store data with a hosted backend or call out; a form can send data elsewhere. | The static pages. |
+| `no_ui` | The repository is positively classified as a library or command-line tool. All of these must hold: a recognised package manifest; a positive sign of another interface, a command-line entry point or a background worker (a library with neither is `cannot_tell`: the absence of a user interface is not established); no server web framework and no HTTP handler, including standard-library and framework-less servers (`http.server`, `BaseHTTPRequestHandler`, Go `net/http`, Node `http.createServer`, `Deno.serve`, `Bun.serve`, an edge worker's `fetch` handler); no UI file of any kind (HTML, JSX/TSX, Vue, Svelte, Astro, server templates, PHP files that emit HTML, native app sources and layouts); no page in the `ct-inventory.py` code map; no web, native, game or terminal UI toolkit and no static site generator; no markup written by code (`<html`, `<body`, `<form` in a string); no style sheets; and every file was read and is of a type the scan recognises as non-UI. Extensionless `#!` scripts are read as the language they name (Python, Node, Ruby, shell, PHP); one naming another interpreter blocks `no_ui`. One image, font, unknown file type, unread file or source in another language is enough to leave the answer at `cannot_tell`. | The manifest and the command-line or worker lines. |
+| `static_only` | Every UI file is a plain page (`.html`, `.htm`, `.xhtml`), read whole; there is no server or script code at all (no `.py`, `.js`, `.ts`, `.mts`, `.go`, `.rb`, `.sql`, extensionless `#!` script, source in another language, ...); no `<script>` in any page (inline or with `src`, on any line however long); no form posting to another site (`action="https://..."` or `"//host/..."`, also when the tag spans several lines); and no file of an unknown type other than images, fonts and media. Templates and components (JSP, Liquid, Jinja, JSX, Vue, ...) are rendered by a server or a build, so they are never static. A page script can sign people in, store data with a hosted backend or call out; a form can send data elsewhere. | The static pages. |
 
 An empty repository has neither, so every category is `cannot_tell`. When a
 reason does not hold, the facts in the JSON output list why under
@@ -99,7 +106,8 @@ A match is not counted when it is only mentioned, not used:
 
 - on a source line that is only a comment (`# ...`, `// ...`, `/* ... */`);
 - inside a quoted string that is a regular expression (it has escapes such as
-  `\b`, a `(?` group or `a|b` alternation);
+  `\b`, a `(?:`, `(?=`, `(?!`, `(?<` or `(?P` group, or `a|b` alternation; a
+  SQL placeholder such as `VALUES (?, ?)` is not one);
 - inside a run of three or more quoted names separated by commas (a table of
   names: a tool's own pattern lists, a fixture, documentation).
 
@@ -111,12 +119,19 @@ vendored, dependency and generated folders (`node_modules`, `.venv`, `venv`,
 `dist`, `build`, `out`, `target`, `.next`, `vendor`, `site-packages`,
 `generated`, `_generated`, `third_party` and the rest of `ct-inventory.py`'s
 skip list). Also ignored: generated API documentation pages (pdoc, Sphinx,
-Javadoc, TypeDoc, Doxygen, rustdoc, ...), files whose first lines say they are
-generated (`@generated`, `Code generated`, `DO NOT EDIT`, `auto-generated`),
-TypeScript declaration files (`.d.ts`), and development requirements files
-(`requirements-dev.txt`, `requirements-test.txt`, `requirements-docs.txt`,
-...), whose dependencies are tools, not the product. Hidden folders are skipped
-except `.github`; `.clickthrough/flows.yaml` is read only for its personas.
+Javadoc, TypeDoc, Doxygen, rustdoc, ...), generic templates that hold no
+markup (configuration and code templates; each one is read to decide), and
+development requirements files (`requirements-dev.txt`,
+`requirements-test.txt`, `requirements-docs.txt`, ...), whose dependencies are
+tools, not the product. Generated source files (a generator's header in the
+first lines: `@generated`, `Code generated ... DO NOT EDIT`, `This file was
+auto-generated`, `auto-generated by ...`) and TypeScript declaration files
+(`.d.ts`) are still read, but only for what could block a "does not apply" (a
+UI, a possible UI or a server); their parameter names raise nothing else. The
+header check applies to source files only: a page, a manifest (a pip-compile or
+uv `requirements.txt`) or a word in prose ("the auto-generated reports") is
+read in full. Hidden folders are skipped except `.github`;
+`.clickthrough/flows.yaml` is read only for its personas.
 
 ## The rule table
 
@@ -162,7 +177,9 @@ together.
   `proposed`, `why` or `reason`, and `evidence`. A `does_not_apply` category is
   proposed as `status: not_applicable` with the positive reason; `applies` and
   `cannot_tell` are proposed as `status: untested`.
-- `capabilities`: every category with its decision, tool, doc and needs.
+- `capabilities`: every category with its decision, reason, evidence, tool,
+  doc and needs (the evidence for a `does_not_apply` is listed here too, also
+  for categories with no coverage entry).
 - `disagreements_with_coverage`: the comparison below, or `null` when there is
   no `coverage.yaml` yet.
 
@@ -201,7 +218,7 @@ mean what it seems; the person approving the plan sees both.
 | Code | Meaning |
 |---|---|
 | 0 | Proposal written (with `--dry-run`: printed, nothing written). |
-| 1 | Invalid input: not a folder, or `coverage.yaml` / `flows.yaml` cannot be read or has the wrong shape. Nothing written. |
+| 1 | Invalid input: not a folder, or `coverage.yaml` / `flows.yaml` cannot be read or has the wrong shape (including a check whose `id`, `category` or `status` is not a single name). Nothing written. |
 | 2 | The proposal cannot be written, for example the folder is read-only. A one-line message names the folder and suggests `--dry-run`; nothing is left behind. |
 | 3 | Proposal written (or printed), and `coverage.yaml` marks a category not applicable that the signals say applies. |
 
