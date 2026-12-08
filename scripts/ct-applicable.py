@@ -30,6 +30,8 @@ changed. 3: the existing coverage.yaml marks a category not applicable that the
 signals say applies (this wins over 2, and the result is printed either way).
 """
 import argparse
+import bisect
+import datetime
 import errno
 import importlib.util
 import json
@@ -281,7 +283,7 @@ NATIVE_LANG = {".kt", ".kts", ".java", ".scala", ".swift", ".dart"}
 WORKER_PATH = re.compile(r"(^|/)[^/]*(worker|job|cron|queue|schedul|daemon)[^/]*$", re.I)
 ABSOLUTE_FETCH = re.compile(r"^fetch\(\s*[`'\"]https?://", re.I)
 STORED_WRITE = re.compile(r"(DELETE\s+FROM|TRUNCATE|DROP\s+TABLE|deleteMany|delete_many|\.remove\(\s*\{)", re.I)
-QUOTED = re.compile(r"""(['"])((?:\\.|(?!\1).)*)\1""")
+QUOTED = re.compile(r"""(['"])((?:\\.|(?!\1)[^\\])*)\1""")
 # Escapes, (?: (?= (?! (?< (?P groups, alternation. Not "(?, ?)" or "(?::jsonb)": SQL placeholders and casts.
 REGEX_TEXT = re.compile(r"\\[bsdwBSDW.(]|\(\?(?::(?!:)|[=!<P])|\w\|\w")
 # A statement written out with real spaces is SQL, whatever else the string holds: when unsure, it counts.
@@ -474,16 +476,31 @@ def norm(name):
     return name.strip().lower().replace("_", "-")
 
 
-def dep_signals(name):
-    name = norm(name)
-    hits = []
+def _dep_index():
+    """DEPS indexed once: whole names to their signals, and the prefixes (names ending in "/")."""
+    exact, prefixes = {}, []
     for signal, names in DEPS.items():
         for dep in names:
-            if name == dep or (dep.endswith("/") and name.startswith(dep)) or \
-                    ("/" in name and not name.startswith("@") and name.rsplit("/", 1)[-1] == dep):
-                hits.append(signal)
-                break
-    return hits
+            if dep.endswith("/"):
+                prefixes.append((dep, signal))
+            else:
+                exact.setdefault(dep, set()).add(signal)
+    return exact, prefixes
+
+
+_DEP_EXACT, _DEP_PREFIXES = _dep_index()
+_SIGNAL_ORDER = {signal: n for n, signal in enumerate(DEPS)}
+
+
+def dep_signals(name):
+    """The signals a dependency or import name raises: the name itself, a DEPS prefix it starts with, or (for a path
+    such as github.com/x/gin) its last part. A dictionary lookup per name, not a pass over the whole table."""
+    name = norm(name)
+    hits = set(_DEP_EXACT.get(name, ()))
+    if "/" in name and not name.startswith("@"):
+        hits |= _DEP_EXACT.get(name.rsplit("/", 1)[-1], set())
+    hits.update(signal for dep, signal in _DEP_PREFIXES if name.startswith(dep))
+    return sorted(hits, key=_SIGNAL_ORDER.get)
 
 
 # A Python import statement (also after "try:" and the like, or after ";"), and imports by name at run time.
@@ -641,19 +658,27 @@ def template_is_page(name, ext, path):
     return lines is None or any(ANY_TAG.search(line) for line in lines)
 
 
+def line_at(text):
+    """A function from an offset in text to its 1-based line number: the newlines are found once, then each lookup
+    is a binary search (recounting from the start for every match is quadratic on a page with many matches)."""
+    newlines = [m.start() for m in re.finditer("\n", text)]
+    return lambda offset: bisect.bisect_left(newlines, offset) + 1
+
+
 def page_problems(text):
     """Why a page is not plain HTML that can do nothing but be read: scripts, handlers, forms, script URLs."""
     found = []
     for label, pattern in PAGE_NOT_PLAIN:
         m = pattern.search(text)
         if m:
-            found.append("%s at line %d" % (label, text.count("\n", 0, m.start()) + 1))
+            found.append("%s at line %d" % (label, line_at(text)(m.start())))
     return found
 
 
 def forms_elsewhere(text):
     """(line, url) for every form action or button/input formaction that sends to another site."""
     out = []
+    line = line_at(text)
     for tag in FORM_TAG.finditer(text):
         for attr in ACTION_ATTR.finditer(tag.group(2)):
             if attr.group(1) and tag.group(1).lower() == "form":
@@ -662,7 +687,7 @@ def forms_elsewhere(text):
                 continue   # action belongs on the form
             value = (attr.group(2) or attr.group(3) or attr.group(4) or "").strip()
             if re.match(r"(https?:)?//", value, re.I):
-                out.append((text.count("\n", 0, tag.start()) + 1, value))
+                out.append((line(tag.start()), value))
     return out
 
 
@@ -710,7 +735,8 @@ def gather(root):
 
     ignored = set()   # non-page templates and generated docs: the code map's findings in them do not count
     generated = set()   # generated source: only signals that could block a suggestion count
-    redis, queue = [], False   # Redis entries, and whether a job queue (which uses Redis as its broker) was found
+    redis, queue = set(), False   # Redis entries, and whether a job queue (which uses Redis as its broker) was found
+    unknown = set()   # declared dependencies the scan has no entry for (counts["unknown_deps"] keeps their order)
     for dirpath, dirnames, filenames in os.walk(root, onerror=walk_error):
         rel_dir = os.path.relpath(dirpath, root)
         kept = []
@@ -828,14 +854,16 @@ def gather(root):
                 if deps is None:
                     block(rel, "manifest", (NO_UI,))   # its dependencies could not be listed, so not checked
                 for dep in deps or []:
-                    if not known_dependency(dep) and dep not in counts["unknown_deps"]:
+                    if dep not in unknown and not known_dependency(dep):
+                        unknown.add(dep)
                         counts["unknown_deps"].append(dep)
             if ext in STATIC_PAGE_EXT:
                 text = "".join(lines)   # the whole page: long lines, and tags spread over several lines
                 counts["pages"].append(rel)
+                line_of = line_at(text)
                 for m in PAGE_SCRIPT.finditer(text):
                     counts["page_scripts"] += 1
-                    add("ui_hint", rel, text.count("\n", 0, m.start()) + 1,
+                    add("ui_hint", rel, line_of(m.start()),
                         "page script: " + text[m.start():m.start() + 70])
                 for number, url in forms_elsewhere(text):
                     add("outbound", rel, number, "form posts to another site: " + url)
@@ -872,7 +900,7 @@ def gather(root):
                         if signal in keep:
                             add(signal, rel, number, line)
                         if signal == "persistence" and norm(dep) in ("redis", "ioredis"):
-                            redis.append((rel, number))
+                            redis.add((rel, number))
                 if manifest or is_comment(ext, line):
                     continue
                 for signal, pattern in CODE_PATTERNS.items():
@@ -912,9 +940,8 @@ def gather(root):
 
 
 # The code map (ct-inventory.py) analyses whole files. Each file gets this many seconds; one that takes longer, or that
-# the code map cannot handle, is left out and named, and the rest still count.
+# the code map cannot handle, is left out and named, and every other file still counts.
 CODE_MAP_SECONDS = 5.0
-CODE_MAP_MAX_LEFT_OUT = 25
 
 
 class CodeMapTimeout(Exception):
@@ -929,13 +956,32 @@ def regular_target(path):
         return False
 
 
+def code_map_files(root):
+    """(folder, name, path relative to root) of every file the code map reads, in walk order: only regular files
+    (never a link, pipe, socket or device), in folders both this scan and ct-inventory read."""
+    out = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        rel_dir = os.path.relpath(dirpath, root)
+        dirnames[:] = [d for d in dirnames if not os.path.islink(os.path.join(dirpath, d))
+                       and d not in SILENT_DIRS
+                       and (d not in inventory.SKIP_DIRS and not d.startswith(".") or d == ".github")
+                       and not skipped(os.path.normpath(os.path.join(rel_dir, d, "x")).replace(os.sep, "/"))]
+        for name in filenames:
+            path = os.path.join(dirpath, name)
+            if regular(path):
+                out.append((dirpath, name, os.path.relpath(path, root).replace(os.sep, "/")))
+    return out
+
+
 def code_map(root):
-    """(items, left out) from ct-inventory's scan. It sees only regular files (never a link, pipe, socket or device)
-    in folders this scan reads, and each file is bounded in time where the platform allows it (not on Windows). A
-    file that times out or fails is left out and the scan runs again without it."""
+    """(items, left out) from ct-inventory's scan, one file at a time, each bounded in time where the platform allows
+    it (not on Windows). A file that times out or fails is left out and named; the scan goes on from the next file
+    and keeps everything found before it, so one bad file never costs the others' signals."""
     left_out = []
-    excluded = set()
-    current = [None]
+    files = code_map_files(root)
+    state = {}
+    position = [0]   # the next file to give the code map
+    current = [None, 0]   # the file being read, and where its items start in state["found"]
     timer = hasattr(os_signal, "setitimer")
     real_walk = os.walk
 
@@ -943,23 +989,16 @@ def code_map(root):
         raise CodeMapTimeout()
 
     def arm(what):
-        current[0] = what
+        current[0], current[1] = what, len(state.get("found", []))
         if timer:
             os_signal.setitimer(os_signal.ITIMER_REAL, CODE_MAP_SECONDS)
 
     def walk(top, *args, **kwargs):
-        for dirpath, dirnames, filenames in real_walk(top):
-            rel_dir = os.path.relpath(dirpath, root)
-            dirnames[:] = [d for d in dirnames if not os.path.islink(os.path.join(dirpath, d))
-                           and d not in SILENT_DIRS
-                           and not skipped(os.path.normpath(os.path.join(rel_dir, d, "x")).replace(os.sep, "/"))]
-            names = [n for n in filenames if regular(os.path.join(dirpath, n))
-                     and os.path.relpath(os.path.join(dirpath, n), root).replace(os.sep, "/") not in excluded]
-            if not names:
-                yield dirpath, dirnames, []
-            for name in names:   # one file at a time, so that each one has its own time bound
-                arm(os.path.relpath(os.path.join(dirpath, name), root).replace(os.sep, "/"))
-                yield dirpath, dirnames, [name]
+        while position[0] < len(files):
+            dirpath, name, rel = files[position[0]]
+            position[0] += 1
+            arm(rel)
+            yield dirpath, [], [name]   # one file at a time, so that each one has its own time bound
         arm("(joining the client-side routes)")
 
     def safe_open(path, *args, **kwargs):
@@ -977,7 +1016,7 @@ def code_map(root):
     try:
         while True:
             try:
-                return inventory.scan(root, []), left_out
+                return inventory.scan(root, [], state), left_out
             except Exception as exc:   # a time-out, or RecursionError, MemoryError or a shape error in one file
                 if timer:
                     os_signal.setitimer(os_signal.ITIMER_REAL, 0)
@@ -985,13 +1024,12 @@ def code_map(root):
                 reason = ("took over %g seconds" % CODE_MAP_SECONDS if isinstance(exc, CodeMapTimeout)
                           else "the code map failed on it (%s)" % type(exc).__name__)
                 left_out.append({"path": what, "reason": reason})
-                if what.startswith("(joining") and inventory.add_client_routes is not _no_client_routes:
+                del state.setdefault("found", [])[current[1]:]   # what that file had added so far
+                state.setdefault("client", {}).pop(what, None)
+                if what.startswith("("):
+                    if inventory.add_client_routes is _no_client_routes:
+                        return state["found"], left_out
                     inventory.add_client_routes = _no_client_routes   # again, without joining the routes
-                    continue
-                if what in excluded or what.startswith("(") or len(left_out) >= CODE_MAP_MAX_LEFT_OUT:
-                    left_out.append({"path": "(the code map)", "reason": "not used at all: it could not finish"})
-                    return [], left_out
-                excluded.add(what)
     finally:
         if timer:
             os_signal.setitimer(os_signal.ITIMER_REAL, 0)
@@ -1070,9 +1108,11 @@ def declared_dependencies(name, path, lines):
 def known_dependency(name):
     """A dependency the scan has an entry for: in DEPS (any category) or known to draw no interface."""
     n = norm(name)
-    short = n.rsplit("/", 1)[-1] if "/" in n and not n.startswith("@") else n
-    return bool(dep_signals(name)) or n in KNOWN_NON_UI or short in KNOWN_NON_UI or \
-        any(k.endswith("/") and n.startswith(k) for k in KNOWN_NON_UI)
+    last = n.rsplit("/", 1)[-1] if "/" in n and not n.startswith("@") else n
+    return bool(dep_signals(name)) or n in KNOWN_NON_UI or last in KNOWN_NON_UI or n.startswith(KNOWN_NON_UI_PREFIXES)
+
+
+KNOWN_NON_UI_PREFIXES = tuple(sorted(k for k in KNOWN_NON_UI if k.endswith("/")))
 
 
 def test_file(rel, path, ext, block):
@@ -1140,6 +1180,16 @@ def read_yaml(path, label):
     return data
 
 
+def short(value, quote=True):
+    """A value read from YAML, for a message. Scalars are shown (cut at 80 characters); a list or mapping is named,
+    never rendered: YAML aliases let a file of a few hundred bytes describe billions of elements."""
+    if value is None or isinstance(value, (str, int, float, bool, datetime.date)):
+        text = str(value)
+        text = text[:80] + ("..." if len(text) > 80 else "")
+        return repr(text) if quote else text
+    return "<a %s>" % type(value).__name__
+
+
 def personas_evidence(root, signals):
     path = os.path.join(root, ".clickthrough", "flows.yaml")
     data = read_yaml(path, ".clickthrough/flows.yaml")
@@ -1152,7 +1202,7 @@ def personas_evidence(root, signals):
     if len(named) > 1:
         with open(path, encoding="utf-8") as handle:
             number = next((n for n, line in enumerate(handle, 1) if line.startswith("personas:")), 1)
-        ids = ", ".join(str(p.get("id") or p.get("name")) for p in named)
+        ids = ", ".join(short(p.get("id") or p.get("name")) for p in named[:20])
         signals["roles"].append({"path": ".clickthrough/flows.yaml", "line": number,
                                  "match": "%d personas in the registry: %s" % (len(named), ids)})
 
@@ -1327,8 +1377,8 @@ def compare(root, rows):
     for check in checks:
         for key in ("id", "category", "status"):
             if not isinstance(check.get(key), (str, type(None))):
-                raise ValueError(".clickthrough/coverage.yaml: check %r has %s %r; it must be a single name"
-                                 % (check.get("id"), key, check.get(key)))
+                raise ValueError(".clickthrough/coverage.yaml: check %s has %s %s; it must be a single name"
+                                 % (short(check.get("id")), key, short(check.get(key))))
     by_category = {r["coverage_category"]: r for r in rows if r["coverage_category"]}
     contradictions, notes = [], []
     for check in checks:
@@ -1339,7 +1389,7 @@ def compare(root, rows):
         if status == "not_applicable" and row["decision"] == "applies":
             reason = check.get("reason")   # YAML reads "reason: 2026-01-05" as a date: keep it as written
             contradictions.append({"check": cid, "category": check.get("category"),
-                                   "reason": reason if reason is None or isinstance(reason, str) else str(reason),
+                                   "reason": reason if reason is None or isinstance(reason, str) else short(reason, quote=False),
                                    "signals": row["signals"],
                                    "evidence": ["%s:%s %s" % (e["path"], e["line"], e["match"])
                                                 for e in row["evidence"][:MAX_EVIDENCE]]})

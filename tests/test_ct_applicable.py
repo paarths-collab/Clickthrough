@@ -10,6 +10,8 @@ import yaml
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCRIPT = os.path.join(ROOT, "scripts", "ct-applicable.py")
+sys.path.insert(0, os.path.join(ROOT, "tests"))
+from _support import scaled  # noqa: E402
 
 STATIC_SITE = {
     "index.html": '<!doctype html>\n<html>\n<head>\n<meta name="viewport" content="width=device-width">\n'
@@ -1076,11 +1078,12 @@ class TestDoesNotApplyIsAnAllowList(unittest.TestCase):
 
 
 def run_bounded(root, *args, timeout=90):
-    """Run the script with a time limit: a hang is a failure, not a stuck suite."""
+    """Run the script with a time limit (scaled for a loaded machine): a hang is a failure, not a stuck suite."""
+    limit = scaled(timeout)
     try:
-        return subprocess.run([sys.executable, SCRIPT, root, *args], capture_output=True, text=True, timeout=timeout)
+        return subprocess.run([sys.executable, SCRIPT, root, *args], capture_output=True, text=True, timeout=limit)
     except subprocess.TimeoutExpired:
-        raise AssertionError("ct-applicable.py did not finish within %d seconds" % timeout) from None
+        raise AssertionError("ct-applicable.py did not finish within %g seconds" % limit) from None
 
 
 def fifo_or_skip(test, path):
@@ -1390,6 +1393,73 @@ class TestFourthReview(unittest.TestCase):
         self.assertEqual(row["decision"], "cannot_tell")
         self.assertIn("no user interface was found", row["because"])
         self.assertNotIn("or server", row["because"])
+
+
+ALIAS_BOMB = "a0: &a0 [x, x]\n" + "".join("a%d: &a%d [*a%d, *a%d]\n" % (n, n, n - 1, n - 1) for n in range(1, 33))
+
+
+class TestFifthReview(unittest.TestCase):
+    """Inputs that once made a run take minutes, hang or use unbounded memory, and a lost contradiction."""
+
+    def run_files(self, files, *args, timeout=30, expect=0):
+        with tempfile.TemporaryDirectory() as root:
+            write(root, files)
+            out = run_bounded(root, "--json", "--dry-run", *args, timeout=timeout)
+        self.assertNotIn("Traceback", out.stderr)
+        self.assertEqual(out.returncode, expect, out.stderr[-2000:])
+        return json.loads(out.stdout) if out.stdout else None
+
+    def test_an_unclosed_quote_before_backslashes_does_not_backtrack(self):
+        data = self.run_files({"pay.py": 'x = stripe.Charge "' + "\\" * 60 + "\n"})
+        self.assertTrue(data["signals"]["payments"]["found"])
+
+    def test_many_script_tags_or_forms_in_one_page_are_linear(self):
+        data = self.run_files({"index.html": "<html><body>" + "<script\n" * 170000 + "</body></html>",
+                               "forms.html": '<form action="//x.example">\n' * 50000})   # 1.4 MB, under the size limit
+        self.assertEqual(data["signals"]["ui_hint"]["evidence"][0]["line"], 1)
+        self.assertEqual(data["signals"]["ui_hint"]["evidence"][1]["line"], 2)
+        self.assertEqual([e["line"] for e in data["signals"]["outbound"]["evidence"][:2]], [1, 2])
+
+    def test_many_unknown_dependencies_are_linear(self):
+        data = self.run_files({"requirements.txt": "".join("zq%d\n" % n for n in range(160000))})
+        self.assertIn("160000 declared dependency", " ".join(data["facts"]["no_ui"]["blocked_by"]))
+
+    def test_many_redis_lines_with_a_queue_are_linear(self):
+        data = self.run_files({"a.py": "import celery\n" + "import redis\n" * 110000})
+        self.assertFalse(data["signals"]["persistence"]["found"])   # Redis as the queue's broker
+        self.assertTrue(data["signals"]["jobs"]["found"])
+
+    def test_a_long_manifest_looks_each_name_up_once(self):
+        data = self.run_files({"requirements.txt": "a\n" * 725000, "b.py": "import flask\n"}, timeout=20)
+        self.assertTrue(data["signals"]["http_api"]["found"])
+
+    def test_yaml_aliases_are_never_expanded_in_a_message(self):
+        flows = ALIAS_BOMB + "personas:\n  - {id: *a32}\n  - {id: b}\n"
+        data = self.run_files({".clickthrough/flows.yaml": flows, "a.py": "print(1)\n"})
+        self.assertIn("<a list>", data["signals"]["roles"]["evidence"][0]["match"])
+        with tempfile.TemporaryDirectory() as root:
+            write(root, {".clickthrough/coverage.yaml": ALIAS_BOMB + "checks:\n  - {id: *a32, category: concurrency, "
+                                                                     "status: untested}\n"})
+            out = run_bounded(root, "--dry-run", timeout=30)
+            self.assertEqual(out.returncode, 1, out.stderr)
+            self.assertIn("<a list>", out.stderr)
+            self.assertLess(len(out.stderr), 2000)
+        data = self.run_files({"store.py": 'db.execute("DELETE FROM users WHERE id = 1")\n',
+                               ".clickthrough/coverage.yaml": ALIAS_BOMB + (
+                                   "checks:\n  - {id: Q04, category: concurrency, status: not_applicable, "
+                                   "reason: *a32}\n")}, expect=3)
+        self.assertEqual(data["coverage"]["contradictions"][0]["reason"], "<a list>")
+
+    def test_many_files_the_code_map_cannot_handle_keep_the_contradiction(self):
+        files = {"store.py": 'def purge(db, user_id):\n    db.execute("DELETE FROM users WHERE id = ?", (user_id,))\n',
+                 ".clickthrough/coverage.yaml": ("version: 1\nchecks:\n  - {id: Q04, category: concurrency, "
+                                                 "status: not_applicable, reason: 'nothing is stored'}\n")}
+        files.update({"apps/a%02d/vercel.json" % n: "[]\n" for n in range(30)})
+        data = self.run_files(files, expect=3)
+        self.assertEqual(data["coverage"]["contradictions"][0]["check"], "Q04")
+        left_out = data["scanned"]["code_map_left_out"]
+        self.assertEqual(len(left_out), 30)
+        self.assertTrue(all(i["path"].endswith("vercel.json") for i in left_out), left_out)
 
 
 class TestInvalidInput(unittest.TestCase):

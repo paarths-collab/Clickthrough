@@ -98,11 +98,15 @@ files in folders this scan reads, and each file gets five seconds (where the
 platform has interval timers; not on Windows). A file that takes longer, or
 that the code map cannot handle (deeply nested source, a `vercel.json` of an
 unexpected shape), is left out and named under `scanned.code_map_left_out`
-and in a note under the table; the rest of the code map still counts. Losing a
-file's code-map signals can only turn an `applies` into a `cannot_tell`, never
+and in a note under the table; the code map goes on from the next file and
+everything found in every other file still counts, however many files are left
+out. Losing a file's code-map signals can only turn an `applies` into a `cannot_tell`, never
 the reverse. A manifest that is valid but not of the expected shape (a
 `package.json` that is a list, a `pyproject.toml` whose `project` is not a
-table) has its dependencies treated as not listed.
+table) has its dependencies treated as not listed. A value read from
+`coverage.yaml` or `flows.yaml` that is a list or mapping where a name belongs
+is named in messages (`<a list>`), never written out: YAML aliases let a file
+of a few hundred bytes describe billions of elements.
 
 ## Signals
 

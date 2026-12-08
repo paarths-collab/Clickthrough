@@ -335,6 +335,36 @@ class TestClientRouters(unittest.TestCase):
         self.assertEqual(notes, [])
 
 
+class TestRouteDecoratorsScale(unittest.TestCase):
+    def test_route_decorators_replace_only_their_own_files_routes(self):
+        sys.path.insert(0, os.path.join(ROOT, "tests"))
+        from _support import scaled
+        files = 8000
+        with tempfile.TemporaryDirectory() as tmp:
+            for i in range(files):
+                folder = os.path.join(tmp, "api", "m%03d" % (i // 100))
+                os.makedirs(folder, exist_ok=True)
+                with open(os.path.join(folder, "h%05d.py" % i), "w", encoding="utf-8") as handle:
+                    handle.write('from flask import Blueprint\nbp = Blueprint("b", __name__)\n' + "".join(
+                        '@bp.get("/x%d/%d")\ndef h%d():\n    pass\n' % (i, k, k) for k in range(3)))
+            try:
+                out = subprocess.run([sys.executable, SCRIPT, tmp, "--json"], capture_output=True, text=True,
+                                     check=True, timeout=scaled(15))
+            except subprocess.TimeoutExpired:
+                self.fail("the code map took over %g seconds on %d small files" % (scaled(15), files))
+        routes = [i for i in json.loads(out.stdout)["items"] if i["kind"] == "route"]
+        self.assertEqual(len(routes), files * 3)   # each decorator once: the regex finding it replaced is gone
+        self.assertIn("GET /x7/2", {r["what"] for r in routes})
+
+    def test_a_state_keeps_what_an_earlier_call_found(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            build(tmp, {"a.py": "import requests\nrequests.get('https://x.example')\n"})
+            state = {}
+            first = inventory.scan(tmp, [], state)
+            self.assertIs(state["found"], first)
+            self.assertTrue(first)
+
+
 class TestOtherProjectsUnchanged(unittest.TestCase):
     def test_project_without_these_frameworks_is_pinned(self):
         """Pins the inventory a project with none of the client-router frameworks had before they were supported."""

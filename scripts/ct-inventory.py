@@ -610,11 +610,15 @@ def add_client_routes(client, found, seen, diagnostics):
                 diagnostics.append(entry)
 
 
-def scan(root, diagnostics=None):
+def scan(root, diagnostics=None, state=None):
+    """The code map of root. A caller may pass `state` (a dict) to keep what was found across calls: a scan that
+    stopped part-way (ct-applicable.py bounds each file in time) can then go on without losing earlier files."""
     diagnostics = diagnostics if diagnostics is not None else []
-    found = []
-    seen = set()
-    client, package_cache = {}, {}
+    state = state if state is not None else {}
+    found = state.setdefault("found", [])
+    seen = state.setdefault("seen", set())
+    client = state.setdefault("client", {})
+    package_cache = state.setdefault("package_cache", {})
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS and not d.startswith(".") or d in (".github",)]
         for name in filenames:
@@ -626,6 +630,7 @@ def scan(root, diagnostics=None):
                     diagnostics.append({"path": rel, "reason": "no static adapter for this file; reconcile with runtime/docs"})
                 continue
             is_test = is_test_path(rel)
+            first = len(found)   # this file's items start here: a decorator only replaces routes of its own file
             page = page_from_path(rel)
             if page and not is_test:
                 found.append({"kind": "page", "what": page or "/", "where": f"{rel}:1", "test": False})
@@ -701,7 +706,7 @@ def scan(root, diagnostics=None):
                             for kw in dec.keywords:
                                 if kw.arg == "methods":
                                     methods = ast.literal_eval(kw.value)
-                            found[:] = [i for i in found if not (i["kind"] == "route" and i["where"].startswith(rel + ":") and dec.lineno <= int(i["where"].rsplit(":", 1)[1]) <= dec.end_lineno)]
+                            found[first:] = [i for i in found[first:] if not (i["kind"] == "route" and i["where"].startswith(rel + ":") and dec.lineno <= int(i["where"].rsplit(":", 1)[1]) <= dec.end_lineno)]
                             for method in methods:
                                 found.append({"kind": "route", "what": str(method).upper() + " " + dec.args[0].value, "where": f"{rel}:{dec.lineno}", "test": is_test})
                 except (SyntaxError, ValueError, TypeError):
