@@ -26,13 +26,34 @@ network isolation, and does not modify an existing application.
 
 ## Configure your application
 
-After installing the pack, use your browser-enabled Python environment:
+The browser check needs Playwright 1.58.0 and its Chromium build, in the Python
+you run it with. From a project with the pack installed:
 
 ```bash
-python .clickthrough/bin/ct.py init
-# Edit clickthrough.json to match your app and agreed expected behavior.
-python .clickthrough/bin/ct.py check --mode local
+python3 -m pip install -r .clickthrough/browser-requirements.txt
 ```
+
+```bash
+python3 -m playwright install chromium
+```
+
+```bash
+python3 .clickthrough/bin/ct.py init
+```
+
+Edit `clickthrough.json` to match your app and the agreed expected behaviour,
+then run the check:
+
+```bash
+python3 .clickthrough/bin/ct.py check --mode local
+```
+
+When something is missing, the message names the next step: no
+`clickthrough.json` points to `ct.py init`; a Python without Playwright, or a
+Playwright without its Chromium, gets the install commands above; a health check
+that does not answer names the URL, the 20-second limit and the server log; and
+Docker mode without Docker says to start it or to use `--mode local`. All of
+these exit 2.
 
 `init` refuses to overwrite a file. Configure `start` as an argument array,
 `base_url` as an unused `http://127.0.0.1:PORT`, and a `/health` endpoint returning

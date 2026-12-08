@@ -139,6 +139,24 @@ class QuickTests(unittest.TestCase):
                 self.assertEqual((code, report['status']), (2, 'error'))
                 self.assertIn('did not run the runner that started it', report['error'])
 
+    def test_docker_not_installed_names_the_way_out(self):
+        code, report, calls = self.docker_main(lambda runner: None, docker_missing=True)
+        self.assertEqual((code, report['status']), (2, 'error'))
+        self.assertIn('Docker is not installed or not on PATH', report['error'])
+        self.assertIn('--mode local', report['error'])
+        self.assertNotIn('Errno', report['error'])
+
+    def test_a_missing_config_names_the_init_command(self):
+        import os
+        import sys
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {k: v for k, v in os.environ.items() if not k.startswith('CT_')}
+            result = subprocess.run([sys.executable, str(ROOT / 'scripts/ct.py'), 'check', '--mode', 'local'], cwd=tmp,
+                                    env=env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn('no clickthrough.json here: run python3 .clickthrough/bin/ct.py init, then edit it', result.stderr)
+        self.assertNotIn('Errno', result.stderr)
+
     def test_a_missing_image_says_how_to_build_it_from_an_installed_project(self):
         code, report, calls = self.docker_main(lambda runner: None, inspect_code=1)
         self.assertEqual((code, report['status']), (2, 'error'))
@@ -2116,6 +2134,72 @@ class IsolationTests(unittest.TestCase):
                 with self.assertRaises(ValueError) as caught:
                     quick.read_config(file)
                 self.assertIn('isolation must be "run"', str(caught.exception))
+
+    def config(self):
+        return {'version': 1, 'base_url': self.BASE, 'start': ['python3', 'app.py'],
+                'flows': [{'id': 'F001', 'title': 't', 'steps': [GOTO, TITLE]}]}
+
+    def test_playwright_not_installed_says_what_to_install(self):
+        import sys
+        saved = {k: sys.modules.get(k) for k in ('playwright', 'playwright.sync_api')}
+        sys.modules.update({'playwright': None, 'playwright.sync_api': None})      # importing it now fails
+        self.addCleanup(lambda: [sys.modules.pop(k, None) if v is None else sys.modules.__setitem__(k, v)
+                                 for k, v in saved.items()])
+        with tempfile.TemporaryDirectory() as tmp, self.assertRaises(ValueError) as caught:
+            quick.run_browser(self.config(), Path(tmp), Path(tmp), {'flows': []})
+        message = str(caught.exception)
+        self.assertIn('.clickthrough/browser-requirements.txt', message)
+        self.assertIn('playwright install chromium', message)
+        self.assertIn('--mode docker', message)
+        self.assertNotIn('No module named', message)
+
+    def test_chromium_not_installed_says_what_to_install(self):
+        class Chromium:
+            def launch(self):
+                raise RuntimeError("BrowserType.launch: Executable doesn't exist at /cache/chromium-1208/chrome\n"
+                                   'Looks like Playwright was just installed or updated.')
+        with self.assertRaises(ValueError) as caught:
+            quick.launch(type('Playwright', (), {'chromium': Chromium()})())
+        self.assertIn('python3 -m playwright install chromium', str(caught.exception))
+
+        class Crashing:
+            def launch(self):
+                raise RuntimeError('Target page, context or browser has been closed')
+        with self.assertRaises(RuntimeError):       # any other launch failure is reported as it is
+            quick.launch(type('Playwright', (), {'chromium': Crashing()})())
+
+    def test_health_timeout_names_the_url_the_limit_and_the_log(self):
+        class Process:
+            pid = returncode = None
+
+            def __init__(self, command, **kw):
+                pass
+
+            def poll(self):
+                return self.returncode
+
+        def refused(*a, **k):
+            raise ConnectionRefusedError(61, 'Connection refused')
+        clock = iter(range(0, 10_000, 7))
+        originals = (quick.subprocess.Popen, quick.urllib.request.urlopen, quick.stop, quick.time.monotonic, quick.time.sleep)
+        quick.subprocess.Popen, quick.urllib.request.urlopen, quick.stop = Process, refused, lambda process: None
+        quick.time.monotonic, quick.time.sleep = lambda: next(clock), lambda seconds: None
+
+        def restore():
+            (quick.subprocess.Popen, quick.urllib.request.urlopen, quick.stop, quick.time.monotonic, quick.time.sleep) = originals
+        self.addCleanup(restore)
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(ValueError) as caught:
+                quick.start_app(self.config(), Path(tmp), Path(tmp))
+            message = str(caught.exception)
+            self.assertIn(self.BASE + '/health did not answer 200 within 20 seconds', message)
+            self.assertIn(str(Path(tmp) / 'server.log'), message)
+            # An app that exits at once points at the same log.
+            Process.returncode = 3
+            with self.assertRaises(ValueError) as caught:
+                quick.start_app(self.config(), Path(tmp), Path(tmp))
+            self.assertIn('exited with status 3', str(caught.exception))
+            self.assertIn(str(Path(tmp) / 'server.log'), str(caught.exception))
 
     def test_a_session_is_signed_in_again_on_each_fresh_app(self):
         """A fresh app has forgotten the earlier sign-in, so the saved state of another process is not reused."""

@@ -1461,6 +1461,11 @@ def sign_in(browser, expect, config, origin, out, report, axe_source, flows=None
     return states
 
 
+INSTALL_BROWSER = 'python3 -m playwright install chromium (or use --mode docker)'
+NO_PLAYWRIGHT = ('Playwright is not installed in this Python: python3 -m pip install -r '
+                 '.clickthrough/browser-requirements.txt && ' + INSTALL_BROWSER)
+NO_DOCKER = 'Docker is not installed or not on PATH: start Docker, or run with --mode local (trusted code only)'
+HEALTH_SECONDS = 20
 ISOLATION = ('run', 'per_flow')
 ISOLATION_NOTE = {'run': 'One app process and one data folder for the whole run: journeys see what earlier journeys left.',
                   'per_flow': 'A fresh app process and an empty data folder for each journey, so no journey depends on '
@@ -1482,10 +1487,11 @@ def start_app(config, root, out, log_name='server.log', data_dir=None):
         env = {k: os.environ[k] for k in ('PATH', 'SYSTEMROOT', 'TMPDIR') if k in os.environ}
         env.update(HOME=str(out), CT_DATA_DIR=str(data_dir or out / 'data'), PYTHONDONTWRITEBYTECODE='1')
         process = subprocess.Popen(config['start'], cwd=root, env=env, stdout=log, stderr=log, start_new_session=True)
-        deadline = time.monotonic() + 20
+        deadline = time.monotonic() + HEALTH_SECONDS
         while True:
             if process.poll() is not None:
-                raise ValueError(f'application exited before health check; inspect {log_name}')
+                raise ValueError(f'the application exited with status {process.returncode} before its health check '
+                                 f'answered; its output is in {out / log_name}')
             try:
                 with urllib.request.urlopen(config['base_url'] + '/health', timeout=1) as response:
                     if response.status == 200:
@@ -1493,7 +1499,9 @@ def start_app(config, root, out, log_name='server.log', data_dir=None):
             except OSError:
                 pass
             if time.monotonic() >= deadline:
-                raise ValueError('application health check timed out')
+                raise ValueError(f'application health check timed out: {config["base_url"]}/health did not answer 200 '
+                                 f'within {HEALTH_SECONDS} seconds. The start command must serve that route with status '
+                                 f'200 on the configured port; its output is in {out / log_name}')
             time.sleep(.1)
     except BaseException:
         stop(process)
@@ -1502,8 +1510,20 @@ def start_app(config, root, out, log_name='server.log', data_dir=None):
     return process, log
 
 
+def launch(pw):
+    try:
+        return pw.chromium.launch()
+    except Exception as exc:
+        if "Executable doesn't exist" in str(exc):
+            raise ValueError('Chromium for this Playwright is not installed: ' + INSTALL_BROWSER)
+        raise
+
+
 def run_browser(config, root, out, report):
-    from playwright.sync_api import sync_playwright, expect
+    try:
+        from playwright.sync_api import sync_playwright, expect
+    except ImportError:
+        raise ValueError(NO_PLAYWRIGHT)
     axe_source = load_axe() if any(s['action'] == 'accessibility' for f in config['flows'] for s in f['steps']) else None
     origin = config['base_url']
     isolation = report['isolation'] = config.get('isolation', 'run')
@@ -1512,7 +1532,7 @@ def run_browser(config, root, out, report):
         if isolation == 'run':
             process, log = start_app(config, root, out)
         with sync_playwright() as pw:
-            browser = pw.chromium.launch()
+            browser = launch(pw)
             if isolation == 'run':
                 states = sign_in(browser, expect, config, origin, out, report, axe_source, root=root)
                 for flow in config['flows']:
@@ -1563,6 +1583,8 @@ def image_id(image):
     try:
         result = subprocess.run(['docker', 'image', 'inspect', '--format', '{{.Id}}', image],
                                 capture_output=True, text=True, timeout=30)
+    except FileNotFoundError:
+        raise ValueError(NO_DOCKER)
     except subprocess.TimeoutExpired:
         raise ValueError('Docker did not answer within 30 seconds: start Docker, or run with --mode local (trusted code only)')
     if result.returncode or not result.stdout.strip():
@@ -1758,6 +1780,9 @@ def run(argv=None):
             raise Finding(str(exc))
         print('Recorded artifacts match their hashes. This does not certify assertion truth.')
         return 0
+    if not path.is_file():
+        raise ValueError(f'no {path.name} here: run python3 .clickthrough/bin/ct.py init, then edit it'
+                         + ('' if args.config == 'clickthrough.json' else f' (looked for {path})'))
     try:
         config = read_config(path)
     except (TypeError, AttributeError):
