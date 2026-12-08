@@ -42,6 +42,11 @@ run by default). Quick checks gain offline, failed, dropped and slow request
 steps and an accessibility step using a vendored axe-core 4.10.3. New skills:
 `ct-repro`, `ct-env`, `ct-review`.
 
+`ct-mutate.py` does not link `node_modules` or `.venv` into its copies unless
+`--link-deps` is given. `ct-env.py` runs `run.stop` only when it is an argument
+array; a string is treated as a description and skipped. A capture for an
+agent-reported receipt must be an image or video inside the run folder.
+
 Development: `scripts/verify` runs lint and tests; CI calls it and reports changes
 to protected paths.
 

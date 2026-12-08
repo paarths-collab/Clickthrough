@@ -16,7 +16,7 @@ run:
   boot: ""               # one command that starts the whole stack
   seed: ""
   reset: ""              # puts data back to a known state between flows
-  stop: ""               # a command, or in words: "stop the process started by boot"
+  stop: ""               # an argument array such as [docker, compose, down], or a description in words (never run)
   base_url: ""
   test_command: ""       # runs every file in clickthrough-tests/
   services: []           # - {name: api, check: "GET /health", logs: "path or command"}
