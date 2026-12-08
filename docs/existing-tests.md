@@ -135,7 +135,7 @@ start, run, convert with `from-junit --since`, keep the test's exit code).
 |---|---|---|
 | Mocha | `mocha-junit-reporter` (`--reporter mocha-junit-reporter --reporter-options mochaFile=...`) | Pending tests are left out unless `includePending=true`. A spec file that cannot load writes no report, so the converter fails with "report not found". mocha-junit-reporter 2.2.1 crashes under Mocha 12; Mocha 11 works. |
 | Node's built-in runner | `node --test --test-reporter=junit --test-reporter-destination=...` | Names show `&quot;` where the test has `"` (the reporter escapes twice). A file that cannot load is recorded as a failed test named after the file. |
-| unittest | `unittest-xml-reporting` (`python -m xmlrunner`) | It writes **one XML file per test class** and `from-junit` reads one file: convert one class per flow, or run the same tests with `pytest --junitxml` (pytest runs `unittest.TestCase` classes and writes one file). |
+| unittest | `unittest-xml-reporting` (`python3 -m xmlrunner`) | It writes **one XML file per test class** and `from-junit` reads one file: convert one class per flow, or run the same tests with `pytest --junitxml` (pytest runs `unittest.TestCase` classes and writes one file). |
 
 `ct-adopt.py` does not run any of these tools itself. The converters were checked
 against reports written by real installs: pytest 9.2 (`--junitxml`), Jest 30.5

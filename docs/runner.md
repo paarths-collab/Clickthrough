@@ -159,9 +159,9 @@ bound.
 | Runner | Shape | Accepted options |
 | --- | --- | --- |
 | The test file itself | `FILE [args]` | anything after the file goes to the test |
-| Python | `python FILE [args]` | `-B -u -E -I -q -b -bb` before the file (not `-O` or `-OO`, which strip `assert` statements) |
-| pytest | `pytest FILE`, `python -m pytest FILE` | `-q -v -x -l` (also clustered, `-qx`), `--quiet --verbose --exitfirst --showlocals --no-header --strict-markers`, `--tb STYLE`, `--color yes/no/auto`, `--durations N`, `--timeout N`, `-n N`, `--numprocesses N`, `--maxfail N`, `--junitxml PATH`, and exactly `-p no:cacheprovider` |
-| unittest | `python -m unittest FILE` or its dotted module name (not when a package folder of that name exists) | `-v -q -f -b --locals` and their long forms |
+| Python | `python3 FILE [args]` (any `python`/`pypy` name) | `-B -u -E -I -q -b -bb` before the file (not `-O` or `-OO`, which strip `assert` statements) |
+| pytest | `pytest FILE`, `python3 -m pytest FILE` | `-q -v -x -l` (also clustered, `-qx`), `--quiet --verbose --exitfirst --showlocals --no-header --strict-markers`, `--tb STYLE`, `--color yes/no/auto`, `--durations N`, `--timeout N`, `-n N`, `--numprocesses N`, `--maxfail N`, `--junitxml PATH`, and exactly `-p no:cacheprovider` |
+| unittest | `python3 -m unittest FILE` or its dotted module name (not when a package folder of that name exists) | `-v -q -f -b --locals` and their long forms |
 | node | `node FILE [args]`, `node --test FILE` | `--no-warnings --enable-source-maps --trace-uncaught --trace-warnings`; with `--test`: `--test-reporter` (built-in), `--test-reporter-destination PATH`, `--test-timeout N`, `--test-concurrency N` |
 | Playwright | `playwright test FILE` | `--headed --quiet -x`, `--browser NAME`, `--project NAME`, `--workers N`/`-j N`, `--reporter` (built-in), `--timeout N`, `--max-failures N`, `--trace MODE`, `--output DIR`, `--config PATH` |
 | Jest | `jest FILE` | `--ci --verbose --silent --colors --runInBand -i --detectOpenHandles --forceExit --no-cache --json`, `--maxWorkers N`/`-w N`, `--testTimeout N`, `--reporters` (built-in), `--outputFile PATH`, `--config PATH` |
@@ -179,7 +179,7 @@ Programs are named without a path (`python3`, `pytest`, `npx`, `env`): a
 program given with a path (`./python3`, `bin/pytest`, `/usr/bin/env`, any word
 with a `/`) is whatever that file does, so it does not bind. The one exception
 is the interpreter running `ct.py` itself, which the receipt names as
-`ct_interpreter`. `python -m pytest` and `python -m unittest` do not bind when
+`ct_interpreter`. `python3 -m pytest` and `python3 -m unittest` do not bind when
 the project root holds a `pytest.py`, `unittest.py` or a folder of that name:
 Python puts the working folder first on its path, so that file would run
 instead of the runner. Run `pytest FILE` then, or rename the file.
