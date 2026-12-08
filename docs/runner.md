@@ -170,14 +170,18 @@ One policy applies to reports and CI:
   (agent-reported pass after an executed failure on the same product: ...)`.
   The match is on flow id and product only, not the flow definition, so
   editing a flow's preconditions or steps after the failure does not free it.
-  Live receipts and the `ct-history.py` ledger are both read, so pruning the
-  failed run does not hide it. A failing receipt that no longer validates (a
+  Live receipts and the `ct-history.py` ledger are both read. A pruned
+  failure counts only if the ledger has it: `ct-prune.py` refuses to delete
+  a run whose receipts are not in the ledger, but `ct-prune.py --no-history`
+  (or deleting the folder or editing the ledger by hand) removes it from what
+  the gate can see. A failing receipt that no longer validates (a
   changed artifact, a deleted `run.json`) still counts, as does a ledger record
   whatever the receipt on disk now says; the gate warns that it was changed.
   An executed pass after such a failure is a warning: rerun with ct-repeat.
 - Fresh-session review records (`ct-review.py`, see `docs/fresh-review.md`)
   are read from every run folder, not only the current run. An edited or
-  malformed record is invalid data. An open critical/high review finding
+  malformed record, an unreadable `reviews` folder, and a `reviews` folder
+  inside a folder whose name is not a run id are invalid data. An open critical/high review finding
   blocks READY until it is resolved or a person accepts it, whichever run it
   is stored in (pruning that run deletes it); accepted findings
   are reported with who accepted them and why. Without an evidence review of

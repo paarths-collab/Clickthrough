@@ -84,6 +84,12 @@ RFC 6901 (`~1` for `/`, `~0` for `~`); an array index is ASCII digits with no
 leading zero. A pointer that breaks these rules (such as `/items/01`) is refused
 when the probes are validated.
 
+A `file` probe on a path the test itself can write proves only that the file
+exists, not that the product made it: the test can create the file and the probe
+passes. Point a `file` probe at output only the product writes (an export, an
+upload store, a log the app owns), and prefer an `http` or `command` probe that
+asks the product itself.
+
 `before: false` turns the before-check off for a probe whose state cannot be made
 absent first. Its pass is recorded with "before-check turned off: stale data not
 ruled out". Prefer fresh data.

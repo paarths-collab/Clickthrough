@@ -310,6 +310,26 @@ class CheckTest(unittest.TestCase):
         self.assertEqual(code, 1, out)
         self.assertIn("fixed_in.run 'r2' does not prove the fix (F1: the run holds no valid executed pass", out)
 
+    @unittest.skipIf(hasattr(os, "geteuid") and os.geteuid() == 0, "root reads any folder")
+    def test_an_unreadable_reviews_folder_is_an_error_not_a_traceback(self):
+        def lock(root):
+            reviews = root / ".clickthrough/runs/r1/reviews"
+            reviews.mkdir()
+            reviews.chmod(0)
+        code, out = self.run_check(BASE, mutate=lock, extra_args=["--require-ready"])
+        self.assertEqual(code, 1, out)
+        self.assertNotIn("Traceback", out)
+        self.assertIn("review records of run r1 cannot be read", out)
+        self.assertEqual(self.verdict(out), "CANNOT TELL (fix the errors above first)")
+
+    def test_reviews_in_a_folder_that_is_not_a_run_id_are_an_error(self):
+        def misplaced(root):
+            (root / ".clickthrough/runs/not a run/reviews").mkdir(parents=True)
+            (root / ".clickthrough/runs/not a run/reviews/rev-1.json").write_text("{}")
+        code, out = self.run_check(BASE, mutate=misplaced, extra_args=["--require-ready"])
+        self.assertEqual(code, 1, out)
+        self.assertIn("run folder 'not a run' holds a reviews folder but its name is not a run id", out)
+
     def test_medium_fixed_bug_keeps_its_old_rule(self):
         bug = {"id": "B9", "title": "Typo on the home page", "severity": "medium", "status": "fixed",
                "how_known": "read", "fixed_in": {"commit": "x", "run": "nope"}}

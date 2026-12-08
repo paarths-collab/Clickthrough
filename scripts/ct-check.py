@@ -152,14 +152,27 @@ def review_runs(root, flows=None):
 
     A finding is closed only by `ct-review.py resolve` or `accept`, so an open one in
     an older run still blocks after a new run starts and every flow is rerun. Only
-    deleting the run folder (ct-prune.py) removes it, and the gate cannot see that."""
+    deleting the run folder (ct-prune.py) removes it, and the gate cannot see that.
+
+    Returns (run ids, problems). A folder whose name is not a run id but that holds a reviews
+    folder is a problem, not skipped: its records would otherwise never be read."""
     folder = os.path.join(root, ".clickthrough", "runs")
+    if not os.path.lexists(folder):
+        return [], []
     try:
         names = os.listdir(folder)
-    except OSError:
-        return []
-    return sorted(r for r in names if re.fullmatch(r"[\w.\-]+", r) and not r.startswith(".")
-                  and os.path.isdir(os.path.join(folder, r)))
+    except OSError as exc:
+        return [], [f"cannot read .clickthrough/runs to find review records: {exc}"]
+    runs, problems = [], []
+    for name in sorted(names):
+        if not os.path.isdir(os.path.join(folder, name)):
+            continue
+        if re.fullmatch(r"[\w.\-]+", name) and not name.startswith("."):
+            runs.append(name)
+        elif os.path.lexists(os.path.join(folder, name, "reviews")):
+            problems.append(f"run folder {name!r} holds a reviews folder but its name is not a run id, so its "
+                            "review records cannot be read; move them into the run they belong to")
+    return runs, problems
 
 
 def read_reviews(root, run_ids, product_sha256, registry_sha256):
@@ -173,7 +186,14 @@ def read_reviews(root, run_ids, product_sha256, registry_sha256):
     problems = []
     for run_id in run_ids:
         folder = os.path.join(root, ".clickthrough", "runs", run_id, "reviews")
-        names = sorted(n for n in os.listdir(folder) if n.endswith(".json")) if os.path.isdir(folder) else []
+        try:
+            names = sorted(n for n in os.listdir(folder) if n.endswith(".json")) if os.path.lexists(folder) else []
+        except OSError as exc:
+            # Unreadable is not "no reviews": an open blocking finding may be in there.
+            block["invalid"].append({"run_id": run_id, "file": None, "problem": str(exc)})
+            problems.append(f"review records of run {run_id} cannot be read ({exc}); an open finding there "
+                            "would block READY. Fix the folder's permissions")
+            continue
         for name in names:
             record, problem = load_review(os.path.join(folder, name))
             if problem:
@@ -917,9 +937,10 @@ def main():
     # blocks only with --require-review; otherwise the output says it is missing.
     reviews = None
     if stage >= 3:
-        reviews, problems = read_reviews(root, review_runs(root, flows), current["product_sha256"], digest(args.file))
+        run_ids, run_problems = review_runs(root, flows)
+        reviews, problems = read_reviews(root, run_ids, current["product_sha256"], digest(args.file))
         reviews["required"] = args.require_review
-        errors.extend(problems)
+        errors.extend(run_problems + problems)
         if reviews["status"] != "current":
             reviews["notice"] = (NO_CURRENT_REVIEW + ": " + (
                 "the evidence reviews on record were made for an older product or flows.yaml" if reviews["status"] == "stale"
