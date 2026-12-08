@@ -16,7 +16,14 @@ changed file is matched to surfaces in `.clickthrough/flows.yaml` through their
 coverage), and to flows through each flow's `surfaces`. Route patterns such as
 `GET /api/billing*` are matched through the code map: the tool scans the working
 tree with `ct-inventory.py` and also reads `.clickthrough/inventory.json`, so a
-changed file counts for every route or page found in it.
+changed file counts for every route or page found in it. The saved map is what
+lets a deleted file that only routes point to still be attributed.
+
+A renamed file counts under both its old and its new path.
+
+A flow whose `surfaces` is empty or names no known surface cannot be mapped to
+code. Every product change selects it (it is listed under "Flows with no
+surfaces" and in `unmapped_flows` in JSON). Add `surfaces` to narrow it.
 
 ## What it prints
 
@@ -24,8 +31,9 @@ changed file counts for every route or page found in it.
   that matched.
 - **Flows not affected.** These were NOT re-verified.
 - **Changed files that match no surface.**
-- Files that can affect every flow, files covered only by excluded surfaces, and
-  audit-only changes, when there are any.
+- Files that can affect every flow, files covered only by excluded surfaces,
+  flows with no surfaces, and test, audit and tooling changes, when there are
+  any. Every changed file appears somewhere in the report.
 
 | Exit | Verdict | Meaning |
 |---|---|---|
@@ -43,6 +51,9 @@ The verdict is `CANNOT NARROW` if any changed product file:
 
 - matches no surface's `location` or `covers`, including files outside the
   project folder in the same repository;
+- contains a page, route, command, tool, job or webhook (found by a fresh scan)
+  that no surface covers. One covered route in a file does not explain a new
+  route added next to it;
 - is a dependency manifest or lockfile (`package.json`, `pyproject.toml`,
   `go.mod`, `Cargo.lock`, `requirements*.txt` and similar);
 - is build, runtime or global configuration (`Dockerfile`, `.env*`,
@@ -54,23 +65,35 @@ The verdict is `CANNOT NARROW` if any changed product file:
   is shared code, not attribution);
 - maps to a surface that no flow uses.
 
-It also refuses when a file in `clickthrough-tests/` that no flow names as its
-`test_file` changes: it may be a helper that every test loads.
+It also refuses when:
+
+- a file in `clickthrough-tests/` (or the legacy `userflow-tests/`) that no flow
+  names as its `test_file` changes: it may be a helper that every test loads;
+- `flows.yaml` changed anywhere outside the `flows` entries: `run` (boot,
+  stubs, reset, base_url), `targets`, `surfaces`, `goals`, `product` or any
+  other key. Those change how every flow runs or how changes map to flows;
+- `flows.yaml` did not exist at the base ref, or cannot be read there.
 
 A file that only matches surfaces with `excluded:` set (for example a surface
 covering `docs/**`, excluded because users never see it) is explained and
-selects nothing. That is the reviewed way to tell the tool a file does not
-affect any flow.
+selects nothing, unless a flow lists that surface: then it selects that flow.
+Excluding a surface no flow uses is the reviewed way to tell the tool a file
+does not affect any flow.
 
-## Audit-only changes
+## Test, audit and tooling changes
 
-Files in `.clickthrough/` and `clickthrough-tests/` are reported separately:
+Files that are some flow's `test_file` (wherever they live), and files in the
+pack's own folders (`.clickthrough/`, `clickthrough-tests/`, the legacy
+`.userflow/` and `userflow-tests/`, `.claude/`, `.agents/`), are not product
+code. They are reported separately:
 
 - a changed test file selects exactly the flows whose `test_file` it is;
 - a changed case card selects the flows of the surface or goal that names it;
-- a changed `flows.yaml` selects flows that are new or whose definition changed
-  since the base;
-- other records (runs, evidence, reports, bug register) select nothing.
+- a changed `flows.yaml` whose only changes are inside flow entries selects the
+  flows that are new or changed since the base. Any field counts except the
+  result fields a run writes back (`status`, `last_run`, `finding`);
+- other records (runs, evidence, reports, bug register) and agent tooling
+  files select nothing but are still listed.
 
 ## Pre-push hook
 

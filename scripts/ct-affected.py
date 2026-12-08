@@ -31,7 +31,7 @@ import subprocess
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from ct_core import OWN, flow_digest  # noqa: E402
+from ct_core import OWN  # noqa: E402
 
 try:
     import yaml
@@ -40,6 +40,12 @@ except ImportError:
 
 EXIT_SELECTED, EXIT_ERROR, EXIT_RUN_ALL = 0, 2, 3
 AUDIT_DIRS = (".clickthrough", "clickthrough-tests")
+# Folders of test code. A file in one that no flow names as its `test_file`
+# may be a helper every test loads. `userflow-tests` is the legacy name.
+TEST_DIRS = {"clickthrough-tests", "userflow-tests"}
+# Flow fields that `ct.py run` and `ct_record.py` write back after a run. They
+# record a result; they do not change what the flow runs.
+RESULT_FIELDS = {"status", "last_run", "finding"}
 # A file attributed to more surfaces than this is treated as shared code: a
 # glob that broad is a sign the map does not know who really depends on it.
 SHARED_SURFACES = 3
@@ -162,15 +168,29 @@ def load_inventory_items(project):
     spec = importlib.util.spec_from_file_location("ct_inventory", os.path.join(here, "ct-inventory.py"))
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    items = [i for i in module.scan(str(project)) if not i.get("test")]
+    fresh = [i for i in module.scan(str(project)) if not i.get("test") and i.get("kind") in INVENTORY_KINDS]
+    saved_items = []
     saved = Path(project) / ".clickthrough" / "inventory.json"
     if saved.is_file():
         try:
             extra = json.loads(saved.read_text(encoding="utf-8")).get("items") or []
-            items.extend(i for i in extra if isinstance(i, dict) and not i.get("test"))
+            saved_items = [i for i in extra if isinstance(i, dict) and not i.get("test")
+                           and i.get("kind") in INVENTORY_KINDS]
         except (OSError, ValueError, AttributeError):
             pass  # a broken saved map only means fewer explanations, never more
-    return [i for i in items if i.get("kind") in INVENTORY_KINDS]
+    return fresh, saved_items
+
+
+def where_file(item):
+    return str(item.get("where", "")).rsplit(":", 1)[0]
+
+
+def as_list(value):
+    return value if isinstance(value, list) else []
+
+
+def norm(path):
+    return PurePosixPath(str(path)).as_posix()
 
 
 def whole_product_reason(path):
@@ -199,20 +219,36 @@ def load_registry(path):
     return data
 
 
-def base_flows(top, project, base, registry_path):
-    """Flows from the registry as it was at `base`, or None if it cannot be read."""
+def base_registry(top, base, registry_path):
+    """The registry as it was at `base`: {} if it did not exist, None if unreadable."""
     try:
         rel = PurePosixPath(Path(registry_path).resolve().relative_to(top)).as_posix()
     except ValueError:
         return None
     result = subprocess.run(["git", "-C", str(top), "show", f"{base}:{rel}"], capture_output=True)
     if result.returncode != 0:
-        return {}  # the registry did not exist at base: every flow is new
+        return {}  # the registry did not exist at base
     try:
         data = yaml.safe_load(result.stdout.decode("utf-8")) or {}
-        return {f["id"]: f for f in data.get("flows") or [] if isinstance(f, dict) and isinstance(f.get("id"), str)}
-    except (yaml.YAMLError, UnicodeDecodeError, AttributeError, TypeError):
+    except (yaml.YAMLError, UnicodeDecodeError):
         return None
+    return data if isinstance(data, dict) else None
+
+
+def registry_changes(before, after):
+    """(top-level keys changed outside flow entries, ids of flows new or changed)."""
+    keys = sorted(k for k in set(before) | set(after) if k != "flows" and before.get(k) != after.get(k))
+    if not isinstance(before.get("flows") or [], list):
+        keys.append("flows")
+    old = {f["id"]: f for f in as_list(before.get("flows"))
+           if isinstance(f, dict) and isinstance(f.get("id"), str)}
+
+    def definition(flow):
+        return {k: v for k, v in flow.items() if k not in RESULT_FIELDS}
+
+    changed = [f["id"] for f in as_list(after.get("flows"))
+               if f["id"] not in old or definition(old[f["id"]]) != definition(f)]
+    return keys, changed
 
 
 def analyse(project, base, registry_path=None):
@@ -224,7 +260,11 @@ def analyse(project, base, registry_path=None):
     flows = data.get("flows") or []
     goals = {g["id"]: g for g in data.get("goals") or []}
     patterns = {sid: surface_patterns(s) for sid, s in surfaces.items()}
-    flows_of = {sid: [f["id"] for f in flows if sid in (f.get("surfaces") or [])] for sid in surfaces}
+    flows_of = {sid: [f["id"] for f in flows if sid in as_list(f.get("surfaces"))] for sid in surfaces}
+    # A flow that names no known surface cannot be mapped to code: any product
+    # change may affect it, so every product change selects it.
+    unmapped = [f["id"] for f in flows if not any(s in surfaces for s in as_list(f.get("surfaces")))]
+    test_files = {norm(f["test_file"]) for f in flows if isinstance(f.get("test_file"), str)}
 
     affected = {}       # flow id -> list of reasons
     unmatched = []      # [{file, reason}]
@@ -240,20 +280,29 @@ def analyse(project, base, registry_path=None):
         parts = PurePosixPath(path).parts
         if path.startswith("../"):
             unmatched.append({"file": path[3:], "reason": "outside the project folder"})
-        elif parts[0] in AUDIT_DIRS:
-            audit.append(path)
-        elif set(parts) & OWN:
-            continue  # agent and tooling folders: not product, not part of the fingerprint
+        elif path in test_files or set(parts) & OWN:
+            audit.append(path)  # tests, records and tooling: reported below, never dropped
         else:
             product_files.append(path)
 
-    by_file = {}
-    for item in load_inventory_items(project) if product_files else []:
-        by_file.setdefault(str(item.get("where", "")).rsplit(":", 1)[0], []).append(item)
+    fresh, saved = load_inventory_items(project) if product_files else ([], [])
+    fresh_by_file, by_file = {}, {}
+    for item in fresh:
+        fresh_by_file.setdefault(where_file(item), []).append(item)
+    for item in fresh + saved:
+        by_file.setdefault(where_file(item), []).append(item)
     for path in product_files:
         reason = whole_product_reason(path)
         if reason:
             whole.append({"file": path, "reason": reason})
+            continue
+        # Every entry point the fresh scan finds in this file must be covered
+        # by some surface: one covered route does not explain a new one.
+        uncovered = [i for i in fresh_by_file.get(path, [])
+                     if not any(item_pattern(i, pats) for pats in patterns.values())]
+        if uncovered:
+            names = ", ".join(sorted({f"{i.get('kind')} {i.get('what')}" for i in uncovered}))
+            unmatched.append({"file": path, "reason": f"no surface covers {names}"})
             continue
         hits = {}
         for sid, pats in patterns.items():
@@ -266,7 +315,8 @@ def analyse(project, base, registry_path=None):
                 if pat:
                     hits[sid] = f"{item.get('kind')} {item.get('what')} matches {pat}"
                     break
-        live = {sid: why for sid, why in hits.items() if not surfaces[sid].get("excluded")}
+        # An excluded surface still selects the flows that list it.
+        live = {sid: why for sid, why in hits.items() if not surfaces[sid].get("excluded") or flows_of[sid]}
         if not hits:
             unmatched.append({"file": path, "reason": "matches no surface's location or covers"})
         elif len(live) > SHARED_SURFACES:
@@ -282,8 +332,13 @@ def analyse(project, base, registry_path=None):
             for sid, why in sorted(live.items()):
                 for fid in flows_of[sid]:
                     select(fid, {"file": path, "surface": sid, "via": why})
+    for path in product_files:
+        for fid in unmapped:
+            select(fid, {"file": path, "surface": None,
+                         "via": "flow lists no surfaces, so any product change may affect it"})
 
-    # Audit files: a changed test or card affects exactly the flows that use it.
+    # Test, audit and tooling files: a changed test or card affects exactly
+    # the flows that use it.
     audit_report = []
     registry_rel = None
     try:
@@ -291,26 +346,37 @@ def analyse(project, base, registry_path=None):
     except ValueError:
         pass
     for path in audit:
-        users = [f["id"] for f in flows if f.get("test_file") == path]
+        parts = PurePosixPath(path).parts
+        users = [f["id"] for f in flows if isinstance(f.get("test_file"), str) and norm(f["test_file"]) == path]
         note = "test file"
         if not users:
             owners = [sid for sid, s in surfaces.items() if s.get("cases") == path]
             owners += [gid for gid, g in goals.items() if g.get("cases") == path]
             users = sorted({f["id"] for f in flows for o in owners
-                            if o in (f.get("surfaces") or []) or o == f.get("goal")})
+                            if o in as_list(f.get("surfaces")) or o == f.get("goal")})
             note = "case card" if owners else None
         if not users and path == registry_rel:
-            before = base_flows(top, project, base, registry_path)
+            before = base_registry(top, base, registry_path)
             if before is None:
                 whole.append({"file": path, "reason": "the registry at the base ref cannot be read"})
                 continue
-            users = [f["id"] for f in flows if f["id"] not in before or flow_digest(before[f["id"]]) != flow_digest(f)]
+            if not before:
+                whole.append({"file": path, "reason": "the registry did not exist at the base ref"})
+                continue
+            keys, users = registry_changes(before, data)
+            if keys:
+                whole.append({"file": path, "reason": "registry changed outside flow entries: "
+                              + ", ".join(keys) + " (can change how every flow runs or maps to code)"})
+                continue
             note = "flow definitions changed"
         if note is None:
-            if path.startswith("clickthrough-tests/"):
+            if set(parts) & TEST_DIRS:
                 whole.append({"file": path, "reason": "test helper or test file no flow names; it may be shared by every test"})
                 continue
-            note = "audit record; does not change what a flow runs"
+            if parts[0] in AUDIT_DIRS or parts[0] == ".userflow":
+                note = "audit record; does not change what a flow runs"
+            else:
+                note = "agent or tooling file; not product code"
         for fid in users:
             select(fid, {"file": path, "surface": None, "via": note})
         audit_report.append({"file": path, "flows": users, "note": note})
@@ -339,6 +405,7 @@ def analyse(project, base, registry_path=None):
         "whole_product_files": whole,
         "explained_without_flows": explained,
         "audit_files": audit_report,
+        "unmapped_flows": unmapped,
         "notice": notice(run_all),
     }
 
@@ -379,8 +446,11 @@ def render(report):
     if report["explained_without_flows"]:
         lines += ["", "Changed files covered only by excluded surfaces (no flow to run):"]
         lines += [f"  {e['file']} -> {', '.join(e['surfaces'])}" for e in report["explained_without_flows"]]
+    if report["unmapped_flows"]:
+        lines += ["", "Flows with no surfaces (selected by every product change):",
+                  "  " + ", ".join(report["unmapped_flows"])]
     if report["audit_files"]:
-        lines += ["", "Audit-only changes (.clickthrough/, clickthrough-tests/):"]
+        lines += ["", "Test, audit and tooling changes (not product code):"]
         lines += [f"  {a['file']}: {a['note']}" + (f" -> {', '.join(a['flows'])}" if a["flows"] else "")
                   for a in report["audit_files"]]
     lines += ["", report["notice"]]

@@ -83,10 +83,163 @@ class AffectedTest(unittest.TestCase):
     def git(self, *args):
         subprocess.run(["git", "-C", self.dir, *args], check=True, capture_output=True, env=self.env)
 
-    def run_tool(self, base="base", json_out=True):
-        args = [sys.executable, SCRIPT, "--base", base, "--project", self.dir] + (["--json"] if json_out else [])
-        result = subprocess.run(args, capture_output=True, text=True)
+    def run_tool(self, base="base", json_out=True, project=None, extra=(), env=None):
+        args = [sys.executable, SCRIPT, "--base", base, "--project", project or self.dir] + list(extra)
+        args += ["--json"] if json_out else []
+        result = subprocess.run(args, capture_output=True, text=True, env=env)
         return result.returncode, (json.loads(result.stdout) if json_out and result.stdout else result)
+
+    def write_registry(self, change):
+        registry = json.loads(json.dumps(REGISTRY))
+        change(registry)
+        self.write(".clickthrough/flows.yaml", yaml.safe_dump(registry, sort_keys=False))
+
+    def commit_base(self):
+        self.git("add", "-A")
+        self.git("-c", "commit.gpgsign=false", "commit", "-q", "-m", "new base")
+        self.git("tag", "-f", "base")
+
+    # Findings from review: each of these selected too little before the fix.
+
+    def test_flow_without_surfaces_is_selected_by_any_product_change(self):
+        self.write_registry(lambda r: r["flows"].append(
+            {"id": "F005", "goal": "G01", "title": "Whole journey", "priority": "P1",
+             "steps": [{"do": "go", "see": "done"}]}))
+        self.commit_base()
+        self.write("src/projects/page.js", "// edited\n", "a")
+        code, report = self.run_tool()
+        self.assertEqual(code, 0)
+        self.assertEqual(report["flows_to_run"], ["F001", "F005"])
+        self.assertNotIn("F005", report["not_affected"])
+        self.assertEqual(report["unmapped_flows"], ["F005"])
+        self.assertIn("lists no surfaces", report["affected"][1]["because"][0]["via"])
+
+    def test_flow_without_surfaces_is_not_selected_by_audit_only_change(self):
+        self.write_registry(lambda r: r["flows"].append({"id": "F005", "goal": "G01"}))
+        self.commit_base()
+        self.write(".clickthrough/runs/r1/run.json", "{}\n")
+        code, report = self.run_tool()
+        self.assertEqual((code, report["verdict"]), (0, "NONE SELECTED"))
+
+    def test_run_block_change_in_registry_cannot_narrow(self):
+        self.write_registry(lambda r: r.update(run={"boot": "npm start", "base_url": "http://127.0.0.1:3000"}))
+        code, report = self.run_tool()
+        self.assertEqual((code, report["verdict"]), (3, "CANNOT NARROW"))
+        self.assertIn("run", report["whole_product_files"][0]["reason"])
+
+    def test_targets_change_in_registry_cannot_narrow(self):
+        self.write_registry(lambda r: r.update(targets=[{"name": "staging", "base_url": "http://staging.test"}]))
+        code, report = self.run_tool()
+        self.assertEqual(code, 3)
+        self.assertIn("targets", report["whole_product_files"][0]["reason"])
+
+    def test_surface_covers_change_in_registry_cannot_narrow(self):
+        self.write_registry(lambda r: r["surfaces"][0]["covers"].append("src/lib/*"))
+        code, report = self.run_tool()
+        self.assertEqual(code, 3)
+        self.assertIn("surfaces", report["whole_product_files"][0]["reason"])
+
+    def test_flow_field_outside_digest_selects_that_flow(self):
+        self.write_registry(lambda r: r["flows"][2].update(priority="P0"))
+        code, report = self.run_tool()
+        self.assertEqual((code, report["flows_to_run"]), (0, ["F003"]))
+
+    def test_recorded_run_result_selects_nothing(self):
+        self.write_registry(lambda r: r["flows"][0].update(
+            status="pass", last_run={"commit": "abc", "evidence": []}))
+        code, report = self.run_tool()
+        self.assertEqual((code, report["verdict"]), (0, "NONE SELECTED"))
+
+    def test_legacy_test_folder_file_selects_its_flow(self):
+        self.write("userflow-tests/F004.test.js", "// F004\n")
+        self.write_registry(lambda r: r["flows"][3].update(test_file="userflow-tests/F004.test.js"))
+        self.commit_base()
+        self.write("userflow-tests/F004.test.js", "// edited\n", "a")
+        code, report = self.run_tool()
+        self.assertEqual((code, report["flows_to_run"]), (0, ["F004"]))
+
+    def test_test_file_outside_test_folders_selects_its_flow(self):
+        self.write("e2e/F003.spec.js", "// F003\n")
+        self.write_registry(lambda r: r["flows"][2].update(test_file="e2e/F003.spec.js"))
+        self.commit_base()
+        self.write("e2e/F003.spec.js", "// edited\n", "a")
+        code, report = self.run_tool()
+        self.assertEqual((code, report["flows_to_run"]), (0, ["F003"]))
+
+    def test_legacy_test_helper_cannot_narrow(self):
+        self.write("userflow-tests/helpers.js", "// shared\n")
+        code, report = self.run_tool()
+        self.assertEqual(code, 3)
+        self.assertEqual(report["whole_product_files"][0]["file"], "userflow-tests/helpers.js")
+
+    def test_tooling_folder_change_is_reported(self):
+        self.write(".claude/settings.json", "{}\n")
+        code, report = self.run_tool()
+        self.assertEqual((code, report["verdict"]), (0, "NONE SELECTED"))
+        self.assertEqual(report["audit_files"][0]["file"], ".claude/settings.json")
+
+    def test_new_uncovered_route_in_covered_file_cannot_narrow(self):
+        self.write("src/billing/api.py", "\n@app.post('/api/admin/delete-all')\ndef wipe():\n    return 'gone'\n", "a")
+        code, report = self.run_tool()
+        self.assertEqual((code, report["verdict"]), (3, "CANNOT NARROW"))
+        self.assertEqual(report["unmatched_files"][0]["file"], "src/billing/api.py")
+        self.assertIn("/api/admin/delete-all", report["unmatched_files"][0]["reason"])
+
+    def test_excluded_surface_listed_by_a_flow_selects_it(self):
+        self.write_registry(lambda r: r["flows"][3]["surfaces"].append("S009"))
+        self.commit_base()
+        self.write("docs/guide.md", "more\n", "a")
+        code, report = self.run_tool()
+        self.assertEqual((code, report["flows_to_run"]), (0, ["F004"]))
+        self.assertEqual(report["affected"][0]["because"][0]["surface"], "S009")
+
+    # Git edge cases.
+
+    def test_renamed_file_counts_both_paths(self):
+        self.git("mv", "src/projects/page.js", "src/settings/projects.js")
+        code, report = self.run_tool()
+        self.assertEqual(code, 0)
+        self.assertEqual(report["changed_files"], ["src/projects/page.js", "src/settings/projects.js"])
+        self.assertEqual(report["flows_to_run"], ["F001", "F003"])
+
+    def test_deleted_file_matched_by_path_selects_its_flow(self):
+        os.remove(os.path.join(self.dir, "src/reports/page.js"))
+        code, report = self.run_tool()
+        self.assertEqual((code, report["flows_to_run"]), (0, ["F004"]))
+
+    def test_deleted_file_known_only_by_its_routes_needs_saved_inventory(self):
+        os.remove(os.path.join(self.dir, "src/billing/api.py"))
+        code, report = self.run_tool()
+        self.assertEqual(code, 3)
+        self.assertEqual(report["unmatched_files"][0]["file"], "src/billing/api.py")
+        # With the saved code map from before the change, the route is still known.
+        self.git("checkout", "base", "--", "src/billing/api.py")
+        self.write(".clickthrough/inventory.json", json.dumps({"items": [
+            {"kind": "route", "what": "GET /api/billing", "where": "src/billing/api.py:4", "test": False}]}))
+        self.commit_base()
+        os.remove(os.path.join(self.dir, "src/billing/api.py"))
+        code, report = self.run_tool()
+        self.assertEqual((code, report["flows_to_run"]), (0, ["F002"]))
+
+    def test_not_a_git_repository_errors(self):
+        plain = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, plain)
+        os.makedirs(os.path.join(plain, ".clickthrough"))
+        with open(os.path.join(plain, ".clickthrough", "flows.yaml"), "w", encoding="utf-8") as handle:
+            handle.write(yaml.safe_dump(REGISTRY))
+        env = dict(os.environ, GIT_CEILING_DIRECTORIES=os.path.dirname(os.path.realpath(plain)))
+        code, report = self.run_tool(project=plain, env=env)
+        self.assertEqual((code, report["verdict"], report["run_all"]), (2, "ERROR", True))
+        self.assertIn("not a Git repository", report["error"])
+
+    def test_change_outside_project_folder_cannot_narrow(self):
+        # The project is src/; the registry is passed explicitly; docs/ is outside it.
+        self.write("docs/guide.md", "more\n", "a")
+        registry = os.path.join(self.dir, ".clickthrough", "flows.yaml")
+        code, report = self.run_tool(project=os.path.join(self.dir, "src"), extra=["--file", registry])
+        self.assertEqual((code, report["verdict"]), (3, "CANNOT NARROW"))
+        self.assertEqual(report["unmatched_files"],
+                         [{"file": "docs/guide.md", "reason": "outside the project folder"}])
 
     def test_change_inside_one_surface_selects_only_its_flows(self):
         self.write("src/projects/page.js", "// edited\n", "a")
