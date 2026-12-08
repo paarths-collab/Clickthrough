@@ -8,11 +8,15 @@ fresh copy of the project; the original is never modified. Results cover only th
 listed faults; they are a report, not a test-quality score, and nothing is written
 to flows.yaml or receipts. JSON goes to stdout, a short summary to stderr.
 
-A fault counts as caught only when the test both exited non-zero and recorded a
-failed assertion in CT_ASSERTIONS_FILE (the file `ct.py run` reads), twice. A
-non-zero exit with no failed assertion (the fault stopped the code loading, the
-app did not start, the test crashed) is reported as caught_without_assertion and
-does not count as caught. `--exit-code-only` is for tests that record no
+The control run on the unmodified copy must exit 0 and record no failed
+assertion (as `ct.py run` would call it a pass). A fault counts as caught only
+when the test both exited non-zero and recorded a failed assertion in
+CT_ASSERTIONS_FILE (the file `ct.py run` reads), twice, and that assertion is
+one the control run also recorded: a placeholder such as "did not finish",
+written before the test crashed, is not a check that saw the wrong outcome. A
+non-zero exit with no such failed assertion (the fault stopped the code loading,
+the app did not start, the test crashed) is reported as caught_without_assertion
+and does not count as caught. `--exit-code-only` is for tests that record no
 assertions: any non-zero exit then counts as caught, and the report says so.
 """
 import argparse
@@ -31,8 +35,9 @@ from ct_core import digest, identity
 SCOPE = ('Results cover only the listed faults in this file. They are not a general '
          'test-quality score and do not show that other breakages would be noticed.')
 CAUGHT_MEANS = ('caught means that in two fresh runs with the fault planted the test command exited non-zero and '
-                'recorded at least one failed assertion in CT_ASSERTIONS_FILE. A non-zero exit with no failed '
-                'assertion (the fault stopped the code loading or building, the app did not start, the test crashed) '
+                'recorded at least one failed assertion in CT_ASSERTIONS_FILE that the control run (no fault, exit 0, '
+                'no failed assertion) also recorded. A non-zero exit with no such failed assertion, for example only '
+                'a "did not finish" placeholder (the fault stopped the code loading or building, the app did not start, the test crashed) '
                 'is caught_without_assertion: the test did not show that it saw the wrong outcome, so it does not '
                 'count as caught. not_checked means the test said it could not check (a quick-check run that exited '
                 '2, or only not-checked assertions); it is neither caught nor missed. A fault that failed once and '
@@ -283,17 +288,30 @@ def execute(command, cwd, env, log, timeout):
     return code, timed_out
 
 
-def failed_assertions(path):
-    """(failed assertions, how many of them say "not checked"), or None when the test left no
-    readable list of assertions. An entry counts as failed only when it says passed: false."""
+def read_assertions(path):
+    """The assertions a run left in CT_ASSERTIONS_FILE, or None when there is no readable list."""
     try:
         data = json.loads(path.read_text(encoding='utf-8'))
     except (OSError, ValueError):
         return None
-    if not isinstance(data, list):
+    return [a for a in data if isinstance(a, dict)] if isinstance(data, list) else None
+
+
+def assertion_key(entry):
+    return json.dumps(entry.get('expected'), sort_keys=True)
+
+
+def failed_assertions(path, reference):
+    """(failed assertions, how many of them say "not checked", failed ones not counted), or None when
+    the test left no readable list of assertions. An entry counts as failed only when it says
+    passed: false and the control run recorded the same `expected`: one the control never wrote
+    (a "did not finish" placeholder left by a crash) is not counted."""
+    data = read_assertions(path)
+    if data is None:
         return None
-    failed = [a for a in data if isinstance(a, dict) and a.get('passed') is False]
-    return len(failed), sum(a.get('outcome') == 'not_checked' for a in failed)
+    failed = [a for a in data if a.get('passed') is False]
+    counted = [a for a in failed if assertion_key(a) in reference]
+    return len(counted), sum(a.get('outcome') == 'not_checked' for a in counted), len(failed) - len(counted)
 
 
 def is_quick_check(argv):
@@ -313,13 +331,17 @@ def fault_result(code, argv, assertions, exit_code_only):
         return 'not_checked'
     if exit_code_only:
         return 'caught'
-    failed, unchecked = assertions or (0, 0)
+    failed, unchecked, _ = assertions or (0, 0, 0)
     if failed and failed == unchecked:
         return 'not_checked'
     return 'caught' if failed else 'caught_without_assertion'
 
 
-def run_once(root, base, label, flow, command, reset, timeout, link, fault=None, faults_dir=None, exit_code_only=False):
+def run_once(root, base, label, flow, command, reset, timeout, link, fault=None, faults_dir=None, exit_code_only=False,
+             reference=frozenset()):
+    """One run in a fresh copy. With no fault it is the control: it passes only with exit 0 and no failed
+    assertion, and its `reference` (the assertions it recorded) is what a fault run's failed assertions
+    are matched against."""
     work = base / f'{label}-{flow["id"]}'
     copy = work / 'project'
     copy.mkdir(parents=True)
@@ -343,10 +365,19 @@ def run_once(root, base, label, flow, command, reset, timeout, link, fault=None,
     if timed_out:
         return {'result': 'timed_out', 'exit_code': code}
     if fault is None:
-        return {'result': 'passed' if code == 0 else 'failed', 'exit_code': code}
-    assertions = failed_assertions(work / 'assertions.json')
-    return {'result': fault_result(code, argv, assertions, exit_code_only), 'exit_code': code,
-            'failed_assertions': assertions[0] if assertions else None}
+        recorded = read_assertions(work / 'assertions.json') or []
+        failed = sum(a.get('passed') is False for a in recorded)
+        result = {'result': 'passed' if code == 0 and not failed else 'failed', 'exit_code': code,
+                  'reference': frozenset(assertion_key(a) for a in recorded)}
+        if failed:
+            result['failed_assertions'] = failed
+        return result
+    assertions = failed_assertions(work / 'assertions.json', reference)
+    result = {'result': fault_result(code, argv, assertions, exit_code_only), 'exit_code': code,
+              'failed_assertions': assertions[0] if assertions else None}
+    if assertions and assertions[2]:
+        result['failed_assertions_not_in_control'] = assertions[2]
+    return result
 
 
 def reset_command(registry):
@@ -464,14 +495,16 @@ def main(argv=None):
               'controls': [], 'faults': []}
     if link:
         report['warnings'].append(LINK_WARNING)
+    references = {}
     try:
         for flow in flows:
             control = run_once(root, base, 'control', flow, command, reset, args.timeout, link)
+            references[flow['id']] = control.pop('reference', frozenset())
             report['controls'].append({'flow': flow['id'], **control})
         if any(c['result'] != 'passed' for c in report['controls']):
             report['status'] = 'control_failed'
-            report['error'] = ('a flow test did not pass on the unmodified copy; '
-                               'fault results would be meaningless, so no faults were run')
+            report['error'] = ('a flow test did not pass on the unmodified copy (a non-zero exit, or a failed '
+                               'assertion recorded); fault results would be meaningless, so no faults were run')
             unlinked = [name for name in LINKED if (root / name).is_dir() and name not in link]
             if unlinked:
                 report['error'] += ('. The copies do not contain ' + ', '.join(unlinked)
@@ -484,11 +517,12 @@ def main(argv=None):
                          'results': []}
                 for flow in flows:
                     outcome = run_once(root, base, fault['id'], flow, command, reset, args.timeout, link,
-                                       fault, faults_path.parent, args.exit_code_only)
+                                       fault, faults_path.parent, args.exit_code_only, references[flow['id']])
                     if outcome['result'] in FAILED_RUN:
                         # One failure can be flaky: plant the fault in a fresh copy and run again.
                         again = run_once(root, base, fault['id'] + '.repeat', flow, command, reset,
-                                         args.timeout, link, fault, faults_path.parent, args.exit_code_only)
+                                         args.timeout, link, fault, faults_path.parent, args.exit_code_only,
+                                         references[flow['id']])
                         outcome['repeat_exit_code'] = again['exit_code']
                         outcome['repeat_failed_assertions'] = again.get('failed_assertions')
                         if again['result'] not in FAILED_RUN:

@@ -61,8 +61,9 @@ The command after `--` is run as an argument vector without a shell (use
 `test_file` from `flows.yaml`, which is also available as `CT_TEST_FILE`.
 
 For each selected flow the tool first runs the test on an unmodified copy (the
-control). If any control does not pass, it stops: fault results would be
-meaningless. Then, for each fault and each selected flow, it:
+control). A control passes only when it exits 0 and records no failed
+assertion, as `ct.py run` would judge it. If any control does not pass, it
+stops: fault results would be meaningless. Then, for each fault and each selected flow, it:
 
 1. copies the project into a fresh temporary directory: in a Git repository the
    files `git ls-files --cached --others --exclude-standard` lists, otherwise all
@@ -95,8 +96,8 @@ Results per fault and flow:
 
 | result | meaning |
 | --- | --- |
-| `caught` | with the fault planted, the test command exited non-zero and recorded at least one failed assertion in `CT_ASSERTIONS_FILE`, in two fresh runs |
-| `caught_without_assertion` | it exited non-zero in both runs but recorded no failed assertion in at least one of them: the fault stopped the code loading or building, the app did not start, or the test crashed. Not counted as caught |
+| `caught` | with the fault planted, the test command exited non-zero and recorded at least one failed assertion in `CT_ASSERTIONS_FILE`, in two fresh runs. Only an assertion the control also recorded (the same `expected`) counts: a placeholder such as "did not finish", written before the test crashed, is not a check that saw the wrong outcome (`failed_assertions_not_in_control` counts those) |
+| `caught_without_assertion` | it exited non-zero in both runs but recorded no counted failed assertion in at least one of them: the fault stopped the code loading or building, the app did not start, or the test crashed. Not counted as caught |
 | `not_checked` | the test said it could not check: a quick-check run (`ct.py check`) that exited 2, or every failed assertion marked `outcome: not_checked`. Neither caught nor missed |
 | `unrepeatable` | it failed once, then passed or timed out on the repeat; neither caught nor missed |
 | `missed` | the test command exited 0 with the fault planted |

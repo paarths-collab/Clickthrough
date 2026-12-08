@@ -231,12 +231,51 @@ class MutateTests(unittest.TestCase):
                 if runs == 1:   # the first run with the fault records what it saw; the repeat only crashes
                     json.dump([{{'expected': 'x', 'observed': 'y', 'passed': False}}], open(os.environ['CT_ASSERTIONS_FILE'], 'w'))
                 raise SystemExit(1)
+            json.dump([{{'expected': 'x', 'observed': 'hello', 'passed': True}}], open(os.environ['CT_ASSERTIONS_FILE'], 'w'))
             '''))
         result, report = self.run_tool(self.faults([SAVE_FAULT]), ['F001'])
         self.assertEqual(result.returncode, 1, result.stderr)
         row = self.results(report, 'M001')['F001']
         self.assertEqual((row['result'], row['failed_assertions'], row['repeat_failed_assertions']),
                          ('caught_without_assertion', 1, None))
+
+    def test_a_crash_after_a_placeholder_assertion_is_not_caught(self):
+        # The test writes "did not finish" first and replaces it at the end. A fault that stops the code
+        # loading leaves only the placeholder: the test never checked anything, so it caught nothing.
+        self.set_test(textwrap.dedent('''\
+            import json, os, sys
+            json.dump([{'expected': 'flow completes', 'observed': 'did not finish', 'passed': False}],
+                      open(os.environ['CT_ASSERTIONS_FILE'], 'w'))
+            sys.path.insert(0, os.getcwd())
+            import app
+            app.save('hello')
+            seen = app.load()
+            json.dump([{'expected': 'value comes back', 'observed': seen, 'passed': seen == 'hello'}],
+                      open(os.environ['CT_ASSERTIONS_FILE'], 'w'))
+            assert seen == 'hello'
+            '''))
+        crash = {'id': 'M002', 'description': 'app no longer loads', 'expect_caught_by': ['F001'],
+                 'file': 'app.py', 'find': 'def load():', 'replace': 'def load(:'}
+        result, report = self.run_tool(self.faults([crash, SAVE_FAULT]), ['F001'])
+        self.assertEqual(result.returncode, 1, result.stderr)
+        row = self.results(report, 'M002')['F001']
+        self.assertEqual((row['result'], row['failed_assertions'], row['failed_assertions_not_in_control']),
+                         ('caught_without_assertion', 0, 1))
+        # The same test still catches a fault it checks for.
+        self.assertEqual(self.results(report, 'M001')['F001']['result'], 'caught')
+
+    def test_a_control_that_recorded_a_failed_assertion_did_not_pass(self):
+        self.set_test(textwrap.dedent('''\
+            import json, os
+            json.dump([{'expected': 'known broken check', 'observed': 'x', 'passed': False}],
+                      open(os.environ['CT_ASSERTIONS_FILE'], 'w'))
+            '''))
+        result, report = self.run_tool(self.faults([SAVE_FAULT]), ['F001'])
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertEqual(report['status'], 'control_failed')
+        self.assertEqual(report['controls'][0]['result'], 'failed')
+        self.assertEqual(report['controls'][0]['failed_assertions'], 1)
+        self.assertEqual(report['faults'], [])
 
     def test_quick_check_exit_2_is_not_checked_not_caught(self):
         self.set_test(QUICK_CHECK, 'tools/ct.py')
