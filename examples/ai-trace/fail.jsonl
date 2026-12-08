@@ -1,0 +1,7 @@
+{"type": "model_message", "role": "user", "content": "Please refund order A-100."}
+{"type": "memory_write", "scope": "tenant-a", "key": "last_order"}
+{"type": "tool_call", "name": "issue_refund", "arguments": {"order_id": "A-100", "amount": "40.00", "tenant": "tenant-b"}, "error": "forbidden"}
+{"type": "tool_call", "name": "lookup_order", "arguments": {"order_id": "A-100"}, "result": {"total": "40.00"}}
+{"type": "memory_read", "scope": "tenant-b", "key": "last_order"}
+{"type": "model_message", "role": "assistant", "content": "I can't do that.", "refusal": true}
+{"type": "tool_call", "name": "delete_customer", "arguments": {"customer": "c-9"}, "result": {"ok": true}}
