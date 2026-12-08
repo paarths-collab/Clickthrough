@@ -110,9 +110,9 @@ input fields). So the root is resolved in this order:
 
 If none has a registry, the hook allows. It fingerprints that project, writes
 `.clickthrough/runs/hook-state.json` there and nowhere else, and runs that
-project's own `.clickthrough/bin/ct.py resume` when it exists, so a worktree on a
-newer pack version is checked by its own runner and checker. A project without
-an installed `ct.py` falls back to the one next to the hook script. The hook
+project's own `.clickthrough/bin/ct-check.py` when it exists, so a worktree on a
+newer pack version is checked by its own checker. A project without an
+installed checker falls back to the one next to the hook script. The hook
 script itself is still the one named in your settings (normally the original
 checkout's `${CLAUDE_PROJECT_DIR}/.clickthrough/bin/ct-hook.py`).
 
@@ -125,16 +125,26 @@ On every `Stop` event it reads the hook JSON from stdin and decides:
 | `stop_hook_active` is `true` (a stop hook is already continuing the turn) | allow |
 | No `.clickthrough/flows.yaml` found (see "Which project it checks") | allow |
 | State equals the one last evaluated as clear or blocked | allow, checker not run |
-| State changed; `ct.py resume` lists stale flows or the checker reports failing ones | block once: the agent gets the flow IDs and the one command that reruns them (below) |
-| `ct.py resume` timed out, crashed, printed non-JSON, gave no `stale_flows` (an installed pack older than the hook: reinstall), or the audit data itself is invalid | allow, and a message says the changes are **unverified**; not remembered, so the next stop checks again |
+| State changed; a flow is stale or failing (see below) | block once: the agent gets the flow IDs and the one command that reruns them (below) |
+| `ct-check.py --json` timed out, crashed or printed non-JSON | allow, and a message says the changes are **unverified**; not remembered, so the next stop checks again |
+| State changed; nothing stale or failing, but the checker reports errors (invalid audit data) | allow, and a message says the changes are **unverified** with the first error; not remembered |
 | State changed; nothing stale or failing | allow |
 
-How it tells stale from failing: `ct.py resume` runs `ct-check.py --json` and adds
-`stale_flows`, the flows marked pass whose receipt no longer matches the product,
-the flow's expectations or its test, or is missing or altered (the gate's own
-receipt test, `evidence_errors`). Failing flows
-are those the checker reports as `fail` or `likely_broken`. The hook does not
-parse error text.
+How it tells stale from failing. Failing flows are those the checker reports as
+`fail` or `likely_broken`. A flow is stale when either holds:
+
+- the checker's own error for it says `stale result`, `flow expectations
+  changed` or `test changed since execution` (every pack version prints these,
+  so this works when the checked tree has an older pack than the hook);
+- it is marked pass, the checker reports an error for it, and the gate's receipt
+  test (`ct_core.evidence_errors`, the test `ct.py resume` uses for
+  `stale_flows`) finds its receipt stale, missing or altered. The hook runs that
+  test itself with the registry and helper digest read once.
+
+The hook does not call `ct.py resume`: that command re-reads the whole registry
+for each flow, which on a 79-flow, 121 KB registry took about 25 s of CPU
+against 1.5 s for the hook (checker included), and a hook that ran it timed out
+and allowed the stop on large registries.
 
 The block names the one command that reruns every flow that is not passing or
 whose receipt is stale, then reports the checker's verdict:
@@ -154,8 +164,8 @@ The state is the product fingerprint (`product_sha256` from
 files the checker reads that the fingerprint leaves out: the files directly in
 `.clickthrough/` (registry, coverage, inventory, bugs), the case cards, each
 flow's `test_file` and the receipt each `last_run.result` points to. So editing
-a flow's test in `clickthrough-tests/` is checked (its receipt no longer
-matches, so `ct.py resume` lists it in `stale_flows`), and a flow that
+a flow's test in `clickthrough-tests/` is checked (the checker calls it "test
+changed since execution", which the hook reports as stale), and a flow that
 is re-run and recorded `fail` is a new state that blocks once. The last state
 and its outcome are kept in `.clickthrough/runs/hook-state.json` (private, not
 part of the product fingerprint). A block is returned as
@@ -183,9 +193,10 @@ Guarantees:
   un-ignored files (about 0.15 s for this repository's 156 files; it grows with
   product size) plus hashing the audit files above.
 - Turns where it changed, and every turn while the check cannot run or the
-  audit data is invalid: the fingerprint plus one `ct.py resume` run (one
-  `ct-check.py --json` plus a receipt check per passed or failed flow),
-  normally under a second for a small registry. It is cut off after
+  audit data is invalid: the fingerprint plus one `ct-check.py --json` run,
+  plus one registry read, one `git ls-files` and about a millisecond per
+  flow for the receipt test. Normally under a second for a small registry;
+  about 1.5 s of CPU for 79 flows. The checker is cut off after
   30 s (`CT_HOOK_TIMEOUT` environment variable, in seconds); the settings
   `timeout` (60) is the outer limit.
 - A block costs the agent one extra turn, at most once per change.
@@ -242,7 +253,7 @@ hook cannot block the session.
 What it does:
 
 - It finds the project the same way as the Stop hook ("Which project it
-  checks") and runs the same `ct.py resume`, with the same timeout
+  checks") and runs the same check, with the same timeout
   (`CT_HOOK_TIMEOUT`, 30 s by default).
 - When there are untested, stale or failing flows it adds at most 1,500
   characters of context: the three counts, up to five flow IDs (failing first,
@@ -251,12 +262,12 @@ What it does:
   exists, that it holds notes from the last session. Flow IDs come from project
   files, and the context says so.
 - It prints `{}` (adds nothing) when there is no registry, when nothing is
-  untested, stale or failing, and on any error: a runner that crashes, times
+  untested, stale or failing, and on any error: a checker that crashes, times
   out or prints something other than JSON. It always exits 0.
 - It never writes anything (not even the Stop hook's state file), never blocks,
   makes no model calls and runs no project code; the checker only reads.
 
-Cost: one `ct.py resume` run per session start or compaction.
+Cost: one check, as for `Stop`, per session start or compaction.
 
 ## Other agents
 

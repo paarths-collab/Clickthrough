@@ -5,9 +5,9 @@ Reads the hook JSON on stdin. Allows silently when the project has no registry,
 when a stop hook is already continuing the turn, or when nothing the checker
 reads has changed since a clear or blocking evaluation (the state is the product
 fingerprint plus the registry, case cards, coverage, flow test files and the
-receipts they point to). Otherwise runs `ct.py resume` (the checker's report plus
-`stale_flows`; no model calls, bounded by a timeout) and blocks at most once per
-state, naming the one command that reruns those flows
+receipts they point to). Otherwise runs `ct-check.py --json` (no model calls,
+bounded by a timeout), finds stale flows from its errors and the gate's receipt
+test, and blocks at most once per state, naming the one command that reruns them
 (`ct-parallel.py --needs-run --new-run --gate`). When the check cannot
 run it allows, says the result is unverified, and does not remember that
 outcome, so the next stop checks again. It only reads and reports: it never
@@ -22,6 +22,7 @@ and writes nothing.
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -29,6 +30,7 @@ import sys
 STATE = '.clickthrough/runs/hook-state.json'
 TIMEOUT = 30  # seconds for the checker; override with CT_HOOK_TIMEOUT
 FAILING = ('fail', 'likely_broken')
+STALE = re.compile(r'^(\S+): (?:stale result|flow expectations changed|test changed since execution)')
 MAX_CONTEXT = 1500  # characters of SessionStart context (Claude Code's own cap is 10,000)
 
 
@@ -127,22 +129,17 @@ def audit_inputs(root):
 
 
 def run_checker(root, here):
-    """Run `ct.py resume`: (report, None), or (None, why it could not run).
-
-    The report is the checker's (`errors`, per-flow `status`) plus `stale_flows`: the flows marked
-    pass whose receipt no longer matches the product, from the gate's own receipt test."""
+    """Run `ct-check.py --json`: (report, None), or (None, why it could not run)."""
     timeout = TIMEOUT
-    installed = root / '.clickthrough/bin/ct.py'  # the checked tree's own pack version
-    runner = installed if installed.is_file() else here / 'ct.py'
+    installed = root / '.clickthrough/bin/ct-check.py'  # the checked tree's own pack version
+    checker = installed if installed.is_file() else here / 'ct-check.py'
     try:
         timeout = float(os.environ.get('CT_HOOK_TIMEOUT', TIMEOUT))
-        run = subprocess.run([sys.executable, str(runner), '--project', str(root), 'resume'], cwd=root,
+        run = subprocess.run([sys.executable, str(checker), '--json'], cwd=root,
                              capture_output=True, text=True, timeout=timeout)
         report = json.loads(run.stdout)
-        if run.returncode != 0 or not isinstance(report, dict):
-            raise ValueError(f'ct.py resume exited {run.returncode}')
-        if not isinstance(report.get('stale_flows'), list):
-            raise ValueError('ct.py resume did not list stale_flows; reinstall Clickthrough to update .clickthrough/bin')
+        if run.returncode not in (0, 1, 2) or not isinstance(report, dict):
+            raise ValueError(f'checker exited {run.returncode}')
     except subprocess.TimeoutExpired:
         return None, f'Clickthrough check timed out after {timeout:g}s: product changes are unverified.'
     except (OSError, ValueError) as exc:
@@ -150,8 +147,34 @@ def run_checker(root, here):
     return report, None
 
 
-def stale_ids(report):
-    return sorted({i for i in report['stale_flows'] if isinstance(i, str)})
+def stale_ids(root, here, report):
+    """Flows whose evidence no longer holds, from the checker's report and the gate's receipt test.
+
+    Two sources, and a flow named by either is stale:
+    - the checker's own error text (stale result, changed expectations, changed test), which
+      every pack version prints;
+    - `ct_core.evidence_errors`, the test `ct.py resume` uses for `stale_flows`, run here for
+      flows marked pass that the checker also reports an error for (so a hook newer than the
+      checked tree does not invent problems that tree's checker does not see). The registry and
+      helper digest are read once, so this costs about a millisecond per flow; `ct.py resume`
+      itself re-reads them for every flow. If it cannot run, the error text still counts.
+    """
+    errors = [e for e in report.get('errors') or [] if isinstance(e, str)]
+    found = {m.group(1) for m in map(STALE.match, errors) if m}
+    reported = {e.split(': ', 1)[0] for e in errors if ': ' in e}
+    try:
+        if str(here) not in sys.path:
+            sys.path.insert(0, str(here))
+        from ct_core import evidence_errors, identity, read_registry, support_digest
+        registry = read_registry(root)
+        support, current = support_digest(root, registry), identity(root)
+        for f in registry.get('flows') or []:
+            if isinstance(f, dict) and f.get('status') == 'pass' and f.get('id') in reported \
+                    and evidence_errors(root, f, current, registry, support):
+                found.add(f['id'])
+    except Exception:
+        pass  # the checker's error text above still counts
+    return sorted(i for i in found if isinstance(i, str))
 
 
 def tool(root, here, name):
@@ -176,7 +199,7 @@ def session_start(event):
         report, problem = run_checker(root, here)
         if problem:
             return allow()
-        stale = stale_ids(report)
+        stale = stale_ids(root, here, report)
         failing, untested = flow_ids(report, FAILING), flow_ids(report, ('untested',))
         if not (stale or failing or untested):
             return allow()
@@ -200,7 +223,7 @@ def evaluate(root, here):
     if problem:
         return 'unverified', problem
     errors = [e for e in report.get('errors') or [] if isinstance(e, str)]
-    stale = stale_ids(report)
+    stale = stale_ids(root, here, report)
     failing = flow_ids(report, FAILING)
     if not stale and not failing:
         if errors:
@@ -211,7 +234,8 @@ def evaluate(root, here):
                '--environment "<where it runs>" -- <the flows\' test command, such as python3 {test_file}>')
     parts = []
     if stale:
-        parts.append('stale evidence (product changed since they last ran): ' + short(stale))
+        parts.append('stale evidence (the product, the flow or its test changed since they last ran, or the '
+                     'receipt is missing or altered): ' + short(stale))
     if failing:
         parts.append('failing: ' + short(failing))
     return 'blocked', ('Clickthrough: do not report this as verified yet. Flows with ' + '; '.join(parts) + '. '
