@@ -311,6 +311,30 @@ class CompareTests(Project):
         self.assertIn("64x48", step["reason"])
         self.assertIn("64x60", step["reason"])
 
+    def test_a_height_change_still_says_where_the_pages_first_differ(self):
+        # Something above the block grew by 12 rows: the page is taller and everything below moved down.
+        self.approve(1, self.write("shots/base.png", encode(64, 48, page(64, 48, block=(4, 30, 10, 6)))))
+        self.shot(1, page(64, 60, block=(4, 42, 10, 6)), height=60)
+        code, report, _ = self.compare()
+        step = report["steps"][0]
+        self.assertEqual((code, step["verdict"]), (4, "changed"))
+        self.assertIn("64x48", step["reason"])
+        self.assertIn("first differ at row 30", step["reason"])
+        overlap = step["overlap"]
+        self.assertEqual((overlap["width"], overlap["height"], overlap["first_changed_row"]), (64, 48, 30))
+        self.assertEqual(sorted((r["x"], r["y"], r["width"], r["height"]) for r in overlap["regions"]),
+                         [(4, 30, 10, 18)])
+        diff = visual.read_png(Path(self.root, step["diff"]).read_bytes())
+        self.assertEqual((diff.width, diff.height), (64, 48))
+        self.assertEqual(diff.rows[31][5 * 4:5 * 4 + 4], b"\xff\x00\x00\xff")
+        self.assertIn(step["diff"], report["assertions"][0]["observed"])
+        # Only added rows at the bottom: the shared area is the same, and the reason says so.
+        self.shot(1, page(64, 60, block=(4, 30, 10, 6)), height=60)
+        code, report, _ = self.compare()
+        step = report["steps"][0]
+        self.assertEqual((code, step["verdict"], step["overlap"]["changed_pixels"]), (4, "changed", 0))
+        self.assertIn("area both cover is the same", step["reason"])
+
     def test_no_baseline_is_never_a_pass(self):
         self.shot(1, page(64, 48))
         code, report, _ = self.compare()

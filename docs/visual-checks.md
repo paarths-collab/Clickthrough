@@ -21,9 +21,13 @@ It uses only the Python standard library and PyYAML. It decodes PNG itself.
   baselines and comparison runs in the same environment. The Docker sandbox
   mode (the default for `ct.py check`) helps here: the browser build and the
   fonts installed in the image are the same on every run.
-- Screenshots are full-page, so a page that grows by one line has a different
-  height. That is reported as "changed" with both sizes; it is not compared
-  further.
+- Screenshots are full-page, so a page that grows or shrinks by one line has a
+  different height. That is reported as "changed" with both sizes. The area
+  both images cover is still compared: the reason names the first row where
+  they differ, `overlap` gives the changed pixels and regions there, and a
+  diff of that area is written. Everything below the first difference has
+  usually just moved, so look at that row first. If the shared area is the
+  same, the reason says the difference is only in the extra rows or columns.
 - Colour profiles and gamma chunks in the PNG are ignored: raw pixel values are
   compared.
 
@@ -122,7 +126,7 @@ at the viewport, one verdict:
 | Verdict | Meaning | Passes |
 |---|---|---|
 | `same` | No more than `--max-changed` of the compared pixels differ by more than `--tolerance` in any channel. When the step is `same` only because `--tolerance` or `--max-changed` was set looser than the defaults, it is labelled: `"loosened": true`, outcome `same_loosened`, and the assertion reads `SAME ONLY WITH LOOSENED SETTINGS` (see below). | yes |
-| `changed` | More pixels changed, or the image size differs (both sizes reported). | no |
+| `changed` | More pixels changed, or the image size differs (both sizes reported, and where the area both cover first differs). | no |
 | `cannot compare` | The screenshot or baseline cannot be decoded, is too large, was altered, is missing from the run, or ignore regions exceed `--max-ignored`. | no |
 | `no baseline` | Nobody has approved what this step should look like. | no |
 

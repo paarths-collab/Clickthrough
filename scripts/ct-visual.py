@@ -345,6 +345,10 @@ def regions(cells, limit):
     return boxes[:limit], len(boxes)
 
 
+def crop(image, width, height):
+    return Image(width, height, [row[:width * 4] for row in image.rows[:height]])
+
+
 def compare_images(base, cur, tolerance, rects, max_regions):
     """Count changed pixels outside ignore regions; returns (result, diff rows)."""
     spans, ignored = ignore_spans(rects, base.width, base.height)
@@ -380,7 +384,7 @@ def compare_images(base, cur, tolerance, rects, max_regions):
     result = {'changed_pixels': changed, 'compared_pixels': compared,
               'changed_fraction': round(changed / compared, 6) if compared else 0.0,
               'ignored_pixels': ignored, 'ignored_fraction': round(ignored / total, 6),
-              'regions': boxes, 'regions_total': count}
+              'regions': boxes, 'regions_total': count, 'first_changed_row': min(marks) if marks else None}
     diff = []
     for y in range(base.height):
         row = bytearray(base.rows[y].translate(DIM))
@@ -648,8 +652,24 @@ def compare(root, args):
         item['baseline_size'] = [base.width, base.height]
         item['image_size'] = [cur.width, cur.height]
         if (base.width, base.height) != (cur.width, cur.height):
-            item.update(verdict='changed', reason=f'size changed: baseline {base.width}x{base.height}, '
-                                                  f'screenshot {cur.width}x{cur.height}')
+            # Still say where: compare the area both images cover, so a defect that changes the page
+            # height (a hidden paragraph, a larger font) is located, not only reported as two sizes.
+            width, height = min(base.width, cur.width), min(base.height, cur.height)
+            found, diff = compare_images(crop(base, width, height), crop(cur, width, height), args.tolerance,
+                                         entry['ignore'], args.max_regions)
+            overlap = {'width': width, 'height': height, **found}
+            reason = f'size changed: baseline {base.width}x{base.height}, screenshot {cur.width}x{cur.height}'
+            if found['changed_pixels']:
+                out_dir.mkdir(parents=True, exist_ok=True)
+                target = out_dir / f'step-{step}-diff.png'
+                target.write_bytes(png_bytes(width, height, diff))
+                overlap['diff'] = item['diff'] = str(target.relative_to(root))
+                reason += (f'; in the {width}x{height} area both cover, the pages first differ at row '
+                           f'{found["first_changed_row"]} ({found["changed_pixels"]} changed pixels, diff {item["diff"]})')
+            else:
+                reason += (f'; the {width}x{height} area both cover is the same, so the difference is in the '
+                           'rows or columns only one of them has')
+            item.update(verdict='changed', reason=reason, overlap=overlap)
             results.append(item)
             continue
         found, diff = compare_images(base, cur, args.tolerance, entry['ignore'], args.max_regions)
