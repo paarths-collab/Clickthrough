@@ -1,0 +1,161 @@
+"""ct-repeat.py: repeat a flow, keep every receipt, never let a flaky flow read as a pass."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+import yaml
+
+ROOT = Path(__file__).resolve().parent.parent
+REPEAT = str(ROOT / 'scripts/ct-repeat.py')
+
+# Test command kept OUTSIDE the product tree. Attempt k (0-based, counted in a file
+# outside the tree) passes when SEQUENCE[k % len] is 'P'; so the product fingerprint
+# never changes between attempts.
+SEQUENCE_TEST = """import json, os, sys
+from pathlib import Path
+counter, sequence = Path(sys.argv[1]), sys.argv[2]
+k = int(counter.read_text()) if counter.exists() else 0
+counter.write_text(str(k + 1))
+ok = sequence[k % len(sequence)] == 'P'
+Path(os.environ['CT_ASSERTIONS_FILE']).write_text(json.dumps(
+    [{'expected': 'value is correct', 'observed': 'attempt %d' % k, 'passed': ok}]))
+sys.exit(0 if ok else 1)
+"""
+
+
+class RepeatTest(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        base = Path(self._tmp.name)
+        self.root, self.outside = base / 'product', base / 'outside'
+        self.root.mkdir()
+        self.outside.mkdir()
+        self.addCleanup(self._tmp.cleanup)
+        (self.root / 'value.txt').write_text('correct')
+        (self.root / 'clickthrough-tests').mkdir()
+        (self.root / 'clickthrough-tests/F1.py').write_text('# registered test file\n')
+        (self.root / '.clickthrough').mkdir()
+        self.write_registry()
+        (self.outside / 'seq_test.py').write_text(SEQUENCE_TEST)
+        out = subprocess.run(['bash', str(ROOT / 'scripts/new-run.sh'), '--project', str(self.root), '--mode', 'continue'],
+                             text=True, capture_output=True)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.run_id = Path(out.stdout.strip()).name
+
+    def write_registry(self, reset=None):
+        run = {'boot': 'none', 'base_url': 'local-files'}
+        if reset:
+            run['reset'] = reset
+        registry = {'version': 2, 'run': run,
+                    'targets': [{'name': 'local', 'data': 'writable-test', 'confirmed_by': 'fixture'}],
+                    'flows': [{'id': 'F1', 'status': 'untested', 'test_file': 'clickthrough-tests/F1.py'}]}
+        (self.root / '.clickthrough/flows.yaml').write_text(yaml.safe_dump(registry))
+
+    def repeat(self, times, sequence, extra=(), run_id=None):
+        counter = self.outside / 'counter.txt'
+        command = [sys.executable, REPEAT, '--project', str(self.root), '--times', str(times), '--flow', 'F1',
+                   '--run-id', run_id or self.run_id, '--target', 'local', '--environment', 'local fixture', '--timeout', '30',
+                   *extra, '--', sys.executable, str(self.outside / 'seq_test.py'), str(counter), sequence]
+        out = subprocess.run(command, text=True, capture_output=True, cwd=self.root)
+        try:
+            return out, json.loads(out.stdout)
+        except ValueError:
+            return out, None
+
+    def evidence_dirs(self):
+        base = self.root / '.clickthrough/runs' / self.run_id / 'evidence'
+        return sorted(base.iterdir()) if base.exists() else []
+
+    def registry_status(self):
+        return yaml.safe_load((self.root / '.clickthrough/flows.yaml').read_text())['flows'][0]['status']
+
+    def assert_receipts_kept(self, report):
+        paths = [a['receipt'] for a in report['attempts']]
+        self.assertEqual(len(set(paths)), len(paths))
+        for rel in paths:
+            self.assertTrue((self.root / rel).is_file(), rel)
+        self.assertEqual(len(self.evidence_dirs()), len(paths))
+
+    def test_alternating_flow_is_flaky_and_never_exits_zero(self):
+        out, report = self.repeat(4, 'FP')
+        self.assertEqual(out.returncode, 3, out.stderr)
+        self.assertEqual(report['verdict'], 'flaky')
+        self.assertEqual([a['status'] for a in report['attempts']], ['fail', 'pass', 'fail', 'pass'])
+        self.assertEqual([a['attempt'] for a in report['attempts']], [1, 2, 3, 4])
+        self.assertEqual((report['passed'], report['failed']), (2, 2))
+        self.assert_receipts_kept(report)
+        self.assertNotIn('registry_patch', report)
+        self.assertFalse(report['registry_updated'])
+        self.assertIn('NOT updated', report['next_action'])
+        self.assertEqual(self.registry_status(), 'untested')
+
+    def test_a_first_pass_does_not_stop_the_run(self):
+        out, report = self.repeat(3, 'PFF')
+        self.assertEqual(out.returncode, 3)
+        self.assertEqual(report['attempts_run'], 3)
+        self.assertEqual(report['verdict'], 'flaky')
+        self.assert_receipts_kept(report)
+
+    def test_always_pass_is_stable_pass(self):
+        out, report = self.repeat(3, 'P')
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(report['verdict'], 'stable_pass')
+        self.assertEqual(report['registry_patch']['status'], 'pass')
+        self.assert_receipts_kept(report)
+        self.assertEqual(self.registry_status(), 'untested')
+
+    def test_always_fail_is_stable_fail(self):
+        out, report = self.repeat(3, 'F')
+        self.assertEqual(out.returncode, 4)
+        self.assertEqual(report['verdict'], 'stable_fail')
+        self.assert_receipts_kept(report)
+
+    def test_times_out_of_range_is_refused_before_any_attempt(self):
+        for times in (0, 1, 21):
+            out, report = self.repeat(times, 'P')
+            self.assertEqual(out.returncode, 2, (times, out.stderr))
+            self.assertIsNone(report)
+            self.assertEqual(self.evidence_dirs(), [])
+
+    def test_update_is_refused(self):
+        out, _ = self.repeat(2, 'P', extra=['--update'])
+        self.assertEqual(out.returncode, 2)
+        self.assertEqual(self.evidence_dirs(), [])
+
+    def test_runner_refusal_stops_early_and_is_an_error_not_a_failure(self):
+        out, report = self.repeat(5, 'F', run_id='no-such-run')
+        self.assertEqual(out.returncode, 1)
+        self.assertEqual(report['verdict'], 'error')
+        self.assertEqual(report['attempts_run'], 0)
+        self.assertIn('attempt 1', report['error'])
+
+    def test_reset_between_needs_a_declared_reset(self):
+        out, report = self.repeat(3, 'P', extra=['--reset-between'])
+        self.assertEqual(out.returncode, 1)
+        self.assertIsNone(report)
+        self.assertIn('run.reset', out.stderr)
+        self.assertEqual(self.evidence_dirs(), [])
+
+    def test_reset_runs_between_attempts_only(self):
+        log = self.outside / 'reset.log'
+        self.write_registry(reset=f"echo reset >> '{log}'")
+        out, report = self.repeat(3, 'P', extra=['--reset-between'])
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(log.read_text().split(), ['reset', 'reset'])
+        self.assert_receipts_kept(report)
+
+    def test_failing_reset_stops_and_keeps_earlier_attempts(self):
+        self.write_registry(reset='exit 7')
+        out, report = self.repeat(4, 'P', extra=['--reset-between'])
+        self.assertEqual(out.returncode, 1)
+        self.assertEqual(report['verdict'], 'error')
+        self.assertEqual(report['attempts_run'], 1)
+        self.assertIn('reset command failed', report['error'])
+        self.assert_receipts_kept(report)
+
+
+if __name__ == '__main__':
+    unittest.main()
