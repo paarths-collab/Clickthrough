@@ -193,6 +193,10 @@ One policy applies to reports and CI:
   and `deployed_revisions_stated_by_caller` for receipts that carry
   `environment.deployed_revision`: the gate repeats that value and never
   verifies it.
+- A `covers` pattern of a code-backed surface (`source: code` or `both`, not
+  excluded) that matches no code-map item and no product file is a warning,
+  listed in `--json` as `unmatched_covers`: the code moved or was deleted, so
+  update `covers` or retire the surface. It does not make any receipt wrong.
 - A passing flow that declares `probes` counts toward READY only when its
   receipt was executed by `ct.py run` and records a `pass` for every declared
   probe. Skipped, missing, failed or erroring probes, or an agent-reported pass

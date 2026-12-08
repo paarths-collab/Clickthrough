@@ -88,12 +88,12 @@ def directory_value(path, name, git):
     return 'dir:' + h.hexdigest()
 
 
-def identity(root):
-    """Hash product files separately from audit artifacts; never expose contents."""
+def product_files(root):
+    """Project-relative paths of the files the product fingerprint covers, sorted: what Git tracks or
+    does not ignore (a plain walk outside Git), without the audit's own folders."""
     root = Path(root).resolve()
-    def git(*args):
-        return subprocess.run(['git', '-C', str(root), *args], capture_output=True)
-    result = git('ls-files', '-z', '--cached', '--others', '--exclude-standard')
+    result = subprocess.run(['git', '-C', str(root), 'ls-files', '-z', '--cached', '--others', '--exclude-standard'],
+                            capture_output=True)
     skipped = OWN
     if result.returncode == 0:
         names = set(os.fsdecode(result.stdout).split('\0')) - {''}
@@ -103,10 +103,16 @@ def identity(root):
         for directory, dirs, files in os.walk(root):
             dirs[:] = [d for d in dirs if d not in IGNORED]
             names.update(str((Path(directory) / f).relative_to(root)) for f in files)
+    return [name for name in sorted(names) if not set(Path(name).parts) & skipped]
+
+
+def identity(root):
+    """Hash product files separately from audit artifacts; never expose contents."""
+    root = Path(root).resolve()
+    def git(*args):
+        return subprocess.run(['git', '-C', str(root), *args], capture_output=True)
     h = hashlib.sha256()
-    for name in sorted(names):
-        if set(Path(name).parts) & skipped:
-            continue
+    for name in product_files(root):
         path = root / name
         if path.is_dir() and not path.is_symlink():
             value = directory_value(path, name, git)

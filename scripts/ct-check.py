@@ -21,8 +21,8 @@ and log a tool gap.
 import argparse
 import builtins
 from ct_core import (AGENT_REPORTED, BROWSER_CLOCK_ONLY, CATEGORIES, EXECUTED, digest, identity, evidence_errors,
-                     executed_failures, item_pattern, load_review, local_file, not_checked_reasons, observation,
-                     read_receipt, receipt_source, surface_patterns)
+                     executed_failures, item_pattern, load_review, local_file, match_pattern, not_checked_reasons,
+                     observation, product_files, read_receipt, receipt_source, surface_patterns)
 import hashlib
 import json
 import os
@@ -828,8 +828,10 @@ def main():
 
     # ---- coverage against the code map ----------------------------------
     uncovered = []
+    stale_covers = []  # covers patterns of code-backed surfaces that match nothing any more
     inv_path = os.path.join(root, ".clickthrough", "inventory.json")
     if stage >= 1 and os.path.exists(inv_path):
+        inventory_read = False
         try:
             inventory_doc = json.load(open(inv_path, encoding="utf-8"))
             inventory = inventory_doc["items"]
@@ -841,6 +843,7 @@ def main():
                 review = data.get("inventory_review") or {}
                 if not isinstance(review, dict) or review.get("product_sha256") != current["product_sha256"] or not review.get("reviewer") or not review.get("notes"):
                     err("inventory needs an independent reconciliation: inventory_review reviewer, notes and current product_sha256")
+            inventory_read = True
         except (ValueError, OSError, KeyError, TypeError, AttributeError) as exc:
             inventory = []
             err(f".clickthrough/inventory.json could not be read: {exc}")
@@ -850,6 +853,21 @@ def main():
             patterns += surface_patterns(s, blanket)
             for value in blanket:
                 err(f"{s.get('id')}: blanket covers pattern is not coverage: {value}")
+
+        # The reverse question: a `covers` entry that matches no code-map item and no product file is left
+        # over from code that moved or was deleted. `location` is free text for nav and messages: not checked.
+        if inventory_read:
+            files = product_files(root)
+            for s in surfaces:
+                if s.get("excluded") or s.get("source") not in ("code", "both"):
+                    continue
+                for pat in surface_patterns({"covers": s.get("covers")}):
+                    if any(item_pattern(item, [pat]) for item in inventory) \
+                            or any(match_pattern(name, [pat]) or name.startswith(pat + "/") for name in files):
+                        continue
+                    stale_covers.append({"surface": s.get("id"), "pattern": pat})
+                    warn(f'{s.get("id")}: covers "{pat}" matches nothing in the code map or the product files; '
+                         "update covers or retire the surface")
 
         kinds = {"page", "route", "cli", "mcp_tool", "job", "webhook"}
         for item in inventory:
@@ -1234,6 +1252,7 @@ def main():
                        "evidence_source": sources.get(f["id"]),
                        **({"outcome": "not_checked"} if f["id"] in not_checked else {})} for f in flows],
             "not_checked": not_checked,
+            "unmatched_covers": stale_covers,
             "evidence_targets": {t: [fid for fid, ran_on in targets.items() if ran_on == t] for t in sorted(set(targets.values()))},
             "deployed_revisions_stated_by_caller": stated_revisions,
             "browser_clock_only": clock_only,

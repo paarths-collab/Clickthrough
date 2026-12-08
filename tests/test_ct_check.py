@@ -1205,3 +1205,48 @@ class FixedBugRegressionTest(unittest.TestCase):
         code, out = self.run_check(reg, files=TWO_TESTS, bugs=[self.ran(flows=["F1", "F2"])])
         self.assertEqual(code, 0, out)
         self.assertIn("WARN  bug B001: fixed, but its flow F2 is untested, not pass", out)
+
+
+class StaleCoversTest(unittest.TestCase):
+    """A `covers` pattern that matches no code-map item and no product file is reported."""
+    run_check, verdict = CheckTest.run_check, CheckTest.verdict
+    INVENTORY = [{"kind": "route", "what": "GET /api/x", "where": "src/api.py:3", "test": False},
+                 {"kind": "mcp_tool", "what": "list_invoices", "where": "src/mcp.py:9", "test": False}]
+    FILES = ("README.md", "t/F1.test.js", "src/api.py", "src/mcp.py", "src/billing/invoice.py")
+
+    def check(self, covers, **surface):
+        reg = copy.deepcopy(BASE)
+        reg["surfaces"][0].update(covers=covers, **surface)
+        code, out = self.run_check(reg, inventory=self.INVENTORY, files=self.FILES, extra_args=("--json",))
+        return json.loads(out)
+
+    def test_a_pattern_for_code_that_is_gone_is_warned_about(self):
+        data = self.check(["GET /api/x", "list_invoices", "src/gone/**"])
+        self.assertEqual(data["unmatched_covers"], [{"surface": "S1", "pattern": "src/gone/**"}])
+        self.assertIn('S1: covers "src/gone/**" matches nothing in the code map or the product files; '
+                      "update covers or retire the surface", data["warnings"])
+        self.assertEqual((data["errors"], data["verdict"]), ([], "READY"))
+
+    def test_patterns_that_match_a_file_a_route_or_a_tool_are_not_reported(self):
+        data = self.check(["GET /api/x", "list_invoices", "src/billing/**", "src/billing/", "/api/*", "src/api.py"])
+        self.assertEqual((data["unmatched_covers"], data["errors"]), ([], []))
+
+    def test_excluded_and_intent_only_surfaces_are_not_checked(self):
+        reg = copy.deepcopy(BASE)
+        reg["surfaces"][0]["covers"] = ["GET /api/x", "list_invoices"]
+        reg["surfaces"] += [
+            {"id": "S2", "type": "endpoint", "name": "Old API", "source": "code", "covers": ["src/gone/**"],
+             "excluded": "retired"},
+            {"id": "S3", "type": "message", "name": "Promised export", "source": "intent", "covers": ["src/export/**"],
+             "excluded": "not built"}]
+        code, out = self.run_check(reg, inventory=self.INVENTORY, files=self.FILES, extra_args=("--json",))
+        self.assertEqual(json.loads(out)["unmatched_covers"], [])
+
+    def test_the_product_file_list_is_what_the_fingerprint_covers(self):
+        import ct_core
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for rel in ("src/a.py", ".clickthrough/flows.yaml", "clickthrough-tests/t.js", "node_modules/x/i.js"):
+                (root / rel).parent.mkdir(parents=True, exist_ok=True)
+                (root / rel).write_text("x\n")
+            self.assertEqual(ct_core.product_files(root), ["src/a.py"])
