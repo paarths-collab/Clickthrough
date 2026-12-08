@@ -61,6 +61,195 @@ class QuickTests(unittest.TestCase):
         self.assertNotIn('--privileged', cmd)
         self.assertNotIn('/var/run/docker.sock', ' '.join(cmd))
 
+def config_with(steps):
+    return {'version': 1, 'base_url': 'http://127.0.0.1:4319', 'start': ['python3', 'app.py'],
+            'flows': [{'id': 'F001', 'title': 'x', 'steps': steps}]}
+
+
+def read_steps(steps):
+    with tempfile.TemporaryDirectory() as tmp:
+        file = Path(tmp) / 'config.json'
+        file.write_text(json.dumps(config_with(steps)))
+        return quick.read_config(file)
+
+
+class BadDayConfigTests(unittest.TestCase):
+    ASSERT = {'action': 'count', 'selector': 'li', 'value': 1}
+
+    def test_new_actions_are_accepted(self):
+        data = read_steps([
+            {'action': 'goto', 'path': '/'},
+            {'action': 'offline', 'expect_errors': ['Save failed']}, {'action': 'online'},
+            {'action': 'fail_request', 'method': 'GET', 'path': '/items/*'},
+            {'action': 'drop_response', 'method': 'POST', 'path': '/items', 'expect_errors': ['Save failed']},
+            {'action': 'delay_request', 'method': 'POST', 'path': '/items', 'ms': 2500},
+            {'action': 'clear_faults'}, {'action': 'accessibility', 'impact': 'critical'}])
+        self.assertEqual(len(data['flows'][0]['steps']), 8)
+        self.assertEqual(len(quick.read_config(ROOT / 'examples/bad-day/broken.json')['flows']), 4)
+        self.assertEqual(len(quick.read_config(ROOT / 'examples/bad-day/fixed.json')['flows']), 4)
+
+    def test_invalid_fault_and_accessibility_steps_are_rejected(self):
+        bad = [
+            {'action': 'drop_response', 'path': '/items'},                                    # no method
+            {'action': 'drop_response', 'method': 'TRACE', 'path': '/items'},
+            {'action': 'fail_request', 'method': 'GET', 'path': 'items'},                    # not absolute
+            {'action': 'fail_request', 'method': 'GET', 'path': '//example.test/x'},         # other origin
+            {'action': 'fail_request', 'method': 'GET', 'path': '/items?x=1'},               # query is not matched
+            {'action': 'fail_request', 'method': 'GET', 'path': '/[a-z]'},                   # no character classes
+            {'action': 'fail_request', 'method': 'GET', 'path': '/items', 'url': 'http://example.test/'},
+            {'action': 'delay_request', 'method': 'GET', 'path': '/items'},
+            {'action': 'delay_request', 'method': 'GET', 'path': '/items', 'ms': 0},
+            {'action': 'delay_request', 'method': 'GET', 'path': '/items', 'ms': quick.MAX_DELAY_MS + 1},
+            {'action': 'delay_request', 'method': 'GET', 'path': '/items', 'ms': True},
+            {'action': 'drop_response', 'method': 'POST', 'path': '/items', 'expect_errors': ['e']},     # too broad
+            {'action': 'drop_response', 'method': 'POST', 'path': '/items', 'expect_errors': []},
+            {'action': 'drop_response', 'method': 'POST', 'path': '/items', 'expect_errors': 'Save failed'},
+            {'action': 'offline', 'selector': '#x'},
+            {'action': 'accessibility', 'impact': 'severe'},
+            {'action': 'accessibility', 'selector': '#dialog'},
+            {'action': 'online'},                                                              # nothing to undo
+            {'action': 'clear_faults'},
+        ]
+        for step in bad:
+            with self.subTest(step=step):
+                with self.assertRaises(ValueError):
+                    read_steps([{'action': 'goto', 'path': '/'}, step, self.ASSERT])
+
+    def test_accessibility_counts_as_an_outcome_assertion_but_faults_do_not(self):
+        read_steps([{'action': 'goto', 'path': '/'}, {'action': 'accessibility'}])
+        with self.assertRaises(ValueError):
+            read_steps([{'action': 'goto', 'path': '/'}, {'action': 'offline'}, {'action': 'online'}])
+
+
+class FaultBookkeepingTests(unittest.TestCase):
+    def faults_with(self, *steps):
+        faults = quick.Faults()
+        faults.step = 2
+        declared = [faults.declare(s) for s in steps]
+        return faults, declared
+
+    def test_match_uses_method_and_path_pattern_until_cleared(self):
+        faults, (fault,) = self.faults_with({'action': 'drop_response', 'method': 'POST', 'path': '/items/*'})
+        self.assertIs(faults.match('POST', '/items/7'), fault)
+        self.assertIsNone(faults.match('GET', '/items/7'))
+        self.assertIsNone(faults.match('POST', '/other'))
+        faults.step = 5
+        faults.lift('clear_faults')
+        self.assertIsNone(faults.match('POST', '/items/7'))
+        self.assertEqual(fault['end'], 5)
+        self.assertEqual([e['kind'] for e in faults.events], ['fault', 'fault_cleared'])
+
+    def test_offline_is_lifted_by_online_only(self):
+        faults, (fault,) = self.faults_with({'action': 'offline'})
+        faults.lift('clear_faults')
+        self.assertIsNone(fault['end'])
+        faults.lift('online')
+        self.assertEqual(fault['end'], 2)
+
+    def test_failed_request_and_browser_message_are_expected_but_not_a_second_one(self):
+        faults, (fault,) = self.faults_with({'action': 'fail_request', 'method': 'POST', 'path': '/items'})
+        injected, other = object(), object()
+        faults.step = 4
+        faults.hit(fault, 'http://127.0.0.1:1/items', injected)
+        faults.record({'kind': 'network', 'url': 'http://127.0.0.1:1/items', 'message': 'net::ERR_FAILED'}, injected)
+        faults.record({'kind': 'console', 'message': 'Failed to load resource: net::ERR_FAILED', 'url': 'http://127.0.0.1:1/items'})
+        # A second, unrelated failure of the same URL is not covered by a single injected failure.
+        faults.record({'kind': 'network', 'url': 'http://127.0.0.1:1/items', 'message': 'net::ERR_FAILED'}, other)
+        faults.record({'kind': 'console', 'message': 'Failed to load resource: net::ERR_FAILED', 'url': 'http://127.0.0.1:1/items'})
+        unexpected, unused = faults.resolve()
+        self.assertEqual([e['kind'] for e in unexpected], ['network', 'console'])
+        self.assertEqual(unused, [])
+        self.assertEqual([e.get('expected_by') for e in faults.events if e['kind'] in ('network', 'console')], [1, 1, None, None])
+
+    def test_http_errors_and_unlisted_messages_are_never_expected(self):
+        faults, (fault,) = self.faults_with({'action': 'drop_response', 'method': 'POST', 'path': '/items', 'expect_errors': ['Save failed']})
+        request = object()
+        faults.step = 3
+        faults.hit(fault, 'http://127.0.0.1:1/items', request, upstream_status=500)
+        faults.record({'kind': 'http', 'url': 'http://127.0.0.1:1/items', 'status': 500})
+        faults.record({'kind': 'console', 'message': 'TypeError: x is undefined', 'url': ''})
+        faults.record({'kind': 'pageerror', 'message': 'Unrelated crash'})
+        faults.record({'kind': 'console', 'message': 'Save failed: Failed to fetch', 'url': ''})
+        unexpected, _ = faults.resolve()
+        self.assertEqual([e['kind'] for e in unexpected], ['http', 'console', 'pageerror'])
+        self.assertEqual([e['message'] for e in unexpected if 'message' in e], ['TypeError: x is undefined', 'Unrelated crash'])
+
+    def test_expect_errors_needs_the_fault_to_fire_and_to_be_active(self):
+        faults, (fault,) = self.faults_with({'action': 'drop_response', 'method': 'POST', 'path': '/items', 'expect_errors': ['Save failed']})
+        faults.step = 3
+        faults.record({'kind': 'console', 'message': 'Save failed: boom', 'url': ''})   # fault has not fired
+        unexpected, unused = faults.resolve()
+        self.assertEqual(len(unexpected), 1)
+        self.assertEqual(unused, [fault])
+
+        faults, (fault,) = self.faults_with({'action': 'drop_response', 'method': 'POST', 'path': '/items', 'expect_errors': ['Save failed']})
+        faults.step = 3
+        faults.hit(fault, 'http://127.0.0.1:1/items', object())
+        faults.step = 4
+        faults.lift('clear_faults')
+        faults.step = 6
+        faults.record({'kind': 'console', 'message': 'Save failed: after the fault was cleared', 'url': ''})
+        self.assertEqual(len(faults.resolve()[0]), 1)
+
+    def test_offline_explains_only_disconnect_failures_while_offline(self):
+        faults, _ = self.faults_with({'action': 'offline', 'expect_errors': ['Save failed']})
+        faults.step = 3
+        faults.record({'kind': 'network', 'url': 'http://127.0.0.1:1/items', 'message': 'net::ERR_INTERNET_DISCONNECTED'}, object())
+        faults.record({'kind': 'console', 'message': 'Failed to load resource: net::ERR_INTERNET_DISCONNECTED', 'url': 'http://127.0.0.1:1/items'})
+        faults.record({'kind': 'network', 'url': 'http://127.0.0.1:1/other', 'message': 'net::ERR_CONNECTION_REFUSED'}, object())
+        faults.record({'kind': 'console', 'message': 'Failed to load resource: net::ERR_INTERNET_DISCONNECTED', 'url': 'http://127.0.0.1:1/other'})
+        unexpected, unused = faults.resolve()
+        self.assertEqual([(e['kind'], e['url']) for e in unexpected], [('network', 'http://127.0.0.1:1/other'), ('console', 'http://127.0.0.1:1/other')])
+        self.assertEqual(unused, [])  # an offline step does not have to fail a request
+
+    def test_declared_request_fault_that_never_fires_is_reported(self):
+        faults, (fault,) = self.faults_with({'action': 'delay_request', 'method': 'GET', 'path': '/items', 'ms': 100})
+        self.assertEqual(faults.resolve(), ([], [fault]))
+        self.assertEqual(faults.summary()[0]['hits'], 0)
+        self.assertEqual(faults.events[0]['fault'], 'delay_request')
+
+
+class AccessibilityTests(unittest.TestCase):
+    def test_impact_threshold(self):
+        violations = [{'id': 'a', 'impact': 'minor'}, {'id': 'b', 'impact': 'serious'}, {'id': 'c', 'impact': 'critical'}]
+        self.assertEqual([v['id'] for v in quick.failing_violations(violations, 'minor')], ['a', 'b', 'c'])
+        self.assertEqual([v['id'] for v in quick.failing_violations(violations, 'serious')], ['b', 'c'])
+        self.assertEqual([v['id'] for v in quick.failing_violations(violations, 'critical')], ['c'])
+        self.assertEqual([v['id'] for v in quick.failing_violations([{'id': 'u', 'impact': None}], 'critical')], ['u'])
+
+    def test_artifact_keeps_violations_and_says_coverage_is_partial(self):
+        raw = {'violations': [{'id': 'label', 'impact': 'critical', 'help': 'Form elements must have labels', 'helpUrl': 'u',
+                               'nodes': [{'target': ['#x'], 'html': '<input id="x">' * 100, 'failureSummary': 'Fix'}]}],
+               'incomplete': [{'id': 'color-contrast', 'impact': 'serious', 'help': 'h', 'nodes': [{}, {}]}]}
+        artifact = quick.axe_artifact(raw, 'serious', 'http://127.0.0.1:1/')
+        self.assertEqual(artifact['violations'][0]['id'], 'label')
+        self.assertLessEqual(len(artifact['violations'][0]['nodes'][0]['html']), 300)
+        self.assertEqual(artifact['needs_review'][0]['node_count'], 2)
+        self.assertIn('only part of accessibility', artifact['note'])
+
+    def test_vendored_axe_matches_pinned_hash_and_tampering_is_refused(self):
+        self.assertIn('axe v' + quick.AXE_VERSION, quick.load_axe()[:20])
+        self.assertTrue((ROOT / 'scripts/vendor/axe-core.LICENSE').is_file())
+        original = quick.AXE_SHA256
+        try:
+            quick.AXE_SHA256 = '0' * 64
+            with self.assertRaises(ValueError): quick.load_axe()
+        finally:
+            quick.AXE_SHA256 = original
+
+    def test_report_lists_faults_and_the_accessibility_caveat(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            steps = [{'action': 'drop_response', 'method': 'POST', 'path': '/items'}, {'action': 'accessibility', 'impact': 'serious'}]
+            faults = [{'id': 1, 'action': 'drop_response', 'method': 'POST', 'path': '/items', 'from_step': 1, 'until_step': None, 'hits': 2}]
+            axe = [{'step': 2, 'artifact': 'step-2-axe.json', 'impact_threshold': 'serious', 'axe_version': '4.10.3', 'violations': 1, 'failing': 0}]
+            report = {'status': 'pass', 'mode': 'local', 'flows': [{'id': 'F001', 'title': 't', 'status': 'pass', 'steps': steps, 'faults': faults, 'accessibility': axe}]}
+            quick.save_report(Path(tmp), report)
+            page = (Path(tmp) / 'report.html').read_text()
+            self.assertIn('let POST /items reach the server, then drop the response', page)
+            self.assertIn('triggered 2', page)
+            self.assertIn('only part of accessibility', page)
+
+
 class GuardTests(unittest.TestCase):
     def test_changed_or_deleted_protected_test_is_flagged(self):
         import subprocess

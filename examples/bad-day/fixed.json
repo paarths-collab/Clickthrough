@@ -1,0 +1,180 @@
+{
+  "version": 1,
+  "base_url": "http://127.0.0.1:4319",
+  "start": [
+    "python3",
+    "examples/bad-day/app.py",
+    "--fixed"
+  ],
+  "flows": [
+    {
+      "id": "F001",
+      "title": "A save whose response is lost and then retried creates exactly one note",
+      "steps": [
+        {
+          "action": "goto",
+          "path": "/?user=f1"
+        },
+        {
+          "action": "drop_response",
+          "method": "POST",
+          "path": "/items",
+          "expect_errors": [
+            "Save failed"
+          ]
+        },
+        {
+          "action": "fill",
+          "selector": "#note",
+          "value": "Buy milk"
+        },
+        {
+          "action": "click",
+          "selector": "#save"
+        },
+        {
+          "action": "text",
+          "selector": "#status",
+          "value": "Could not confirm the save. Press Retry."
+        },
+        {
+          "action": "clear_faults"
+        },
+        {
+          "action": "click",
+          "selector": "#retry"
+        },
+        {
+          "action": "text",
+          "selector": "#status",
+          "value": "Saved"
+        },
+        {
+          "action": "reload"
+        },
+        {
+          "action": "count",
+          "selector": "#items li",
+          "value": 1
+        }
+      ]
+    },
+    {
+      "id": "F002",
+      "title": "The settings dialog passes the automated accessibility check",
+      "steps": [
+        {
+          "action": "goto",
+          "path": "/?user=f2"
+        },
+        {
+          "action": "accessibility",
+          "impact": "serious"
+        },
+        {
+          "action": "click",
+          "selector": "#open-settings"
+        },
+        {
+          "action": "text",
+          "selector": "#settings-title",
+          "value": "Settings"
+        },
+        {
+          "action": "accessibility",
+          "impact": "serious"
+        }
+      ]
+    },
+    {
+      "id": "F003",
+      "title": "A slow save shows progress, then confirms",
+      "steps": [
+        {
+          "action": "goto",
+          "path": "/?user=f3"
+        },
+        {
+          "action": "delay_request",
+          "method": "POST",
+          "path": "/items",
+          "ms": 3000
+        },
+        {
+          "action": "fill",
+          "selector": "#note",
+          "value": "Slow note"
+        },
+        {
+          "action": "click",
+          "selector": "#save"
+        },
+        {
+          "action": "text",
+          "selector": "#status",
+          "value": "Saving…"
+        },
+        {
+          "action": "text",
+          "selector": "#status",
+          "value": "Saved"
+        },
+        {
+          "action": "count",
+          "selector": "#items li",
+          "value": 1
+        }
+      ]
+    },
+    {
+      "id": "F004",
+      "title": "Control: a save made offline can be retried after reconnecting",
+      "steps": [
+        {
+          "action": "goto",
+          "path": "/?user=f4"
+        },
+        {
+          "action": "offline",
+          "expect_errors": [
+            "Save failed"
+          ]
+        },
+        {
+          "action": "fill",
+          "selector": "#note",
+          "value": "Offline note"
+        },
+        {
+          "action": "click",
+          "selector": "#save"
+        },
+        {
+          "action": "text",
+          "selector": "#status",
+          "value": "Could not confirm the save. Press Retry."
+        },
+        {
+          "action": "online"
+        },
+        {
+          "action": "click",
+          "selector": "#retry"
+        },
+        {
+          "action": "text",
+          "selector": "#status",
+          "value": "Saved"
+        },
+        {
+          "action": "count",
+          "selector": "#items li",
+          "value": 1
+        }
+      ]
+    }
+  ],
+  "sandbox_files": [
+    "examples/bad-day/app.py"
+  ]
+}

@@ -52,13 +52,97 @@ Each flow has a unique `id`, a `title`, an optional `viewport`, and `steps`:
 | `text` | `selector`, `value` | Assert exact text with bounded waiting |
 | `count` | `selector`, integer `value` | Assert matching element count |
 | `usable` | `selector` | Check visibility, stability and pointer actionability without clicking |
+| `accessibility` | optional `impact` (`minor`, `moderate`, `serious` default, `critical`) | Run axe-core on the page as it is now and fail on violations at or above that impact |
+| `offline` | optional `expect_errors` | Take the browser offline until `online` |
+| `online` | none | Bring the browser back online |
+| `fail_request` | `method`, `path`, optional `expect_errors` | Fail matching requests before they reach the server, until `clear_faults` |
+| `drop_response` | `method`, `path`, optional `expect_errors` | Let matching requests reach the server, then drop the response so the browser never gets it, until `clear_faults` |
+| `delay_request` | `method`, `path`, `ms` (1 to 10000) | Hold matching requests for `ms` before they continue, until `clear_faults` |
+| `clear_faults` | none | Remove every `fail_request`, `drop_response` and `delay_request` fault |
 
-Every flow must contain an assertion. Each gets a fresh browser context. Your app
-must isolate its test data: browser isolation does not reset a database. Browser
-errors and HTTP errors fail the flow in this first version; expected-error policy
-is not yet configurable. Screenshots are saved after each completed step and on
-failure, with video, trace and error events. `usable` detects obstruction; it is
-not a general visual-AI or accessibility audit. Inspect screenshots yourself.
+Every flow must contain an assertion (`text`, `count`, `usable` or `accessibility`).
+Each gets a fresh browser context. Your app
+must isolate its test data: browser isolation does not reset a database. Screenshots
+are saved after each completed step and on failure, with video, trace and error
+events. `usable` detects obstruction; it is not a general visual-AI or
+accessibility audit. Inspect screenshots yourself.
+
+## Bad-day checks: faults and accessibility
+
+These steps test what happens between the browser and your app when things go
+wrong. They do not touch outside services: use `ct-double.py` for those (see
+`docs/service-doubles.md`). A fault applies from the step that declares it until
+`clear_faults` or `online`, or the end of the flow. `method` is one of `GET`, `POST`,
+`PUT`, `PATCH`, `DELETE`. `path` is matched against the request path of the
+configured app only, never the query string or another host. `*` matches any
+characters and `?` and brackets are not allowed. Every fault, each time it fires and
+each clearing is written to the flow's `events.json` and listed in the report.
+A `fail_request`, `drop_response` or `delay_request` that never matches a request
+fails the flow: the scenario was not exercised.
+
+```json
+{"action": "drop_response", "method": "POST", "path": "/items", "expect_errors": ["Save failed"]},
+{"action": "click", "selector": "#save"},
+{"action": "text", "selector": "#status", "value": "Could not confirm the save. Press Retry."},
+{"action": "clear_faults"},
+{"action": "click", "selector": "#retry"},
+{"action": "reload"},
+{"action": "count", "selector": "#items li", "value": 1}
+```
+
+**Expected errors.** Any console error, uncaught page error, failed request or HTTP
+4xx/5xx still fails the flow, except errors that an injected fault caused. These
+are marked `expected_by` in `events.json`, never removed:
+
+- the exact request a `fail_request` or `drop_response` fault failed, and the
+  browser's own "Failed to load resource: net::ERR_..." console message for it,
+  one message per failed request;
+- requests that failed with a disconnect while `offline` was active, and the same
+  console message for them;
+- console and page errors containing one of the `expect_errors` strings (each at
+  least 6 characters, at most 5 strings), only while that fault is active and only
+  if it fired. Use it for your own app's message, such as `Save failed`.
+
+HTTP 4xx/5xx responses are never expected, and an error that does not match is an
+ordinary failure even while a fault is active. Faults and `expect_errors` do not
+suppress anything else.
+
+**What the fault steps do not prove.** `drop_response` shows the request reached
+the server once and the browser did not see the answer; it does not model every
+real network failure (partial responses, slow links, proxies, resets mid-body, a
+server crash after a write). `offline` and `fail_request` act in the browser, so
+they do not test server-side timeouts, retries between services, or data left
+half-written by a real crash. `delay_request` holds the request before the server
+sees it, so it does not make the server itself slow. Your own assertions (for
+example "exactly one record exists") are what decide the result.
+
+**Accessibility.** `accessibility` runs [axe-core](https://github.com/dequelabs/axe-core)
+4.10.3 against the current page state, so run it after opening a dialog or
+reaching an error state to check that state. It fails on violations at or above
+`impact` and saves all violations to `step-N-axe.json` in the flow folder, plus
+checks axe could not decide (`needs_review`). axe-core is vendored in
+`scripts/vendor/axe.min.js` under the Mozilla Public License 2.0 (copy in
+`scripts/vendor/axe-core.LICENSE`) and checked against a pinned SHA-256 hash
+before each use. It is injected through the browser debugging protocol, so it
+works offline in the container and under a page Content-Security-Policy. It checks
+the top document, not content inside iframes.
+**Automated checks cover only part of accessibility.** axe cannot detect many
+WCAG issues. A pass does not mean the page is accessible: keyboard use, focus order, screen reader behaviour, content quality and
+many contrast and layout cases need a person. Reports repeat this next to every
+accessibility step.
+
+A runnable example with seeded defects is in `examples/bad-day/` (a save that
+creates a duplicate record when the response is lost and retried, an unlabelled
+field and unnamed button in a dialog, and a slow save with no progress message):
+
+```bash
+.venv/bin/python examples/bad-day/verify_demo.py
+CT_DEMO_MODE=docker CT_DEMO_IMAGE=clickthrough-browser:1.58.0 .venv/bin/python examples/bad-day/verify_demo.py
+```
+
+Expected result: the three seeded defects fail, the control flow passes, then all
+four pass in the corrected variant. Rebuild the browser image after updating the
+pack: it now contains the vendored axe-core.
 
 ## Container execution
 

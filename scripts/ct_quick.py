@@ -1,6 +1,7 @@
 """Configured browser checks. Results are scoped checks, never release approval."""
 import argparse
 from datetime import datetime, timezone
+import fnmatch
 import hashlib
 import html
 import json
@@ -16,6 +17,68 @@ from urllib.parse import urlparse
 import uuid
 import tempfile
 import shutil
+
+
+IMPACTS = ('minor', 'moderate', 'serious', 'critical')
+METHODS = ('GET', 'POST', 'PUT', 'PATCH', 'DELETE')
+REQUEST_FAULTS = ('fail_request', 'drop_response', 'delay_request')
+FAULT_FIELDS = {'offline': {'expect_errors'}, 'online': set(), 'clear_faults': set(),
+                'fail_request': {'method', 'path', 'expect_errors'}, 'drop_response': {'method', 'path', 'expect_errors'},
+                'delay_request': {'method', 'path', 'ms'}, 'accessibility': {'impact'}}
+ASSERTIONS = ('text', 'count', 'usable', 'accessibility')
+ERROR_KINDS = ('pageerror', 'console', 'network', 'http')
+MAX_DELAY_MS = 10000
+# axe-core is vendored (MPL-2.0, see vendor/axe-core.LICENSE) and checked against this hash before every use.
+AXE_VERSION = '4.10.3'
+AXE_SHA256 = '880970c081707360e64f34cea25ff91892f5bc95675b0776925b9709dd8a68bb'
+AXE_NOTE = 'Automated checks cover only part of accessibility. A clean result does not mean the page is accessible.'
+
+
+def validate_step(step):
+    action = step.get('action')
+    if action not in ('goto', 'fill', 'click', 'reload', 'text', 'count', 'usable', *FAULT_FIELDS):
+        raise ValueError('unsupported step action')
+    if action == 'goto' and (not step.get('path', '').startswith('/') or step['path'].startswith('//')):
+        raise ValueError('goto needs a local absolute path')
+    if action not in FAULT_FIELDS:
+        return
+    extra = set(step) - {'action'} - FAULT_FIELDS[action]
+    if extra:
+        raise ValueError(f'{action}: unsupported fields {sorted(extra)}')
+    if action in REQUEST_FAULTS:
+        pattern = step.get('path')
+        if step.get('method') not in METHODS:
+            raise ValueError(f'{action}: method must be one of {", ".join(METHODS)}')
+        if not isinstance(pattern, str) or not re.fullmatch(r'/[A-Za-z0-9/_.~%*-]{0,199}', pattern) or pattern.startswith('//'):
+            raise ValueError(f'{action}: path must be a path on the configured app, such as /items or /items/*')
+    if action == 'delay_request':
+        ms = step.get('ms')
+        if isinstance(ms, bool) or not isinstance(ms, int) or not 1 <= ms <= MAX_DELAY_MS:
+            raise ValueError(f'delay_request: ms must be an integer from 1 to {MAX_DELAY_MS}')
+    if 'expect_errors' in step:
+        expected = step['expect_errors']
+        if not isinstance(expected, list) or not expected or len(expected) > 5 or not all(isinstance(x, str) and len(x) >= 6 for x in expected):
+            raise ValueError(f'{action}: expect_errors must be 1 to 5 strings of at least 6 characters')
+    if action == 'accessibility' and step.get('impact', 'serious') not in IMPACTS:
+        raise ValueError(f'accessibility: impact must be one of {", ".join(IMPACTS)}')
+
+
+def validate_fault_order(steps):
+    offline = faults = 0
+    for step in steps:
+        action = step['action']
+        if action == 'offline':
+            offline += 1
+        elif action == 'online':
+            if not offline:
+                raise ValueError('online needs an earlier offline step')
+            offline = 0
+        elif action in REQUEST_FAULTS:
+            faults += 1
+        elif action == 'clear_faults':
+            if not faults:
+                raise ValueError('clear_faults needs an earlier request fault')
+            faults = 0
 
 
 def read_config(path):
@@ -35,16 +98,154 @@ def read_config(path):
         if not re.fullmatch(r'[A-Za-z0-9_-]+', fid) or fid in ids:
             raise ValueError('flow IDs must be unique safe filenames')
         ids.add(fid)
-        if not flow.get('steps') or not any(s.get('action') in ('text', 'count', 'usable') for s in flow['steps']):
+        if not flow.get('steps') or not any(s.get('action') in ASSERTIONS for s in flow['steps']):
             raise ValueError(f'{fid}: needs steps and an outcome assertion')
         if len(flow['steps']) > 100:
             raise ValueError('at most 100 steps per flow')
         for step in flow['steps']:
-            if step.get('action') not in ('goto', 'fill', 'click', 'reload', 'text', 'count', 'usable'):
-                raise ValueError('unsupported step action')
-            if step['action'] == 'goto' and (not step.get('path', '').startswith('/') or step['path'].startswith('//')):
-                raise ValueError('goto needs a local absolute path')
+            validate_step(step)
+        validate_fault_order(flow['steps'])
     return data
+
+
+class Faults:
+    """Bookkeeping for injected faults and for the errors they explain.
+
+    An error is expected only when it can be traced to a fault that actually
+    fired: the exact request a fault failed or dropped, requests that failed
+    while the browser was offline, the browser's own "Failed to load resource"
+    message for those requests, and messages that contain a string the test
+    declared in expect_errors while that fault was active. Everything else,
+    including every HTTP error, stays an unexpected error.
+    """
+
+    def __init__(self):
+        self.events = []
+        self.faults = []
+        self.step = 0
+        self._requests = {}
+        self._result = None
+
+    def record(self, event, request=None):
+        event['step'] = self.step
+        self.events.append(event)
+        if request is not None:
+            self._requests[id(event)] = request
+
+    def declare(self, step):
+        fault = {'id': len(self.faults) + 1, 'action': step['action'], 'start': self.step, 'end': None, 'hits': 0,
+                 'urls': [], 'requests': [], 'expect_errors': list(step.get('expect_errors', []))}
+        fault.update({k: step[k] for k in ('method', 'path', 'ms') if k in step})
+        self.faults.append(fault)
+        self.events.append({'kind': 'fault', 'step': self.step, 'id': fault['id'], 'fault': fault['action'],
+                            **{k: fault[k] for k in ('method', 'path', 'ms', 'expect_errors') if fault.get(k)}})
+        return fault
+
+    def lift(self, action):
+        kinds = ('offline',) if action == 'online' else REQUEST_FAULTS
+        ids = []
+        for fault in self.faults:
+            if fault['end'] is None and fault['action'] in kinds:
+                fault['end'] = self.step
+                ids.append(fault['id'])
+        self.events.append({'kind': 'fault_cleared', 'step': self.step, 'ids': ids})
+
+    def match(self, method, path):
+        for fault in self.faults:
+            if fault['end'] is None and fault['action'] in REQUEST_FAULTS and fault['method'] == method \
+                    and fnmatch.fnmatchcase(path, fault['path']):
+                return fault
+
+    def hit(self, fault, url, request=None, **extra):
+        fault['hits'] += 1
+        fault['urls'].append(url)
+        if request is not None:
+            fault['requests'].append(request)
+        self.events.append({'kind': 'fault_hit', 'step': self.step, 'id': fault['id'], 'fault': fault['action'],
+                            'method': fault.get('method'), 'url': url, **extra})
+
+    @staticmethod
+    def _active(fault, step):
+        return fault['start'] <= step and (fault['end'] is None or step < fault['end'])
+
+    def resolve(self):
+        """Tag expected errors; return (unexpected errors, request faults that never fired)."""
+        if self._result:
+            return self._result
+        errors = [e for e in self.events if e['kind'] in ERROR_KINDS]
+        for event in (e for e in errors if e['kind'] == 'network'):
+            request = self._requests.get(id(event))
+            for fault in self.faults:
+                caused = request is not None and any(r is request for r in fault['requests'])
+                if not caused and fault['action'] == 'offline' and self._active(fault, event['step']) \
+                        and 'ERR_INTERNET_DISCONNECTED' in str(event.get('message')):
+                    fault['hits'] += 1
+                    fault['urls'].append(event['url'])
+                    caused = True
+                if caused:
+                    event['expected_by'] = fault['id']
+                    break
+        for event in (e for e in errors if e['kind'] in ('console', 'pageerror')):
+            message = str(event.get('message'))
+            candidates = [f for f in self.faults if f['hits'] and self._active(f, event['step'])]
+            if message.startswith('Failed to load resource') and 'net::ERR_' in message:
+                for fault in candidates:
+                    if event.get('url') in fault['urls']:
+                        fault['urls'].remove(event['url'])  # one browser message per failed request
+                        event['expected_by'] = fault['id']
+                        break
+                continue
+            for fault in candidates:
+                if any(text in message for text in fault['expect_errors']):
+                    event['expected_by'] = fault['id']
+                    break
+        unexpected = [e for e in errors if 'expected_by' not in e]
+        unused = [f for f in self.faults if f['action'] in REQUEST_FAULTS and not f['hits']]
+        self._result = (unexpected, unused)
+        return self._result
+
+    def summary(self):
+        return [{'id': f['id'], 'action': f['action'], 'from_step': f['start'], 'until_step': f['end'], 'hits': f['hits'],
+                 **{k: f[k] for k in ('method', 'path', 'ms') if k in f}} for f in self.faults]
+
+
+def load_axe():
+    source = (Path(__file__).resolve().parent / 'vendor' / 'axe.min.js').read_bytes()
+    if hashlib.sha256(source).hexdigest() != AXE_SHA256:
+        raise ValueError('vendored axe-core does not match the pinned hash')
+    return source.decode()
+
+
+def failing_violations(violations, impact):
+    floor = IMPACTS.index(impact)
+    # A violation with no recognised impact is treated as failing, never as a pass.
+    return [v for v in violations if v.get('impact') not in IMPACTS or IMPACTS.index(v['impact']) >= floor]
+
+
+def axe_artifact(raw, impact, url):
+    node = lambda n: {'target': n.get('target'), 'html': str(n.get('html', ''))[:300], 'failure': n.get('failureSummary')}
+    brief = lambda v: {'id': v.get('id'), 'impact': v.get('impact'), 'help': v.get('help'), 'helpUrl': v.get('helpUrl'),
+                       'nodes': [node(n) for n in v.get('nodes', [])[:20]], 'node_count': len(v.get('nodes', []))}
+    return {'tool': 'axe-core', 'version': AXE_VERSION, 'page_url': url, 'impact_threshold': impact, 'note': AXE_NOTE,
+            'violations': [brief(v) for v in raw.get('violations', [])],
+            'needs_review': [{'id': v.get('id'), 'impact': v.get('impact'), 'help': v.get('help'), 'node_count': len(v.get('nodes', []))}
+                             for v in raw.get('incomplete', [])]}
+
+
+def run_axe(page, source, folder, index, impact, results):
+    if page.evaluate('typeof window.axe') != 'object':
+        page.evaluate(source)  # evaluate, unlike a script tag, is not blocked by the page's CSP
+    raw = page.evaluate("""async () => { const r = await axe.run(document, {resultTypes: ['violations', 'incomplete']});
+        return {violations: r.violations, incomplete: r.incomplete}; }""")
+    artifact = axe_artifact(raw, impact, page.url)
+    failing = failing_violations(artifact['violations'], impact)
+    name = f'step-{index}-axe.json'
+    (folder / name).write_text(json.dumps(artifact, indent=2))
+    results.append({'step': index, 'artifact': name, 'impact_threshold': impact, 'axe_version': AXE_VERSION,
+                    'violations': len(artifact['violations']), 'failing': len(failing)})
+    if failing:
+        found = ', '.join(f'{v["id"]} ({v["impact"]})' for v in failing)
+        raise AssertionError(f'accessibility: {len(failing)} violation(s) at or above {impact}: {found}; see {name}')
 
 
 def stop(process):
@@ -68,7 +269,14 @@ def describe_step(step):
     action = step.get('action')
     selector = step.get('selector', '')
     value = step.get('value', '')
-    return {'goto': f'Open {step.get("path", "")}', 'reload': 'Reload the page',
+    target = f'{step.get("method", "")} {step.get("path", "")}'
+    return {'offline': 'Fault: take the browser offline', 'online': 'Fault cleared: bring the browser back online',
+            'clear_faults': 'Fault cleared: remove all request faults',
+            'fail_request': f'Fault: fail {target} before it reaches the server',
+            'drop_response': f'Fault: let {target} reach the server, then drop the response',
+            'delay_request': f'Fault: delay {target} by {step.get("ms", "")} ms',
+            'accessibility': f'Run axe-core on the current page; fail on {step.get("impact", "serious")} or worse. Covers only part of accessibility',
+            'goto': f'Open {step.get("path", "")}', 'reload': 'Reload the page',
             'fill': f'Enter “{value}” into {selector}', 'click': f'Click {selector}',
             'text': f'Confirm {selector} displays “{value}”',
             'count': f'Confirm {value} matching elements for {selector}',
@@ -85,7 +293,11 @@ def save_report(out, report):
         preview = next((p for p in screenshots if p.endswith('failure.png')), max(screenshots, key=lambda p: int(re.search(r'step-(\d+)', p).group(1)) if re.search(r'step-(\d+)', p) else 0) if screenshots else None)
         visual = f'<details><summary>View captured screen</summary><img style="max-width:100%" alt="Captured flow result" src="{esc(preview)}"></details>' if preview else ''
         steps = ''.join(f'<li>{esc(describe_step(s))}</li>' for s in flow.get('steps', []))
-        cards.append(f'<article><h2>{esc(flow["id"])} · {esc(flow["title"])} — {esc(flow["status"])}</h2><p>{esc(flow.get("error", "All configured assertions passed."))}</p><ol>{steps}</ol><p>{evidence}</p>{visual}</article>')
+        faults = ''.join(f'<li>{esc(describe_step(f))} (steps {f["from_step"]}–{esc(f["until_step"] or "end")}; triggered {f["hits"]}×)</li>' for f in flow.get('faults', []))
+        faults = f'<p>Injected faults, each recorded in events.json. Errors they caused are marked expected there; all other errors still fail the flow.</p><ul>{faults}</ul>' if faults else ''
+        axe = ''.join(f'<li>Step {a["step"]}: {a["violations"]} violation(s), {a["failing"]} at or above {esc(a["impact_threshold"])} (axe-core {esc(a["axe_version"])}; <a href="{esc(a["artifact"])}">details</a>)</li>' for a in flow.get('accessibility', []))
+        axe = f'<p>Accessibility checks. {esc(AXE_NOTE)}</p><ul>{axe}</ul>' if axe else ''
+        cards.append(f'<article><h2>{esc(flow["id"])} · {esc(flow["title"])} — {esc(flow["status"])}</h2><p>{esc(flow.get("error", "All configured assertions passed."))}</p><ol>{steps}</ol>{faults}{axe}<p>{evidence}</p>{visual}</article>')
     changes = ''.join(f'<li>{esc(c["id"])}: {esc(c["before"])} → {esc(c["after"])}</li>' for c in report.get('changes', []))
     (out / 'report.html').write_text('''<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Clickthrough evidence</title><style>body{font:16px system-ui;max-width:960px;margin:40px auto;padding:0 20px;color:#172535;background:#f4f6fa}article{background:white;border:1px solid #ccd5e0;border-radius:12px;padding:20px;margin:20px 0}h1{font-size:36px}a{color:#145cc2}li{margin:8px 0}code{overflow-wrap:anywhere}</style>'''
         + f'<h1>Clickthrough · {esc(report["status"])}</h1><p>Configured browser checks only. This is not a whole-product readiness verdict.</p><p>Mode: {esc(report["mode"])}</p><p>{esc(report.get("error", ""))}</p><p>Private evidence: traces and recordings may contain sensitive data. Review before sharing.</p><p>{len(report["flows"])} journeys checked · {sum(f["status"] == "pass" for f in report["flows"])} passed</p><h2>Changes since previous run</h2><ul>{changes or "<li>No previous run supplied.</li>"}</ul>' + ''.join(cards) + '</html>')
@@ -93,6 +305,7 @@ def save_report(out, report):
 
 def run_browser(config, root, out, report):
     from playwright.sync_api import sync_playwright, expect
+    axe_source = load_axe() if any(s['action'] == 'accessibility' for f in config['flows'] for s in f['steps']) else None
     process = None
     log = (out / 'server.log').open('w')
     try:
@@ -125,21 +338,47 @@ def run_browser(config, root, out, report):
                 folder.mkdir()
                 result = {'id': flow['id'], 'title': flow.get('title', flow['id']), 'status': 'pass', 'steps': flow['steps']}
                 report['flows'].append(result)
-                events = []
+                faults = Faults()
+                result['accessibility'] = []
                 context = browser.new_context(viewport=flow.get('viewport', {'width': 1280, 'height': 800}), record_video_dir=str(folder), service_workers='block')
                 context.set_default_timeout(4000)
-                # Browser routing is defense in depth, not host network isolation.
                 origin = config['base_url']
-                context.route('**/*', lambda route: route.continue_() if route.request.url.startswith(origin + '/') else route.abort())
+
+                def route_request(route):
+                    # Browser routing is defense in depth, not host network isolation.
+                    request = route.request
+                    if not request.url.startswith(origin + '/'):
+                        return route.abort()
+                    fault = faults.match(request.method, urlparse(request.url).path)
+                    if not fault:
+                        return route.continue_()
+                    try:
+                        if fault['action'] == 'delay_request':
+                            faults.hit(fault, request.url)
+                            page.wait_for_timeout(fault['ms'])
+                            return route.continue_()
+                        if fault['action'] == 'drop_response':
+                            # The request really reaches the server; the browser never sees the answer.
+                            status = route.fetch().status
+                            faults.hit(fault, request.url, request, upstream_status=status)
+                        else:
+                            faults.hit(fault, request.url, request)
+                        route.abort('failed')
+                    except Exception as exc:
+                        faults.record({'kind': 'network', 'url': request.url, 'message': f'fault injection failed: {exc}'})
+                        route.abort('failed')
+                context.route('**/*', route_request)
                 context.tracing.start(screenshots=True, snapshots=True, sources=False)
                 page = context.new_page()
-                page.on('pageerror', lambda err: events.append({'kind': 'pageerror', 'message': str(err)}))
-                page.on('console', lambda msg: events.append({'kind': 'console', 'message': msg.text}) if msg.type == 'error' else None)
-                page.on('requestfailed', lambda req: events.append({'kind': 'network', 'url': req.url, 'message': req.failure}))
-                page.on('response', lambda res: events.append({'kind': 'http', 'url': res.url, 'status': res.status}) if res.status >= 400 else None)
+                page.on('pageerror', lambda err: faults.record({'kind': 'pageerror', 'message': str(err)}))
+                page.on('console', lambda msg: faults.record({'kind': 'console', 'message': msg.text, 'url': msg.location.get('url', '')}) if msg.type == 'error' else None)
+                page.on('requestfailed', lambda req: faults.record({'kind': 'network', 'url': req.url, 'message': req.failure}, req))
+                page.on('response', lambda res: faults.record({'kind': 'http', 'url': res.url, 'status': res.status}) if res.status >= 400 else None)
+                index = 0
                 try:
                     for index, step in enumerate(flow['steps'], 1):
                         action = step['action']
+                        faults.step = index
                         locator = page.locator(step['selector']) if 'selector' in step else None
                         if action == 'goto': page.goto(origin + step['path'])
                         elif action == 'reload': page.reload()
@@ -150,9 +389,24 @@ def run_browser(config, root, out, report):
                         elif action == 'usable':
                             expect(locator).to_be_visible()
                             locator.click(trial=True)  # Checks occlusion and actionability without activation.
+                        elif action == 'offline':
+                            faults.declare(step)
+                            context.set_offline(True)
+                        elif action == 'online':
+                            context.set_offline(False)
+                            faults.lift(action)
+                        elif action in REQUEST_FAULTS:
+                            faults.declare(step)
+                        elif action == 'clear_faults':
+                            faults.lift(action)
+                        elif action == 'accessibility':
+                            run_axe(page, axe_source, folder, index, step.get('impact', 'serious'), result['accessibility'])
                         page.screenshot(path=str(folder / f'step-{index}.png'), full_page=True)
-                    if events:
-                        raise AssertionError('Browser errors were observed; inspect events.json')
+                    unexpected, unused = faults.resolve()
+                    if unexpected:
+                        raise AssertionError(f'Browser errors were observed ({len(unexpected)} not caused by an injected fault); inspect events.json')
+                    if unused:
+                        raise AssertionError('An injected fault never triggered, so its scenario was not exercised: ' + describe_step(unused[0]) + f' (declared at step {unused[0]["start"]})')
                 except Exception as exc:
                     result['status'] = 'fail'
                     result['error'] = f'Step {index}: {exc}'
@@ -160,7 +414,9 @@ def run_browser(config, root, out, report):
                 finally:
                     context.tracing.stop(path=str(folder / 'trace.zip'))
                     context.close()
-                    (folder / 'events.json').write_text(json.dumps(events, indent=2))
+                    faults.resolve()
+                    result['faults'] = faults.summary()
+                    (folder / 'events.json').write_text(json.dumps(faults.events, indent=2))
                     result['artifacts'] = {str(p.relative_to(out)): hashlib.sha256(p.read_bytes()).hexdigest() for p in folder.iterdir() if p.is_file()}
                     save_report(out, report)
             browser.close()
