@@ -513,6 +513,13 @@ def report_time(text):
     return parsed.timestamp()
 
 
+def epoch_placeholder(text):
+    """True for the exact Unix epoch (1970-01-01T00:00:00, any fraction of zero, Z or +00:00 or no zone).
+    jest-junit writes it as the timestamp of a suite that failed to load: it is a placeholder for "no time",
+    not a time this report claims. Any other old time still counts."""
+    return bool(re.fullmatch(r'\s*1970-01-01T00:00:00(\.0+)?(Z|[+-]00:?00)?\s*', text or ''))
+
+
 def refuse_older(times, since, where):
     """Refuse a report whose own recorded times say it ran before this run started (2 s slack)."""
     known = [t for t in times if t is not None]
@@ -562,19 +569,70 @@ def refuse_declarations(data):
         raise BadInput('report contains a DOCTYPE or ENTITY declaration; not accepted')
     except expat.ExpatError as error:
         raise BadInput('report is not valid XML: ' + sanitize(error, 120))
+    except (LookupError, ValueError) as error:
+        raise BadInput('report declares an XML encoding that cannot be read: ' + sanitize(error, 120))
 
 
-def junit_results(data, since=None):
+# A colour or cursor code: ESC (raw or as a reference), "[", digits and semicolons, then one letter. Only
+# letters end it, so a code cut off before its letter can never take a "]", ">" or "-" of the markup after it.
+ANSI_BYTES = re.compile(rb'(?:\x1b|&#0*27;|&#[xX]0*1[bB];)\[[0-9;]*[A-Za-z]')
+# What the markup is made of. Cleaning must leave each count unchanged, or the report is refused.
+DELIMITERS = (b'<', b'>', b']]>', b'-->', b'<!--', b'<![CDATA[')
+FORBIDDEN_BYTES = re.compile(rb'[\x00-\x08\x0b\x0c\x0e-\x1f]')
+FORBIDDEN_REFS = re.compile(rb'&#(?:[xX]0*(?:[0-8bBcC]|1[0-9a-fA-F]|[eEfF])|0*(?:[0-8]|1[124-9]|2[0-9]|3[01]));')
+ASCII_COMPATIBLE = re.compile(rb'(?:utf-?8|us-ascii|ascii|iso[-_]?8859[-_]?\d+|latin[-_]?\d|(?:windows|cp)-?125\d)$', re.I)
+
+
+def clean_xml(data):
+    """Replace the characters XML 1.0 forbids (C0 controls other than tab, line feed and carriage return),
+    as raw bytes and as character references, with any ANSI colour sequence they start, by one space each.
+    Reporters copy a coloured assertion message into the XML as is, and one such character makes the whole
+    report unreadable.
+
+    Test-controlled text must never change the markup around it, or a failing test case could turn into
+    comment or CDATA text and vanish. So: a space, never nothing, because deleting would join the bytes on
+    either side (`-<BEL>->` in a comment, `]]<ESC>[0m>` in CDATA would become `-->` or `]]>`); a colour code
+    ends only at a letter, so a cut-off one cannot swallow a following `]` or `>`; and, whatever the patterns
+    match, the counts of `<`, `>`, `]]>`, `-->`, `<!--` and `<![CDATA[` must be the same after cleaning as
+    before, or the report is refused.
+
+    Only in documents whose encoding keeps those bytes as those characters: no UTF-16 or UTF-32 byte-order
+    mark or NUL in the first bytes, and no declared encoding other than UTF-8, ASCII or an 8-bit Latin one.
+    Declarations are still refused afterwards exactly as before. Returns (data, number replaced)."""
+    head = data[:4]
+    if head.startswith((b'\xff\xfe', b'\xfe\xff')) or b'\x00' in head:
+        return data, 0
+    declared = re.match(rb'(?:\xef\xbb\xbf)?\s*<\?xml[^>]*?encoding\s*=\s*["\']([^"\']*)["\']', data[:200])
+    if declared and not ASCII_COMPATIBLE.match(declared.group(1).strip()):
+        return data, 0
+    removed, original = 0, data
+    for pattern in (ANSI_BYTES, FORBIDDEN_BYTES, FORBIDDEN_REFS):
+        data, count = pattern.subn(b' ', data)
+        removed += count
+    if removed and any(original.count(d) != data.count(d) for d in DELIMITERS):
+        raise BadInput('report contains control characters that XML does not allow, and removing them would '
+                       'change its markup; not accepted')
+    return data, removed
+
+
+def junit_results(data, since=None, notes=None):
+    data, removed = clean_xml(data)
+    if removed and notes is not None:
+        notes.append(f'removed {removed} control character(s) or terminal colour code(s) that XML does not allow '
+                     '(each replaced by a space) before reading the report')
     refuse_declarations(data)
     try:
         root = ET.fromstring(data)
     except ET.ParseError as error:
         raise BadInput('report is not valid XML: ' + sanitize(error, 120))
+    except (LookupError, ValueError) as error:
+        raise BadInput('report declares an XML encoding that cannot be read: ' + sanitize(error, 120))
     if root.tag not in ('testsuites', 'testsuite'):
         raise BadInput(f'not a JUnit report: root element is <{sanitize(root.tag, 40)}>')
     if since is not None:
         suites = [root] + [s for s in root.iter('testsuite') if s is not root]
-        refuse_older([report_time(s.get('timestamp')) for s in suites if s.get('timestamp')], since,
+        refuse_older([report_time(s.get('timestamp')) for s in suites
+                      if s.get('timestamp') and not epoch_placeholder(s.get('timestamp'))], since,
                      'testsuite timestamp')
     results = []
     for case in root.iter('testcase'):
@@ -583,12 +641,41 @@ def junit_results(data, since=None):
         for tag, label in (('error', 'error'), ('failure', 'failed'), ('skipped', 'skipped')):
             if tag in kids:
                 outcome = label
-                message = kids[tag].get('message') or (kids[tag].text or '')
+                message = element_message(kids[tag])
+                if tag == 'skipped' and kids[tag].get('type') == 'pytest.xfail':
+                    # pytest writes an expected failure as <skipped type="pytest.xfail">: a test that failed
+                    # under an xfail marker, or that called pytest.xfail() part-way. xfail(run=False) is
+                    # written the same way with a message starting "[NOTRUN]", but so is an xfail that ran
+                    # whose author's reason starts with that text: nothing in the file tells them apart.
+                    # Unsure, it is never treated as a skip (which --allow-skips would drop): it is an
+                    # expected failure that may not have run, not passed. A non-strict xpass is written as a
+                    # plain pass and a strict one as a <failure>, so those keep pytest's own result.
+                    outcome = 'xfail-notrun' if (kids[tag].get('message') or '').lstrip().startswith('[NOTRUN]') \
+                        else 'xfail'
                 break
         results.append({'name': case.get('name') or '(unnamed test)', 'group': case.get('classname') or '',
                         'outcome': outcome, 'message': message})
     results.extend(junit_suite_errors(root))
     return results
+
+
+def element_message(element):
+    """The message attribute and the body of a JUnit <failure>, <error> or <skipped>, both kept.
+
+    A short attribute often says only what kind of thing failed ("collection failure", "test failed") while
+    the body holds the cause. Messages are capped later, so from the body take its first line and its last
+    line (where Python tracebacks and pytest's "E " lines put the exception), skipping what the attribute
+    already says. With no attribute, the whole body is the message, as before."""
+    message = ' '.join((element.get('message') or '').split())
+    body = element.text or ''
+    lines = [line.strip() for line in body.splitlines() if re.search(r'\w\w', line)]  # not a lone "}"
+    if not message:
+        return body
+    detail = []
+    for line in lines[:1] + lines[-1:] if len(lines) > 1 else lines:
+        if line not in message and line not in detail:
+            detail.append(line)
+    return message + (': ' + ' ... '.join(detail) if detail else '')
 
 
 def count_attr(element, name):
@@ -610,7 +697,7 @@ def junit_suite_errors(root):
             if child.tag in ('error', 'failure'):
                 found.append({'name': f'suite {label} runs without errors outside its test cases', 'group': '',
                               'outcome': 'error',
-                              'message': child.get('message') or (child.text or '') or f'<{child.tag}> on the suite'})
+                              'message': element_message(child) or f'<{child.tag}> on the suite'})
         declared = count_attr(suite, 'errors') + count_attr(suite, 'failures')
         failing = sum(1 for case in suite.iter('testcase') if any(c.tag in ('error', 'failure') for c in case))
         if declared > failing:
@@ -618,6 +705,17 @@ def junit_suite_errors(root):
                           'outcome': 'error',
                           'message': f'the suite reports {declared} errors and failures but only {failing} '
                                      'test cases failed'})
+    if root.tag == 'testsuites':
+        # The root's own counts are the only trace some producers leave of a test file that failed outside
+        # its cases. A test count is not used: reporters disagree on whether skipped or todo tests count.
+        declared = count_attr(root, 'errors') + count_attr(root, 'failures')
+        failing = sum(1 for case in root.iter('testcase') if any(c.tag in ('error', 'failure') for c in case))
+        failing += sum(1 for suite in suites for child in suite if child.tag in ('error', 'failure'))
+        if declared > failing and not found:
+            found.append({'name': 'every test file runs without errors outside its test cases', 'group': '',
+                          'outcome': 'error',
+                          'message': f'the report counts {declared} errors and failures but only {failing} '
+                                     'are recorded in it'})
     return found
 
 
@@ -625,6 +723,8 @@ def json_results(data, since):
     text = data.decode('utf-8', errors='replace')
     try:
         doc = json.loads(text)
+    except RecursionError:
+        raise BadInput('report is nested too deeply to read')
     except ValueError:
         doc = None
         events = []
@@ -634,7 +734,7 @@ def json_results(data, since):
                 continue
             try:
                 item = json.loads(line)
-            except ValueError:
+            except (ValueError, RecursionError):
                 continue
             if isinstance(item, dict) and 'Action' in item:
                 events.append(item)
@@ -813,6 +913,14 @@ def to_assertions(results, allow_skips, case_ids, check_ids):
             if allow_skips:
                 continue
             observed, passed = 'skipped: the test did not run', False
+        elif r['outcome'] in ('xfail', 'xfail-notrun'):
+            # Never a pass of the flow, and not a skip either, so --allow-skips does not drop it.
+            message = sanitize(r['message'], MESSAGE_CAP)
+            observed = ('expected failure (xfail): pytest reports it as expected to fail, not as passed'
+                        + ('; it may not have run ("[NOTRUN]" is written both for xfail(run=False) and for a '
+                           'reason that starts with it)' if r['outcome'] == 'xfail-notrun' else '')
+                        + (': ' + message if message else ''))
+            passed = False
         else:
             message = sanitize(r['message'], MESSAGE_CAP)
             observed = r['outcome'] + (': ' + message if message else '')
@@ -832,11 +940,20 @@ def to_assertions(results, allow_skips, case_ids, check_ids):
 def convert(args, kind):
     since = parse_since(args.since)
     data = load_report(args.report, since)
-    results = junit_results(data, since) if kind == 'junit' else json_results(data, since)
+    notes = []
+    try:
+        results = junit_results(data, since, notes) if kind == 'junit' else json_results(data, since)
+    except RecursionError:
+        raise BadInput('report is nested too deeply to read')
     assertions, skipped = to_assertions(results, args.allow_skips, args.case_id, args.check_id)
+    for note in notes:
+        print('ct-adopt: note: ' + note, file=sys.stderr)
     out = args.out or os.environ.get('CT_ASSERTIONS_FILE')
     failing = sum(1 for a in assertions if not a['passed'])
     summary = f'{len(assertions)} assertions, {failing} not passed, {skipped} skipped' + (' (omitted by --allow-skips)' if args.allow_skips and skipped else '')
+    expected_failures = sum(1 for r in results if r['outcome'] in ('xfail', 'xfail-notrun'))
+    if expected_failures:
+        summary += f', {expected_failures} expected failure(s) (xfail), counted as not passed'
     if out:
         atomic_json(out, assertions)
         print('ct-adopt: wrote ' + summary, file=sys.stderr)
