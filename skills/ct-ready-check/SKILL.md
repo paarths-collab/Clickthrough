@@ -68,7 +68,10 @@ session with `ct-run`.
    agent-reported, not a rerunnable test, and it does not count toward READY
    unless the gate is run with `--accept-agent-reported`.
 
-If you find a break, fix it and walk that goal again from step 3.
+If you find a break, fix it and walk that goal again from step 3. Do not
+weaken, skip or delete an existing test in `clickthrough-tests/` to make a
+flow pass: fix the product, or say why the test is wrong. `ct-guard.py`
+flags edits to `clickthrough-tests/` in CI (the Clickthrough CI template runs it).
 
 ## What to say
 

@@ -64,7 +64,11 @@ watch the product fail or not, and keep a test that shows which. Read
    - Add the bug to `.clickthrough/bugs.yaml` with `how_known: ran`, its flow
      ids and the proof paths. Set `links.flow` and `links.bug` in the complaint.
    - Hand the bug to `ct-fix`. Do not fix it here. The test stays after the
-     fix as a regression check, never deleted or weakened to pass.
+     fix as a regression check, never deleted or weakened to pass. Two
+     checks hold this: `ct-check.py` reports a fixed bug whose flow or test
+     file is gone, and `ct-history.py bugs --fail-on test_changed` exits 3
+     when the test changed, moved or went missing since the run that proved
+     the fix.
 
 8. **Report.** Give the outcome, the evidence path or missing items, and the
    ids created. Say which parts ran and which were only traced in code.

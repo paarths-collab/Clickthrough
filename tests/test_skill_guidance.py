@@ -84,5 +84,34 @@ class SlashEntryPointTests(unittest.TestCase):
         self.assertIn("v2.1.275", text)
 
 
+class FixRecordTests(unittest.TestCase):
+    def test_fix_records_the_bug_as_fixed_in_the_bug_register(self):
+        step = section(read("skills/ct-fix/SKILL.md"), "For each finding, in order")
+        record = step[step.index("6. **Record it.**"):step.index("7. **")]
+        self.assertIn("`.clickthrough/bugs.yaml`", record)
+        self.assertIn("`status: fixed`", record)
+        self.assertIn("`fixed_in:", record)
+        self.assertIn("keeps its `flows`", record)
+        self.assertIn("ct-history.py bugs --fail-on unverified_fix,test_changed", record)
+        # fixed_in belongs to the bug, never to the flow.
+        flows_part = record[:record.index("`.clickthrough/bugs.yaml`")]
+        self.assertNotIn("fixed_in", flows_part)
+
+    def test_fail_on_values_the_skill_names_exist(self):
+        history = read("scripts/ct-history.py")
+        allowed = re.search(r"^FAIL_ON = \((.*?)\)", history, re.M).group(1)
+        for value in ("unverified_fix", "test_changed"):
+            self.assertIn("'%s'" % value, allowed)
+
+    def test_building_session_may_not_loosen_a_test(self):
+        text = read("skills/ct-ready-check/SKILL.md")
+        self.assertRegex(text, r"Do not\s+weaken, skip or delete an existing test in `clickthrough-tests/`")
+
+    def test_repro_names_the_checks_that_keep_the_test(self):
+        text = read("skills/ct-repro/SKILL.md")
+        self.assertIn("ct-history.py bugs --fail-on test_changed", text)
+        self.assertIn("`ct-check.py` reports a fixed bug", text)
+
+
 if __name__ == "__main__":
     unittest.main()
