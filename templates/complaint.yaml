@@ -1,0 +1,50 @@
+# One complaint record: a user report, the attempts to reproduce it, and the
+# outcome. Copy to .clickthrough/complaints/<id>.yaml and fill it in with ct-repro.
+#
+# Keep personal data out. Replace names, emails, account ids and tokens with
+# placeholders such as <customer>. `reported_text` is the sanitised report as
+# given, not a summary.
+#
+# Outcome rules: `reproduced` needs evidence from a run in `attempts`. Never
+# write `reproduced` from a trace, a code reading or the reporter's word alone.
+# `not_reproduced` is not "works": list what was tried.
+version: 1
+complaint:
+  id: ""                       # C001, next free number in .clickthrough/complaints/
+  received: ""                 # date the report arrived, YYYY-MM-DD
+  channel: ""                  # support email, chat, issue tracker, call notes
+  reported_text: ""            # sanitised, verbatim report
+  reporter_role: ""            # role only, e.g. "member of a team", never a name or identity
+  severity_as_reported: ""     # what the reporter called it, if they said
+  observed: []                 # facts the reporter saw, did or got
+#    - "Invoice page showed a total of 0 after saving"
+  assumed: []                  # the reporter's theory of the cause; not used to reproduce
+#    - "The discount code is ignored"
+  prerequisites:
+    known: []                  # stated in the report, with the value given
+#    - {item: role, value: "admin in a team with two members"}
+    missing: []                # not stated; looked for in product or code first
+#    - {item: "plan or feature flags", looked_in: "seed config, flag file", found: false}
+    asked_human: null          # the single question sent, once, and the reply
+  local_state:                 # how the state was rebuilt in the local test copy
+    stack: ""                  # clickthrough-tests/stack, or the seed used
+    seed_steps: []
+#    - "seed: team with two members, one with 40 invoices"
+    device: ""                 # browser, width, locale, time zone, if they matter
+  attempts: []                 # one entry per run, in order; keep failed attempts too
+#    - id: A1
+#      state: "seed team-two-members, admin account"
+#      steps: ["sign in as admin", "open invoices", "save invoice with discount"]
+#      saw: "total shown as 0"
+#      outcome: reproduced    # reproduced | not_reproduced | error
+#      evidence: [".clickthrough/runs/<run-id>/evidence/A1/failure.png"]
+  final:
+    outcome: ""                # reproduced | not_reproduced | cannot_tell
+    reason: ""                 # one line; for cannot_tell, the exact missing item
+    evidence: []               # run artifacts; required when outcome is reproduced
+    run_id: ""                 # the run that produced the evidence
+  links:
+    flow: ""                   # flow id in .clickthrough/flows.yaml, e.g. F031
+    bug: ""                    # bug id in .clickthrough/bugs.yaml, e.g. B001
+    test_file: ""              # regression test in clickthrough-tests/
+    decisions: ""              # decisions.md entry, if any
