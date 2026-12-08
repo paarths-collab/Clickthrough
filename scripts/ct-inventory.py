@@ -2298,6 +2298,8 @@ def main():
         if len(diagnostics) > 50:
             out.append(f"- ... {len(diagnostics) - 50} more (use --json for all)")
         text = "\n".join(out) + "\n"
+    # a name that is not valid text (a lone surrogate from a file name or a runtime export) is shown escaped
+    text = text.encode("utf-8", "backslashreplace").decode("utf-8")
     if args.out:
         with open(args.out, "w", encoding="utf-8") as handle:
             handle.write(text)

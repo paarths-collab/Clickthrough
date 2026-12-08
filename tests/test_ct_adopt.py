@@ -976,11 +976,24 @@ class ConvertTest(TempProject):
         for name, kind, text, needle in cases:
             with self.subTest(name):
                 result, data = self.convert(self.report(text, name), kind)
-                self.assertEqual(result.returncode, 1, result.stderr)
                 self.assertNotIn('Traceback', result.stderr)
+                self.assertIsNone(data)
+                if kind == 'from-json' and self.parses(text):
+                    # this Python reads that depth, so the report is refused for what it holds instead
+                    self.assertIn(result.returncode, (1, 3), result.stderr)
+                    self.assertRegex(result.stderr, r'ct-adopt: (error|refused):')
+                    continue
+                self.assertEqual(result.returncode, 1, result.stderr)
                 self.assertIn('ct-adopt: error:', result.stderr)
                 self.assertIn(needle, result.stderr)
-                self.assertIsNone(data)
+
+    @staticmethod
+    def parses(text):
+        try:
+            json.loads(text)
+        except (RecursionError, MemoryError, ValueError):
+            return False
+        return True
 
     def test_json_that_is_not_a_known_report_or_has_no_tests(self):
         for label, text, code in (('unknown shape', '{"hello": 1}', 1), ('garbage', 'not json at all', 1),

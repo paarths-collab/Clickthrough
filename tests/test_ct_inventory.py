@@ -1088,7 +1088,9 @@ class TestReviewFindings(unittest.TestCase):
             os.makedirs(project)
             for extra in (["--json"], []):
                 with self.subTest(extra=extra):
-                    out = subprocess.run([sys.executable, SCRIPT, project, "--runtime", export, *extra], capture_output=True)
+                    # a strict UTF-8 stdout, as under a UTF-8 locale: the lenient C-locale handler would hide a crash
+                    out = subprocess.run([sys.executable, SCRIPT, project, "--runtime", export, *extra], capture_output=True,
+                                         env={**os.environ, "PYTHONIOENCODING": "utf-8:strict"})
                     self.assertEqual(out.returncode, 0, out.stderr[-400:].decode("utf-8", "replace"))
         digest, count = inventory.items_digest([{"kind": "route", "what": "GET /caf\udce9", "where": "runtime:1", "source": "runtime"}], [])
         self.assertEqual((len(digest), count), (64, 1))
