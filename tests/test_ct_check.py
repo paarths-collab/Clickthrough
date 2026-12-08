@@ -272,10 +272,36 @@ class CheckTest(unittest.TestCase):
                 atomic_json(ct / run_id / "evidence/a1/result.json", dict(copied, run_id=run_id, **changes))
         return mutate
 
-    def serious_fix_named(self, run_id, mutate):
+    def serious_fix_named(self, run_id, mutate, *extra):
         bug = {"id": "B9", "title": "Other tenants' invoices visible", "severity": "critical", "status": "fixed",
                "how_known": "traced", "flows": ["F1"], "fixed_in": {"commit": "x", "run": run_id}}
-        return self.run_check(self.PROVEN, bugs=[bug], mutate=mutate, extra_args=["--require-ready"])
+        return self.run_check(self.PROVEN, bugs=[bug], mutate=mutate, extra_args=["--require-ready", *extra])
+
+    @staticmethod
+    def walked_failure_before_the_fix(root):
+        """Run r0, on an older product, holds only an agent-reported failure of F1; r1 holds the executed pass."""
+        ct = root / ".clickthrough/runs"
+        atomic_json(ct / "r0/run.json", dict(json.loads((ct / "r1/run.json").read_text()), run_id="r0", product_sha256="old"))
+        receipt = json.loads((ct / "r1/evidence/F1/result.json").read_text())
+        for key in ("command", "exit_code", "test_file", "test_sha256"):
+            receipt.pop(key, None)
+        receipt.update(run_id="r0", product_sha256="old", status="fail", evidence_source="agent_reported",
+                       recorded_at="2025-12-31T00:00:00Z", steps=[{"do": "open home", "saw": "an error"}],
+                       assertions=[{"expected": "home visible", "observed": "error", "passed": False,
+                                    "case_ids": ["S1-C1", "G1-C1"]}])
+        atomic_json(ct / "r0/evidence/a1/result.json", receipt)
+
+    def test_a_fix_proven_only_against_a_walked_failure_needs_accept_agent_reported(self):
+        code, out = self.serious_fix_named("r1", self.walked_failure_before_the_fix)
+        self.assertEqual(code, 1, out)
+        self.assertIn("F1: the only failure before the fix is agent-reported; it counts only with "
+                      "--accept-agent-reported", out)
+
+    def test_a_fix_proven_against_a_walked_failure_counts_with_the_flag_and_says_so(self):
+        code, out = self.serious_fix_named("r1", self.walked_failure_before_the_fix, "--accept-agent-reported")
+        self.assertEqual((code, self.verdict(out)), (0, "READY"), out)
+        self.assertIn("bug B9: fixed_in.run 'r1' proves the fix of F1 only against an agent-reported failure, "
+                      "accepted with --accept-agent-reported", out)
 
     def test_the_run_that_found_a_serious_bug_does_not_prove_its_fix(self):
         failing = {"status": "fail", "exit_code": 1, "recorded_at": "2025-12-31T00:00:00Z",

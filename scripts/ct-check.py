@@ -272,19 +272,20 @@ NOT_ON_RECORD = ("is not a run on record (no .clickthrough/runs/<run>/run.json a
                  "name the run that proved the fix")
 # ct-history.py bugs verdicts under which an executed pass in fixed_in.run closes a serious bug: verified,
 # or nothing failed before the fix (a bug only traced or read). fix_agent_reported_only is accepted only
-# when no executed test failed before the fix (only a walk did); see fix_proof_problem.
+# with --accept-agent-reported and when no executed test failed before the fix (only a walk did).
 FIX_ACCEPTED = ("fix_verified", "no_failing_run_before_fix", "fix_agent_reported_only")
 
 
-def fix_proof_problem(root, bug_flows, run_id):
-    """Why fixed_in.run does not prove a serious bug's fix, or None when it does.
+def fix_proof_problem(root, bug_flows, run_id, accept_agent_reported=False):
+    """(why fixed_in.run does not prove a serious bug's fix or None, a warning or None).
 
     The run must hold, for one of the bug's flows, a receipt that ct-history.py accepts (live and valid, or in
     its ledger) of an executed pass; no executed failure of that flow may share that pass's product fingerprint
     (the run that found the bug, a flaky rerun); and ct-history.py bugs, anchored on that run, must not read the
-    flow as regressed, unstable, unproven or proven only by agent-reported results. A run.json alone is not proof."""
+    flow as regressed, unstable or unproven. When the only failure before the fix is agent-reported, the fix
+    counts only with accept_agent_reported, and then with a warning. A run.json alone is not proof."""
     if not isinstance(run_id, str) or not run_id or "/" in run_id or "\\" in run_id or run_id in (".", ".."):
-        return NOT_ON_RECORD
+        return NOT_ON_RECORD, None
     import importlib.util
     spec = importlib.util.spec_from_file_location("ct_history", os.path.join(os.path.dirname(os.path.abspath(__file__)), "ct-history.py"))
     history = importlib.util.module_from_spec(spec)
@@ -292,11 +293,11 @@ def fix_proof_problem(root, bug_flows, run_id):
     try:
         facts = list(history.merged_history(Path(root))[0].values())
     except history.Invalid as exc:
-        return f"cannot be checked: {exc}"
+        return f"cannot be checked: {exc}", None
     if not any(f["run_id"] == run_id for f in facts) and not os.path.isfile(
             os.path.join(root, ".clickthrough", "runs", run_id, "run.json")):
-        return NOT_ON_RECORD
-    reasons = [] if bug_flows else ["the bug lists no flow"]
+        return NOT_ON_RECORD, None
+    reasons, warning = ([] if bug_flows else ["the bug lists no flow"]), None
     for fid in bug_flows:
         seq = sorted((f for f in facts if f["flow_id"] == fid), key=history.order)
         passes = [f for f in seq if f["run_id"] == run_id and f["status"] == "pass" and f["evidence_source"] == EXECUTED]
@@ -314,10 +315,19 @@ def fix_proof_problem(root, bug_flows, run_id):
                    and history.order(f) < fix_at for f in seq):
                 reasons.append(f"{fid}: {history.BUG_TEXT[verdict]}")
                 continue
+            if not accept_agent_reported:
+                reasons.append(f"{fid}: the only failure before the fix is agent-reported; it counts only "
+                               "with --accept-agent-reported")
+                continue
+            warning = (f"fixed_in.run {run_id!r} proves the fix of {fid} only against an agent-reported failure, "
+                       "accepted with --accept-agent-reported")
+            continue
         if verdict in FIX_ACCEPTED:
-            return None
+            return None, None
         reasons.append(f"{fid}: {history.BUG_TEXT[verdict]}")
-    return "does not prove the fix (" + "; ".join(reasons) + "); run a flow that shows the fix and name that run"
+    if warning:
+        return None, warning
+    return ("does not prove the fix (" + "; ".join(reasons) + "); run a flow that shows the fix and name that run"), None
 
 
 def main():
@@ -672,7 +682,10 @@ def main():
                             err(f"bug {b.get('id')}: a {b.get('severity')} bug marked fixed lists no flow; add the "
                                 "flow that proves the fix to flows.yaml and to the bug's `flows`, run it, and "
                                 "name that run in fixed_in.run")
-                        problem = fix_proof_problem(root, b.get("flows") or [], fixed.get("run"))
+                        problem, note = fix_proof_problem(root, b.get("flows") or [], fixed.get("run"),
+                                                          args.accept_agent_reported)
+                        if note:
+                            warn(f"bug {b.get('id')}: {note}")
                         if problem:
                             err(f"bug {b.get('id')}: fixed_in.run {fixed.get('run')!r} {problem}")
                 if b.get("status") == "duplicate" and (b.get("duplicate_of") not in bug_ids or b.get("duplicate_of") == b.get("id")):

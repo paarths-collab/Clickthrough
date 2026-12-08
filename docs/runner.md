@@ -148,7 +148,9 @@ One policy applies to reports and CI:
   `run.json` alone, the run that found the bug, or a pass on a product
   fingerprint where an executed test of the flow failed does not prove the
   fix, and `ct-history.py bugs` must not read the flow as regressed, unstable
-  or proven only by agent-reported results. A bug only
+  or unproven. When the only failure before the fix is agent-reported (no
+  executed test failed before it), the fix counts only with
+  `--accept-agent-reported`, and the gate warns that it did. A bug only
   traced or read is closed by adding the flow that proves the fix and running it.
 - P0 failures mean NOT READY. Every catalogued flow must actually run; blocked
   and traced flows are reported separately, never counted as executed.
