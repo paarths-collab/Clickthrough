@@ -14,7 +14,7 @@ from pathlib import Path
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CHECK = os.path.join(ROOT, "scripts", "ct-check.py")
 sys.path.insert(0, os.path.join(ROOT, "scripts"))
-from ct_core import CATEGORIES, identity, digest, flow_digest, atomic_json
+from ct_core import CATEGORIES, identity, digest, flow_digest, atomic_json, support_digest
 _spec = importlib.util.spec_from_file_location("ct_check", CHECK)
 CT = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(CT)
@@ -89,7 +89,7 @@ class CheckTest(unittest.TestCase):
                 last = f.setdefault("last_run", {})
                 last.setdefault("result", ".clickthrough/runs/r1/evidence/" + f["id"] + ".json")
                 evidence = [p for p in last.get("evidence", []) if (root / p).is_file()]
-                atomic_json(root / last["result"], {"version": 1, **source, "flow_id": f["id"], "flow_sha256": flow_digest(f), "status": f["status"], "run_id": "r1", "test_file": f.get("test_file"), "test_sha256": digest(root / f["test_file"]) if f.get("test_file") and (root / f["test_file"]).is_file() else "", "environment": {"target": "local"}, "recorded_at": "2026-01-01T00:00:00Z", "command": ["test"], "exit_code": 0 if f["status"] == "pass" else 1, "assertions": [{"expected": "home visible", "observed": "home", "passed": f["status"] == "pass", "case_ids": [e["id"] + "-C1" for e in registry.get("surfaces", []) + registry.get("goals", []) if e["id"] in f.get("surfaces", []) or e["id"] == f.get("goal")]}], "artifacts": [{"path": p, "sha256": digest(root / p)} for p in evidence]})
+                atomic_json(root / last["result"], {"version": 1, **source, "flow_id": f["id"], "flow_sha256": flow_digest(f), "status": f["status"], "run_id": "r1", "test_file": f.get("test_file"), "test_sha256": digest(root / f["test_file"]) if f.get("test_file") and (root / f["test_file"]).is_file() else "", "test_support_sha256": support_digest(root, registry), "environment": {"target": "local", "stubs": (registry.get("run") or {}).get("stubs", [])}, "recorded_at": "2026-01-01T00:00:00Z", "command": ["test"], "exit_code": 0 if f["status"] == "pass" else 1, "assertions": [{"expected": "home visible", "observed": "home", "passed": f["status"] == "pass", "case_ids": [e["id"] + "-C1" for e in registry.get("surfaces", []) + registry.get("goals", []) if e["id"] in f.get("surfaces", []) or e["id"] == f.get("goal")]}], "artifacts": [{"path": p, "sha256": digest(root / p)} for p in evidence]})
             (root / ".clickthrough/flows.yaml").write_text(yaml.safe_dump(registry))
             if approve:
                 approve_fixture(root, registry)

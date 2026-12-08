@@ -124,6 +124,42 @@ def identity(root):
             'product_sha256': h.hexdigest()}
 
 
+# Folders that hold flow tests and whatever they share: helpers, fixtures, configuration.
+SUPPORT_DIRS = ('clickthrough-tests', 'userflow-tests')
+# Tool output inside those folders: never part of what a test depends on.
+SUPPORT_SKIPPED = GENERATED | {'.results', 'test-results', 'playwright-report'}
+
+
+def support_digest(root, registry):
+    """Hash of the test support files: every file under SUPPORT_DIRS that Git tracks or does not ignore
+    (a plain walk outside Git), except generated output and the `test_file` of any flow. A receipt
+    records it as `test_support_sha256`, so a changed shared helper stales every receipt it could
+    have affected. A flow's own test file is bound separately (`test_sha256`), so editing one flow's
+    test does not stale the others."""
+    root = Path(root).resolve()
+    flows = registry.get('flows') if isinstance(registry, dict) else None
+    own = {os.path.normpath(f['test_file']) for f in flows or []
+           if isinstance(f, dict) and isinstance(f.get('test_file'), str) and f['test_file']}
+    result = subprocess.run(['git', '-C', str(root), 'ls-files', '-z', '--cached', '--others', '--exclude-standard',
+                             '--', *SUPPORT_DIRS], capture_output=True)
+    if result.returncode == 0:
+        names = set(os.fsdecode(result.stdout).split('\0')) - {''}
+    else:
+        names = set()
+        for folder in SUPPORT_DIRS:
+            for directory, dirs, files in os.walk(root / folder):
+                dirs[:] = [d for d in dirs if d not in SUPPORT_SKIPPED]
+                names.update(str((Path(directory) / f).relative_to(root)) for f in files)
+    h = hashlib.sha256()
+    for name in sorted(names):
+        path = root / name
+        if set(Path(name).parts) & SUPPORT_SKIPPED or os.path.normpath(name) in own or path.is_dir():
+            continue
+        value = ('symlink:' + os.readlink(path)) if path.is_symlink() else (digest(path) if path.is_file() else 'deleted')
+        h.update(name.encode() + b'\0' + value.encode() + b'\0')
+    return h.hexdigest()
+
+
 def redact(value, extra_keys=(), patterns=()):
     if isinstance(value, dict):
         return {k: '<redacted>' if SECRET_KEY.search(str(k)) or str(k).lower() in extra_keys
@@ -565,9 +601,19 @@ def executed_failures(root):
     return [found[k] for k in sorted(found)]
 
 
-def evidence_errors(root, flow, current):
-    """Verify a receipt. Detects drift, not dishonest assertions."""
+def evidence_errors(root, flow, current, registry=None, support=None):
+    """Verify a receipt. Detects drift, not dishonest assertions.
+
+    `registry` (read from the project when not given) supplies run.stubs; `support` is
+    support_digest(root, registry), computed here when not given. Pass both when checking many flows."""
     errors = []
+    if registry is None:
+        try:
+            registry = read_registry(root)
+        except Exception:  # the caller reports an unreadable registry; without it stubs and helpers are not compared
+            registry = None
+    if support is None and registry is not None:
+        support = support_digest(root, registry)
     fid = flow.get('id')
     last = flow.get('last_run') or {}
     try:
@@ -595,11 +641,18 @@ def evidence_errors(root, flow, current):
             errors.append(f'{fid}: result does not belong to recorded run')
         if not isinstance(receipt.get('environment'), dict) or not receipt['environment'].get('target'):
             errors.append(f'{fid}: result needs environment.target')
+        elif registry is not None and (receipt['environment'].get('stubs') or []) != ((registry.get('run') or {}).get('stubs') or []):
+            # The stubs decide what the product talked to, so a result recorded under other stubs is stale.
+            errors.append(f'{fid}: stubs changed since execution')
         if executed:
             if not receipt.get('command') or not receipt.get('recorded_at'):
                 errors.append(f'{fid}: result needs command and recorded_at')
             if receipt.get('test_sha256') != digest(local_file(root, flow.get('test_file'))):
                 errors.append(f'{fid}: test changed since execution')
+            # A receipt written before the runner recorded this field cannot be compared: ct-check.py
+            # reports those. One that records it must match the helpers as they are now.
+            if support is not None and receipt.get('test_support_sha256') not in (None, support):
+                errors.append(f'{fid}: test helpers changed since execution')
         else:
             if 'command' in receipt or 'exit_code' in receipt:
                 errors.append(f'{fid}: agent-reported result must not claim a command')

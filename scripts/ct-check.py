@@ -22,7 +22,7 @@ import argparse
 import builtins
 from ct_core import (AGENT_REPORTED, BROWSER_CLOCK_ONLY, CATEGORIES, EXECUTED, digest, identity, evidence_errors,
                      executed_failures, item_pattern, load_review, local_file, match_pattern, not_checked_reasons,
-                     observation, product_files, read_receipt, receipt_source, surface_patterns)
+                     observation, product_files, read_receipt, receipt_source, support_digest, surface_patterns)
 import hashlib
 import json
 import os
@@ -575,8 +575,10 @@ def main():
     clock_only = {}  # case or coverage check id -> the flow that observed it with the browser clock only
     targets = {}  # flow id -> environment.target of its receipt, for flows with a result
     stated_revisions = {}  # flow id -> environment.deployed_revision, as the caller of ct.py stated it; never verified
+    unbound = []  # flows whose executed receipt does not record the test helpers it ran with
     if stage >= 3:
         current = identity(root)
+        support = support_digest(root, data)
         for f in flows:
             fid, status = f.get("id"), f.get("status")
             receipt = read_receipt(root, f) if status in ("pass", "fail") else None
@@ -610,8 +612,10 @@ def main():
                          "clock was not moved, so a server-enforced outcome was not tested; they do not cover a case "
                          "or coverage check")
             if status in ("pass", "fail"):
-                errors.extend(evidence_errors(root, f, current))
+                errors.extend(evidence_errors(root, f, current, data, support))
                 sources[fid] = receipt_source(root, f)
+                if sources[fid] == EXECUTED and (receipt or {}).get("test_support_sha256") is None:
+                    unbound.append(fid)
             if status == "pass" and isinstance(f.get("probes"), list) and f["probes"]:
                 reason, notes = probe_outcome(root, f)
                 warnings.extend(notes)
@@ -640,6 +644,10 @@ def main():
                     err(f"{fid}: {status} needs a failure_class from {sorted(CLASSES)}")
                 if not f.get("finding"):
                     err(f"{fid}: {status} needs a one-line `finding`")
+        if unbound:
+            warn(f"{len(unbound)} executed result(s) do not record the test helpers they ran with (test_support_sha256), "
+                 "so a helper changed since then cannot be detected: " + ", ".join(str(x) for x in unbound[:10])
+                 + (" ..." if len(unbound) > 10 else "") + "; rerun them with a runner that records it")
         # An agent's walk must not paper over an executed failure: a pass recorded with ct.py record
         # does not count when a test of the same flow failed on this same product, even if that run
         # was since pruned (the ct-history ledger keeps it). Matched by flow id and product content,
@@ -1253,6 +1261,8 @@ def main():
                        **({"outcome": "not_checked"} if f["id"] in not_checked else {})} for f in flows],
             "not_checked": not_checked,
             "unmatched_covers": stale_covers,
+            "test_support_sha256": support if stage >= 3 else None,
+            "test_support_unbound": unbound,
             "evidence_targets": {t: [fid for fid, ran_on in targets.items() if ran_on == t] for t in sorted(set(targets.values()))},
             "deployed_revisions_stated_by_caller": stated_revisions,
             "browser_clock_only": clock_only,
