@@ -52,6 +52,9 @@ Each flow has a unique `id`, a `title`, an optional `viewport`, and `steps`:
 | `text` | `selector`, `value` | Assert exact text with bounded waiting |
 | `count` | `selector`, integer `value` | Assert matching element count |
 | `usable` | `selector` | Check visibility, stability and pointer actionability without clicking |
+| `press` | `key`, optional `times` (1 to 50) | Press a named key: `Tab`, `Shift+Tab`, `Enter`, `Space`, `Escape`, an arrow key, `Home`, `End`, `PageUp`, `PageDown`, `Backspace`, `Delete`, or one letter or digit, optionally with `Shift+`, `Control+`, `Alt+` or `Meta+` |
+| `focused` | `selector` | Assert keyboard focus is on that element |
+| `submit_twice` | `selector`, optional `expect_status` (400-599) | Click the control twice, back to back, as a double click. A later `text` or `count` step decides whether the duplicate was applied |
 | `accessibility` | optional `impact` (`minor`, `moderate`, `serious` default, `critical`) | Run axe-core on the page as it is now and fail on violations at or above that impact |
 | `offline` | optional `expect_errors` | Take the browser offline until `online` |
 | `online` | none | Bring the browser back online |
@@ -71,12 +74,91 @@ a redirect may follow a write the app accepted, and a 404 or 405 from a mistyped
 path looks like a denial, so a denied `POST`, `PUT`, `PATCH` or `DELETE` with no
 later `text` or `count` check is flagged with a warning.
 
-Every flow must contain an assertion (`text`, `count`, `usable`, `accessibility` or
-`denied`). Each flow, and each actor in it, gets a fresh browser context. Your app
+Every flow must contain an assertion (`text`, `count`, `usable`, `focused`,
+`accessibility` or `denied`). Each flow, and each actor in it, gets a fresh browser context. Your app
 must isolate its test data: browser isolation does not reset a database. Screenshots
 are saved after each completed step and on failure, with video, trace and error
 events. `usable` detects obstruction; it is not a general visual-AI or
 accessibility audit. Inspect screenshots yourself.
+
+## Keyboard, duplicate submit and signed-in sessions
+
+**Keyboard.** A keyboard-only journey uses `press` instead of `click` and
+`focused` to check where focus is:
+
+```json
+{"action": "goto", "path": "/"},
+{"action": "press", "key": "Tab", "times": 3},
+{"action": "focused", "selector": "#open-settings"},
+{"action": "press", "key": "Enter"},
+{"action": "focused", "selector": "#settings-name"},
+{"action": "press", "key": "Escape"},
+{"action": "focused", "selector": "#open-settings"}
+```
+
+`press` sends real key presses to the page; it takes key names only, so enter
+text with `fill`. The number of `Tab` presses is part of the test: when the tab
+order changes, the `focused` step fails. These steps show that the listed keys
+reached and operated the listed controls. They are not a keyboard-accessibility
+audit: whether focus is visible, focus traps elsewhere and screen reader
+behaviour need a person. The report says so on every journey that uses them.
+
+**Duplicate submit.** `submit_twice` sends two real clicks to one control, as a
+double click. If the first click disables or replaces the control, the second
+does nothing, as for a person. The step itself never decides the result: follow
+it with a `count` or `text` check, such as "exactly one note exists" after a
+reload. Without one the flow gets a warning. If your server refuses the second
+request, declare its status with `expect_status` (for example `409`): one such
+response and its console message are then expected, and a second one is not.
+The timing of the two clicks is whatever the browser does in that run, so a
+pass shows this run only.
+
+```json
+{"action": "fill", "selector": "#note", "value": "Once only"},
+{"action": "submit_twice", "selector": "#save"},
+{"action": "text", "selector": "#status", "value": "Saved"},
+{"action": "reload"},
+{"action": "count", "selector": "#items li", "value": 1}
+```
+
+**Signed-in sessions.** To sign in once instead of in every journey, declare the
+sign-in under a top-level `sessions` object (up to 5 names) and name it in each
+flow that should start signed in:
+
+```json
+{
+  "version": 1,
+  "sessions": {
+    "admin": {"steps": [
+      {"action": "goto", "path": "/login"},
+      {"action": "fill", "selector": "#email", "value": "admin@example.test"},
+      {"action": "fill", "selector": "#password", "value": "test-only-password"},
+      {"action": "click", "selector": "#sign-in"},
+      {"action": "text", "selector": "#account", "value": "Signed in as admin"}
+    ]}
+  },
+  "flows": [
+    {"id": "F001", "title": "Admin sees the audit log", "signed_in": "admin", "steps": ["..."]}
+  ]
+}
+```
+
+Sign-in steps are `goto`, `fill`, `click`, `press`, `text`, `count`, `usable` and
+`focused`, and must include an assertion that shows the sign-in worked. Each
+session used by a selected journey is signed in once per run, in its own browser
+context, with its own evidence folder `session.NAME/` and its own entry under
+`sessions` in `summary.json` and in the report. The cookies and storage after
+those steps are then copied into the journey's context. The copy is held in
+memory only and is never written to the run folder; the sign-in's trace and
+screenshots are, like any journey's, so keep the folder private. Each journey
+and actor still gets its own context. In a flow with `actors`, `signed_in` is an
+object such as `{"alice": "admin", "bob": "member"}`; actors it does not name
+start signed out.
+
+If a sign-in fails, the run fails (exit 1), the session entry shows the failed
+step, and every journey that names it is `not_checked`: it did not run. A journey
+that signs out, or changes the account, ends the shared server session for the
+journeys after it, so give such a journey its own sign-in steps instead.
 
 ## Bad-day checks: faults and accessibility
 
@@ -150,15 +232,17 @@ accessibility step.
 
 A runnable example with seeded defects is in `examples/bad-day/` (a save that
 creates a duplicate record when the response is lost and retried, an unlabelled
-field and unnamed button in a dialog, and a slow save with no progress message):
+field and unnamed button in a dialog, a slow save with no progress message, and
+a double-clicked Save that creates two records):
 
 ```bash
 .venv/bin/python examples/bad-day/verify_demo.py
 CT_DEMO_MODE=docker CT_DEMO_IMAGE=clickthrough-browser:1.58.0 .venv/bin/python examples/bad-day/verify_demo.py
 ```
 
-Expected result: the three seeded defects fail, the control flow passes, then all
-four pass in the corrected variant. Rebuild the browser image after updating the
+Expected result: the four seeded defects fail, the two control flows pass (one
+of them operates the settings dialog from the keyboard alone), then all six pass
+in the corrected variant. Rebuild the browser image after updating the
 pack: it now contains the vendored axe-core.
 
 ## Multi-user, permission, concurrency and time checks

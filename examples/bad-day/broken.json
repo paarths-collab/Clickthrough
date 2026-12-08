@@ -111,7 +111,7 @@
         {
           "action": "text",
           "selector": "#status",
-          "value": "Saving…"
+          "value": "Saving\u2026"
         },
         {
           "action": "text",
@@ -169,6 +169,73 @@
           "action": "count",
           "selector": "#items li",
           "value": 1
+        }
+      ]
+    },
+    {
+      "id": "F005",
+      "title": "A double-clicked Save creates exactly one note",
+      "steps": [
+        {
+          "action": "goto",
+          "path": "/?user=f5"
+        },
+        {
+          "action": "fill",
+          "selector": "#note",
+          "value": "Once only"
+        },
+        {
+          "action": "submit_twice",
+          "selector": "#save"
+        },
+        {
+          "action": "text",
+          "selector": "#status",
+          "value": "Saved"
+        },
+        {
+          "action": "reload"
+        },
+        {
+          "action": "count",
+          "selector": "#items li",
+          "value": 1
+        }
+      ]
+    },
+    {
+      "id": "F006",
+      "title": "Control: the settings dialog opens and closes from the keyboard and focus returns",
+      "steps": [
+        {
+          "action": "goto",
+          "path": "/?user=f6"
+        },
+        {
+          "action": "press",
+          "key": "Tab",
+          "times": 3
+        },
+        {
+          "action": "focused",
+          "selector": "#open-settings"
+        },
+        {
+          "action": "press",
+          "key": "Enter"
+        },
+        {
+          "action": "focused",
+          "selector": "#settings-name"
+        },
+        {
+          "action": "press",
+          "key": "Escape"
+        },
+        {
+          "action": "focused",
+          "selector": "#open-settings"
         }
       ]
     }

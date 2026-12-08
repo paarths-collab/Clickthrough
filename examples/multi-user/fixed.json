@@ -6,6 +6,39 @@
     "examples/multi-user/app.py",
     "--fixed"
   ],
+  "sandbox_files": [
+    "examples/multi-user/app.py"
+  ],
+  "sessions": {
+    "alice": {
+      "title": "Sign in as alice",
+      "steps": [
+        {
+          "action": "goto",
+          "path": "/login?as=alice"
+        },
+        {
+          "action": "text",
+          "selector": "#session",
+          "value": "Signed in as alice"
+        }
+      ]
+    },
+    "carol": {
+      "title": "Sign in as carol",
+      "steps": [
+        {
+          "action": "goto",
+          "path": "/login?as=carol"
+        },
+        {
+          "action": "text",
+          "selector": "#session",
+          "value": "Signed in as carol"
+        }
+      ]
+    }
+  },
   "flows": [
     {
       "id": "F001",
@@ -81,16 +114,6 @@
       ],
       "steps": [
         {
-          "actor": "alice",
-          "action": "goto",
-          "path": "/login?as=alice"
-        },
-        {
-          "actor": "carol",
-          "action": "goto",
-          "path": "/login?as=carol"
-        },
-        {
           "actor": "carol",
           "action": "goto",
           "path": "/notes/2"
@@ -133,7 +156,11 @@
           "selector": "#body",
           "value": "Weekly agenda v2"
         }
-      ]
+      ],
+      "signed_in": {
+        "alice": "alice",
+        "carol": "carol"
+      }
     },
     {
       "id": "F003",
@@ -143,16 +170,6 @@
         "carol"
       ],
       "steps": [
-        {
-          "actor": "alice",
-          "action": "goto",
-          "path": "/login?as=alice"
-        },
-        {
-          "actor": "carol",
-          "action": "goto",
-          "path": "/login?as=carol"
-        },
         {
           "actor": "alice",
           "action": "goto",
@@ -213,7 +230,11 @@
           "selector": "#revisions li",
           "value": 2
         }
-      ]
+      ],
+      "signed_in": {
+        "alice": "alice",
+        "carol": "carol"
+      }
     },
     {
       "id": "F004",
@@ -273,8 +294,5 @@
         }
       ]
     }
-  ],
-  "sandbox_files": [
-    "examples/multi-user/app.py"
   ]
 }

@@ -46,6 +46,24 @@ one entry per configured step with `actor`, `description`, `status` (`done`,
 A failure message names the actor: `Step 5 [bob]: denied: ...`.
 `verify` requires a trace and a video for every declared actor.
 
+### Starting an actor signed in
+
+Signing in is usually the first steps of each actor. To do it once per run
+instead, declare named `sessions` at the top of the configuration and map actors
+to them with the flow's `signed_in` object:
+
+```json
+{"id": "F002", "actors": ["alice", "carol"], "signed_in": {"alice": "alice", "carol": "carol"}, "steps": ["..."]}
+```
+
+Each named session is signed in once, in its own context, and its cookies and
+storage are copied, in memory only, into the context of every actor that names
+it. Actors not named start signed out. Two actors may name the same session:
+they then share one server-side session, which is what two tabs of one user look
+like, not two users. A failed sign-in fails the run and leaves the journeys that
+need it `not_checked`. Fields and limits are in
+[quickstart.md](quickstart.md#keyboard-duplicate-submit-and-signed-in-sessions).
+
 ## `denied`: a real denial, not a missing element
 
 `count` of 0 only shows that an element is missing; a broken page, a slow load or
@@ -238,7 +256,9 @@ both succeed, no warning before the session expires) and a control flow:
 
 Expected: F001, F003 and F004 fail in the broken variant, F002 passes; all four
 pass in the corrected variant, and F004's last assertion is flagged browser clock
-only because it follows a request made after the browser clock moved. Sign-in in
+only because it follows a request made after the browser clock moved. F002 and
+F003 start with alice and carol already signed in, from two `sessions` that are
+signed in once per run; F001 and F004 sign in inside the journey. Sign-in in
 the demo is a bare `/login?as=NAME` link, not a real authentication
 implementation.
 

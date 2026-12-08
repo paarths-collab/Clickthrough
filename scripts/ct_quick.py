@@ -25,7 +25,7 @@ REQUEST_FAULTS = ('fail_request', 'drop_response', 'delay_request')
 FAULT_FIELDS = {'offline': {'expect_errors'}, 'online': set(), 'clear_faults': set(),
                 'fail_request': {'method', 'path', 'expect_errors'}, 'drop_response': {'method', 'path', 'expect_errors'},
                 'delay_request': {'method', 'path', 'ms'}, 'accessibility': {'impact'}}
-ASSERTIONS = ('text', 'count', 'usable', 'accessibility', 'denied')
+ASSERTIONS = ('text', 'count', 'usable', 'accessibility', 'denied', 'focused')
 ERROR_KINDS = ('pageerror', 'console', 'network', 'http')
 # Optional on assertion steps: passed through to CT_ASSERTIONS_FILE so a receipt can cover cases and checks.
 ID_FIELDS = ('case_ids', 'check_ids')
@@ -34,9 +34,27 @@ MAX_DELAY_MS = 10000
 DEFAULT_ACTOR = 'user'
 MAX_ACTORS = 5
 ACTOR_STEPS = ('goto', 'fill', 'click', 'reload', 'text', 'count', 'usable', 'accessibility', 'denied',
-               'clock_install', 'clock_advance')
+               'clock_install', 'clock_advance', 'press', 'focused', 'submit_twice')
 STEP_FIELDS = {'denied': {'path', 'method', 'status', 'redirect_to', 'selector', 'value', 'absent_text', 'body'},
-               'together': {'steps', 'expect_status'}, 'clock_install': {'time'}, 'clock_advance': {'by'}}
+               'together': {'steps', 'expect_status'}, 'clock_install': {'time'}, 'clock_advance': {'by'},
+               'press': {'key', 'times'}, 'focused': {'selector'}, 'submit_twice': {'selector', 'expect_status'}}
+# Keyboard steps press named keys only; text is entered with fill.
+KEY = (r'((Shift|Control|Alt|Meta)\+){0,3}(Tab|Enter|Space|Escape|ArrowUp|ArrowDown|ArrowLeft|ArrowRight|Home|End|PageUp|'
+       r'PageDown|Backspace|Delete|[A-Za-z0-9])')
+MAX_PRESSES = 50
+KEYBOARD_NOTE = ('Keyboard steps show that the listed keys reached and operated the listed controls in this journey. '
+                 'They are not a keyboard-accessibility audit: focus visibility, focus traps elsewhere and screen '
+                 'reader behaviour need a person.')
+SUBMIT_NOTE = ('Duplicate submit: two real clicks on the same control, back to back, as a double click. What the app '
+               'does with the second one depends on timing in this run, so the later count or text check decides the '
+               'result, not the step itself.')
+# A named sign-in, run once per started app; its cookies and storage are reused by every journey that names it.
+SESSION_STEPS = ('goto', 'fill', 'click', 'press', 'text', 'count', 'usable', 'focused')
+SESSION_PREFIX = 'session.'     # evidence folder; flow IDs cannot contain a dot
+MAX_SESSIONS = 5
+SESSION_NOTE = ('Signed in once per run and reused: the cookies and storage after these steps were copied, in memory only, '
+                'into each journey that names this session. A journey that signs out or changes the account ends the '
+                'shared server session for the journeys after it.')
 RACE_NOTE = ('Best-effort ordering, not a guaranteed race: the prepared clicks are released one after another, '
              'in the listed order, as fast as the browser driver allows. The server may still handle them in any order '
              'or one at a time, so a pass shows what happened in this run only.')
@@ -138,6 +156,19 @@ def validate_step(step):
         extra = set(step) - {'action', 'actor', *ID_FIELDS} - STEP_FIELDS[action]
         if extra:
             raise ValueError(f'{action}: unsupported fields {sorted(extra)}')
+    if action in ('focused', 'submit_twice') and not (isinstance(step.get('selector'), str) and step['selector'].strip()):
+        raise ValueError(f'{action}: selector must be a nonempty string')
+    if action == 'press':
+        if not isinstance(step.get('key'), str) or not re.fullmatch(KEY, step['key']):
+            raise ValueError('press: key must be a key name such as Tab, Shift+Tab, Enter, Space, Escape or ArrowDown '
+                             '(use fill to enter text)')
+        times = step.get('times', 1)
+        if isinstance(times, bool) or not isinstance(times, int) or not 1 <= times <= MAX_PRESSES:
+            raise ValueError(f'press: times must be an integer from 1 to {MAX_PRESSES}')
+    if action == 'submit_twice' and 'expect_status' in step:
+        code = step['expect_status']
+        if isinstance(code, bool) or not isinstance(code, int) or not 400 <= code <= 599:
+            raise ValueError('submit_twice: expect_status must be a 400-599 status code, such as 409 for a refused duplicate')
     if action == 'denied':
         validate_denied(step)
     elif action == 'clock_install' and 'time' in step:
@@ -257,6 +288,48 @@ def validate_actors(flow):
                              'server-side expiry was moved, and needs clock steps in the flow')
 
 
+def flow_sessions(flow):
+    """{actor: session name} for a flow's signed_in field (a name for a single-user flow, or an object per actor)."""
+    chosen = flow.get('signed_in')
+    if isinstance(chosen, str):
+        return {flow_actors(flow)[0]: chosen}
+    return dict(chosen or {})
+
+
+def validate_sessions(data):
+    """Top-level sessions (named sign-in steps) and each flow's signed_in reference. Runs before any browser starts."""
+    sessions = data.get('sessions', {})
+    if 'sessions' in data and (not isinstance(sessions, dict) or not 1 <= len(sessions) <= MAX_SESSIONS):
+        raise ValueError(f'sessions must be an object of 1 to {MAX_SESSIONS} named sign-ins')
+    for name, session in sessions.items():
+        where = f'session {name}'
+        if not re.fullmatch(r'[a-z][a-z0-9_-]{0,19}', name):
+            raise ValueError(f'{where}: the name must be lowercase letters, digits, - or _, such as "admin"')
+        steps = session.get('steps') if isinstance(session, dict) else None
+        if not isinstance(steps, list) or not 1 <= len(steps) <= 30 or set(session) - {'steps', 'title'} \
+                or not all(isinstance(x, dict) for x in steps):
+            raise ValueError(f'{where}: needs steps (1 to 30 step objects) and at most a title')
+        for step in steps:
+            if step.get('action') not in SESSION_STEPS or 'actor' in step or set(step) & set(ID_FIELDS):
+                raise ValueError(f'{where}: sign-in steps are {", ".join(SESSION_STEPS)}, without actor, case_ids or check_ids')
+            validate_step(step)
+        if not any(x['action'] in ASSERTIONS for x in steps):
+            raise ValueError(f'{where}: needs an assertion that shows the sign-in worked, such as text on the signed-in page')
+    for flow in data['flows']:
+        if 'signed_in' not in flow:
+            continue
+        chosen, fid = flow['signed_in'], flow.get('id')
+        if 'actors' in flow and not isinstance(chosen, dict) or 'actors' not in flow and not isinstance(chosen, str) \
+                or not chosen:
+            raise ValueError(f'{fid}: signed_in must be a session name, or with actors an object such as '
+                             '{"alice": "admin"}')
+        for actor, name in flow_sessions(flow).items():
+            if actor not in flow_actors(flow):
+                raise ValueError(f'{fid}: signed_in names an undeclared actor {actor!r}')
+            if not isinstance(name, str) or name not in sessions:
+                raise ValueError(f'{fid}: signed_in names an unknown session {name!r}; declared sessions are {sorted(sessions)}')
+
+
 def read_config(path):
     data = json.loads(path.read_text())
     if data.get('version') != 1 or not data.get('flows'):
@@ -284,6 +357,7 @@ def read_config(path):
             validate_step(step)
         validate_fault_order(flow['steps'])
         validate_actors(flow)
+    validate_sessions(data)
     return data
 
 
@@ -576,6 +650,10 @@ def write_denial_warnings(flow):
             warnings[number] = (f'step {number}: denied {step["method"]} {step["path"]} has no later text or count check '
                                 + ('by another actor ' if 'actors' in flow else '')
                                 + 'that the data is unchanged; a refusal status does not prove the write was not applied')
+    for number, step in enumerate(steps, 1):
+        if step.get('action') == 'submit_twice' and not any(s.get('action') in ('text', 'count') for s in steps[number:]):
+            warnings[number] = (f'step {number}: submit_twice on {step["selector"]} has no later text or count check, so '
+                                'nothing shows whether the second submit was applied')
     return warnings
 
 
@@ -721,6 +799,10 @@ def describe_step(step):
             'drop_response': f'Fault: let {target} reach the server, then drop the response',
             'delay_request': f'Fault: delay {target} by {step.get("ms", "")} ms',
             'accessibility': f'Run axe-core on the current page; fail on {step.get("impact", "serious")} or worse. Covers only part of accessibility',
+            'press': f'Press {step.get("key", "")}' + (f' {step["times"]} times' if step.get('times', 1) != 1 else ''),
+            'focused': f'Confirm keyboard focus is on {selector}',
+            'submit_twice': f'Submit twice: two clicks on {selector}, back to back'
+                            + (f'; one refusal with status {step["expect_status"]} is expected' if 'expect_status' in step else ''),
             'goto': f'Open {step.get("path", "")}', 'reload': 'Reload the page',
             'fill': f'Enter “{value}” into {selector}', 'click': f'Click {selector}',
             'text': f'Confirm {selector} displays “{value}”',
@@ -742,7 +824,7 @@ def save_report(out, report):
     (out / 'summary.json').write_text(json.dumps(report, indent=2))
     esc = lambda x: html.escape(str(x))
     cards = []
-    for flow in report['flows']:
+    for flow in report.get('sessions', []) + report['flows']:
         evidence = ''.join(f'<a href="{esc(p)}">{esc("Recording" if p.endswith(".webm") else Path(p).name)}</a> ' for p in flow.get('artifacts', {}))
         screenshots = [p for p in flow.get('artifacts', {}) if p.endswith('.png')]
         preview = next((p for p in screenshots if Path(p).name.startswith('failure')), max(screenshots, key=lambda p: int(re.search(r'step-(\d+)', p).group(1)) if re.search(r'step-(\d+)', p) else 0) if screenshots else None)
@@ -762,21 +844,29 @@ def save_report(out, report):
         faults = f'<p>Injected faults, each recorded in events.json. Errors they caused are marked expected there; all other errors still fail the flow.</p><ul>{faults}</ul>' if faults else ''
         axe = ''.join(f'<li>Step {a["step"]}: {a["violations"]} violation(s), {a["failing"]} at or above {esc(a["impact_threshold"])} (axe-core {esc(a["axe_version"])}; <a href="{esc(a["artifact"])}">details</a>)</li>' for a in flow.get('accessibility', []))
         axe = f'<p>Accessibility checks. {esc(AXE_NOTE)}</p><ul>{axe}</ul>' if axe else ''
+        notes = ''.join(f'<p>{esc(n)}</p>' for n in flow.get('notes', []))
+        if flow.get('name'):     # a sign-in, shown before the journeys that reuse it
+            notes += f'<p>{esc(flow.get("note", ""))} Used by: {esc(", ".join(flow.get("used_by", [])))}.</p>'
+        if flow.get('signed_in'):
+            who = ', '.join(f'{a} as session {n}' for a, n in flow['signed_in'].items())
+            notes += f'<p>Signed-in session reused, not signed in again in this journey: {esc(who)}.</p>'
         warnings = ''.join(f'<li>{esc(w)}</li>' for w in flow.get('warnings', []))
         warnings = f'<p><strong>Warnings</strong></p><ul>{warnings}</ul>' if warnings else ''
-        cards.append(f'<article><h2>{esc(flow["id"])} · {esc(flow["title"])} — {esc(status_label(flow["status"]))}</h2><p>{esc(flow.get("error", "All configured assertions passed."))}</p>{warnings}{actors}{clock}<ol>{steps}</ol>{together}{faults}{axe}<p>{evidence}</p>{visual}</article>')
+        cards.append(f'<article><h2>{esc(flow["id"])} · {esc(flow["title"])} — {esc(status_label(flow["status"]))}</h2><p>{esc(flow.get("error", "All configured assertions passed."))}</p>{warnings}{actors}{notes}{clock}<ol>{steps}</ol>{together}{faults}{axe}<p>{evidence}</p>{visual}</article>')
     changes = ''.join(f'<li>{esc(c["id"])}: {esc(c["before"])} → {esc(c["after"])}</li>' for c in report.get('changes', []))
     (out / 'report.html').write_text('''<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Clickthrough evidence</title><style>body{font:16px system-ui;max-width:960px;margin:40px auto;padding:0 20px;color:#172535;background:#f4f6fa}article{background:white;border:1px solid #ccd5e0;border-radius:12px;padding:20px;margin:20px 0}h1{font-size:36px}a{color:#145cc2}li{margin:8px 0}code{overflow-wrap:anywhere}</style>'''
         + f'<h1>Clickthrough · {esc(status_label(report["status"]))}</h1><p>Configured browser checks only. This is not a whole-product readiness verdict.</p><p>Mode: {esc(report["mode"])}</p><p>{esc(report.get("error", ""))}</p><p>Private evidence: traces and recordings may contain sensitive data. Review before sharing.</p><p>{len(report["flows"])} journeys checked · {sum(f["status"] == "pass" for f in report["flows"])} passed</p><h2>Changes since previous run</h2><ul>{changes or "<li>No previous run supplied.</li>"}</ul>' + ''.join(cards) + '</html>')
 
 
-def open_actor(browser, flow, folder, name, faults, clocks, origin):
+def open_actor(browser, flow, folder, name, faults, clocks, origin, state=None):
     """A fresh browser context for one actor: own cookies, storage, clock, trace and video. The same origin rule
     applies to every actor's context."""
     options = {'viewport': flow.get('viewport', {'width': 1280, 'height': 800}), 'record_video_dir': str(folder),
                'service_workers': 'block'}
     if 'timezone' in flow:
         options['timezone_id'] = flow['timezone']
+    if state is not None:
+        options['storage_state'] = state     # a signed-in session, copied in memory; the context is still its own
     context = browser.new_context(**options)
     context.set_default_timeout(4000)
     tag = {'actor': name} if 'actors' in flow else {}
@@ -852,6 +942,21 @@ def run_step(step, index, flow, actors, origin, expect, faults, clocks, folder, 
     elif action == 'usable':
         expect(locator).to_be_visible()
         locator.click(trial=True)  # Checks occlusion and actionability without activation.
+    elif action == 'press':
+        for _ in range(step.get('times', 1)):
+            page.keyboard.press(step['key'])
+        faults.events.append({'kind': 'keys', 'step': index, 'actor': actor, 'key': step['key'], 'times': step.get('times', 1)})
+    elif action == 'focused':
+        expect(locator).to_be_focused()
+    elif action == 'submit_twice':
+        locator.dblclick()     # real input: if the first click disables or replaces the control, the second does nothing
+        faults.events.append({'kind': 'submit_twice', 'step': index, 'actor': actor, 'selector': step['selector'], 'clicks': 2})
+        result.setdefault('notes', [])
+        if SUBMIT_NOTE not in result['notes']:
+            result['notes'].append(SUBMIT_NOTE)
+        if 'expect_status' in step:
+            # The first submit must be allowed to win, so at most one refusal is expected.
+            expected.append((index, step['expect_status'], 1, True, f'submit_twice step {index}'))
     elif action == 'offline':
         faults.declare(step)
         context.set_offline(True)
@@ -915,21 +1020,35 @@ def run_step(step, index, flow, actors, origin, expect, faults, clocks, folder, 
         clocks.assertion(actor, index)
 
 
-def run_flow(browser, expect, flow, origin, out, report, axe_source):
-    folder = out / flow['id']
-    folder.mkdir()
+def run_flow(browser, expect, flow, origin, out, report, axe_source, states=None, results=None, capture=None):
+    """Run one journey. states: {session name: storage state} of the sessions signed in for this app process.
+    results: the list the result joins (the report's flows unless this is a session sign-in). capture: called with
+    the storage state after a sign-in whose every step passed."""
     multi = 'actors' in flow
     result = {'id': flow['id'], 'title': flow.get('title', flow['id']), 'status': 'pass', 'steps': flow['steps']}
     if multi:
         result['actors'] = flow_actors(flow)
-    report['flows'].append(result)
+    (report['flows'] if results is None else results).append(result)
+    signed_in = flow_sessions(flow)
+    if signed_in:
+        result['signed_in'] = signed_in
+        missing = sorted({name for name in signed_in.values() if name not in (states or {})})
+        if missing:
+            # Nothing about this journey was observed; the failed sign-in is reported on the session itself.
+            result.update(status='not_checked', step_log=step_log(flow, 0), artifacts={}, accessibility=[], faults=[],
+                          error=f'not checked: session {missing[0]} could not be signed in, so this journey did not run')
+            save_report(out, report)
+            return
+    folder = out / flow['id']
+    folder.mkdir()
     faults = Faults()
     clocks = Clocks(flow.get('server_time'))
     result['accessibility'] = []
     actors, expected = {}, []
     try:
         for name in flow_actors(flow):
-            actors[name] = open_actor(browser, flow, folder, name, faults, clocks, origin)
+            actors[name] = open_actor(browser, flow, folder, name, faults, clocks, origin,
+                                      states[signed_in[name]] if name in signed_in else None)
     except Exception:
         for context, _ in actors.values():
             context.close()
@@ -950,6 +1069,11 @@ def run_flow(browser, expect, flow, origin, out, report, axe_source):
             raise AssertionError(f'Browser errors were observed ({len(unexpected)} not caused by an injected fault); inspect events.json')
         if unused:
             raise AssertionError('An injected fault never triggered, so its scenario was not exercised: ' + describe_step(unused[0]) + f' (declared at step {unused[0]["start"]})')
+        if capture:
+            try:
+                capture(actors[DEFAULT_ACTOR][0].storage_state())    # kept in memory, never written to the run folder
+            except Exception as exc:
+                raise NotChecked(f'not checked: the signed-in state could not be read from the browser: {exc}')
     except Exception as exc:
         result['status'] = 'fail'
         if isinstance(exc, NotChecked):
@@ -981,12 +1105,34 @@ def run_flow(browser, expect, flow, origin, out, report, axe_source):
             result['warnings'] = warnings
         if any(s['action'] in ('clock_install', 'clock_advance') for s in flow['steps']):
             result['clock'] = clocks.summary()
+        if any(s['action'] in ('press', 'focused') for s in flow['steps']):
+            result.setdefault('notes', []).append(KEYBOARD_NOTE)
         result['step_log'] = step_log(flow, done, failed_at, clocks.flags, unchecked,
                                       'not checked' if result['status'] == 'not_checked' else 'failed')
         (folder / 'events.json').write_text(json.dumps(faults.events, indent=2))
         (folder / 'steps.json').write_text(json.dumps(result['step_log'], indent=2))
         result['artifacts'] = {str(p.relative_to(out)): hashlib.sha256(p.read_bytes()).hexdigest() for p in folder.iterdir() if p.is_file()}
         save_report(out, report)
+
+
+def sign_in(browser, expect, config, origin, out, report, axe_source):
+    """Run each named sign-in that a selected journey uses, once, and return {name: storage state} for those that
+    passed. Each has its own evidence folder and its own entry under the report's sessions."""
+    states = {}
+    used = {}
+    for flow in config['flows']:
+        for name in flow_sessions(flow).values():
+            used.setdefault(name, []).append(flow['id'])
+    for name, session in config.get('sessions', {}).items():
+        if name not in used:
+            continue
+        entry = {'id': SESSION_PREFIX + name, 'title': session.get('title', f'Sign in as {name}'), 'steps': session['steps']}
+        results = report.setdefault('sessions', [])
+        run_flow(browser, expect, entry, origin, out, report, axe_source, results=results,
+                 capture=lambda state, name=name: states.__setitem__(name, state))
+        results[-1].update(name=name, used_by=used[name], note=SESSION_NOTE)
+    save_report(out, report)
+    return states
 
 
 def run_browser(config, root, out, report):
@@ -1019,8 +1165,9 @@ def run_browser(config, root, out, report):
             time.sleep(.1)
         with sync_playwright() as pw:
             browser = pw.chromium.launch()
+            states = sign_in(browser, expect, config, config['base_url'], out, report, axe_source)
             for flow in config['flows']:
-                run_flow(browser, expect, flow, config['base_url'], out, report, axe_source)
+                run_flow(browser, expect, flow, config['base_url'], out, report, axe_source, states)
             browser.close()
     finally:
         stop(process)
@@ -1042,9 +1189,12 @@ def verify(out):
         raise ValueError('run is incomplete or did not pass')
     if report.get('selected_flows', len(report['flows'])) != len(report['flows']):
         raise ValueError('selected flow results are missing')
-    for flow in report['flows']:
+    for flow in report['flows'] + report.get('sessions', []):
         if flow.get('status') != 'pass':
             raise ValueError('flow did not pass')
+        for name in flow.get('signed_in', {}).values():
+            if not any(s.get('name') == name for s in report.get('sessions', [])):
+                raise ValueError(f'missing the sign-in result for session {name}')
         artifacts = flow.get('artifacts', {})
         for suffix in ('.png', '.zip', '.webm', '.json'):
             if not any(p.endswith(suffix) for p in artifacts):
@@ -1083,7 +1233,8 @@ def flow_assertions(report, flow_id):
             item['observed'] = flow.get('error') or entry['status']
         else:
             item['observed'] = f'not run: step {stopped["step"]} {stopped["status"]}' if stopped else 'not run'
-        if (stopped and stopped['status'] == 'not checked' and entry['status'] in ('not checked', 'not run')):
+        if entry['status'] in ('not checked', 'not run') and (stopped['status'] == 'not checked' if stopped
+                                                               else flow['status'] == 'not_checked'):
             item['outcome'] = 'not_checked'
         if entry.get('flag'):
             item['flag'] = entry['flag']
@@ -1245,7 +1396,7 @@ def run(argv=None):
         print('LOCAL MODE: executes trusted project code on this host; no OS network isolation.', flush=True)
         try:
             run_browser(config, root, out, report)
-            report['status'] = run_status(report['flows'])
+            report['status'] = run_status(report['flows'] + report.get('sessions', []))
         except Exception as exc:
             report.update(status='error', error=str(exc))
     report['duration_seconds'] = round(time.monotonic() - started, 2)

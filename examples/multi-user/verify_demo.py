@@ -25,6 +25,12 @@ for variant, statuses in expected.items():
     for flow in flows.values():   # every step is labelled with its actor, and evidence is per actor
         assert all(e['actor'] in flow['actors'] or e['action'] == 'together' for e in flow['step_log']), flow['step_log']
         assert any(Path(p).name.startswith('trace-') for p in flow['artifacts']), flow['artifacts']
+    # alice and carol are signed in once and reused by F002 and F003; F001 and F004 sign in inside the journey.
+    sessions = {s['name']: s for s in summary['sessions']}
+    assert {n: (s['status'], s['used_by']) for n, s in sessions.items()} == {
+        'alice': ('pass', ['F002', 'F003']), 'carol': ('pass', ['F002', 'F003'])}, summary['sessions']
+    assert flows['F002']['signed_in'] == {'alice': 'alice', 'carol': 'carol'}, flows['F002']
+    assert not any('/login' in str(s.get('path')) for s in flows['F002']['steps']), flows['F002']['steps']
     if variant == 'broken':
         assert '[bob]' in flows['F001']['error'] and 'answered 200' in flows['F001']['error'], flows['F001']['error']
         assert 'Actual value: 3' in flows['F003']['error'], flows['F003']['error']   # both saves were accepted
