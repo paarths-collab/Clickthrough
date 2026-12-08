@@ -112,7 +112,7 @@ More in [`skills/`](skills/). Try it on the bundled demo apps with planted bugs:
 
 ## Requirements
 
-bash, git and Python 3.10+ to install; PyYAML for the checker and runner.
+bash, git and Python 3.11+ to install; PyYAML for the checker and runner.
 The agent picks its own tools to drive your product.
 
 
@@ -148,8 +148,8 @@ Each is a separate script installed into `.clickthrough/bin/`.
 | Cover pairs of options with few cases | `ct-pairs.py` | [pairwise](docs/pairwise.md) |
 | Hand a sealed packet to a separate reviewer session | `ct-review.py` | [fresh review](docs/fresh-review.md) |
 | Static HTML view of the audit | `ct-dashboard.py` | [dashboard](docs/dashboard.md) |
-| Read-only audit state for MCP clients | `ct-mcp.py` | [MCP server](docs/mcp.md) |
-| Optional Claude Code stop hook | `ct-hook.py` | [hooks](docs/hooks.md) |
+| Read-only audit state for MCP clients | `ct-mcp.py` | [MCP server](docs/mcp.md) (`install.sh … --with-mcp`) |
+| Optional Claude Code Stop hook (`install.sh … --with-hook`) and SessionStart note | `ct-hook.py` | [hooks](docs/hooks.md) |
 | Gaps and mechanical conflicts between requirements and flows | `ct-intent.py` | [requirements check](docs/requirements-check.md) |
 | Per-flow pass and fail history; whether a fix is on record | `ct-history.py` | [history](docs/history.md) |
 | Check what an AI agent inside the product did, from a recorded trace | `ct-trace.py` | [AI checks](docs/ai-checks.md) |

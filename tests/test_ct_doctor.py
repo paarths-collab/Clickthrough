@@ -90,8 +90,8 @@ class DoctorTest(unittest.TestCase):
             check = checks(out)['python']
             self.assertFalse(check['ok'])
             self.assertIn('3.9', check['detail'])
-            self.assertIn('3.10', check['fix'])
-            self.assertIn('3.10', json.loads(out.stdout)['next_action'])
+            self.assertIn('3.11', check['fix'])
+            self.assertIn('3.11', json.loads(out.stdout)['next_action'])
 
     def test_no_install_names_the_installer(self):
         with tempfile.TemporaryDirectory() as tmp:

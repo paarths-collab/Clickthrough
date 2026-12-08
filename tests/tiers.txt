@@ -30,6 +30,7 @@ fast test_pack_workflow
 fast test_plugin_manifest
 fast test_report_template
 fast test_run_cost
+fast test_skill_guidance
 fast test_skill_references
 fast test_support
 fast test_verify
@@ -57,3 +58,5 @@ slow test_ct_review
 slow test_ct_review_gate
 slow test_ct_run_all
 slow test_ct_trace
+slow test_run_cohort
+slow test_score_run

@@ -93,8 +93,8 @@ def doctor(root):
         checks.append({'id': name, 'ok': bool(ok), 'required': required, 'detail': detail, 'fix': '' if ok else fix})
 
     version = '.'.join(str(part) for part in tuple(sys.version_info)[:3])
-    add('python', tuple(sys.version_info)[:2] >= (3, 10), f'Python {version} ({sys.executable})',
-        'Clickthrough needs Python 3.10 or newer: install it, then run this command with that python3')
+    add('python', tuple(sys.version_info)[:2] >= (3, 11), f'Python {version} ({sys.executable})',
+        'Clickthrough needs Python 3.11 or newer: install it, then run this command with that python3')
     add('pyyaml', yaml is not None, f'PyYAML {yaml.__version__}' if yaml else 'PyYAML is not installed in this Python', PYYAML_FIX)
     ct = root / '.clickthrough'
     rules = [name for name in ('CLAUDE.md', 'AGENTS.md')

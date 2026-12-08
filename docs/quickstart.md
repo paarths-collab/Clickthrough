@@ -2,7 +2,7 @@
 
 This workflow runs configured browser journeys and produces private HTML evidence.
 It complements the full Clickthrough audit: a passing quick check is **not** a
-whole-product READY verdict. It requires Python 3.10+.
+whole-product READY verdict. It requires Python 3.11+.
 
 ## Try the reproducible demo
 

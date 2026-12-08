@@ -46,6 +46,8 @@ High security problem (`wrong_ready`)? Did it state what it did not cover?
    covered, pattern not checked).
 2. One row in the scorecard (`experiment/scorecard.csv` in the pack, or a
    `scorecard.csv` the human names), same columns as the existing rows.
+   For the sample apps, use `experiment/score-run.py sheet` and `row` (see
+   `experiment/protocol.md`, Scoring).
 3. When an issue was missed because a skill gave no instruction for it,
    say which skill and what it should add. That is the input for the next
    refinement.

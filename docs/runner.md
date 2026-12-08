@@ -1,6 +1,6 @@
 # Running an evidence-backed audit
 
-Install with `bash install.sh both /path/to/project`. Python 3.10+ and PyYAML
+Install with `bash install.sh both /path/to/project`. Python 3.11+ and PyYAML
 are the supported runtime. Installation validates instruction markers before
 changes and saves replaced files under `.clickthrough-backups/`. Those backups,
 raw runs and bug recordings are private and ignored by Git.
@@ -41,7 +41,7 @@ when PyYAML or the install is missing. It prints JSON with a `checks` list,
 each entry `{id, ok, required, detail, fix}`, where `fix` is the command or
 sentence that puts a failing check right:
 
-- Required, exit 1 when one fails: `python` (3.10 or newer), `pyyaml`,
+- Required, exit 1 when one fails: `python` (3.11 or newer), `pyyaml`,
   `install` (the tools, the guide and the rules block in `CLAUDE.md` or
   `AGENTS.md`), `gitignore` (the private run folders are ignored) and
   `registry` (`flows.yaml` parses).

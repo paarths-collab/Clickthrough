@@ -151,6 +151,8 @@ flows, including flows that passed.
 <Things a user would find confusing or awkward that broke no flow: no
 confirmation, no undo, unlabelled fields. One line each, or "none".>
 
+Walked from rerun captures (not run a third time): <flow ids and capture paths, or "none">.
+
 ## Likely broken (traced in code, not run)
 
 Flows that could not be run, where a trace through the code shows a break.

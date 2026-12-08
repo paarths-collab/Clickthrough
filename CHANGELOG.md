@@ -164,3 +164,16 @@ by default. The installer copies the sandbox Dockerfile and
 `browser-requirements.txt`; the sandbox image no longer bakes in a runner copy.
 The service double starts without a machine-name lookup. `scripts/verify`
 gains `--fast`, `--slow` and per-module timings.
+
+The minimum supported Python is now 3.11 (3.10 reached end of life in October
+2026); CI tests 3.11 and 3.15. `install.sh` gains opt-in `--with-hook` (the Stop
+hook, merged into the project's `.claude/settings.json`) and `--with-mcp` (the
+read-only MCP server, in the project's `.mcp.json`); without a flag no Claude
+Code settings are touched. `ct-hook.py` gains an opt-in SessionStart note that
+tells a new or compacted session an audit is in progress. Setup now defaults to
+copied skills under Claude Code, and `/ct-run` takes a mode. The evaluate skill
+reruns each failure once with a capture of every step, and failures that are not
+P0 are walked from those captures instead of running a third time. Benchmark
+tooling: `experiment/score-run.py` builds score sheets from the answer key and
+refuses quotes that are not in the report; `experiment/run-cohort.py` runs a
+cohort headless through a runner you supply, with cost caps.

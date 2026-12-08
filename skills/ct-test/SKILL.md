@@ -110,7 +110,7 @@ test assertions (the run is refused as a failure).
 ### Bad days, accessibility, several people, time
 
 The pack's configured browser journeys (`ct.py init`, `ct.py check --mode local`,
-`ct.py verify`; Playwright, Python 3.10+) have steps for these; you can also
+`ct.py verify`; Playwright, Python 3.11+) have steps for these; you can also
 write the same scenario in your own test tool.
 
 | To check | Step | Know this |

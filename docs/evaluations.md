@@ -60,6 +60,12 @@ audits after a change") has the procedure. The instrument:
 - `node experiment/answer-key/verify-change-sets.js`: boots the unchanged app
   and each changed build and shows that each planted defect is present and the
   benign sets change nothing the probes can observe.
+- `experiment/run-cohort.py`: runs one cohort headless through a runner command
+  you supply (no default runner, model or account). It has the same cost rules
+  as `ct-evals.py` and a reference Claude Code runner; see
+  `experiment/protocol.md`, "Running a cohort headless".
+- `experiment/score-run.py`: builds the score sheet from the answer key and
+  refuses quotes that are not in the report.
 
 No repeat-audit cohort has been run yet. Until one has, nothing here says
 whether the pack helps on repeat audits.

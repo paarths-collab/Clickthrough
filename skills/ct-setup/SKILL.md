@@ -68,6 +68,7 @@ command already uses that name.
 
 Optional, Claude Code only, and not enabled by the installer: a Stop hook
 (`.clickthrough/bin/ct-hook.py`) that sends the agent back when evidence is
-stale or failing. It is turned on by adding an entry to the project's
-`.claude/settings.json`; show the human `docs/hooks.md` and change settings
-only if they agree.
+stale or failing. Rerun the installer with `--with-hook` to add it to the
+project's `.claude/settings.json` (nothing else in the file changes); show the
+human `docs/hooks.md` and do it only if they agree. `--with-mcp` likewise
+registers the read-only MCP server in `.mcp.json`; each person approves it once.
