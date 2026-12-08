@@ -137,6 +137,16 @@ With `fail`, every pull request that touches these paths fails this job,
 including one that only adds a test. Use it only when someone who may merge past
 a failed check handles those pull requests.
 
+The guard's output names files from the pull request, and a file name must not
+become a workflow command. Indenting the lines does not prevent that: on a
+real runner, `::warning::` after spaces or a tab and `##[warning]` anywhere in
+a line both create annotations. So the job prints the guard's output between
+`::stop-commands::<token>` and `::<token>::`, with a random token made for each
+run, and breaks up `##[` and a leading `:` with a backslash
+(`#\#[warning]...`, `\::warning::...`) so the names stay readable. The job
+summary is Markdown, which the runner never reads for commands, and shows the
+names unchanged in a code block.
+
 When the base revision has no usable guard (the pull request that installs
 Clickthrough, or a base with a guard from before the default set), the job runs
 the pull request's own copy and says so in a warning titled "Guard taken from
@@ -286,8 +296,13 @@ commit it points to (not a fork's), and update both the SHA and the comment.
 ## Sources checked
 
 - Step summaries (`GITHUB_STEP_SUMMARY`, 1 MiB per step, append with `>>`),
-  `::error` and `::warning` syntax:
+  `::error` and `::warning` syntax, and stopping commands with
+  `::stop-commands::` and a token "randomly generated and unique for each run":
   https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-commands
+- The runner trims leading whitespace before it looks for `::`, honours a legacy
+  `##[name]` anywhere in a line, and processes only the resume token while
+  commands are stopped (`ActionCommand.cs` and `ActionCommandManager.cs`):
+  https://github.com/actions/runner
 - Escaping of `%`, CR, LF in messages and also `:` and `,` in properties (the
   rules the official toolkit applies):
   https://github.com/actions/toolkit/blob/main/packages/core/src/command.ts
