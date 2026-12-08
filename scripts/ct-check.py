@@ -369,12 +369,38 @@ def load_history():
     return history
 
 
-def history_facts(history, root):
-    """Every fact ct-history.py knows (live receipts and the ledger), or None when it cannot be read."""
+def read_json(root, relative):
     try:
-        return list(history.merged_history(Path(root))[0].values())
+        value = json.loads(local_file(root, relative).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def history_facts(history, root):
+    """Every fact on record (live receipts and the ledger), each with `_when`; None when they cannot be read.
+
+    Unlike ct-history's own report, a ledger record is never dropped because the receipt at its key stopped
+    validating (emptied, junk, its run.json deleted): as with ct_core.executed_failures, a recorded fact stays.
+    When a valid receipt and the ledger disagree about one key, both are kept. A failing receipt in which no
+    step could run (every unpassed assertion not_checked) observed nothing about the product: it is left out,
+    and so is the ledger's identical copy of it."""
+    try:
+        live = history.live_facts(Path(root))[0]
+        ledger = history.read_ledger(Path(root))[0]
     except history.Invalid:
         return None
+    facts = {key: dict(fact, source="ledger", test_file=None) for key, fact in ledger.items()}
+    for key, fact in live.items():
+        if fact["status"] == "fail" and not_checked_reasons(read_json(root, key)) is not None:
+            if key in facts and history.same_facts(fact, facts[key]):
+                del facts[key]
+            continue
+        if key in facts and not history.same_facts(fact, facts[key]):
+            facts[key + "#ledger"] = facts.pop(key)
+        facts[key] = dict(fact, source="live")
+    out = [dict(f, _when=history.parse_time(f["recorded_at"])) for f in facts.values()]
+    return [f for f in out if f["_when"] is not None]
 
 
 def fixed_bugs(bug_list):
@@ -403,10 +429,10 @@ def fixed_bugs_back(root, bug_list):
     return back
 
 
-def reverted_not_flaky(root, flaky, bug_list):
-    """Take out of `flaky` the flows whose failures on this product all predate the fix of a bug they prove:
-    the product is back in a state that failed before (a fix undone), which is not a flaky test. Returns the
-    warnings that say so."""
+def reverted_notes(root, flaky, bug_list):
+    """Warnings for flaky flows whose failures on this product all predate the fix of a bug they prove: the
+    product may be back in a state that failed before (a fix undone). The flow stays flaky: bugs.yaml is not
+    pinned, so an entry there must never clear a flaky finding."""
     bugs = [b for b in fixed_bugs(bug_list) if any(i["flow"] in b["flows"] for i in flaky)]
     if not bugs:
         return []
@@ -415,37 +441,34 @@ def reverted_not_flaky(root, flaky, bug_list):
     if facts is None:
         return []
     by_key = {f["key"]: f for f in facts}
-    notes, keep = [], []
+    notes = []
     for item in flaky:
-        said = None
+        failed = [by_key.get(k) for k in item["failed_in"]]
         for b in bugs:
-            if item["flow"] not in b["flows"]:
+            if item["flow"] not in b["flows"] or not all(failed):
                 continue
             run, commit = history.fixed_in_of(b)
             seq = sorted((f for f in facts if f["flow_id"] == item["flow"]), key=history.order)
             point = (history.assess_flow_fix(seq, run, commit) if run or commit else {}).get("fix_point")
             fixed_at = history.parse_time(point["recorded_at"]) if point else None
-            failed = [by_key.get(k) for k in item["failed_in"]]
-            if fixed_at and all(f and f["_when"] and f["_when"] < fixed_at for f in failed):
-                said = (f"{item['flow']}: not flaky: this product matches one on which the flow failed before bug "
-                        f"{b['id']} was fixed ({', '.join(item['failed_in'][:3])}), so the fix may have been undone; "
-                        f"rerun {item['flow']} before trusting its pass")
+            if fixed_at and all(f["_when"] < fixed_at for f in failed):
+                notes.append(f"{item['flow']}: this product matches one on which the flow failed before bug {b['id']} "
+                             f"was fixed ({', '.join(item['failed_in'][:3])}), so the fix may have been undone; rerun "
+                             f"{item['flow']} before trusting its pass")
                 break
-        if said:
-            notes.append(said)
-        else:
-            keep.append(item)
-    flaky[:] = keep
     return notes
 
 
-def regression_tests_changed(root, bug_list, flows, approvals):
-    """([{bug, flow, test_file, proving_test_file, run, status, approved_by}], warnings).
+def regression_tests_changed(root, bug_list, flows, approvals, support):
+    """([{bug, flow, test_file, proving_test_file, run, status, approved_by, approved_on}], warnings).
 
-    For each flow of a fixed critical or high bug: is the test on disk the one that proved the fix? A changed
-    or moved test counts only when a person approved its current content (ct-approve.py test). The gate can
-    compare hashes; it cannot judge whether new assertions are sound."""
-    bugs = [b for b in fixed_bugs(bug_list) if b.get("severity") in ("critical", "high")]
+    For each flow of a bug marked fixed (any severity: bugs.yaml is not pinned), every executed pass since the
+    flow first failed (every executed pass, when no failure is on record) is a baseline for its regression
+    test. None of that depends on which run fixed_in names, and adding facts can only add baselines. The test
+    now on disk must match all of them: the same file and content, and the same shared helpers where the
+    receipt recorded them. Otherwise a person must have approved the current content (ct-approve.py test).
+    The gate compares hashes; it cannot judge whether new assertions are sound."""
+    bugs = fixed_bugs(bug_list)
     if not bugs:
         return [], []
     history = load_history()
@@ -453,31 +476,49 @@ def regression_tests_changed(root, bug_list, flows, approvals):
     if facts is None:
         return [], []
     pins = approvals.get("tests") if isinstance(approvals.get("tests"), dict) else {}
-    by_flow = {f.get("id"): f for f in flows}
-    changed, notes = [], []
+    by_flow = {f.get("id"): f for f in flows if isinstance(f, dict)}
+    changed, notes, seen = [], [], set()
     for b in bugs:
-        run, commit = history.fixed_in_of(b)
         for fid in b["flows"]:
-            if fid not in by_flow or not (run or commit):
+            if fid not in by_flow or fid in seen:
                 continue
-            seq = sorted((f for f in facts if f["flow_id"] == fid), key=history.order)
-            shown = history.assess_flow_fix(seq, run, commit).get("passing_after_fix")
-            proving = next((f for f in seq if shown and (f["run_id"], f["attempt"]) == (shown["run_id"], shown["attempt"])), None)
+            seen.add(fid)
             test_file = by_flow[fid].get("test_file")
-            check = history.regression_test(root, test_file if isinstance(test_file, str) else None, proving)
-            if check["status"] not in ("changed", "moved"):
+            try:
+                current = digest(local_file(root, test_file, nonempty=False))
+            except (OSError, ValueError):
+                continue  # no test to compare: the registry checks report a missing test file
+            seq = sorted((f for f in facts if f["flow_id"] == fid and f["evidence_source"] == EXECUTED), key=history.order)
+            first_fail = next((f for f in seq if f["status"] == "fail"), None)
+            passes = [f for f in seq if f["status"] == "pass"
+                      and (first_fail is None or history.order(f) > history.order(first_fail))]
+            moved = [f for f in passes if f.get("test_file") and os.path.normpath(f["test_file"]) != os.path.normpath(test_file)]
+            # Only a SHA-256 can be compared; ct-history.py snapshot copies the receipt's, so others are not baselines.
+            edited = [f for f in passes if re.fullmatch(r"[0-9a-f]{64}", str(f.get("test_sha256") or ""))
+                      and f["test_sha256"] != current]
+            helpers = [f for f in passes if f["source"] == "live"
+                       and (read_json(root, f["key"]) or {}).get("test_support_sha256") not in (None, support)]
+            if moved:
+                status, base = "moved", moved[0]
+            elif edited:
+                status, base = "changed", edited[0]
+            elif helpers:
+                status, base = "helpers_changed", helpers[0]
+            else:
                 continue
             pin = pins.get(fid)
-            approved = (isinstance(pin, dict) and isinstance(pin.get("approved_by"), str) and pin["approved_by"].strip()
-                        and pin.get("test_file") == test_file and pin.get("test_sha256") == check["current_test_sha256"])
-            entry = {"bug": b["id"], "flow": fid, "test_file": test_file, "proving_test_file": check["proving_test_file"],
-                     "run": proving["run_id"] if proving else run, "status": check["status"],
+            approved = bool(isinstance(pin, dict) and isinstance(pin.get("approved_by"), str) and pin["approved_by"].strip()
+                            and pin.get("test_file") == test_file and pin.get("test_sha256") == current
+                            and (not helpers or pin.get("test_support_sha256") == support))
+            entry = {"bug": b["id"], "flow": fid, "test_file": test_file,
+                     "proving_test_file": base.get("test_file") or test_file, "run": base["run_id"], "status": status,
                      "approved_by": pin["approved_by"].strip() if approved else None,
                      "approved_on": str(pin.get("approved_on") or "") if approved else None}
-            what = (f"regression test {test_file} of flow {fid} changed since run {entry['run']} proved the fix"
-                    if check["status"] == "changed" else
-                    f"flow {fid} now names regression test {test_file}, but run {entry['run']} proved the fix with "
-                    f"{check['proving_test_file']}")
+            what = {"changed": f"regression test {test_file} of flow {fid} changed since run {base['run_id']} proved the fix",
+                    "moved": f"flow {fid} now names regression test {test_file}, but run {base['run_id']} proved the fix "
+                             f"with {entry['proving_test_file']}",
+                    "helpers_changed": f"the shared test helpers that regression test {test_file} of flow {fid} may use "
+                                       f"changed since run {base['run_id']} proved the fix"}[status]
             if approved:
                 notes.append(f"bug {b['id']}: {what}; {entry['approved_by']} approved this test content on "
                              f"{entry['approved_on']}. The gate cannot judge whether the new assertions are sound")
@@ -490,22 +531,22 @@ def regression_tests_changed(root, bug_list, flows, approvals):
 
 
 def ledger_rewritten(root):
-    """Why the history ledger is not the committed ledger plus new lines, or None. Only when Git tracks it."""
+    """Why the history ledger is not the ledger of the last commit plus new lines, or None. Compared with HEAD
+    whatever the index says, so `git rm --cached` does not skip it. A rewrite that was itself committed is not
+    seen here; ct-guard.py against a trusted base is what protects committed history."""
     import subprocess
     try:
-        tracked = subprocess.run(["git", "ls-files", "--error-unmatch", "--", LEDGER], cwd=root, capture_output=True)
-        committed = None if tracked.returncode else subprocess.run(["git", "show", "HEAD:./" + LEDGER], cwd=root,
-                                                                   capture_output=True)
+        committed = subprocess.run(["git", "show", "HEAD:./" + LEDGER], cwd=root, capture_output=True)
     except OSError:
         return None
-    if committed is None or committed.returncode:
-        return None  # not tracked, or added but not committed yet
+    if committed.returncode:
+        return None  # no Git, no commit yet, or the last commit has no ledger
     try:
         with open(os.path.join(root, LEDGER), "rb") as handle:
             now = handle.read()
     except FileNotFoundError:
         return (f"{LEDGER} is tracked by Git but was deleted: it is the only record of failures whose receipts were "
-                f"pruned. Restore it (git checkout -- {LEDGER})")
+                f"pruned. Restore it (git checkout HEAD -- {LEDGER})")
     except OSError as exc:
         return f"{LEDGER} is tracked by Git but cannot be read: {exc}"
     if now.startswith(committed.stdout):
@@ -514,7 +555,7 @@ def ledger_rewritten(root):
     lost = sum(1 for line in committed.stdout.splitlines() if line not in kept)
     return (f"{LEDGER} lost entries: it is not the committed ledger plus new lines ({lost} committed line(s) removed "
             f"or changed). It is the only record of failures whose receipts were pruned; restore it "
-            f"(git checkout -- {LEDGER}) and add new facts only with ct-history.py snapshot")
+            f"(git checkout HEAD -- {LEDGER}) and add new facts only with ct-history.py snapshot")
 
 
 def protected_verdict(verdict, came_back, changed):
@@ -1065,13 +1106,13 @@ def main():
     # ---- protected gate: a fixed bug back, a changed regression test, a rewritten ledger ----
     tests_changed = []
     if stage >= 3:
-        for line in [came_back[k] for k in sorted(came_back)] + reverted_not_flaky(root, flaky, bug_list):
+        for line in [came_back[k] for k in sorted(came_back)] + reverted_notes(root, flaky, bug_list):
             warn(line)
         try:
             pinned = load_approvals(root)
         except (OSError, ValueError, yaml.YAMLError):
             pinned = {}  # reported with the other approvals below
-        tests_changed, notes = regression_tests_changed(root, bug_list, flows, pinned)
+        tests_changed, notes = regression_tests_changed(root, bug_list, flows, pinned, support)
         for line in notes:
             warn(line)
         problem = ledger_rewritten(root)

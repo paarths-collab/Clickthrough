@@ -233,7 +233,9 @@ def approve_test(root, registry, approvals, flow_id, by, on):
         path = check.local_file(root, test_file, nonempty=False)
     except ValueError as exc:
         return f"flow {flow_id} has no test file to approve: {exc}"
-    pin = {"test_file": test_file, "test_sha256": check.digest(path), "approved_by": by, "approved_on": on}
+    # The shared helpers too: a regression test can be weakened through a helper it calls.
+    pin = {"test_file": test_file, "test_sha256": check.digest(path),
+           "test_support_sha256": check.support_digest(root, registry), "approved_by": by, "approved_on": on}
     approvals.setdefault("tests", {})[flow_id] = pin
     print(f"test of {flow_id} approved by {by} on {on}: {test_file} sha256 {pin['test_sha256']}")
     print("  This records that a person reviewed this test content; the gate cannot judge whether its assertions are sound.")

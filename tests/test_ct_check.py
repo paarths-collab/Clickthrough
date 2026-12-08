@@ -1484,16 +1484,17 @@ def proven_registry():
     return reg
 
 
-def later_run(test_file=TEST, content=None, status="pass", **flow_fields):
-    """A mutate hook: F1 ran again in r2, after r1 proved the fix, with `content` written to its test first.
-    The registry now points at that receipt."""
+def later_run(test_file=TEST, content=None, status="pass", run_id="r2", recorded_at="2026-01-02T00:00:00Z",
+              **flow_fields):
+    """A mutate hook: F1 ran again in `run_id` (r2 by default), after r1 proved the fix, with `content` written
+    to its test first. The registry now points at that receipt."""
     def mutate(root):
         if content is not None:
             (root / test_file).write_text(content)
         ct = root / ".clickthrough/runs"
-        atomic_json(ct / "r2/run.json", dict(json.loads((ct / "r1/run.json").read_text()), run_id="r2"))
+        atomic_json(ct / run_id / "run.json", dict(json.loads((ct / "r1/run.json").read_text()), run_id=run_id))
         receipt = json.loads((ct / "r1/evidence/F1/result.json").read_text())
-        receipt.update(run_id="r2", recorded_at="2026-01-02T00:00:00Z", test_file=test_file,
+        receipt.update(run_id=run_id, recorded_at=recorded_at, test_file=test_file,
                        test_sha256=digest(root / test_file), status=status, exit_code=0 if status == "pass" else 1)
         if status == "fail":
             receipt["assertions"] = copy.deepcopy(FAILED_ASSERTIONS)
@@ -1501,10 +1502,10 @@ def later_run(test_file=TEST, content=None, status="pass", **flow_fields):
         registry = yaml.safe_load(path.read_text())
         flow = registry["flows"][0]
         flow.update(test_file=test_file, status=status, **flow_fields)
-        flow["last_run"].update(run_id="r2", result=".clickthrough/runs/r2/evidence/F1/result.json")
+        flow["last_run"].update(run_id=run_id, result=f".clickthrough/runs/{run_id}/evidence/F1/result.json")
         receipt["flow_sha256"] = flow_digest(flow)
         receipt["test_support_sha256"] = support_digest(root, registry)
-        atomic_json(ct / "r2/evidence/F1/result.json", receipt)
+        atomic_json(ct / run_id / "evidence/F1/result.json", receipt)
         path.write_text(yaml.safe_dump(registry))
     return mutate
 
@@ -1588,17 +1589,38 @@ class FixedBugBackGateTest(unittest.TestCase):
         self.assertEqual(list(data["fixed_bugs_back"]), ["B001"])
         self.assertEqual(data["failing_flows"], ["F1"])
 
-    def test_a_product_back_in_a_state_that_failed_before_the_fix_is_not_called_flaky(self):
+    def test_a_product_back_in_a_state_that_failed_before_the_fix_stays_flaky_and_is_warned_about(self):
         def reverted(root):
-            # r0 failed on the product as it is now; r1 passed on another (the fixed) product.
+            # r0 failed on the product as it is now; r1 passed on another (the fixed) product; r2 passes on this
+            # product again with the same test.
             earlier_failure()(root)
             ct = root / ".clickthrough/runs"
+            now = json.loads((ct / "r0/run.json").read_text())["product_sha256"]
             for path in (ct / "r1/run.json", ct / "r1/evidence/F1/result.json"):
                 atomic_json(path, dict(json.loads(path.read_text()), product_sha256="1" * 64))
-        code, out = self.run_check(proven_registry(), bugs=[fixed_bug()], files=("README.md", TEST), mutate=reverted)
-        self.assertIn("WARN  F1: not flaky: this product matches one on which the flow failed before bug B001 was fixed "
+            later_run()(root)
+            for path in (ct / "r2/run.json", ct / "r2/evidence/F1/result.json"):
+                atomic_json(path, dict(json.loads(path.read_text()), product_sha256=now))
+        code, out = self.run_check(proven_registry(), bugs=[fixed_bug()], files=("README.md", TEST), mutate=reverted,
+                                   extra_args=("--require-ready",))
+        self.assertEqual(code, 2, out)
+        self.assertTrue(self.verdict(out).startswith("CANNOT TELL (flaky on this product and test: F1 failed in "
+                                                     + FAILED_IN), out)
+        self.assertIn("WARN  F1: this product matches one on which the flow failed before bug B001 was fixed "
                       f"({FAILED_IN}), so the fix may have been undone; rerun F1 before trusting its pass", out)
-        self.assertNotIn("flaky on this product", out)
+
+    def test_a_fixed_bug_entry_never_clears_a_flaky_finding(self):
+        # Failed and passed on the same product and test; bugs.yaml names the passing run as the fix of a bug
+        # found by reading (no proof needed). The flow is still flaky.
+        for severity in ("medium", "low"):
+            with self.subTest(severity):
+                bug = fixed_bug(severity=severity, how_known="read")
+                code, out = self.run_check(proven_registry(), bugs=[bug], files=("README.md", TEST),
+                                           mutate=earlier_failure(), extra_args=("--json", "--require-ready"))
+                data = json.loads(out)
+                self.assertEqual(code, 2, data)
+                self.assertTrue(data["verdict"].startswith("CANNOT TELL (flaky on this product and test: F1"), data["verdict"])
+                self.assertEqual([i["flow"] for i in data["flaky"]], ["F1"])
 
 
 class NotReadyReasonTest(unittest.TestCase):
@@ -1661,6 +1683,16 @@ class LedgerHistoryTest(unittest.TestCase):
                 self.assertIn("ERROR .clickthrough/history.jsonl", out)
                 self.assertIn(words, out)
 
+    def test_removing_the_ledger_from_the_index_does_not_skip_the_check(self):
+        def untrack_and_rewrite(path):
+            subprocess.run(["git", "rm", "-q", "--cached", ".clickthrough/history.jsonl"], cwd=path.parent.parent,
+                           check=True, capture_output=True)
+            path.write_text(self.LINES[1] + "\n")
+        code, out = self.run_check(BASE, mutate=self.committed_then(untrack_and_rewrite))
+        self.assertEqual(code, 1, out)
+        self.assertIn("ERROR .clickthrough/history.jsonl lost entries", out)
+        self.assertIn("1 committed line(s) removed or changed", out)
+
     def test_appending_is_fine_and_an_untracked_ledger_is_not_checked(self):
         def append(path):
             path.write_text(path.read_text() + self.LINES[0].replace("r7", "r9") + "\n")
@@ -1668,3 +1700,139 @@ class LedgerHistoryTest(unittest.TestCase):
         self.assertNotIn("ERROR .clickthrough/history.jsonl", out)
         code, out = self.run_check(BASE, mutate=lambda root: (root / ".clickthrough/history.jsonl").write_text(self.LINES[0] + "\n"))
         self.assertNotIn("ERROR .clickthrough/history.jsonl", out)
+
+
+def ledger_fact(root, receipt_path, **changes):
+    """The ledger line ct-history.py snapshot would write for this receipt."""
+    receipt = json.loads((root / receipt_path).read_text())
+    run_id, attempt = receipt_path.split("/")[2], receipt_path.split("/")[4]
+    return json.dumps({"key": receipt_path, "flow_id": receipt["flow_id"], "run_id": run_id, "attempt": attempt,
+                       "recorded_at": receipt["recorded_at"], "status": receipt["status"], "evidence_source": "executed",
+                       "product_sha256": receipt["product_sha256"], "test_sha256": receipt["test_sha256"],
+                       "commit": None, **changes}) + "\n"
+
+
+def append_ledger(root, line):
+    path = root / ".clickthrough/history.jsonl"
+    path.write_text((path.read_text() if path.exists() else "") + line)
+
+
+class RegressionBaselineTest(unittest.TestCase):
+    """The proving test does not depend on bugs.yaml: not on fixed_in, not on severity, not on a failure on record."""
+    run_check, verdict = CheckTest.run_check, CheckTest.verdict
+    WEAKENED = "assert True  # weakened\n"
+
+    def check(self, bug, *hooks, files=("README.md", TEST)):
+        return self.run_check(proven_registry(), bugs=[bug], mutate=both(*hooks), files=files,
+                              extra_args=("--require-ready",))
+
+    def assert_blocked(self, code, out):
+        self.assertEqual(code, 2, out)
+        self.assertEqual(self.verdict(out), "CANNOT TELL (regression test changed since the fix was proven, not approved "
+                                            f"by a person: B001 F1 {TEST})")
+
+    def test_fixed_in_pointed_at_the_rerun_of_a_weakened_test_does_not_hide_it(self):
+        bug = fixed_bug(fixed_in={"commit": "x", "run": "r2"})
+        self.assert_blocked(*self.check(bug, failed_before_fix, later_run(content=self.WEAKENED)))
+
+    def test_a_lowered_severity_does_not_hide_it(self):
+        for severity in ("medium", "low"):
+            with self.subTest(severity):
+                bug = fixed_bug(severity=severity)
+                self.assert_blocked(*self.check(bug, failed_before_fix, later_run(content=self.WEAKENED)))
+
+    def test_with_no_failing_run_on_record_every_earlier_pass_is_a_baseline(self):
+        for how_known in ("read", "ran"):
+            with self.subTest(how_known):
+                bug = fixed_bug(how_known=how_known)
+                self.assert_blocked(*self.check(bug, later_run(content=self.WEAKENED)))
+        code, out = self.check(fixed_bug(how_known="read"), later_run())
+        self.assertEqual((code, self.verdict(out)), (0, "READY"), out)
+
+    def test_a_failing_run_after_the_fix_does_not_reset_the_baseline(self):
+        # Make the test fail once, then weaken it: the pass of r1 with the proving test still counts.
+        code, out = self.check(fixed_bug(), failed_before_fix,
+                               earlier_failure(run_id="r2", recorded_at="2026-01-02T00:00:00Z"),
+                               later_run(content=self.WEAKENED, run_id="r3", recorded_at="2026-01-03T00:00:00Z"))
+        self.assertIn(f"regression test {TEST} of flow F1 changed since run r1 proved the fix", out)
+        self.assertNotEqual(code, 0, out)
+
+    def test_a_forged_ledger_line_does_not_make_the_weakened_test_the_proving_test(self):
+        def forged(root):
+            append_ledger(root, json.dumps({
+                "key": ".clickthrough/runs/r1/evidence/a0/result.json", "flow_id": "F1", "run_id": "r1", "attempt": "a0",
+                "recorded_at": "2025-12-31T12:00:00+00:00", "status": "pass", "evidence_source": "executed",
+                "product_sha256": "9" * 64, "test_sha256": digest(root / TEST), "commit": None}) + "\n")
+        self.assert_blocked(*self.check(fixed_bug(), failed_before_fix, later_run(content=self.WEAKENED), forged))
+
+    def test_a_weakened_shared_helper_needs_a_persons_approval(self):
+        helper = "clickthrough-tests/helpers.py"
+        files = ("README.md", TEST, helper)
+
+        def weaken(root):
+            (root / helper).write_text("def check(total):\n    assert True\n")
+        code, out = self.check(fixed_bug(), failed_before_fix, weaken, later_run(), files=files)
+        self.assertEqual(code, 2, out)
+        self.assertTrue(self.verdict(out).startswith("CANNOT TELL (regression test changed"), out)
+        self.assertIn(f"the shared test helpers that regression test {TEST} of flow F1 may use changed since run r1 "
+                      "proved the fix", out)
+        code, out = self.check(fixed_bug(), failed_before_fix, weaken, later_run(), approve_test(), files=files)
+        self.assertEqual((code, self.verdict(out)), (0, "READY"), out)
+        # An approval given before the helper changed does not cover it.
+        code, out = self.check(fixed_bug(), failed_before_fix, approve_test(), weaken, later_run(), files=files)
+        self.assertEqual(code, 2, out)
+
+
+class RecordedHistoryTest(unittest.TestCase):
+    """A ledger record stays when the receipt at its key is emptied, replaced or loses its run.json."""
+    run_check, verdict = CheckTest.run_check, CheckTest.verdict
+
+    def came_back_then(self, spoil):
+        def mutate(root):
+            failed_before_fix(root)
+            # F1 failed again in r2 on another build, after r1 proved the fix; the ledger recorded it.
+            earlier_failure(run_id="r2", recorded_at="2026-01-02T00:00:00Z", product_sha256="2" * 64)(root)
+            run = root / ".clickthrough/runs/r2/run.json"
+            atomic_json(run, dict(json.loads(run.read_text()), product_sha256="2" * 64))
+            append_ledger(root, ledger_fact(root, ".clickthrough/runs/r2/evidence/a1/result.json"))
+            later_run(run_id="r3", recorded_at="2026-01-03T00:00:00Z")(root)
+            spoil(root)
+        return mutate
+
+    def test_a_spoiled_receipt_does_not_hide_a_fixed_bug_that_came_back(self):
+        def no_run_json(root):
+            (root / ".clickthrough/runs/r2/run.json").unlink()
+
+        def junk(root):
+            (root / ".clickthrough/runs/r2/evidence/a1/result.json").write_text("{}")
+        for name, spoil in (("kept", lambda root: None), ("run.json deleted", no_run_json), ("receipt is junk", junk)):
+            with self.subTest(name):
+                code, out = self.run_check(proven_registry(), bugs=[fixed_bug()], files=("README.md", TEST),
+                                           mutate=self.came_back_then(spoil), extra_args=("--require-ready",))
+                self.assertEqual(code, 2, out)
+                self.assertEqual(self.verdict(out), "NOT READY (a bug marked fixed has come back: B001)")
+
+    def test_a_spoiled_receipt_does_not_hide_a_changed_regression_test(self):
+        def mutate(root):
+            failed_before_fix(root)
+            append_ledger(root, ledger_fact(root, FAILED_IN))
+            later_run(content="assert True  # weakened\n")(root)
+            (root / FAILED_IN).write_text("{}")
+        code, out = self.run_check(proven_registry(), bugs=[fixed_bug()], files=("README.md", TEST), mutate=mutate,
+                                   extra_args=("--require-ready",))
+        self.assertEqual(code, 2, out)
+        self.assertTrue(self.verdict(out).startswith("CANNOT TELL (regression test changed"), out)
+
+    def test_a_run_whose_steps_could_not_run_is_not_a_bug_that_came_back(self):
+        unchecked = [{"expected": "home visible", "observed": "browser not installed", "passed": False,
+                      "outcome": "not_checked"}]
+        code, out = self.run_check(proven_registry(), bugs=[fixed_bug()], files=("README.md", TEST),
+                                   mutate=both(failed_before_fix,
+                                               earlier_failure(run_id="r2", recorded_at="2026-01-02T00:00:00Z",
+                                                               assertions=unchecked),
+                                               later_run(run_id="r3", recorded_at="2026-01-03T00:00:00Z")),
+                                   extra_args=("--require-ready",))
+        # The gate still blocks this input elsewhere (the fix proof); it must not say the bug came back.
+        self.assertNotIn("has come back", out)
+        self.assertFalse(self.verdict(out).startswith("NOT READY"), out)
+
