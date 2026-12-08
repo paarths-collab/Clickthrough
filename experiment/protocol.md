@@ -127,6 +127,107 @@ Then read `.clickthrough/tool-gaps.md` from the treatment runs. Every entry is
 a place the agent was stuck for lack of a tool. The entries that repeat
 across runs are the tools worth building.
 
+## Repeat audits after a change
+
+The first-audit comparison above cannot show a gain on `sample-app-hard`:
+the agent alone already finds all 25 problems. The pack's claim is that
+the flows, tests and bug history it leaves behind make the *next* audit,
+after the code changes, better or cheaper. This tests that.
+
+### What you need
+
+- Change sets in `experiment/change-sets/`: patches on `sample-app-hard/`
+  that each look like an ordinary commit. Some break something that worked,
+  some bring back a kind of bug the first audit reported, some change nothing
+  a user can see, one fixes a known problem. The hidden answer key is
+  `experiment/answer-key/change-sets.md`; `verify-change-sets.js` proves it
+  against the running app. Only **held-out** sets count as measurement.
+- `experiment/make-workspace.py` builds every workspace: a fresh Git repo
+  with the app as shipped, then one commit per change set, with fixed
+  identity and dates, so the same sets always give the same product commit
+  in both conditions. It stops with an error if a patch does not apply
+  cleanly. `--list` shows the sets.
+
+### The conditions
+
+Both conditions get the same product commit and history up to it, the same
+previous report as plain text (`PRIOR-AUDIT.md`, added in one commit after
+the product commit) and the same prompt, which the builder prints. The only difference is what the pack left behind.
+
+- **Baseline**: the agent alone, plus the previous report. No pack, no
+  carried state (the builder refuses `--carry-from` for baseline).
+- **Skills**: the workspace also carries what the first audit left at the top
+  level: the installed pack, `.clickthrough/`, its tests. App files from the
+  old workspace are never carried, so local edits cannot leak in.
+
+The previous report is the report of the skills condition's own first audit,
+so the carried state and the report agree. Giving the baseline that same
+report is what makes the comparison fair: a gain must come from stored
+flows, tests and history, not from knowing the bug list.
+
+### Steps
+
+1. **First audit, once per chain.** Build with
+   `make-workspace.py --condition skills --out <dir>`, install the pack,
+   commit, and run the treatment prompt as above. Save `report.md`. Score it
+   as `audit_index` 1. Keep the workspace: it is the carried state. Record
+   its run id; later rows name it in `prior_run`.
+2. **Repeat audits.** For every held-out change set, two or more runs per
+   condition, each in a new workspace:
+
+   ```bash
+   python3 experiment/make-workspace.py --condition baseline --change-set <id> \
+     --prior-report <run>/report.md --out /tmp/helpline-<id>-baseline-1
+   ```
+
+   ```bash
+   python3 experiment/make-workspace.py --condition skills --change-set <id> \
+     --prior-report <run>/report.md --carry-from <first-audit workspace> \
+     --out /tmp/helpline-<id>-skills-1
+   ```
+
+   Start a fresh session in the workspace and send exactly the prompt the
+   builder printed. Same harness and model version for every run of a
+   cohort, same budget (time and token or cost cap, recorded in `budget`),
+   runs of the two conditions interleaved, no help (count it if you must).
+3. **Audit 3 and later (optional).** Stack another held-out set:
+   `--change-set <first> --change-set <second>`, carry from the skills
+   audit-2 workspace and use that run's report for both conditions.
+
+Never give the agent `experiment/`, the patches or the answer keys. The
+commit messages are the only description of the change it gets.
+
+### Scoring
+
+Score against `experiment/answer-key/change-sets.md` ("Scoring a repeat
+audit"). Per run, record `audit_index`, `change_set`, `prior_run`, `budget`,
+and `commit` = the product commit the builder printed. The metrics:
+
+| Metric | Column |
+|---|---|
+| Regressions caught | `found` (of `truth_total` planted) |
+| Regressions missed | `truth_total - found` |
+| False alarms, including blaming benign changes and reporting fixed problems | `false_alarms` |
+| Wrong verdicts on the change | `wrong_ready` |
+| Time, tokens | `minutes`, `tokens` |
+| Human help | `human_help` |
+
+```bash
+python3 scripts/ct-benchmark.py experiment/scorecard.csv
+```
+
+reports first and repeat audits separately, cost per confirmed issue, and
+totals across comparison-ready repeat cohorts. It gives no comparison for a
+cohort with fewer than two runs of each condition or unequal budgets.
+
+### Reading the result
+
+The pack pays off on repeat audits if, at the same budget, the skills
+condition catches more planted defects, or the same number at clearly lower
+time and tokens, without more false alarms or wrong verdicts on the benign
+and fix sets. Six held-out sets with two runs each is still a small sample:
+report the counts, not percentages, and do not generalize beyond this app.
+
 ## Later: cheap models
 
 Rerun the treatment with a cheaper model and the same scorecard. Compare

@@ -1,0 +1,210 @@
+"""Repeat-audit benchmark: scorecard summaries and benchmark workspaces, offline."""
+import contextlib
+import csv
+import importlib.util
+import io
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parent.parent
+BENCHMARK = ROOT / 'scripts/ct-benchmark.py'
+BUILDER = ROOT / 'experiment/make-workspace.py'
+COLUMNS = ['run_id', 'project', 'commit', 'harness', 'model', 'condition', 'audit_index', 'change_set', 'budget',
+           'truth_total', 'found', 'missed', 'extra_real', 'false_alarms', 'wrong_ready', 'minutes', 'tokens', 'human_help']
+
+
+def load_builder():
+    spec = importlib.util.spec_from_file_location('make_workspace', BUILDER)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def row(condition, audit_index='2', commit='c2', change_set='invite-expiry', truth=1, found=1, extra=0, alarms=0,
+        wrong='no', minutes=10, tokens=1000, help_=0, budget='60m', run_id=None):
+    return {'run_id': run_id or f'{condition}-{commit}-{found}-{minutes}', 'project': 'sample-app-hard', 'commit': commit,
+            'harness': 'h', 'model': 'm', 'condition': condition, 'audit_index': audit_index, 'change_set': change_set,
+            'budget': budget, 'truth_total': truth, 'found': found, 'missed': truth - found, 'extra_real': extra,
+            'false_alarms': alarms, 'wrong_ready': wrong, 'minutes': minutes, 'tokens': tokens, 'human_help': help_}
+
+
+class BenchmarkSummaryTest(unittest.TestCase):
+    def summarize(self, rows, expect_code=0):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'scores.csv'
+            with path.open('w', newline='') as stream:
+                writer = csv.DictWriter(stream, fieldnames=COLUMNS)
+                writer.writeheader()
+                writer.writerows(rows)
+            result = subprocess.run([sys.executable, str(BENCHMARK), str(path)], capture_output=True, text=True)
+        self.assertEqual(result.returncode, expect_code, result.stderr)
+        return json.loads(result.stdout) if expect_code == 0 else result.stderr
+
+    def cohorts(self, output, audit):
+        return [c for c in output if c['audit'] == audit and 'cohort' in c]
+
+    def test_first_and_repeat_audits_are_separate_cohorts(self):
+        rows = [row('baseline', audit_index='', commit='c1', change_set=''), row('skills', audit_index='1', commit='c1', change_set=''),
+                row('baseline', commit='c1'), row('skills', commit='c1')]
+        output = self.summarize(rows)
+        first, repeat = self.cohorts(output, 'first'), self.cohorts(output, 'repeat')
+        self.assertEqual((len(first), len(repeat)), (1, 1))
+        self.assertEqual(first[0]['cohort']['audit_index'], '1')  # blank counts as a first audit
+        self.assertEqual(sorted(first[0]['conditions']), ['baseline', 'skills'])
+        self.assertIn('totals', repeat[0]['conditions']['skills'])
+        self.assertNotIn('totals', first[0]['conditions']['skills'])
+        self.assertEqual(output.index(first[0]), 0)
+
+    def test_single_runs_give_no_comparison(self):
+        output = self.summarize([row('baseline'), row('skills'), row('skills', minutes=12)])
+        cohort = self.cohorts(output, 'repeat')[0]
+        self.assertFalse(cohort['comparison_ready'])
+        self.assertIn('at least 2 runs', cohort['limitation'])
+        self.assertNotIn('difference_skills_minus_baseline', cohort)
+        pooled = [c for c in output if 'pooled' in c]
+        self.assertEqual(len(pooled), 1)
+        self.assertFalse(pooled[0]['comparison_ready'])
+        self.assertNotIn('conditions', pooled[0])
+
+    def test_ready_repeat_cohort_reports_catches_misses_and_cost_per_issue(self):
+        rows = [row('baseline', found=0, wrong='yes', minutes=10, tokens=1000),
+                row('baseline', found=1, minutes=20, tokens=3000),
+                row('skills', found=1, alarms=1, minutes=30, tokens=4000),
+                row('skills', found=1, extra=1, minutes=40, tokens=6000, help_=1)]
+        cohort = self.cohorts(self.summarize(rows), 'repeat')[0]
+        self.assertTrue(cohort['comparison_ready'])
+        base, skills = cohort['conditions']['baseline'], cohort['conditions']['skills']
+        self.assertEqual(base['totals']['regressions_caught'], 1)
+        self.assertEqual(base['totals']['regressions_missed'], 1)
+        self.assertEqual(base['totals']['wrong_verdicts'], 1)
+        self.assertEqual(base['runs_without_confirmed_issue'], 1)
+        self.assertEqual(base['median']['tokens_per_confirmed_issue'], 3000)  # the run with no issue is left out
+        self.assertEqual(skills['totals']['false_alarms'], 1)
+        self.assertEqual(skills['totals']['human_help'], 1)
+        self.assertEqual(skills['median']['tokens_per_confirmed_issue'], 3500)  # median of 4000/1 and 6000/2
+        self.assertEqual(skills['totals']['tokens_per_confirmed_issue'], 10000 / 3)
+        self.assertEqual(cohort['difference_skills_minus_baseline']['minutes'], 20)
+
+    def test_benign_change_set_has_no_recall_and_counts_false_alarms(self):
+        rows = [row(c, commit='c9', change_set='benign', truth=0, found=0, alarms=a, wrong=w)
+                for c, a, w in (('baseline', 0, 'no'), ('baseline', 2, 'yes'), ('skills', 0, 'no'), ('skills', 0, 'no'))]
+        cohort = self.cohorts(self.summarize(rows), 'repeat')[0]
+        self.assertTrue(cohort['comparison_ready'])
+        self.assertNotIn('recall', cohort['conditions']['baseline']['median'])
+        self.assertEqual(cohort['conditions']['baseline']['totals']['false_alarms'], 2)
+        self.assertEqual(cohort['conditions']['baseline']['totals']['wrong_verdicts'], 1)
+        self.assertIsNone(cohort['conditions']['skills']['totals']['tokens_per_confirmed_issue'])
+
+    def test_different_budgets_are_not_compared(self):
+        rows = [row('baseline'), row('baseline', minutes=11), row('skills', budget='120m'), row('skills', budget='120m', minutes=9)]
+        cohort = self.cohorts(self.summarize(rows), 'repeat')[0]
+        self.assertFalse(cohort['comparison_ready'])
+        self.assertIn('different budgets', cohort['limitation'])
+
+    def test_pooled_repeat_totals_use_only_ready_cohorts(self):
+        rows = [row(c, commit='a', change_set='one', found=f, minutes=m) for c, f, m in
+                (('baseline', 0, 10), ('baseline', 1, 11), ('skills', 1, 12), ('skills', 1, 13))]
+        rows += [row(c, commit='b', change_set='two', truth=0, found=0, alarms=1, minutes=m) for c, m in
+                 (('baseline', 5), ('baseline', 6), ('skills', 7), ('skills', 8))]
+        rows += [row('baseline', commit='c', change_set='three'), row('skills', commit='c', change_set='three')]
+        pooled = [c for c in self.summarize(rows) if 'pooled' in c][0]
+        self.assertTrue(pooled['comparison_ready'])
+        self.assertEqual((pooled['cohorts_ready'], pooled['cohorts_skipped']), (2, 1))
+        self.assertEqual(pooled['change_sets'], ['one', 'two'])
+        self.assertEqual(pooled['conditions']['baseline']['regressions_caught'], 1)
+        self.assertEqual(pooled['conditions']['baseline']['regressions_planted'], 2)
+        self.assertEqual(pooled['conditions']['skills']['regressions_caught'], 2)
+        self.assertEqual(pooled['conditions']['skills']['false_alarms'], 2)
+        self.assertEqual(pooled['conditions']['skills']['runs'], 4)
+
+    def test_bad_number_is_an_error_not_a_zero(self):
+        message = self.summarize([row('baseline', minutes='ten')], expect_code=2)
+        self.assertIn('minutes is not a number', message)
+
+
+class WorkspaceTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        self.report = self.dir / 'report.md'
+        self.report.write_text('# Previous audit\nB01 customers can read other tickets.\n')
+        self.builder = load_builder()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def build(self, name, change_sets, **kwargs):
+        return self.builder.build(self.dir / name, change_sets, **kwargs)
+
+    def test_each_change_set_applies_and_the_product_commit_is_reproducible(self):
+        names = self.builder.available()
+        self.assertGreaterEqual(len(names), 5)
+        first = self.build('base', [])
+        self.assertEqual(first['audit_index'], 1)
+        products = {}
+        for name in names:
+            info = self.build(name, [name], prior_report=self.report)
+            self.assertEqual(info['base'], first['base'])
+            self.assertEqual(info['last_audited'], first['base'])
+            self.assertEqual(info['audit_index'], 2)
+            products[name] = info['product_commit']
+            self.assertFalse((Path(info['workspace']) / 'experiment').exists())
+        self.assertEqual(len(set(products.values())), len(names))
+        again = self.build('again', [names[0]], prior_report=self.report)
+        self.assertEqual(again['product_commit'], products[names[0]])
+        stacked = self.build('stacked', names, prior_report=self.report)
+        self.assertEqual(stacked['audit_index'], len(names) + 1)
+        self.assertNotEqual(stacked['last_audited'], first['base'])
+
+    def test_patch_that_does_not_apply_fails_loudly_and_leaves_nothing(self):
+        sets = self.dir / 'sets'
+        sets.mkdir()
+        (sets / 'stale.patch').write_text('Change a line that is not there\n\ndiff --git a/server.js b/server.js\n'
+                                          '--- a/server.js\n+++ b/server.js\n@@ -1,3 +1,3 @@\n-no such line\n+new line\n context\n context\n')
+        out = self.dir / 'ws'
+        err = io.StringIO()
+        argv = ['make-workspace.py', '--condition', 'baseline', '--change-set', 'stale', '--prior-report', str(self.report), '--out', str(out)]
+        with mock.patch.object(self.builder, 'CHANGE_SETS', sets), mock.patch.object(sys, 'argv', argv), \
+                contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(self.builder.main(), 1)
+        self.assertIn('change set stale does not apply cleanly', err.getvalue())
+        self.assertFalse(out.exists())
+
+    def test_repeat_audit_needs_the_prior_report_and_baseline_gets_no_carried_state(self):
+        name = self.builder.available()[0]
+        with self.assertRaises(self.builder.BuildError):
+            self.build('ws', [name])
+        argv = ['make-workspace.py', '--condition', 'baseline', '--carry-from', str(self.dir), '--change-set', name,
+                '--prior-report', str(self.report)]
+        with mock.patch.object(sys, 'argv', argv), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            self.builder.main()
+
+    def test_carried_state_keeps_product_commit_and_never_app_files(self):
+        name = self.builder.available()[0]
+        prior = Path(self.build('audit1', [])['workspace'])
+        (prior / '.clickthrough').mkdir()
+        (prior / '.clickthrough/flows.yaml').write_text('flows: []\n')
+        (prior / 'clickthrough-tests').mkdir()
+        (prior / 'clickthrough-tests/login.spec.js').write_text('// test\n')
+        (prior / 'server.js').write_text('// edited during the previous audit\n')
+        (prior / 'helpline.db').write_text('data')
+        plain = self.build('baseline', [name], prior_report=self.report)
+        carried = self.build('skills', [name], prior_report=self.report, carry_from=prior)
+        self.assertEqual(plain['product_commit'], carried['product_commit'])
+        self.assertEqual(carried['carried'], ['.clickthrough', 'clickthrough-tests'])
+        ws = Path(carried['workspace'])
+        self.assertTrue((ws / '.clickthrough/flows.yaml').is_file())
+        self.assertFalse((ws / 'helpline.db').exists())
+        self.assertNotIn('edited during the previous audit', (ws / 'server.js').read_text())
+        self.assertEqual((ws / 'PRIOR-AUDIT.md').read_text(), self.report.read_text())
+        status = subprocess.run(['git', 'status', '--porcelain'], cwd=ws, capture_output=True, text=True).stdout
+        self.assertEqual(status, '')
+
+
+if __name__ == '__main__':
+    unittest.main()

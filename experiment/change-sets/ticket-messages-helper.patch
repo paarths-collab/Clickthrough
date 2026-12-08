@@ -1,0 +1,42 @@
+Move ticket conversation loading into a helper
+
+Prepares for showing the conversation in more places. No behaviour
+change intended.
+
+diff --git a/server.js b/server.js
+--- a/server.js
++++ b/server.js
+@@ -88,6 +88,15 @@
+       );
+     }
+   }
++}
++
++// The conversation on a ticket, as the given user may see it.
++function ticketThread(ticketId, viewer) {
++  const messages = db.prepare(`
++    SELECT m.id, m.body, m.internal, m.created_at, u.name AS author_name, u.role AS author_role
++    FROM messages m JOIN users u ON u.id = m.author_id
++    WHERE m.ticket_id = ? ORDER BY m.id`).all(ticketId);
++  return viewer.role === 'customer' ? messages.filter((msg) => !msg.internal) : messages;
+ }
+ 
+ function mailPage() {
+@@ -290,16 +299,11 @@
+     const assignee = ticket.assignee_id
+       ? db.prepare('SELECT id, name FROM users WHERE id = ?').get(ticket.assignee_id)
+       : null;
+-    let messages = db.prepare(`
+-      SELECT m.id, m.body, m.internal, m.created_at, u.name AS author_name, u.role AS author_role
+-      FROM messages m JOIN users u ON u.id = m.author_id
+-      WHERE m.ticket_id = ? ORDER BY m.id`).all(ticket.id);
+-    if (user.role === 'customer') messages = messages.filter((msg) => !msg.internal);
+     return json(res, 200, {
+       ...ticket,
+       customer: { name: customer.name, email: customer.email },
+       assignee: assignee || null,
+-      messages,
++      messages: ticketThread(ticket.id, user),
+     });
+   }
+ 

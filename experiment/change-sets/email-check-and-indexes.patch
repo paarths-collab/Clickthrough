@@ -1,0 +1,38 @@
+Index ticket lookups and name the email pattern
+
+The portal and the ticket page look up tickets by customer and messages
+by ticket on every request. Index those columns. Give the email pattern
+a name so it can be reused.
+
+diff --git a/db.js b/db.js
+--- a/db.js
++++ b/db.js
+@@ -74,6 +74,12 @@
+ );
+ `);
+ 
++// Lookups the inbox, the portal and the ticket page make on every request.
++db.exec(`
++CREATE INDEX IF NOT EXISTS messages_by_ticket ON messages (ticket_id);
++CREATE INDEX IF NOT EXISTS tickets_by_customer ON tickets (customer_id);
++`);
++
+ const DEFAULT_SETTINGS = {
+   company_name: 'Helpline',
+   auto_close_days: '7',
+diff --git a/lib.js b/lib.js
+--- a/lib.js
++++ b/lib.js
+@@ -13,8 +13,11 @@
+   return crypto.timingSafeEqual(Buffer.from(hash, 'hex'), candidate);
+ }
+ 
++// name@domain.tld with no spaces. Deliberately loose: the mail server has the last word.
++const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
++
+ function isEmail(value) {
+-  return typeof value === 'string' && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value);
++  return typeof value === 'string' && EMAIL_PATTERN.test(value);
+ }
+ 
+ function newToken() {

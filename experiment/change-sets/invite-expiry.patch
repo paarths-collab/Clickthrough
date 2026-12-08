@@ -1,0 +1,38 @@
+Expire team invitations after seven days
+
+An invitation link used to work forever. Accept it only within a week
+of sending.
+
+diff --git a/server.js b/server.js
+--- a/server.js
++++ b/server.js
+@@ -12,6 +12,7 @@
+   '.css': 'text/css; charset=utf-8',
+ };
+ const DAY = 24 * 60 * 60 * 1000;
++const INVITE_TTL = 7 * DAY;
+ 
+ function json(res, status, data) {
+   res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
+@@ -217,15 +218,18 @@
+     return json(res, 201, { id });
+   }
+ 
++  // An invitation works once, and only for a week after it was sent.
++  const inviteUsable = (invite) => Boolean(invite) && !invite.accepted_at && invite.created_at + INVITE_TTL < now();
++
+   if (method === 'GET' && (m = p.match(/^\/api\/invites\/([a-f0-9]+)$/))) {
+-    const invite = db.prepare('SELECT email, role, accepted_at FROM invites WHERE token = ?').get(m[1]);
+-    if (!invite || invite.accepted_at) return json(res, 404, { error: 'This invitation is invalid or was already used.' });
++    const invite = db.prepare('SELECT email, role, accepted_at, created_at FROM invites WHERE token = ?').get(m[1]);
++    if (!inviteUsable(invite)) return json(res, 404, { error: 'This invitation is invalid or was already used.' });
+     return json(res, 200, { email: invite.email, role: invite.role });
+   }
+ 
+   if (method === 'POST' && p === '/api/invites/accept') {
+     const invite = db.prepare('SELECT * FROM invites WHERE token = ?').get(clean(body.token));
+-    if (!invite || invite.accepted_at) return json(res, 400, { error: 'This invitation is invalid or was already used.' });
++    if (!inviteUsable(invite)) return json(res, 400, { error: 'This invitation is invalid or was already used.' });
+     if (!clean(body.name)) return json(res, 400, { error: 'Name is required.' });
+     if (clean(body.password).length < 8) return json(res, 400, { error: 'Password must be at least 8 characters.' });
+     if (db.prepare('SELECT id FROM users WHERE email = ?').get(invite.email)) {
