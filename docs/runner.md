@@ -70,10 +70,15 @@ for the lead to review. With it, the flow is updated; a failure still needs
 triage, classification and a bug-register entry. A failed test is not automatically
 proof of a product defect. Independent verification remains required.
 
-Receipts bind the result to product content, Git revision, test hash, run metadata,
+Receipts bind the result to product content, test hash, run metadata,
 environment, command, observations and artifact hashes. Product/test changes
-or altered artifacts invalidate the receipt. Ignored runtime data is not part of
-the product fingerprint; describe the dataset, services and stubs in the environment.
+or altered artifacts invalidate the receipt. The Git revision is recorded for
+reference; committing unchanged files does not invalidate a receipt. In a Git
+repository every tracked or un-ignored file outside the audit folders is product
+content. Git-ignored runtime data is not part of the product fingerprint;
+describe the dataset, services and stubs in the environment. A run that times
+out, crashes or writes no valid assertions is recorded as a failure, and with
+`--update` it replaces any earlier pass.
 These records detect drift and missing evidence; they cannot certify the truth
 of assertions written by an agent. Secrets and binary recordings remain private.
 

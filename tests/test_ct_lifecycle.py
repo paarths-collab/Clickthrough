@@ -16,8 +16,8 @@ from ct_core import CATEGORIES, identity
 
 
 class LifecycleTest(unittest.TestCase):
-    def call(self, root, *args):
-        return subprocess.run(list(args), cwd=root, text=True, capture_output=True)
+    def call(self, root, *args, env=None):
+        return subprocess.run(list(args), cwd=root, text=True, capture_output=True, env=env and {**os.environ, **env})
 
     def install(self, root, mode='both'):
         return self.call(root, 'bash', str(ROOT / 'install.sh'), mode, str(root))
@@ -89,40 +89,57 @@ class LifecycleTest(unittest.TestCase):
             for p in paths:
                 self.assertEqual(json.loads((p / 'run.json').read_text())['model'], 'model"quoted')
 
+    def git(self, root, *args):
+        env = dict(os.environ, GIT_AUTHOR_NAME='Test Fixture', GIT_AUTHOR_EMAIL='fixture@example.com',
+                   GIT_COMMITTER_NAME='Test Fixture', GIT_COMMITTER_EMAIL='fixture@example.com')
+        out = subprocess.run(['git', '-c', 'commit.gpgsign=false', *args], cwd=root, env=env, text=True, capture_output=True)
+        self.assertEqual(out.returncode, 0, out.stderr)
+
+    def ready_project(self, root, git=False, files=None):
+        """Install, register one flow, run it and reach READY. Returns (ct dir, runner, run id)."""
+        tmp = str(root)
+        if git:
+            self.git(root, 'init', '-q')
+        for name, text in (files or {}).items():
+            (root / name).parent.mkdir(parents=True, exist_ok=True)
+            (root / name).write_text(text)
+        self.assertEqual(self.install(root).returncode, 0)
+        ct = root / '.clickthrough'
+        tests = root / 'clickthrough-tests'
+        test = tests / 'F1.py'
+        test.write_text("import json, os, sys, time\nfrom pathlib import Path\nif os.environ.get('CT_FIXTURE_CRASH'): sys.exit(3)\nif os.environ.get('CT_FIXTURE_HANG'): time.sleep(60)\nvalue=Path('value.txt').read_text()\nPath(os.environ['CT_ASSERTIONS_FILE']).write_text(json.dumps([{'expected':'saved value is correct','observed':value,'passed':value=='correct','case_ids':['S1-C1','G1-C1']}]))\n")
+        (root / 'value.txt').write_text('correct')
+        registry = {'version': 2, 'product': {'purpose': 'Read a saved value', 'intent_sources': ['value.txt']},
+            'run': {'boot': 'none', 'base_url': 'local-files'}, 'personas': [{'id': 'P1'}],
+            'targets': [{'name': 'local', 'data': 'writable-test', 'confirmed_by': 'fixture'}],
+            'surfaces': [{'id': 'S1', 'type': 'cli', 'source': 'both', 'location': 'read-value', 'cases': '.clickthrough/cases/S1.yaml'}],
+            'goals': [{'id': 'G1', 'cases': '.clickthrough/cases/G1.yaml'}],
+            'flows': [{'id': 'F1', 'goal': 'G1', 'persona': 'P1', 'priority': 'P0', 'variant': 'normal', 'status': 'untested', 'start': 'shell', 'surfaces': ['S1'], 'steps': [{'do': 'read saved value', 'see': 'correct'}], 'test_file': 'clickthrough-tests/F1.py'}]}
+        (ct / 'cases').mkdir()
+        for eid in ('S1', 'G1'):
+            (ct / 'cases' / (eid + '.yaml')).write_text(yaml.safe_dump({'id': eid, 'cases': [{'id': eid + '-C1', 'flow': 'F1', 'expectation': 'saved value is correct'}]}))
+        (ct / 'coverage.yaml').write_text(yaml.safe_dump({'checks': [{'id': c, 'category': c, 'status': 'not_applicable', 'reason': 'fixture only tests a local read'} for c in CATEGORIES]}))
+        source = identity(root)
+        registry['inventory_review'] = {**source, 'reviewer': 'fixture reviewer', 'notes': 'one CLI command, all inputs reviewed'}
+        (ct / 'inventory.json').write_text(json.dumps({**source, 'items': [{'kind': 'cli', 'what': 'read-value', 'where': 'clickthrough-tests/F1.py:1'}]}))
+        (ct / 'flows.yaml').write_text(yaml.safe_dump(registry))
+        out = self.call(root, 'bash', str(ct / 'bin/new-run.sh'), '--project', tmp, '--mode', 'continue')
+        self.assertEqual(out.returncode, 0, out.stderr)
+        run_id = Path(out.stdout.strip()).name
+        runner = str(ct / 'bin/ct.py')
+        out = self.call(root, sys.executable, runner, 'resume')
+        self.assertEqual(json.loads(out.stdout)['next_flows'], ['F1'])
+        out = self.call(root, sys.executable, runner, 'run', '--flow', 'F1', '--run-id', run_id, '--target', 'local', '--environment', 'local fixture v1', '--update', '--', sys.executable, 'clickthrough-tests/F1.py')
+        self.assertEqual(out.returncode, 0, out.stderr)
+        out = self.call(root, sys.executable, str(ct / 'bin/ct-check.py'), '--json', '--require-ready')
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertEqual(json.loads(out.stdout)['verdict'], 'READY')
+        return ct, runner, run_id
+
     def test_full_local_lifecycle_and_stale_gate(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            self.assertEqual(self.install(root).returncode, 0)
-            ct = root / '.clickthrough'
-            tests = root / 'clickthrough-tests'
-            test = tests / 'F1.py'
-            test.write_text("import json, os\nfrom pathlib import Path\nvalue=Path('value.txt').read_text()\nPath(os.environ['CT_ASSERTIONS_FILE']).write_text(json.dumps([{'expected':'saved value is correct','observed':value,'passed':value=='correct','case_ids':['S1-C1','G1-C1']}]))\n")
-            (root / 'value.txt').write_text('correct')
-            registry = {'version': 2, 'product': {'purpose': 'Read a saved value', 'intent_sources': ['value.txt']},
-                'run': {'boot': 'none', 'base_url': 'local-files'}, 'personas': [{'id': 'P1'}],
-                'targets': [{'name': 'local', 'data': 'writable-test', 'confirmed_by': 'fixture'}],
-                'surfaces': [{'id': 'S1', 'type': 'cli', 'source': 'both', 'location': 'read-value', 'cases': '.clickthrough/cases/S1.yaml'}],
-                'goals': [{'id': 'G1', 'cases': '.clickthrough/cases/G1.yaml'}],
-                'flows': [{'id': 'F1', 'goal': 'G1', 'persona': 'P1', 'priority': 'P0', 'variant': 'normal', 'status': 'untested', 'start': 'shell', 'surfaces': ['S1'], 'steps': [{'do': 'read saved value', 'see': 'correct'}], 'test_file': 'clickthrough-tests/F1.py'}]}
-            (ct / 'cases').mkdir()
-            for eid in ('S1', 'G1'):
-                (ct / 'cases' / (eid + '.yaml')).write_text(yaml.safe_dump({'id': eid, 'cases': [{'id': eid + '-C1', 'flow': 'F1', 'expectation': 'saved value is correct'}]}))
-            (ct / 'coverage.yaml').write_text(yaml.safe_dump({'checks': [{'id': c, 'category': c, 'status': 'not_applicable', 'reason': 'fixture only tests a local read'} for c in CATEGORIES]}))
-            source = identity(root)
-            registry['inventory_review'] = {**source, 'reviewer': 'fixture reviewer', 'notes': 'one CLI command, all inputs reviewed'}
-            (ct / 'inventory.json').write_text(json.dumps({**source, 'items': [{'kind': 'cli', 'what': 'read-value', 'where': 'clickthrough-tests/F1.py:1'}]}))
-            (ct / 'flows.yaml').write_text(yaml.safe_dump(registry))
-            out = self.call(root, 'bash', str(ct / 'bin/new-run.sh'), '--project', tmp, '--mode', 'continue')
-            self.assertEqual(out.returncode, 0, out.stderr)
-            run_id = Path(out.stdout.strip()).name
-            runner = str(ct / 'bin/ct.py')
-            out = self.call(root, sys.executable, runner, 'resume')
-            self.assertEqual(json.loads(out.stdout)['next_flows'], ['F1'])
-            out = self.call(root, sys.executable, runner, 'run', '--flow', 'F1', '--run-id', run_id, '--target', 'local', '--environment', 'local fixture v1', '--update', '--', sys.executable, 'clickthrough-tests/F1.py')
-            self.assertEqual(out.returncode, 0, out.stderr)
-            out = self.call(root, sys.executable, str(ct / 'bin/ct-check.py'), '--json', '--require-ready')
-            self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
-            self.assertEqual(json.loads(out.stdout)['verdict'], 'READY')
+            ct, runner, run_id = self.ready_project(root)
             out = self.call(root, sys.executable, runner, 'status', '--save', '.clickthrough/runs/' + run_id + '/summary.json')
             self.assertEqual(out.returncode, 0, out.stderr)
             out = self.call(root, sys.executable, runner, 'recheck')
@@ -131,6 +148,43 @@ class LifecycleTest(unittest.TestCase):
             out = self.call(root, sys.executable, str(ct / 'bin/ct-check.py'), '--json', '--require-ready')
             self.assertEqual(out.returncode, 1)
             self.assertTrue(any('stale' in e for e in json.loads(out.stdout)['errors']))
+
+    def gate(self, root, ct):
+        out = self.call(root, sys.executable, str(ct / 'bin/ct-check.py'), '--json', '--require-ready')
+        return out.returncode, json.loads(out.stdout)
+
+    def test_ready_survives_committing_the_same_content(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ct, _, _ = self.ready_project(root, git=True)
+            self.git(root, 'add', '-A')
+            self.git(root, 'commit', '-qm', 'record audit')
+            code, result = self.gate(root, ct)
+            self.assertEqual((code, result['verdict']), (0, 'READY'), result)
+
+    def test_tracked_source_in_a_build_named_folder_makes_evidence_stale(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ct, _, _ = self.ready_project(root, git=True, files={'src/build/handler.py': 'VALUE = 1\n'})
+            (root / 'src/build/handler.py').write_text('VALUE = 2\n')
+            code, result = self.gate(root, ct)
+            self.assertEqual(code, 1)
+            self.assertTrue(any('stale' in e for e in result['errors']), result)
+
+    def test_crashed_or_hung_rerun_replaces_the_earlier_pass(self):
+        for env, timeout in (({'CT_FIXTURE_CRASH': '1'}, '30'), ({'CT_FIXTURE_HANG': '1'}, '1')):
+            with self.subTest(env=env), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                ct, runner, run_id = self.ready_project(root)
+                out = self.call(root, sys.executable, runner, 'run', '--flow', 'F1', '--run-id', run_id, '--target', 'local',
+                                '--environment', 'local fixture v1', '--timeout', timeout, '--update', '--',
+                                sys.executable, 'clickthrough-tests/F1.py', env=env)
+                self.assertNotEqual(out.returncode, 0)
+                flow = yaml.safe_load((ct / 'flows.yaml').read_text())['flows'][0]
+                self.assertEqual(flow['status'], 'fail', out.stderr)
+                code, result = self.gate(root, ct)
+                self.assertNotEqual(code, 0)
+                self.assertNotEqual(result.get('verdict'), 'READY')
 
     def test_export_masks_nested_credentials_and_does_not_touch_original(self):
         with tempfile.TemporaryDirectory() as tmp:

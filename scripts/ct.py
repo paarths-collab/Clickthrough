@@ -128,7 +128,7 @@ def main():
         raise ValueError('security/attack checks run locally only')
     source = identity(root)
     metadata = json.loads(local_file(root, f'.clickthrough/runs/{args.run_id}/run.json').read_text())
-    if metadata.get('run_id') != args.run_id or any(metadata.get(k) != v for k, v in source.items()):
+    if metadata.get('run_id') != args.run_id or metadata.get('product_sha256') != source['product_sha256']:
         raise ValueError('run identity is stale; start a new run after product changes')
     test = local_file(root, flow.get('test_file'))
     test_hash = digest(test)
@@ -151,13 +151,21 @@ def main():
         except subprocess.TimeoutExpired:
             code = 124
             stream.write('\nClickthrough: command exceeded timeout; process group stopped.\n')
-    if identity(root) != source or digest(test) != test_hash:
+    if identity(root)['product_sha256'] != source['product_sha256'] or digest(test) != test_hash:
         raise ValueError('product or test changed during execution; evidence retained, result not accepted')
-    if not assertion_path.exists():
-        raise ValueError('test must write observed assertions to CT_ASSERTIONS_FILE; output retained but no pass recorded')
-    assertions = json.loads(assertion_path.read_text())
-    if not isinstance(assertions, list) or not assertions or any(not isinstance(a, dict) or not a.get('expected') or 'observed' not in a or type(a.get('passed')) is not bool for a in assertions):
-        raise ValueError('assertions require expected, observed, and boolean passed')
+    # A run that produced no usable assertions (hang, crash, bad file) is a recorded
+    # failure. Raising here would leave an earlier pass standing in the registry.
+    problem = None
+    try:
+        assertions = json.loads(assertion_path.read_text())
+        if not isinstance(assertions, list) or not assertions or any(not isinstance(a, dict) or not a.get('expected') or 'observed' not in a or type(a.get('passed')) is not bool for a in assertions):
+            problem = 'assertions require expected, observed, and boolean passed'
+    except FileNotFoundError:
+        problem = 'test wrote no observed assertions to CT_ASSERTIONS_FILE'
+    except ValueError:
+        problem = 'assertions file is not valid JSON'
+    if problem:
+        assertions = [{'expected': 'test records its observed assertions', 'observed': f'{problem}; exit {code}', 'passed': False}]
     status = 'pass' if code == 0 and all(a['passed'] for a in assertions) else 'fail'
     if status == 'fail' and all(a['passed'] for a in assertions):
         assertions.append({'expected': 'test command completes successfully', 'observed': f'exit {code}', 'passed': False})

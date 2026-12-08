@@ -10,9 +10,13 @@ import tempfile
 MODES = ('review', 'auto', 'recheck', 'update', 'discover', 'continue', 'fix')
 CATEGORIES = ('accessibility', 'devices', 'recovery', 'concurrency', 'background',
               'upgrades', 'performance', 'external_services')
-IGNORED = {'.clickthrough-backups', '.ct-install.lock', '.git', '.clickthrough', '.userflow', 'clickthrough-tests', 'userflow-tests',
-           '.agents', '.claude', 'node_modules', '__pycache__', '.venv', 'venv',
-           'dist', 'build', '.next', 'coverage'}
+# Audit tooling and records: never part of the product fingerprint.
+OWN = {'.clickthrough-backups', '.ct-install.lock', '.git', '.clickthrough', '.userflow', 'clickthrough-tests', 'userflow-tests',
+       '.agents', '.claude'}
+# Usually generated. Skipped only when Git cannot say what is ignored: a tracked
+# or un-ignored file under one of these names is product code.
+GENERATED = {'node_modules', '__pycache__', '.venv', 'venv', 'dist', 'build', '.next', 'coverage'}
+IGNORED = OWN | GENERATED
 ARTIFACT_TYPES = {'.png', '.jpg', '.jpeg', '.webm', '.mp4', '.mov', '.zip',
                   '.txt', '.log', '.json', '.jsonl', '.har', '.cast'}
 SECRET_KEY = re.compile(r'password|passwd|secret|token|authorization|cookie|api[-_]?key', re.I)
@@ -58,16 +62,18 @@ def identity(root):
     def git(*args):
         return subprocess.run(['git', '-C', str(root), *args], capture_output=True)
     result = git('ls-files', '-z', '--cached', '--others', '--exclude-standard')
+    skipped = OWN
     if result.returncode == 0:
         names = set(os.fsdecode(result.stdout).split('\0')) - {''}
     else:
+        skipped = IGNORED
         names = set()
         for directory, dirs, files in os.walk(root):
             dirs[:] = [d for d in dirs if d not in IGNORED]
             names.update(str((Path(directory) / f).relative_to(root)) for f in files)
     h = hashlib.sha256()
     for name in sorted(names):
-        if set(Path(name).parts) & IGNORED:
+        if set(Path(name).parts) & skipped:
             continue
         path = root / name
         value = ('symlink:' + os.readlink(path)) if path.is_symlink() else (digest(path) if path.is_file() else 'deleted')
@@ -114,10 +120,12 @@ def evidence_errors(root, flow, current):
                 errors.append(f'{fid}: result {key} does not match registry')
         if receipt.get('flow_sha256') != flow_digest(flow):
             errors.append(f'{fid}: flow expectations changed since execution')
-        if any(receipt.get(k) != v for k, v in current.items()):
-            errors.append(f'{fid}: stale result; product revision changed')
+        # Content decides staleness. The commit is recorded for reference only:
+        # committing the same files must not invalidate their evidence.
+        if receipt.get('product_sha256') != current['product_sha256']:
+            errors.append(f'{fid}: stale result; product content changed')
         run = json.loads(local_file(root, f".clickthrough/runs/{receipt.get('run_id')}/run.json").read_text())
-        if any(receipt.get(k) != run.get(k) for k in ('run_id', 'commit', 'product_sha256')):
+        if any(receipt.get(k) != run.get(k) for k in ('run_id', 'product_sha256')):
             errors.append(f'{fid}: result does not belong to recorded run')
         if not isinstance(receipt.get('environment'), dict) or not receipt['environment'].get('target'):
             errors.append(f'{fid}: result needs environment.target')
