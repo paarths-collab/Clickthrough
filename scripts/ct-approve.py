@@ -5,6 +5,7 @@ Usage:
     python3 ct-approve.py cases --by "<who approved>" CASE_ID [CASE_ID ...]
     python3 ct-approve.py cases --by "<who approved>" --all
     python3 ct-approve.py plan --by "<who approved>"
+    python3 ct-approve.py test FLOW_ID --by "<who approved>"
 
 Run it only after the person named in --by approved the expectations as
 printed. It writes `approved_by` and `approved_on` into each case card and
@@ -26,6 +27,12 @@ check id and category, the not_applicable checks with their reasons, and the
 excluded surfaces and areas. It prints that scope;
 run it only after the person saw it and agreed. The approval goes stale when
 the scope changes, not when flows are run.
+
+`test` pins the sha256 of a flow's test file as it is now. ct-check.py needs
+it when the regression test of a fixed critical or high bug changed (or the
+flow names another file) since the run that proved the fix. Run it only after
+the person read the change to the test; the gate compares hashes and cannot
+judge whether the new assertions are sound.
 
 Exit 1 if any case was refused (the others are still recorded), or if the
 registry, approvals file or a case card cannot be read (nothing is recorded).
@@ -216,9 +223,26 @@ def approve_plan(root, registry, approvals, by, on):
             print(f"    {entry}")
 
 
+def approve_test(root, registry, approvals, flow_id, by, on):
+    """Pin the current content of one flow's test file. Returns an error message, or None."""
+    flows = [f for f in registry.get("flows") or [] if isinstance(f, dict) and f.get("id") == flow_id]
+    if len(flows) != 1:
+        return f"flow {flow_id} is not in flows.yaml exactly once"
+    test_file = flows[0].get("test_file")
+    try:
+        path = check.local_file(root, test_file, nonempty=False)
+    except ValueError as exc:
+        return f"flow {flow_id} has no test file to approve: {exc}"
+    pin = {"test_file": test_file, "test_sha256": check.digest(path), "approved_by": by, "approved_on": on}
+    approvals.setdefault("tests", {})[flow_id] = pin
+    print(f"test of {flow_id} approved by {by} on {on}: {test_file} sha256 {pin['test_sha256']}")
+    print("  This records that a person reviewed this test content; the gate cannot judge whether its assertions are sound.")
+    return None
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("what", choices=["cases", "plan"])
+    parser.add_argument("what", choices=["cases", "plan", "test"])
     parser.add_argument("ids", nargs="*", help="case ids to approve")
     parser.add_argument("--by", required=True, help="who approved, e.g. 'product owner, in chat'")
     parser.add_argument("--on", default=datetime.date.today().isoformat(), help="approval date, YYYY-MM-DD")
@@ -255,6 +279,13 @@ def main():
     refused, writes = [], {}
     if args.what == "plan":
         approve_plan(root, registry, approvals, by, args.on)
+    elif args.what == "test":
+        if len(args.ids) != 1 or args.all:
+            parser.error("test takes one flow id")
+        problem = approve_test(root, registry, approvals, args.ids[0], by, args.on)
+        if problem:
+            print(f"ERROR {problem}; nothing was approved", file=sys.stderr)
+            return 1
     else:
         cards, problems = check.load_cards(root, registry)
         for path, _, reason in problems:

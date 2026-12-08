@@ -356,6 +356,203 @@ def fix_proof_problem(root, bug_flows, run_id, accept_agent_reported=False):
     return ("does not prove the fix (" + "; ".join(reasons) + "); run a flow that shows the fix and name that run"), None
 
 
+# ---- the protected gate: what an edit to tests, ledger or registry must not hide ----------------
+
+LEDGER = ".clickthrough/history.jsonl"
+
+
+def load_history():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("ct_history", os.path.join(os.path.dirname(os.path.abspath(__file__)), "ct-history.py"))
+    history = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(history)
+    return history
+
+
+def history_facts(history, root):
+    """Every fact ct-history.py knows (live receipts and the ledger), or None when it cannot be read."""
+    try:
+        return list(history.merged_history(Path(root))[0].values())
+    except history.Invalid:
+        return None
+
+
+def fixed_bugs(bug_list):
+    return [b for b in bug_list if isinstance(b, dict) and b.get("status") == "fixed" and isinstance(b.get("id"), str)
+            and isinstance(b.get("flows"), list)]
+
+
+def fixed_bugs_back(root, bug_list):
+    """{bug id: one sentence} for bugs marked fixed whose flow failed after the run that proved the fix."""
+    bugs = fixed_bugs(bug_list)
+    if not bugs:
+        return {}
+    history = load_history()
+    facts = history_facts(history, root)
+    back = {}
+    for b in bugs if facts is not None else []:
+        run, commit = history.fixed_in_of(b)
+        for fid in b["flows"]:
+            seq = sorted((f for f in facts if f["flow_id"] == fid), key=history.order)
+            result = history.assess_flow_fix(seq, run, commit) if run or commit else {}
+            if result.get("verdict") == "regressed":
+                back[b["id"]] = (f"bug {b['id']} was marked fixed and has come back: flow {fid} failed in run "
+                                 f"{result['failing_after_pass']['run_id']} after run "
+                                 f"{result['passing_after_fix']['run_id']} proved the fix")
+                break
+    return back
+
+
+def reverted_not_flaky(root, flaky, bug_list):
+    """Take out of `flaky` the flows whose failures on this product all predate the fix of a bug they prove:
+    the product is back in a state that failed before (a fix undone), which is not a flaky test. Returns the
+    warnings that say so."""
+    bugs = [b for b in fixed_bugs(bug_list) if any(i["flow"] in b["flows"] for i in flaky)]
+    if not bugs:
+        return []
+    history = load_history()
+    facts = history_facts(history, root)
+    if facts is None:
+        return []
+    by_key = {f["key"]: f for f in facts}
+    notes, keep = [], []
+    for item in flaky:
+        said = None
+        for b in bugs:
+            if item["flow"] not in b["flows"]:
+                continue
+            run, commit = history.fixed_in_of(b)
+            seq = sorted((f for f in facts if f["flow_id"] == item["flow"]), key=history.order)
+            point = (history.assess_flow_fix(seq, run, commit) if run or commit else {}).get("fix_point")
+            fixed_at = history.parse_time(point["recorded_at"]) if point else None
+            failed = [by_key.get(k) for k in item["failed_in"]]
+            if fixed_at and all(f and f["_when"] and f["_when"] < fixed_at for f in failed):
+                said = (f"{item['flow']}: not flaky: this product matches one on which the flow failed before bug "
+                        f"{b['id']} was fixed ({', '.join(item['failed_in'][:3])}), so the fix may have been undone; "
+                        f"rerun {item['flow']} before trusting its pass")
+                break
+        if said:
+            notes.append(said)
+        else:
+            keep.append(item)
+    flaky[:] = keep
+    return notes
+
+
+def regression_tests_changed(root, bug_list, flows, approvals):
+    """([{bug, flow, test_file, proving_test_file, run, status, approved_by}], warnings).
+
+    For each flow of a fixed critical or high bug: is the test on disk the one that proved the fix? A changed
+    or moved test counts only when a person approved its current content (ct-approve.py test). The gate can
+    compare hashes; it cannot judge whether new assertions are sound."""
+    bugs = [b for b in fixed_bugs(bug_list) if b.get("severity") in ("critical", "high")]
+    if not bugs:
+        return [], []
+    history = load_history()
+    facts = history_facts(history, root)
+    if facts is None:
+        return [], []
+    pins = approvals.get("tests") if isinstance(approvals.get("tests"), dict) else {}
+    by_flow = {f.get("id"): f for f in flows}
+    changed, notes = [], []
+    for b in bugs:
+        run, commit = history.fixed_in_of(b)
+        for fid in b["flows"]:
+            if fid not in by_flow or not (run or commit):
+                continue
+            seq = sorted((f for f in facts if f["flow_id"] == fid), key=history.order)
+            shown = history.assess_flow_fix(seq, run, commit).get("passing_after_fix")
+            proving = next((f for f in seq if shown and (f["run_id"], f["attempt"]) == (shown["run_id"], shown["attempt"])), None)
+            test_file = by_flow[fid].get("test_file")
+            check = history.regression_test(root, test_file if isinstance(test_file, str) else None, proving)
+            if check["status"] not in ("changed", "moved"):
+                continue
+            pin = pins.get(fid)
+            approved = (isinstance(pin, dict) and isinstance(pin.get("approved_by"), str) and pin["approved_by"].strip()
+                        and pin.get("test_file") == test_file and pin.get("test_sha256") == check["current_test_sha256"])
+            entry = {"bug": b["id"], "flow": fid, "test_file": test_file, "proving_test_file": check["proving_test_file"],
+                     "run": proving["run_id"] if proving else run, "status": check["status"],
+                     "approved_by": pin["approved_by"].strip() if approved else None,
+                     "approved_on": str(pin.get("approved_on") or "") if approved else None}
+            what = (f"regression test {test_file} of flow {fid} changed since run {entry['run']} proved the fix"
+                    if check["status"] == "changed" else
+                    f"flow {fid} now names regression test {test_file}, but run {entry['run']} proved the fix with "
+                    f"{check['proving_test_file']}")
+            if approved:
+                notes.append(f"bug {b['id']}: {what}; {entry['approved_by']} approved this test content on "
+                             f"{entry['approved_on']}. The gate cannot judge whether the new assertions are sound")
+            else:
+                notes.append(f"bug {b['id']}: {what}. The gate cannot judge whether the new assertions are sound: "
+                             f"have a person review the change and approve it (ct-approve.py test {fid} --by WHO), "
+                             "or restore the test that proved the fix")
+            changed.append(entry)
+    return changed, notes
+
+
+def ledger_rewritten(root):
+    """Why the history ledger is not the committed ledger plus new lines, or None. Only when Git tracks it."""
+    import subprocess
+    try:
+        tracked = subprocess.run(["git", "ls-files", "--error-unmatch", "--", LEDGER], cwd=root, capture_output=True)
+        committed = None if tracked.returncode else subprocess.run(["git", "show", "HEAD:./" + LEDGER], cwd=root,
+                                                                   capture_output=True)
+    except OSError:
+        return None
+    if committed is None or committed.returncode:
+        return None  # not tracked, or added but not committed yet
+    try:
+        with open(os.path.join(root, LEDGER), "rb") as handle:
+            now = handle.read()
+    except FileNotFoundError:
+        return (f"{LEDGER} is tracked by Git but was deleted: it is the only record of failures whose receipts were "
+                f"pruned. Restore it (git checkout -- {LEDGER})")
+    except OSError as exc:
+        return f"{LEDGER} is tracked by Git but cannot be read: {exc}"
+    if now.startswith(committed.stdout):
+        return None
+    kept = set(now.splitlines())
+    lost = sum(1 for line in committed.stdout.splitlines() if line not in kept)
+    return (f"{LEDGER} lost entries: it is not the committed ledger plus new lines ({lost} committed line(s) removed "
+            f"or changed). It is the only record of failures whose receipts were pruned; restore it "
+            f"(git checkout -- {LEDGER}) and add new facts only with ct-history.py snapshot")
+
+
+def protected_verdict(verdict, came_back, changed):
+    """The verdict once a fixed bug that came back, or an unapproved change to a regression test, is counted."""
+    if came_back:
+        return "NOT READY (a bug marked fixed has come back: " + ", ".join(sorted(came_back)) + ")"
+    blocking = [c for c in changed if not c["approved_by"]]
+    if verdict == "READY" and blocking:
+        return ("CANNOT TELL (regression test changed since the fix was proven, not approved by a person: "
+                + "; ".join(f"{c['bug']} {c['flow']} {c['test_file']}" for c in blocking[:5])
+                + (" ..." if len(blocking) > 5 else "") + ")")
+    return verdict
+
+
+def failing_flows(flows, not_checked):
+    return [str(f.get("id")) for f in flows if f.get("status") in ("fail", "likely_broken") and f.get("id") not in not_checked]
+
+
+def failing_qualifier(flows, not_checked):
+    """What a READY must say about flows that fail below P0 (a READY never hides one)."""
+    ids = failing_flows(flows, not_checked)
+    if not ids:
+        return []
+    return [f"{len(ids)} lower-priority flow{'' if len(ids) == 1 else 's'} failing: "
+            + ", ".join(ids[:10]) + (" ..." if len(ids) > 10 else "")]
+
+
+def not_ready_reasons(bug_list, flows, came_back, not_checked):
+    """Why the verdict is NOT READY, by id."""
+    reasons = [came_back[k] for k in sorted(came_back)]
+    reasons += [f"open {b.get('severity')} bug {b.get('id')}" for b in bug_list if isinstance(b, dict)
+                and b.get("status") in ("open", "wont_fix") and b.get("severity") in ("critical", "high")
+                and b.get("how_known") == "ran"]
+    reasons += [f"failing P0 flow {f.get('id')}" for f in flows
+                if f.get("priority") == "P0" and f.get("status") == "fail" and f.get("id") not in not_checked]
+    return reasons
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--stage", choices=STAGES, default="evaluate")
@@ -731,6 +928,7 @@ def main():
     # ---- bug register -----------------------------------------------------
     bugs_path = os.path.join(root, ".clickthrough", "bugs.yaml")
     bug_list = []
+    came_back = {}  # bug id -> sentence: marked fixed, failed again after the run that proved the fix
     if stage >= 3:
         failing = [f for f in flows if f.get("status") in ("fail", "likely_broken") and f.get("id") not in not_checked]
         if os.path.exists(bugs_path):
@@ -753,6 +951,7 @@ def main():
                     err("bug ids must be unique strings")
                 else:
                     bug_ids.add(b["id"])
+            came_back = fixed_bugs_back(root, bug_list)
             for b in bug_list:
                 if not isinstance(b, dict):
                     continue
@@ -777,7 +976,7 @@ def main():
                                                           args.accept_agent_reported)
                         if note:
                             warn(f"bug {b.get('id')}: {note}")
-                        if problem:
+                        if problem and b.get("id") not in came_back:
                             err(f"bug {b.get('id')}: fixed_in.run {fixed.get('run')!r} {problem}")
                 if b.get("status") == "fixed":
                     # The flows of a fixed bug and their tests are its regression check (docs/history.md):
@@ -857,10 +1056,27 @@ def main():
                     err(f"{f.get('id')}: bug {f.get('bug')} is not in .clickthrough/bugs.yaml")
                 else:
                     bug = next(b for b in bug_list if b.get("id") == f["bug"])
-                    if bug.get("status") not in ("open", "wont_fix") or f["id"] not in bug.get("flows", []):
+                    if bug.get("id") not in came_back and (bug.get("status") not in ("open", "wont_fix")
+                                                            or f["id"] not in bug.get("flows", [])):
                         err(f"{f['id']}: failing flow must reference an unresolved bug that lists this flow")
         elif failing:
             err(f"{len(failing)} failing flows but no .clickthrough/bugs.yaml: list every bug once there")
+
+    # ---- protected gate: a fixed bug back, a changed regression test, a rewritten ledger ----
+    tests_changed = []
+    if stage >= 3:
+        for line in [came_back[k] for k in sorted(came_back)] + reverted_not_flaky(root, flaky, bug_list):
+            warn(line)
+        try:
+            pinned = load_approvals(root)
+        except (OSError, ValueError, yaml.YAMLError):
+            pinned = {}  # reported with the other approvals below
+        tests_changed, notes = regression_tests_changed(root, bug_list, flows, pinned)
+        for line in notes:
+            warn(line)
+        problem = ledger_rewritten(root)
+        if problem:
+            err(problem)
 
     # ---- workflows must be mapped before testing -------------------------
     if stage >= 1 and flows:
@@ -1294,6 +1510,7 @@ def main():
                 verdict = "READY"
         else:
             verdict = "CANNOT TELL (P0 flows not verified)"
+        verdict = protected_verdict(verdict, came_back, tests_changed)
         ready = verdict == "READY"
         reported = [f["id"] for f in flows if f.get("status") == "pass" and sources.get(f["id"]) == AGENT_REPORTED]
         qualifiers = []  # what a READY rests on that the gate did not check itself
@@ -1336,9 +1553,13 @@ def main():
                            "was not checked against this checkout: "
                            + ", ".join(f"{fid} ({targets[fid]})" for fid in deployed[:10]) + (" ..." if len(deployed) > 10 else "")
                            + "; rerun them with --target local, or accept them with --accept-deployed-target)")
+        if ready:
+            qualifiers += failing_qualifier(flows, not_checked)
         if ready and qualifiers:
             verdict = "READY (" + "; ".join(qualifiers) + ")"
         print(f"Verdict from the registry: {verdict}")
+        if verdict.startswith("NOT READY"):
+            print("Not ready because: " + "; ".join(not_ready_reasons(bug_list, flows, came_back, not_checked)))
         # Said next to the verdict, so nobody reads READY as independently reviewed.
         print(f"Independent review: {reviews['notice']}")
 
@@ -1367,6 +1588,10 @@ def main():
                           "source_changed": source_changed, "source_unpinned": source_unpinned,
                           "plan": plan_state, "plan_gaps": plan_gaps},
             "bugs": [{"id": b.get("id"), "status": b.get("status"), "severity": b.get("severity")} for b in bug_list],
+            "failing_flows": failing_flows(flows, not_checked),
+            "fixed_bugs_back": came_back,
+            "regression_tests_changed": tests_changed,
+            "not_ready_reasons": not_ready_reasons(bug_list, flows, came_back, not_checked) if verdict.startswith("NOT READY") else [],
             "reviews": reviews,
             **identity(root)}))  # product_sha256 and commit: the tree this verdict describes
     sys.exit(1 if errors else (2 if args.require_ready and not ready else 0))
