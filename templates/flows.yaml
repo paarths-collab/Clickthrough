@@ -74,7 +74,7 @@ flows: []
 #    title: "Owner adds a task from the project page"
 #    persona: P1
 #    priority: P0         # P0 = product is useless without it | P1 = important | P2 = nice to have
-#    variant: normal      # normal | alternate | wrong_input | not_allowed | interrupted | empty | return_visit | handoff
+#    variant: normal      # normal | alternate | wrong_input | not_allowed | abuse | interrupted | empty | return_visit | handoff
 #    surfaces: [S001]
 #    start: "login page"
 #    preconditions: "logged out; seeded account exists"

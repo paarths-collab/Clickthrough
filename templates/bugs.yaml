@@ -6,6 +6,8 @@
 # them `fixed` with the commit and the run that proved it, so the list is
 # the full history. Check with:
 #   python3 .clickthrough/bin/ct-check.py --stage evaluate
+# A flaky flow is not a bug entry here: a person's excuse for it goes under
+# `flaky:` in .clickthrough/approvals.yaml (docs/runner.md).
 version: 1
 bugs: []
 #  - id: B001
@@ -15,7 +17,9 @@ bugs: []
 #    how_known: ran        # ran (reproduced; needs proof) | traced (followed through code) | read (spotted in code)
 #    confidence: null      # traced or read only: high | medium | low
 #    status: open          # open | fixed | wont_fix | duplicate
-#    flows: [F031, F058]   # every flow this bug breaks
+#    flows: [F031, F058]   # every flow this bug breaks. A fixed bug keeps its flows and their tests: they are
+#                         # its regression check. A fixed bug found by running (how_known: ran) with no flow,
+#                         # or whose flow has no test file, is an error.
 #    where: "src/invites/accept.ts:42"      # file and line, when known
 #    cause: "the invite link carries the session where the sign-in page never reads it"
 #    proof: [".clickthrough/proof/B001/F031.webm", ".clickthrough/proof/B001/F031-trace.zip"]   # private, Git-ignored verifier recording: video and trace for screens, request/response or command transcript otherwise
@@ -23,4 +27,4 @@ bugs: []
 #    found_in: {run: "<run-id>", commit: "<sha>"}
 #    verified_by: "<verifier batch or rerun>"   # a second, independent run that reproduced it
 #    fixed_in: null        # {commit: "<sha>", run: "<run-id>"} once a recheck proves it fixed
-#    duplicate_of: null
+#    duplicate_of: null    # duplicate only: a bug that is not itself a duplicate and is at least as severe

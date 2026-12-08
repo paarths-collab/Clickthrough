@@ -42,13 +42,17 @@ updated registry. Read `.clickthrough/guide.md` first.
 5. **Keep the test.** The flow test stays in `clickthrough-tests/` so the bug
    cannot come back silently. Add a unit test too if the project has the
    pattern.
-6. **Record it.** In the registry: `status: pass`, new `last_run` evidence,
-   and in the bug register `fixed_in: {commit: "<sha>", run: "<run-id>"}`, with
-   the run that holds the passing receipt. Then
-   `python3 .clickthrough/bin/ct-history.py bugs` says whether the fix was seen:
-   `fix_verified` needs an executed failing receipt before it and an executed
-   passing one after, on a changed product; an agent-reported pass never
-   verifies (`docs/history.md`). In `decisions.md`: what was wrong, what you
+6. **Record it.** In `.clickthrough/flows.yaml`, the flow gets `status: pass`
+   and its new `last_run` (written by `ct.py run`). In `.clickthrough/bugs.yaml`,
+   the bug gets `status: fixed` and `fixed_in: {commit: "<sha>", run: "<run-id>"}`,
+   with the run that holds the passing receipt, and keeps its `flows`: they and
+   their tests are the regression check, and `ct-check.py` reports a fixed bug
+   without them. Then run
+   `python3 .clickthrough/bin/ct-history.py bugs --fail-on unverified_fix,test_changed`
+   and report its verdict. `fix_verified` needs an executed failing receipt
+   before the fix and an executed passing one after, on a changed product; an
+   agent-reported pass never verifies. Exit 3 means a fixed bug is not
+   verified or its regression test changed since the fix (`docs/history.md`). In `decisions.md`: what was wrong, what you
    changed, how you proved it.
 7. **Commit one fix per finding**, with the flow id in the message.
 
