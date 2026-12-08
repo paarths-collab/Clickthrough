@@ -522,12 +522,13 @@ class RealReceiptTest(unittest.TestCase):
             out = self.ct('run', '--flow', 'F1', '--run-id', self.run_id, '--target', 'local', '--environment', 'fixture',
                           '--', sys.executable, str(self.outside / 't.py'), outcome)
             self.assertIn(out.returncode, (0, 1), out.stderr)
-        (self.root / '.clickthrough/shot.png').write_bytes(b'png')
+        shot = f'.clickthrough/runs/{self.run_id}/shot.png'
+        (self.root / shot).write_bytes(b'\x89PNG\r\n\x1a\n' + b'fixture')
         (self.root / '.clickthrough/obs.json').write_text(json.dumps({
             'tool': 'browser', 'steps': [{'do': 'open', 'saw': 'page'}],
             'assertions': [{'expected': 'ok', 'observed': 'seen', 'passed': True}]}))
         out = self.ct('record', '--flow', 'F1', '--run-id', self.run_id, '--target', 'local', '--environment', 'fixture',
-                      '--observations', '.clickthrough/obs.json', '--artifact', '.clickthrough/shot.png')
+                      '--observations', '.clickthrough/obs.json', '--artifact', shot)
         self.assertEqual(out.returncode, 0, out.stderr)
         out = subprocess.run([sys.executable, HISTORY, '--project', str(self.root), 'flows', '--json'],
                              text=True, capture_output=True)
