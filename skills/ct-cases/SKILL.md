@@ -103,11 +103,19 @@ mode, leave cases unapproved and report them as unapproved.
 
 - Write the cases as a table-driven test: one row per case, in
   `clickthrough-tests/<surface-id>.cases.<ext>`, through the user's door.
-- Run them. Record each row's result in the cases file.
+- Run them. Each row records an assertion that carries its case id in
+  `case_ids`, and that assertion must land in the receipt of the flow the
+  case names (run with `ct.py run`). `ct-check.py` reads the case's result
+  there, not from the test file (see "Machine-readable cards and coverage"
+  below).
 - Every failure becomes a flow in `.clickthrough/flows.yaml` (variant
   `wrong_input`, `interrupted`, `not_allowed`, `abuse`, ...) with its
   finding, so it reaches the report and `ct-fix`.
-- Set the surface's `cases:` field in the registry to the cases file.
+- Set the surface's `cases:` field in the registry to its card,
+  `.clickthrough/cases/<surface-id>.yaml`, never to the test file. The gate
+  reads `cases:` as the structured YAML card (an unreadable card for a P0
+  surface is an error), and `ct-approve.py` refuses a card outside
+  `.clickthrough/`. The test file stays in `clickthrough-tests/`.
 
 ## 6. Whole workflows
 

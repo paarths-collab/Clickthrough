@@ -79,7 +79,10 @@ to the result they can see and that is still there when they come back.
 | `.clickthrough/proof/<bug-id>/` | Private, Git-ignored bug recordings. Share only reviewed, sanitized derivatives. |
 | `.clickthrough/inventory.json` | The code map from `ct-inventory.py`: every entry point; the registry must cover all of it. May be committed when authorized. |
 | `.clickthrough/batches.md`, `.clickthrough/next.md` | Batch plan and "continue here" note for long audits (`ct-parallel`). May be committed when authorized. |
-| `.clickthrough/cases/<surface-id>.yaml` | Component card and every case for one component (`ct-cases`). May be committed when authorized. |
+| `.clickthrough/cases/<surface-id>.yaml` | Component card and every case for one component (`ct-cases`). A surface's or goal's `cases:` field points here. May be committed when authorized. |
+| `.clickthrough/coverage.yaml` | Quality checks (accessibility, devices, recovery and the rest) and which apply. The gate reads it. Commit it when authorized. |
+| `.clickthrough/approvals.yaml` | A person's approvals of expectations and of the plan, written only by `ct-approve.py`. Must be committed, or the approvals are gone in the next clone; it is in `ct-guard.py`'s default protected paths (`docs/approved-rules.md`). |
+| `.clickthrough/intent-sources.json` | Hashes of the intent documents, written by `ct-intent.py --record`. Commit it when authorized, or the next clone cannot tell which documents changed. |
 | `clickthrough-tests/` | One test file per flow, plus `<surface-id>.cases.*` table tests. May be committed when authorized. |
 
 ## Tools
