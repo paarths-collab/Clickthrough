@@ -23,7 +23,10 @@ The `flows` job does what you would do by hand:
    run, and `ct.py run --update` executes every local flow that has a
    `test_file` (with `ct-env.py reset` before each flow when `run.reset` is
    declared). Each flow gets a receipt from the test's own assertions. The stack
-   is stopped at the end, also after an error. The step fails only when the
+   is stopped at the end, also after an error. A project that declares no stack
+   (neither `run.boot` nor `run.base_url`, for example a command-line tool) runs
+   its flows without one, and the log says so; when a declared stack does not
+   start, the error carries `ct-env.py`'s own reason. The step fails only when the
    stack could not start or a flow could not be run; a failing flow is left for
    the gate.
 2. `ct-summary.py --run` runs `ct-check.py --json --require-ready`, writes the
@@ -94,6 +97,24 @@ Annotations (`::error` for blocking items, `::warning` for warnings) are capped 
 plus a `release verdict` case: a flow that is neither passed nor failed is
 `skipped`, and a CANNOT TELL verdict is a failure of type `CANNOT_TELL`, so no CI
 system shows it green.
+
+### Two CANNOT TELL results that surprise on a first pull request
+
+- **Any change to a tracked product file.** The product fingerprint covers
+  every file Git tracks, the README and this workflow included.
+  `.clickthrough/inventory.json` and `inventory_review` in `flows.yaml` pin that
+  fingerprint, so after any such change the gate answers CANNOT TELL ("inventory
+  is stale", "inventory needs an independent reconciliation") until the pull
+  request regenerates the inventory (`ct-inventory.py`) and records a fresh
+  `inventory_review` with the current `product_sha256`. A correct change without
+  them is red for that reason alone.
+- **A failing flow that is not yet triaged.** A flow that fails in CI makes the
+  verdict CANNOT TELL, not NOT READY, until `flows.yaml` gives it a
+  `failure_class` and a bug in `.clickthrough/bugs.yaml` that lists the flow.
+  The annotations still name the flow and say it failed. CI cannot register the
+  bug itself; once the pull request does, the verdict is NOT READY.
+
+This describes the checker as it is today.
 
 ## Protected paths
 
