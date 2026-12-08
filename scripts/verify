@@ -4,13 +4,24 @@
 # is installed. Exits non-zero if any step fails. A step that did not run is
 # reported as skipped, never as passed.
 #
-#   scripts/verify
+#   scripts/verify [--fast | --slow] [--timings] [--jobs N]
+#
+# With no option every test module runs, in one process, as CI does.
+#   --fast      run only the unit-test modules tests/tiers.txt lists as fast
+#               (seconds, not minutes). The slow tier is then reported as
+#               skipped, never as passed: this is not the full check.
+#   --slow      run only the slow tier; the fast tier is reported as skipped.
+#   --timings   run each test module in its own process and print how long
+#               each took, slowest first.
+#   --jobs N    run N test modules at a time, each in its own process. Any
+#               module that fails, or runs no test at all, fails the step.
 #
 # Environment (mainly for tests/test_verify.py):
 #   PYTHON            interpreter to use (default: python3)
 #   CT_VERIFY_RUFF    ruff command to look for (default: ruff)
 #   CT_VERIFY_SKIP    space-separated steps not to run: shell frontmatter
 #                     unittest installer lint
+#   CT_VERIFY_TESTS   folder holding test_*.py and tiers.txt (default: tests)
 #   CT_LOADED=1       the machine is busy: tests wait three times as long before
 #                     they give up (sets CT_TEST_TIMEOUT_SCALE=3 unless it is
 #                     already set). A process that never stops still fails.
@@ -19,7 +30,25 @@ set -u
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$root" || exit 1
 
+tier=all
+timings=0
+jobs=1
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --fast) [ "$tier" = all ] || { echo "verify: give --fast or --slow, not both" >&2; exit 2; }; tier=fast ;;
+    --slow) [ "$tier" = all ] || { echo "verify: give --fast or --slow, not both" >&2; exit 2; }; tier=slow ;;
+    --timings) timings=1 ;;
+    --jobs)
+      shift
+      case "${1:-}" in ''|*[!0-9]*|0*) echo "verify: --jobs needs a whole number, 1 or more" >&2; exit 2 ;; esac
+      jobs="$1" ;;
+    *) echo "verify: unknown option $1 (see the top of scripts/verify)" >&2; exit 2 ;;
+  esac
+  shift
+done
+
 PYTHON="${PYTHON:-python3}"
+tests_dir="${CT_VERIFY_TESTS:-tests}"
 ruff_cmd="${CT_VERIFY_RUFF:-ruff}"
 skip=" ${CT_VERIFY_SKIP:-} "
 if [ "${CT_LOADED:-}" = 1 ] && [ -z "${CT_TEST_TIMEOUT_SCALE:-}" ]; then
@@ -69,7 +98,66 @@ PY
 }
 
 step_unittest() {
-  "$PYTHON" -m unittest discover -s tests
+  if [ "$tier" = all ] && [ "$timings" = 0 ] && [ "$jobs" = 1 ]; then
+    "$PYTHON" -m unittest discover -s "$tests_dir"
+    return
+  fi
+  # One process per module: needed to run a tier, to time modules and to run
+  # several at once. A module counts as passed only if it exited 0 and ran at
+  # least one test.
+  "$PYTHON" - "$tests_dir" "$tier" "$timings" "$jobs" <<'PY'
+import concurrent.futures, pathlib, re, subprocess, sys, time
+folder, tier, timings, jobs = pathlib.Path(sys.argv[1]), sys.argv[2], sys.argv[3] == "1", int(sys.argv[4])
+modules = sorted(p.stem for p in folder.glob("test_*.py"))
+tiers, bad = {}, []
+try:
+    lines = (folder / "tiers.txt").read_text(encoding="utf-8").splitlines()
+except OSError as exc:
+    raise SystemExit(f"verify: cannot read {folder}/tiers.txt: {exc}")
+for number, line in enumerate(lines, 1):
+    parts = line.split("#")[0].split()
+    if not parts:
+        continue
+    if len(parts) != 2 or parts[0] not in ("fast", "slow"):
+        bad.append(f"line {number}: expected `fast MODULE` or `slow MODULE`, got {line!r}")
+    elif parts[1] in tiers:
+        bad.append(f"line {number}: {parts[1]} is listed twice")
+    else:
+        tiers[parts[1]] = parts[0]
+bad += [f"{name}.py is not listed" for name in modules if name not in tiers]
+bad += [f"{name} is listed but {folder}/{name}.py does not exist" for name in sorted(tiers) if name not in modules]
+if bad:
+    raise SystemExit(f"verify: {folder}/tiers.txt: " + "; ".join(bad))
+chosen = [name for name in modules if tier == "all" or tiers[name] == tier]
+if not chosen:
+    raise SystemExit(f"verify: no test module is in the {tier} tier")
+
+def run(name):
+    started = time.monotonic()
+    done = subprocess.run([sys.executable, "-m", "unittest", "discover", "-s", str(folder), "-p", name + ".py"],
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+    ran = re.findall(r"^Ran (\d+) tests? in", done.stdout, re.M)
+    count = int(ran[-1]) if ran else 0
+    return name, done.returncode, count, time.monotonic() - started, done.stdout
+
+results = []
+with concurrent.futures.ThreadPoolExecutor(jobs) as pool:
+    for name, code, count, seconds, output in pool.map(run, chosen):
+        ok = code == 0 and count > 0
+        results.append((name, ok, count, seconds))
+        why = "" if ok else (f" (exit {code})" if code else " (ran no tests)")
+        print(f"{name}: {'ok' if ok else 'FAILED' + why}, {count} tests", flush=True)
+        if not ok:
+            print(output, flush=True)
+if timings:
+    print(f"\nseconds per module, slowest first ({tier} tier, {jobs} at a time):")
+    for name, ok, count, seconds in sorted(results, key=lambda r: -r[3]):
+        print(f"{seconds:8.1f}  {tiers[name]:4}  {name}  ({count} tests{'' if ok else ', FAILED'})")
+failed = [name for name, ok, _, _ in results if not ok]
+print(f"\n{len(results)} modules, {sum(r[2] for r in results)} tests, {len(failed)} modules failed"
+      + (": " + ", ".join(failed) if failed else ""))
+sys.exit(1 if failed else 0)
+PY
 }
 
 step_installer() {
@@ -95,7 +183,15 @@ step_lint() {
 
 if want shell; then step_shell; record shell $?; fi
 if want frontmatter; then step_frontmatter; record frontmatter $?; fi
-if want unittest; then step_unittest; record unittest $?; fi
+if want unittest; then
+  case "$tier" in
+    all) step_unittest; record unittest $? ;;
+    fast) step_unittest; record "unittest (fast tier)" $?
+          skipped+=("unittest (slow tier not run)"); echo "== unittest: slow tier not run (--fast)" ;;
+    slow) step_unittest; record "unittest (slow tier)" $?
+          skipped+=("unittest (fast tier not run)"); echo "== unittest: fast tier not run (--slow)" ;;
+  esac
+fi
 if want installer; then step_installer; record installer $?; fi
 if want lint; then
   if command -v "$ruff_cmd" >/dev/null 2>&1; then
