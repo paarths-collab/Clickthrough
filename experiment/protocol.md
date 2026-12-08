@@ -93,6 +93,22 @@ comparison between harnesses, keep the prompt and the project identical.
 Fill one row of `scorecard.csv` per run. Score against the ground truth
 list, not against your impression of the report.
 
+For the sample apps, `experiment/score-run.py` does the bookkeeping.
+`score-run.py sheet --key experiment/answer-key/sample-app-hard.md --report
+<run>/report.md --out sheet.yaml` (or `--key .../change-sets.md --change-set
+<id>` for a repeat audit) writes one item per planted defect, plus, for a
+repeat audit, the original problems the change set fixes or masks. The
+scorer fills each verdict (`found`, `partly` or `missed`) and copies the
+words from the report that support it. `score-run.py row --sheet sheet.yaml
+--report <run>/report.md --run-json <run>/run.json` then refuses a blank
+verdict, a quote the report does not contain, a sheet that drops an item
+of the answer key, or a report changed since the sheet was made, and prints
+the scorecard line: `partly` counts as missed, a masked problem reported as
+still present counts as a false alarm, and unknown cost stays blank. Pass
+`--manifest <workspace>.json` for a workspace built by `make-workspace.py`
+so `commit` is the product commit, and `--cost` with the output of
+`run-cost.py` when the session log was collected.
+
 | Column | How to count |
 |---|---|
 | `truth_total` | Number of real issues in the ground truth. |
