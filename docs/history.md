@@ -8,7 +8,7 @@ the registry. The only file it can write is its own ledger,
 
 ```bash
 python3 .clickthrough/bin/ct-history.py flows [--flow F001] [--json] [--fail-on flaky]
-python3 .clickthrough/bin/ct-history.py bugs [--json] [--fail-on regressed]
+python3 .clickthrough/bin/ct-history.py bugs [--json] [--fail-on regressed,unverified_fix,test_changed]
 python3 .clickthrough/bin/ct-history.py snapshot [--json]
 ```
 
@@ -17,8 +17,9 @@ is the current directory. Exit codes: 0 normally, 1 for invalid input (no
 `.clickthrough/`, unknown `--flow`, unreadable `flows.yaml`/`bugs.yaml`, a
 missing `bugs.yaml` for `bugs`, an unknown `--fail-on` value, a ledger that is
 not a regular file), 3 when a `--fail-on` condition is present. `--fail-on`
-takes `flaky` (checked by `flows`) and `regressed` (checked by `bugs`); a
-condition the chosen subcommand does not evaluate is ignored.
+takes `flaky` (checked by `flows`) and `regressed`, `unverified_fix` and
+`test_changed` (checked by `bugs`, see below); a condition the chosen
+subcommand does not evaluate is ignored.
 
 ## Which receipts count
 
@@ -91,9 +92,10 @@ and a passing one after, on a different product fingerprint.
 
 Only fields that exist in `templates/bugs.yaml` are used: `id`, `status`,
 `flows`, `fixed_in`. The schema has no field naming a regression test; the
-flow is the test, so `flows` is what is read. `fixed_in` is documented as
-`{commit, run}`; the ct-fix skill also says a bare commit, so a string is read
-as a commit. A bug with no `flows` or no usable `fixed_in` is listed as not
+flow is the test, so `flows` is what is read (the test file itself comes from
+the flow's `test_file` in `flows.yaml`, see "Regression test"). `fixed_in` is
+documented as `{commit, run}`, which is what the ct-fix skill records; a bare
+string is also read, as a commit. A bug with no `flows` or no usable `fixed_in` is listed as not
 assessed, with what is missing. `found_in`, `proof` and `evidence` are not
 used.
 
@@ -116,8 +118,48 @@ fix run itself are never "before the fix". Verdicts per flow, worst first:
 Agent-reported receipts are history and are shown, but they never make a fix
 `fix_verified`: nothing was executed by a test. A bug naming several flows
 takes the worst verdict of its flows, in the order above. Attribution is by flow, not by assertion: a failure in the flow counts
-for the bug even if a different assertion failed. Whether the bug's `status` is
-`fixed` is not checked; `ct-check.py` owns that.
+for the bug even if a different assertion failed. The verdict does not depend
+on the bug's `status`; `ct-check.py` owns whether `status: fixed` is allowed.
+Only the two `--fail-on` conditions below look at `status`.
+
+### Regression test
+
+A verified fix proves a test passed once. If the test is later weakened and
+rerun, history still reads `fix_verified` and the new passes look like more
+proof. So each assessed flow also reports `regression_test`: the flow's
+`test_file` from `flows.yaml`, the test hash and file of the **proving pass**
+(`passing_after_fix`, the baseline; later passes never replace it), the hash of
+the file on disk now, and a status:
+
+| Status | Meaning |
+|---|---|
+| `unchanged` | the file on disk has the proving pass's hash |
+| `changed` | same file, different content (an emptied file is `changed`): review the diff |
+| `missing` | the flow has no `test_file` in `flows.yaml` (or no `flows.yaml`), or the file is gone or outside the project |
+| `moved` | `flows.yaml` names a different path than the proving receipt recorded, whatever the content |
+| `unknown` | nothing to compare: the proving pass was agent-reported (no test hash), or there is no passing run after the fix |
+
+Text output prints it under each flow, for example `regression test changed
+since the fix: review the diff`. Precedence is `missing`, then `unknown`, then
+`moved`, then `changed` or `unchanged`. A fact known only from the ledger has
+a hash but no file path, so `moved` cannot be detected for it; the hash is
+still compared. The ledger format is unchanged. A `flows.yaml` that cannot be
+parsed makes `bugs` exit 1.
+
+### Gating on fixes
+
+`--fail-on` for `bugs` (exit 3, named per condition in text output and in
+`fail_on_conditions` in JSON; `fail_on.present` lists the bug ids):
+
+- `regressed`: a bug whose verdict is `regressed`.
+- `unverified_fix`: a bug with `status: fixed` whose verdict is not
+  `fix_verified`, or which is listed as not assessed (no `flows` or no
+  `fixed_in`).
+- `test_changed`: a bug with `status: fixed` for which any flow's regression
+  test is `changed`, `missing` or `moved`. `unknown` does not trip it; an
+  agent-reported fix is caught by `unverified_fix` instead.
+
+Bugs whose `status` is not `fixed` are ignored by the last two.
 
 ## The ledger
 

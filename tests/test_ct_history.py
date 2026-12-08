@@ -12,7 +12,7 @@ import yaml
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / 'scripts'))
-from ct_core import atomic_json, hash_artifacts  # noqa: E402
+from ct_core import atomic_json, digest, hash_artifacts  # noqa: E402
 
 HISTORY = str(ROOT / 'scripts/ct-history.py')
 BASE = datetime(2030, 1, 1, tzinfo=timezone.utc)
@@ -28,7 +28,7 @@ class Fixture:
         self.counter = 0
 
     def receipt(self, run, flow, status, product='P1', test='T1', minute=0, source='executed',
-                commit='c' * 40, attempt=None, observed='observed text'):
+                commit='c' * 40, attempt=None, observed='observed text', test_file='clickthrough-tests/F.py'):
         self.counter += 1
         attempt = attempt or f'a{self.counter:03d}'
         run_dir = self.root / '.clickthrough/runs' / run
@@ -44,7 +44,7 @@ class Fixture:
                    'environment': {'target': 'local', 'description': 'fixture'},
                    'assertions': [{'expected': 'it works', 'observed': observed, 'passed': passed}]}
         if source == 'executed':
-            receipt.update(test_file='clickthrough-tests/F.py', test_sha256=test, command=['true'],
+            receipt.update(test_file=test_file, test_sha256=test, command=['true'],
                            exit_code=0 if passed else 1)
         else:
             receipt['steps'] = [{'do': 'open the page', 'saw': 'the page'}]
@@ -54,6 +54,13 @@ class Fixture:
         receipt['artifacts'] = hash_artifacts(self.root, files)
         atomic_json(directory / 'result.json', receipt)
         return directory
+
+    def test_source(self, path, text):
+        """Write a regression test file under the project; return its hash as the runner records it."""
+        target = self.root / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text)
+        return digest(target)
 
     def write(self, name, data):
         (self.root / '.clickthrough' / name).write_text(yaml.safe_dump(data))
@@ -391,6 +398,176 @@ class BugFixTest(HistoryTestCase):
         bad = self.fx.receipt('fix', 'F1', 'pass', product='P2', minute=10)
         (bad / 'output.txt').write_text('edited')
         self.assertEqual(self.bug()['bugs'][0]['verdict'], 'fix_not_on_record')
+
+
+class FixProofTest(HistoryTestCase):
+    """The regression test on disk must still be the one that proved the fix; unproven fixes are gateable."""
+    TEST = 'clickthrough-tests/F.py'
+
+    def setUp(self):
+        super().setUp()
+        self.proof = self.fx.test_source(self.TEST, 'assert checkout() == 200\n')
+
+    def fixed(self, registry_file=TEST, **fields):
+        self.fx.write('flows.yaml', {'version': 2, 'flows': [{'id': 'F1', 'test_file': registry_file}]})
+        self.fx.bugs({'id': 'B1', 'status': 'fixed', 'flows': ['F1'], 'fixed_in': {'run': 'fix'}, **fields})
+
+    def verified_fix(self):
+        self.fx.receipt('found', 'F1', 'fail', product='P1', test=self.proof, minute=0)
+        self.fx.receipt('fix', 'F1', 'pass', product='P2', test=self.proof, minute=10)
+
+    def regression(self, *args):
+        out, data = self.fx.run('bugs', '--json', *args)
+        return out, data, data['bugs'][0]['flows']['F1']['regression_test']
+
+    def test_an_untouched_test_is_unchanged(self):
+        self.verified_fix()
+        self.fixed()
+        out, data, rt = self.regression('--fail-on', 'test_changed')
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual((rt['status'], rt['test_file']), ('unchanged', self.TEST))
+        self.assertEqual(rt['proving_test_sha256'], rt['current_test_sha256'])
+        self.assertEqual(data['bugs'][0]['verdict'], 'fix_verified')
+
+    def test_a_weakened_test_is_reported_as_changed_and_fails_the_gate(self):
+        self.verified_fix()
+        self.fixed()
+        self.fx.test_source(self.TEST, 'assert True\n')
+        out, data, rt = self.regression('--fail-on', 'test_changed')
+        self.assertEqual(rt['status'], 'changed')
+        self.assertNotEqual(rt['proving_test_sha256'], rt['current_test_sha256'])
+        self.assertEqual((out.returncode, data['fail_on']['present']), (3, ['B1']))
+        # history still calls the fix verified: that is exactly why the changed test must be reported
+        self.assertEqual(data['bugs'][0]['verdict'], 'fix_verified')
+        text = self.fx.run('bugs', '--fail-on', 'test_changed')[0]
+        self.assertIn('regression test changed since the fix: review the diff', text.stdout)
+        self.assertIn('--fail-on test_changed: B1', text.stdout)
+
+    def test_an_emptied_test_is_changed_not_missing(self):
+        self.verified_fix()
+        self.fixed()
+        self.fx.test_source(self.TEST, '')
+        self.assertEqual(self.regression()[2]['status'], 'changed')
+
+    def test_a_deleted_test_is_missing(self):
+        self.verified_fix()
+        self.fixed()
+        (self.fx.root / self.TEST).unlink()
+        out, _, rt = self.regression('--fail-on', 'test_changed')
+        self.assertEqual((rt['status'], out.returncode), ('missing', 3))
+
+    def test_a_flow_with_no_test_file_is_missing(self):
+        self.verified_fix()
+        self.fixed(registry_file=None)
+        self.assertEqual(self.regression()[2]['status'], 'missing')
+
+    def test_a_test_file_swapped_for_another_is_moved(self):
+        self.verified_fix()
+        other = self.fx.test_source('clickthrough-tests/G.py', 'assert checkout() == 200\n')
+        self.assertEqual(other, self.proof)  # same bytes: only the path moved
+        self.fixed(registry_file='clickthrough-tests/G.py')
+        out, _, rt = self.regression('--fail-on', 'test_changed')
+        self.assertEqual((rt['status'], rt['proving_test_file'], rt['test_file']),
+                         ('moved', self.TEST, 'clickthrough-tests/G.py'))
+        self.assertEqual(out.returncode, 3)
+
+    def test_an_agent_reported_proof_has_no_test_to_compare(self):
+        self.fx.receipt('found', 'F1', 'fail', product='P1', minute=0, source='agent_reported')
+        self.fx.receipt('fix', 'F1', 'pass', product='P2', minute=10, source='agent_reported')
+        self.fixed()
+        out, _, rt = self.regression('--fail-on', 'test_changed')
+        self.assertEqual(rt['status'], 'unknown')
+        self.assertEqual(out.returncode, 0)  # unknown is not a changed test; unverified_fix is the gate for this
+        self.assertEqual(self.fx.run('bugs', '--fail-on', 'unverified_fix')[0].returncode, 3)
+
+    def test_the_proving_pass_is_the_baseline_not_the_latest_pass(self):
+        self.verified_fix()
+        self.fixed()
+        weak = self.fx.test_source(self.TEST, 'assert True\n')
+        self.fx.receipt('later', 'F1', 'pass', product='P2', test=weak, minute=20)  # a weak rerun is not proof
+        out, _, rt = self.regression('--fail-on', 'test_changed')
+        self.assertEqual((rt['status'], rt['proving_test_sha256']), ('changed', self.proof))
+        self.assertEqual(out.returncode, 3)
+
+    def test_a_fix_with_no_passing_run_has_no_baseline(self):
+        self.fx.receipt('found', 'F1', 'fail', product='P1', minute=0)
+        self.fx.receipt('fix', 'F1', 'fail', product='P2', minute=10)
+        self.fixed()
+        self.assertEqual(self.regression()[2]['status'], 'unknown')
+
+    def test_a_bug_that_is_not_fixed_never_trips_the_new_conditions(self):
+        self.verified_fix()
+        self.fixed(status='open')
+        self.fx.test_source(self.TEST, 'assert True\n')
+        out, _, rt = self.regression('--fail-on', 'test_changed,unverified_fix')
+        self.assertEqual((rt['status'], out.returncode), ('changed', 0))
+
+    def test_a_ledger_only_proof_still_detects_a_changed_test(self):
+        self.verified_fix()
+        self.fixed()
+        self.assertEqual(self.fx.run('snapshot')[0].returncode, 0)
+        shutil.rmtree(self.fx.root / '.clickthrough/runs')
+        (self.fx.root / '.clickthrough/runs').mkdir()
+        self.fx.test_source(self.TEST, 'assert True\n')
+        out, _, rt = self.regression('--fail-on', 'test_changed')
+        self.assertEqual((rt['status'], rt['proving_test_file'], out.returncode), ('changed', None, 3))
+
+    def test_the_ledger_format_is_unchanged(self):
+        self.verified_fix()
+        self.fx.run('snapshot')
+        record = json.loads((self.fx.root / '.clickthrough/history.jsonl').read_text().splitlines()[0])
+        self.assertNotIn('test_file', record)
+
+    def unproven(self, name):
+        if name == 'no_failing_run':
+            self.fx.receipt('fix', 'F1', 'pass', product='P2', minute=10)
+        elif name == 'no_passing_run':
+            self.fx.receipt('found', 'F1', 'fail', product='P1', minute=0)
+            self.fx.receipt('fix', 'F1', 'fail', product='P2', minute=10)
+        elif name == 'same_fingerprint':
+            self.fx.receipt('found', 'F1', 'fail', product='P1', minute=0)
+            self.fx.receipt('fix', 'F1', 'pass', product='P1', minute=10)
+        elif name == 'agent_reported':
+            self.fx.receipt('found', 'F1', 'fail', product='P1', minute=0, source='agent_reported')
+            self.fx.receipt('fix', 'F1', 'pass', product='P2', minute=10, source='agent_reported')
+        # 'not_on_record': no receipts at all
+
+    def test_fail_on_unverified_fix_catches_every_unproven_fixed_bug(self):
+        for name in ('no_failing_run', 'no_passing_run', 'same_fingerprint', 'agent_reported', 'not_on_record'):
+            with self.subTest(name):
+                tmp = tempfile.TemporaryDirectory()
+                self.addCleanup(tmp.cleanup)
+                self.fx = Fixture(tmp.name)
+                self.unproven(name)
+                self.fx.bugs({'id': 'B1', 'status': 'fixed', 'flows': ['F1'], 'fixed_in': {'run': 'fix'}})
+                out, data = self.fx.run('bugs', '--json', '--fail-on', 'unverified_fix')
+                self.assertEqual((out.returncode, data['fail_on']['present']), (3, ['B1']))
+
+    def test_fail_on_unverified_fix_catches_a_fixed_bug_that_cannot_be_assessed(self):
+        self.fx.bugs({'id': 'B1', 'status': 'fixed', 'flows': [], 'fixed_in': {'run': 'fix'}},
+                     {'id': 'B2', 'status': 'open', 'flows': []})
+        out, data = self.fx.run('bugs', '--json', '--fail-on', 'unverified_fix')
+        self.assertEqual((out.returncode, data['fail_on']['present']), (3, ['B1']))
+
+    def test_a_verified_fixed_bug_passes_every_condition(self):
+        self.verified_fix()
+        self.fixed()
+        out, data, _ = self.regression('--fail-on', 'unverified_fix,test_changed,regressed')
+        self.assertEqual((out.returncode, data['fail_on']['present']), (0, []))
+
+    def test_an_open_bug_is_not_an_unverified_fix(self):
+        self.fx.bugs({'id': 'B1', 'status': 'open', 'flows': ['F1'], 'fixed_in': {'run': 'fix'}})
+        self.assertEqual(self.fx.run('bugs', '--fail-on', 'unverified_fix')[0].returncode, 0)
+
+    def test_the_new_conditions_are_accepted_by_flows_and_ignored_there(self):
+        self.fx.receipt('r0', 'F1', 'pass')
+        self.assertEqual(self.fx.run('flows', '--fail-on', 'unverified_fix,test_changed')[0].returncode, 0)
+
+    def test_an_unreadable_registry_is_invalid_input_for_bugs(self):
+        self.verified_fix()
+        self.fixed()
+        (self.fx.root / '.clickthrough/flows.yaml').write_text('flows: [unclosed')
+        self.assertEqual(self.fx.run('bugs')[0].returncode, 1)
 
 
 class LedgerTest(HistoryTestCase):
