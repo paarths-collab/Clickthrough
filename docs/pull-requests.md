@@ -23,13 +23,24 @@ The `flows` job does what you would do by hand:
    run, and `ct.py run --update` executes every local flow that has a
    `test_file` (with `ct-env.py reset` before each flow when `run.reset` is
    declared). Each flow gets a receipt from the test's own assertions. The stack
-   is stopped at the end, also after an error. The step fails only when the
+   is stopped at the end, also after an error. A project that declares no stack
+   (neither `run.boot` nor `run.base_url`, for example a command-line tool) runs
+   its flows without one, and the log says so. It refuses, running no flow, when
+   such a project declares `run.install` or `run.services`, which `ct-env.py`
+   runs only while starting a stack. When a declared stack does not start, the
+   error carries `ct-env.py`'s own message; the product's log follows in the job
+   log. The step fails only when the
    stack could not start or a flow could not be run; a failing flow is left for
    the gate.
 2. `ct-summary.py --run` runs `ct-check.py --json --require-ready`, writes the
    summary, annotations and JUnit, and exits non-zero unless the verdict is READY.
 3. `junit.xml` is uploaded as an artifact; the raw runs folder only in a
    private repository or when you opt in (see "Safety choices").
+
+It runs on every pull request, on every push to `main` (the baseline: change
+the branch name in the template if your default branch is called something
+else), and by hand (`workflow_dispatch`). The `protected-paths` job runs on
+pull requests only, because a push has no base revision to compare with.
 
 `ct-run-all.py` is the same command outside Actions: on your own machine, on a
 self-hosted box or in a pre-push hook. See "Verify, then post" in
@@ -90,6 +101,24 @@ plus a `release verdict` case: a flow that is neither passed nor failed is
 `skipped`, and a CANNOT TELL verdict is a failure of type `CANNOT_TELL`, so no CI
 system shows it green.
 
+### Two CANNOT TELL results that surprise on a first pull request
+
+- **Any change to a tracked product file.** The product fingerprint covers
+  every file Git tracks, the README and this workflow included.
+  `.clickthrough/inventory.json` and `inventory_review` in `flows.yaml` pin that
+  fingerprint, so after any such change the gate answers CANNOT TELL ("inventory
+  is stale", "inventory needs an independent reconciliation") until the pull
+  request regenerates the inventory (`ct-inventory.py`) and records a fresh
+  `inventory_review` with the current `product_sha256`. A correct change without
+  them is red for that reason alone.
+- **A failing flow that is not yet triaged.** A flow that fails in CI makes the
+  verdict CANNOT TELL, not NOT READY, until `flows.yaml` gives it a
+  `failure_class` and a bug in `.clickthrough/bugs.yaml` that lists the flow.
+  The annotations still name the flow and say it failed. CI cannot register the
+  bug itself; once the pull request does, the verdict is NOT READY.
+
+This describes the checker as it is today.
+
 ## Protected paths
 
 A pull request can change the things that judge it: rewrite a flow test so it
@@ -106,11 +135,19 @@ What it does:
    `.clickthrough/bin/ct-guard.py` is still checked by the old one.
 3. Compares the default protected set against the base commit:
    `.clickthrough/approvals.yaml`, `.clickthrough/flows.yaml` (the flow list:
-   a flow deleted there is simply never run), `.clickthrough/bin`,
+   a flow deleted there is simply never run), `.clickthrough/bugs.yaml` (a bug
+   marked fixed or removed there no longer counts as open), `.clickthrough/bin`,
    `clickthrough-tests`, `userflow-tests` (legacy name), `clickthrough.json`
    (the quick-check journeys and their assertions) and `.github/workflows`.
    Changed, added and deleted files are all listed. Add more with `CT_GUARD_PATHS`, one literal
    path per line (for example `.clickthrough/baselines`).
+4. Checks the history ledger, `.clickthrough/history.jsonl`, as append-only.
+   It is the only record of a failure whose run folder was pruned or deleted,
+   and the gate uses it to refuse a pass that follows such a failure. New lines
+   at its end are not flagged (that is what `ct-history.py snapshot` does). A
+   deleted ledger, or a line removed or altered, is listed as a change. The
+   rule protects only what the base branch holds: the installer does not ignore
+   the ledger, but it exists only after the first `snapshot`, so commit it.
 
 `CT_GUARD_MODE` in the step's `env:` picks what a change does:
 
@@ -128,6 +165,16 @@ requests too; with `warn` it asks for a review, it fails nothing.
 With `fail`, every pull request that touches these paths fails this job,
 including one that only adds a test. Use it only when someone who may merge past
 a failed check handles those pull requests.
+
+The guard's output names files from the pull request, and a file name must not
+become a workflow command. Indenting the lines does not prevent that: on a
+real runner, `::warning::` after spaces or a tab and `##[warning]` anywhere in
+a line both create annotations. So the job prints the guard's output between
+`::stop-commands::<token>` and `::<token>::`, with a random token made for each
+run, and breaks up `##[` and a leading `:` with a backslash
+(`#\#[warning]...`, `\::warning::...`) so the names stay readable. The job
+summary is Markdown, which the runner never reads for commands, and shows the
+names unchanged in a code block.
 
 When the base revision has no usable guard (the pull request that installs
 Clickthrough, or a base with a guard from before the default set), the job runs
@@ -148,6 +195,8 @@ request cannot change:
   ```
   /.clickthrough/approvals.yaml  @your-org/test-reviewers
   /.clickthrough/flows.yaml      @your-org/test-reviewers
+  /.clickthrough/bugs.yaml       @your-org/test-reviewers
+  /.clickthrough/history.jsonl   @your-org/test-reviewers
   /.clickthrough/bin/            @your-org/test-reviewers
   /clickthrough-tests/           @your-org/test-reviewers
   /clickthrough.json             @your-org/test-reviewers
@@ -156,9 +205,21 @@ request cannot change:
   ```
 
   Owners need write access to the repository. With several owners, approval
-  from any one of them is enough.
+  from any one of them is enough. CODEOWNERS cannot tell an append from a
+  rewrite, so owning `history.jsonl` asks for a review on every committed
+  snapshot too; drop that line if the guard's append-only check is enough.
 - Branch protection or a ruleset on the target branch that requires review from
   code owners. Without that setting CODEOWNERS only requests a review.
+
+Every protected path ends one of three ways: compared with the base, absent
+from both the base tree and the checkout, or "could not verify" (the job fails).
+Presence at the base is read from the base tree, so a blobless clone that
+cannot fetch old file content still lists a deleted file. A protected path that
+is, or lies inside, a Git submodule (for example `.clickthrough` kept as a
+submodule) cannot be compared from the parent repository and always gives
+"could not verify"; run the guard inside the submodule against its own base
+commit instead. A submodule *below* a protected folder is compared by the commit
+it points to, so moving it to another commit is listed as a change.
 
 Locally the same guard is `python3 .clickthrough/bin/ct-guard.py --base
 BASE_COMMIT`. There it also lists new files that are not yet tracked by Git
@@ -274,8 +335,13 @@ commit it points to (not a fork's), and update both the SHA and the comment.
 ## Sources checked
 
 - Step summaries (`GITHUB_STEP_SUMMARY`, 1 MiB per step, append with `>>`),
-  `::error` and `::warning` syntax:
+  `::error` and `::warning` syntax, and stopping commands with
+  `::stop-commands::` and a token "randomly generated and unique for each run":
   https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-commands
+- The runner trims leading whitespace before it looks for `::`, honours a legacy
+  `##[name]` anywhere in a line, and processes only the resume token while
+  commands are stopped (`ActionCommand.cs` and `ActionCommandManager.cs`):
+  https://github.com/actions/runner
 - Escaping of `%`, CR, LF in messages and also `:` and `,` in properties (the
   rules the official toolkit applies):
   https://github.com/actions/toolkit/blob/main/packages/core/src/command.ts

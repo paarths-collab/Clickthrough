@@ -166,6 +166,16 @@ class DefaultSetTests(GuardTestCase):
         self.assertIn('M\t.clickthrough/flows.yaml', result.stdout)
         self.assertIn('M\tclickthrough.json', result.stdout)
 
+    def test_bug_list_is_protected(self):
+        # Marking a bug fixed or deleting it changes what the gate counts as open.
+        self.installed_project()
+        write(self.root, '.clickthrough/bugs.yaml', 'bugs:\n  - id: B001\n    status: open\n')
+        self.commit()
+        write(self.root, '.clickthrough/bugs.yaml', 'bugs:\n  - id: B001\n    status: fixed\n')
+        result = self.guard('--base', 'HEAD')
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn('M\t.clickthrough/bugs.yaml', result.stdout)
+
     def test_missing_defaults_are_listed_as_not_present(self):
         self.installed_project()
         result = self.guard('--base', 'HEAD')
@@ -212,6 +222,176 @@ class DefaultSetTests(GuardTestCase):
         # A relative path means the root's file, not one beside the current directory.
         result = self.guard('--base', 'HEAD', '--path', 'clickthrough-tests', '--only', cwd=self.root / 'src')
         self.assertEqual(result.returncode, 0)
+
+
+LEDGER = '.clickthrough/history.jsonl'
+LINES = ['{"key": "a", "status": "fail"}\n', '{"key": "b", "status": "pass"}\n']
+
+
+class LedgerTests(GuardTestCase):
+    """The history ledger may only gain lines at the end: it is the only record of a pruned failure."""
+
+    def ledger_project(self, lines=LINES):
+        write(self.root, LEDGER, ''.join(lines))
+        self.installed_project()
+
+    def test_appending_lines_is_not_flagged(self):
+        self.ledger_project()
+        write(self.root, LEDGER, ''.join(LINES) + '{"key": "c", "status": "pass"}\n')
+        result = self.guard('--base', 'HEAD')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(LEDGER + ' (append-only)', result.stdout)
+        self.commit()                                    # committed appends too
+        self.assertEqual(self.guard('--base', 'HEAD~1').returncode, 0)
+
+    def test_deleting_removing_or_altering_lines_is_flagged(self):
+        cases = {'deleted': None,
+                 'line removed': LINES[1:],
+                 'last line removed': LINES[:1],
+                 'line altered': [LINES[0].replace('fail', 'pass'), LINES[1]],
+                 'emptied': [],
+                 'inserted before the end': [LINES[0], '{"key": "x"}\n', LINES[1]]}
+        self.ledger_project()
+        for name, lines in cases.items():
+            with self.subTest(name):
+                path = self.root / LEDGER
+                if lines is None:
+                    path.unlink()
+                else:
+                    path.write_text(''.join(lines))
+                result = self.guard('--base', 'HEAD')
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn('Protected tests or policy changed', result.stdout)
+                self.assertIn(('D' if lines is None else 'M') + '\t' + LEDGER, result.stdout)
+                path.write_text(''.join(LINES))
+
+    def test_committed_deletion_is_flagged(self):
+        self.ledger_project()
+        git(self.root, 'rm', '-q', LEDGER)
+        git(self.root, 'commit', '-qm', 'drop the ledger')
+        result = self.guard('--base', 'HEAD~1')
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn('D\t' + LEDGER, result.stdout)
+
+    def test_extending_an_unterminated_last_line_is_an_alteration(self):
+        self.ledger_project([LINES[0], LINES[1].rstrip('\n')])
+        write(self.root, LEDGER, LINES[0] + LINES[1].rstrip('\n') + 'tail\n')
+        self.assertEqual(self.guard('--base', 'HEAD').returncode, 1)
+
+    def test_a_new_ledger_is_not_flagged(self):
+        self.installed_project()
+        write(self.root, LEDGER, ''.join(LINES))
+        result = self.guard('--base', 'HEAD')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(LEDGER + ' (not present at the base)', result.stdout)
+
+    def test_a_base_ledger_that_cannot_be_read_is_unverified_not_absent(self):
+        # A blobless clone whose remote is gone has the base tree but not the base ledger's
+        # content. The ledger was there, so the guard cannot say it only grew.
+        self.ledger_project()
+        write(self.root, LEDGER, LINES[1])                 # the failing line removed
+        self.commit()
+        git(self.root, 'config', 'uploadpack.allowFilter', 'true')
+        work = tempfile.TemporaryDirectory()
+        self.addCleanup(work.cleanup)
+        clone = Path(work.name).resolve() / 'clone'
+        git(work.name, 'clone', '-q', '--filter=blob:none', self.root.as_uri(), str(clone))
+        gone = Path(work.name).resolve() / 'origin-gone'
+        self.root.rename(gone)
+        self.addCleanup(gone.rename, self.root)            # put it back for the fixture's own cleanup
+        result = self.guard('--base', 'HEAD~1', cwd=clone)
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn(LEDGER, result.stderr)
+        self.assertNotIn('not present at the base', result.stdout)
+
+    def blobless_clone_without_its_remote(self):
+        git(self.root, 'config', 'uploadpack.allowFilter', 'true')
+        work = tempfile.TemporaryDirectory()
+        self.addCleanup(work.cleanup)
+        clone = Path(work.name).resolve() / 'clone'
+        git(work.name, 'clone', '-q', '--filter=blob:none', self.root.as_uri(), str(clone))
+        gone = Path(work.name).resolve() / 'origin-gone'
+        self.root.rename(gone)
+        self.addCleanup(gone.rename, self.root)
+        return clone
+
+    def test_policy_files_deleted_in_a_blobless_clone_are_still_reported(self):
+        # The deleted files' blobs are not in the clone; their presence at the base comes from the tree.
+        write(self.root, '.clickthrough/bugs.yaml', 'bugs: [{id: B001, status: open}]\n')
+        write(self.root, 'clickthrough.json', '{"flows": []}\n')
+        self.ledger_project()
+        git(self.root, 'rm', '-q', '.clickthrough/bugs.yaml', '.clickthrough/approvals.yaml', 'clickthrough.json')
+        git(self.root, 'commit', '-qm', 'drop the policy')
+        clone = self.blobless_clone_without_its_remote()
+        result = self.guard('--base', 'HEAD~1', cwd=clone)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        for name in ('.clickthrough/bugs.yaml', '.clickthrough/approvals.yaml', 'clickthrough.json'):
+            self.assertIn('D\t' + name, result.stdout)
+            self.assertNotIn(name + ' (not present)', result.stdout)
+
+    def test_only_skips_the_ledger_rule(self):
+        self.ledger_project()
+        (self.root / LEDGER).unlink()
+        self.assertEqual(self.guard('--base', 'HEAD', '--path', 'src/app.py', '--only').returncode, 0)
+
+
+class SubmoduleTests(GuardTestCase):
+    """A protected path at or under a submodule is never reported as matching the base."""
+
+    def make_sub(self, files):
+        work = tempfile.TemporaryDirectory()
+        self.addCleanup(work.cleanup)
+        sub = Path(work.name).resolve() / 'sub'
+        sub.mkdir()
+        git(sub, 'init', '-q')
+        for name, text in files.items():
+            write(sub, name, text)
+        git(sub, 'add', '-A')
+        git(sub, 'commit', '-qm', 'sub')
+        return sub
+
+    def add_submodule(self, sub, where):
+        git(self.root, '-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', sub.as_uri(), where)
+
+    def test_clickthrough_as_a_submodule_cannot_be_verified(self):
+        sub = self.make_sub({'history.jsonl': ''.join(LINES), 'flows.yaml': 'flows: [F1, F2]\n',
+                             'approvals.yaml': 'approved\n', 'bin/t': 'x\n'})
+        write(self.root, 'clickthrough-tests/F1.py')
+        self.add_submodule(sub, '.clickthrough')
+        self.commit()
+        inner = self.root / '.clickthrough'
+        write(inner, 'history.jsonl', LINES[1])           # the failing line removed
+        write(inner, 'flows.yaml', 'flows: [F1]\n')        # a flow dropped
+        git(inner, 'commit', '-qam', 'rewrite')
+        for committed in (False, True):
+            with self.subTest(committed=committed):
+                if committed:
+                    self.commit()
+                result = self.guard('--base', 'HEAD~1' if committed else 'HEAD')
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertIn('submodule', result.stderr)
+                self.assertNotIn('match the trusted base', result.stdout)
+
+    def test_extra_path_inside_a_submodule_cannot_be_verified(self):
+        self.installed_project()
+        self.add_submodule(self.make_sub({'policy.txt': 'original\n'}), 'vendor/policy')
+        self.commit()
+        result = self.guard('--base', 'HEAD', '--path', 'vendor/policy/policy.txt')
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn('submodule', result.stderr)
+
+    def test_a_changed_submodule_under_a_protected_folder_is_a_change(self):
+        self.installed_project()
+        sub = self.make_sub({'helpers.py': 'original\n'})
+        self.add_submodule(sub, 'clickthrough-tests/lib')
+        self.commit()
+        inner = self.root / 'clickthrough-tests/lib'
+        write(inner, 'helpers.py', 'weakened\n')
+        git(inner, 'commit', '-qam', 'weaken')
+        self.commit()
+        result = self.guard('--base', 'HEAD~1')
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn('M\tclickthrough-tests/lib', result.stdout)
 
 
 if __name__ == '__main__':

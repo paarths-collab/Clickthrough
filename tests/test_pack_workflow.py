@@ -15,6 +15,9 @@ from pathlib import Path
 import yaml
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / 'tests'))
+import runner_commands  # noqa: E402
+
 WORKFLOW = ROOT / '.github' / 'workflows' / 'pack-tests.yml'
 GUARD = ROOT / 'scripts' / 'ct-guard.py'
 GIT_ENV = dict(os.environ, GIT_AUTHOR_NAME='Test Fixture', GIT_AUTHOR_EMAIL='fixture@example.com',
@@ -119,6 +122,26 @@ class ExecutionTests(unittest.TestCase):
         self.assertEqual(code, 0, log)
         self.assertNotIn('::warning', log)
         self.assertIn('Protected paths match the base revision.', summary)
+
+    def test_names_from_the_pull_request_never_become_workflow_commands(self):
+        # On a real runner "##[warning]" anywhere in a line, and "::warning::" after spaces or a
+        # tab, are commands. The guard's output is printed with commands stopped, and broken up.
+        self.write('tests/##[warning]forged-w', 'x\n')
+        self.write('tests/##[error]forged-e', 'x\n')
+        self.write('tests/::error title=forged::x', 'x\n')
+        self.commit()
+        code, log, _ = self.run_job()
+        self.assertEqual(code, 0, log)
+        commands = runner_commands.processed(log)
+        self.assertEqual([name for name, _ in commands], ['stop-commands', 'resume', 'warning'], log)
+        self.assertRegex(commands[0][1], r'^ct-[0-9a-f]{32}$')
+        self.assertIn('#\\#[warning]forged-w', log)
+
+    def test_a_name_holding_the_resume_line_does_not_resume_commands(self):
+        token = 'ct-' + '0' * 32
+        names = ['::%s::\n' % token, '\t::%s::\n' % token, '    ::warning::x\n', 'A\tx/##[%s]\n' % token]
+        log = '::stop-commands::%s\n%s::warning::after\n' % (token, runner_commands.neutralise(guard_step()['run'], names))
+        self.assertEqual(runner_commands.processed(log), [('stop-commands', token)], log)
 
     def test_editing_scripts_verify_or_the_lint_rules_is_flagged(self):
         for name in ('scripts/verify', 'ruff.toml', 'requirements-dev.txt', 'evals/keep.txt'):

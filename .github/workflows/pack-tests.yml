@@ -89,11 +89,22 @@ jobs:
           for path in $PROTECTED; do set -- "$@" --path "$path"; done
           status=0
           python "$guard" --base "$BASE_SHA" "$@" >"$RUNNER_TEMP/guard.out" 2>"$RUNNER_TEMP/guard.err" || status=$?
-          # Indented for reading only: the runner trims leading whitespace before it looks for "::"
-          # (TryParseV2 in https://github.com/actions/runner/blob/main/src/Runner.Common/ActionCommand.cs).
-          # No guard line starts with "::": each begins with fixed text, a Git status letter, or a path
-          # from the guard's defaults or CT_GUARD_PATHS.
-          sed 's/^/    /' "$RUNNER_TEMP/guard.out" "$RUNNER_TEMP/guard.err"
+          # The guard prints file names from the pull request, and no such text may become a
+          # workflow command. Indentation protects nothing: the runner trims leading whitespace
+          # before it looks for "::", and it honours a legacy "##[name]" anywhere in a line
+          # (ActionCommand.cs in https://github.com/actions/runner). So the output is printed
+          # between ::stop-commands:: and its resume line, with a token made fresh for each run
+          # (https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-commands),
+          # and "##[" and a leading ":" are broken up with a backslash as well.
+          stop_token="ct-$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
+          case "$stop_token" in
+            ct-????????????????????????????????) ;;
+            *) not_verified "Could not make a random token to print the guard's output safely." ;;
+          esac
+          echo "::stop-commands::$stop_token"
+          sed -e 's/##\[/#\\#[/g' -e 's/^\([[:space:]]*\):/\1\\:/' -e 's/^/    /' \
+            "$RUNNER_TEMP/guard.out" "$RUNNER_TEMP/guard.err"
+          echo "::$stop_token::"
           if [ "$status" -eq 0 ]; then
             echo "Protected paths match the base revision." >>"$summary"
           elif [ "$status" -eq 1 ] && grep -q '^Protected tests or policy changed' "$RUNNER_TEMP/guard.out"; then
