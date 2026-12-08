@@ -1,0 +1,160 @@
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+GUARD = ROOT / 'scripts' / 'ct-guard.py'
+ENV = dict(os.environ, GIT_AUTHOR_NAME='Test Fixture', GIT_AUTHOR_EMAIL='fixture@example.com',
+           GIT_COMMITTER_NAME='Test Fixture', GIT_COMMITTER_EMAIL='fixture@example.com')
+
+
+def git(root, *args):
+    subprocess.run(['git', '-c', 'commit.gpgsign=false', *args], cwd=root, env=ENV, check=True, capture_output=True)
+
+
+def write(root, name, text='original\n'):
+    path = Path(root) / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+
+
+class GuardTestCase(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name).resolve()
+        git(self.root, 'init', '-q')
+
+    def commit(self):
+        git(self.root, 'add', '-A')
+        git(self.root, 'commit', '-qm', 'fixture')
+
+    def installed_project(self):
+        write(self.root, '.clickthrough/approvals.yaml')
+        write(self.root, '.clickthrough/bin/ct-check.py')
+        write(self.root, 'clickthrough-tests/F1.py')
+        write(self.root, 'src/app.py')
+        self.commit()
+
+    def guard(self, *args, cwd=None):
+        return subprocess.run([sys.executable, str(GUARD), *args], cwd=cwd or self.root, text=True, capture_output=True)
+
+
+class ExitCodeTests(GuardTestCase):
+    def test_unchanged_modified_and_deleted(self):
+        write(self.root, 'checks.py')
+        self.commit()
+        args = ('--base', 'HEAD', '--path', 'checks.py')
+        self.assertEqual(self.guard(*args).returncode, 0)
+        write(self.root, 'checks.py', '# skipped\n')
+        result = self.guard(*args)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('checks.py', result.stdout)
+        (self.root / 'checks.py').unlink()
+        result = self.guard(*args)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('checks.py', result.stdout)
+
+    def test_unknown_base_is_not_verified(self):
+        write(self.root, 'checks.py')
+        self.commit()
+        result = self.guard('--base', 'no-such-ref', '--path', 'checks.py')
+        self.assertEqual(result.returncode, 2)
+        self.assertIn('Cannot verify', result.stderr)
+
+    def test_not_a_git_repository_is_not_verified(self):
+        with tempfile.TemporaryDirectory() as plain:
+            self.assertEqual(self.guard('--base', 'HEAD', '--path', 'x', cwd=plain).returncode, 2)
+
+    def test_no_path_outside_installed_project_is_not_verified(self):
+        write(self.root, 'checks.py')
+        self.commit()
+        self.assertEqual(self.guard('--base', 'HEAD').returncode, 2)
+
+    def test_only_without_path_is_not_verified(self):
+        self.installed_project()
+        self.assertEqual(self.guard('--base', 'HEAD', '--only').returncode, 2)
+
+
+class LiteralPathTests(GuardTestCase):
+    def test_pathspec_magic_is_refused(self):
+        self.installed_project()
+        for path in (':!clickthrough-tests', ':(exclude)src', '../x', '/etc', '-x'):
+            with self.subTest(path=path):
+                self.assertEqual(self.guard('--base', 'HEAD', '--path', path).returncode, 2)
+
+    def test_path_that_exists_nowhere_is_not_verified(self):
+        self.installed_project()
+        result = self.guard('--base', 'HEAD', '--path', 'clickthrough-test')
+        self.assertEqual(result.returncode, 2)
+        self.assertIn('clickthrough-test', result.stderr)
+
+    def test_glob_characters_are_literal(self):
+        write(self.root, 'clickthrough-tests/*.js')
+        write(self.root, 'clickthrough-tests/a.js')
+        self.commit()
+        args = ('--base', 'HEAD', '--path', 'clickthrough-tests/*.js', '--only')
+        write(self.root, 'clickthrough-tests/a.js', 'changed\n')
+        self.assertEqual(self.guard(*args).returncode, 0)
+        write(self.root, 'clickthrough-tests/*.js', 'changed\n')
+        result = self.guard(*args)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('clickthrough-tests/*.js', result.stdout)
+
+    def test_glob_that_matches_no_literal_file_is_not_verified(self):
+        write(self.root, 'clickthrough-tests/a.js')
+        self.commit()
+        self.assertEqual(self.guard('--base', 'HEAD', '--path', 'clickthrough-tests/*.js', '--only').returncode, 2)
+
+
+class DefaultSetTests(GuardTestCase):
+    def test_defaults_flag_policy_edits_from_a_subdirectory(self):
+        self.installed_project()
+        sub = self.root / 'src'
+        self.assertEqual(self.guard('--base', 'HEAD', cwd=sub).returncode, 0)
+        for name in ('.clickthrough/approvals.yaml', '.clickthrough/bin/ct-check.py', 'clickthrough-tests/F1.py'):
+            with self.subTest(name=name):
+                write(self.root, name, 'edited\n')
+                result = self.guard('--base', 'HEAD', cwd=sub)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn(name, result.stdout)
+                git(self.root, 'checkout', '--', name)
+
+    def test_missing_defaults_are_listed_as_not_present(self):
+        self.installed_project()
+        result = self.guard('--base', 'HEAD')
+        self.assertEqual(result.returncode, 0)
+        self.assertIn('userflow-tests (not present)', result.stdout)
+        self.assertIn('.github/workflows (not present)', result.stdout)
+        self.assertIn('  clickthrough-tests\n', result.stdout)
+
+    def test_path_adds_to_defaults_and_only_replaces_them(self):
+        self.installed_project()
+        write(self.root, 'extra.py')
+        self.commit()
+        write(self.root, 'extra.py', 'edited\n')
+        self.assertEqual(self.guard('--base', 'HEAD').returncode, 0)
+        self.assertEqual(self.guard('--base', 'HEAD', '--path', 'extra.py').returncode, 1)
+        write(self.root, 'clickthrough-tests/F1.py', 'edited\n')
+        result = self.guard('--base', 'HEAD', '--path', 'extra.py')
+        self.assertIn('clickthrough-tests/F1.py', result.stdout)
+        result = self.guard('--base', 'HEAD', '--path', 'extra.py', '--only')
+        self.assertEqual(result.returncode, 1)
+        self.assertNotIn('clickthrough-tests/F1.py', result.stdout)
+        self.assertNotIn('approvals.yaml', result.stdout)
+
+    def test_paths_are_resolved_from_the_repository_root(self):
+        self.installed_project()
+        write(self.root, 'src/clickthrough-tests/F1.py')
+        self.commit()
+        write(self.root, 'src/clickthrough-tests/F1.py', 'edited\n')
+        # A relative path means the root's file, not one beside the current directory.
+        result = self.guard('--base', 'HEAD', '--path', 'clickthrough-tests', '--only', cwd=self.root / 'src')
+        self.assertEqual(result.returncode, 0)
+
+
+if __name__ == '__main__':
+    unittest.main()
