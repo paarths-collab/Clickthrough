@@ -455,7 +455,8 @@ def main():
                 if not launch(job, args, root, folder, command):
                     running.remove(job)
                     continue
-                busy.add(job['flow'].get('serial_group'))
+                if job['flow'].get('serial_group') is not None:   # flows with no group never wait for each other
+                    busy.add(job['flow']['serial_group'])
             time.sleep(0.05)
             for job in list(running):
                 if job['process'].poll() is not None:
