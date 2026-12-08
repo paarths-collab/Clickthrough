@@ -21,10 +21,15 @@ import shutil
 
 IMPACTS = ('minor', 'moderate', 'serious', 'critical')
 METHODS = ('GET', 'POST', 'PUT', 'PATCH', 'DELETE')
-REQUEST_FAULTS = ('fail_request', 'drop_response', 'delay_request')
+REQUEST_FAULTS = ('fail_request', 'drop_response', 'delay_request', 'error_response')
 FAULT_FIELDS = {'offline': {'expect_errors'}, 'online': set(), 'clear_faults': set(),
-                'fail_request': {'method', 'path', 'expect_errors'}, 'drop_response': {'method', 'path', 'expect_errors'},
-                'delay_request': {'method', 'path', 'ms'}, 'accessibility': {'impact'}}
+                'fail_request': {'method', 'path', 'expect_errors', 'times'},
+                'drop_response': {'method', 'path', 'expect_errors', 'times'},
+                'delay_request': {'method', 'path', 'ms', 'times'},
+                'error_response': {'method', 'path', 'status', 'expect_errors', 'times'}, 'accessibility': {'impact'}}
+# Statuses error_response may inject: the server or a proxy in front of it having a bad moment.
+ERROR_STATUSES = (408, 429, 500, 502, 503, 504)
+MAX_FAULT_TIMES = 10
 ASSERTIONS = ('text', 'count', 'usable', 'accessibility', 'denied', 'focused')
 ERROR_KINDS = ('pageerror', 'console', 'network', 'http')
 # Optional on assertion steps: passed through to CT_ASSERTIONS_FILE so a receipt can cover cases and checks.
@@ -186,6 +191,12 @@ def validate_step(step):
             raise ValueError(f'{action}: method must be one of {", ".join(METHODS)}')
         if not isinstance(pattern, str) or not re.fullmatch(r'/[A-Za-z0-9/_.~%*-]{0,199}', pattern) or pattern.startswith('//'):
             raise ValueError(f'{action}: path must be a path on the configured app, such as /items or /items/*')
+    if action == 'error_response' and (isinstance(step.get('status'), bool) or step.get('status') not in ERROR_STATUSES):
+        raise ValueError(f'error_response: status must be one of {", ".join(map(str, ERROR_STATUSES))}')
+    if 'times' in step:
+        times = step['times']
+        if isinstance(times, bool) or not isinstance(times, int) or not 1 <= times <= MAX_FAULT_TIMES:
+            raise ValueError(f'{action}: times must be an integer from 1 to {MAX_FAULT_TIMES}')
     if action == 'delay_request':
         ms = step.get('ms')
         if isinstance(ms, bool) or not isinstance(ms, int) or not 1 <= ms <= MAX_DELAY_MS:
@@ -388,11 +399,19 @@ class Faults:
 
     def declare(self, step):
         fault = {'id': len(self.faults) + 1, 'action': step['action'], 'start': self.step, 'end': None, 'hits': 0,
-                 'urls': [], 'requests': [], 'expect_errors': list(step.get('expect_errors', []))}
-        fault.update({k: step[k] for k in ('method', 'path', 'ms') if k in step})
+                 'claimed': 0, 'urls': [], 'requests': [], 'expect_errors': list(step.get('expect_errors', []))}
+        fault.update({k: step[k] for k in ('method', 'path', 'ms', 'status', 'times') if k in step})
         self.faults.append(fault)
         self.events.append({'kind': 'fault', 'step': self.step, 'id': fault['id'], 'fault': fault['action'],
-                            **{k: fault[k] for k in ('method', 'path', 'ms', 'expect_errors') if fault.get(k)}})
+                            **{k: fault[k] for k in ('method', 'path', 'ms', 'status', 'times', 'expect_errors') if fault.get(k)}})
+        return fault
+
+    def claim(self, method, path):
+        """The fault for this request, counted against its times limit at once: a request that arrives while an
+        earlier one is still being handled must not also get a fault that was declared to fire once."""
+        fault = self.match(method, path)
+        if fault:
+            fault['claimed'] += 1
         return fault
 
     def lift(self, action):
@@ -407,7 +426,7 @@ class Faults:
     def match(self, method, path):
         for fault in self.faults:
             if fault['end'] is None and fault['action'] in REQUEST_FAULTS and fault['method'] == method \
-                    and fnmatch.fnmatchcase(path, fault['path']):
+                    and fnmatch.fnmatchcase(path, fault['path']) and fault['claimed'] < fault.get('times', float('inf')):
                 return fault
 
     def hit(self, fault, url, request=None, **extra):
@@ -439,11 +458,23 @@ class Faults:
                 if caused:
                     event['expected_by'] = fault['id']
                     break
+        # The response an error_response fault itself fulfilled, by request identity. Any other HTTP error, such as
+        # a real 500 from the server while the fault is active, stays unexpected.
+        for event in (e for e in errors if e['kind'] == 'http'):
+            request = self._requests.get(id(event))
+            for fault in self.faults:
+                if fault['action'] == 'error_response' and request is not None \
+                        and any(r is request for r in fault['requests']) and event.get('status') == fault['status']:
+                    event['expected_by'] = fault['id']
+                    break
         for event in (e for e in errors if e['kind'] in ('console', 'pageerror')):
             message = str(event.get('message'))
             candidates = [f for f in self.faults if f['hits'] and self._active(f, event['step'])]
-            if message.startswith('Failed to load resource') and 'net::ERR_' in message:
+            if message.startswith('Failed to load resource') and ('net::ERR_' in message or 'a status of ' in message):
                 for fault in candidates:
+                    injected = fault['action'] == 'error_response'
+                    if injected != ('net::ERR_' not in message) or (injected and f'a status of {fault["status"]}' not in message):
+                        continue     # a network-failure message is never explained by an injected status, or the reverse
                     if event.get('url') in fault['urls']:
                         fault['urls'].remove(event['url'])  # one browser message per failed request
                         event['expected_by'] = fault['id']
@@ -468,7 +499,7 @@ class Faults:
         self.resolve()   # offline hits are counted here
         quiet = 'no request was made (or failed) while the browser was offline, so the offline scenario was not exercised'
         return [{'id': f['id'], 'action': f['action'], 'from_step': f['start'], 'until_step': f['end'], 'hits': f['hits'],
-                 **{k: f[k] for k in ('method', 'path', 'ms') if k in f},
+                 **{k: f[k] for k in ('method', 'path', 'ms', 'status', 'times') if k in f},
                  **({'warning': quiet} if f['action'] == 'offline' and not f['hits'] else {})} for f in self.faults]
 
 
@@ -815,11 +846,15 @@ def describe_step(step):
     if action == 'clock_advance':
         by = step.get('by')
         return f'Move the browser clock forward {f"{by} ms" if isinstance(by, int) else by} ({BROWSER_CLOCK_ONLY}; the server clock is not moved)'
+    limit = f' (first {step["times"]} matching request{"s" if step["times"] != 1 else ""} only)' if step.get('times') else ''
+    if action == 'error_response':
+        return f'Fault: answer {target} with status {step.get("status", "")} without contacting the server' + limit
+    if action in REQUEST_FAULTS:
+        return {'fail_request': f'Fault: fail {target} before it reaches the server',
+                'drop_response': f'Fault: let {target} reach the server, then drop the response',
+                'delay_request': f'Fault: delay {target} by {step.get("ms", "")} ms'}[action] + limit
     return {'offline': 'Fault: take the browser offline', 'online': 'Fault cleared: bring the browser back online',
             'clear_faults': 'Fault cleared: remove all request faults',
-            'fail_request': f'Fault: fail {target} before it reaches the server',
-            'drop_response': f'Fault: let {target} reach the server, then drop the response',
-            'delay_request': f'Fault: delay {target} by {step.get("ms", "")} ms',
             'accessibility': f'Run axe-core on the current page; fail on {step.get("impact", "serious")} or worse. Covers only part of accessibility',
             'press': f'Press {step.get("key", "")}' + (f' {step["times"]} times' if step.get('times', 1) != 1 else ''),
             'focused': f'Confirm keyboard focus is on {selector}',
@@ -900,10 +935,15 @@ def open_actor(browser, flow, folder, name, faults, clocks, origin, state=None):
         if not request.url.startswith(origin + '/'):
             return route.abort()
         clocks.request(name, faults.step)
-        fault = faults.match(request.method, urlparse(request.url).path)
+        fault = faults.claim(request.method, urlparse(request.url).path)
         if not fault:
             return route.continue_()
         try:
+            if fault['action'] == 'error_response':
+                # Answered here; the request never reaches the server.
+                faults.hit(fault, request.url, request, status=fault['status'])
+                return route.fulfill(status=fault['status'], content_type='text/plain; charset=utf-8',
+                                     body=f'Injected by Clickthrough: HTTP {fault["status"]}')
             if fault['action'] == 'delay_request':
                 faults.hit(fault, request.url)
                 holder['page'].wait_for_timeout(fault['ms'])
@@ -927,7 +967,7 @@ def open_actor(browser, flow, folder, name, faults, clocks, origin, state=None):
 
     def on_response(res):
         if res.status >= 400:
-            faults.record({'kind': 'http', 'url': res.url, 'status': res.status, **tag})
+            faults.record({'kind': 'http', 'url': res.url, 'status': res.status, **tag}, getattr(res, 'request', None))
         if faults.responses is not None and res.url.startswith(origin + '/'):
             faults.responses.append((name, res))
     page.on('response', on_response)

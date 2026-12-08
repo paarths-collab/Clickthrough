@@ -93,8 +93,8 @@ class BadDayConfigTests(unittest.TestCase):
             {'action': 'delay_request', 'method': 'POST', 'path': '/items', 'ms': 2500},
             {'action': 'clear_faults'}, {'action': 'accessibility', 'impact': 'critical'}])
         self.assertEqual(len(data['flows'][0]['steps']), 8)
-        self.assertEqual(len(quick.read_config(ROOT / 'examples/bad-day/broken.json')['flows']), 6)
-        self.assertEqual(len(quick.read_config(ROOT / 'examples/bad-day/fixed.json')['flows']), 6)
+        self.assertEqual(len(quick.read_config(ROOT / 'examples/bad-day/broken.json')['flows']), 7)
+        self.assertEqual(len(quick.read_config(ROOT / 'examples/bad-day/fixed.json')['flows']), 7)
 
     def test_invalid_fault_and_accessibility_steps_are_rejected(self):
         bad = [
@@ -229,6 +229,105 @@ class FaultBookkeepingTests(unittest.TestCase):
         faults.record({'kind': 'network', 'url': 'http://127.0.0.1:1/items', 'message': 'net::ERR_INTERNET_DISCONNECTED'}, object())
         self.assertEqual(faults.warnings(), [])
         self.assertNotIn('warning', faults.summary()[0])
+
+    URL = 'http://127.0.0.1:1/items'
+
+    def test_error_response_is_expected_only_for_its_own_request(self):
+        faults, (fault,) = self.faults_with({'action': 'error_response', 'method': 'POST', 'path': '/items', 'status': 503})
+        injected, real = object(), object()
+        console = lambda status: {'kind': 'console', 'url': self.URL,
+                                  'message': f'Failed to load resource: the server responded with a status of {status} ()'}
+        faults.step = 4
+        faults.hit(fault, self.URL, injected, status=503)
+        faults.record({'kind': 'http', 'url': self.URL, 'status': 503}, injected)
+        faults.record(console(503))
+        # A real 500 from the server while the fault is active, and a second 503 the fault did not send.
+        faults.record({'kind': 'http', 'url': self.URL, 'status': 500}, real)
+        faults.record(console(500))
+        faults.record({'kind': 'http', 'url': self.URL, 'status': 503}, object())
+        faults.record(console(503))
+        faults.record({'kind': 'console', 'url': self.URL, 'message': 'Failed to load resource: net::ERR_FAILED'})
+        unexpected, unused = faults.resolve()
+        marks = [e.get('expected_by') for e in faults.events if e['kind'] in ('http', 'console')]
+        self.assertEqual(marks, [1, 1, None, None, None, None, None])
+        self.assertEqual(len(unexpected), 5)
+        self.assertEqual(unused, [])
+        self.assertEqual(faults.summary()[0]['status'], 503)
+        # A fail_request fault does not explain a status message for its URL.
+        faults, (fault,) = self.faults_with({'action': 'fail_request', 'method': 'POST', 'path': '/items'})
+        faults.hit(fault, self.URL, injected)
+        faults.record(console(503))
+        self.assertEqual(len(faults.resolve()[0]), 1)
+
+    def route_handler(self, *steps):
+        """The real request router of an actor's context, with the given faults declared."""
+        app = FakeApp()
+        faults, clocks = quick.Faults(), quick.Clocks()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        context, _ = quick.open_actor(FakeBrowser(app), {'id': 'F001', 'steps': []}, Path(tmp.name), 'user', faults, clocks, app.origin)
+        faults.step = 2
+        for step in steps:
+            faults.declare(step)
+        return context.route_handler, faults
+
+    def test_times_limits_hits_then_requests_pass_through(self):
+        handler, faults = self.route_handler(
+            {'action': 'error_response', 'method': 'POST', 'path': '/items', 'status': 503, 'times': 2})
+        outcomes = []
+        for _ in range(4):
+            route = FakeRoute(FakeApp.origin + '/items', 'POST')
+            handler(route)
+            outcomes.append(route.outcome)
+        self.assertEqual(outcomes, [('fulfilled', 503), ('fulfilled', 503), 'continued', 'continued'])
+        summary = faults.summary()[0]
+        self.assertEqual((summary['hits'], summary['times'], summary['status']), (2, 2, 503))
+        self.assertEqual(faults.resolve()[1], [])           # it fired, so it is not an unused fault
+        self.assertEqual([e['status'] for e in faults.events if e['kind'] == 'fault_hit'], [503, 503])
+        # The same limit on a fault that fails the request.
+        handler, faults = self.route_handler({'action': 'fail_request', 'method': 'GET', 'path': '/items', 'times': 1})
+        outcomes = []
+        for _ in range(2):
+            route = FakeRoute(FakeApp.origin + '/items')
+            handler(route)
+            outcomes.append(route.outcome)
+        self.assertEqual(outcomes, ['aborted', 'continued'])
+
+    def test_a_fault_that_fires_once_is_not_given_to_a_request_that_arrives_meanwhile(self):
+        faults, (fault,) = self.faults_with({'action': 'drop_response', 'method': 'POST', 'path': '/items', 'times': 1})
+        self.assertIs(faults.claim('POST', '/items'), fault)     # still being handled: no hit recorded yet
+        self.assertEqual(fault['hits'], 0)
+        self.assertIsNone(faults.claim('POST', '/items'))
+
+    def test_invalid_error_response_fields_are_rejected(self):
+        base = {'action': 'error_response', 'method': 'POST', 'path': '/items', 'status': 503}
+        read_steps([{'action': 'goto', 'path': '/'}, dict(base, times=1, expect_errors=['Save failed']),
+                    {'action': 'clear_faults'}, {'action': 'count', 'selector': 'li', 'value': 1}])
+        for bad, message in ((dict(base, status=200), 'status must be one of 408, 429, 500, 502, 503, 504'),
+                             (dict(base, status=404), 'status must be one of'),
+                             ({k: v for k, v in base.items() if k != 'status'}, 'status must be one of'),
+                             (dict(base, status=True), 'status must be one of'),
+                             (dict(base, times=0), 'times must be an integer from 1 to 10'),
+                             (dict(base, times=11), 'times must be an integer'),
+                             (dict(base, times='1'), 'times must be an integer'),
+                             (dict(base, ms=5), 'unsupported fields'),
+                             ({'action': 'fail_request', 'method': 'GET', 'path': '/x', 'times': 0}, 'times must be an integer'),
+                             ({'action': 'delay_request', 'method': 'GET', 'path': '/x', 'ms': 5, 'times': 99}, 'times must be'),
+                             ({'action': 'offline', 'times': 1}, 'unsupported fields')):
+            with self.subTest(bad=bad), self.assertRaises(ValueError) as caught:
+                read_steps([{'action': 'goto', 'path': '/'}, bad, {'action': 'count', 'selector': 'li', 'value': 1}])
+            self.assertIn(message, str(caught.exception))
+
+    def test_error_response_that_never_fires_fails_the_flow(self):
+        steps = [{'action': 'goto', 'path': '/'},
+                 {'action': 'error_response', 'method': 'POST', 'path': '/items', 'status': 429, 'times': 1},
+                 {'action': 'text', 'selector': 'h1', 'value': 'Notes'}]
+        flow, _, _, tmp = run_fake({'id': 'F001', 'title': 't', 'steps': steps}, FakeApp({'/': (200, '/', {'h1': 'Notes'})}))
+        self.addCleanup(tmp.cleanup)
+        self.assertEqual(flow['status'], 'fail')
+        self.assertIn('An injected fault never triggered', flow['error'])
+        self.assertIn('answer POST /items with status 429 without contacting the server (first 1 matching request only)',
+                      flow['error'])
 
     def test_declared_request_fault_that_never_fires_is_reported(self):
         faults, (fault,) = self.faults_with({'action': 'delay_request', 'method': 'GET', 'path': '/items', 'ms': 100})
@@ -678,9 +777,12 @@ class FakeResponse:
 
 
 class FakeRoute:
-    def __init__(self, url):
-        self.request = type('Request', (), {'url': url, 'method': 'GET'})()
+    def __init__(self, url, method='GET'):
+        self.request = type('Request', (), {'url': url, 'method': method})()
         self.outcome = None
+
+    def fulfill(self, status, **kw):
+        self.outcome = ('fulfilled', status)
 
     def abort(self, *args):
         self.outcome = 'aborted'

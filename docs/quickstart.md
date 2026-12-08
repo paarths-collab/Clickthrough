@@ -58,10 +58,11 @@ Each flow has a unique `id`, a `title`, an optional `viewport`, and `steps`:
 | `accessibility` | optional `impact` (`minor`, `moderate`, `serious` default, `critical`) | Run axe-core on the page as it is now and fail on violations at or above that impact |
 | `offline` | optional `expect_errors` | Take the browser offline until `online` |
 | `online` | none | Bring the browser back online |
-| `fail_request` | `method`, `path`, optional `expect_errors` | Fail matching requests before they reach the server, until `clear_faults` |
-| `drop_response` | `method`, `path`, optional `expect_errors` | Let matching requests reach the server, then drop the response so the browser never gets it, until `clear_faults` |
-| `delay_request` | `method`, `path`, `ms` (1 to 10000) | Hold matching requests for `ms` before they continue, until `clear_faults` |
-| `clear_faults` | none | Remove every `fail_request`, `drop_response` and `delay_request` fault |
+| `fail_request` | `method`, `path`, optional `expect_errors`, `times` | Fail matching requests before they reach the server, until `clear_faults` |
+| `drop_response` | `method`, `path`, optional `expect_errors`, `times` | Let matching requests reach the server, then drop the response so the browser never gets it, until `clear_faults` |
+| `delay_request` | `method`, `path`, `ms` (1 to 10000), optional `times` | Hold matching requests for `ms` before they continue, until `clear_faults` |
+| `error_response` | `method`, `path`, `status` (408, 429, 500, 502, 503 or 504), optional `expect_errors`, `times` | Answer matching requests with that status, without contacting the server, until `clear_faults` |
+| `clear_faults` | none | Remove every `fail_request`, `drop_response`, `delay_request` and `error_response` fault |
 | `denied` | `path`, and `status` (400-599), `redirect_to` or `selector` + `value`; optional `method`, `absent_text`, `body` | Assert the actor is really refused, not merely shown a page without the element. Follow a denied write with the owner checking the data is unchanged |
 | `together` | `steps`: 2 to 5 `click` steps, one per actor; optional `expect_status` | Release several actors' prepared clicks back to back (best-effort ordering, not a guaranteed race) |
 | `clock_install` | optional `time` (ISO 8601 with offset) | Install a controllable browser clock before the actor opens a page |
@@ -170,8 +171,8 @@ wrong. They do not touch outside services: use `ct-double.py` for those (see
 configured app only, never the query string or another host. `*` matches any
 characters and `?` and brackets are not allowed. Every fault, each time it fires and
 each clearing is written to the flow's `events.json` and listed in the report.
-A `fail_request`, `drop_response` or `delay_request` that never matches a request
-fails the flow: the scenario was not exercised. An `offline` window in which no
+A `fail_request`, `drop_response`, `delay_request` or `error_response` that never
+matches a request fails the flow: the scenario was not exercised. An `offline` window in which no
 request failed does not fail the flow, but the flow result gets a `warnings` entry,
 shown in the report, saying the offline scenario was not exercised.
 
@@ -185,6 +186,27 @@ shown in the report, saying the offline scenario was not exercised.
 {"action": "count", "selector": "#items li", "value": 1}
 ```
 
+**Server errors and retries.** `error_response` answers the matching request with
+a 408, 429, 500, 502, 503 or 504 from inside the browser; the request never
+reaches your server, so nothing is written there. `times` (1 to 10), on any of the
+four request faults, makes the fault stop matching after that many requests; it
+still counts as fired. That is how an automatic retry is tested, where there is
+no user step between the two attempts at which to clear the fault:
+
+```json
+{"action": "error_response", "method": "POST", "path": "/items", "status": 503, "times": 1, "expect_errors": ["Save failed"]},
+{"action": "fill", "selector": "#note", "value": "Busy server"},
+{"action": "click", "selector": "#save"},
+{"action": "text", "selector": "#status", "value": "Saved"},
+{"action": "reload"},
+{"action": "count", "selector": "#items li", "value": 1}
+```
+
+The first `POST /items` is answered 503, the app's retry passes through to the
+server, and the count shows exactly one item. The injected body is plain text
+(`Injected by Clickthrough: HTTP 503`) with no `Retry-After` header, so an app
+that reads the error body or that header is not exercised by it.
+
 **Expected errors.** Any console error, uncaught page error, failed request or HTTP
 4xx/5xx still fails the flow, except errors that an injected fault caused. These
 are marked `expected_by` in `events.json`, never removed:
@@ -192,14 +214,18 @@ are marked `expected_by` in `events.json`, never removed:
 - the exact request a `fail_request` or `drop_response` fault failed, and the
   browser's own "Failed to load resource: net::ERR_..." console message for it,
   one message per failed request;
+- the response an `error_response` fault itself sent, matched by the request it
+  answered, and the browser's "Failed to load resource: the server responded with
+  a status of ..." console message for it, one message per injected response;
 - requests that failed with a disconnect while `offline` was active, and the same
   console message for them;
 - console and page errors containing one of the `expect_errors` strings (each at
   least 6 characters, at most 5 strings), only while that fault is active and only
   if it fired. Use it for your own app's message, such as `Save failed`.
 
-HTTP 4xx/5xx responses are never expected, and an error that does not match is an
-ordinary failure even while a fault is active. Faults and `expect_errors` do not
+No other HTTP 4xx/5xx response is ever expected: a real 500 from your server
+while an `error_response` fault is active still fails the flow. An error that
+does not match is an ordinary failure even while a fault is active. Faults and `expect_errors` do not
 suppress anything else.
 
 **What the fault steps do not prove.** `drop_response` shows the request reached
@@ -239,16 +265,17 @@ accessibility step.
 A runnable example with seeded defects is in `examples/bad-day/` (a save that
 creates a duplicate record when the response is lost and retried, an unlabelled
 field and unnamed button in a dialog, a slow save with no progress message, and
-a double-clicked Save that creates two records):
+a double-clicked Save that creates two records), plus controls, one of which
+injects a single 503 and retries:
 
 ```bash
 .venv/bin/python examples/bad-day/verify_demo.py
 CT_DEMO_MODE=docker CT_DEMO_IMAGE=clickthrough-browser:1.58.0 .venv/bin/python examples/bad-day/verify_demo.py
 ```
 
-Expected result: the four seeded defects fail, the two control flows pass (one
-of them operates the settings dialog from the keyboard alone), then all six pass
-in the corrected variant. Rebuild the browser image after updating the
+Expected result: the four seeded defects fail, the three control flows pass (one
+of them operates the settings dialog from the keyboard alone), then all seven
+pass in the corrected variant. Rebuild the browser image after updating the
 pack: it now contains the vendored axe-core.
 
 ## Multi-user, permission, concurrency and time checks

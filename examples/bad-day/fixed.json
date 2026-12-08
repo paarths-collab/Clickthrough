@@ -239,6 +239,57 @@
           "selector": "#open-settings"
         }
       ]
+    },
+    {
+      "id": "F007",
+      "title": "Control: a save answered 503 once can be retried and creates exactly one note",
+      "steps": [
+        {
+          "action": "goto",
+          "path": "/?user=f7"
+        },
+        {
+          "action": "error_response",
+          "method": "POST",
+          "path": "/items",
+          "status": 503,
+          "times": 1,
+          "expect_errors": [
+            "Save failed"
+          ]
+        },
+        {
+          "action": "fill",
+          "selector": "#note",
+          "value": "Busy server"
+        },
+        {
+          "action": "click",
+          "selector": "#save"
+        },
+        {
+          "action": "text",
+          "selector": "#status",
+          "value": "Could not confirm the save. Press Retry."
+        },
+        {
+          "action": "click",
+          "selector": "#retry"
+        },
+        {
+          "action": "text",
+          "selector": "#status",
+          "value": "Saved"
+        },
+        {
+          "action": "reload"
+        },
+        {
+          "action": "count",
+          "selector": "#items li",
+          "value": 1
+        }
+      ]
     }
   ],
   "sandbox_files": [
