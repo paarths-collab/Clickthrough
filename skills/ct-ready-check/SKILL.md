@@ -60,7 +60,7 @@ session with `ct-run`.
    project's own test runner if it can.
    If a test is not practical yet and the project has a run open, you may
    keep the walk instead with `ct.py record`: your steps, what you saw, and a
-   screenshot, video, trace or HAR of the product (`docs/native-evidence.md`).
+   screenshot or video of the product (`docs/native-evidence.md`).
    It is one observation, labelled agent-reported, not a rerunnable test.
 
 If you find a break, fix it and walk that goal again from step 3.
