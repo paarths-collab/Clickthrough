@@ -27,6 +27,8 @@ FAULT_FIELDS = {'offline': {'expect_errors'}, 'online': set(), 'clear_faults': s
                 'delay_request': {'method', 'path', 'ms'}, 'accessibility': {'impact'}}
 ASSERTIONS = ('text', 'count', 'usable', 'accessibility', 'denied')
 ERROR_KINDS = ('pageerror', 'console', 'network', 'http')
+# Optional on assertion steps: passed through to CT_ASSERTIONS_FILE so a receipt can cover cases and checks.
+ID_FIELDS = ('case_ids', 'check_ids')
 MAX_DELAY_MS = 10000
 # Multi-user journeys: each named actor gets its own browser context (cookies, storage, clock).
 DEFAULT_ACTOR = 'user'
@@ -47,6 +49,14 @@ UNITS_MS = {'ms': 1, 's': 1000, 'm': 60000, 'h': 3600000, 'd': 86400000}
 AXE_VERSION = '4.10.3'
 AXE_SHA256 = '880970c081707360e64f34cea25ff91892f5bc95675b0776925b9709dd8a68bb'
 AXE_NOTE = 'Automated checks cover only part of accessibility. A clean result does not mean the page is accessible.'
+# A GET denial checks absent_text in every same-origin response body it saw, up to this many bytes each.
+MAX_DENIAL_BODY = 2 * 1024 * 1024
+# Statuses of a page's own fetch/XHR calls that are part of a correct denial (a single-page app asking its API).
+API_DENIAL_STATUSES = (401, 403, 404)
+
+
+class NotChecked(AssertionError):
+    """A step could not run, so nothing about the product was observed. Never a pass, and never a found defect."""
 
 
 def local_path(value):
@@ -111,8 +121,17 @@ def validate_step(step):
         raise ValueError('unsupported step action')
     if action == 'goto' and (not step.get('path', '').startswith('/') or step['path'].startswith('//')):
         raise ValueError('goto needs a local absolute path')
+    for field in ID_FIELDS:
+        if field not in step:
+            continue
+        if action not in ASSERTIONS:
+            raise ValueError(f'{action}: {field} only applies to assertion steps ({", ".join(ASSERTIONS)})')
+        ids = step[field]
+        if not isinstance(ids, list) or not 1 <= len(ids) <= 20 \
+                or not all(isinstance(x, str) and x.strip() and len(x) <= 100 for x in ids):
+            raise ValueError(f'{action}: {field} must be a list of 1 to 20 nonempty strings')
     if action in STEP_FIELDS:
-        extra = set(step) - {'action', 'actor'} - STEP_FIELDS[action]
+        extra = set(step) - {'action', 'actor', *ID_FIELDS} - STEP_FIELDS[action]
         if extra:
             raise ValueError(f'{action}: unsupported fields {sorted(extra)}')
     if action == 'denied':
@@ -123,7 +142,7 @@ def validate_step(step):
         parse_duration(step.get('by'))
     if action not in FAULT_FIELDS:
         return
-    extra = set(step) - {'action', *(('actor',) if action == 'accessibility' else ())} - FAULT_FIELDS[action]
+    extra = set(step) - {'action', *(('actor', *ID_FIELDS) if action == 'accessibility' else ())} - FAULT_FIELDS[action]
     if extra:
         raise ValueError(f'{action}: unsupported fields {sorted(extra)}')
     if action in REQUEST_FAULTS:
@@ -281,6 +300,7 @@ class Faults:
         self.step = 0
         self._requests = {}
         self._result = None
+        self.responses = None   # a list while a GET denial collects same-origin responses: [(actor, response)]
 
     def record(self, event, request=None):
         event['step'] = self.step
@@ -451,7 +471,7 @@ def judge_denial(step, status, path, content):
     a redirect alone is what many apps answer after a write they ACCEPTED."""
     method = step.get('method', 'GET')
     if status is None:
-        raise AssertionError(f'denied: not checked: no response was received for {method} {step["path"]}')
+        raise NotChecked(f'denied: not checked: no response was received for {method} {step["path"]}')
     if 'status' in step:
         codes = step['status'] if isinstance(step['status'], list) else [step['status']]
         if status not in codes or status < 400:
@@ -465,6 +485,64 @@ def judge_denial(step, status, path, content):
     if step.get('absent_text') and step['absent_text'] in (content or ''):
         raise AssertionError(f'denied: {step["absent_text"]!r} appears in the response to {method} {step["path"]}: '
                              'the protected content was exposed')
+
+
+def checkable(response):
+    """A response whose body is text the protected content could appear in (or of unknown type)."""
+    kind = ((getattr(response, 'headers', None) or {}).get('content-type') or '').lower()
+    return not kind or kind.startswith('text/') or any(t in kind for t in ('json', 'xml', 'javascript'))
+
+
+def check_denial_bodies(step, index, actor, context, page, response, calls, faults, clocks):
+    """absent_text must not appear in any raw response of a GET denial: the document as sent (before scripts ran),
+    each redirect hop, every fetch/XHR the page made during the step, and the rendered page. The body of a redirect
+    hop is not available from the browser, so that URL is requested once more with the actor's cookies and without
+    following redirects. A body that cannot be read leaves the denial not checked."""
+    bodies, unread, refetched, truncated = [], [], [], []
+    if response is not None:
+        hops, request = [], response.request.redirected_from
+        while request is not None:
+            hops.append(request)
+            request = request.redirected_from
+        for request in reversed(hops):
+            hop = request.response()
+            try:
+                data = hop.body()
+            except Exception:
+                clocks.request(actor, index)
+                try:
+                    data = context.request.fetch(request.url, method='GET', max_redirects=0, fail_on_status_code=False).body()
+                    refetched.append(request.url)
+                except Exception:
+                    unread.append(request.url)
+                    continue
+            bodies.append(('redirect hop', request.url, data))
+        sources = [('page as sent', response)] + [('response fetched by the page', c) for c in calls if checkable(c)]
+        for label, item in sources:
+            try:
+                bodies.append((label, item.url, item.body()))
+            except Exception:
+                unread.append(item.url)
+    checked = []
+    for label, url, data in bodies:
+        checked.append(url)
+        if len(data) > MAX_DENIAL_BODY:
+            truncated.append(url)
+        if step['absent_text'] in data[:MAX_DENIAL_BODY].decode('utf-8', 'replace'):
+            faults.events.append({'kind': 'denial_bodies_checked', 'step': index, 'actor': actor, 'urls': checked})
+            raise AssertionError(f'denied: {step["absent_text"]!r} appears in the {label} {url}: the protected content '
+                                 'was exposed')
+    rendered = page.content() if response is not None else ''
+    checked.append('rendered page')
+    event = {'kind': 'denial_bodies_checked', 'step': index, 'actor': actor, 'urls': checked}
+    event.update({k: v for k, v in (('refetched', refetched), ('truncated', truncated), ('unread', unread)) if v})
+    faults.events.append(event)
+    if step['absent_text'] in rendered:
+        raise AssertionError(f'denied: {step["absent_text"]!r} appears in the rendered page after {step["path"]}: '
+                             'the protected content was exposed')
+    if unread:
+        raise NotChecked(f'denied: not checked: the response body of {unread[0]} could not be read, so '
+                         f'{step["absent_text"]!r} may have been sent')
 
 
 def redirect_path(origin, response):
@@ -497,11 +575,12 @@ def write_denial_warnings(flow):
     return warnings
 
 
-def expect_status_events(events, step, status, limit=1, later=False, label=None):
+def expect_status_events(events, step, status, limit=1, later=False, label=None, url=None):
     """Mark HTTP errors with an expected status, and the browser's console message for each, as expected.
 
     At most limit of each are marked, in order. Only events of that step count, or with later=True of that step and
-    after (responses to released clicks can arrive while the next step runs). Everything else stays unexpected.
+    after (responses to released clicks can arrive while the next step runs). With url, only an HTTP error for that
+    URL is marked. Everything else stays unexpected.
     """
     label = label or f'step {step}'
     counts = {'http': 0, 'console': 0}
@@ -510,7 +589,7 @@ def expect_status_events(events, step, status, limit=1, later=False, label=None)
         if 'expected_by' in event or (event.get('step') != step and not (later and event.get('step', 0) >= step)):
             continue
         kind = event['kind']
-        if kind == 'http' and event.get('status') == status and counts['http'] < limit:
+        if kind == 'http' and event.get('status') == status and counts['http'] < limit and url in (None, event.get('url')):
             event['expected_by'] = label
             counts['http'] += 1
         elif kind == 'console' and str(event.get('message', '')).startswith(console) and counts['console'] < limit:
@@ -519,13 +598,14 @@ def expect_status_events(events, step, status, limit=1, later=False, label=None)
     return counts['http']
 
 
-def step_log(flow, done, failed_at=None, flags=(), warnings=None):
-    """One entry per configured step, labelled with the actor(s) who performed it. warnings: {step number: text}."""
+def step_log(flow, done, failed_at=None, flags=(), warnings=None, failed_as='failed'):
+    """One entry per configured step, labelled with the actor(s) who performed it. warnings: {step number: text}.
+    failed_as: the status of the step at failed_at, 'failed' or 'not checked' (the step could not run)."""
     flagged = {f['step']: f['flag'] for f in flags}
     warnings = warnings or {}
     log = []
     for number, step in enumerate(flow['steps'], 1):
-        status = 'done' if number <= done else ('failed' if number == failed_at else 'not run')
+        status = 'done' if number <= done else (failed_as if number == failed_at else 'not run')
         entry = {'step': number, 'actor': ', '.join(step_actors(flow, step)), 'action': step['action'],
                  'description': describe_step(step), 'status': status}
         if number in flagged:
@@ -574,7 +654,7 @@ def axe_script(source):
 def run_axe(page, source, folder, index, impact, results):
     raw = page.evaluate(axe_script(source), AXE_VERSION)
     if raw.get('error') or raw.get('version') != AXE_VERSION:
-        raise AssertionError('accessibility: not checked: ' + str(raw.get('error') or 'axe-core reported a different version'))
+        raise NotChecked('accessibility: not checked: ' + str(raw.get('error') or 'axe-core reported a different version'))
     artifact = axe_artifact(raw, impact, page.url)
     failing = failing_violations(artifact['violations'], impact)
     name = f'step-{index}-axe.json'
@@ -644,6 +724,16 @@ def describe_step(step):
             'usable': f'Confirm {selector} is visible and unobstructed'}.get(action, str(step))
 
 
+def status_label(status):
+    return 'not checked' if status == 'not_checked' else status
+
+
+def run_status(flows):
+    """fail if any flow failed, else not_checked if any flow could not be checked, else pass."""
+    statuses = {f['status'] for f in flows}
+    return 'fail' if 'fail' in statuses else ('not_checked' if 'not_checked' in statuses else 'pass')
+
+
 def save_report(out, report):
     (out / 'summary.json').write_text(json.dumps(report, indent=2))
     esc = lambda x: html.escape(str(x))
@@ -670,10 +760,10 @@ def save_report(out, report):
         axe = f'<p>Accessibility checks. {esc(AXE_NOTE)}</p><ul>{axe}</ul>' if axe else ''
         warnings = ''.join(f'<li>{esc(w)}</li>' for w in flow.get('warnings', []))
         warnings = f'<p><strong>Warnings</strong></p><ul>{warnings}</ul>' if warnings else ''
-        cards.append(f'<article><h2>{esc(flow["id"])} · {esc(flow["title"])} — {esc(flow["status"])}</h2><p>{esc(flow.get("error", "All configured assertions passed."))}</p>{warnings}{actors}{clock}<ol>{steps}</ol>{together}{faults}{axe}<p>{evidence}</p>{visual}</article>')
+        cards.append(f'<article><h2>{esc(flow["id"])} · {esc(flow["title"])} — {esc(status_label(flow["status"]))}</h2><p>{esc(flow.get("error", "All configured assertions passed."))}</p>{warnings}{actors}{clock}<ol>{steps}</ol>{together}{faults}{axe}<p>{evidence}</p>{visual}</article>')
     changes = ''.join(f'<li>{esc(c["id"])}: {esc(c["before"])} → {esc(c["after"])}</li>' for c in report.get('changes', []))
     (out / 'report.html').write_text('''<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Clickthrough evidence</title><style>body{font:16px system-ui;max-width:960px;margin:40px auto;padding:0 20px;color:#172535;background:#f4f6fa}article{background:white;border:1px solid #ccd5e0;border-radius:12px;padding:20px;margin:20px 0}h1{font-size:36px}a{color:#145cc2}li{margin:8px 0}code{overflow-wrap:anywhere}</style>'''
-        + f'<h1>Clickthrough · {esc(report["status"])}</h1><p>Configured browser checks only. This is not a whole-product readiness verdict.</p><p>Mode: {esc(report["mode"])}</p><p>{esc(report.get("error", ""))}</p><p>Private evidence: traces and recordings may contain sensitive data. Review before sharing.</p><p>{len(report["flows"])} journeys checked · {sum(f["status"] == "pass" for f in report["flows"])} passed</p><h2>Changes since previous run</h2><ul>{changes or "<li>No previous run supplied.</li>"}</ul>' + ''.join(cards) + '</html>')
+        + f'<h1>Clickthrough · {esc(status_label(report["status"]))}</h1><p>Configured browser checks only. This is not a whole-product readiness verdict.</p><p>Mode: {esc(report["mode"])}</p><p>{esc(report.get("error", ""))}</p><p>Private evidence: traces and recordings may contain sensitive data. Review before sharing.</p><p>{len(report["flows"])} journeys checked · {sum(f["status"] == "pass" for f in report["flows"])} passed</p><h2>Changes since previous run</h2><ul>{changes or "<li>No previous run supplied.</li>"}</ul>' + ''.join(cards) + '</html>')
 
 
 def open_actor(browser, flow, folder, name, faults, clocks, origin):
@@ -718,7 +808,13 @@ def open_actor(browser, flow, folder, name, faults, clocks, origin):
     page.on('pageerror', lambda err: faults.record({'kind': 'pageerror', 'message': str(err), **tag}))
     page.on('console', lambda msg: faults.record({'kind': 'console', 'message': msg.text, 'url': msg.location.get('url', ''), **tag}) if msg.type == 'error' else None)
     page.on('requestfailed', lambda req: faults.record({'kind': 'network', 'url': req.url, 'message': req.failure, **tag}, req))
-    page.on('response', lambda res: faults.record({'kind': 'http', 'url': res.url, 'status': res.status, **tag}) if res.status >= 400 else None)
+
+    def on_response(res):
+        if res.status >= 400:
+            faults.record({'kind': 'http', 'url': res.url, 'status': res.status, **tag})
+        if faults.responses is not None and res.url.startswith(origin + '/'):
+            faults.responses.append((name, res))
+    page.on('response', on_response)
     return context, page
 
 
@@ -731,7 +827,7 @@ def run_step(step, index, flow, actors, origin, expect, faults, clocks, folder, 
             locator.click(trial=True)   # every control must be actionable before anything is released
             handle = locator.element_handle()
             if handle is None:
-                raise AssertionError(f'together: not checked: {sub["selector"]} for {sub["actor"]} could not be prepared')
+                raise NotChecked(f'together: not checked: {sub["selector"]} for {sub["actor"]} could not be prepared')
             prepared.append((sub['actor'], sub['selector'], lambda h=handle: h.evaluate('el => el.click()')))
         record = dict(release_together(prepared), step=index)
         result.setdefault('together', []).append(record)
@@ -767,7 +863,7 @@ def run_step(step, index, flow, actors, origin, expect, faults, clocks, folder, 
     elif action == 'clock_install':
         clock = getattr(context, 'clock', None)
         if clock is None:
-            raise AssertionError('clock_install: not checked: this Playwright has no clock API (added in 1.45)')
+            raise NotChecked('clock_install: not checked: this Playwright has no clock API (added in 1.45)')
         if 'time' in step:
             clock.install(time=parse_time(step['time']))
         else:
@@ -780,13 +876,28 @@ def run_step(step, index, flow, actors, origin, expect, faults, clocks, folder, 
     elif action == 'denied':
         method = step.get('method', 'GET')
         if method == 'GET':
-            response = page.goto(origin + step['path'])
-            status = response.status if response else None
-            if status and status >= 400:
-                expected.append((index, status, 1, False, f'denied step {index}'))
-            judge_denial(step, status, urlparse(page.url).path, page.content() if response else '')
-            if 'selector' in step:
-                expect(page.locator(step['selector'])).to_have_text(step['value'])
+            faults.responses = []
+            try:
+                response = page.goto(origin + step['path'])
+                status = response.status if response else None
+                if status and status >= 400:
+                    expected.append((index, status, 1, False, f'denied step {index}'))
+                judge_denial(step, status, urlparse(page.url).path, page.content() if response else '')
+                if 'selector' in step:
+                    expect(page.locator(step['selector'])).to_have_text(step['value'])
+                if step.get('absent_text'):
+                    try:
+                        page.wait_for_load_state('networkidle')   # let the page finish asking its API
+                    except Exception:
+                        pass   # a page that keeps polling never goes idle; the responses seen so far are checked
+                calls = [r for a, r in faults.responses if a == actor and r.request.resource_type in ('fetch', 'xhr')]
+            finally:
+                faults.responses = None
+            for call in calls:
+                if call.status in API_DENIAL_STATUSES:
+                    expected.append((index, call.status, 1, False, f'denied step {index}', call.url))
+            if step.get('absent_text'):
+                check_denial_bodies(step, index, actor, context, page, response, calls, faults, clocks)
         else:
             # Sent with this actor's cookies; not routed, so it is built only from the configured origin and
             # never follows a redirect.
@@ -828,8 +939,8 @@ def run_flow(browser, expect, flow, origin, out, report, axe_source):
             for name in step_actors(flow, step):
                 actors[name][1].screenshot(path=str(folder / (f'step-{index}-{name}.png' if multi else f'step-{index}.png')), full_page=True)
             done = index
-        for step_number, status, limit, later, label in expected:
-            expect_status_events(faults.events, step_number, status, limit, later, label)
+        for entry in expected:
+            expect_status_events(faults.events, *entry)
         unexpected, unused = faults.resolve()
         if unexpected:
             raise AssertionError(f'Browser errors were observed ({len(unexpected)} not caused by an injected fault); inspect events.json')
@@ -837,6 +948,12 @@ def run_flow(browser, expect, flow, origin, out, report, axe_source):
             raise AssertionError('An injected fault never triggered, so its scenario was not exercised: ' + describe_step(unused[0]) + f' (declared at step {unused[0]["start"]})')
     except Exception as exc:
         result['status'] = 'fail'
+        if isinstance(exc, NotChecked):
+            # Errors seen before the step that could not run are still real findings.
+            for entry in expected:
+                expect_status_events(faults.events, *entry)
+            if not faults.resolve()[0]:
+                result['status'] = 'not_checked'
         failed_at = index if index > done else None
         who = f' [{", ".join(step_actors(flow, flow["steps"][index - 1]))}]' if multi and failed_at else ''
         result['error'] = f'Step {index}{who}: {exc}'
@@ -860,7 +977,8 @@ def run_flow(browser, expect, flow, origin, out, report, axe_source):
             result['warnings'] = warnings
         if any(s['action'] in ('clock_install', 'clock_advance') for s in flow['steps']):
             result['clock'] = clocks.summary()
-        result['step_log'] = step_log(flow, done, failed_at, clocks.flags, unchecked)
+        result['step_log'] = step_log(flow, done, failed_at, clocks.flags, unchecked,
+                                      'not checked' if result['status'] == 'not_checked' else 'failed')
         (folder / 'events.json').write_text(json.dumps(faults.events, indent=2))
         (folder / 'steps.json').write_text(json.dumps(result['step_log'], indent=2))
         result['artifacts'] = {str(p.relative_to(out)): hashlib.sha256(p.read_bytes()).hexdigest() for p in folder.iterdir() if p.is_file()}
@@ -937,6 +1055,72 @@ def verify(out):
                 raise ValueError('missing or altered evidence: ' + name)
 
 
+def flow_assertions(report, flow_id):
+    """Observed assertions for one configured journey, in the form ct.py run expects in CT_ASSERTIONS_FILE.
+
+    One per assertion step (passed only when the step was done), one for a flow that failed outside an assertion
+    step (unexpected browser errors, a fault that never fired, a step that is not an assertion), one failing entry
+    per warning other than a "browser clock only" flag (a declared scenario that was not exercised must not pass),
+    and one for a run that ended in an error. A flagged step carries flag: "browser clock only"."""
+    flow = next((f for f in report.get('flows', []) if f.get('id') == flow_id), None)
+    if flow is None or not flow.get('step_log'):
+        return [{'expected': f'configured journey {flow_id} runs', 'passed': False,
+                 'observed': 'not run: ' + (report.get('error') or 'no result was recorded')}]
+    log = flow['step_log']
+    stopped = next((e for e in log if e['status'] in ('failed', 'not checked')), None)
+    out = []
+    for entry, step in zip(log, flow['steps']):
+        if step['action'] not in ASSERTIONS:
+            continue
+        item = {'expected': describe_step(step), 'step': entry['step'], 'passed': entry['status'] == 'done'}
+        if entry['status'] == 'done':
+            item['observed'] = 'done'
+        elif entry['status'] in ('failed', 'not checked'):
+            item['observed'] = flow.get('error') or entry['status']
+        else:
+            item['observed'] = f'not run: step {stopped["step"]} {stopped["status"]}' if stopped else 'not run'
+        if (stopped and stopped['status'] == 'not checked' and entry['status'] in ('not checked', 'not run')):
+            item['outcome'] = 'not_checked'
+        if entry.get('flag'):
+            item['flag'] = entry['flag']
+        item.update({k: step[k] for k in ID_FIELDS if k in step})
+        out.append(item)
+    if flow['status'] != 'pass' and not any(not a['passed'] and a['observed'] == flow.get('error') for a in out):
+        out.append({'expected': f'journey {flow_id} runs to the end with no unexpected browser error and every injected '
+                                'fault triggered', 'observed': flow.get('error') or flow['status'], 'passed': False})
+    flags = {f.get('message') for f in (flow.get('clock') or {}).get('flags', [])}
+    out += [{'expected': 'every declared scenario is exercised and checked', 'observed': 'warning: ' + w, 'passed': False}
+            for w in flow.get('warnings', []) if w not in flags]
+    if report.get('status') == 'error':
+        out.append({'expected': 'the configured run completes', 'observed': 'error: ' + str(report.get('error')), 'passed': False})
+    return out
+
+
+def append_assertions(path, items):
+    """Add to the runner's assertions file without losing what an earlier command wrote; refuse an invalid file."""
+    import fcntl
+    path = Path(path)
+    with open(str(path) + '.lock', 'a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        existing = []
+        if path.exists() and path.read_text(encoding='utf-8').strip():
+            try:
+                existing = json.loads(path.read_text(encoding='utf-8'))
+            except ValueError:
+                raise ValueError('CT_ASSERTIONS_FILE holds invalid JSON; refusing to overwrite it')
+            if not isinstance(existing, list) or not all(isinstance(a, dict) and a.get('expected') and 'observed' in a
+                                                         and type(a.get('passed')) is bool for a in existing):
+                raise ValueError('CT_ASSERTIONS_FILE is not a list of assertions; refusing to overwrite it')
+        fd, tmp = tempfile.mkstemp(dir=path.parent, prefix='.ct-')
+        try:
+            with os.fdopen(fd, 'w', encoding='utf-8') as stream:
+                json.dump(existing + items, stream, indent=2)
+            os.replace(tmp, path)
+        except BaseException:
+            Path(tmp).unlink(missing_ok=True)
+            raise
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('action', choices=['init', 'check', 'verify'])
@@ -949,6 +1133,15 @@ def main(argv=None):
     args = parser.parse_args(argv)
     root = Path.cwd().resolve()
     path = Path(args.config).resolve()
+    # Under `ct.py run`: one configured journey per receipt, evidence inside the attempt folder.
+    assertions_file = os.environ.get('CT_ASSERTIONS_FILE') if args.action == 'check' else None
+    if assertions_file:
+        if not args.flow:
+            print('Clickthrough: CT_ASSERTIONS_FILE is set (a ct.py run receipt), so check needs --flow: one configured '
+                  'journey per receipt. Nothing was run.', file=sys.stderr)
+            return 2
+        if not args.output and os.environ.get('CT_EVIDENCE_DIR'):
+            args.output = str(Path(os.environ['CT_EVIDENCE_DIR']) / 'browser')
     if args.action == 'init':
         with path.open('x') as stream:
             json.dump({'version': 1, 'base_url': 'http://127.0.0.1:4318', 'start': ['python3', 'app.py'],
@@ -1016,7 +1209,7 @@ def main(argv=None):
         print('LOCAL MODE: executes trusted project code on this host; no OS network isolation.', flush=True)
         try:
             run_browser(config, root, out, report)
-            report['status'] = 'pass' if all(f['status'] == 'pass' for f in report['flows']) else 'fail'
+            report['status'] = run_status(report['flows'])
         except Exception as exc:
             report.update(status='error', error=str(exc))
     report['duration_seconds'] = round(time.monotonic() - started, 2)
@@ -1030,7 +1223,10 @@ def main(argv=None):
     save_report(out, report)
     if report['status'] == 'pass':
         verify(out)
+    if assertions_file:
+        append_assertions(assertions_file, flow_assertions(report, args.flow))
     print(str(out / 'report.html'))
+    # 1 is an observed failure; a run with a step that could not run (not_checked) or an error is 2.
     return 0 if report['status'] == 'pass' else (1 if report['status'] == 'fail' else 2)
 
 

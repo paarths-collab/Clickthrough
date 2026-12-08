@@ -141,7 +141,7 @@ works offline in the container and under a page Content-Security-Policy. It chec
 the top document, not content inside iframes. The vendored copy is injected at
 every accessibility step and run directly, even if the page bundles its own axe
 or has an element with `id="axe"`; if the page keeps its own `window.axe` or the
-installed copy does not report version 4.10.3, the step fails as not checked
+installed copy does not report version 4.10.3, the step ends as not checked
 rather than trusting another copy or configuration.
 **Automated checks cover only part of accessibility.** axe cannot detect many
 WCAG issues. A pass does not mean the page is accessible: keyboard use, focus order, screen reader behaviour, content quality and
@@ -215,14 +215,78 @@ comparisons, not proof that changed requirements or environments are equivalent.
 Use `--flow F001` to rerun one selected journey; the report records selected and
 configured counts. Reports also bind the configuration and explicitly declared
 `sandbox_files` to hashes; this is not a fingerprint of undeclared project files.
-Exit codes: 0 all configured checks pass; 1 observed flow failure; 2 infrastructure
-error. Output folders must be empty, so reruns never erase earlier evidence.
+Exit codes: 0 all configured checks pass; 1 observed flow failure; 2 a step could
+not run (`not_checked`) or an infrastructure error. Output folders must be empty, so
+reruns never erase earlier evidence.
+
+A step that could not run, such as an accessibility check whose pinned axe-core
+could not be installed, a clock step on a Playwright without the clock API, a
+`together` control that could not be prepared, or a `denied` page that never
+answered, ends its flow as `not_checked`, not `fail`: nothing about the product
+was observed. The step log says `not checked` for that step, the report says
+"not checked", and `--compare` shows the status as `not_checked`. The run is `fail`
+if any flow failed, otherwise `not_checked` if any flow was not checked, otherwise
+`pass`. A browser error seen before the step that could not run is still a
+failure. `not_checked` is never a pass: `verify` rejects it.
 
 `verify` rejects incomplete/failed runs, missing evidence types and artifact hash
 mismatches. Hashes detect drift, not fabricated assertions or a rewritten summary.
 Raw screenshots/traces/video/logs can contain sensitive information. Keep the run
 folder private and ignored; never publish it automatically. Redaction/retention
 for binary artifacts and independent AI reviewers are not provided by this CLI.
+
+## Count a journey as flow evidence
+
+A configured journey can be the test of a registered flow, so its result counts
+toward the release gate and toward the flow's `case_ids` and `check_ids`. Point
+the flow at the configuration in `.clickthrough/flows.yaml`:
+
+```yaml
+- id: F001
+  test_file: clickthrough.json
+```
+
+Then run that one journey through the runner:
+
+```bash
+python3 .clickthrough/bin/ct.py run --flow F001 --run-id RUN_ID \
+  --target local --environment 'local stack, seeded test data' --update \
+  -- python .clickthrough/bin/ct.py check --mode local --flow F001
+```
+
+Under `ct.py run`, `check` writes its observations to the runner's
+`CT_ASSERTIONS_FILE`, adding to anything already there (an invalid existing file
+is refused, never overwritten):
+
+- one assertion per `text`, `count`, `usable`, `accessibility` and `denied` step:
+  `expected` is the step's description, `observed` is `done`, the error, `not run:
+  step N failed` or the not-checked reason, and `passed` is true only for a step
+  that was done. A step that could not run, and the assertions it kept from
+  running, also carry `"outcome": "not_checked"`;
+- one failing assertion when the journey failed outside an assertion step, such as
+  an unexpected browser error or an injected fault that never fired;
+- one failing assertion per warning, such as an offline window in which no
+  request was made, or a denied write with no later check: a scenario that was
+  declared but not exercised does not pass;
+- an assertion made after the browser clock moved and the app was contacted keeps
+  `"flag": "browser clock only"`. The flag is recorded; it does not fail the
+  assertion by itself.
+
+Add `case_ids` and `check_ids` (lists of strings) to an assertion step in
+`clickthrough.json` to have them copied onto its assertion. A journey in this mode
+needs `--flow` (one journey per receipt; without it the command exits 2 and runs
+nothing). Without `--output`, evidence goes to `browser/` inside the runner's
+`CT_EVIDENCE_DIR`, so the runner hashes it into the receipt.
+
+Things to know:
+
+- The whole `clickthrough.json` is the flow's test file, hashed into the receipt.
+  Editing any journey in it makes every receipt that uses it stale.
+- `ct.py run` stops the command after 300 seconds by default; a container run
+  may take up to 600. Pass `--timeout 600` with `--mode docker`.
+- Outcome probes declared on the flow run outside the browser check. The app gets
+  a fresh `CT_DATA_DIR` inside the evidence folder on every run, so a probe sees
+  the app's data only if the app also writes it somewhere outside that folder.
 
 ## Protect reviewed tests
 
