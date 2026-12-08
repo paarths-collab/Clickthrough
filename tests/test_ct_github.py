@@ -443,6 +443,31 @@ class TreeBindingTests(Fixture):
             handle.write("new\n")
         self.assertEqual(self.run_main("status")[0], 1)
 
+    def write(self, rel, text):
+        path = os.path.join(self.project, rel)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as handle:
+            handle.write(text)
+
+    def test_a_nested_folder_named_like_the_pack_is_product(self):
+        # The fingerprint leaves out only the pack's own folders at the root: src/.agents/ is product.
+        for rel in ("src/.agents/x.txt", "web/.claude/settings.json", "lib/clickthrough-tests/a.txt"):
+            with self.subTest(rel=rel):
+                self.write(rel, "uncommitted\n")
+                code, _, err = self.run_main("status")
+                self.assertEqual(code, 1, err)
+                self.assertIn("uncommitted changes", err)
+                os.remove(os.path.join(self.project, rel))
+
+    def test_files_the_fingerprint_leaves_out_do_not_refuse(self):
+        # Untracked tool caches anywhere and .mcp.json at the root are not product (ct_core.product_files).
+        for rel in (".pytest_cache/README.md", "src/__pycache__/a.pyc", ".mcp.json", ".claude/settings.json"):
+            self.write(rel, "x\n")
+        code, _, err = self.run_main("status")
+        self.assertEqual(code, 0, err)
+        self.write("src/.mcp.json", "{}\n")   # anywhere else it counts
+        self.assertEqual(self.run_main("status")[0], 1)
+
     def test_allow_mismatch_posts_a_non_pass_that_says_so(self):
         with open(os.path.join(self.project, "app.txt"), "a") as handle:
             handle.write("changed\n")

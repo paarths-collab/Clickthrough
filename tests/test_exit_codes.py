@@ -50,6 +50,29 @@ class ExitCodeTest(unittest.TestCase):
         out = call('ct-check.py', '--file', str(self.root / 'missing.yaml'), cwd=self.root)
         self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
 
+    def row(self, tool):
+        for line in (ROOT / 'docs/runner.md').read_text(encoding='utf-8').splitlines():
+            if line.startswith('| `%s` |' % tool):
+                return [cell.strip() for cell in line.strip('|').split('|')]
+        self.fail('no row for %s' % tool)
+
+    def test_usage_errors_match_the_table(self):
+        self.assertEqual(call('ct-repeat.py', '--bogus', cwd=self.root).returncode, 2)
+        self.assertIn('usage error', self.row('ct-repeat.py')[3])
+        self.assertEqual(call('ct-run-all.py', '--bogus', cwd=self.root).returncode, 1)
+        self.assertIn('usage error', self.row('ct-run-all.py')[2])
+
+    def test_run_all_exit_0_is_documented_as_ran_not_passed(self):
+        # A failing flow still exits 0 (tests/test_ct_run_all.py); the gate decides.
+        zero = self.row('ct-run-all.py')[1]
+        self.assertNotIn('ct-parallel', zero)
+        self.assertIn('pass or fail', zero)
+
+    def test_project_after_the_command_is_accepted(self):
+        out = call('ct.py', 'status', '--project', str(self.root), cwd=self.root)
+        self.assertEqual(out.returncode, 2, out.stderr)
+        self.assertIn('no .clickthrough/flows.yaml', out.stderr)
+
     def test_ct_review_refusals_exit_1(self):
         out = call('ct-review.py', '--project', str(self.root), 'record', '--packet', str(self.root / 'nope'),
                    '--findings', str(self.root / 'none.json'), cwd=self.root)

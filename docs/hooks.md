@@ -163,8 +163,9 @@ The state is the product fingerprint (`product_sha256` from
 `ct_core.identity`, the same value receipts use) plus a digest of the audit
 files the checker reads that the fingerprint leaves out: the files directly in
 `.clickthrough/` (registry, coverage, inventory, bugs), the case cards, each
-flow's `test_file` and the receipt each `last_run.result` points to. So editing
-a flow's test in `clickthrough-tests/` is checked (the checker calls it "test
+flow's `test_file`, the receipt each `last_run.result` points to, and the
+shared test helpers under `clickthrough-tests/` and `userflow-tests/` that
+receipts bind. So editing a flow's test or a shared helper is checked (the checker calls it "test
 changed since execution", which the hook reports as stale), and a flow that
 is re-run and recorded `fail` is a new state that blocks once. The last state
 and its outcome are kept in `.clickthrough/runs/hook-state.json` (private, not

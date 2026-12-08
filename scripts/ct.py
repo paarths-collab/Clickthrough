@@ -248,7 +248,7 @@ def main():
             os.chdir(quick[0])
         return quick_main(quick[1])
     parser = argparse.ArgumentParser(description=__doc__, epilog=EPILOG, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('--project', default='.', help='project root (default: the current folder); also accepted by init, check and verify')
+    parser.add_argument('--project', default='.', help='project root (default: the current folder); also accepted after any command')
     subs = parser.add_subparsers(dest='action', required=True)
     subs.add_parser('doctor', help='first-run check: Python, PyYAML, the install, .gitignore, the registry, browser prerequisites')
     for name in ('status', 'resume', 'recheck'):
@@ -286,6 +286,9 @@ def main():
     export.add_argument('--out', required=True, help='project-relative destination; never overwrites input')
     export.add_argument('--redact-key', action='append', default=[])
     export.add_argument('--redact-pattern', action='append', default=[])
+    for sub in subs.choices.values():
+        # Accepted after the command too (before `--` for run); left unset there, the top-level value stands.
+        sub.add_argument('--project', default=argparse.SUPPRESS, help='project root, as before the command')
     args = parser.parse_args()
     root = Path(args.project).resolve()
     if args.action == 'doctor':

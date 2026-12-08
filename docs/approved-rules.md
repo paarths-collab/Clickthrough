@@ -191,15 +191,21 @@ flows, that record stands in for them and the gate only warns. When
 the last commit holds the ledger, the ledger on disk must be that file plus new
 lines, compared line by line (so a CRLF checkout reads the same), whatever the
 Git index says; a rewrite that was itself committed is
-caught only by `ct-guard.py` against a trusted base, so add the ledger to
-its protected paths (`--path .clickthrough/history.jsonl`).
+caught only by `ct-guard.py` against a trusted base. The guard keeps
+`.clickthrough/history.jsonl` append-only by default (new lines at its end pass,
+a removed or altered line is a change), so run it against a trusted base, as the
+CI template's protected-paths job does. Do not also pass the ledger with
+`--path`: that compares it as an ordinary file, so every normal append is
+reported as a change.
 
 ## Seeing what was agreed, and the inventory review
 
 `ct-approve.py list` writes nothing. It prints each approved case with its
 expectation, source, approver and date and whether the approval is still
-current, then the cases not approved yet, the plan approval and the inventory
-review (`--json` for the same as data).
+current, then the cases not approved yet, the plan approval, the inventory
+review, each test approval (current, or what changed since) and the changed
+tests still waiting for a person's approval (`--json` for the same as data:
+`tests` and `tests_waiting`).
 
 `ct-approve.py inventory --by WHO --notes WHAT` records that a person
 reconciled `.clickthrough/inventory.json` (its scan limits, the runtime and the

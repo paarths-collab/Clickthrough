@@ -122,7 +122,7 @@ KNOWN_NON_UI = {"python", "pyyaml", "yaml", "numpy", "pandas", "scipy", "rich", 
 SILENT_DIRS = {".git", ".hg", ".svn", "node_modules", "bower_components", "jspm_packages", ".venv", "venv",
                "site-packages", "__pycache__", ".tox", ".nox", ".mypy_cache", ".pytest_cache", ".ruff_cache", ".cache",
                ".turbo", ".parcel-cache", ".gradle", ".idea", ".vscode", "Pods", ".clickthrough", "clickthrough-tests",
-               ".claude", ".agents"}
+               ".claude", ".agents", ".clickthrough-backups", ".userflow", "userflow-tests"}
 # Any element: a template holding one is treated as a page (when unsure, the signal counts as present).
 ANY_TAG = re.compile(r"<(?:!doctype\b|/?[a-zA-Z][\w-]*(?:\s[^<>]*)?/?>)", re.I)
 # What makes a page more than text to read: each can run code, send data or take input.

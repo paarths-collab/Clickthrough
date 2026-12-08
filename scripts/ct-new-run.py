@@ -9,7 +9,7 @@ import sys
 import uuid
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from ct_core import MODES, atomic_json, digest, identity, own_path  # noqa: E402
+from ct_core import MODES, atomic_json, digest, identity, left_out_of_product  # noqa: E402
 
 
 def file_state(path):
@@ -26,8 +26,9 @@ def dirty_files(root):
     """{path: state} for product files that differ from HEAD or are untracked and not ignored.
 
     None outside Git or before the first commit: then nothing says which files the
-    commit does not describe. Paths are relative to `root`; the audit's own folders
-    are left out, as in the product fingerprint.
+    commit does not describe. Paths are relative to `root`; what the product fingerprint
+    leaves out (the audit's own folders, .mcp.json at the root, untracked tool caches) is
+    left out here too.
     """
     def git(*args):
         return subprocess.run(['git', '-C', str(root), *args], capture_output=True)
@@ -38,8 +39,9 @@ def dirty_files(root):
     if changed.returncode != 0 or untracked.returncode != 0:
         return None
     names = set(os.fsdecode(changed.stdout + b'\0' + untracked.stdout).split('\0')) - {''}
+    left_out = left_out_of_product(root)
     return {name: file_state(Path(root) / name) for name in sorted(names)
-            if not own_path(name)}
+            if not left_out(name)}
 
 
 def find_project(start):

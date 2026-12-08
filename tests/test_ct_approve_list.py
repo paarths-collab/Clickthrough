@@ -122,6 +122,23 @@ class ListTest(unittest.TestCase):
         self.assertIn("Plan: approved by product owner, in chat on 2026-01-02; current", out)
         self.assertIn("Inventory review: by independent reviewer on 2026-01-03, 1 entries; current", out)
 
+    def test_test_approvals_are_listed_and_go_stale_when_the_test_changes(self):
+        (self.root / ".clickthrough" / "flows.yaml").write_text(REGISTRY.replace("surfaces: [S1, S2]}", "surfaces: [S1, S2], test_file: t/F1.py}"))
+        (self.root / "t").mkdir()
+        (self.root / "t" / "F1.py").write_text("assert total == 90\n")
+        result = self.cli("test", "F1", "--by", "product owner, after reading the diff", "--on", "2026-01-04")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        data = self.listing()
+        self.assertEqual(data["tests"], [{"flow": "F1", "test_file": "t/F1.py", "approved_by": "product owner, after reading the diff",
+                                          "approved_on": "2026-01-04", "status": "current"}])
+        self.assertEqual(data["tests_waiting"], [])
+        text = self.cli("list").stdout
+        self.assertIn("Test approvals", text)
+        self.assertIn("F1  t/F1.py: approved by product owner, after reading the diff on 2026-01-04; current", text)
+        (self.root / "t" / "F1.py").write_text("assert True\n")
+        self.assertEqual(self.listing()["tests"][0]["status"], "test_changed")
+        self.assertIn("NOT CURRENT: the test file changed since", self.cli("list").stdout)
+
     def test_nothing_approved_says_so(self):
         result = self.cli("list")
         self.assertEqual(result.returncode, 0, result.stderr)
