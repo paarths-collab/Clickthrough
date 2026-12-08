@@ -116,10 +116,17 @@ Server route DSLs (static text analysis, route items; METHOD is ANY when the DSL
 Scan limits: a file is reported as "no static adapter" only when it can declare
 entry points that nothing here reads: OpenAPI / Swagger documents, serverless.yml,
 .proto files, GitHub workflows with a schedule, and routes.yml, cron.yaml, app.yaml.
+
+--json output is in a stable order (two scans of the same tree are byte-identical)
+and carries `items_sha256` and `items_count`: the digest and number of the non-test
+items as (kind, what, file, source), with the scan limits as (file, reason), line
+numbers left out. An inventory review records them (`ct-approve.py inventory`), so the
+review stays current across edits that add or remove no entry point.
 """
 import argparse
 import ast
 from ct_core import identity
+import hashlib
 import json
 import os
 import posixpath
@@ -1244,8 +1251,8 @@ def scan(root, diagnostics=None):
     seen = set()
     client, package_cache = {}, {}
     for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS and not d.startswith(".") or d in (".github",)]
-        for name in filenames:
+        dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS and not d.startswith(".") or d in (".github",))
+        for name in sorted(filenames):
             path = os.path.join(dirpath, name)
             rel = os.path.relpath(path, root)
             ext = os.path.splitext(name)[1].lower()
@@ -1374,6 +1381,26 @@ def scan(root, diagnostics=None):
     return found
 
 
+def file_part(where):
+    """`src/a.ts` for `src/a.ts:12`: a line number moves on any edit above it."""
+    head, _, tail = where.rpartition(":")
+    return head if head and tail.isdigit() else where
+
+
+def items_digest(items, diagnostics):
+    """(SHA-256, count) of what an inventory review covers: the non-test items as
+    (kind, what, file, source) and the scan limits as (file, reason), each sorted and unique.
+
+    Line numbers are left out, so an edit that moves code but adds or removes no entry point
+    keeps the digest; an added, removed or renamed item changes it.
+    """
+    entries = sorted({(i["kind"], i["what"], file_part(i["where"]), i.get("source", "static"))
+                      for i in items if not i.get("test")})
+    limits = sorted({(file_part(d["path"]), d["reason"]) for d in diagnostics})
+    blob = json.dumps({"items": entries, "diagnostics": limits}, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest(), len(entries)
+
+
 ORDER = ["page", "route", "cli", "mcp_tool", "job", "webhook", "outbound", "email", "data_write", "env"]
 TITLES = {
     "page": "Pages and screens", "route": "HTTP / RPC endpoints", "cli": "CLI commands",
@@ -1411,8 +1438,16 @@ def main():
             items.extend({**i, "source": "runtime", "test": False} for i in extra)
         except (OSError, ValueError, KeyError, AttributeError, TypeError) as exc:
             parser.error(f"invalid runtime inventory: {exc}")
+    # A stable order: two scans of the same tree give byte-identical output.
+    items.sort(key=lambda i: (i["kind"], i["what"], i["where"], i.get("source", ""), bool(i.get("test"))))
+    line_of = lambda path: int(path.rpartition(":")[2]) if file_part(path) != path else 0
+    diagnostics = sorted({(d["path"], d["reason"]) for d in diagnostics},
+                         key=lambda d: (file_part(d[0]), line_of(d[0]), d[1]))
+    diagnostics = [{"path": path, "reason": reason} for path, reason in diagnostics]
+    items_sha256, items_count = items_digest(items, diagnostics)
     if args.json:
-        text = json.dumps({"version": 2, **identity(root), "items": items, "diagnostics": diagnostics,
+        text = json.dumps({"version": 2, **identity(root), "items_sha256": items_sha256, "items_count": items_count,
+                           "items": items, "diagnostics": diagnostics,
                            "limits": "Heuristic inventory; reconcile skipped files, mounted/dynamic routes and runtime schemas before readiness."}, indent=2)
     else:
         out = [f"# Code inventory: {os.path.basename(root)}", "",

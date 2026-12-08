@@ -5,6 +5,7 @@ Usage:
     python3 ct-approve.py cases --by "<who approved>" CASE_ID [CASE_ID ...]
     python3 ct-approve.py cases --by "<who approved>" --all
     python3 ct-approve.py plan --by "<who approved>"
+    python3 ct-approve.py inventory --by "<who reviewed>" --notes "<what was reconciled>"
 
 Run it only after the person named in --by approved the expectations as
 printed. It writes `approved_by` and `approved_on` into each case card and
@@ -27,6 +28,15 @@ excluded surfaces and areas. It prints that scope;
 run it only after the person saw it and agreed. The approval goes stale when
 the scope changes, not when flows are run.
 
+`inventory` records the reconciliation of .clickthrough/inventory.json as
+`inventory_review` in flows.yaml: reviewer, date, notes, and the inventory's
+`items_sha256` and `items_count` (plus its `product_sha256`). It prints the
+entries per kind; run it only after the reviewer went through that list, the
+scan limits and the runtime and docs. The review stays current while the
+entries stay the same, and goes stale when one is added, removed or renamed.
+The inventory must be current (regenerate it first); only the
+`inventory_review` value in flows.yaml changes.
+
 Exit 1 if any case was refused (the others are still recorded), or if the
 registry, approvals file or a case card cannot be read (nothing is recorded).
 See docs/approved-rules.md.
@@ -34,6 +44,7 @@ See docs/approved-rules.md.
 import argparse
 import datetime
 import importlib.util
+import json
 import os
 import sys
 import uuid
@@ -45,7 +56,7 @@ _spec.loader.exec_module(check)
 yaml = check.yaml
 # The comment-keeping, parse-verified text edit of flows.yaml (ct_core.save_result_in_place)
 # only edits flows, so the case edit below reuses its helpers rather than copying them.
-from ct_core import UnsafeEdit, _inline, _node_end  # noqa: E402  (ct-check already put scripts/ on sys.path)
+from ct_core import UnsafeEdit, _inline, _node_end, identity  # noqa: E402  (ct-check already put scripts/ on sys.path)
 
 
 def write_atomic(path, text):
@@ -216,13 +227,72 @@ def approve_plan(root, registry, approvals, by, on):
             print(f"    {entry}")
 
 
+def set_top_level(text, key, value):
+    """`text` (a YAML mapping) with the top-level `key` set to `value` on one line; nothing else changes."""
+    document = yaml.compose(text, Loader=yaml.SafeLoader)
+    if not isinstance(document, yaml.MappingNode):
+        raise UnsafeEdit("the registry is not a YAML mapping")
+    nodes = [v for k, v in document.value if isinstance(k, yaml.ScalarNode) and k.value == key]
+    if len(nodes) > 1:
+        raise UnsafeEdit(f"{key} appears {len(nodes)} times")
+    if nodes:
+        start, end = nodes[0].start_mark.index, _node_end(nodes[0])
+        new = (" " if start == end else "") + _inline(value)
+        if end > start and text[end - 1] == "\n":
+            new += "\r\n" if text[end - 2:end] == "\r\n" else "\n"
+        return text[:start] + new + text[end:]
+    nl = "\r\n" if "\r\n" in text else "\n"
+    return text + ("" if not text or text.endswith("\n") else nl) + f"{key}: {_inline(value)}{nl}"
+
+
+def approve_inventory(root, path, by, on, notes):
+    """The registry's new text with `inventory_review` pinning the current inventory. Raises ValueError."""
+    spec = importlib.util.spec_from_file_location("ct_inventory", str(Path(__file__).with_name("ct-inventory.py")))
+    inventory = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(inventory)
+    try:
+        with open(os.path.join(root, ".clickthrough", "inventory.json"), encoding="utf-8") as handle:
+            doc = json.load(handle)
+        items, diagnostics = doc["items"], doc.get("diagnostics") or []
+        items_sha256, items_count = inventory.items_digest(items, diagnostics)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        raise ValueError(f".clickthrough/inventory.json cannot be read ({exc}); run ct-inventory.py --json "
+                         "--out .clickthrough/inventory.json") from None
+    if doc.get("product_sha256") != identity(root)["product_sha256"]:
+        raise ValueError(".clickthrough/inventory.json is stale: regenerate it with ct-inventory.py --json "
+                         "--out .clickthrough/inventory.json, review the new list, then record the review")
+    if doc.get("items_sha256") != items_sha256:
+        raise ValueError(".clickthrough/inventory.json has no matching items_sha256: regenerate it with this "
+                         "version of ct-inventory.py")
+    review = {"reviewer": by, "reviewed_on": on, "notes": notes, "items_sha256": items_sha256,
+              "items_count": items_count, "product_sha256": doc["product_sha256"]}
+    with open(path, encoding="utf-8", newline="") as stream:   # keep CRLF (or mixed) endings
+        text = stream.read()
+    try:
+        expected = yaml.safe_load(text) or {}
+        new = set_top_level(text, "inventory_review", review)
+        if yaml.safe_load(new) != {**expected, "inventory_review": review}:
+            raise UnsafeEdit("the edit would change more than inventory_review")
+    except (UnsafeEdit, yaml.YAMLError) as exc:
+        raise ValueError(f"cannot record the review in {path} without changing anything else ({exc})") from None
+    counts = {}
+    for item in items:
+        if not item.get("test"):
+            counts[item["kind"]] = counts.get(item["kind"], 0) + 1
+    print(f"inventory reviewed by {by} on {on}: {items_count} entries, {len(diagnostics)} scan limits")
+    for kind, count in sorted(counts.items()):
+        print(f"  {kind}: {count}")
+    return new
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("what", choices=["cases", "plan"])
+    parser.add_argument("what", choices=["cases", "plan", "inventory"])
     parser.add_argument("ids", nargs="*", help="case ids to approve")
     parser.add_argument("--by", required=True, help="who approved, e.g. 'product owner, in chat'")
     parser.add_argument("--on", default=datetime.date.today().isoformat(), help="approval date, YYYY-MM-DD")
     parser.add_argument("--all", action="store_true", help="every case not yet approved or changed since approval")
+    parser.add_argument("--notes", help="inventory: what the reviewer reconciled (scan limits, runtime, docs)")
     parser.add_argument("--file", default=".clickthrough/flows.yaml")
     args = parser.parse_args()
     by = args.by.strip()
@@ -232,8 +302,10 @@ def main():
         datetime.date.fromisoformat(args.on)
     except ValueError:
         parser.error("--on must be a date, YYYY-MM-DD")
-    if args.what == "plan" and (args.ids or args.all):
-        parser.error("plan takes no case ids")
+    if args.what in ("plan", "inventory") and (args.ids or args.all):
+        parser.error(f"{args.what} takes no case ids")
+    if args.what == "inventory" and not (args.notes or "").strip():
+        parser.error("inventory needs --notes: what the reviewer reconciled")
     if args.what == "cases" and bool(args.ids) == args.all:
         parser.error("name case ids, or pass --all")
     root = os.path.dirname(os.path.dirname(os.path.abspath(args.file)))
@@ -245,6 +317,14 @@ def main():
     except (OSError, ValueError, yaml.YAMLError) as exc:
         print(f"ERROR cannot read {args.file}: {exc}", file=sys.stderr)
         return 1
+    if args.what == "inventory":
+        try:
+            text = approve_inventory(root, args.file, by, args.on, args.notes.strip())
+        except (OSError, ValueError) as exc:
+            print(f"ERROR {exc}; nothing was recorded", file=sys.stderr)
+            return 1
+        write_atomic(args.file, text)
+        return 0
     try:
         approvals = check.load_approvals(root)
     except (OSError, ValueError, yaml.YAMLError) as exc:
