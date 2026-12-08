@@ -152,6 +152,16 @@ One policy applies to reports and CI:
   executed test failed before it), the fix counts only with
   `--accept-agent-reported`, and the gate warns that it did. A bug only
   traced or read is closed by adding the flow that proves the fix and running it.
+- A bug marked `duplicate` leaves the verdict, so its `duplicate_of` must
+  name a bug that is not itself a duplicate (two bugs that point at each
+  other are invalid data) and that is at least as severe: a critical bug
+  cannot be a duplicate of a low one. An open bug whose listed flows all pass
+  is a warning: record the fix, or list a flow that reproduces it.
+- A `fixed` bug keeps its `flows` and their tests as its regression check. A
+  fixed bug found by running (`how_known: ran`) that lists no flow, or whose
+  flow has no `test_file` on disk, is invalid data; for a bug only traced or
+  read the same gap is a warning. A fixed bug whose flow does not pass is a
+  warning.
 - P0 failures mean NOT READY. Every catalogued flow must actually run; blocked
   and traced flows are reported separately, never counted as executed.
   Without a current plan approval, which is what settles flow priorities, a
@@ -160,6 +170,44 @@ One policy applies to reports and CI:
   failing P0 flow does not reach READY.
 - All required coverage checks must pass (or be explicitly not applicable).
   Lower-priority failures remain visible even if they do not block the gate.
+- An observation `ct_quick.py` flagged `browser clock only` (the browser clock
+  was moved, the server clock was not) does not cover a case or a coverage
+  check. When it is the only passing observation of one, the verdict is
+  `CANNOT TELL (observed with the browser clock only, so the server-enforced
+  outcome was not tested: ...)`; `--json` lists them in `browser_clock_only`.
+  Flagged observations that cover nothing are a warning.
+- A flow whose receipt failed only because steps could not run (every
+  assertion that did not pass carries `outcome: not_checked`) is reported as
+  not checked, not as a failure: it needs no bug, failure class or finding,
+  a P0 one gives `CANNOT TELL (P0 flows not checked: ...)` and any other
+  counts as not tested. One observed failure in the same receipt keeps the
+  flow a failure. `--json` lists them in `not_checked`.
+- A receipt is bound to the fingerprint of the local checkout, but a pass
+  recorded with `--target staging` or `production` says what the deployed
+  build did, and nothing ties that build to this checkout. Such a pass does
+  not count toward READY: `CANNOT TELL (N of M passes ran against a deployed
+  target whose build was not checked against this checkout: ...)`. With
+  `--accept-deployed-target` it counts and READY carries that sentence. A
+  receipt whose target differs from the flow's declared `target`, or from
+  `last_run.target`, is invalid data. `--json` reports `evidence_targets`,
+  and `deployed_revisions_stated_by_caller` for receipts that carry
+  `environment.deployed_revision`: the gate repeats that value and never
+  verifies it.
+- A `covers` pattern of a code-backed surface (`source: code` or `both`, not
+  excluded) that matches no code-map item and no product file is a warning,
+  listed in `--json` as `unmatched_covers`: the code moved or was deleted, so
+  update `covers` or retire the surface. It does not make any receipt wrong.
+- A receipt is stale when the shared test support changed: an executed
+  receipt that records `test_support_sha256` must match the hash of every
+  file under `clickthrough-tests/` and `userflow-tests/` that Git does not
+  ignore, leaving out generated output (`.results/`, `node_modules/`, ...) and
+  every flow's own `test_file` (bound separately, so editing one flow's test
+  does not stale the others): `F: test helpers changed since execution`. An
+  executed receipt that does not record the field is listed in a warning and
+  in `--json` as `test_support_unbound`; it does not block READY yet, because
+  a helper change cannot be detected for it. A receipt whose
+  `environment.stubs` differs from `run.stubs` is stale too: `F: stubs
+  changed since execution`.
 - A passing flow that declares `probes` counts toward READY only when its
   receipt was executed by `ct.py run` and records a `pass` for every declared
   probe. Skipped, missing, failed or erroring probes, or an agent-reported pass
@@ -179,7 +227,39 @@ One policy applies to reports and CI:
   the gate can see. A failing receipt that no longer validates (a
   changed artifact, a deleted `run.json`) still counts, as does a ledger record
   whatever the receipt on disk now says; the gate warns that it was changed.
-  An executed pass after such a failure is a warning: rerun with ct-repeat.
+  An executed pass after such a failure, once the test file changed, is a
+  warning: rerun with ct-repeat.
+- A flow whose registry entry is an executed pass, but for which an executed
+  failure with the same product fingerprint and the same test hash is on
+  record (live receipts and the `ct-history.py` ledger), is flaky. For a P0
+  flow, and for any flow while no current plan approval settles priorities,
+  the verdict is `CANNOT TELL (flaky on this product and test: F001 failed in
+  <receipt>, passed in <receipt>; see docs/flaky.md)`; otherwise it is a
+  warning. `--json` lists them in `flaky`. More passes never clear it. It
+  clears when the product or the test file changes, or when a person records
+  an excuse in `.clickthrough/approvals.yaml` (guard it with `ct-guard.py`):
+
+  ```yaml
+  flaky:
+    F001:
+      excused_by: Dana Lee
+      excused_on: 2026-12-08
+      reason: the CI runner lost its network during that run
+      receipts:
+        - .clickthrough/runs/RUN_ID/evidence/ATTEMPT/result.json
+  ```
+
+  The excuse must name who, why and every failing receipt, so a failure
+  recorded later brings the finding back. READY then names the person and the
+  reason. The gate cannot prove a person wrote it. A failing receipt whose
+  unpassed assertions are all `outcome: not_checked` observed nothing and is
+  not counted; a failing receipt with no known test hash is counted.
+- When an approval pin records the document its case cites (`source_path`
+  and `source_sha256` in `.clickthrough/approvals.yaml`), a document that
+  changed or is gone since the approval is a warning and is listed in
+  `--json` as `approvals.source_changed`. It does not block READY. Pins that
+  record no document cannot be compared and are counted in
+  `approvals.source_unpinned`.
 - Fresh-session review records (`ct-review.py`, see `docs/fresh-review.md`)
   are read from every run folder, not only the current run. An edited or
   malformed record, an unreadable `reviews` folder, and a `reviews` folder
@@ -191,6 +271,11 @@ One policy applies to reports and CI:
   independent review on record"; add `--require-review` to make that block
   READY. The gate cannot prove the reviewer was a separate session, and the
   record seal is keyless.
+  Review records are local files inside run folders, which the installer
+  keeps out of Git. In a checkout that holds none (a CI job), the notice adds
+  that findings recorded on another machine, open ones included, cannot be
+  seen there, `--json` reports `reviews.records_visible: 0`, and
+  `--require-review` says to run the gate where the records are stored.
 - Exit 1: invalid audit data. Exit 2 with `--require-ready`: valid data but not
   READY. Exit 0 without the flag means validation succeeded, not release approval.
 

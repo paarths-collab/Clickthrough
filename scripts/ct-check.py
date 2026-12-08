@@ -20,8 +20,9 @@ and log a tool gap.
 """
 import argparse
 import builtins
-from ct_core import (AGENT_REPORTED, CATEGORIES, EXECUTED, digest, identity, evidence_errors, executed_failures,
-                     item_pattern, load_review, local_file, receipt_source, surface_patterns)
+from ct_core import (AGENT_REPORTED, BROWSER_CLOCK_ONLY, CATEGORIES, EXECUTED, digest, identity, evidence_errors,
+                     executed_failures, item_pattern, load_review, local_file, match_pattern, not_checked_reasons,
+                     observation, product_files, read_receipt, receipt_source, support_digest, surface_patterns)
 import hashlib
 import json
 import os
@@ -44,6 +45,7 @@ SURFACE_TYPES = {"nav", "page", "form", "action", "message", "empty_state",
                  "endpoint", "mcp_tool", "cli", "job", "notification", "data"}
 SOURCES = {"intent", "code", "both"}
 PRIORITIES = {"P0", "P1", "P2"}
+SEVERITIES = ("critical", "high", "medium", "low")  # most severe first
 VARIANTS = {"normal", "alternate", "wrong_input", "not_allowed", "abuse", "interrupted",
             "empty", "return_visit", "handoff"}
 STATUSES = {"untested", "pass", "fail", "unverified", "blocked", "likely_broken"}
@@ -52,6 +54,8 @@ CLASSES = {"FLOW_BROKEN", "SOFTWARE_BUG", "INTEGRATION", "MISSING_FEATURE",
            "ENV_BLOCKED", "TEST_DEFECT", "TOOL_GAP"}
 # Surfaces a user reaches by clicking, so they need a stated way in.
 NEEDS_REACH = {"page", "form", "action"}
+# Where ct.py run and record accept a flow being run. Only `local` is this checkout.
+RUN_TARGETS = ("local", "staging", "production")
 # Human approvals pinned by ct-approve.py (docs/approved-rules.md). Protect it with ct-guard.py.
 APPROVALS = ".clickthrough/approvals.yaml"
 
@@ -106,9 +110,24 @@ def load_approvals(root):
         return {}
     with open(path, encoding="utf-8") as handle:
         data = yaml.safe_load(handle) or {}
-    if not isinstance(data, dict) or any(not isinstance(data.get(k) or {}, dict) for k in ("cases", "plan")):
-        raise ValueError("expected an object with `cases` and `plan` mappings")
+    if not isinstance(data, dict) or any(not isinstance(data.get(k) or {}, dict) for k in ("cases", "plan", "flaky")):
+        raise ValueError("expected an object with `cases` and `plan` mappings (and an optional `flaky` mapping)")
     return data
+
+
+def flaky_excuse(entry, failed_in):
+    """The excuse a person recorded in APPROVALS under `flaky: {flow id: ...}` if it covers these failing
+    receipts, else None. It must name who (`excused_by`), why (`reason`) and every failing receipt
+    (`receipts`): a failure recorded later is not covered, so the finding comes back. More passes never
+    clear a flaky finding; only this, or changed product or test content, does."""
+    if not isinstance(entry, dict):
+        return None
+    by, reason, receipts = entry.get("excused_by"), entry.get("reason"), entry.get("receipts")
+    if not isinstance(by, str) or not by.strip() or not isinstance(reason, str) or not reason.strip():
+        return None
+    if not isinstance(receipts, list) or not set(failed_in) <= {str(x) for x in receipts}:
+        return None
+    return {"excused_by": by.strip(), "reason": reason.strip(), "excused_on": str(entry.get("excused_on") or "")}
 
 
 def read_coverage_checks(root):
@@ -145,6 +164,13 @@ NO_CURRENT_REVIEW = "no current independent review on record"
 REVIEW_LIMIT = ("This gate cannot prove a reviewer ran in a separate session: harness, model and fresh_session "
                 "are self-reported. The record seal is keyless: it catches an edit made without ct-review, not "
                 "one by someone who recomputes the hash, and it cannot detect a deleted review file.")
+
+
+# Review records are files inside run folders, which the installer keeps out of Git. A verdict computed in
+# a fresh checkout (CI) therefore reads none of them, open blocking findings included.
+REVIEWS_NOT_HERE = ("No review record is present in this checkout. Records are local files under "
+                    ".clickthrough/runs/, which the installer keeps out of Git, so findings recorded on another "
+                    "machine, open ones included, cannot be seen here (docs/fresh-review.md)")
 
 
 def review_runs(root, flows=None):
@@ -338,6 +364,9 @@ def main():
     parser.add_argument("--require-ready", action="store_true", help="exit 2 unless the release verdict is READY")
     parser.add_argument("--accept-agent-reported", action="store_true",
                         help="let passes an agent recorded with its own tools (ct.py record) count toward READY")
+    parser.add_argument("--accept-deployed-target", action="store_true",
+                        help="let passes that ran against staging or production count toward READY; the gate does not "
+                             "check which build answered there")
     parser.add_argument("--require-review", action="store_true",
                         help="READY also needs a recorded evidence review (ct-review.py) of this product and flows.yaml")
     args = parser.parse_args()
@@ -564,13 +593,52 @@ def main():
     sources = {}  # flow id -> executed | agent_reported, for flows with a receipt
     unprobed = {}  # flow id -> why its declared probes do not back its pass
     overridden = {}  # flow id -> executed failing receipts on this product behind its agent-reported pass
+    not_checked = {}  # flow id -> what its unchecked steps recorded: status fail, but nothing was observed to fail
+    clock_only = {}  # case or coverage check id -> the flow that observed it with the browser clock only
+    targets = {}  # flow id -> environment.target of its receipt, for flows with a result
+    stated_revisions = {}  # flow id -> environment.deployed_revision, as the caller of ct.py stated it; never verified
+    unbound = []  # flows whose executed receipt does not record the test helpers it ran with
+    flaky = []  # executed passes of a flow that also failed on the same product and test (docs/flaky.md)
     if stage >= 3:
         current = identity(root)
+        support = support_digest(root, data)
         for f in flows:
             fid, status = f.get("id"), f.get("status")
+            receipt = read_receipt(root, f) if status in ("pass", "fail") else None
+            if status == "fail" and not_checked_reasons(receipt) is not None:
+                # A step that could not run is not an observed failure (docs/quickstart.md): the flow is
+                # reported as not checked, needs no bug, and can never count as a pass.
+                not_checked[fid] = not_checked_reasons(receipt)
+                warn(f"{fid}: not checked, not failed: {'; '.join(not_checked[fid][:3])}. Nothing about the product "
+                     "was observed; rerun it once the step can run")
+            environment = receipt.get("environment") if receipt else None
+            if isinstance(environment, dict) and isinstance(environment.get("target"), str) and environment["target"]:
+                # The receipt is bound to the fingerprint of this checkout, but only a local run is known to
+                # have exercised it: a deployed target answers with whatever build is deployed there.
+                ran_on = targets[fid] = environment["target"]
+                if environment.get("deployed_revision"):
+                    stated_revisions[fid] = str(environment["deployed_revision"])
+                if f.get("target") in RUN_TARGETS and f["target"] != ran_on:
+                    err(f"{fid}: ran against {ran_on}, but the flow declares target: {f['target']}")
+                if (f.get("last_run") or {}).get("target") not in (None, ran_on):
+                    err(f"{fid}: result target does not match registry")
+                if status == "pass" and ran_on != "local":
+                    warn(f"{fid}: pass ran against {ran_on}, not this checkout"
+                         + (f" (deployed revision {stated_revisions[fid]!r} as stated by whoever ran it; not verified)"
+                            if fid in stated_revisions else "")
+                         + ": the gate does not check which build answered there")
+            if status == "pass" and receipt:
+                flagged = [a for a in receipt.get("assertions") or [] if isinstance(a, dict)
+                           and a.get("passed") is True and a.get("flag") == BROWSER_CLOCK_ONLY]
+                if flagged:
+                    warn(f"{fid}: {len(flagged)} passing observation(s) are flagged \"{BROWSER_CLOCK_ONLY}\": the server "
+                         "clock was not moved, so a server-enforced outcome was not tested; they do not cover a case "
+                         "or coverage check")
             if status in ("pass", "fail"):
-                errors.extend(evidence_errors(root, f, current))
+                errors.extend(evidence_errors(root, f, current, data, support))
                 sources[fid] = receipt_source(root, f)
+                if sources[fid] == EXECUTED and (receipt or {}).get("test_support_sha256") is None:
+                    unbound.append(fid)
             if status == "pass" and isinstance(f.get("probes"), list) and f["probes"]:
                 reason, notes = probe_outcome(root, f)
                 warnings.extend(notes)
@@ -594,11 +662,15 @@ def main():
                 err(f"{fid}: {status} without last_run.commit")
             if status == "likely_broken" and f.get("confidence") not in CONFIDENCE:
                 err(f"{fid}: likely_broken needs `confidence: high | medium | low`")
-            if status in ("fail", "blocked", "likely_broken"):
+            if status in ("fail", "blocked", "likely_broken") and fid not in not_checked:
                 if f.get("failure_class") not in CLASSES:
                     err(f"{fid}: {status} needs a failure_class from {sorted(CLASSES)}")
                 if not f.get("finding"):
                     err(f"{fid}: {status} needs a one-line `finding`")
+        if unbound:
+            warn(f"{len(unbound)} executed result(s) do not record the test helpers they ran with (test_support_sha256), "
+                 "so a helper changed since then cannot be detected: " + ", ".join(str(x) for x in unbound[:10])
+                 + (" ..." if len(unbound) > 10 else "") + "; rerun them with a runner that records it")
         # An agent's walk must not paper over an executed failure: a pass recorded with ct.py record
         # does not count when a test of the same flow failed on this same product, even if that run
         # was since pruned (the ct-history ledger keeps it). Matched by flow id and product content,
@@ -626,6 +698,25 @@ def main():
                     overridden[fid] = same
                     warn(f"{fid}: agent-reported pass, but an executed test of this flow failed on the same product "
                          f"({', '.join(same[:3])}); the pass does not count. Fix the product or the test and rerun it")
+                    continue
+                # Same product and same test, two outcomes: flaky. A failing receipt that only says a step
+                # could not run observed nothing, so it is not one of the outcomes; one whose test hash is
+                # unknown is treated as the same test.
+                test_hash = (read_receipt(root, f) or {}).get("test_sha256")
+                failed_in = []
+                for x in matched:
+                    if test_hash not in x["test_sha256s"] and None not in x["test_sha256s"]:
+                        continue
+                    try:
+                        live = json.loads(local_file(root, x["key"]).read_text(encoding="utf-8"))
+                    except (OSError, ValueError):
+                        live = None
+                    if not x["problems"] and not_checked_reasons(live) is not None:
+                        continue
+                    failed_in.append(x["key"])
+                if failed_in:
+                    flaky.append({"flow": fid, "priority": f.get("priority"), "failed_in": failed_in,
+                                  "passed_in": (f.get("last_run") or {}).get("result")})
                 else:
                     warn(f"{fid}: passed after failing on the same product ({', '.join(same[:3])}): "
                          "rerun with ct-repeat to tell a flaky test from a fix")
@@ -641,7 +732,7 @@ def main():
     bugs_path = os.path.join(root, ".clickthrough", "bugs.yaml")
     bug_list = []
     if stage >= 3:
-        failing = [f for f in flows if f.get("status") in ("fail", "likely_broken")]
+        failing = [f for f in flows if f.get("status") in ("fail", "likely_broken") and f.get("id") not in not_checked]
         if os.path.exists(bugs_path):
             try:
                 bug_list = (yaml.safe_load(open(bugs_path, encoding="utf-8")) or {}).get("bugs") or []
@@ -688,8 +779,48 @@ def main():
                             warn(f"bug {b.get('id')}: {note}")
                         if problem:
                             err(f"bug {b.get('id')}: fixed_in.run {fixed.get('run')!r} {problem}")
+                if b.get("status") == "fixed":
+                    # The flows of a fixed bug and their tests are its regression check (docs/history.md):
+                    # dropping them must not go unnoticed. A serious bug with no flow is reported above.
+                    by_flow = {f.get("id"): f for f in flows}
+                    kept = [by_flow[fid] for fid in b.get("flows") or [] if fid in by_flow]
+                    gaps = [] if b.get("flows") else ["it lists no flow"]
+                    for f in kept:
+                        if not f.get("test_file"):
+                            gaps.append(f"{f.get('id')} has no test_file")
+                        elif not os.path.isfile(os.path.join(root, f["test_file"])):
+                            gaps.append(f"{f.get('id')} test file does not exist: {f['test_file']}")
+                    if gaps and not (b.get("severity") in ("critical", "high") and not b.get("flows")):
+                        # A bug only read or traced had no test before the fix, so there it is a warning.
+                        (err if b.get("how_known") == "ran" else warn)(
+                            f"bug {b.get('id')}: fixed, but has no regression test ({'; '.join(gaps)}): keep its flow and test")
+                    for f in kept:
+                        if f.get("status") != "pass":
+                            warn(f"bug {b.get('id')}: fixed, but its flow {f.get('id')} is {f.get('status')}, not pass")
                 if b.get("status") == "duplicate" and (b.get("duplicate_of") not in bug_ids or b.get("duplicate_of") == b.get("id")):
                     err(f"bug {b.get('id')}: duplicate needs a different registered duplicate_of")
+                elif b.get("status") == "duplicate":
+                    # A duplicate leaves the verdict, so it must point at a bug that stays in it and is
+                    # at least as severe: otherwise marking bugs duplicate removes them with no run behind it.
+                    other = next(x for x in bug_list if x.get("id") == b["duplicate_of"])
+                    if other.get("status") == "duplicate":
+                        end, seen = other, {b.get("id")}
+                        while end is not None and end.get("status") == "duplicate" and end.get("id") not in seen:
+                            seen.add(end.get("id"))
+                            end = next((x for x in bug_list if x.get("id") == end.get("duplicate_of")), None)
+                        loop = end is None or end.get("status") == "duplicate"
+                        err(f"bug {b.get('id')}: duplicate_of {other.get('id')} is itself marked duplicate; "
+                            + ("the duplicates point at each other, so none of them is left open"
+                               if loop else f"name the bug it duplicates ({end.get('id')})"))
+                    elif (b.get("severity") in SEVERITIES and other.get("severity") in SEVERITIES
+                          and SEVERITIES.index(b["severity"]) < SEVERITIES.index(other["severity"])):
+                        err(f"bug {b.get('id')}: a {b['severity']} bug cannot be a duplicate of {other['severity']} bug "
+                            f"{other.get('id')}; raise the severity of {other.get('id')} instead")
+                listed = [f for f in flows if f.get("id") in (b.get("flows") or [])]
+                if b.get("status") == "open" and listed and len(listed) == len(set(b["flows"])) \
+                        and all(f.get("status") == "pass" for f in listed):
+                    warn(f"bug {b.get('id')}: open, but every flow it lists passes ({', '.join(sorted(set(b['flows'])))}): "
+                         "record the fix (fixed_in) or list a flow that reproduces it")
                 for fid in b.get("flows") or []:
                     if fid not in flow_ids:
                         err(f"bug {b.get('id')}: flow {fid} is not in flows.yaml")
@@ -747,8 +878,10 @@ def main():
 
     # ---- coverage against the code map ----------------------------------
     uncovered = []
+    stale_covers = []  # covers patterns of code-backed surfaces that match nothing any more
     inv_path = os.path.join(root, ".clickthrough", "inventory.json")
     if stage >= 1 and os.path.exists(inv_path):
+        inventory_read = False
         try:
             inventory_doc = json.load(open(inv_path, encoding="utf-8"))
             inventory = inventory_doc["items"]
@@ -760,6 +893,7 @@ def main():
                 review = data.get("inventory_review") or {}
                 if not isinstance(review, dict) or review.get("product_sha256") != current["product_sha256"] or not review.get("reviewer") or not review.get("notes"):
                     err("inventory needs an independent reconciliation: inventory_review reviewer, notes and current product_sha256")
+            inventory_read = True
         except (ValueError, OSError, KeyError, TypeError, AttributeError) as exc:
             inventory = []
             err(f".clickthrough/inventory.json could not be read: {exc}")
@@ -769,6 +903,21 @@ def main():
             patterns += surface_patterns(s, blanket)
             for value in blanket:
                 err(f"{s.get('id')}: blanket covers pattern is not coverage: {value}")
+
+        # The reverse question: a `covers` entry that matches no code-map item and no product file is left
+        # over from code that moved or was deleted. `location` is free text for nav and messages: not checked.
+        if inventory_read:
+            files = product_files(root)
+            for s in surfaces:
+                if s.get("excluded") or s.get("source") not in ("code", "both"):
+                    continue
+                for pat in surface_patterns({"covers": s.get("covers")}):
+                    if any(item_pattern(item, [pat]) for item in inventory) \
+                            or any(match_pattern(name, [pat]) or name.startswith(pat + "/") for name in files):
+                        continue
+                    stale_covers.append({"surface": s.get("id"), "pattern": pat})
+                    warn(f'{s.get("id")}: covers "{pat}" matches nothing in the code map or the product files; '
+                         "update covers or retire the surface")
 
         kinds = {"page", "route", "cli", "mcp_tool", "job", "webhook"}
         for item in inventory:
@@ -825,7 +974,10 @@ def main():
                     elif status == "pass":
                         for fid in refs:
                             receipt = json.loads(local_file(root, (by_id[fid].get("last_run") or {}).get("result")).read_text())
-                            if not any(cid in a.get("check_ids", []) and a.get("passed") is True for a in receipt.get("assertions", [])):
+                            seen = observation(receipt.get("assertions"), "check_ids", cid)
+                            if seen == "clock":
+                                clock_only[cid] = fid
+                            elif not seen:
                                 err(f"{cid}: {fid} has no passing observation for this coverage check")
                     elif status == "fail" and not any(by_id[f]["status"] == "fail" for f in refs):
                         err(f"{cid}: coverage failure has no failed flow")
@@ -856,7 +1008,10 @@ def main():
                         matrix_open.append(case["id"])
                     else:
                         receipt = json.loads(local_file(root, (f.get("last_run") or {}).get("result")).read_text())
-                        if not any(case["id"] in a.get("case_ids", []) and a.get("passed") is True for a in receipt.get("assertions", [])):
+                        seen = observation(receipt.get("assertions"), "case_ids", case["id"])
+                        if seen == "clock":
+                            clock_only[case["id"]] = f["id"]
+                        elif not seen:
                             err(f"{entity['id']}: case {case['id']} has no passing observation in its flow receipt")
             except (OSError, ValueError, TypeError, AttributeError, yaml.YAMLError) as exc:
                 err(f"{entity['id']}: invalid case card: {exc}")
@@ -865,6 +1020,7 @@ def main():
     # An expectation counts as approved only when its pin in APPROVALS matches.
     # This check never writes: approving is ct-approve.py, run for a named person.
     unapproved, unapproved_p0, assumed = [], [], []
+    source_changed, source_unpinned = [], 0  # approved cases whose cited document changed; pins that record none
     approvals = {}
     if stage >= 1:
         try:
@@ -891,6 +1047,22 @@ def main():
                 cid = case["id"]
                 found.add(cid)
                 pin = pins.get(cid)
+                if isinstance(pin, dict) and pin.get("sha256") == case_pin(case):
+                    # The pin may also record the document the expectation cites, as it was when approved
+                    # (source_path, source_sha256; outside the pin's own hash). A rewritten requirement is
+                    # reported as a warning: it does not block READY. Pins without it cannot be compared.
+                    if not pin.get("source_sha256"):
+                        source_unpinned += 1
+                    else:
+                        try:
+                            same = digest(local_file(root, pin.get("source_path"), nonempty=False)) == pin["source_sha256"]
+                        except (OSError, ValueError):
+                            same = False
+                        if not same:
+                            source_changed.append(cid)
+                            warn(f"case {cid} was approved against {pin.get('source_path')} as it was on "
+                                 f"{pin.get('approved_on')}; it has changed or is gone: re-read it, then re-approve "
+                                 "the case or restore the document")
                 if pin is not None:
                     if not isinstance(pin, dict) or pin.get("sha256") != case_pin(case):
                         who = pin.get("approved_by") if isinstance(pin, dict) else None
@@ -945,6 +1117,25 @@ def main():
         unapproved_p0 = [cid for cid in unapproved
                          if flow_priority.get(unapproved_flows[cid]) == "P0" or plan_state != "approved"]
 
+    # ---- flaky flows: failed and passed on the same product and test -------
+    # Blocks READY for a P0 flow, and for any flow while no current plan approval settles priorities.
+    flaky_blocking, flaky_excused = [], []
+    for item in flaky:
+        excuse = flaky_excuse((approvals.get("flaky") or {}).get(item["flow"]), item["failed_in"])
+        where = f"failed in {', '.join(item['failed_in'][:3])}, passed in {item['passed_in']}"
+        if excuse:
+            item.update(excuse)
+            flaky_excused.append(item)
+            warn(f"{item['flow']}: flaky on this product and test ({where}); excused by {excuse['excused_by']}"
+                 + (f" on {excuse['excused_on']}" if excuse["excused_on"] else "") + f": {excuse['reason']}")
+            continue
+        item["blocks_ready"] = item["priority"] == "P0" or plan_state != "approved"
+        if item["blocks_ready"]:
+            flaky_blocking.append(item)
+        warn(f"{item['flow']}: flaky on this product and test: {where}. A flow that passes sometimes is a failing "
+             "flow (docs/flaky.md); more passes do not clear this, only a changed product or test, or an excuse a "
+             f"person records in {APPROVALS}")
+
     # ---- fresh-session reviews (ct-review.py, docs/fresh-review.md) ------
     # Open critical/high findings block READY. A missing or stale evidence review
     # blocks only with --require-review; otherwise the output says it is missing.
@@ -953,11 +1144,14 @@ def main():
         run_ids, run_problems = review_runs(root, flows)
         reviews, problems = read_reviews(root, run_ids, current["product_sha256"], digest(args.file))
         reviews["required"] = args.require_review
+        reviews["records_visible"] = len(reviews["records"]) + len(reviews["invalid"])
         errors.extend(run_problems + problems)
         if reviews["status"] != "current":
             reviews["notice"] = (NO_CURRENT_REVIEW + ": " + (
                 "the evidence reviews on record were made for an older product or flows.yaml" if reviews["status"] == "stale"
                 else "no evidence review was recorded") + " (ct-review.py packet --kind evidence)")
+            if not reviews["records_visible"]:
+                reviews["notice"] += ". " + REVIEWS_NOT_HERE
             warn(reviews["notice"])
         else:
             reviews["notice"] = ("current evidence review on record: " + ", ".join(reviews["current_evidence_reviews"])
@@ -976,13 +1170,15 @@ def main():
                                 for f in fl if f.get("variant") in ("normal", "alternate"))
             print(f"  goal {goal} has more than one route: {listing}")
         for priority in sorted(PRIORITIES):
-            counts = Counter(f.get("status") for f in flows if f.get("priority") == priority)
+            counts = Counter("not checked" if f.get("id") in not_checked else f.get("status")
+                             for f in flows if f.get("priority") == priority)
             total = sum(counts.values())
             if total:
                 detail = ", ".join(f"{k} {v}" for k, v in sorted(counts.items()))
                 print(f"  {priority}: {total} flows ({detail})")
     tested_statuses = {"pass", "fail"}
-    untested = [f for f in flows if f.get("status") not in tested_statuses]
+    # A flow whose steps could not run was not tested, whatever status the runner had to write.
+    untested = [f for f in flows if f.get("status") not in tested_statuses or f.get("id") in not_checked]
     if stage >= 3 and untested:
         by_priority = Counter(f.get("priority") for f in untested)
         warn(f"{len(untested)} flows not tested yet ("
@@ -1031,8 +1227,12 @@ def main():
             verdict = "CANNOT TELL, likely NOT READY (unresolved critical/high findings)"
         elif not p0:
             verdict = "CANNOT TELL (no P0 flows defined)"
-        elif any(f.get("status") == "fail" for f in p0):
+        elif any(f.get("status") == "fail" and f.get("id") not in not_checked for f in p0):
             verdict = "NOT READY"
+        elif any(f.get("id") in not_checked for f in p0):
+            listing = [str(f.get("id")) for f in p0 if f.get("id") in not_checked]
+            verdict = ("CANNOT TELL (P0 flows not checked: " + ", ".join(listing[:10]) + (" ..." if len(listing) > 10 else "")
+                       + "; a step could not run, so they neither passed nor failed)")
         elif any(f.get("status") == "likely_broken" for f in p0):
             n = sum(1 for f in p0 if f.get("status") == "likely_broken")
             verdict = (f"CANNOT TELL, likely NOT READY ({n} P0 flow(s) look broken "
@@ -1049,6 +1249,10 @@ def main():
                 verdict = ("CANNOT TELL (runner probes did not run or did not pass: " + ", ".join(listing[:10])
                            + (" ..." if len(listing) > 10 else "") + "; a pass whose declared probes did not all "
                            "pass is not verified)")
+            elif clock_only:
+                listing = [f"{k} ({v})" for k, v in sorted(clock_only.items())]
+                verdict = (f"CANNOT TELL (observed with the {BROWSER_CLOCK_ONLY}, so the server-enforced outcome was not "
+                           "tested: " + ", ".join(listing[:10]) + (" ..." if len(listing) > 10 else "") + ")")
             elif untested:
                 verdict = (f"CANNOT TELL (every P0 flow passed, but tested only "
                            f"{len(flows) - len(untested)} of {len(flows)} flows)")
@@ -1069,10 +1273,10 @@ def main():
                 else:
                     verdict = (f"CANNOT TELL (expectations not approved by a person, and flow priorities are not "
                                f"settled because the plan is {plan_state}: {listing})")
-            elif plan_state != "approved" and any(f.get("status") == "fail" for f in flows):
+            elif plan_state != "approved" and any(f.get("status") == "fail" and f.get("id") not in not_checked for f in flows):
                 # Only a current plan approval settles priorities, so without one a failing
                 # flow may be a P0 flow relabelled to get past the gate.
-                listing = [str(f.get("id")) for f in flows if f.get("status") == "fail"]
+                listing = [str(f.get("id")) for f in flows if f.get("status") == "fail" and f.get("id") not in not_checked]
                 verdict = (f"CANNOT TELL ({len(listing)} flows fail and flow priorities are not settled by a "
                            "current plan approval: " + ", ".join(listing[:10]) + (" ..." if len(listing) > 10 else "")
                            + ")")
@@ -1083,13 +1287,16 @@ def main():
                 verdict = ("CANNOT TELL (plan stale: flows, priorities or coverage checks changed since a person "
                            "approved the plan; re-approve it)")
             elif args.require_review and reviews["status"] != "current":
-                verdict = f"CANNOT TELL ({NO_CURRENT_REVIEW}; --require-review needs an evidence review of this product and flows.yaml)"
+                verdict = (f"CANNOT TELL ({NO_CURRENT_REVIEW}; --require-review needs an evidence review of this product "
+                           "and flows.yaml" + ("" if reviews["records_visible"] else "; no review record is present in this "
+                                               "checkout, so run the gate where the review records are stored") + ")")
             else:
                 verdict = "READY"
         else:
             verdict = "CANNOT TELL (P0 flows not verified)"
         ready = verdict == "READY"
         reported = [f["id"] for f in flows if f.get("status") == "pass" and sources.get(f["id"]) == AGENT_REPORTED]
+        qualifiers = []  # what a READY rests on that the gate did not check itself
         if ready and overridden:
             ready = False
             listing = sorted(str(k) for k in overridden)
@@ -1098,13 +1305,39 @@ def main():
         elif ready and reported:
             passes = sum(1 for f in flows if f.get("status") == "pass")
             if args.accept_agent_reported:
-                verdict = (f"READY ({len(reported)} of {passes} passes agent-reported, not executed by a test; "
-                           "accepted with --accept-agent-reported)")
+                qualifiers.append(f"{len(reported)} of {passes} passes agent-reported, not executed by a test; "
+                                  "accepted with --accept-agent-reported")
             else:
                 ready = False
                 verdict = (f"CANNOT TELL ({len(reported)} of {passes} passes are agent-reported, not executed by a test: "
                            + ", ".join(reported[:10]) + (" ..." if len(reported) > 10 else "")
                            + "; rerun them as tests, or accept them with --accept-agent-reported)")
+        # A pass against staging or production says what the deployed build did. Nothing ties that build to
+        # this checkout, so such a pass counts only when a person accepts that, and READY then says so.
+        if ready and flaky_blocking:
+            ready = False
+            verdict = ("CANNOT TELL (flaky on this product and test: "
+                       + "; ".join(f"{i['flow']} failed in {i['failed_in'][0]}, passed in {i['passed_in']}"
+                                   for i in flaky_blocking[:5])
+                       + (" ..." if len(flaky_blocking) > 5 else "") + "; see docs/flaky.md)")
+        elif ready and flaky_excused:
+            qualifiers.append(f"{len(flaky_excused)} flow(s) failed and passed on the same product and test, excused: "
+                              + ", ".join(f"{i['flow']} by {i['excused_by']} ({i['reason']})" for i in flaky_excused[:5])
+                              + (" ..." if len(flaky_excused) > 5 else ""))
+        deployed = [f["id"] for f in flows if f.get("status") == "pass" and targets.get(f["id"], "local") != "local"]
+        if ready and deployed:
+            passes = sum(1 for f in flows if f.get("status") == "pass")
+            if args.accept_deployed_target:
+                qualifiers.append(f"{len(deployed)} of {passes} passes ran against a deployed target whose build was not "
+                                  "checked against this checkout; accepted with --accept-deployed-target")
+            else:
+                ready = False
+                verdict = (f"CANNOT TELL ({len(deployed)} of {passes} passes ran against a deployed target whose build "
+                           "was not checked against this checkout: "
+                           + ", ".join(f"{fid} ({targets[fid]})" for fid in deployed[:10]) + (" ..." if len(deployed) > 10 else "")
+                           + "; rerun them with --target local, or accept them with --accept-deployed-target)")
+        if ready and qualifiers:
+            verdict = "READY (" + "; ".join(qualifiers) + ")"
         print(f"Verdict from the registry: {verdict}")
         # Said next to the verdict, so nobody reads READY as independently reviewed.
         print(f"Independent review: {reviews['notice']}")
@@ -1117,11 +1350,21 @@ def main():
                          "agent_reported": sum(sources.get(f["id"]) == AGENT_REPORTED for f in flows),
                          **dict(Counter(f.get("status") for f in flows))},
             "flows": [{"id": f["id"], "status": f.get("status"), "finding": f.get("finding", ""),
-                       "evidence_source": sources.get(f["id"])} for f in flows],
+                       "evidence_source": sources.get(f["id"]),
+                       **({"outcome": "not_checked"} if f["id"] in not_checked else {})} for f in flows],
+            "not_checked": not_checked,
+            "unmatched_covers": stale_covers,
+            "flaky": flaky,
+            "test_support_sha256": support if stage >= 3 else None,
+            "test_support_unbound": unbound,
+            "evidence_targets": {t: [fid for fid, ran_on in targets.items() if ran_on == t] for t in sorted(set(targets.values()))},
+            "deployed_revisions_stated_by_caller": stated_revisions,
+            "browser_clock_only": clock_only,
             "probes_not_verified": unprobed,
             "agent_reported_over_executed_failure": overridden,
             "evidence_sources": {src: [fid for fid, s in sources.items() if s == src] for src in ("executed", AGENT_REPORTED)},
             "approvals": {"unapproved_cases": unapproved, "unapproved_p0_cases": unapproved_p0,
+                          "source_changed": source_changed, "source_unpinned": source_unpinned,
                           "plan": plan_state, "plan_gaps": plan_gaps},
             "bugs": [{"id": b.get("id"), "status": b.get("status"), "severity": b.get("severity")} for b in bug_list],
             "reviews": reviews,

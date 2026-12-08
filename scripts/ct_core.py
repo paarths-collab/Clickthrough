@@ -88,12 +88,12 @@ def directory_value(path, name, git):
     return 'dir:' + h.hexdigest()
 
 
-def identity(root):
-    """Hash product files separately from audit artifacts; never expose contents."""
+def product_files(root):
+    """Project-relative paths of the files the product fingerprint covers, sorted: what Git tracks or
+    does not ignore (a plain walk outside Git), without the audit's own folders."""
     root = Path(root).resolve()
-    def git(*args):
-        return subprocess.run(['git', '-C', str(root), *args], capture_output=True)
-    result = git('ls-files', '-z', '--cached', '--others', '--exclude-standard')
+    result = subprocess.run(['git', '-C', str(root), 'ls-files', '-z', '--cached', '--others', '--exclude-standard'],
+                            capture_output=True)
     skipped = OWN
     if result.returncode == 0:
         names = set(os.fsdecode(result.stdout).split('\0')) - {''}
@@ -103,10 +103,16 @@ def identity(root):
         for directory, dirs, files in os.walk(root):
             dirs[:] = [d for d in dirs if d not in IGNORED]
             names.update(str((Path(directory) / f).relative_to(root)) for f in files)
+    return [name for name in sorted(names) if not set(Path(name).parts) & skipped]
+
+
+def identity(root):
+    """Hash product files separately from audit artifacts; never expose contents."""
+    root = Path(root).resolve()
+    def git(*args):
+        return subprocess.run(['git', '-C', str(root), *args], capture_output=True)
     h = hashlib.sha256()
-    for name in sorted(names):
-        if set(Path(name).parts) & skipped:
-            continue
+    for name in product_files(root):
         path = root / name
         if path.is_dir() and not path.is_symlink():
             value = directory_value(path, name, git)
@@ -116,6 +122,42 @@ def identity(root):
     head = git('rev-parse', 'HEAD')
     return {'commit': head.stdout.decode().strip() if head.returncode == 0 else 'none',
             'product_sha256': h.hexdigest()}
+
+
+# Folders that hold flow tests and whatever they share: helpers, fixtures, configuration.
+SUPPORT_DIRS = ('clickthrough-tests', 'userflow-tests')
+# Tool output inside those folders: never part of what a test depends on.
+SUPPORT_SKIPPED = GENERATED | {'.results', 'test-results', 'playwright-report'}
+
+
+def support_digest(root, registry):
+    """Hash of the test support files: every file under SUPPORT_DIRS that Git tracks or does not ignore
+    (a plain walk outside Git), except generated output and the `test_file` of any flow. A receipt
+    records it as `test_support_sha256`, so a changed shared helper stales every receipt it could
+    have affected. A flow's own test file is bound separately (`test_sha256`), so editing one flow's
+    test does not stale the others."""
+    root = Path(root).resolve()
+    flows = registry.get('flows') if isinstance(registry, dict) else None
+    own = {os.path.normpath(f['test_file']) for f in flows or []
+           if isinstance(f, dict) and isinstance(f.get('test_file'), str) and f['test_file']}
+    result = subprocess.run(['git', '-C', str(root), 'ls-files', '-z', '--cached', '--others', '--exclude-standard',
+                             '--', *SUPPORT_DIRS], capture_output=True)
+    if result.returncode == 0:
+        names = set(os.fsdecode(result.stdout).split('\0')) - {''}
+    else:
+        names = set()
+        for folder in SUPPORT_DIRS:
+            for directory, dirs, files in os.walk(root / folder):
+                dirs[:] = [d for d in dirs if d not in SUPPORT_SKIPPED]
+                names.update(str((Path(directory) / f).relative_to(root)) for f in files)
+    h = hashlib.sha256()
+    for name in sorted(names):
+        path = root / name
+        if set(Path(name).parts) & SUPPORT_SKIPPED or os.path.normpath(name) in own or path.is_dir():
+            continue
+        value = ('symlink:' + os.readlink(path)) if path.is_symlink() else (digest(path) if path.is_file() else 'deleted')
+        h.update(name.encode() + b'\0' + value.encode() + b'\0')
+    return h.hexdigest()
 
 
 def redact(value, extra_keys=(), patterns=()):
@@ -181,6 +223,57 @@ def assertion_problem(assertions):
             if field in a and (not isinstance(a[field], list) or any(not isinstance(x, str) for x in a[field])):
                 return f'{field} must be a list of strings'
     return None
+
+
+# Written by ct_quick.py on an assertion made after the browser clock was advanced and the app contacted,
+# when the journey does not declare how server time was moved (docs/quickstart.md).
+BROWSER_CLOCK_ONLY = 'browser clock only'
+NOT_CHECKED = 'not_checked'
+
+
+def plain_pass(assertion):
+    """Whether an assertion is an unqualified passing observation: passed, not flagged
+    "browser clock only", and not marked as a step that could not run."""
+    return (isinstance(assertion, dict) and assertion.get('passed') is True
+            and assertion.get('flag') != BROWSER_CLOCK_ONLY and assertion.get('outcome') != NOT_CHECKED)
+
+
+def observation(assertions, field, ident):
+    """How a receipt's assertions observed a case or coverage check id: 'pass' when a plain passing
+    assertion names it in `field`, 'clock' when only "browser clock only" passes do, else None."""
+    found = None
+    for a in assertions if isinstance(assertions, list) else []:
+        if not isinstance(a, dict) or a.get('passed') is not True or a.get('outcome') == NOT_CHECKED:
+            continue
+        if not isinstance(a.get(field), list) or ident not in a[field]:
+            continue
+        if plain_pass(a):
+            return 'pass'
+        found = 'clock'
+    return found
+
+
+def not_checked_reasons(receipt):
+    """For a failing receipt in which nothing was observed to fail: what each unchecked assertion
+    recorded. That is the case when every assertion that did not pass carries outcome "not_checked"
+    (a step that could not run). Returns None for any other receipt, so one observed failure keeps
+    the receipt a failure."""
+    assertions = receipt.get('assertions') if isinstance(receipt, dict) else None
+    if not isinstance(assertions, list) or any(not isinstance(a, dict) for a in assertions):
+        return None
+    failed = [a for a in assertions if a.get('passed') is not True]
+    if receipt.get('status') != 'fail' or not failed or any(a.get('outcome') != NOT_CHECKED for a in failed):
+        return None
+    return [str(a.get('observed')) for a in failed]
+
+
+def read_receipt(root, flow):
+    """The receipt a flow's last_run names, or None when it cannot be read as a JSON object."""
+    try:
+        receipt = json.loads(local_file(root, (flow.get('last_run') or {}).get('result')).read_text(encoding='utf-8'))
+    except (OSError, ValueError, TypeError, AttributeError):
+        return None
+    return receipt if isinstance(receipt, dict) else None
 
 
 def capture_problem(root, run_id, relative):
@@ -461,7 +554,9 @@ def _reads_as_executed_failure(receipt):
 def executed_failures(root):
     """Executed failing receipts on record, for the readiness gate and ct.py record: live receipts plus the
     ct-history ledger, so a failure removed by ct-prune.py still counts. Each is
-    {key, flow_id, product_sha256, problems}; problems is [] for a receipt that validates. The flow definition
+    {key, flow_id, product_sha256, test_sha256s, problems}; problems is [] for a receipt that validates.
+    test_sha256s lists every test hash on record for it (the receipt's and the ledger's), with None when
+    one is unknown, so a caller matching on the test can treat an unknown hash as a match. The flow definition
     is not compared: no approval pins it, so editing it must not free a pass.
 
     Unlike ct-history's own reports, a failure is never dropped because its receipt stopped validating:
@@ -480,23 +575,26 @@ def executed_failures(root):
         raise ValueError(str(exc))
     found = {}
 
-    def add(key, flow_id, product_sha256, problems=()):
+    def add(key, flow_id, product_sha256, test_sha256, problems=()):
         if not isinstance(flow_id, str) or not isinstance(product_sha256, str):
             return
         entry = found.setdefault((key, flow_id, product_sha256), {
-            'key': key, 'flow_id': flow_id, 'product_sha256': product_sha256, 'problems': []})
+            'key': key, 'flow_id': flow_id, 'product_sha256': product_sha256, 'test_sha256s': [], 'problems': []})
+        test_sha256 = test_sha256 if isinstance(test_sha256, str) and test_sha256 else None
+        if test_sha256 not in entry['test_sha256s']:
+            entry['test_sha256s'].append(test_sha256)
         entry['problems'].extend(p for p in problems if p not in entry['problems'])
 
     for key, fact in live.items():
         if fact['status'] == 'fail' and fact['evidence_source'] == EXECUTED:
-            add(key, fact['flow_id'], fact['product_sha256'])
+            add(key, fact['flow_id'], fact['product_sha256'], fact.get('test_sha256'))
     for bad in invalid:
         try:
             receipt = json.loads(local_file(root, bad['path']).read_text(encoding='utf-8'))
         except (OSError, ValueError):
             receipt = None
         if _reads_as_executed_failure(receipt):
-            add(bad['path'], receipt.get('flow_id'), receipt.get('product_sha256'), bad['problems'])
+            add(bad['path'], receipt.get('flow_id'), receipt.get('product_sha256'), receipt.get('test_sha256'), bad['problems'])
     problems_by_key = {bad['path']: bad['problems'] for bad in invalid}
     for key, fact in ledger.items():
         if fact['status'] != 'fail' or fact['evidence_source'] != EXECUTED:
@@ -504,13 +602,23 @@ def executed_failures(root):
         problems = list(problems_by_key.get(key, []))
         if key in live and not history.same_facts(live[key], fact):
             problems.append('the receipt on disk no longer matches its ct-history ledger record')
-        add(key, fact['flow_id'], fact['product_sha256'], problems)
+        add(key, fact['flow_id'], fact['product_sha256'], fact.get('test_sha256'), problems)
     return [found[k] for k in sorted(found)]
 
 
-def evidence_errors(root, flow, current):
-    """Verify a receipt. Detects drift, not dishonest assertions."""
+def evidence_errors(root, flow, current, registry=None, support=None):
+    """Verify a receipt. Detects drift, not dishonest assertions.
+
+    `registry` (read from the project when not given) supplies run.stubs; `support` is
+    support_digest(root, registry), computed here when not given. Pass both when checking many flows."""
     errors = []
+    if registry is None:
+        try:
+            registry = read_registry(root)
+        except Exception:  # the caller reports an unreadable registry; without it stubs and helpers are not compared
+            registry = None
+    if support is None and registry is not None:
+        support = support_digest(root, registry)
     fid = flow.get('id')
     last = flow.get('last_run') or {}
     try:
@@ -538,11 +646,18 @@ def evidence_errors(root, flow, current):
             errors.append(f'{fid}: result does not belong to recorded run')
         if not isinstance(receipt.get('environment'), dict) or not receipt['environment'].get('target'):
             errors.append(f'{fid}: result needs environment.target')
+        elif registry is not None and (receipt['environment'].get('stubs') or []) != ((registry.get('run') or {}).get('stubs') or []):
+            # The stubs decide what the product talked to, so a result recorded under other stubs is stale.
+            errors.append(f'{fid}: stubs changed since execution')
         if executed:
             if not receipt.get('command') or not receipt.get('recorded_at'):
                 errors.append(f'{fid}: result needs command and recorded_at')
             if receipt.get('test_sha256') != digest(local_file(root, flow.get('test_file'))):
                 errors.append(f'{fid}: test changed since execution')
+            # A receipt written before the runner recorded this field cannot be compared: ct-check.py
+            # reports those. One that records it must match the helpers as they are now.
+            if support is not None and receipt.get('test_support_sha256') not in (None, support):
+                errors.append(f'{fid}: test helpers changed since execution')
         else:
             if 'command' in receipt or 'exit_code' in receipt:
                 errors.append(f'{fid}: agent-reported result must not claim a command')
