@@ -1,0 +1,177 @@
+# Reusing the tests a project already has
+
+Most projects already have end-to-end or integration tests. `ct-adopt.py` helps
+a team point Clickthrough flows at those tests instead of rewriting them. It is
+deterministic: no network, no model calls, and it never marks a flow passed.
+
+```bash
+python3 .clickthrough/bin/ct-adopt.py scan                 # what tests exist, per runner
+python3 .clickthrough/bin/ct-adopt.py propose              # which flows/surfaces they might cover
+# a person or agent reviews .clickthrough/adopt-proposals.yaml and sets status: accepted
+python3 .clickthrough/bin/ct-adopt.py wrap --proposal P001 --script > clickthrough-tests/F001-adopted.sh
+python3 .clickthrough/bin/ct.py run --flow F001 --run-id RUN_ID --target local \
+  --environment 'local stack v1' --update -- bash clickthrough-tests/F001-adopted.sh
+```
+
+## What an adopted test proves, and what it does not
+
+An adopted test proves **what that test asserts**: each reported test becomes one
+observation whose `expected` is the test's name, `observed` is the reporter's
+outcome and failure message, and `passed` is the reporter's own result.
+
+It does **not** prove the flow's `persisted` or `side_effects` claims (a saved row,
+a sent email). A test that clicks Save and sees "Saved!" says nothing about the
+database. For those claims declare **probes**, which the runner checks itself
+before and after the test: see [outcome-checks.md](outcome-checks.md). The same
+goes for any step of the flow that the adopted test does not cover. Treat a
+proposed match as a hypothesis about coverage, not as coverage.
+
+Other limits worth knowing:
+
+- The receipt hashes the wrapper script (the flow's `test_file`) and the product
+  content, which includes the adopted test file when it is tracked. Editing the
+  adopted test therefore invalidates the receipt, as it should.
+- The raw reporter output is kept as run evidence (`adopt-report.xml.txt` or
+  `adopt-report.json`). It is not redacted: it stays in the private run folder.
+- A passing adopted test says nothing about the tests it shares a file with, unless
+  you wrap the whole file. `--case` narrows the run to one case.
+
+## scan
+
+`scan` walks the project (skipping `node_modules`, virtualenvs, build output,
+symlinks and Clickthrough's own folders) and lists, per file, the runner, why that
+runner was chosen, the test case names and the command that runs the file or one
+case. Add `--json` for everything.
+
+| Runner | Found from | Case names from |
+|---|---|---|
+| Playwright | `playwright.config.*` (reads a simple `testDir`), `@playwright/test` imports | `test(`, `test.describe(` |
+| Cypress | `cypress.config.*` (reads a simple `specPattern`), `*.cy.*` files | `it(`, `describe(` |
+| Jest | `jest.config.*`, `jest` in `package.json` | `test(`, `it(`, `describe(` |
+| Vitest | `vitest.config.*`, `vitest` in `package.json`, `from 'vitest'` imports | same |
+| pytest | `pytest.ini`, `pyproject.toml`, `tox.ini`, `setup.cfg`, `conftest.py`, or `test_*.py` / `*_test.py` | `def test_*`, `Test*` classes |
+| Go | `*_test.go`, `go.mod` | `func TestXxx(t *testing.T)` |
+| RSpec | `*_spec.rb`, `.rspec`, `spec/spec_helper.rb` | `it`, `specify`, `scenario`, with `describe`/`context` |
+
+When both Jest and Vitest are present, a file that imports `vitest` is Vitest and
+the rest are Jest; a file under a Playwright `testDir` or importing
+`@playwright/test` is Playwright. Test-like JS/TS files that fit no configured
+runner are listed as unassigned instead of guessed.
+
+**Names are parsed statically with regular expressions and may miss dynamically
+generated tests** (loops, tables, `it.each`, computed titles, helpers). Nesting
+(`describe` > `it`) is inferred from indentation. Treat the list as a map, and
+check the test file when a name matters. A runner command for a case uses the
+runner's own name filter (`-g`, `-t`, `::name`, `-run`, `file:line`); Cypress has
+no built-in case filter, so it is only run per spec file.
+
+## propose
+
+`propose` compares each test file with the registry and prints, for every match,
+the evidence and a confidence label. It looks at flows with no `test_file`, and at
+surfaces that no flow lists and that are not `excluded`. The signals, all visible:
+
+| Signal | Meaning |
+|---|---|
+| route | A path or URL string in the test (`'/projects/demo'`, `goto(...)`) equals or glob-matches a surface `location` or `covers` entry. `:id`, `{id}` and `[id]` segments are wildcards. |
+| path | The test file's own path matches a surface `covers` glob such as `src/app/projects/*`. |
+| text | A quoted string or test id in the test also appears in the flow's steps or the surface name. |
+| words | The file name and case names share words with the flow title (or surface name). |
+
+Confidence: **high** = a route match plus at least one other kind of signal;
+**medium** = a route match alone, or a path match plus another signal, or a total
+score of 4 or more; **low** = anything else that scored at least 2. Weak single-word
+matches are dropped. Each flow or surface gets its best three files.
+
+The result is written to `.clickthrough/adopt-proposals.yaml`, the only file
+`propose` writes (`--no-write` prints only):
+
+```yaml
+proposals:
+- id: P001
+  target: {kind: flow, id: F001, title: Owner adds a task from the project page}
+  test: {file: e2e/projects.spec.ts, runner: playwright, cases: [Projects owner adds a task ...]}
+  confidence: high
+  evidence: ["test contains route '/projects/demo' which matches S001 location/covers '/projects/*'", ...]
+  status: proposed        # a person or agent changes this to accepted (or rejected)
+```
+
+It never edits `flows.yaml` and never marks anything passed. Running it again keeps
+ids and accepted/rejected decisions; a decided proposal that no longer matches is
+kept and marked `stale`.
+
+## wrap
+
+`wrap --proposal P001` refuses a proposal whose status is not `accepted`. Then it
+prints the `ct.py run` command and the wrapper script (`--script` prints only the
+script so it can be redirected into `clickthrough-tests/`). Set the flow's
+`test_file` to that script. For a proposal that targets a surface, add a flow for
+it first and pass `--flow F###`. The wrapper:
+
+1. records the start time,
+2. runs the existing test with a JUnit or JSON reporter writing into
+   `CT_EVIDENCE_DIR`,
+3. runs `ct-adopt.py from-junit|from-json` with `--since <start>` to write
+   `CT_ASSERTIONS_FILE`,
+4. exits with the test command's exit code (or the converter's, if the test command
+   succeeded), so a failing test run fails the flow even if conversion succeeded.
+
+| Runner | Reporter used |
+|---|---|
+| Playwright | `--reporter=junit`, `PLAYWRIGHT_JUNIT_OUTPUT_FILE` |
+| Cypress | `--reporter junit --reporter-options mochaFile=...` |
+| pytest | `--junitxml` |
+| Jest | `--json --outputFile` |
+| Vitest | `--reporter=json --outputFile` |
+| RSpec | `--format json --out` |
+| Go | `go test -count=1 -json` redirected to the report |
+
+`ct-adopt.py` does not run any of these tools itself and this pack has not been run
+against real Playwright, Cypress, Jest, Vitest, RSpec or Go installs: the flags
+follow each tool's documented options, so run the generated command once by hand
+before relying on it. A runner that is not installed fails the test command, the
+report never appears, and the flow fails with "test wrote no observed assertions".
+
+## from-junit and from-json
+
+```bash
+ct-adopt.py from-junit report.xml  --since 1730000000 --out "$CT_ASSERTIONS_FILE"
+ct-adopt.py from-json  report.json --since 2026-01-05T10:00:00Z
+```
+
+`from-json` recognises Jest/Vitest JSON, Playwright JSON, RSpec JSON and
+`go test -json` lines. Rules:
+
+- A report with **zero tests** is refused.
+- A report where **every test was skipped** is refused.
+- A report **older than `--since`** (by file modification time, and by the start time
+  inside the report where it has one) is refused as stale.
+- Skipped tests in an otherwise executed report are recorded as `passed: false`
+  ("skipped: the test did not run"), because a skipped test is not evidence. Pass
+  `--allow-skips` to leave them out; the count is printed on stderr, which the
+  runner keeps in `output.txt`.
+- JUnit `failure` and `error` and the other runners' failed states are `passed:
+  false`, with the failure message. A Playwright test that passed only after a
+  retry (`flaky`) is `passed: false`.
+- Duplicate test names are prefixed with their class or package.
+- A suite that cannot run (a Jest syntax error, a Go build failure, a Playwright
+  global error) becomes a failed observation rather than disappearing.
+- `--case-id` and `--check-id` attach those ids to every assertion.
+
+Text from reports is untrusted. Control characters, ANSI codes and bidirectional
+overrides are removed, whitespace is collapsed, secrets are redacted with the same
+`redact` the runner uses, names are capped at 200 characters and messages at 400,
+reports over 20 MB or with more than 2000 tests are refused, and XML with a
+`DOCTYPE` or `ENTITY` declaration is rejected. The result must pass the runner's own
+`assertion_problem` check before it is written.
+
+## Exit codes
+
+| Code | Meaning |
+|---|---|
+| 0 | Done. For `from-*`, assertions were written; failing tests are recorded as `passed: false`, not as an error. |
+| 1 | Missing or malformed input: unreadable or invalid `flows.yaml`, proposals file, report, `--since`; a proposal that is not accepted or not found. Nothing is written. |
+| 2 | Command line usage error (for example `--since` missing). |
+| 3 | The report is refused as evidence: zero tests, only skipped tests, stale, or too many tests. |
+
+A malformed `package.json` during `scan` is a warning, not an error.
