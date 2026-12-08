@@ -35,14 +35,16 @@ class EvalTest(unittest.TestCase):
     def test_benchmark_refuses_unmatched_or_single_runs(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / 'scores.csv'
-            columns = ['project', 'commit', 'harness', 'model', 'condition', 'truth_total', 'found', 'minutes', 'tokens']
-            rows = [['app', 'a', 'h', 'm', 'baseline', 10, 8, 2, 20], ['app', 'b', 'h', 'm', 'skills', 10, 10, 3, 30]]
+            columns = ['project', 'commit', 'harness', 'model', 'condition', 'truth_total', 'found', 'minutes', 'tokens', 'wrong_ready']
+            rows = [['app', 'a', 'h', 'm', 'baseline', 10, 8, 2, 20, 'no'], ['app', 'b', 'h', 'm', 'skills', 10, 10, 3, 30, 'no']]
             with path.open('w') as stream:
                 writer = csv.writer(stream)
                 writer.writerow(columns)
                 writer.writerows(rows)
             out = subprocess.run([sys.executable, str(ROOT / 'scripts/ct-benchmark.py'), str(path)], capture_output=True, text=True, check=True)
-            self.assertTrue(all(not c['comparison_ready'] for c in json.loads(out.stdout)))
+            cohorts = json.loads(out.stdout)
+            self.assertTrue(cohorts)  # an empty list would make the next check vacuous
+            self.assertTrue(all(not c['comparison_ready'] for c in cohorts))
 
 
 if __name__ == '__main__':
