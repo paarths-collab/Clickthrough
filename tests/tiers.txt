@@ -24,10 +24,13 @@ fast test_ct_pairs
 fast test_ct_prune
 fast test_ct_quick
 fast test_ct_receipt_binding
+fast test_ct_run_quick_binding
 fast test_ct_summary
 fast test_ct_visual
+fast test_demo_docs
 fast test_pack_workflow
 fast test_plugin_manifest
+fast test_quickstart_recipes
 fast test_report_template
 fast test_run_cost
 fast test_skill_guidance

@@ -161,8 +161,10 @@ names the folder, and each run's `output.txt` is kept there.
 
 - Results cover only the listed faults. They are not a general test-quality
   score: a test that catches every listed fault can still miss others.
-- Caught means "exited non-zero twice". A test that fails for an unrelated
-  reason (for example a crash caused by the fault breaking imports) still counts.
+- Caught means the test exited non-zero and recorded a failed assertion the
+  control also recorded, twice. A wrong check can still fail for an unrelated
+  reason; a crash with no such assertion (for example the fault breaking
+  imports) is `caught_without_assertion`, not caught.
 - The fault only exists in the copy. If the test talks to a server started from
   the original project, a shared database or a remote service, it does not see
   the fault and will report `missed`. The test command must start the product

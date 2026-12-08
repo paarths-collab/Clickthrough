@@ -177,3 +177,13 @@ P0 are walked from those captures instead of running a third time. Benchmark
 tooling: `experiment/score-run.py` builds score sheets from the answer key and
 refuses quotes that are not in the report; `experiment/run-cohort.py` runs a
 cohort headless through a runner you supply, with cost caps.
+
+`ct-repeat.py` stops the running test and still reports on Ctrl-C, SIGTERM or
+SIGHUP, and `--record` writes the verdict over all attempts to `flows.yaml` (a
+flaky flow as a failure). `ct-mutate.py` no longer counts a control that
+recorded a failed assertion as passed, or a crash after a placeholder assertion
+as caught. In the quick check a journey that stopped on a step that is not an
+assertion is not checked rather than failed, a malformed `sandbox_files` is a
+configuration error, and a used-up fault no longer excuses errors after the app
+recovered. The quickstart gains bad-day recipes. With `CI` set, `scripts/verify`
+fails when any step did not run.
