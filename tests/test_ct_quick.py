@@ -394,6 +394,29 @@ class FaultBookkeepingTests(unittest.TestCase):
         self.assertEqual(fault['hits'], 0)
         self.assertIsNone(faults.claim('POST', '/items'))
 
+    def test_a_fault_whose_times_are_used_up_stops_excusing_messages_once_a_request_passes_through(self):
+        handler, faults = self.route_handler({'action': 'error_response', 'method': 'POST', 'path': '/items', 'status': 503,
+                                              'times': 1, 'expect_errors': ['Save failed']})
+        faults.step = 3
+        handler(FakeRoute(FakeApp.origin + '/items', 'POST'))                   # the one injected 503
+        faults.record({'kind': 'console', 'message': 'Save failed: HTTP 503', 'url': ''})
+        faults.step = 4
+        faults.record({'kind': 'console', 'message': 'Save failed: still the first attempt', 'url': ''})
+        route = FakeRoute(FakeApp.origin + '/items', 'POST')                    # the retry reaches the server
+        handler(route)
+        self.assertEqual(route.outcome, 'continued')
+        faults.step = 9
+        faults.record({'kind': 'pageerror', 'message': 'Save failed: Unexpected token < in JSON', 'url': ''})
+        unexpected, _ = faults.resolve()
+        self.assertEqual([e['message'] for e in unexpected], ['Save failed: Unexpected token < in JSON'])
+        # Without a later request the fault is still the only explanation on offer, as before.
+        handler, faults = self.route_handler({'action': 'error_response', 'method': 'POST', 'path': '/items', 'status': 503,
+                                              'times': 1, 'expect_errors': ['Save failed']})
+        handler(FakeRoute(FakeApp.origin + '/items', 'POST'))
+        faults.step = 5
+        faults.record({'kind': 'console', 'message': 'Save failed: HTTP 503', 'url': ''})
+        self.assertEqual(faults.resolve()[0], [])
+
     def test_invalid_error_response_fields_are_rejected(self):
         base = {'action': 'error_response', 'method': 'POST', 'path': '/items', 'status': 503}
         read_steps([{'action': 'goto', 'path': '/'}, dict(base, times=1, expect_errors=['Save failed']),
