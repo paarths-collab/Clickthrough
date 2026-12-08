@@ -473,6 +473,249 @@ falls back to local execution. This container setup is for trusted application
 checks, not a hardened service for arbitrary hostile submitted code. A full run
 has a 10-minute container timeout. Local runs use per-action and boot timeouts.
 
+## Bad-day recipes
+
+These are starting points, not finished tests: change the selectors, paths and
+messages to match your app. Each one says what it proves and what it does not. Where
+a recipe needs an app with no earlier data it sets `"isolation": "per_flow"`, so the
+journey starts with a fresh app and an empty `CT_DATA_DIR`; an app that keeps
+its data anywhere else is not reset (see
+[Configure your application](#configure-your-application)).
+
+### Empty state
+
+```json
+{
+  "isolation": "per_flow",
+  "flows": [
+    {"id": "F101", "title": "A new account shows the empty state, not a blank page", "steps": [
+      {"action": "goto", "path": "/notes"},
+      {"action": "count", "selector": "#items li", "value": 0},
+      {"action": "text", "selector": "#empty", "value": "No notes yet."},
+      {"action": "usable", "selector": "#new-note"}]}
+  ]
+}
+```
+
+This shows that the empty list has its message and a way to add the first item,
+on an app that really started empty. It does not show that every other screen
+copes with no data.
+
+### Pagination
+
+```json
+{"id": "F102", "title": "The second page of notes opens and Back returns to the first", "steps": [
+  {"action": "goto", "path": "/notes"},
+  {"action": "count", "selector": "#items li", "value": 10},
+  {"action": "click", "selector": "#next"},
+  {"action": "count", "selector": "#items li", "value": 3},
+  {"action": "back"},
+  {"action": "count", "selector": "#items li", "value": 10}]}
+```
+
+This needs 13 notes to exist when the journey starts, for example from seed data
+that your app loads. It shows the first and the second page and that Back returns
+to the first; it does not show other page sizes, a page past the last one or what
+happens when records change while someone is paging. If paging does not add a
+history entry, `back` leaves the page instead.
+
+### Back after submit
+
+```json
+{
+  "isolation": "per_flow",
+  "flows": [
+    {"id": "F103", "title": "Going Back after a save does not add a second note", "steps": [
+      {"action": "goto", "path": "/notes/new"},
+      {"action": "fill", "selector": "#note", "value": "Back button"},
+      {"action": "click", "selector": "#save"},
+      {"action": "text", "selector": "#status", "value": "Saved"},
+      {"action": "back"},
+      {"action": "goto", "path": "/notes"},
+      {"action": "count", "selector": "#items li", "value": 1}]}
+  ]
+}
+```
+
+This shows that one save, followed by Back, leaves one record. It does not show
+what happens if the person then presses Save again on the restored form: that is
+a second, deliberate submit.
+
+### Refresh in the middle of a form
+
+```json
+{
+  "isolation": "per_flow",
+  "flows": [
+    {"id": "F104", "title": "A refresh half way through a form loses nothing that was saved", "steps": [
+      {"action": "goto", "path": "/notes/new"},
+      {"action": "fill", "selector": "#note", "value": "Half written"},
+      {"action": "reload"},
+      {"action": "count", "selector": "#items li", "value": 0},
+      {"action": "fill", "selector": "#note", "value": "Finished"},
+      {"action": "click", "selector": "#save"},
+      {"action": "text", "selector": "#status", "value": "Saved"}]}
+  ]
+}
+```
+
+This shows that a refresh does not break the form or save a half-written record.
+It does not show whether your app keeps the draft: `text` reads a page's text, not
+what is typed in a field, so assert on a message such as "Draft restored" if your
+app shows one.
+
+### Session lost in the middle of a form
+
+```json
+{
+  "sessions": {
+    "member": {"steps": [
+      {"action": "goto", "path": "/login?as=member"},
+      {"action": "text", "selector": "#session", "value": "Signed in as member"}]}
+  },
+  "flows": [
+    {"id": "F105", "title": "A save after the session is lost asks for sign-in", "signed_in": "member", "steps": [
+      {"action": "goto", "path": "/notes/new"},
+      {"action": "fill", "selector": "#note", "value": "Written before the session ended"},
+      {"action": "clear_cookies"},
+      {"action": "click", "selector": "#save"},
+      {"action": "text", "selector": "#message", "value": "Please sign in again."}]}
+  ]
+}
+```
+
+`clear_cookies` makes the browser lose its session; the session on the server is
+not ended. So this shows what the page does when the next request has no session,
+not what happens when the server expires a session.
+
+### Sign-out really ends the session
+
+```json
+{"id": "F106", "title": "An old session cookie no longer works after sign-out", "steps": [
+  {"action": "goto", "path": "/login?as=member"},
+  {"action": "save_cookies", "label": "signed-in"},
+  {"action": "click", "selector": "#signout"},
+  {"action": "text", "selector": "h1", "value": "Sign in"},
+  {"action": "restore_cookies", "label": "signed-in"},
+  {"action": "denied", "path": "/notes", "redirect_to": "/login"}]}
+```
+
+This shows that a cookie copied before sign-out is refused afterwards. It does
+not show that other sessions of the same account, or other devices, are ended.
+See [Sign-out really ends the session](multi-user.md#sign-out-really-ends-the-session).
+
+### Slow save shows progress
+
+```json
+{"id": "F107", "title": "A slow save shows progress, then confirms", "steps": [
+  {"action": "goto", "path": "/notes/new"},
+  {"action": "delay_request", "method": "POST", "path": "/items", "ms": 3000, "times": 1},
+  {"action": "fill", "selector": "#note", "value": "Slow note"},
+  {"action": "click", "selector": "#save"},
+  {"action": "text", "selector": "#status", "value": "Saving…"},
+  {"action": "text", "selector": "#status", "value": "Saved"}]}
+```
+
+This shows that the page tells the person something while the request is held. The
+request is held before it reaches your server, so a server that is itself slow is
+not tested. See [faults](#bad-day-checks-faults-and-accessibility).
+
+### Server error, then retry
+
+```json
+{
+  "isolation": "per_flow",
+  "flows": [
+    {"id": "F108", "title": "A busy server on the first try, then one saved note", "steps": [
+      {"action": "goto", "path": "/notes/new"},
+      {"action": "error_response", "method": "POST", "path": "/items", "status": 503, "times": 1, "expect_errors": ["Save failed"]},
+      {"action": "fill", "selector": "#note", "value": "Busy server"},
+      {"action": "click", "selector": "#save"},
+      {"action": "text", "selector": "#status", "value": "Saved"},
+      {"action": "reload"},
+      {"action": "count", "selector": "#items li", "value": 1}]}
+  ]
+}
+```
+
+This shows that one injected 503 is retried and ends with one record. The error
+is answered inside the browser, so nothing reaches your server, and the injected
+body has no `Retry-After` header.
+
+### Duplicate submit
+
+```json
+{
+  "isolation": "per_flow",
+  "flows": [
+    {"id": "F109", "title": "A double-clicked Save creates one note", "steps": [
+      {"action": "goto", "path": "/notes/new"},
+      {"action": "fill", "selector": "#note", "value": "Once only"},
+      {"action": "submit_twice", "selector": "#save"},
+      {"action": "text", "selector": "#status", "value": "Saved"},
+      {"action": "reload"},
+      {"action": "count", "selector": "#items li", "value": 1}]}
+  ]
+}
+```
+
+This shows that one timing of two clicks produced one record. It does not prove
+that no race exists: the timing is whatever the browser did in that run. See
+[Keyboard, duplicate submit and signed-in sessions](#keyboard-duplicate-submit-and-signed-in-sessions).
+
+### Keyboard only
+
+```json
+{"id": "F110", "title": "The settings dialog opens and closes from the keyboard", "steps": [
+  {"action": "goto", "path": "/"},
+  {"action": "press", "key": "Tab", "times": 3},
+  {"action": "focused", "selector": "#open-settings"},
+  {"action": "press", "key": "Enter"},
+  {"action": "focused", "selector": "#settings-name"},
+  {"action": "press", "key": "Escape"},
+  {"action": "focused", "selector": "#open-settings"}]}
+```
+
+This shows that these keys reach and operate these controls. It is not a
+keyboard-accessibility audit: visible focus, focus traps elsewhere and screen
+reader behaviour need a person. See
+[Keyboard, duplicate submit and signed-in sessions](#keyboard-duplicate-submit-and-signed-in-sessions).
+
+### Upload limits
+
+```json
+{"id": "F111", "title": "An oversized file and an empty file are both refused", "steps": [
+  {"action": "goto", "path": "/notes/new"},
+  {"action": "upload", "selector": "#attachment", "files": [{"name": "too-big.pdf", "mime": "application/pdf", "bytes": 10485761}]},
+  {"action": "click", "selector": "#send"},
+  {"action": "text", "selector": "#error", "value": "Files can be at most 10 MB."},
+  {"action": "upload", "selector": "#attachment", "files": [{"name": "empty.txt", "mime": "text/plain", "bytes": 0}]},
+  {"action": "click", "selector": "#send"},
+  {"action": "text", "selector": "#error", "value": "The file is empty."}]}
+```
+
+The files are generated in memory, so no fixture file is needed. This shows how
+the app handles size, name and declared type. The content is a repeating text
+pattern, not a valid PDF or image, so it does not test parsing, virus scanning or
+what a real file does to the server.
+
+### Breakpoints
+
+```json
+{"id": "F112", "title": "The note list fits a phone and a desktop", "viewports": [
+  {"name": "phone", "width": 390, "height": 844, "mobile": true},
+  {"name": "desktop", "width": 1280, "height": 800}],
+ "steps": [
+  {"action": "goto", "path": "/notes"},
+  {"action": "usable", "selector": "#save"},
+  {"action": "fits"}]}
+```
+
+This runs the journey once per size and fails if the page scrolls sideways at
+either. A pass at one size says nothing about the others, and `fits` does not
+check overlap, clipped text or touch-target size. See
+[Breakpoints and sideways scrolling](#breakpoints-and-sideways-scrolling).
+
 ## Read and compare results
 
 ```bash
@@ -489,6 +732,18 @@ Use `--flow F001` to rerun one selected journey; the report records selected and
 configured counts. Reports also bind the configuration and explicitly declared
 `sandbox_files` to hashes; this is not a fingerprint of undeclared project files.
 Output folders must be empty, so reruns never erase earlier evidence.
+
+`report.html` links screenshots, recordings and traces, so it is not shareable
+as it is. `python .clickthrough/bin/ct.py export --from-browser-run
+.clickthrough/runs/check-2 --out .clickthrough/shared/browser-check.md` writes a
+Markdown version from the folder's `summary.json`: status and mode, the note that
+only configured checks ran, and for each journey its status, error, warnings,
+steps and accessibility counts, plus the comparison when there is one. Captures
+are counted as withheld, never named or linked; text typed into the page becomes
+`<entered text>`, the project and home folders `<project>` and `<home>`, and
+credential patterns are masked. It never overwrites a file. Review it for personal
+data and unknown secrets before sharing: no pattern-based scanner removes
+everything sensitive. See "Compare reports and share evidence" in [the runner guide](runner.md).
 
 ### Exit codes
 

@@ -188,8 +188,8 @@ class BadDayConfigTests(unittest.TestCase):
             {'action': 'delay_request', 'method': 'POST', 'path': '/items', 'ms': 2500},
             {'action': 'clear_faults'}, {'action': 'accessibility', 'impact': 'critical'}])
         self.assertEqual(len(data['flows'][0]['steps']), 8)
-        self.assertEqual(len(quick.read_config(ROOT / 'examples/bad-day/broken.json')['flows']), 7)
-        self.assertEqual(len(quick.read_config(ROOT / 'examples/bad-day/fixed.json')['flows']), 7)
+        self.assertEqual(len(quick.read_config(ROOT / 'examples/bad-day/broken.json')['flows']), 8)
+        self.assertEqual(len(quick.read_config(ROOT / 'examples/bad-day/fixed.json')['flows']), 8)
 
     def test_invalid_fault_and_accessibility_steps_are_rejected(self):
         bad = [
@@ -393,6 +393,29 @@ class FaultBookkeepingTests(unittest.TestCase):
         self.assertIs(faults.claim('POST', '/items'), fault)     # still being handled: no hit recorded yet
         self.assertEqual(fault['hits'], 0)
         self.assertIsNone(faults.claim('POST', '/items'))
+
+    def test_a_fault_whose_times_are_used_up_stops_excusing_messages_once_a_request_passes_through(self):
+        handler, faults = self.route_handler({'action': 'error_response', 'method': 'POST', 'path': '/items', 'status': 503,
+                                              'times': 1, 'expect_errors': ['Save failed']})
+        faults.step = 3
+        handler(FakeRoute(FakeApp.origin + '/items', 'POST'))                   # the one injected 503
+        faults.record({'kind': 'console', 'message': 'Save failed: HTTP 503', 'url': ''})
+        faults.step = 4
+        faults.record({'kind': 'console', 'message': 'Save failed: still the first attempt', 'url': ''})
+        route = FakeRoute(FakeApp.origin + '/items', 'POST')                    # the retry reaches the server
+        handler(route)
+        self.assertEqual(route.outcome, 'continued')
+        faults.step = 9
+        faults.record({'kind': 'pageerror', 'message': 'Save failed: Unexpected token < in JSON', 'url': ''})
+        unexpected, _ = faults.resolve()
+        self.assertEqual([e['message'] for e in unexpected], ['Save failed: Unexpected token < in JSON'])
+        # Without a later request the fault is still the only explanation on offer, as before.
+        handler, faults = self.route_handler({'action': 'error_response', 'method': 'POST', 'path': '/items', 'status': 503,
+                                              'times': 1, 'expect_errors': ['Save failed']})
+        handler(FakeRoute(FakeApp.origin + '/items', 'POST'))
+        faults.step = 5
+        faults.record({'kind': 'console', 'message': 'Save failed: HTTP 503', 'url': ''})
+        self.assertEqual(faults.resolve()[0], [])
 
     def test_invalid_error_response_fields_are_rejected(self):
         base = {'action': 'error_response', 'method': 'POST', 'path': '/items', 'status': 503}
@@ -723,6 +746,43 @@ class MultiUserConfigTests(unittest.TestCase):
             finally:
                 os.chdir(cwd)
                 quick.run_browser = original
+
+
+    def test_a_wrong_type_anywhere_in_the_config_is_a_config_error_never_a_traceback(self):
+        import os
+        good_flow = {'id': 'F001', 'title': 't', 'steps': [GOTO, TITLE]}
+        base = {'version': 1, 'base_url': 'http://127.0.0.1:4319', 'start': ['python3', 'app.py'], 'flows': [good_flow]}
+        top = [('sandbox_files', v) for v in (5, [5], [None], [''], {'a': 1}, 'app.py', [['app.py']])]
+        top += [(key, v) for key in ('isolation', 'sessions', 'version', 'base_url', 'start', 'flows')
+                for v in (5, None, [5], {'a': 1}, 'x', [None], True)]
+        flow_fields = [(key, v) for key in ('viewports', 'signed_in', 'actors', 'steps', 'id')
+                       for v in (5, None, [5], {'a': 1}, 'x', [None], True)]
+        cases = [dict(base, **{k: v}) for k, v in top]
+        cases += [dict(base, flows=[dict(good_flow, **{k: v})]) for k, v in flow_fields]
+        cases += [[], 'flows', dict(base, flows=[5]), dict(base, flows=[dict(good_flow, steps=[GOTO, 5])])]
+        started = []
+        original, cwd = quick.run_browser, Path.cwd()
+        quick.run_browser = lambda *a: started.append(a)
+        try:
+            for config in cases:
+                with self.subTest(config=config), tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp).resolve()
+                    (root / 'app.py').write_text('')
+                    (root / 'clickthrough.json').write_text(json.dumps(config))
+                    os.chdir(root)
+                    stderr = io.StringIO()
+                    with contextlib.redirect_stderr(stderr):
+                        code = quick.main(['check', '--mode', 'local', '--output', str(root / 'out')])
+                    os.chdir(cwd)
+                    if started:     # accepted: then it must have been a valid configuration
+                        started.clear()
+                        quick.read_config(root / 'clickthrough.json')
+                        continue
+                    self.assertEqual(code, 2, stderr.getvalue())
+                    self.assertIn('Clickthrough: ', stderr.getvalue())
+        finally:
+            os.chdir(cwd)
+            quick.run_browser = original
 
 
 class ClockBookkeepingTests(unittest.TestCase):
@@ -1951,6 +2011,24 @@ class HistoryAndCookieTests(unittest.TestCase):
                 self.assertEqual(flow['status'], 'not_checked')
                 self.assertIn(f'{action}: not checked: there is no page of the app to go {action} to', flow['error'])
                 self.assertEqual([e['status'] for e in flow['step_log']], ['done', 'not checked', 'not run'])
+
+    def test_a_journey_stopped_on_a_step_that_is_not_an_assertion_reads_as_not_checked_at_the_gate(self):
+        # `back` is not an assertion step, so the journey-level entry is the one that carries the stop.
+        for steps in ([GOTO, {'action': 'back'}, TITLE], [GOTO, {'action': 'back'}]):
+            with self.subTest(steps=len(steps)):
+                flow, _, _ = self.run_steps(steps)
+                self.assertEqual(flow['status'], 'not_checked')
+                entries = quick.flow_assertions({'status': 'not_checked', 'flows': [flow]}, 'F001')
+                failed = [e for e in entries if not e['passed']]
+                self.assertTrue(any(e['expected'].startswith('journey F001 runs to the end') for e in failed))
+                self.assertEqual([e.get('outcome') for e in failed], ['not_checked'] * len(failed))
+                receipt = {'status': 'fail', 'assertions': entries}
+                self.assertIsNotNone(ct_core.not_checked_reasons(receipt))   # the gate: not checked, not failed
+        # A journey that failed outside an assertion step stays an observed failure.
+        flow, _, _ = self.run_steps([GOTO, TITLE], FakeApp({'/': (500, '/', {'h1': 'Notes'})}))
+        entries = quick.flow_assertions({'status': 'fail', 'flows': [flow]}, 'F001')
+        self.assertNotIn('outcome', entries[-1])
+        self.assertIsNone(ct_core.not_checked_reasons({'status': 'fail', 'assertions': entries}))
 
 
 class SelectAndUploadTests(unittest.TestCase):

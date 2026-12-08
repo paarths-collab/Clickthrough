@@ -544,6 +544,8 @@ def read_config(path):
         raise ValueError('isolation must be "run" (one app process for the whole run, the default) or "per_flow" '
                          '(a fresh app process and data folder for each journey)')
     declared = data.get('sandbox_files', [])
+    if not isinstance(declared, list) or not all(isinstance(name, str) and name.strip() for name in declared):
+        raise ValueError('sandbox_files must be a list of project-relative file paths, such as ["app.py"]')
     for flow in data['flows']:
         for step in flow['steps']:
             for file in step.get('files', []) if step.get('action') == 'upload' else []:
@@ -560,8 +562,11 @@ class Faults:
     fired: the exact request a fault failed or dropped, requests that failed
     while the browser was offline, the browser's own "Failed to load resource"
     message for those requests, and messages that contain a string the test
-    declared in expect_errors while that fault was active. Everything else,
-    including every HTTP error, stays an unexpected error.
+    declared in expect_errors while that fault was active. A fault limited by
+    times stops being active for expect_errors once a request it would have
+    matched reaches the server: what happens after the app recovered is not
+    explained by the fault. Everything else, including every HTTP error, stays
+    an unexpected error.
     """
 
     def __init__(self):
@@ -580,7 +585,7 @@ class Faults:
 
     def declare(self, step):
         fault = {'id': len(self.faults) + 1, 'action': step['action'], 'start': self.step, 'end': None, 'hits': 0,
-                 'claimed': 0, 'urls': [], 'requests': [], 'expect_errors': list(step.get('expect_errors', []))}
+                 'claimed': 0, 'spent_at': None, 'urls': [], 'requests': [], 'expect_errors': list(step.get('expect_errors', []))}
         fault.update({k: step[k] for k in ('method', 'path', 'ms', 'status', 'times') if k in step})
         self.faults.append(fault)
         self.events.append({'kind': 'fault', 'step': self.step, 'id': fault['id'], 'fault': fault['action'],
@@ -593,7 +598,15 @@ class Faults:
         fault = self.match(method, path)
         if fault:
             fault['claimed'] += 1
-        return fault
+            return fault
+        for spent in self.faults:
+            # times used up (and every faulted request handled), and this request goes to the real server: messages
+            # from here on are not the fault's doing.
+            if spent['spent_at'] is None and spent['end'] is None and spent['action'] in REQUEST_FAULTS \
+                    and spent['method'] == method and fnmatch.fnmatchcase(path, spent['path']) \
+                    and spent['claimed'] >= spent.get('times', float('inf')) and spent['hits'] >= spent['claimed']:
+                spent['spent_at'] = len(self.events)
+        return None
 
     def lift(self, action):
         kinds = ('offline',) if action == 'online' else REQUEST_FAULTS
@@ -648,9 +661,12 @@ class Faults:
                         and any(r is request for r in fault['requests']) and event.get('status') == fault['status']:
                     event['expected_by'] = fault['id']
                     break
-        for event in (e for e in errors if e['kind'] in ('console', 'pageerror')):
+        for position, event in enumerate(self.events):
+            if event['kind'] not in ('console', 'pageerror'):
+                continue
             message = str(event.get('message'))
-            candidates = [f for f in self.faults if f['hits'] and self._active(f, event['step'])]
+            candidates = [f for f in self.faults if f['hits'] and self._active(f, event['step'])
+                          and (f['spent_at'] is None or position < f['spent_at'])]
             if message.startswith('Failed to load resource') and ('net::ERR_' in message or 'a status of ' in message):
                 for fault in candidates:
                     injected = fault['action'] == 'error_response'
@@ -1659,8 +1675,11 @@ def one_flow_assertions(flow):
         item.update({k: step[k] for k in ID_FIELDS if k in step})
         out.append(item)
     if flow['status'] != 'pass' and not any(not a['passed'] and a['observed'] == flow.get('error') for a in out):
+        # A journey that stopped on a step that could not run (a click, a back with no history) is unverified, not a
+        # product failure: the gate reads outcome, and without it this entry would count as an observed failure.
         out.append({'expected': f'journey {flow["id"]} runs to the end with no unexpected browser error and every injected '
-                                'fault triggered', 'observed': flow.get('error') or flow['status'], 'passed': False})
+                                'fault triggered', 'observed': flow.get('error') or flow['status'], 'passed': False,
+                    **({'outcome': 'not_checked'} if flow['status'] == 'not_checked' else {})})
     # Recorded, not failed: clock flags stay on their assertion, unchecked frames on the accessibility assertion.
     flags = {f.get('message') for f in (flow.get('clock') or {}).get('flags', [])} \
         | {frame_warning(a) for a in flow.get('accessibility', [])}

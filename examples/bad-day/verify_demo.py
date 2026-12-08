@@ -10,11 +10,12 @@ root = Path(__file__).resolve().parents[2]
 output = Path(tempfile.mkdtemp(prefix='clickthrough-bad-day-'))
 mode = os.environ.get('CT_DEMO_MODE', 'local')
 image = os.environ.get('CT_DEMO_IMAGE')
-# F004, F006 and F007 are controls: they pass in both variants. F004 shows that an expected fault error does not
-# fail a flow; F006 operates the settings dialog from the keyboard alone; F007 injects one 503 and retries.
+# F004, F006, F007 and F008 are controls: they pass in both variants. F004 shows that an expected fault error does not
+# fail a flow; F006 operates the settings dialog from the keyboard alone; F007 injects one 503 and retries; F008 has
+# the server refuse a double submit with an expected 409, removes one named cookie, and checks a page with an iframe.
 expected = {'broken': {'F001': 'fail', 'F002': 'fail', 'F003': 'fail', 'F004': 'pass', 'F005': 'fail', 'F006': 'pass',
-                       'F007': 'pass'},
-            'fixed': {f'F00{n}': 'pass' for n in range(1, 8)}}
+                       'F007': 'pass', 'F008': 'pass'},
+            'fixed': {f'F00{n}': 'pass' for n in range(1, 9)}}
 for variant, statuses in expected.items():
     command = [sys.executable, str(root / 'scripts/ct.py'), 'check', '--mode', mode,
                '--config', f'examples/bad-day/{variant}.json', '--output', str(output / variant)]
@@ -25,11 +26,18 @@ for variant, statuses in expected.items():
     assert {f['id']: f['status'] for f in summary['flows']} == statuses, summary
     injected = next(f for f in summary['flows'] if f['id'] == 'F007')['faults'][0]
     assert (injected['action'], injected['status'], injected['hits']) == ('error_response', 503, 1), injected
+    order = next(f for f in summary['flows'] if f['id'] == 'F008')
+    events = json.loads((output / variant / 'F008/events.json').read_text())
+    refused = [e for e in events if e['kind'] == 'http' and e.get('status') == 409]
+    assert [e.get('expected_by') for e in refused] == ['submit_twice step 4'], refused   # one refusal, and expected
+    [axe] = order['accessibility']
+    assert (axe['failing'], axe['frames_not_checked']) == (0, 1), axe     # the help iframe is counted, not checked
+    assert any('1 frame(s) on it were not checked' in w for w in order.get('warnings', [])), order
     if variant == 'broken':
         errors = {f['id']: f.get('error', '') for f in summary['flows']}
         assert 'Actual value: 2' in errors['F001'], errors['F001']  # the duplicate record
         assert 'button-name' in errors['F002'] and 'label' in errors['F002'], errors['F002']
         assert 'Saving' in errors['F003'], errors['F003']
         assert 'Actual value: 2' in errors['F005'], errors['F005']  # both clicks of the double click were saved
-print('Verified: 4/4 seeded bad-day defects detected; the 3 control flows pass; all 7 pass after corrections.')
+print('Verified: 4/4 seeded bad-day defects detected; the 4 control flows pass; all 8 pass after corrections.')
 print('Reports: ' + str(output))

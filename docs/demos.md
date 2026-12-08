@@ -8,18 +8,20 @@ state than expected, or if a failure has a different cause than the planted bug.
 
 These are synthetic fixtures. They show that the checks can catch these defects;
 they are not evidence of performance on arbitrary projects. The apps run trusted
-demo code on loopback with a bare query-string or `/login?as=NAME` "sign-in", which
-is not a real authentication implementation. None of them calls a model or a paid
+demo code on loopback with a bare query-string or `/login?as=NAME` "sign-in", and
+in `multi-user` a sign-in form whose fixed synthetic passphrase the check reads
+from an environment variable (`value_env`); none of these is a real
+authentication implementation. None of them calls a model or a paid
 service.
 
 | | `examples/quickstart/` | `examples/bad-day/` | `examples/multi-user/` |
 |---|---|---|---|
-| Plants | F001 a saved note vanishes on reload; F002 another user sees a private note; F003 a mobile overlay covers Save | F001 a save whose response is lost and then retried creates a duplicate; F002 an unlabelled field and an unnamed close button in a dialog; F003 a slow save shows no progress message | F001 another team's note opens by URL and can be changed by URL (the second part is not reached in the broken run, see Limits); F003 two simultaneous saves both win and the second overwrites the first; F004 no warning before the session expires |
-| Control flow | none | F004: offline save, reconnect, retry (passes in both variants) | F002: a colleague's saved change shows after reload (passes in both variants) |
-| Demonstrates | persistence, user isolation, mobile layout | `drop_response`, `delay_request`, `offline`/`online`, `clear_faults`, `accessibility` (axe-core 4.10.3) | several actors with their own browser contexts, `denied`, `together`, `clock_install`/`clock_advance`, the "browser clock only" flag |
+| Plants | F001 a saved note vanishes on reload; F002 another user sees a private note; F003 a mobile overlay covers Save | F001 a save whose response is lost and then retried creates a duplicate; F002 an unlabelled field and an unnamed close button in a dialog; F003 a slow save shows no progress message; F005 a double-clicked Save creates two records | F001 another team's note opens by URL and can be changed by URL (the second part is not reached in the broken run, see Limits); F003 two simultaneous saves both win and the second overwrites the first; F004 no warning before the session expires; F005 signing out leaves the session valid on the server |
+| Control flows | none | F004: offline save, reconnect, retry; F006: the settings dialog opened, closed and refocused from the keyboard alone; F007: a save answered 503 once, then retried; F008: a double-clicked order refused once with an expected 409, one named cookie removed, a page with an iframe checked (all pass in both variants) | F002: a colleague's saved change shows after reload (passes in both variants) |
+| Demonstrates | persistence, user isolation, mobile layout | `drop_response`, `delay_request`, `offline`/`online`, `clear_faults`, `accessibility` (axe-core 4.10.3), `submit_twice` (with and without `expect_status`), `press`/`focused`, `error_response` with `times`, `clear_cookies` with `name`, `accessibility` on a page with an iframe (counted as not checked) | several actors with their own browser contexts, `denied`, `together`, `clock_install`/`clock_advance`, the "browser clock only" flag, `sessions` signed in once and reused with `signed_in`, a passphrase from `value_env` kept out of every file, `back`/`forward`, `save_cookies`/`restore_cookies` |
 | Port | 4318 | 4319 | 4320 |
-| Broken run | 3 flows fail | F001, F002, F003 fail; F004 passes | F001, F003, F004 fail; F002 passes |
-| Fixed run | 3 flows pass | 4 flows pass | 4 flows pass; F004 carries a "browser clock only" warning |
+| Broken run | 3 flows fail | F001, F002, F003, F005 fail; F004, F006, F007, F008 pass | F001, F003, F004, F005 fail; F002 passes |
+| Fixed run | 3 flows pass | 8 flows pass | 5 flows pass; F004 carries a "browser clock only" warning |
 | Reference | [quickstart](quickstart.md) | [quickstart](quickstart.md#bad-day-checks-faults-and-accessibility) | [multi-user](multi-user.md) |
 
 ## Run locally
@@ -57,8 +59,10 @@ CT_DEMO_MODE=docker python examples/multi-user/verify_demo.py
 ```
 
 `CT_DEMO_IMAGE=NAME` selects another image (the default is
-`clickthrough-browser:1.58.0`). Rebuild the image after updating the pack: it
-contains the vendored axe-core and the runner.
+`clickthrough-browser:1.58.0`). The image holds only Playwright and its browsers:
+each run copies the runner and the vendored axe-core into the container's read-only
+project snapshot and refuses results from any other runner, so the image needs
+rebuilding only when the Playwright pin changes.
 
 ## In CI
 
@@ -81,7 +85,7 @@ is therefore still pending.
 | | quickstart | bad-day | multi-user |
 |---|---|---|---|
 | Local, real browser | passed once | passed 4 of 4 runs | passed 4 of 4 runs |
-| Docker | not run | not run | not run |
+| Docker (local image `clickthrough-browser:1.58.0`, macOS arm64) | passed 1 of 1 runs | passed 3 of 3 runs, the last two with F008 | passed 1 of 1 runs |
 | In GitHub Actions | quickstart job existed before; not re-run here | not run | not run |
 | Wall time (local, both variants) | about 38 s | 40-86 s | 45-79 s |
 
@@ -108,9 +112,11 @@ with a throwaway journey, not part of the demos).
 | bad-day | F001 duplicate record | step 10, `count` of `#items li` was 2, not 1 |
 | bad-day | F002 accessibility | step 5, axe-core: `button-name` and `label`, both critical (step 2, before the dialog opens, is clean) |
 | bad-day | F003 no progress message | step 5, `#status` never showed "Saving…" |
+| bad-day | F005 double-clicked Save | step 6, `count` of `#items li` was 2, not 1 |
 | multi-user | F001 tenant isolation | step 5 `[bob]`, `denied`: GET answered 200 |
 | multi-user | F003 lost update | step 11 `[alice]`, `#revisions li` was 3, not 2 (both saves accepted) |
 | multi-user | F004 no expiry warning | step 5 `[alice]`, warning text never appeared |
+| multi-user | F005 sign-out not ended on the server | step 12 `[alice]`, `denied`: with the saved cookie put back, the note was served instead of a redirect to /login |
 
 Limits worth knowing:
 
