@@ -69,6 +69,21 @@ reasonable user would expect and note it in `decisions.md`. Judge by the
 result, not the message (guide: what the user sees, what was saved, it
 lasts, side effects).
 
+Give every case a `source`: the document path, the ticket, "described by
+<role>", or `assumption` when you inferred it. Assumptions are allowed but
+stay unapproved.
+
+**Approval.** A P0 expectation counts only once a person has approved it.
+Show the human the P0 expectations (with their sources) in one list, once,
+and after they agree run
+`python3 .clickthrough/bin/ct-approve.py cases --by "<who, where>" <ids>`
+(or `--all`). Never run it on your own judgement, and never write
+`approved_by` or `approved_on` by hand. If a test fails, do not edit an
+approved expectation to match the product: the failure is the finding.
+Changing an approved expectation is an error in `ct-check.py` until the
+human approves the new text; ask them, and say why it changed. In `auto`
+mode, leave cases unapproved and report them as unapproved.
+
 ## 5. Write, run, record
 
 - Write the cases as a table-driven test: one row per case, in
@@ -124,7 +139,9 @@ code; failures are `likely_broken` with a confidence.
 ## Machine-readable cards and coverage
 
 Use `.clickthrough/templates/case-card.yaml`: each card has `id` and a nonempty
-`cases` list of `{id, flow, expectation}`. Each flow must cover that component or
+`cases` list of `{id, flow, expectation, source}`, plus `approved_by` and
+`approved_on` once `ct-approve.py` records an approval (section 4). Case ids
+must be unique across all cards. Each flow must cover that component or
 workflow. Record observations with the matching `case_ids` in the runner's
 assertions. Keep narrative notes in a separate Markdown file if useful.
 

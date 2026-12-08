@@ -1,5 +1,6 @@
 """Tests for scripts/ct-check.py: the registry validator, coverage and verdict."""
 import copy
+import importlib.util
 import json
 import os
 import subprocess
@@ -14,6 +15,18 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CHECK = os.path.join(ROOT, "scripts", "ct-check.py")
 sys.path.insert(0, os.path.join(ROOT, "scripts"))
 from ct_core import CATEGORIES, identity, digest, flow_digest, atomic_json
+_spec = importlib.util.spec_from_file_location("ct_check", CHECK)
+CT = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(CT)
+APPROVE = os.path.join(ROOT, "scripts", "ct-approve.py")
+APPROVED = {"source": "README.md", "approved_by": "fixture approver", "approved_on": "2026-01-01"}
+
+
+def approve_fixture(root, registry):
+    """Pin every case as approved by the fixture approver (what ct-approve.py records)."""
+    pins = {c["id"]: {"approved_by": c["approved_by"], "approved_on": c["approved_on"], "sha256": CT.case_pin(c)}
+            for _, card in CT.load_cards(root, registry) for c in card["cases"] if c.get("approved_by")}
+    (root / CT.APPROVALS).write_text(yaml.safe_dump({"version": 1, "cases": pins}))
 
 BASE = {
     "version": 1,
@@ -32,7 +45,7 @@ BASE = {
 
 
 class CheckTest(unittest.TestCase):
-    def run_check(self, registry, stage="evaluate", inventory=None, files=("README.md", "t/F1.test.js"), bugs=None, mutate=None, extra_args=()):
+    def run_check(self, registry, stage="evaluate", inventory=None, files=("README.md", "t/F1.test.js"), bugs=None, mutate=None, extra_args=(), approve=True):
         registry = copy.deepcopy(registry)
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -47,7 +60,8 @@ class CheckTest(unittest.TestCase):
                     matching = next((f["id"] for f in registry.get("flows", []) if entity["id"] in f.get("surfaces", []) or entity["id"] == f.get("goal")), "F1")
                     path = root / card
                     path.parent.mkdir(parents=True, exist_ok=True)
-                    path.write_text(yaml.safe_dump({"id": entity["id"], "cases": [{"id": entity["id"] + "-C1", "flow": matching, "expectation": "home visible"}]}))
+                    case = {"id": entity["id"] + "-C1", "flow": matching, "expectation": "home visible", **(APPROVED if approve else {})}
+                    path.write_text(yaml.safe_dump({"id": entity["id"], "cases": [case]}))
             if bugs is None:
                 bugs = []
                 for f in registry.get("flows", []):
@@ -75,6 +89,8 @@ class CheckTest(unittest.TestCase):
                 evidence = [p for p in last.get("evidence", []) if (root / p).is_file()]
                 atomic_json(root / last["result"], {"version": 1, **source, "flow_id": f["id"], "flow_sha256": flow_digest(f), "status": f["status"], "run_id": "r1", "test_file": f.get("test_file"), "test_sha256": digest(root / f["test_file"]) if f.get("test_file") and (root / f["test_file"]).is_file() else "", "environment": {"target": "local"}, "recorded_at": "2026-01-01T00:00:00Z", "command": ["test"], "exit_code": 0 if f["status"] == "pass" else 1, "assertions": [{"expected": "home visible", "observed": "home", "passed": f["status"] == "pass", "case_ids": [e["id"] + "-C1" for e in registry.get("surfaces", []) + registry.get("goals", []) if e["id"] in f.get("surfaces", []) or e["id"] == f.get("goal")]}], "artifacts": [{"path": p, "sha256": digest(root / p)} for p in evidence]})
             (root / ".clickthrough/flows.yaml").write_text(yaml.safe_dump(registry))
+            if approve:
+                approve_fixture(root, registry)
             if mutate:
                 mutate(root)
             out = subprocess.run([sys.executable, CHECK, "--stage", stage, *extra_args], cwd=tmp, capture_output=True, text=True)
@@ -338,6 +354,86 @@ class CheckTest(unittest.TestCase):
         code, out = self.run_check(BASE, mutate=change)
         self.assertEqual(code, 1)
         self.assertIn('double is contract evidence only', out)
+
+    # ---- approved expectations (docs/approved-rules.md) ------------------
+    @staticmethod
+    def edit_card(root, **changes):
+        path = root / '.clickthrough/cases/S1.yaml'
+        card = yaml.safe_load(path.read_text())
+        for key, value in changes.items():
+            if value is None:
+                card['cases'][0].pop(key, None)
+            else:
+                card['cases'][0][key] = value
+        path.write_text(yaml.safe_dump(card))
+
+    @staticmethod
+    def approve_cli(root, *args):
+        return subprocess.run([sys.executable, APPROVE, *args, '--file', str(root / '.clickthrough/flows.yaml')],
+                              capture_output=True, text=True)
+
+    def test_approved_cards_pass(self):
+        code, out = self.run_check(BASE, extra_args=['--json', '--require-ready'])
+        self.assertEqual(code, 0, out)
+        result = json.loads(out)
+        self.assertEqual(result['verdict'], 'READY')
+        self.assertEqual(result['approvals']['unapproved_cases'], [])
+
+    def test_edited_expectation_without_reapproval_is_an_error(self):
+        code, out = self.run_check(BASE, mutate=lambda r: self.edit_card(r, expectation='home may be blank'))
+        self.assertEqual(code, 1, out)
+        self.assertIn('ERROR case S1-C1', out)
+        self.assertIn('changed since fixture approver approved it', out)
+        # Changing the named approver in the card is not a re-approval either.
+        code, out = self.run_check(BASE, mutate=lambda r: self.edit_card(r, approved_by='someone else'))
+        self.assertEqual(code, 1, out)
+        self.assertIn('ERROR case S1-C1', out)
+
+    def test_explicit_reapproval_names_the_approver_and_clears_the_error(self):
+        results = []
+        def change(root):
+            self.edit_card(root, expectation='home lists recent items')
+            results.append(self.approve_cli(root, 'cases', 'S1-C1', '--by', 'product owner, in chat'))
+        code, out = self.run_check(BASE, mutate=change)
+        self.assertEqual(results[0].returncode, 0, results[0].stdout + results[0].stderr)
+        self.assertIn('re-approved', results[0].stdout)
+        self.assertEqual((code, self.verdict(out)), (0, 'READY'), out)
+
+    def test_unapproved_p0_blocks_ready_but_is_not_invalid_data(self):
+        results = []
+        def change(root):
+            self.edit_card(root, source='assumption', approved_by=None, approved_on=None)
+            path = root / CT.APPROVALS
+            pins = yaml.safe_load(path.read_text())
+            del pins['cases']['S1-C1']
+            path.write_text(yaml.safe_dump(pins))
+            results.append(self.approve_cli(root, 'cases', 'S1-C1', '--by', 'product owner'))
+        code, out = self.run_check(BASE, mutate=change, extra_args=['--require-ready'])
+        self.assertEqual(results[0].returncode, 1, 'an assumption cannot be approved')
+        self.assertIn('REFUSED S1-C1', results[0].stdout)
+        self.assertEqual(code, 2, out)
+        self.assertNotIn('ERROR', out)
+        self.assertIn('P0 expectations not approved by a person: S1-C1', self.verdict(out))
+
+    def test_legacy_cards_without_approvals_still_load(self):
+        code, out = self.run_check(BASE, approve=False)
+        self.assertEqual(code, 0, out)
+        self.assertNotIn('ERROR', out)
+        self.assertIn('2 case expectation(s) not approved', out)
+        self.assertIn('P0 expectations not approved', self.verdict(out))
+
+    def test_claimed_approval_without_pin_and_orphan_pins_are_errors(self):
+        code, out = self.run_check(BASE, mutate=lambda r: (r / CT.APPROVALS).unlink())
+        self.assertEqual(code, 1, out)
+        self.assertIn('names approver `fixture approver` but has no pin', out)
+        def drop_case(root):
+            path = root / '.clickthrough/cases/S1.yaml'
+            card = yaml.safe_load(path.read_text())
+            card['cases'][0]['id'] = 'S1-C2'
+            path.write_text(yaml.safe_dump(card))
+        code, out = self.run_check(BASE, mutate=drop_case)
+        self.assertEqual(code, 1, out)
+        self.assertIn('approved case S1-C1 is in no readable case card', out)
 
 
 if __name__ == "__main__":
