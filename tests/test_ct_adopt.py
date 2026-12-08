@@ -424,6 +424,31 @@ class WrapTest(TempProject):
         missing = cli('wrap', '--project', str(self.root), '--proposal', 'P900', '--flow', 'F404', '--script')
         self.assertEqual(missing.returncode, 1)
 
+    def test_wrapper_removes_an_old_report_before_running(self):
+        proposal = self.accept('e2e/projects.spec.ts')
+        script = cli('wrap', '--project', str(self.root), '--proposal', proposal['id'], '--script').stdout
+        lines = script.splitlines()
+        run_line = next(i for i, line in enumerate(lines) if line.startswith('PLAYWRIGHT_JUNIT_OUTPUT_FILE'))
+        remove = [i for i, line in enumerate(lines) if line.startswith('rm -f "$REPORT"')]
+        # A test command that writes no report, with a passing report from an earlier run (written this
+        # second, so neither the file time nor a whole-second start time can tell them apart).
+        lines[run_line] = 'true'
+        script = '\n'.join(lines).replace('python3 .clickthrough', f'{shlex.quote(sys.executable)} .clickthrough') + '\n'
+        bin_dir = self.root / '.clickthrough/bin'
+        bin_dir.mkdir(parents=True, exist_ok=True)
+        for name in ('ct-adopt.py', 'ct_core.py'):
+            shutil.copy2(ROOT / 'scripts' / name, bin_dir / name)
+        evidence = self.root / 'evidence'
+        evidence.mkdir()
+        (evidence / 'adopt-report.xml').write_text(junit('<testcase name="from an earlier run"/>'))
+        out = self.root / 'assertions.json'
+        result = subprocess.run(['bash', '-c', script], cwd=self.root, text=True, capture_output=True, timeout=60,
+                                env=dict(os.environ, CT_ASSERTIONS_FILE=str(out), CT_EVIDENCE_DIR=str(evidence)))
+        self.assertNotEqual(result.returncode, 0, result.stderr)
+        self.assertIn('report not found', result.stderr)
+        self.assertFalse(out.exists())
+        self.assertTrue(remove and remove[0] < run_line)
+
     def test_go_wrapper_redirects_json_to_the_report(self):
         make(self.root, {'go.mod': 'module example.test/app\n', 'api/cart_test.go': 'package api\nfunc TestAddItem(t *testing.T) {}\n'})
         cli('propose', '--project', str(self.root))
@@ -505,6 +530,37 @@ class ConvertTest(TempProject):
         result, data = self.convert(path, 'from-junit', iso)
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_junit_timestamp_older_than_the_run_is_refused(self):
+        old_aware = time.strftime('%Y-%m-%dT%H:%M:%S+00:00', time.gmtime(time.time() - 3600))
+        old_naive = time.strftime('%Y-%m-%dT%H:%M:%S.123456', time.gmtime(time.time() - 3 * 86400))
+        for stamp in (old_aware, old_naive):
+            with self.subTest(stamp):
+                xml = f'<?xml version="1.0"?><testsuite timestamp="{stamp}"><testcase name="a"/></testsuite>'
+                result, data = self.convert(self.report(xml))   # file written now: only the in-report time is old
+                self.assertEqual(result.returncode, 3, result.stderr)
+                self.assertIn('testsuite timestamp', result.stderr)
+                self.assertIsNone(data)
+        # A zone-less time from this run is accepted whatever local zone wrote it.
+        fresh = time.strftime('%Y-%m-%dT%H:%M:%S', time.localtime())
+        xml = f'<?xml version="1.0"?><testsuite timestamp="{fresh}"><testcase name="a"/></testsuite>'
+        result, data = self.convert(self.report(xml))
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_go_event_time_older_than_the_run_is_refused(self):
+        def events(stamp):
+            return '\n'.join(json.dumps(e) for e in [
+                {'Time': stamp, 'Action': 'run', 'Package': 'p', 'Test': 'TestA'},
+                {'Time': stamp, 'Action': 'pass', 'Package': 'p', 'Test': 'TestA'}])
+        old = time.strftime('%Y-%m-%dT%H:%M:%S.123456789Z', time.gmtime(time.time() - 3600))
+        result, data = self.convert(self.report(events(old), 'go.json'), 'from-json')
+        self.assertEqual(result.returncode, 3, result.stderr)
+        self.assertIn('go test event Time', result.stderr)
+        self.assertIsNone(data)
+        fresh = time.strftime('%Y-%m-%dT%H:%M:%S.5Z', time.gmtime())
+        result, data = self.convert(self.report(events(fresh), 'go.json'), 'from-json')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(data[0]['passed'])
+
     def test_hostile_strings_are_redacted_capped_and_cleaned(self):
         secret = 'Authorization: Bearer abcdefghijklmnop1234567890 and password=hunter2hunter2'
         long_message = 'x' * 100000
@@ -545,6 +601,28 @@ class ConvertTest(TempProject):
                 self.assertIn('ct-adopt: error:', result.stderr)
                 self.assertNotIn('Traceback', result.stderr)
                 self.assertIsNone(data)
+
+    def test_entity_declarations_are_refused_in_every_encoding(self):
+        hostile = ('<!DOCTYPE x [<!ENTITY ok "passed">]><testsuite><testcase name="&ok;"/></testsuite>')
+        cases = {'utf-16-le': b'\xff\xfe' + ('<?xml version="1.0" encoding="UTF-16"?>' + hostile).encode('utf-16-le'),
+                 'utf-16-be': b'\xfe\xff' + ('<?xml version="1.0" encoding="UTF-16"?>' + hostile).encode('utf-16-be'),
+                 'utf-8 bom': b'\xef\xbb\xbf' + ('<?xml version="1.0"?>' + hostile).encode('utf-8')}
+        for label, data in cases.items():
+            with self.subTest(label):
+                path = self.root / 'report.xml'
+                path.write_bytes(data)
+                (self.root / 'assertions.json').unlink(missing_ok=True)
+                result, out = self.convert(path)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn('DOCTYPE or ENTITY', result.stderr)
+                self.assertIsNone(out)
+                with self.assertRaises(adopt.BadInput):
+                    adopt.junit_results(data)
+        # The same encodings without a declaration are still read.
+        plain = '<testsuite><testcase name="a"/></testsuite>'
+        for data in (b'\xff\xfe' + ('<?xml version="1.0" encoding="UTF-16"?>' + plain).encode('utf-16-le'),
+                     b'\xef\xbb\xbf' + plain.encode('utf-8')):
+            self.assertEqual([r['name'] for r in adopt.junit_results(data)], ['a'])
 
     def test_missing_report_and_bad_since(self):
         result, _ = self.convert(self.root / 'nope.xml')
@@ -641,6 +719,53 @@ class ConvertTest(TempProject):
         self.assertEqual(len(data), 1)
         self.assertFalse(data[0]['passed'])
         self.assertIn('undefined: nope', data[0]['observed'])
+
+    def test_go_package_that_fails_while_its_tests_pass_is_recorded(self):
+        # TestMain calling os.Exit(1) after m.Run(): every test passes, the package fails.
+        events = [{'Action': 'run', 'Package': 'p', 'Test': 'TestA'},
+                  {'Action': 'pass', 'Package': 'p', 'Test': 'TestA'},
+                  {'Action': 'output', 'Package': 'p', 'Output': 'FAIL\tp\t0.01s\n'},
+                  {'Action': 'fail', 'Package': 'p'}]
+        _, data = self.convert(self.report('\n'.join(json.dumps(e) for e in events), 'go.json'), 'from-json')
+        self.assertEqual([(a['expected'], a['passed']) for a in data],
+                         [('TestA', True), ('package p passes as a whole', False)])
+        self.assertIn('none of its tests did', data[1]['observed'])
+
+    def test_rspec_errors_outside_of_examples_are_recorded(self):
+        doc = {'messages': ['An error occurred in a `before(:suite)` hook.'],
+               'examples': [{'full_description': 'Cart is empty', 'status': 'passed'}],
+               'summary': {'example_count': 1, 'failure_count': 0, 'errors_outside_of_examples_count': 1}}
+        _, data = self.convert(self.report(json.dumps(doc), 'r.json'), 'from-json')
+        self.assertEqual([a['passed'] for a in data], [True, False])
+        self.assertIn('before(:suite)', data[1]['observed'])
+
+    def test_jest_failures_outside_tests_are_recorded(self):
+        doc = {'startTime': time.time() * 1000, 'numRuntimeErrorTestSuites': 2, 'testResults': [
+            {'name': 'a.test.js', 'status': 'failed', 'message': 'afterAll hook: connection refused',
+             'assertionResults': [{'fullName': 'Cart adds', 'status': 'passed'}]}]}
+        _, data = self.convert(self.report(json.dumps(doc), 'r.json'), 'from-json')
+        self.assertEqual([a['passed'] for a in data], [True, False, False])
+        self.assertIn('afterAll hook', data[1]['observed'])
+        self.assertIn('numRuntimeErrorTestSuites is 2', data[2]['observed'])
+
+    def test_playwright_global_errors_are_recorded(self):
+        doc = {'suites': [{'title': 'p.spec.ts', 'file': 'p.spec.ts',
+                           'specs': [{'title': 'top', 'tests': [{'status': 'expected', 'results': []}]}]}],
+               'errors': [{'message': 'Error: globalSetup failed'}]}
+        _, data = self.convert(self.report(json.dumps(doc), 'pw.json'), 'from-json')
+        self.assertEqual([a['passed'] for a in data], [True, False])
+        self.assertIn('globalSetup failed', data[1]['observed'])
+
+    def test_junit_suite_level_errors_are_recorded(self):
+        element = '<testsuite name="api"><testcase name="a"/><error message="fixture setup failed"/></testsuite>'
+        counted = '<testsuite name="db" errors="1" failures="0" tests="1"><testcase name="b"/></testsuite>'
+        for label, xml, needle in (('element', '<?xml version="1.0"?>' + element, 'fixture setup failed'),
+                                   ('attribute', '<?xml version="1.0"?><testsuites>' + counted + '</testsuites>',
+                                    'reports 1 errors and failures but only 0')):
+            with self.subTest(label):
+                _, data = self.convert(self.report(xml))
+                self.assertEqual([a['passed'] for a in data], [True, False])
+                self.assertIn(needle, data[1]['observed'])
 
     def test_json_that_is_not_a_known_report_or_has_no_tests(self):
         for label, text, code in (('unknown shape', '{"hello": 1}', 1), ('garbage', 'not json at all', 1),

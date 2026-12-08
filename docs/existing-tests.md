@@ -108,7 +108,8 @@ script so it can be redirected into `clickthrough-tests/`). Set the flow's
 `test_file` to that script. For a proposal that targets a surface, add a flow for
 it first and pass `--flow F###`. The wrapper:
 
-1. records the start time,
+1. removes any report left from an earlier run, then records the start time
+   (whole seconds, because some filesystems keep file times to the second),
 2. runs the existing test with a JUnit or JSON reporter writing into
    `CT_EVIDENCE_DIR`,
 3. runs `ct-adopt.py from-junit|from-json` with `--since <start>` to write
@@ -144,8 +145,15 @@ ct-adopt.py from-json  report.json --since 2026-01-05T10:00:00Z
 
 - A report with **zero tests** is refused.
 - A report where **every test was skipped** is refused.
-- A report **older than `--since`** (by file modification time, and by the start time
-  inside the report where it has one) is refused as stale.
+- A report **older than `--since`** is refused as stale. The file modification time
+  is always compared. Times recorded inside the report are compared too, with
+  2 seconds of slack: Jest/Vitest `startTime`, Playwright `stats.startTime`, every
+  JUnit `<testsuite timestamp>` and every `go test -json` event `Time`. A JUnit
+  timestamp without a time zone is only called stale when it is older than
+  `--since` in every zone. RSpec JSON records no start time, so only the file time
+  is checked for it. Because the wrapper deletes the old report before the run, a
+  report that is present afterwards was written by this run even when it is
+  within the same second as the start.
 - Skipped tests in an otherwise executed report are recorded as `passed: false`
   ("skipped: the test did not run"), because a skipped test is not evidence. Pass
   `--allow-skips` to leave them out; the count is printed on stderr, which the
@@ -156,13 +164,22 @@ ct-adopt.py from-json  report.json --since 2026-01-05T10:00:00Z
 - Duplicate test names are prefixed with their class or package.
 - A suite that cannot run (a Jest syntax error, a Go build failure, a Playwright
   global error) becomes a failed observation rather than disappearing.
+- So does a failure outside any test case, even when every test passed: a Go
+  package that fails while its tests pass (for example `TestMain` exiting 1), RSpec
+  `summary.errors_outside_of_examples_count` above zero, a Jest/Vitest test file
+  whose `status` is `failed` with no failed test, or a `numRuntimeErrorTestSuites`
+  larger than the suite errors already recorded, Playwright top-level `errors`, and
+  a JUnit `<error>` or `<failure>` directly under a `<testsuite>` or `errors` plus
+  `failures` attributes that count more than the failing test cases in it.
 - `--case-id` and `--check-id` attach those ids to every assertion.
 
 Text from reports is untrusted. Control characters, ANSI codes and bidirectional
 overrides are removed, whitespace is collapsed, secrets are redacted with the same
 `redact` the runner uses, names are capped at 200 characters and messages at 400,
 reports over 20 MB or with more than 2000 tests are refused, and XML with a
-`DOCTYPE` or `ENTITY` declaration is rejected. The result must pass the runner's own
+`DOCTYPE` or `ENTITY` declaration is rejected in any encoding (UTF-8, UTF-8 with a
+byte-order mark, UTF-16): the XML parser refuses the declaration before any entity
+could be expanded. The result must pass the runner's own
 `assertion_problem` check before it is written.
 
 ## Exit codes

@@ -39,25 +39,34 @@ something the detector can establish about the repository as a whole:
 
 | Positive reason | Holds when |
 |---|---|
-| `no_ui` | Source files were scanned and none is a UI file of any kind: no HTML, JSX/TSX, Vue, Svelte, Astro or server templates (ERB, Jinja, Handlebars, ...), no native app sources (Swift, Dart, Android layouts), no page in the `ct-inventory.py` code map and no frontend framework dependency. |
+| `no_ui` | The repository is positively classified as a library or command-line tool. All of these must hold: a recognised package manifest was found; no server web framework and no HTTP route or webhook was found (a server can render pages, so an API-only server is `cannot_tell`, not `no_ui`); no UI file of any kind (HTML, JSX/TSX, Vue, Svelte, Astro, server templates, PHP files that emit HTML, native app sources and layouts); no page in the `ct-inventory.py` code map; no web or native UI framework; no style sheets; and every scanned file is of a type the scan recognises as non-UI (source code in a non-UI language, documentation, configuration, data, build files, or an extensionless script starting with `#!`). One image, font or unknown file type is enough to leave the answer at `cannot_tell`. |
 | `static_only` | There are UI files but no server or script code at all (no `.py`, `.js`, `.ts`, `.go`, `.rb`, `.sql`, ...): only HTML, styles and assets. Nothing can store data, call out, run jobs or check access. |
 
-An empty repository has neither, so every category is `cannot_tell`.
+An empty repository has neither, so every category is `cannot_tell`. When
+`no_ui` does not hold, the facts in the JSON output list why under
+`blocked_by`, and the UI categories' reasons repeat it.
+
+What `no_ui` establishes is narrow: within this repository, the scan found
+nothing that could be a user interface and could account for every file. It
+does not establish that the product has no interface somewhere else (see
+Limits).
 
 ## Signals
 
 Each signal records every file and line that raised it (the first eight per
 signal are shown in each category). Sources: dependency manifests (`package.json`
-dependencies, `requirements*.txt`, `pyproject.toml`, `Pipfile`, `Gemfile`,
-`go.mod`, `Cargo.toml`, `composer.json`), import lines, a short list of code
-patterns, file types, and the `ct-inventory.py` code map.
+dependencies, `requirements*.txt`, `pyproject.toml`, `setup.cfg`, `setup.py`,
+`Pipfile`, `Gemfile`, `go.mod`, `Cargo.toml`, `composer.json`, `pom.xml`,
+`build.gradle(.kts)`, `build.sbt`, `*.csproj`, `mix.exs`, `pubspec.yaml`,
+`Package.swift`), import lines, a short list of code patterns, file types, and
+the `ct-inventory.py` code map.
 
 | Signal | Raised by (examples) |
 |---|---|
-| `web_ui` | UI files; inventory pages; React, Vue, Svelte, Angular, Next, Streamlit, ... |
-| `native_ui` | `.swift`, `.dart`, `.storyboard`, Android `res/layout` and `AndroidManifest.xml` |
+| `web_ui` | UI files and server-side templates: HTML, JSX/TSX, Vue, Svelte, Astro; ERB/Haml/Slim, Jinja/Django, Twig, Razor (`.cshtml`), Blade (`.blade.php`), Go templates (`.gohtml`, `.tmpl`, `.tpl`), JSP, Phoenix (`.heex`, `.eex`), Handlebars, Mustache, EJS, Pug, Mako, Velocity, FreeMarker (`.ftlh`), ASP.NET pages; PHP files that emit HTML markup; inventory pages; React, Vue, Svelte, Angular, Next, Streamlit, ... |
+| `native_ui` | `.swift`, `.dart`, `.storyboard`, `.xib`, XAML, QML, Qt `.ui`, FXML; Android `res/layout` and `AndroidManifest.xml`; Jetpack Compose (`androidx.compose`, `@Composable`), SwiftUI/UIKit imports, Flutter, Electron, Tauri, React Native, Qt, Tk, Kivy, MAUI, WPF, WinForms |
 | `responsive` | CSS `@media` width rules, `<meta name="viewport">`, a Tailwind config |
-| `http_api` | inventory routes and webhooks; Express, Flask, Django, FastAPI, Rails, ... |
+| `http_api` | inventory routes and webhooks; server web frameworks in any ecosystem: Express, Fastify, NestJS, Hapi; Flask, Django, FastAPI, Pyramid, Tornado; Rails, Sinatra, Hanami; Laravel, Symfony, Slim, CakePHP; Gin, Echo, Fiber, Chi; Spring Boot, Ktor, Micronaut, Quarkus, Javalin; Phoenix; ASP.NET Core; Actix, Axum, Rocket; Vapor, ... |
 | `cli` | inventory commands; `argparse`, Click, Typer, Commander; `[project.scripts]`, `bin` |
 | `auth` | NextAuth, Passport, Flask-Login, Devise, JWT and password-hash libraries; `login_required`, `current_user`, ... |
 | `roles` | `user.role ==`, `is_admin`, `has_permission`, `tenant_id`, `org_id`, `workspace_id`; Casbin, CASL, Pundit; more than one persona in `.clickthrough/flows.yaml` |
@@ -168,7 +177,8 @@ mean what it seems; the person approving the plan sees both.
 - **Pattern-based.** It matches names of libraries, imports, file types and a
   few code idioms. It does not run the product, resolve dynamic imports or
   follow configuration. A framework or provider it has no pattern for gives
-  `cannot_tell`, never `does_not_apply`.
+  `cannot_tell`, never `does_not_apply`; for the UI categories the same holds
+  for any file type it does not recognise.
 - **It cannot understand intent.** It does not know what the product is for,
   which roles matter or which failures would hurt. A signal says code is
   present, not that it is reachable or important; a missing signal says
@@ -177,8 +187,8 @@ mean what it seems; the person approving the plan sees both.
 - **False matches happen.** `expiry` in a form label or a scheduler used only
   by a build script raise signals. Read the evidence lines.
 - **One repository at a time.** A UI or worker that lives in another
-  repository is invisible: an API-only repository gets `no_ui` even when a web
-  app elsewhere calls it. The person reviewing the proposal knows this; the
-  detector does not.
+  repository is invisible: a library or command-line repository gets `no_ui`
+  even when a web app elsewhere wraps it. The person reviewing the proposal
+  knows this; the detector does not.
 - **Coverage categories are fixed.** Only the eight categories `ct-check.py`
   accepts become `coverage.yaml` entries; the rest are planning guidance.

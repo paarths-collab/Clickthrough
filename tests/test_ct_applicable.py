@@ -187,15 +187,19 @@ class TestApiService(Fixture):
     def test_category_table(self):
         data = self.result()
         decided = self.decisions(data)
+        # A server framework can render pages, so no UI is not established: absence of a signal is not proof.
         for category in ("browser_journeys", "accessibility", "devices"):
-            self.assertEqual(decided[category], "does_not_apply", category)
+            self.assertEqual(decided[category], "cannot_tell", category)
         for category in ("api_calls", "network_faults", "concurrency", "upgrades", "performance",
                          "external_services", "outcome_probes", "security"):
             self.assertEqual(decided[category], "applies", category)
         for category in ("cli_commands", "background", "multi_user", "time_clock", "ai_agent", "pairwise_config",
                          "localization"):
             self.assertEqual(decided[category], "cannot_tell", category)
-        self.assertTrue(data["facts"]["no_ui"]["holds"])
+        self.assertFalse(data["facts"]["no_ui"]["holds"])
+        self.assertIn("server framework", data["facts"]["no_ui"]["blocked_by"][0])
+        row = next(c for c in data["categories"] if c["id"] == "browser_journeys")
+        self.assertIn("a server can render pages", row["because"])
         self.assertFalse(data["facts"]["static_only"]["holds"])
 
     def test_evidence_lines(self):
@@ -214,7 +218,8 @@ class TestApiService(Fixture):
         data = self.result(expect_exit=0)
         self.assertEqual(data["coverage"]["contradictions"], [])
         notes = "\n".join(data["coverage"]["notes"])
-        self.assertIn("Q02 (devices) is untested, but the detector found a reason it does not apply", notes)
+        self.assertIn("Q01 (accessibility) is marked not applicable; the detector found no signal", notes)
+        self.assertNotIn("Q02", notes)
         self.assertIn("Q05 (background) is marked not applicable; the detector found no signal", notes)
         self.assertIn("no check for category recovery", notes)
 
@@ -274,7 +279,7 @@ class TestAgentApp(Fixture):
         self.assertEqual(decided["ai_agent"], "applies")
         self.assertEqual(decided["security"], "applies")
         self.assertEqual(decided["api_calls"], "applies")
-        self.assertEqual(decided["browser_journeys"], "does_not_apply")
+        self.assertEqual(decided["browser_journeys"], "cannot_tell")   # FastAPI can serve pages
         evidence = self.evidence(data, "ai_agent")
         self.assertIn(("requirements.txt", 1), evidence)
         self.assertIn(("agent.py", 1), evidence)  # import anthropic
@@ -304,12 +309,129 @@ class TestCliLibrary(Fixture):
         self.assertIn(("wordcount/cli.py", 1), evidence)
         self.assertFalse(data["signals"]["payments"]["found"])
 
+    def test_untested_ui_check_gets_a_note_with_the_reason(self):
+        write(self.root, {".clickthrough/coverage.yaml": (
+            "version: 1\nchecks:\n  - {id: Q02, category: devices, status: untested, flows: []}\n")})
+        notes = "\n".join(self.result()["coverage"]["notes"])
+        self.assertIn("Q02 (devices) is untested, but the detector found a reason it does not apply", notes)
+        self.assertIn("classified as a library or command-line tool", notes)
+
+    def test_an_unrecognised_file_type_leaves_ui_open(self):
+        for rel in ("wordcount/static/logo.png", "wordcount/page.xyz", "wordcount/run"):
+            with self.subTest(rel):
+                with tempfile.TemporaryDirectory() as root:
+                    write(root, dict(CLI_LIBRARY, **{rel: "x\n"}))
+                    data = json.loads(run(root, "--json").stdout)
+                    decided = {c["id"]: c["decision"] for c in data["categories"]}
+                    self.assertEqual(decided["browser_journeys"], "cannot_tell")
+                    self.assertIn("does not recognise, e.g. " + rel, data["facts"]["no_ui"]["blocked_by"][0])
+
+    def test_shebang_script_is_recognised(self):
+        write(self.root, {"bin/wordcount": "#!/usr/bin/env python3\nprint(1)\n"})
+        self.assertEqual(self.decisions(self.result())["browser_journeys"], "does_not_apply")
+
     def test_table_says_cannot_tell_means_applies(self):
         out = run(self.root)
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertIn("| CLI command flows | applies |", out.stdout)
         self.assertIn("cannot tell -> applies", out.stdout)
         self.assertIn("counts as applies until a person decides", out.stdout)
+
+
+class TestServerRenderedAndNativeUi(unittest.TestCase):
+    """Server-side templates, server frameworks and native UI frameworks are never read as no UI."""
+
+    def decide(self, files):
+        with tempfile.TemporaryDirectory() as root:
+            write(root, files)
+            out = run(root, "--json")
+            self.assertEqual(out.returncode, 0, out.stderr)
+            data = json.loads(out.stdout)
+        return {c["id"]: c["decision"] for c in data["categories"]}, data
+
+    def ui(self, decided):
+        return {k: decided[k] for k in ("browser_journeys", "accessibility", "devices")}
+
+    def test_laravel_blade_views(self):
+        decided, data = self.decide({
+            "composer.json": json.dumps({"require": {"php": "^8.2", "laravel/framework": "^11.0"}}, indent=2),
+            "resources/views/welcome.blade.php": "<html><body>{{ $title }}</body></html>\n",
+            "routes/web.php": "<?php\nRoute::get('/', fn () => view('welcome'));\n"})
+        self.assertEqual(decided["browser_journeys"], "applies")
+        self.assertEqual(decided["accessibility"], "applies")
+        self.assertNotEqual(decided["devices"], "does_not_apply")
+        self.assertIn("resources/views/welcome.blade.php", {e["path"] for e in data["signals"]["web_ui"]["evidence"]})
+
+    def test_laravel_without_views_is_cannot_tell(self):
+        decided, _ = self.decide({
+            "composer.json": json.dumps({"require": {"laravel/framework": "^11.0"}}, indent=2),
+            "app/Models/User.php": "<?php\nclass User {}\n"})
+        self.assertEqual(set(self.ui(decided).values()), {"cannot_tell"})
+
+    def test_go_server_with_html_templates(self):
+        decided, _ = self.decide({
+            "go.mod": "module example.com/shop\n\ngo 1.22\n",
+            "main.go": ('package main\n\nimport (\n\t"html/template"\n\t"net/http"\n)\n\n'
+                        'var page = template.Must(template.ParseFiles("templates/index.gohtml"))\n\n'
+                        'func main() {\n\thttp.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) '
+                        '{ page.Execute(w, nil) })\n\thttp.ListenAndServe(":8080", nil)\n}\n'),
+            "templates/index.gohtml": "<html><body>{{ .Title }}</body></html>\n"})
+        self.assertEqual(decided["browser_journeys"], "applies")
+        self.assertNotIn("does_not_apply", self.ui(decided).values())
+
+    def test_each_server_template_family_is_ui(self):
+        for rel in ("views/home.html.erb", "templates/index.tmpl", "webapp/index.jsp", "lib/web/page.html.heex",
+                    "lib/web/page.html.eex", "templates/base.jinja", "templates/page.twig", "Views/Index.cshtml",
+                    "views/a.hbs", "views/a.mustache", "views/a.ejs", "views/a.pug"):
+            with self.subTest(rel):
+                decided, _ = self.decide({"setup.cfg": "[metadata]\nname = x\n", rel: "<p>{{ x }}</p>\n"})
+                self.assertEqual(decided["browser_journeys"], "applies")
+
+    def test_php_emitting_html_is_ui(self):
+        decided, data = self.decide({
+            "composer.json": json.dumps({"require": {"php": "^8.2"}}, indent=2),
+            "index.php": "<?php $name = 'x'; ?>\n<!doctype html>\n<div><?= $name ?></div>\n"})
+        self.assertEqual(decided["browser_journeys"], "applies")
+        self.assertIn(("index.php", 2), {(e["path"], e["line"]) for e in data["signals"]["web_ui"]["evidence"]})
+
+    def test_server_frameworks_in_other_ecosystems_block_no_ui(self):
+        cases = {
+            "java": {"pom.xml": "<project>\n  <dependency>\n    <artifactId>spring-boot-starter-web</artifactId>\n"
+                                "  </dependency>\n</project>\n",
+                     "src/main/java/App.java": "class App {}\n"},
+            "elixir": {"mix.exs": "defp deps do\n  [{:phoenix, \"~> 1.7\"}]\nend\n",
+                       "lib/app.ex": "defmodule App do\nend\n"},
+            "dotnet": {"Shop.csproj": '<Project Sdk="Microsoft.NET.Sdk.Web">\n</Project>\n',
+                       "Program.cs": "class P {}\n"},
+            "go": {"go.mod": "module x\n\nrequire github.com/labstack/echo/v4 v4.11.0\n", "main.go": "package main\n"},
+            "kotlin": {"build.gradle.kts": 'dependencies {\n  implementation("io.ktor:ktor-server-core:2.3.0")\n}\n',
+                       "src/main/kotlin/App.kt": "fun main() {}\n"},
+        }
+        for label, files in cases.items():
+            with self.subTest(label):
+                decided, data = self.decide(files)
+                self.assertTrue(data["signals"]["http_api"]["found"], label)
+                self.assertEqual(set(self.ui(decided).values()), {"cannot_tell"}, label)
+
+    def test_native_ui_frameworks(self):
+        cases = {
+            "compose": {"build.gradle.kts": 'dependencies {\n  implementation("androidx.compose.ui:ui:1.6.0")\n}\n',
+                        "src/main/kotlin/Main.kt": "fun main() {}\n"},
+            "compose code": {"build.gradle.kts": "\n", "src/main/kotlin/Screen.kt": "@Composable\nfun Screen() {}\n"},
+            "flutter": {"pubspec.yaml": "name: app\ndependencies:\n  flutter:\n    sdk: flutter\n"},
+            "swiftui": {"Package.swift": "// swift-tools-version:5.9\n", "Sources/App/App.swift": "import SwiftUI\n"},
+        }
+        for label, files in cases.items():
+            with self.subTest(label):
+                decided, data = self.decide(files)
+                self.assertTrue(data["signals"]["native_ui"]["found"], label)
+                self.assertEqual(decided["accessibility"], "applies", label)
+                self.assertNotEqual(decided["browser_journeys"], "does_not_apply", label)
+
+    def test_no_manifest_is_cannot_tell(self):
+        decided, data = self.decide({"tool.py": "print('hi')\n"})
+        self.assertEqual(set(self.ui(decided).values()), {"cannot_tell"})
+        self.assertIn("no recognised package manifest", data["facts"]["no_ui"]["blocked_by"][0])
 
 
 class TestInvalidInput(unittest.TestCase):

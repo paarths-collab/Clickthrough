@@ -527,15 +527,26 @@ class ProtocolDetailsTest(unittest.TestCase):
         self.assertNotIn('Traceback', out.stderr)
 
     def test_ping_is_answered_while_a_long_check_runs(self):
-        folder = self.stub(sleeping_checker(4))
+        # The stub signals that it started (pid file), then blocks until the test releases it, so the ping
+        # is answered while the check is provably still running, however fast or slow the machine is.
+        blocked = ("import json, os, time\n"
+                   "here = os.path.dirname(os.path.abspath(__file__))\n"
+                   "open(os.path.join(here, 'pid'), 'w').write(str(os.getpid()))\n"
+                   "deadline = time.monotonic() + 50\n"
+                   "while not os.path.exists(os.path.join(here, 'release')) and time.monotonic() < deadline:\n"
+                   "    time.sleep(0.02)\n"
+                   "print(json.dumps({'version': 1, 'verdict': 'READY', 'errors': [], 'flows': []}))\n")
+        folder = self.stub(blocked)
         s = self.session(folder / 'ct-mcp.py')
         s.handshake()
         s.send({'jsonrpc': '2.0', 'id': 'slow', 'method': 'tools/call', 'params': {'name': 'ct_check'}})
-        self.wait_for_pid(folder)
+        pid = self.wait_for_pid(folder, 40)
         s.send({'jsonrpc': '2.0', 'id': 'quick', 'method': 'ping'})
-        first = read_soon(s, 3)  # well inside the check's 4 s sleep
+        first = read_soon(s, 40)  # the check cannot finish before release, so only the ping can answer
         self.assertEqual((first['id'], first['result']), ('quick', {}))
-        second = read_soon(s)
+        os.kill(pid, 0)  # the check is still running
+        (folder / 'release').write_text('go')
+        second = read_soon(s, 40)
         self.assertEqual(second['id'], 'slow')
         self.assertFalse(second['result']['isError'])
         self.assertEqual(s.close(), 0)

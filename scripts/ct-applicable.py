@@ -7,9 +7,12 @@ Usage:
 Reads the repository (and the ct-inventory.py code map), records which signals
 it found with file and line, and maps them to check categories with the rule
 table in RULES. Each category is "applies", "does not apply" or "cannot tell".
-"Does not apply" needs a positive reason (for example: no UI files of any kind
-at all). A signal that is merely absent gives "cannot tell", which counts as
-applies until a person decides.
+"Does not apply" needs a positive reason. For the UI categories that reason is
+a positive classification as a library or command-line tool: a recognised
+package manifest, no server framework or HTTP routes, no UI files, templates or
+UI framework, and every scanned file of a recognised non-UI type. A signal that
+is merely absent gives "cannot tell", which counts as applies until a person
+decides.
 
 Writes one file, .clickthrough/applicability.yaml: a proposal for a person to
 review. It never edits coverage.yaml or flows.yaml and never approves anything.
@@ -43,15 +46,34 @@ _spec.loader.exec_module(inventory)
 # Vendored, dependency and generated folders, on top of ct-inventory's list.
 SKIP_DIRS = set(inventory.SKIP_DIRS) | {"site-packages", "bower_components", "jspm_packages", "_build",
                                         "generated", "__generated__", "third_party", "third-party"}
-WEB_UI_EXT = {".html", ".htm", ".jsx", ".tsx", ".vue", ".svelte", ".astro", ".erb", ".hbs", ".handlebars",
-              ".jinja", ".jinja2", ".j2", ".ejs", ".twig", ".liquid", ".cshtml", ".razor", ".mustache", ".njk"}
-NATIVE_UI_EXT = {".swift", ".dart", ".xib", ".storyboard"}
+WEB_UI_EXT = {".html", ".htm", ".xhtml", ".jsx", ".tsx", ".vue", ".svelte", ".astro", ".marko",
+              # server-side templates: Rails, Handlebars/Mustache/EJS/Pug, Jinja/Django, Twig, Razor, Blade,
+              # Go html/template, JSP, Phoenix, Mako, Velocity, FreeMarker, ASP.NET, Tera
+              ".erb", ".rhtml", ".haml", ".slim", ".hbs", ".handlebars", ".mustache", ".ejs", ".pug", ".jade",
+              ".jinja", ".jinja2", ".j2", ".djhtml", ".njk", ".twig", ".liquid", ".cshtml", ".vbhtml", ".razor",
+              ".blade.php", ".phtml", ".gohtml", ".tmpl", ".gotmpl", ".tpl", ".jsp", ".jspx", ".jspf", ".heex",
+              ".eex", ".leex", ".sface", ".mako", ".vm", ".ftlh", ".aspx", ".ascx", ".master", ".cfm", ".tera"}
+NATIVE_UI_EXT = {".swift", ".dart", ".xib", ".storyboard", ".xaml", ".axaml", ".qml", ".ui", ".fxml", ".glade",
+                 ".kv"}
 STYLE_EXT = {".css", ".scss", ".sass", ".less"}
 SCRIPT_EXT = {".py", ".js", ".mjs", ".cjs", ".ts", ".jsx", ".tsx", ".go", ".rb", ".rs", ".java", ".kt", ".kts",
               ".scala", ".cs", ".php", ".ex", ".exs", ".swift", ".dart", ".c", ".cc", ".cpp", ".h", ".hpp",
               ".sql", ".sh", ".prisma"}
-MANIFESTS = {"package.json", "pyproject.toml", "setup.cfg", "Pipfile", "Gemfile", "go.mod", "Cargo.toml",
-             "composer.json"}
+MANIFESTS = {"package.json", "pyproject.toml", "setup.cfg", "setup.py", "Pipfile", "Gemfile", "go.mod", "Cargo.toml",
+             "composer.json", "pom.xml", "build.gradle", "build.gradle.kts", "build.sbt", "mix.exs", "pubspec.yaml",
+             "Package.swift"}
+# File types that are recognised and carry no UI of their own: documentation, configuration, data, build
+# files and non-UI languages. Any other type (images, fonts, unknown templates) leaves the UI question open.
+NEUTRAL_EXT = {".md", ".markdown", ".rst", ".txt", ".adoc", ".json", ".jsonc", ".json5", ".yaml", ".yml", ".toml",
+               ".ini", ".cfg", ".conf", ".lock", ".sum", ".mod", ".xml", ".csv", ".tsv", ".proto", ".graphql",
+               ".gql", ".pyi", ".pyx", ".pxd", ".typed", ".in", ".properties", ".gradle", ".sbt", ".bash", ".zsh",
+               ".fish", ".ps1", ".bat", ".cmd", ".lua", ".pl", ".pm", ".r", ".jl", ".hs", ".ml", ".mli", ".erl",
+               ".hrl", ".zig", ".nim", ".tf", ".hcl", ".nix", ".patch", ".diff", ".cmake", ".mk", ".ipynb",
+               ".csproj", ".sln", ".rake", ".gemspec", ".cabal", ".asm", ".s", ".f90", ".vim", ".el", ".env",
+               ".example", ".sample", ".gitignore", ".dockerignore", ".editorconfig"}
+NEUTRAL_NAMES = {"Makefile", "Dockerfile", "LICENSE", "LICENCE", "COPYING", "NOTICE", "AUTHORS", "README",
+                 "CHANGELOG", "CONTRIBUTING", "Procfile", "Gemfile", "Rakefile", "Pipfile", "Brewfile", "Justfile",
+                 "CODEOWNERS", "VERSION", "Vagrantfile"}
 LOCALE_DIR = re.compile(r"(^|/)(locales?|i18n|translations|lang)/")
 MAX_BYTES = inventory.MAX_BYTES
 MAX_EVIDENCE = 8
@@ -63,7 +85,19 @@ DEPS = {
                "astro", "@remix-run/react", "gatsby", "ember-source", "alpinejs", "htmx.org", "jquery",
                "streamlit", "gradio", "dash"},
     "http_api": {"express", "fastify", "koa", "hono", "@nestjs/core", "flask", "django", "fastapi", "starlette",
-                 "aiohttp", "rails", "sinatra", "gin", "echo", "fiber", "actix-web", "axum", "laravel/framework"},
+                 "aiohttp", "rails", "sinatra", "gin", "echo", "fiber", "actix-web", "axum", "laravel/framework",
+                 # server web frameworks by ecosystem; any of them can render pages as well as serve an API
+                 "pyramid", "bottle", "tornado", "sanic", "falcon", "quart", "litestar", "cherrypy", "masonite",
+                 "@hapi/hapi", "hapi", "sails", "@adonisjs/core", "restify", "elysia", "h3", "hanami", "roda",
+                 "padrino", "chi", "mux", "beego", "buffalo", "revel", "iris", "rocket", "warp", "poem", "tide",
+                 "symfony/framework-bundle", "symfony/http-kernel", "slim/slim", "cakephp/cakephp",
+                 "codeigniter4/framework", "yiisoft/yii2", "laminas/laminas-mvc", "spring-boot-starter-web",
+                 "spring-boot-starter-webflux", "spring-webmvc", "ktor-server-core", "micronaut-http-server",
+                 "quarkus-rest", "quarkus-resteasy", "javalin", "dropwizard-core", "akka-http", "pekko-http",
+                 "phoenix", "plug-cowboy", "vapor", "shelf", "microsoft.aspnetcore", "microsoft.net.sdk.web"},
+    "native_ui": {"electron", "@tauri-apps/api", "react-native", "expo", "pyqt5", "pyqt6", "pyside2", "pyside6",
+                  "wxpython", "kivy", "toga", "flet", "tkinter", "flutter", "androidx.compose", "javafx-controls",
+                  "microsoft.maui.controls", "use-wpf", "use-windowsforms", "use-maui"},
     "auth": {"passport", "next-auth", "@auth/core", "flask-login", "flask-security", "django-allauth", "authlib",
              "python-jose", "pyjwt", "jwt", "jsonwebtoken", "jose", "bcrypt", "bcryptjs", "argon2", "argon2-cffi",
              "passlib", "devise", "omniauth", "@clerk/", "auth0", "@auth0/", "lucia", "better-auth", "fastapi-users",
@@ -122,7 +156,12 @@ CODE_PATTERNS = {
     "i18n": re.compile(r"(\buseTranslation\(|\bFormattedMessage\b|\bI18n\.t\(|\bgettext\(|\bngettext\(|"
                        r"\{%\s*trans\b|\b_\(\s*['\"]|\bt\(\s*['\"][\w-]+\.[\w.-]+['\"]\s*\))"),
     "cli": re.compile(r"(\bargparse\.ArgumentParser\(|\btyper\.Typer\(|\bclick\.(?:command|group)\b)"),
+    "native_ui": re.compile(r"(\bandroidx\.compose\b|@Composable\b|^\s*import\s+(?:SwiftUI|UIKit|AppKit)\b|"
+                            r"\bjavafx\.|\bandroid\.widget\.)"),
 }
+# A PHP file that emits HTML markup is a page, not only script code.
+PHP_HTML = re.compile(r"<(?:!doctype|html|head|body|div|span|form|input|button|table|p|a|ul|ol|li|h[1-6]|"
+                      r"section|main|nav|header|footer|select|textarea|label|img)\b", re.I)
 STYLE_PATTERN = re.compile(r"@media\b[^{]*\b(max-width|min-width|orientation|hover|pointer)")
 VIEWPORT = re.compile(r"<meta[^>]+name=[\"']viewport[\"']", re.I)
 CONFIG_ENV = re.compile(r"(ENABLE|DISABLE|MODE|FLAG|FEATURE|PROVIDER|BACKEND|DRIVER|REGION|LOCALE|PLAN|TIER)")
@@ -294,13 +333,35 @@ def json_dependencies(path):
     return names
 
 
+GRADLE_COORD = re.compile(r"[\"']([\w.-]+):([\w.-]+)(?::[^\"']*)?[\"']")
+SBT_COORD = re.compile(r"\"([\w.-]+)\"\s*%%?\s*\"([\w.-]+)\"")
+
+
 def manifest_names(name, line, declared=()):
+    if name == "pom.xml":
+        return re.findall(r"<artifactId>\s*([\w.-]+)\s*</artifactId>", line)
+    if name in ("build.gradle", "build.gradle.kts", "build.sbt"):
+        names = []
+        for group, artifact in GRADLE_COORD.findall(line):
+            names.append("androidx.compose" if group.startswith("androidx.compose") else artifact)
+        return names + [a for _, a in SBT_COORD.findall(line)]
+    if name.endswith(".csproj"):
+        names = re.findall(r"(?:Include|Sdk)=\"([\w.]+)\"", line)
+        names = ["microsoft.aspnetcore" if n.lower().startswith("microsoft.aspnetcore") else n for n in names]
+        return names + ["use-" + m.lower() for m in re.findall(r"<Use(WPF|WindowsForms|Maui)>\s*true", line)]
+    if name == "mix.exs":
+        return re.findall(r"\{\s*:(\w+)", line)
+    if name == "pubspec.yaml":
+        m = re.match(r"^\s+([\w-]+)\s*:", line)
+        return [m.group(1)] if m else []
+    if name == "Package.swift":
+        return [m.rsplit("/", 1)[-1] for m in re.findall(r"url:\s*\"([^\"]+?)(?:\.git)?\"", line)]
     if name in ("package.json", "composer.json"):
         m = MANIFEST_LINE[0].match(line)
         return [m.group(1)] if m and m.group(1) in declared else []
     if name == "go.mod":
         m = MANIFEST_LINE[3].match(line)
-        return [m.group(1)] if m else []
+        return [re.sub(r"/v[0-9]+$", "", m.group(1))] if m else []
     if name == "Gemfile":
         m = MANIFEST_LINE[4].match(line)
         return [m.group(1)] if m else []
@@ -334,17 +395,20 @@ def gather(root):
             seen.add(key)
             signals[signal].append({"path": path, "line": line, "match": match.strip()[:80]})
 
-    counts = {"files": 0, "web_ui": 0, "native_ui": 0, "script": 0, "style": 0}
+    counts = {"files": 0, "web_ui": 0, "native_ui": 0, "script": 0, "style": 0, "manifests": [],
+              "unrecognised": 0, "unrecognised_examples": []}
     for dirpath, dirnames, filenames in os.walk(root):
         rel_dir = os.path.relpath(dirpath, root)
         dirnames[:] = sorted(d for d in dirnames if not skipped(os.path.normpath(os.path.join(rel_dir, d, "x"))))
         for name in sorted(filenames):
             path = os.path.join(dirpath, name)
             rel = os.path.relpath(path, root).replace(os.sep, "/")
-            ext = os.path.splitext(name)[1].lower()
+            ext = ".blade.php" if name.lower().endswith(".blade.php") else os.path.splitext(name)[1].lower()
             if inventory.is_test_path(rel) or name.endswith((".min.js", ".min.css")):
                 continue
-            manifest = name in MANIFESTS or re.match(r"requirements[\w.-]*\.txt$", name)
+            manifest = name in MANIFESTS or name.endswith(".csproj") or re.match(r"requirements[\w.-]*\.txt$", name)
+            if manifest:
+                counts["manifests"].append(rel)
             locale_file = LOCALE_DIR.search(rel) and ext in (".json", ".po", ".yml", ".yaml", ".properties", ".ftl")
             if name == "AndroidManifest.xml" or (ext == ".xml" and "/res/layout" in "/" + rel):
                 counts["native_ui"] += 1
@@ -356,6 +420,10 @@ def gather(root):
             if re.match(r"tailwind\.config\.(js|cjs|mjs|ts)$", name):
                 add("responsive", rel, 1, "Tailwind config (mobile-first breakpoints)")
             if not (manifest or ext in WEB_UI_EXT or ext in STYLE_EXT or ext in SCRIPT_EXT or ext in NATIVE_UI_EXT):
+                if not (ext in NEUTRAL_EXT or name in NEUTRAL_NAMES or name.startswith(".") or shebang(path)):
+                    counts["unrecognised"] += 1
+                    if len(counts["unrecognised_examples"]) < MAX_EVIDENCE:
+                        counts["unrecognised_examples"].append(rel)
                 continue
             counts["files"] += 1
             if ext in WEB_UI_EXT:
@@ -391,6 +459,8 @@ def gather(root):
                         add("responsive", rel, number, m.group(0))
                 if ext in STYLE_EXT:
                     continue
+                if ext == ".php" and PHP_HTML.search(line):
+                    add("web_ui", rel, number, "PHP file emitting HTML: " + line)
                 if manifest:
                     names = manifest_names(name, line, declared)
                     if name == "package.json" and re.match(r'^\s*"bin"\s*:', line):
@@ -420,6 +490,17 @@ def gather(root):
         elif item["kind"] == "env" and CONFIG_ENV.search(item["what"]):
             add("flags", path, int(line or 1), "config variable " + item["what"])
     return signals, counts
+
+
+def shebang(path):
+    """An extensionless file that starts with #! is a script: a recognised, non-UI type."""
+    if os.path.splitext(path)[1]:
+        return False
+    try:
+        with open(path, "rb") as handle:
+            return handle.read(2) == b"#!"
+    except OSError:
+        return False
 
 
 def read_yaml(path, label):
@@ -454,15 +535,37 @@ def personas_evidence(root, signals):
                                  "match": "%d personas in the registry: %s" % (len(named), ids)})
 
 
+def ui_blockers(counts, signals):
+    """Why the scan cannot positively classify the repository as having no user interface."""
+    blockers = []
+    if not counts["manifests"]:
+        blockers.append("no recognised package manifest, so it cannot be classified as a library or command-line "
+                        "tool")
+    if signals["http_api"]:
+        e = signals["http_api"][0]
+        blockers.append("a server framework or HTTP routes were found (%s:%s), and a server can render pages"
+                        % (e["path"], e["line"]))
+    if counts["style"]:
+        blockers.append("%d style sheet(s) found" % counts["style"])
+    if counts["unrecognised"]:
+        blockers.append("%d file(s) of a type the scan does not recognise, e.g. %s"
+                        % (counts["unrecognised"], ", ".join(counts["unrecognised_examples"][:3])))
+    return blockers
+
+
 def facts_from(counts, signals):
     ui = counts["web_ui"] or counts["native_ui"] or signals["web_ui"] or signals["native_ui"]
-    no_ui = bool(counts["files"]) and not ui
+    blockers = [] if ui else ui_blockers(counts, signals)
+    no_ui = bool(counts["files"]) and not ui and not blockers
     static_only = bool(counts["web_ui"]) and not counts["script"]
     return {
         NO_UI: {"holds": no_ui,
-                "reason": "no UI files of any kind (HTML, JSX/TSX, Vue, Svelte, Astro, server templates, native "
-                          "app sources), no pages in the code map and no frontend framework dependency, in %d "
-                          "scanned source files" % counts["files"]},
+                "reason": "classified as a library or command-line tool: recognised manifest (%s), no server "
+                          "framework or HTTP routes, no UI files (HTML, JSX/TSX, Vue, Svelte, server templates, "
+                          "PHP emitting HTML, native app sources), no UI framework dependency, and all %d scanned "
+                          "source files are of recognised non-UI types"
+                          % (", ".join(counts["manifests"][:3]), counts["files"]),
+                "blocked_by": blockers},
         STATIC_ONLY: {"holds": static_only,
                       "reason": "only static UI files (%d) and styles: no server or script code at all, so nothing "
                                 "stores data, calls out, runs jobs or checks access" % counts["web_ui"]},
@@ -483,6 +586,9 @@ def decide(signals, facts):
         else:
             decision = "cannot_tell"
             because = "no signal found for: %s; that is not proof of absence" % ", ".join(rule["applies_if"])
+            blocked = [b for f in rule["not_if"] for b in facts[f].get("blocked_by", [])]
+            if blocked:
+                because += "; the absence of a user interface could not be established: " + "; ".join(blocked)
         evidence = [dict(e, signal=s) for s in found for e in signals[s][:MAX_EVIDENCE]]
         rows.append({"id": rule["id"], "label": rule["label"], "decision": decision, "because": because,
                      "coverage_category": rule["coverage"], "signals": found, "evidence": evidence,

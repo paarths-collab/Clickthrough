@@ -42,6 +42,7 @@ import shlex
 import sys
 import unicodedata
 import xml.etree.ElementTree as ET
+from xml.parsers import expat
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -491,6 +492,36 @@ def parse_since(value):
     return parsed.timestamp()
 
 
+FURTHEST_BEHIND_UTC = 12 * 3600   # UTC-12: the furthest any local clock runs behind UTC
+
+
+def report_time(text):
+    """Epoch seconds for an ISO-8601 time written in a report, or None if it cannot be read. A time without a
+    zone is read as the latest instant it could mean (local time at UTC-12), so it is only called stale when
+    it is older than the run start in every zone."""
+    if not isinstance(text, str):
+        return None
+    value = text.strip().replace('Z', '+00:00')
+    # exactly six fraction digits, which Python 3.9 needs: go test -json writes up to nine, trimmed
+    value = re.sub(r'\.(\d+)', lambda m: '.' + (m.group(1) + '000000')[:6], value, count=1)
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=timezone.utc).timestamp() + FURTHEST_BEHIND_UTC
+    return parsed.timestamp()
+
+
+def refuse_older(times, since, where):
+    """Refuse a report whose own recorded times say it ran before this run started (2 s slack)."""
+    known = [t for t in times if t is not None]
+    if known and min(known) < since - 2:
+        raise Refused('report says it ran before this run started (%s %s, run started %s): stale report'
+                      % (where, datetime.fromtimestamp(min(known), timezone.utc).isoformat(timespec='seconds'),
+                         datetime.fromtimestamp(since, timezone.utc).isoformat(timespec='seconds')))
+
+
 def load_report(path, since):
     path = Path(path)
     try:
@@ -510,15 +541,41 @@ def load_report(path, since):
     return path.read_bytes()
 
 
-def junit_results(data):
-    if re.search(rb'<!(?:DOCTYPE|ENTITY)', data, re.I):
+class _Declaration(Exception):
+    pass
+
+
+def refuse_declarations(data):
+    """Parse once with expat, refusing any DOCTYPE or entity declaration in whatever encoding the document uses
+    (UTF-8, UTF-8 with a byte-order mark, UTF-16 LE or BE), before ElementTree could expand an entity."""
+    def refuse(*_):
+        raise _Declaration()
+    parser = expat.ParserCreate()
+    parser.SetParamEntityParsing(expat.XML_PARAM_ENTITY_PARSING_NEVER)
+    parser.StartDoctypeDeclHandler = refuse
+    parser.EntityDeclHandler = refuse
+    parser.UnparsedEntityDeclHandler = refuse
+    parser.ExternalEntityRefHandler = refuse
+    try:
+        parser.Parse(data, True)
+    except _Declaration:
         raise BadInput('report contains a DOCTYPE or ENTITY declaration; not accepted')
+    except expat.ExpatError as error:
+        raise BadInput('report is not valid XML: ' + sanitize(error, 120))
+
+
+def junit_results(data, since=None):
+    refuse_declarations(data)
     try:
         root = ET.fromstring(data)
     except ET.ParseError as error:
         raise BadInput('report is not valid XML: ' + sanitize(error, 120))
     if root.tag not in ('testsuites', 'testsuite'):
         raise BadInput(f'not a JUnit report: root element is <{sanitize(root.tag, 40)}>')
+    if since is not None:
+        suites = [root] + [s for s in root.iter('testsuite') if s is not root]
+        refuse_older([report_time(s.get('timestamp')) for s in suites if s.get('timestamp')], since,
+                     'testsuite timestamp')
     results = []
     for case in root.iter('testcase'):
         outcome, message = 'passed', ''
@@ -530,7 +587,38 @@ def junit_results(data):
                 break
         results.append({'name': case.get('name') or '(unnamed test)', 'group': case.get('classname') or '',
                         'outcome': outcome, 'message': message})
+    results.extend(junit_suite_errors(root))
     return results
+
+
+def count_attr(element, name):
+    try:
+        return max(0, int(element.get(name) or 0))
+    except ValueError:
+        return 0
+
+
+def junit_suite_errors(root):
+    """Failures a testsuite reports outside its test cases: an <error> or <failure> element directly under the
+    testsuite, or errors/failures attributes that count more than the failing test cases it contains."""
+    found = []
+    suites = [root] if root.tag == 'testsuite' else []
+    suites += [s for s in root.iter('testsuite') if s is not root]
+    for suite in suites:
+        label = suite.get('name') or '(unnamed suite)'
+        for child in suite:
+            if child.tag in ('error', 'failure'):
+                found.append({'name': f'suite {label} runs without errors outside its test cases', 'group': '',
+                              'outcome': 'error',
+                              'message': child.get('message') or (child.text or '') or f'<{child.tag}> on the suite'})
+        declared = count_attr(suite, 'errors') + count_attr(suite, 'failures')
+        failing = sum(1 for case in suite.iter('testcase') if any(c.tag in ('error', 'failure') for c in case))
+        if declared > failing:
+            found.append({'name': f'suite {label} has no failures outside its test cases', 'group': '',
+                          'outcome': 'error',
+                          'message': f'the suite reports {declared} errors and failures but only {failing} '
+                                     'test cases failed'})
+    return found
 
 
 def json_results(data, since):
@@ -552,6 +640,7 @@ def json_results(data, since):
                 events.append(item)
         if not events:
             raise BadInput('report is not valid JSON, and has no go test -json events')
+        refuse_older([report_time(e.get('Time')) for e in events if e.get('Time')], since, 'go test event Time')
         return go_results(events)
     if isinstance(doc, dict) and 'testResults' in doc:
         return jest_results(doc, since)
@@ -581,9 +670,19 @@ def jest_results(doc, since):
             messages = item.get('failureMessages')
             results.append({'name': item.get('fullName') or item.get('title') or '(unnamed test)', 'group': '',
                             'outcome': outcome, 'message': ' '.join(str(m) for m in messages) if isinstance(messages, list) else ''})
+        message = suite.get('message') or suite.get('failureMessage') or ''
         if not items and suite.get('status') == 'failed':
             results.append({'name': f'test file runs: {suite.get("name", "?")}', 'group': '', 'outcome': 'error',
-                            'message': suite.get('message') or 'test suite failed to run'})
+                            'message': message or 'test suite failed to run'})
+        elif suite.get('status') == 'failed' and not any(r.get('status') == 'failed' for r in items):
+            results.append({'name': f'test file runs without errors outside its tests: {suite.get("name", "?")}',
+                            'group': '', 'outcome': 'error',
+                            'message': message or 'the test file failed although none of its tests did'})
+    runtime = doc.get('numRuntimeErrorTestSuites')
+    reported = sum(1 for r in results if r['outcome'] == 'error')
+    if isinstance(runtime, int) and runtime > reported:
+        results.append({'name': 'every test file runs', 'group': '', 'outcome': 'error',
+                        'message': f'numRuntimeErrorTestSuites is {runtime}: test files failed to run'})
     return results
 
 
@@ -640,6 +739,12 @@ def rspec_results(doc):
         results.append({'name': item.get('full_description') or item.get('description') or '(unnamed example)', 'group': '',
                         'outcome': 'passed' if status == 'passed' else ('failed' if status == 'failed' else 'skipped'),
                         'message': exc.get('message') or ''})
+    summary = doc.get('summary') if isinstance(doc.get('summary'), dict) else {}
+    outside = summary.get('errors_outside_of_examples_count')
+    if isinstance(outside, int) and outside > 0:
+        messages = [str(m) for m in doc.get('messages') or [] if isinstance(m, str)]
+        results.append({'name': 'RSpec run has no errors outside of examples', 'group': '', 'outcome': 'error',
+                        'message': f'{outside} error(s) occurred outside of examples. ' + ' '.join(messages)})
     return results
 
 
@@ -677,6 +782,12 @@ def go_results(events):
         if pkg not in packages_with_tests:
             results.append({'name': f'package {pkg} builds and its tests run', 'group': '', 'outcome': 'error',
                             'message': ''.join(output.get((pkg, None), []))})
+        elif not any(final.get(key) != 'pass' and final.get(key) != 'skip' for key in order if key[0] == pkg):
+            # every test passed or was skipped, yet the package failed: TestMain, a panic after the tests,
+            # or a failure in package-level code
+            results.append({'name': f'package {pkg} passes as a whole', 'group': '', 'outcome': 'error',
+                            'message': 'the package failed although none of its tests did. '
+                                       + ''.join(output.get((pkg, None), []))})
     return results
 
 
@@ -721,7 +832,7 @@ def to_assertions(results, allow_skips, case_ids, check_ids):
 def convert(args, kind):
     since = parse_since(args.since)
     data = load_report(args.report, since)
-    results = junit_results(data) if kind == 'junit' else json_results(data, since)
+    results = junit_results(data, since) if kind == 'junit' else json_results(data, since)
     assertions, skipped = to_assertions(results, args.allow_skips, args.case_id, args.check_id)
     out = args.out or os.environ.get('CT_ASSERTIONS_FILE')
     failing = sum(1 for a in assertions if not a['passed'])
@@ -1008,6 +1119,7 @@ def wrapper_script(entry, case, flow_id, case_ids, check_ids):
         ': "${CT_ASSERTIONS_FILE:?run this through ct.py run --flow ... -- bash <this file>}"',
         'EVIDENCE="${CT_EVIDENCE_DIR:-$(dirname "$CT_ASSERTIONS_FILE")}"',
         f'REPORT="$EVIDENCE/adopt-report{ext}"',
+        'rm -f "$REPORT" "$REPORT.txt"  # a report left from an earlier run must not be read as this one',
         'STARTED=$(date +%s)',
         line,
         'CODE=$?',

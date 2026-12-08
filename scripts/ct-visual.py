@@ -42,6 +42,7 @@ RUNS = Path('.clickthrough/runs')
 SIGNATURE = b'\x89PNG\r\n\x1a\n'
 MAX_SIDE = 16384             # pixels per side
 MAX_PIXELS = 16 * 1024 * 1024  # e.g. 1280 x 13107: a long full-page screenshot
+MAX_FILE_BYTES = 128 * 1024 * 1024   # checked before reading: an uncompressed 16-bit RGBA PNG at MAX_PIXELS fits
 CHANNELS = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}
 NAME = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.-]*$')
 STEP = re.compile(r'^[0-9]+(?:-[A-Za-z0-9_.-]+)?$')
@@ -156,6 +157,18 @@ def _to_rgba(row, color, width, palette):
             raise CannotCompare('corrupt PNG: palette index out of range')
         return b''.join(palette[i] for i in row)
     return bytes(out)
+
+
+def read_capped(path):
+    """Read a PNG file, refusing one larger than MAX_FILE_BYTES before loading it into memory."""
+    with open(str(path), 'rb') as stream:
+        size = os.fstat(stream.fileno()).st_size
+        if size > MAX_FILE_BYTES:
+            raise CannotCompare(f'file is {size} bytes, above the {MAX_FILE_BYTES} byte limit')
+        data = stream.read(MAX_FILE_BYTES + 1)
+    if len(data) > MAX_FILE_BYTES:   # grew while being read
+        raise CannotCompare(f'file is larger than the {MAX_FILE_BYTES} byte limit')
+    return data
 
 
 def read_png(data):
@@ -466,9 +479,11 @@ def approve(root, args):
     if not by:
         raise InputError('--by must name who approved, e.g. "product owner, in chat"')
     try:
-        data = Path(args.image).read_bytes()
+        data = read_capped(args.image)
     except OSError as exc:
         raise InputError(f'cannot read --image: {exc.strerror}')
+    except CannotCompare as exc:
+        raise InputError(f'--image cannot be used as a baseline: {exc}')
     try:
         image = read_png(data)
     except CannotCompare as exc:
@@ -534,7 +549,7 @@ def load_baseline(root, entry, max_ignored):
                             'restore it or have a person re-approve with --replace')
     path = root / BASELINES / entry['file']
     try:
-        data = path.read_bytes()
+        data = read_capped(path)
     except OSError:
         raise CannotCompare(f'approved baseline image is missing: {BASELINES / entry["file"]}')
     if sha256(data) != entry['sha256']:
@@ -606,7 +621,7 @@ def compare(root, args):
             if shot is None:
                 raise CannotCompare('the run has no screenshot for this step')
             try:
-                data = shot.read_bytes()
+                data = read_capped(shot)
             except OSError as exc:
                 raise CannotCompare(f'cannot read screenshot: {exc.strerror}')
             cur = read_png(data)
@@ -623,7 +638,10 @@ def compare(root, args):
             continue
         found, diff = compare_images(base, cur, args.tolerance, entry['ignore'], args.max_regions)
         item.update(found)
-        item['verdict'] = 'same' if found['changed_fraction'] <= args.max_changed else 'changed'
+        # Decide on the integer counts: changed_fraction is rounded for display and can round a few
+        # changed pixels in a large image down to 0.0.
+        over = found['changed_pixels'] > args.max_changed * found['compared_pixels']
+        item['verdict'] = 'changed' if over else 'same'
         if found['changed_pixels']:
             out_dir.mkdir(parents=True, exist_ok=True)
             target = out_dir / f'step-{step}-diff.png'
