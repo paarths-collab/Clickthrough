@@ -21,6 +21,7 @@ run:
   test_command: ""       # runs every file in clickthrough-tests/
   services: []           # - {name: api, check: "GET /health", logs: "path or command"}
   stubs: []              # third-party services stubbed at the network edge, if any
+  env: []                # names of environment variables ct-env.py may pass to these commands
 
 # Where flows can run. Only add staging and production when the human named them.
 targets: []

@@ -24,6 +24,27 @@ macOS lifecycle/regression coverage. Optional behavioral evaluations use separat
 runner/grader adapters with declared caps; benchmark summaries reject unmatched
 or single-run comparisons.
 
+Human approval is part of the gate. P0 case expectations and the plan's
+not-applicable and excluded entries must be approved with `ct-approve.py`; until
+then the gate answers CANNOT TELL. Existing audits get CANNOT TELL until approvals
+are recorded in `.clickthrough/approvals.yaml`. Protect that file with `ct-guard.py`.
+
+`ct.py record` stores a walk done by hand as an agent-reported receipt. The gate
+does not count it as executed unless `--accept-agent-reported` is passed, and the
+verdict then says how many passes were agent-reported.
+
+New tools: `ct-env.py` (declared local environments), `ct-repeat.py` (flaky
+detection), `ct-affected.py` (change-aware selection), `ct-mutate.py` (planted
+faults), `ct-pairs.py` (pairwise cases), `ct-review.py` (sealed review packets),
+`ct-dashboard.py` (static HTML), `ct-mcp.py` (read-only MCP server), `ct-hook.py`
+(optional stop hook, off by default) and `ct-prune.py` (evidence retention, dry
+run by default). Quick checks gain offline, failed, dropped and slow request
+steps and an accessibility step using a vendored axe-core 4.10.3. New skills:
+`ct-repro`, `ct-env`, `ct-review`.
+
+Development: `scripts/verify` runs lint and tests; CI calls it and reports changes
+to protected paths.
+
 ### Migration
 
 Reinstall, convert P0 case cards to structured YAML, fill coverage.yaml, regenerate

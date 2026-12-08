@@ -120,6 +120,29 @@ python3 .clickthrough/bin/ct-check.py --json --require-ready
 See [the runner and upgrade guide](docs/runner.md),
 [service-double failure scenarios](docs/service-doubles.md), and
 [behavioral evaluations and benchmarks](docs/evaluations.md).
+
+### More tools
+
+Each is a separate script installed into `.clickthrough/bin/`.
+
+| Need | Tool | Guide |
+|---|---|---|
+| A person approves expectations and the plan | `ct-approve.py` | [approved rules](docs/approved-rules.md) |
+| Record a walk the agent did by hand, labelled as agent-reported | `ct.py record` | [native evidence](docs/native-evidence.md) |
+| Start, reset and stop a declared local environment | `ct-env.py` | [environments](docs/environments.md) |
+| Offline, failed, dropped and slow requests; accessibility | quick-check steps | [quickstart](docs/quickstart.md) |
+| Re-run a flow to tell stable from flaky | `ct-repeat.py` | [flaky detection](docs/flaky.md) |
+| Pick the flows a change affects | `ct-affected.py` | [change-aware selection](docs/change-aware.md) |
+| Plant listed faults and see which tests notice | `ct-mutate.py` | [test the tests](docs/test-the-tests.md) |
+| Cover pairs of options with few cases | `ct-pairs.py` | [pairwise](docs/pairwise.md) |
+| Hand a sealed packet to a separate reviewer session | `ct-review.py` | [fresh review](docs/fresh-review.md) |
+| Static HTML view of the audit | `ct-dashboard.py` | [dashboard](docs/dashboard.md) |
+| Read-only audit state for MCP clients | `ct-mcp.py` | [MCP server](docs/mcp.md) |
+| Optional Claude Code stop hook | `ct-hook.py` | [hooks](docs/hooks.md) |
+| Remove old run folders that nothing references | `ct-prune.py` | [retention](docs/retention.md) |
+
+The `ct-repro` skill turns a user complaint into a reproduction, and `ct-env` and
+`ct-review` skills drive the matching tools.
 Raw recordings stay private and Git-ignored. Share reviewed sanitized exports.
 
 The recorded hard-demo baseline and treatment both found 25/25 planted issues;
