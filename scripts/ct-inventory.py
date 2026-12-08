@@ -5,7 +5,7 @@ Usage:
     python3 ct-inventory.py [PROJECT_DIR] [--json] [--out FILE]
 
 Walks the source tree and lists, with file:line:
-    page        UI routes and screens
+    page        UI routes and screens (see "Pages from client-side routers" below)
     route       HTTP / RPC endpoints (method + path)
     cli         command-line commands and subcommands
     mcp_tool    tools an AI agent can call
@@ -20,12 +20,38 @@ It is a heuristic starting map for `ct-discover` and `ct-security`, not a
 complete or exact inventory: frameworks it does not know are missed, and
 some matches are false. Check each entry against the code. No network
 access, no writes outside --out. Needs only Python 3.
+
+Pages from client-side routers (static text analysis; page items, and for
+Remix / React Router v7 also `loader` = GET and `action` = POST route items):
+    Detected  React Router (<Route path>, createBrowserRouter objects), TanStack
+              Router createRoute({ path }), Vue Router, Angular Routes (path with
+              component / loadComponent), in files that import the router
+              package; Remix and React Router v7 flat file routes under
+              app/routes (package.json lists @remix-run/* or @react-router/*);
+              Expo Router files under app/ (package.json lists expo-router);
+              React Navigation <Stack.Screen name="X"> as `screen X` (file
+              imports @react-navigation/*). Nested paths are joined to the
+              parent's path. A Vite single-page app also keeps its one
+              /index.html page.
+    Not detected, reported under "Scan limits" as "could not determine":
+              route paths or screen names that are not string literals
+              (computed, mapped from data), routes added at run time
+              (addRoute, spread route arrays), route tables defined in a file
+              that does not import the router, child tables loaded under
+              another route (Angular loadChildren / forChild, listed with the
+              parent only), explicit routes.ts in React Router v7, static
+              React Navigation config, TanStack file routes, and TanStack
+              routes whose parent is defined in another file. Not read at all:
+              Remix nested-folder (v1) routes, remix.config.js overrides, Expo
+              +api and +not-found files, Vue / Nuxt auto-routes outside pages/,
+              and any other router.
 """
 import argparse
 import ast
 from ct_core import identity
 import json
 import os
+import posixpath
 import re
 import sys
 
@@ -131,10 +157,6 @@ PATTERNS = [
      lambda m: m.group(1)),
 ]
 
-PAGE_FILE = re.compile(r"(^|/)(app|pages|routes|views|screens)/(.+?)/?(page|index|\+page|route)?\."
-                       r"(tsx|jsx|ts|js|vue|svelte|astro|mdx)$")
-
-
 def page_from_path(rel):
     rel = rel.replace(os.sep, "/")
     m = re.search(r"(?:^|/)app/(.*?)/?page\.(tsx|jsx|ts|js|mdx)$", rel)
@@ -163,10 +185,436 @@ def api_from_path(rel):
     return None
 
 
+# ---- client-side routers and file-route frameworks -------------------------
+# Static text analysis only. A route table built at run time cannot be read this
+# way, so it is reported in the diagnostics as "could not determine", not guessed.
+CLIENT_EXT = {".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".vue"}
+FILE_ROUTE_EXT = {".js", ".jsx", ".ts", ".tsx", ".mdx"}
+ROUTER_IMPORT = re.compile(r"""(?:\bfrom\s*|\brequire\s*\(\s*|\bimport\s*)['"]"""
+                           r"""(?:react-router(?:-dom)?(?:/[\w-]+)?|@tanstack/react-router|vue-router|@angular/router)['"]""")
+NAVIGATION_IMPORT = re.compile(r"""['"]@react-navigation/""")
+ROUTER_CONSTRUCT = re.compile(r"\b(?:createBrowserRouter|createHashRouter|createMemoryRouter|createRouter|"
+                              r"createRoutesFromElements|useRoutes|provideRouter|RouterModule\.forRoot)\s*\(|<Routes\b")
+RUNTIME_ROUTES = re.compile(r"\b\w*[rR]outer\s*\.\s*(?:addRoute|resetConfig)\s*\(|\.\.\.\s*[\w.]*[rR]outes\b")
+ROUTE_KEYS = {"path", "index", "getParentRoute", "loadChildren", "component", "Component", "element",
+              "loadComponent", "lazy", "components", "render"}
+REAL_COMPONENT_KEYS = {"component", "Component", "element", "loadComponent", "lazy", "components", "render"}
+JSX_ELEMENT_ATTRS = {"element", "Component", "component", "render", "lazy", "children"}
+IDENT = re.compile(r"[A-Za-z_$][\w$]*")
+
+
+def skip_string(text, i):
+    """Index just past the string literal that starts at text[i]."""
+    quote, n, j = text[i], len(text), i + 1
+    while j < n and text[j] != quote:
+        if text[j] == "\n" and quote != "`":
+            return j  # a quote in JSX text must not swallow the rest of the file
+        j += 2 if text[j] == "\\" else 1
+    return min(j + 1, n)
+
+
+def blank_comments(text):
+    """Comments replaced by spaces: line numbers stay valid and commented-out routes vanish."""
+    out, i, n = list(text), 0, len(text)
+    while i < n:
+        if text[i] in "'\"`":
+            i = skip_string(text, i)
+            continue
+        if text.startswith("//", i):
+            j = text.find("\n", i)
+            j = n if j < 0 else j
+        elif text.startswith("/*", i):
+            j = text.find("*/", i + 2)
+            j = n if j < 0 else j + 2
+        else:
+            i += 1
+            continue
+        for k in range(i, j):
+            if out[k] != "\n":
+                out[k] = " "
+        i = j
+    return "".join(out)
+
+
+def prev_significant(text, i):
+    i -= 1
+    while i >= 0 and text[i].isspace():
+        i -= 1
+    return text[i] if i >= 0 else ""
+
+
+def literal_string(text, j):
+    """The value of a plain string literal at text[j], or None when it is computed."""
+    m = re.compile(r"""(['"])([^'"\\\n]*)\1|`([^`$\\]*)`""").match(text, j)
+    if not m or not re.compile(r"\s*(?:[,}\])]|$)").match(text, m.end()):
+        return None  # 'a' + b, a ternary or a call: not a plain literal
+    return m.group(2) if m.group(1) else m.group(3)
+
+
+def join_route(base, path):
+    full = path if path.startswith("/") else (base or "") + "/" + path
+    full = re.sub(r"/{2,}", "/", full)
+    if len(full) > 1:
+        full = full.rstrip("/")
+    return full or "/"
+
+
+def parse_route_objects(text):
+    """Object literals as frames; a frame carries the route keys (path, element, children, ...) found directly in it."""
+    frames, stack = [], []
+    i, n = 0, len(text)
+    while i < n:
+        c = text[i]
+        word = IDENT.match(text, i) if c.isalpha() or c in "_$" else None
+        if c in "'\"`":
+            i = skip_string(text, i)
+        elif c == "{":
+            named = re.search(r"(?:const|let|var)\s+([\w$]+)\s*(?::[^=]+)?=\s*create(?:Root)?Route\w*\s*(?:<[^()]*>)?\s*"
+                              r"(?:\(\s*\))?\s*\(\s*$", text[max(0, i - 200):i])
+            frame = {"pos": i, "parent": stack[-1] if stack else None, "keys": set(), "path": None, "dynamic": False,
+                     "index": False, "parent_name": None, "parent_dyn": False, "lazy": None,
+                     "named": named.group(1) if named else None}
+            frames.append(frame)
+            stack.append(frame)
+            i += 1
+        elif c == "}":
+            if stack:
+                stack.pop()
+            i += 1
+        elif word:
+            key, i = word.group(), word.end()
+            colon = re.compile(r"\s*:\s*").match(text, i)
+            start = word.start()
+            if (stack and key in ROUTE_KEYS and colon and text[start - 1:start] != "."
+                    and prev_significant(text, start) in "{,"):
+                frame, value = stack[-1], colon.end()
+                frame["keys"].add(key)
+                if key == "path":
+                    frame["path_pos"] = start
+                    frame["path"] = literal_string(text, value)
+                    frame["dynamic"] = frame["path"] is None
+                elif key == "index":
+                    frame["index"] = text.startswith("true", value)
+                elif key == "getParentRoute":
+                    parent = re.compile(r"\(\s*\)\s*=>\s*([\w$]+)\s*[,}\n]").match(text, value)
+                    frame["parent_name"] = parent.group(1) if parent else None
+                    frame["parent_dyn"] = parent is None
+                elif key == "loadChildren":
+                    lazy = re.compile(r"""\(\s*\)\s*=>\s*import\(\s*['"]([^'"]+)['"]""").match(text, value)
+                    frame["lazy"], frame["lazy_pos"] = (lazy.group(1) if lazy else ""), start
+        else:
+            i += 1
+    return frames
+
+
+def frame_path(frame, named, depth=0):
+    """Full URL path of a route object, or None when its parents cannot be resolved statically."""
+    if depth > 25 or frame["dynamic"]:
+        return None
+    base = frame_base(frame, named, depth)
+    if base is None:
+        return None
+    own = frame["path"]
+    if own is None:
+        return base
+    if frame["parent_name"]:  # TanStack code-based routes: $id is a parameter, $ alone a splat
+        own = "/".join("*" if s == "$" else ":" + s[1:] if s.startswith("$") else s for s in own.split("/"))
+    return join_route(base, own)
+
+
+def frame_base(frame, named, depth):
+    if frame["parent_dyn"]:
+        return None
+    if frame["parent_name"]:
+        parent = named.get(frame["parent_name"])
+        if parent is not None:
+            return frame_path(parent, named, depth + 1)
+        return "" if re.search("root", frame["parent_name"], re.I) else None
+    ancestor = frame["parent"]
+    while ancestor is not None and ancestor["path"] is None and not ancestor["dynamic"]:
+        ancestor = ancestor["parent"]
+    return "" if ancestor is None else frame_path(ancestor, named, depth + 1)
+
+
+def match_brace(text, j, limit):
+    """Index just past the } that closes the { at text[j]."""
+    depth = 0
+    while j < limit:
+        if text[j] in "'\"`":
+            j = skip_string(text, j)
+            continue
+        depth += 1 if text[j] == "{" else -1 if text[j] == "}" else 0
+        j += 1
+        if depth == 0:
+            return j
+    return limit
+
+
+def jsx_tag_end(text, i):
+    depth, n = 0, len(text)
+    while i < n:
+        c = text[i]
+        if c in "'\"`":
+            i = skip_string(text, i)
+            continue
+        if c == "{":
+            depth += 1
+        elif c == "}":
+            depth -= 1
+        elif c == ">" and depth <= 0 and text[i - 1] != "=":
+            return i
+        i += 1
+    return None
+
+
+def jsx_attrs(text, i, end):
+    """Top-level attributes of a JSX tag as name -> (kind, value); not those of nested elements."""
+    attrs = {}
+    name_re, eq_re = re.compile(r"\s*([A-Za-z_$][\w$:.-]*)"), re.compile(r"\s*=\s*")
+    while i < end:
+        m = name_re.match(text, i)
+        if not m:
+            i = match_brace(text, i, end) if text[i] == "{" else i + 1
+            continue
+        name, i = m.group(1), m.end()
+        eq = eq_re.match(text, i)
+        if not eq:
+            attrs[name] = ("flag", "")
+            continue
+        i = eq.end()
+        if i < end and text[i] in "'\"":
+            k = skip_string(text, i)
+            attrs[name] = ("str", text[i + 1:k - 1])
+            i = k
+        elif i < end and text[i] == "{":
+            k = match_brace(text, i, end)
+            attrs[name] = ("expr", text[i + 1:k - 1].strip())
+            i = k
+        else:
+            attrs[name] = ("expr", "")
+            i += 1
+    return attrs
+
+
+def attr_literal(attr):
+    """Plain string value of a JSX attribute, or None when it is computed."""
+    kind, value = attr
+    if kind == "str":
+        return value
+    m = re.fullmatch(r"""(['"])([^'"\\]*)\1|`([^`$\\]*)`""", value)
+    return None if not m else (m.group(2) if m.group(1) else m.group(3))
+
+
+def jsx_routes(text):
+    """<Route> elements with their nesting."""
+    nodes, stack = [], []
+    for m in re.finditer(r"<Route(?=[\s/>])|</Route\s*>", text):
+        if m.group(0).startswith("</"):
+            if stack:
+                stack.pop()
+            continue
+        end = jsx_tag_end(text, m.end())
+        if end is None:
+            continue
+        parent = stack[-1] if stack else None
+        if parent:
+            parent["child_routes"] = True
+        node = {"pos": m.start(), "parent": parent, "attrs": jsx_attrs(text, m.end(), end), "child_routes": False}
+        nodes.append(node)
+        if text[end - 1] != "/":
+            stack.append(node)
+    return nodes
+
+
+def jsx_node_path(node, depth=0):
+    """Full URL path of a <Route>, or None when a path on the way is computed."""
+    attr = node["attrs"].get("path")
+    own = attr_literal(attr) if attr else ""
+    base = "" if node["parent"] is None else jsx_node_path(node["parent"], depth + 1) if depth < 25 else None
+    return None if own is None or base is None else join_route(base, own)
+
+
+def client_routes(text):
+    """Pages declared by a client-side router in one comment-free file.
+
+    Returns (pages, notes, lazy, child_module): pages are (what, offset), notes
+    are (offset, reason) for what could not be determined, lazy lists the module
+    specifiers that hold child route tables, child_module is True when this
+    file's own route table is mounted under another route.
+    """
+    pages, notes, lazy = [], [], []
+    router, navigation = bool(ROUTER_IMPORT.search(text)), bool(NAVIGATION_IMPORT.search(text))
+    computed = "route path is computed at run time, not a string literal"
+    if router:
+        frames = parse_route_objects(text)
+        named = {f["named"]: f for f in frames if f["named"]}
+        for f in frames:
+            if f["lazy"] is not None:
+                if f["lazy"]:
+                    lazy.append(f["lazy"])
+                notes.append((f["lazy_pos"], "child routes of this route live in another module and are not listed with this prefix"))
+            pos = f.get("path_pos", f["pos"])
+            if not f["keys"] & REAL_COMPONENT_KEYS:
+                continue  # redirects and path-only groups are not screens
+            if f["dynamic"]:
+                notes.append((pos, computed))
+            elif f["path"] is not None or f["index"]:
+                path = frame_path(f, named)
+                if path is None:
+                    notes.append((pos, "route is nested under a parent whose path is not static or not defined in this file"))
+                else:
+                    pages.append((path, pos))
+        for node in jsx_routes(text):
+            attr = node["attrs"].get("path")
+            if attr is None and "index" not in node["attrs"]:
+                continue
+            if attr is not None and attr_literal(attr) is None:
+                notes.append((node["pos"], computed))
+            elif JSX_ELEMENT_ATTRS & set(node["attrs"]) or not node["child_routes"]:  # not a bare layout group
+                path = jsx_node_path(node)
+                if path is None:
+                    notes.append((node["pos"], "route is nested under a parent whose path is computed at run time"))
+                else:
+                    pages.append((path, node["pos"]))
+        for m in re.finditer(r"\bcreateFileRoute\b", text):
+            notes.append((m.start(), "TanStack file-based routes are not read"))
+    if navigation:
+        for m in re.finditer(r"<(?:[A-Za-z_$][\w$]*\.)?Screen(?=[\s/>])", text):
+            end = jsx_tag_end(text, m.end())
+            name = jsx_attrs(text, m.end(), end).get("name") if end else None
+            value = attr_literal(name) if name else None
+            if value:
+                pages.append(("screen " + value, m.start()))
+            else:
+                notes.append((m.start(), "screen name is computed at run time"))
+        for m in re.finditer(r"\bcreate\w*Navigator\s*\(\s*\{|\bcreateStaticNavigation\b", text):
+            notes.append((m.start(), "static navigator config (screens object) is not read"))
+    if router or navigation:
+        for m in RUNTIME_ROUTES.finditer(text):
+            notes.append((m.start(), "routes are added or spread in at run time"))
+    construct = ROUTER_CONSTRUCT.search(text) if router else None
+    if construct and not pages and not notes:
+        notes.append((construct.start(), "a router is set up here but no static route table was found in this file"))
+    return pages, notes, lazy, router and bool(re.search(r"RouterModule\.forChild\s*\(", text))
+
+
+def nearest_package(root, rel, cache):
+    """(folder, dependency names) of the package.json closest to rel, or None."""
+    folder = os.path.dirname(rel)
+    while True:
+        if (root, folder) not in cache:
+            deps = None
+            try:
+                with open(os.path.join(root, folder, "package.json"), encoding="utf-8") as handle:
+                    data = json.load(handle)
+                deps = set()
+                for section in ("dependencies", "devDependencies", "peerDependencies"):
+                    if isinstance(data.get(section), dict):
+                        deps.update(data[section])
+            except (OSError, ValueError, AttributeError):
+                pass
+            cache[(root, folder)] = deps
+        if cache[(root, folder)] is not None:
+            return folder, cache[(root, folder)]
+        if not folder:
+            return None
+        folder = os.path.dirname(folder)
+
+
+def remix_segments(name):
+    """Remix / React Router v7 flat route name to URL segments."""
+    parts = []
+    for seg in re.split(r"\.(?![^\[]*\])", name):
+        if seg.startswith("_"):
+            continue  # "_index" is the parent's own page; "_layout" is a pathless layout
+        seg = re.sub(r"\[(.*?)\]", r"\1", seg[:-1] if seg.endswith("_") else seg)
+        optional = seg.startswith("(") and seg.endswith(")")
+        seg = seg[1:-1] if optional else seg
+        seg = "*" if seg == "$" else ":" + seg[1:] if seg.startswith("$") else seg
+        parts.append(seg + ("?" if optional else ""))
+    return parts
+
+
+def expo_segments(name):
+    parts = []
+    for seg in name.split("/"):
+        if seg == "index" or seg.startswith("(") and seg.endswith(")"):
+            continue
+        splat = re.fullmatch(r"\[\.\.\.(\w+)\]", seg)
+        parts.append("*" + splat.group(1) if splat else re.sub(r"\[(\w+)\]", r":\1", seg))
+    return parts
+
+
+def file_routes(root, rel, text, diagnostics, cache):
+    """(kind, what, line) from Remix / React Router v7 flat file routes and Expo Router files.
+
+    Only when the nearest package.json lists the framework.
+    """
+    rel = rel.replace(os.sep, "/")
+    package = nearest_package(root, rel, cache)
+    if not package:
+        return []
+    folder, deps = package
+    inside = rel[len(folder) + 1 if folder else 0:]
+    default = re.search(r"^\s*export\s+default\b|^\s*export\s*\{[^}]*\bdefault\b", text, re.M)
+    line = lambda match: text[:match.start()].count("\n") + 1
+    if any(d.startswith(("@remix-run/", "@react-router/")) for d in deps):
+        if re.match(r"app/routes\.(?:tsx?|jsx?)$", inside):
+            if re.search(r"\b(?:route|index|layout|prefix)\s*\(", text):
+                diagnostics.append({"path": rel, "reason": "could not determine: routes.ts lists routes explicitly; it is not "
+                                    "evaluated, so pages under app/routes may be missing or wrong"})
+            return []
+        m = re.match(r"app/routes/([^/]+?)(?:/(?:route|index))?\.(?:tsx|jsx|ts|js|mdx)$", inside)
+        explicit = os.path.join(root, folder, "app", "routes.ts")
+        if not m or os.path.isfile(explicit) and "flatRoutes" not in open(explicit, encoding="utf-8", errors="replace").read():
+            return []  # not a route module, or an explicit routes.ts replaces the file convention
+        last = m.group(1).split(".")[-1]
+        if last.startswith("_") and last != "_index":
+            return []  # pathless layout: it wraps pages, it is not one
+        path = "/" + "/".join(remix_segments(m.group(1)))
+        found = [("page", path, line(default))] if default else []
+        for export, method in (("loader", "GET"), ("action", "POST")):
+            e = re.search(r"^\s*export\s+(?:async\s+)?(?:function\*?|const|let|var)\s+" + export + r"\b", text, re.M)
+            if e:
+                found.append(("route", f"{method} {path}", line(e)))
+        return found
+    if "expo-router" in deps:
+        m = re.match(r"(?:src/)?app/(.+)\.(?:tsx|jsx|ts|js)$", inside)
+        if not m or not default:
+            return []
+        name = re.sub(r"\.(?:web|native|ios|android)$", "", m.group(1))
+        if name.rsplit("/", 1)[-1].startswith(("_layout", "+")) or name.endswith("+api"):
+            return []
+        return [("page", "/" + "/".join(expo_segments(name)), line(default))]
+    return []
+
+
+def add_client_routes(client, found, seen, diagnostics):
+    """Turn the per-file router results into items; route tables loaded by another route are reported, not listed."""
+    targets = {posixpath.normpath(posixpath.join(posixpath.dirname(rel), spec))
+               for rel, (_, _, _, _, specs, _) in client.items() for spec in specs if spec.startswith(".")}
+    for rel, (is_test, text, pages, notes, _, child_module) in sorted(client.items()):
+        where = lambda offset: f"{rel}:{text.count(chr(10), 0, offset) + 1}"
+        stem = posixpath.splitext(rel)[0]
+        mounted = child_module or rel in targets or stem in targets or stem.endswith("/index") and stem[:-6] in targets
+        if mounted and not is_test:
+            diagnostics.append({"path": rel, "reason": "could not determine: this route table is mounted under another "
+                                "route's path, so its pages are not listed"})
+        for what, offset in pages if not mounted else []:
+            if ("page", what, rel) not in seen:
+                seen.add(("page", what, rel))
+                found.append({"kind": "page", "what": what, "where": where(offset), "test": is_test})
+        for offset, reason in notes:
+            entry = {"path": where(offset), "reason": "could not determine: " + reason}
+            if not is_test and entry not in diagnostics:
+                diagnostics.append(entry)
+
+
 def scan(root, diagnostics=None):
     diagnostics = diagnostics if diagnostics is not None else []
     found = []
     seen = set()
+    client, package_cache = {}, {}
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS and not d.startswith(".") or d in (".github",)]
         for name in filenames:
@@ -192,6 +640,15 @@ def scan(root, diagnostics=None):
                 diagnostics.append({"path": rel, "reason": "unreadable file"})
                 continue
             text = "".join(lines)
+            if ext in CLIENT_EXT:
+                masked = blank_comments(text)
+                if ROUTER_IMPORT.search(masked) or NAVIGATION_IMPORT.search(masked):
+                    client[rel.replace(os.sep, "/")] = (is_test, masked) + client_routes(masked)
+            if ext in FILE_ROUTE_EXT and not is_test:
+                for kind, what, number in file_routes(root, rel, text, diagnostics, package_cache):
+                    if (kind, what, rel) not in seen:
+                        seen.add((kind, what, rel))
+                        found.append({"kind": kind, "what": what, "where": f"{rel}:{number}", "test": False})
             mcp_file = ("tools/list" in text or "McpServer" in text or "modelcontextprotocol" in text
                         or "FastMCP" in text) and not is_test
             if name.endswith(".html") and not is_test:
@@ -257,6 +714,7 @@ def scan(root, diagnostics=None):
                                       "where": f"{rel}:1", "test": False})
                 except (ValueError, OSError):
                     pass
+    add_client_routes(client, found, seen, diagnostics)
     return found
 
 

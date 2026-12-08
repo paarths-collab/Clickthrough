@@ -16,7 +16,12 @@ private. Independent verification is still needed to judge assertion quality.
 Installation validates markers, backs up managed paths, and restores them on
 installer errors. Run creation uses serialized JSON and unique IDs and supports
 all documented modes. Discovery adds missed Astro/SvelteKit/Next.js/Python/cron
-cases, local runtime-schema merging and explicit scan limitations.
+cases, local runtime-schema merging and explicit scan limitations. The inventory
+now lists pages from React Router, TanStack Router, Vue Router, Angular, Remix /
+React Router v7 file routes, Expo Router and React Navigation; computed or
+run-time route tables are reported as "could not determine" (full list in the
+`ct-inventory.py` docstring). Existing audits will see new uncovered pages, which
+is intended.
 
 Service doubles support required fields, route overrides, response sequences,
 delays, disconnections and recursive credential redaction. CI includes Linux and
