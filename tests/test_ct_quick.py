@@ -882,6 +882,10 @@ class FakeLocator:
 
     def fill(self, value):
         self.page.dom[self.selector] = value
+        if self.page.context.tracing_on:
+            self.page.context.traced.append(value)
+        if self.selector in self.page.app.fill_errors:      # as a Playwright timeout whose call log echoes the value
+            raise RuntimeError(f'Locator.fill: Timeout 4000ms exceeded. Call log: fill("{value}")')
 
     def click(self, trial=False):
         if not trial:
@@ -997,8 +1001,25 @@ class FakeContext:
         self.jar = [{'name': 'sid', 'value': f'secret-cookie-{index}', 'domain': '127.0.0.1', 'path': '/'},
                     {'name': 'theme', 'value': 'dark', 'domain': '127.0.0.1', 'path': '/'}]
         self.video = Path(options['record_video_dir']) / f'random-{index}.webm'
-        self.tracing = type('Tracing', (), {'start': lambda *a, **k: None,
-                                            'stop': lambda _, path: Path(path).write_bytes(b'zip')})()
+        self.trace_calls = []
+        self.traced = []           # what a real trace would store: every value typed while tracing was on
+        self.tracing_on = True
+        this = self
+
+        class Tracing:
+            def start(self, **kw):
+                pass
+
+            def stop_chunk(self, path=None):
+                this.trace_calls.append(('tracing.stop_chunk', Path(path).name))
+                Path(path).write_bytes(b'zip:' + '|'.join(this.traced).encode())
+                this.tracing_on = False
+
+            def stop(self, path=None):
+                this.trace_calls.append(('tracing.stop', Path(path).name if path else None))
+                if path:
+                    Path(path).write_bytes(b'zip:' + '|'.join(this.traced).encode())
+        self.tracing = Tracing()
         self.request = type('Request', (), {'fetch': lambda _, url, **kw: app.fetch(self, url, **kw)})()
 
     def set_default_timeout(self, ms):
@@ -1050,6 +1071,7 @@ class FakeApp:
         self.tab_order, self.after_click, self.history = [], {}, {}
         self.selected, self.uploads = [], []
         self.content_width = lambda viewport: viewport      # the page fits unless a test says otherwise
+        self.fill_errors = set()
 
     def fetch(self, context, url, **kw):
         self.fetches.append((context.index, url, kw))
@@ -2237,6 +2259,130 @@ class ViewportTests(unittest.TestCase):
         # A variant with no result is reported on the receipt as not run.
         entries = quick.flow_assertions({'status': 'fail', 'flows': report['flows'][:1]}, 'F001')
         self.assertEqual((entries[-1]['expected'], entries[-1]['passed']), ('configured journey F001 runs at viewport desktop', False))
+
+
+class CredentialTests(unittest.TestCase):
+    SECRET = 'correct-horse-battery'
+    STEPS = [{'action': 'goto', 'path': '/login'}, {'action': 'fill', 'selector': '#email', 'value': 'admin@example.test'},
+             {'action': 'fill', 'selector': '#password', 'value_env': 'CT_TEST_PASSWORD'},
+             {'action': 'click', 'selector': '#go'}, {'action': 'text', 'selector': 'h1', 'value': 'Sign in'}]
+
+    def app(self):
+        return FakeApp({'/login': (200, '/login', {'h1': 'Sign in'}), '/': (200, '/', {'h1': 'Notes'})})
+
+    def test_fill_needs_exactly_one_of_value_and_value_env(self):
+        read_steps(self.STEPS)
+        fill = {'action': 'fill', 'selector': '#password'}
+        for bad, message in ((dict(fill, value='x', value_env='CT_TEST_PASSWORD'), 'exactly one of value'),
+                             (fill, 'exactly one of value'),
+                             (dict(fill, value_env='not a name'), 'value_env must be the name of an environment variable'),
+                             (dict(fill, value_env=''), 'value_env must be the name'),
+                             (dict(fill, value=5), 'value must be a string')):
+            with self.subTest(bad=bad), self.assertRaises(ValueError) as caught:
+                read_steps([GOTO, bad, TITLE])
+            self.assertIn(message, str(caught.exception))
+
+    def test_a_missing_variable_is_a_configuration_error_before_the_app_starts(self):
+        import os
+        self.assertNotIn('CT_TEST_PASSWORD', os.environ)
+        flows = [{'id': 'F001', 'title': 't', 'steps': self.STEPS}]
+        app = self.app()
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            report, code, root = run_main_with_fakes(self, flows, app=app)
+        self.assertEqual((code, report), (2, None))
+        self.assertIn('the environment variable CT_TEST_PASSWORD is not set', stderr.getvalue())
+        self.assertEqual(app.requests, [])
+        self.assertFalse((root / 'out').exists())
+        # A session's variable is needed only when a selected journey uses that session.
+        sessions = {'admin': {'steps': self.STEPS}}
+        plain = {'id': 'F001', 'title': 't', 'steps': [GOTO, TITLE]}
+        report, code, _ = run_main_with_fakes(self, [plain, dict(plain, id='F002', signed_in='admin')], app=self.app(),
+                                              args=['--flow', 'F001'], extra={'sessions': sessions})
+        self.assertEqual(code, 0)
+        with contextlib.redirect_stderr(io.StringIO()):
+            _, code, _ = run_main_with_fakes(self, [plain, dict(plain, id='F002', signed_in='admin')], app=self.app(),
+                                             extra={'sessions': sessions})
+        self.assertEqual(code, 2)
+
+    def run_secret(self, app=None, flows=None, extra=None):
+        return run_main_with_fakes(self, flows or [{'id': 'F001', 'title': 't', 'steps': self.STEPS}], app=app or self.app(),
+                                   env={'CT_TEST_PASSWORD': self.SECRET}, extra=extra)
+
+    def assert_secret_absent(self, folder):
+        for file in Path(folder).rglob('*'):
+            if file.is_file():
+                self.assertNotIn(self.SECRET.encode(), file.read_bytes(), file)
+
+    def test_the_value_is_typed_but_written_nowhere_and_the_trace_stops_before_it(self):
+        app = self.app()
+        report, code, root = self.run_secret(app)
+        self.assertEqual((code, report['status']), (0, 'pass'))
+        flow = report['flows'][0]
+        self.assert_secret_absent(root)            # config, summary, report, steps, events and the trace file
+        self.assertEqual(flow['step_log'][2]['description'], 'Enter <value of CT_TEST_PASSWORD> into #password')
+        self.assertEqual(flow['trace_gaps'], [{'actor': 'user', 'from_step': 3, 'reason': 'value_env CT_TEST_PASSWORD'}])
+        self.assertEqual([e.get('trace') for e in flow['step_log']], [None, None, 'not recorded', 'not recorded', 'not recorded'])
+        trace = (Path(report['_out']) / 'F001/trace.zip').read_bytes()
+        self.assertIn(b'admin@example.test', trace)     # the steps before the secret are still traced
+        page = (Path(report['_out']) / 'report.html').read_text()
+        self.assertIn('not in the trace', page)
+        self.assertIn('password fields are masked by the browser, text fields are not', page)
+        events = json.loads((Path(report['_out']) / 'F001/events.json').read_text())
+        self.assertIn({'kind': 'trace_stopped', 'step': 3, 'actor': 'user', 'reason': 'value_env CT_TEST_PASSWORD'}, events)
+        quick.verify(Path(report['_out']))
+
+    def test_the_fake_trace_would_hold_the_value_if_it_were_not_cut(self):
+        """Guards the test above: with a literal value the same fake trace does contain what was typed."""
+        steps = [dict(s, value=self.SECRET) if s.get('value_env') else s for s in self.STEPS]
+        steps = [{k: v for k, v in s.items() if k != 'value_env'} for s in steps]
+        flow, out, _, tmp = run_fake({'id': 'F001', 'title': 't', 'steps': steps}, self.app())
+        self.addCleanup(tmp.cleanup)
+        self.assertIn(self.SECRET.encode(), (out / 'F001/trace.zip').read_bytes())
+        self.assertNotIn('trace_gaps', flow)
+
+    def test_an_error_or_console_message_that_echoes_the_value_is_redacted(self):
+        app = self.app()
+        app.fill_errors = {'#password'}
+        report, code, root = self.run_secret(app)
+        self.assertEqual((code, report['status']), (1, 'fail'))
+        self.assertIn('fill("<value of CT_TEST_PASSWORD>")', report['flows'][0]['error'])
+        self.assert_secret_absent(root)
+        # A console error from the page that prints the password.
+        app = self.app()
+        original = FakeLocator.click
+
+        def click(locator, trial=False):
+            locator.page.handlers['console'](type('Message', (), {
+                'type': 'error', 'location': {'url': ''}, 'text': 'login failed for password ' + self.SECRET})())
+        self.addCleanup(setattr, FakeLocator, 'click', original)
+        FakeLocator.click = click
+        report, code, root = self.run_secret(app)
+        self.assertEqual(report['status'], 'fail')
+        self.assert_secret_absent(root)
+        events = (Path(report['_out']) / 'F001/events.json').read_text()
+        self.assertIn('login failed for password <value of CT_TEST_PASSWORD>', events)
+
+    def test_a_signed_in_session_keeps_the_secret_out_of_every_journey_trace(self):
+        journey = {'id': 'F001', 'title': 't', 'signed_in': 'admin', 'steps': [GOTO, TITLE]}
+        report, code, root = self.run_secret(flows=[journey], extra={'sessions': {'admin': {'steps': self.STEPS}}})
+        self.assertEqual((code, report['status']), (0, 'pass'))
+        self.assert_secret_absent(root)
+        self.assertEqual(report['sessions'][0]['trace_gaps'][0]['from_step'], 3)
+        self.assertNotIn('trace_gaps', report['flows'][0])       # the journey itself is traced in full
+
+    def test_docker_gets_the_variable_name_and_never_the_value(self):
+        cmd = quick.docker_command(Path('/project'), Path('/project/config.json'), Path('/out'), 'image', ['CT_TEST_PASSWORD'])
+        at = cmd.index('CT_TEST_PASSWORD')
+        self.assertEqual(cmd[at - 1], '-e')
+        self.assertLess(at, cmd.index('image'))                  # a docker option, not an argument of the runner
+        self.assertFalse(any('CT_TEST_PASSWORD=' in part for part in cmd))
+        config = dict(config_with(self.STEPS), sessions={'admin': {'steps': [
+            {'action': 'goto', 'path': '/'}, {'action': 'fill', 'selector': '#p', 'value_env': 'CT_ADMIN_PASSWORD'},
+            {'action': 'text', 'selector': 'h1', 'value': 'x'}]}})
+        self.assertEqual(quick.secret_names(config), ['CT_TEST_PASSWORD'])       # the unused session is not passed
+        config['flows'][0]['signed_in'] = 'admin'
+        self.assertEqual(quick.secret_names(config), ['CT_ADMIN_PASSWORD', 'CT_TEST_PASSWORD'])
 
 
 SIGN_IN = {'steps': [{'action': 'goto', 'path': '/login'}, {'action': 'fill', 'selector': '#name', 'value': 'admin'},

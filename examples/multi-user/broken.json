@@ -24,11 +24,25 @@
       ]
     },
     "carol": {
-      "title": "Sign in as carol",
+      "title": "Sign in as carol with the form",
       "steps": [
         {
           "action": "goto",
-          "path": "/login?as=carol"
+          "path": "/login"
+        },
+        {
+          "action": "fill",
+          "selector": "#name",
+          "value": "carol"
+        },
+        {
+          "action": "fill",
+          "selector": "#passphrase",
+          "value_env": "CT_DEMO_PASSPHRASE"
+        },
+        {
+          "action": "click",
+          "selector": "#submit"
         },
         {
           "action": "text",

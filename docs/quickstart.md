@@ -47,7 +47,7 @@ see [breakpoints](#breakpoints-and-sideways-scrolling)), and `steps`:
 | Action | Fields | What it does |
 |---|---|---|
 | `goto` | `path` | Open a path on the configured app |
-| `fill` | `selector`, `value` | Enter text |
+| `fill` | `selector`, and `value` or `value_env` | Enter text. `value_env` names an environment variable that holds it, for credentials |
 | `click` | `selector` | Activate a control |
 | `select` | `selector`, `value` (an option's value or label, or a list for a multiple select) | Choose in a `<select>` |
 | `upload` | `selector`, `files` (1 to 5) | Attach files to a file input: `{"path"}` for a fixture in the project, or `{"name", "mime", "bytes"}` for a file generated in memory |
@@ -198,7 +198,7 @@ flow that should start signed in:
     "admin": {"steps": [
       {"action": "goto", "path": "/login"},
       {"action": "fill", "selector": "#email", "value": "admin@example.test"},
-      {"action": "fill", "selector": "#password", "value": "test-only-password"},
+      {"action": "fill", "selector": "#password", "value_env": "CT_TEST_PASSWORD"},
       {"action": "click", "selector": "#sign-in"},
       {"action": "text", "selector": "#account", "value": "Signed in as admin"}
     ]}
@@ -220,6 +220,34 @@ screenshots are, like any journey's, so keep the folder private. Each journey
 and actor still gets its own context. In a flow with `actors`, `signed_in` is an
 object such as `{"alice": "admin", "bob": "member"}`; actors it does not name
 start signed out.
+
+**Credentials.** Do not put a password in `clickthrough.json`: a literal `value`
+ends up in the committed file, in `steps.json`, in `report.html` and in the
+trace. Use `value_env` with the name of an environment variable instead, and set
+the variable when you run the check:
+
+```bash
+CT_TEST_PASSWORD='...' python3 .clickthrough/bin/ct.py check --mode local
+```
+
+- A `fill` step takes exactly one of `value` and `value_env`. If a variable that
+  a selected journey (or a session it uses) needs is not set, the command exits
+  2 before the app starts.
+- The step log, `events.json`, `summary.json` and the report show
+  `<value of CT_TEST_PASSWORD>`. If an error or console message echoes the
+  value, it is replaced the same way before it is written.
+- A Playwright trace stores what is typed. So the actor's trace is ended just
+  before the first `value_env` step: `trace.zip` holds the steps before it, and
+  the steps from it on are recorded by screenshots, video, events and the step
+  log, and are marked "not in the trace". Put the sign-in in a `sessions` entry
+  and the journeys that reuse it keep their full traces.
+- Screenshots and video show the page. The browser masks a password field; a
+  secret typed into a plain text field is visible in them.
+- In Docker mode only the variable's name is passed (`-e CT_TEST_PASSWORD`);
+  Docker reads the value from your environment, so it is not in the argument
+  list. The configuration, and its hash in the report, contain only the name.
+- The app under test still receives a minimal environment and does not get the
+  variable. Use a test account's credential, never a real person's.
 
 If a sign-in fails, the run fails (exit 1), the session entry shows the failed
 step, and every journey that names it is `not_checked`: it did not run. A journey

@@ -46,6 +46,11 @@ STEP_FIELDS = {'denied': {'path', 'method', 'status', 'redirect_to', 'selector',
                'press': {'key', 'times'}, 'focused': {'selector'}, 'submit_twice': {'selector', 'expect_status'},
                'back': set(), 'forward': set(), 'clear_cookies': {'name'}, 'save_cookies': {'label'},
                'restore_cookies': {'label'}, 'select': {'selector', 'value'}, 'upload': {'selector', 'files'}, 'fits': set()}
+SECRET_NOTE = ('A value read from the environment (value_env) is typed into the page but is not written to the '
+               'configuration, step log, events or report. A Playwright trace would store it, so that actor\'s trace '
+               'stops at the first such step: the trace file holds the steps before it, and the steps from it on are '
+               'recorded by screenshots, video, events and the step log only. Screenshots and video can show the value '
+               'if the field displays it: password fields are masked by the browser, text fields are not.')
 MAX_VIEWPORTS = 4
 FITS_SCRIPT = '() => ({content: document.documentElement.scrollWidth, viewport: document.documentElement.clientWidth})'
 # Playwright refuses in-memory uploads above 50 MB in total; larger files need a fixture path.
@@ -243,6 +248,15 @@ def validate_step(step):
         extra = set(step) - {'action', 'actor', *ID_FIELDS} - STEP_FIELDS[action]
         if extra:
             raise ValueError(f'{action}: unsupported fields {sorted(extra)}')
+    if action == 'fill':
+        if ('value' in step) == ('value_env' in step):
+            raise ValueError('fill: needs exactly one of value (text in the configuration) or value_env (the name of an '
+                             'environment variable that holds it, for credentials)')
+        if 'value' in step and not isinstance(step['value'], str):
+            raise ValueError('fill: value must be a string')
+        if 'value_env' in step and not (isinstance(step['value_env'], str)
+                                        and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]{0,63}', step['value_env'])):
+            raise ValueError('fill: value_env must be the name of an environment variable, such as CT_TEST_PASSWORD')
     if action in ('select', 'upload'):
         validate_input_step(step)
     if action in ('focused', 'submit_twice') and not (isinstance(step.get('selector'), str) and step['selector'].strip()):
@@ -431,6 +445,28 @@ def expand_viewports(flows):
                                     'mobile': bool(entry.get('mobile'))})
             out.append(variant)
     return out
+
+
+def secret_names(config):
+    """Environment variables the selected journeys, and the sessions they use, read with value_env."""
+    used = {name for flow in config['flows'] for name in flow_sessions(flow).values()}
+    steps = [s for flow in config['flows'] for s in flow['steps']]
+    steps += [s for name, session in config.get('sessions', {}).items() if name in used for s in session['steps']]
+    return sorted({s['value_env'] for s in steps if s.get('action') == 'fill' and 'value_env' in s})
+
+
+def redact(value, secrets):
+    """value with every secret string replaced, through lists and dicts. secrets: {env name: value}."""
+    if isinstance(value, str):
+        for name, secret in secrets.items():
+            if secret:
+                value = value.replace(secret, f'<value of {name}>')
+        return value
+    if isinstance(value, list):
+        return [redact(v, secrets) for v in value]
+    if isinstance(value, dict):
+        return {k: redact(v, secrets) for k, v in value.items()}
+    return value
 
 
 def flow_sessions(flow):
@@ -1014,7 +1050,9 @@ def describe_step(step):
             'save_cookies': f'Remember the browser cookies as “{step.get("label", COOKIE_LABEL)}” (in memory only)',
             'restore_cookies': f'Put back the cookies remembered as “{step.get("label", COOKIE_LABEL)}”',
             'goto': f'Open {step.get("path", "")}', 'reload': 'Reload the page',
-            'fill': f'Enter “{value}” into {selector}', 'click': f'Click {selector}',
+            'fill': (f'Enter <value of {step["value_env"]}> into {selector}' if 'value_env' in step
+                     else f'Enter “{value}” into {selector}'),
+            'click': f'Click {selector}',
             'text': f'Confirm {selector} displays “{value}”',
             'count': f'Confirm {value} matching elements for {selector}',
             'usable': f'Confirm {selector} is visible and unobstructed'}.get(action, str(step))
@@ -1042,7 +1080,8 @@ def save_report(out, report):
         if flow.get('step_log'):
             label = (lambda e: f'[{e["actor"]}] ') if flow.get('actors') else (lambda e: '')
             steps = ''.join(f'<li>{esc(label(e) + e["description"])} · {esc(e["status"])}'
-                            + (f' · <strong>{esc(e["flag"])}</strong>' if e.get('flag') else '') + '</li>' for e in flow['step_log'])
+                            + (f' · <strong>{esc(e["flag"])}</strong>' if e.get('flag') else '')
+                            + (' · not in the trace' if e.get('trace') else '') + '</li>' for e in flow['step_log'])
         else:
             steps = ''.join(f'<li>{esc(describe_step(s))}</li>' for s in flow.get('steps', []))
         actors = f'<p>Actors, each in its own browser context (separate cookies and storage): {esc(", ".join(flow["actors"]))}. Evidence files are named after the actor.</p>' if flow.get('actors') else ''
@@ -1158,6 +1197,20 @@ def run_step(step, index, flow, actors, origin, expect, faults, clocks, folder, 
     locator = page.locator(step['selector']) if 'selector' in step and action != 'denied' else None
     if action == 'goto': page.goto(origin + step['path'])
     elif action == 'reload': page.reload()
+    elif action == 'fill' and 'value_env' in step:
+        name = step['value_env']
+        if name not in os.environ:
+            raise NotChecked(f'fill: not checked: the environment variable {name} is not set')
+        memory['secrets'][name] = os.environ[name]
+        if actor not in memory['trace_cut']:
+            # A trace stores the typed value (checked against Playwright 1.58), so it ends before the first secret.
+            context.tracing.stop_chunk(path=str(memory['trace_path'](actor)))
+            memory['trace_cut'][actor] = index
+            result.setdefault('trace_gaps', []).append({'actor': actor, 'from_step': index, 'reason': f'value_env {name}'})
+            faults.events.append({'kind': 'trace_stopped', 'step': index, 'actor': actor, 'reason': f'value_env {name}'})
+            if SECRET_NOTE not in result.setdefault('notes', []):
+                result['notes'].append(SECRET_NOTE)
+        locator.fill(os.environ[name])
     elif action == 'fill': locator.fill(step['value'])
     elif action == 'click': locator.click()
     elif action == 'text': expect(locator).to_have_text(step['value'])
@@ -1304,7 +1357,9 @@ def run_flow(browser, expect, flow, origin, out, report, axe_source, states=None
     faults = Faults()
     clocks = Clocks(flow.get('server_time'))
     result['accessibility'] = []
-    actors, expected, memory = {}, [], {'root': root or Path.cwd()}
+    trace_path = lambda name: folder / (f'trace-{name}.zip' if multi else 'trace.zip')
+    actors, expected = {}, []
+    memory = {'root': root or Path.cwd(), 'secrets': {}, 'trace_cut': {}, 'trace_path': trace_path}
     try:
         for name in flow_actors(flow):
             actors[name] = open_actor(browser, flow, folder, name, faults, clocks, origin,
@@ -1344,7 +1399,7 @@ def run_flow(browser, expect, flow, origin, out, report, axe_source, states=None
                 result['status'] = 'not_checked'
         failed_at = index if index > done else None
         who = f' [{", ".join(step_actors(flow, flow["steps"][index - 1]))}]' if multi and failed_at else ''
-        result['error'] = f'Step {index}{who}: {exc}'
+        result['error'] = redact(f'Step {index}{who}: {exc}', memory['secrets'])
         for name, (_, page) in actors.items():
             try:
                 page.screenshot(path=str(folder / (f'failure-{name}.png' if multi else 'failure.png')), full_page=True)
@@ -1352,7 +1407,10 @@ def run_flow(browser, expect, flow, origin, out, report, axe_source, states=None
                 pass   # the failure is already recorded; a missing screenshot is visible in the artifact list
     finally:
         for name, (context, page) in actors.items():
-            context.tracing.stop(path=str(folder / (f'trace-{name}.zip' if multi else 'trace.zip')))
+            if name in memory['trace_cut']:
+                context.tracing.stop()      # the part before the secret was saved when the trace was cut
+            else:
+                context.tracing.stop(path=str(trace_path(name)))
             video = page.video
             context.close()
             if multi and video:
@@ -1370,7 +1428,11 @@ def run_flow(browser, expect, flow, origin, out, report, axe_source, states=None
             result.setdefault('notes', []).append(KEYBOARD_NOTE)
         result['step_log'] = step_log(flow, done, failed_at, clocks.flags, unchecked,
                                       'not checked' if result['status'] == 'not_checked' else 'failed')
-        (folder / 'events.json').write_text(json.dumps(faults.events, indent=2))
+        for gap in result.get('trace_gaps', []):
+            for entry in result['step_log']:
+                if entry['step'] >= gap['from_step'] and gap['actor'] in entry['actor'].split(', '):
+                    entry['trace'] = 'not recorded'
+        (folder / 'events.json').write_text(json.dumps(redact(faults.events, memory['secrets']), indent=2))
         (folder / 'steps.json').write_text(json.dumps(result['step_log'], indent=2))
         result['artifacts'] = {str(p.relative_to(out)): hashlib.sha256(p.read_bytes()).hexdigest() for p in folder.iterdir() if p.is_file()}
         save_report(out, report)
@@ -1508,10 +1570,13 @@ def image_id(image):
     return result.stdout.strip()
 
 
-def docker_command(root, config, out, image):
+def docker_command(root, config, out, image, env_names=()):
+    """env_names: variables read by value_env steps. Only the names go on the command line; docker reads each value
+    from this process's environment, so a credential never appears in the argument list."""
+    passed = [arg for name in env_names for arg in ('-e', name)]
     return ['docker', 'run', '--rm', '--init', '--network=none', '--read-only', '--cap-drop=ALL',
             '--security-opt=no-new-privileges', '--pids-limit=256', '--memory=2g', '--cpus=2',
-            '--shm-size=256m', '--tmpfs=/tmp:rw,nosuid,size=512m', f'--user={os.getuid()}:{os.getgid()}', '-e', 'HOME=/tmp',
+            '--shm-size=256m', '--tmpfs=/tmp:rw,nosuid,size=512m', f'--user={os.getuid()}:{os.getgid()}', '-e', 'HOME=/tmp', *passed,
             '-v', f'{root}:/project:ro', '-v', f'{out}:/evidence:rw', '-w', '/project', image,
             'python', f'/project/{RUNNER_DIR}/ct_quick.py', 'check', '--config', '/project/' + str(config.relative_to(root)),
             '--mode', 'local', '--output', '/evidence']
@@ -1704,6 +1769,10 @@ def run(argv=None):
         config['flows'] = [f for f in config['flows'] if f.get('journey', f['id']) == args.flow]
         if not config['flows']:
             raise ValueError(f'unknown flow ID {args.flow}: {path.name} has ' + ', '.join(configured[:20]))
+    unset = [name for name in secret_names(config) if not os.environ.get(name)]
+    if unset:
+        raise ValueError(f'value_env: the environment variable {unset[0]} is not set (or is empty); set it before '
+                         'running, it is never read from a file')
     source_files = {}
     for name in [str(path.relative_to(root)), *config.get('sandbox_files', [])]:
         file = (root / name).resolve()
@@ -1731,7 +1800,7 @@ def run(argv=None):
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(source, dest)
         staged = stage_runner(stage)
-        command = docker_command(stage, stage / path.relative_to(root), out, args.image)
+        command = docker_command(stage, stage / path.relative_to(root), out, args.image, secret_names(config))
         if args.flow:
             command += ['--flow', args.flow]
         name = 'ct-' + uuid.uuid4().hex
