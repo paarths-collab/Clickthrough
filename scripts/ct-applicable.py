@@ -35,7 +35,9 @@ import importlib.util
 import json
 import os
 import re
+import stat
 import sys
+import tomllib
 
 try:
     import yaml
@@ -66,7 +68,7 @@ NATIVE_UI_EXT = {".xib", ".storyboard", ".xaml", ".axaml", ".qml", ".ui", ".fxml
 GENERIC_TEMPLATE_EXT = {".j2", ".jinja", ".jinja2", ".tpl", ".tmpl", ".tera", ".vm", ".mustache", ".njk", ".liquid",
                         ".gotmpl"}
 # Generated files describe an interface, they are not one: API documentation pages and generated code.
-DOC_GENERATOR = re.compile(r"(generated\s+(?:by|with|using)|<meta[^>]+name=[\"']generator[\"'][^>]*content=[\"'])\s*"
+DOC_GENERATOR = re.compile(r"(generated\s+(?:by|with|using)|<meta[^<>]+name=[\"']generator[\"'][^<>]*content=[\"'])\s*"
                            r"(pdoc|sphinx|javadoc|typedoc|doxygen|jsdoc|rustdoc|yard|rdoc|pydoc|dokka|godoc)", re.I)
 # A generator's header, not a word in prose ("browse the auto-generated reports" is not one). Only source files are
 # treated as generated, and only for the signals that raise categories: what could be a UI or a server still counts.
@@ -80,10 +82,58 @@ STATIC_PAGE_EXT = {".html", ".htm", ".xhtml"}
 # Languages with no patterns here: code the scan cannot read for a UI, a server, stored data or calls out.
 OTHER_CODE_EXT = {".pl", ".pm", ".cgi", ".lua", ".r", ".jl", ".hs", ".ml", ".mli", ".erl", ".hrl", ".zig", ".nim",
                   ".asm", ".s", ".f90", ".vim", ".el", ".ipynb", ".tcl", ".cr", ".clj", ".cljs", ".groovy", ".fs",
-                  ".fsx", ".vb", ".m", ".mm"}
-# Files a static site carries that hold no code.
-ASSET_EXT = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif", ".svg", ".ico", ".bmp", ".tif", ".tiff", ".woff",
-             ".woff2", ".ttf", ".otf", ".eot", ".mp4", ".webm", ".mp3", ".ogg", ".wav", ".pdf", ".webmanifest", ".map"}
+                  ".fsx", ".vb", ".m", ".mm", ".ps1", ".psm1", ".psd1", ".bat", ".cmd", ".vbs", ".awk"}
+
+# "Does not apply" is an allow-list verdict: it holds only when every file and folder was walked and each one is
+# one of these inert kinds. Anything else (a skipped or linked folder, an unknown or script-like type, a dot file,
+# a CI workflow, a file that is not UTF-8 or not a regular file) leaves "cannot tell" and is named in blocked_by.
+# Inert for both: plain text, documentation and licences.
+INERT_TEXT_EXT = {".txt", ".md", ".markdown", ".rst", ".adoc"}
+INERT_NAMES = {"LICENSE", "LICENCE", "COPYING", "NOTICE", "AUTHORS", "README", "CHANGELOG", "CONTRIBUTING",
+               "CODEOWNERS", "CNAME", "sitemap.xml", "Thumbs.db", "desktop.ini", ".DS_Store", ".gitignore",
+               ".gitattributes", ".editorconfig", ".nojekyll"}
+# Inert for static_only (for no_ui an image or font may belong to an interface): media, captions, archives and feeds,
+# which cannot run or take input. Not PDF or office files: they can carry scripts and forms. SVG is read like a page.
+INERT_MEDIA_EXT = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif", ".ico", ".bmp", ".tif", ".tiff", ".heic",
+                   ".heif", ".jxl", ".cur", ".woff", ".woff2", ".ttf", ".otf", ".eot", ".mp4", ".m4v", ".webm", ".mov",
+                   ".mkv", ".avi", ".ogv", ".mp3", ".m4a", ".aac", ".flac", ".opus", ".oga", ".ogg", ".wav", ".vtt",
+                   ".srt", ".zip", ".gz", ".tgz", ".tar", ".bz2", ".xz", ".7z", ".rss", ".atom", ".webmanifest"}
+# Inert for no_ui only: configuration and data that cannot draw an interface (not CI workflows: see WORKFLOW).
+NO_UI_DATA_EXT = {".json", ".jsonc", ".json5", ".toml", ".ini", ".cfg", ".yaml", ".yml", ".lock", ".sum", ".xml",
+                  ".csv", ".tsv", ".properties", ".proto", ".graphql", ".gql", ".pyi", ".typed", ".in"}
+NO_UI_NAMES = {"Makefile", ".dockerignore", "py.typed", "MANIFEST.in"}
+WORKFLOW = re.compile(r"(^|/)\.github/workflows/|(^|/)(\.gitlab-ci|\.travis|azure-pipelines|bitbucket-pipelines|"
+                      r"cloudbuild)\.ya?ml$|(^|/)Jenkinsfile$")
+# Declared dependencies known to draw no interface (on top of every name in DEPS). Any other declared dependency
+# could be a UI toolkit the scan has no entry for, so no_ui does not hold.
+KNOWN_NON_UI = {"python", "pyyaml", "yaml", "numpy", "pandas", "scipy", "rich", "colorama", "tqdm", "pydantic", "attrs",
+                "toml", "tomli", "tomli-w", "packaging", "setuptools", "wheel", "hatchling", "poetry-core", "flit-core",
+                "pytest", "typing-extensions", "python-dateutil", "pytz", "certifi", "charset-normalizer", "idna",
+                "six", "jsonschema", "tabulate", "loguru", "structlog", "orjson", "ujson", "regex", "filelock",
+                "platformdirs", "psutil", "pygments", "typescript", "eslint", "prettier", "jest", "vitest", "mocha",
+                "ts-node", "tsx", "esbuild", "@types/", "lodash", "chalk", "minimist", "debug", "dotenv", "zod",
+                "uuid", "semver", "glob", "fs-extra", "serde", "serde-json", "serde_json", "tokio", "anyhow",
+                "thiserror", "log", "env-logger", "env_logger", "rand", "chrono", "testify", "rake", "rspec",
+                "minitest", "rubocop", "junit", "junit-jupiter", "slf4j-api", "go"}
+# Folders left out without blocking: version control, installed dependencies, build output, caches, and this
+# tool's own files. Every other skipped folder (bin, out, target, env, vendor, generated, hidden folders) is named.
+SILENT_DIRS = {".git", ".hg", ".svn", "node_modules", "bower_components", "jspm_packages", ".venv", "venv",
+               "site-packages", "__pycache__", ".tox", ".nox", ".mypy_cache", ".pytest_cache", ".ruff_cache", ".cache",
+               ".turbo", ".next", ".nuxt", ".svelte-kit", ".parcel-cache", "dist", "build", "_build", ".gradle",
+               ".idea", ".vscode", "Pods", "DerivedData", "coverage", ".clickthrough", "clickthrough-tests",
+               ".claude", ".agents"}
+# Any element: a template holding one is treated as a page (when unsure, the signal counts as present).
+ANY_TAG = re.compile(r"<(?:!doctype\b|/?[a-zA-Z][\w-]*(?:\s[^<>]*)?/?>)", re.I)
+# What makes a page more than text to read: each can run code, send data or take input.
+PAGE_NOT_PLAIN = [("a script", re.compile(r"<script\b", re.I)),
+                  ("an event handler", re.compile(r"<[a-zA-Z][^<>]*\son[a-z]+\s*=", re.I)),
+                  ("a form", re.compile(r"<form\b", re.I)),
+                  ("a formaction", re.compile(r"\bformaction\s*=", re.I)),
+                  ("a javascript: URL", re.compile(r"javascript\s*:", re.I)),
+                  ("an embedded frame or object", re.compile(r"<(iframe|object|embed)\b", re.I))]
+# Form tags with their attributes (quoted values may hold ">"), and action / formaction values.
+FORM_TAG = re.compile(r"<(form|button|input)\b((?:\"[^\"<]*\"|'[^'<]*'|[^<>\"'])*)>", re.I)
+ACTION_ATTR = re.compile(r"(?<![\w-])(form)?action\s*=\s*(?:\"\s*([^\"]*)\"|'\s*([^']*)'|([^\s>\"']+))", re.I)
 # Extensionless scripts: read as the language their #! line names.
 SHEBANG_LANG = [(re.compile(r"python"), ".py"), (re.compile(r"\b(node|deno|bun)\b"), ".js"),
                 (re.compile(r"\bruby\b"), ".rb"), (re.compile(r"\b(ba|z|da|k|fi)?sh\b"), ".sh"),
@@ -97,17 +147,6 @@ SCRIPT_EXT = {".py", ".pyx", ".js", ".mjs", ".cjs", ".ts", ".mts", ".cts", ".jsx
 MANIFESTS = {"package.json", "pyproject.toml", "setup.cfg", "setup.py", "Pipfile", "Gemfile", "go.mod", "Cargo.toml",
              "composer.json", "pom.xml", "build.gradle", "build.gradle.kts", "build.sbt", "mix.exs", "pubspec.yaml",
              "Package.swift"}
-# File types that are recognised and carry no UI of their own: documentation, configuration, data, build
-# files and non-UI languages. Any other type (images, fonts, unknown templates) leaves the UI question open.
-NEUTRAL_EXT = {".md", ".markdown", ".rst", ".txt", ".adoc", ".json", ".jsonc", ".json5", ".yaml", ".yml", ".toml",
-               ".ini", ".cfg", ".conf", ".lock", ".sum", ".mod", ".xml", ".csv", ".tsv", ".proto", ".graphql",
-               ".gql", ".pyi", ".pxd", ".typed", ".in", ".properties", ".gradle", ".sbt", ".ps1", ".bat", ".cmd",
-               ".tf", ".hcl", ".nix", ".patch", ".diff", ".cmake", ".mk", ".csproj", ".sln", ".gemspec", ".cabal",
-               ".env",
-               ".example", ".sample", ".gitignore", ".dockerignore", ".editorconfig"}
-NEUTRAL_NAMES = {"Makefile", "Dockerfile", "LICENSE", "LICENCE", "COPYING", "NOTICE", "AUTHORS", "README",
-                 "CHANGELOG", "CONTRIBUTING", "Procfile", "Gemfile", "Rakefile", "Pipfile", "Brewfile", "Justfile",
-                 "CODEOWNERS", "VERSION", "Vagrantfile", "CNAME"}
 LOCALE_DIR = re.compile(r"(^|/)(locales?|i18n|translations|lang)/")
 MAX_BYTES = inventory.MAX_BYTES
 MAX_EVIDENCE = 8
@@ -117,7 +156,7 @@ MAX_EVIDENCE = 8
 DEPS = {
     "web_ui": {"react", "react-dom", "vue", "svelte", "@angular/core", "next", "nuxt", "solid-js", "preact",
                "astro", "@remix-run/react", "gatsby", "ember-source", "alpinejs", "htmx.org", "jquery",
-               "streamlit", "gradio", "dash"},
+               "streamlit", "gradio", "dash", "nicegui", "python-fasthtml", "fasthtml", "reflex"},
     "http_api": {"express", "fastify", "koa", "hono", "@nestjs/core", "flask", "django", "fastapi", "starlette",
                  "aiohttp", "rails", "sinatra", "gin", "echo", "fiber", "actix-web", "axum", "laravel/framework",
                  # server web frameworks by ecosystem; any of them can render pages as well as serve an API
@@ -133,7 +172,9 @@ DEPS = {
                  "wrangler", "@cloudflare/workers-types", "miniflare"},
     "native_ui": {"electron", "@tauri-apps/api", "react-native", "expo", "pyqt5", "pyqt6", "pyside2", "pyside6",
                   "wxpython", "kivy", "toga", "flet", "tkinter", "flutter", "androidx.compose", "javafx-controls",
-                  "microsoft.maui.controls", "use-wpf", "use-windowsforms", "use-maui"},
+                  "microsoft.maui.controls", "use-wpf", "use-windowsforms", "use-maui", "wx", "customtkinter",
+                  "dearpygui", "pygobject", "gi", "fyne", "gioui.org", "eframe", "egui", "iced", "slint", "gtk",
+                  "gtk4", "tauri", "wails"},
     "auth": {"passport", "next-auth", "@auth/core", "flask-login", "flask-security", "django-allauth", "authlib",
              "python-jose", "pyjwt", "jwt", "jsonwebtoken", "jose", "bcrypt", "bcryptjs", "argon2", "argon2-cffi",
              "passlib", "devise", "omniauth", "@clerk/", "auth0", "@auth0/", "lucia", "better-auth", "fastapi-users",
@@ -168,7 +209,7 @@ DEPS = {
     "cli": {"click", "typer", "commander", "yargs", "cobra", "clap", "thor", "oclif", "@oclif/"},
     # Games, terminal UIs and site generators: a user interface the UI categories cannot confirm or rule out.
     "ui_hint": {"pygame", "pyglet", "arcade", "panda3d", "ursina", "textual", "urwid", "prompt-toolkit", "npyscreen",
-                "blessed", "ink", "phaser", "three", "pixi.js", "mkdocs", "mkdocs-material", "sphinx", "docusaurus",
+                "blessed", "ink", "curses", "bubbletea", "tview", "ratatui", "tui", "cursive", "phaser", "three", "pixi.js", "mkdocs", "mkdocs-material", "sphinx", "docusaurus",
                 "@docusaurus/core", "vitepress", "vuepress", "@11ty/eleventy", "hexo", "jekyll", "mdbook",
                 "docsify"},
 }
@@ -201,13 +242,13 @@ CODE_PATTERNS = {
                             r"\bjavafx\.|\bandroid\.widget\.|^\s*import\s+['\"]package:flutter/)"),
     # Servers written without a framework: the standard library, Go net/http, an edge worker's fetch handler.
     "http_api": re.compile(r"(\bBaseHTTPRequestHandler\b|\b(?:Threading)?HTTPServer\(|\bhttp\.server\b|"
-                           r"\bhttp\.HandleFunc\(|\bhttp\.ListenAndServe\(|\bhttp\.createServer\(|"
+                           r"\bhttp\.HandleFunc\(|\bhttp\.ListenAndServe\(|\bcreateServer\(|"
                            r"\bDeno\.serve\(|\bBun\.serve\(|addEventListener\(\s*['\"]fetch['\"]|"
                            r"^\s*export\s+default\s*\{\s*(?:async\s+)?fetch\s*\()"),
     # A user interface the categories cannot confirm: markup written by code, a game or terminal toolkit.
     "ui_hint": re.compile(r"(<(?:!doctype\s+html|html|body|form|button|input|h1)\b|\bpygame\.display\b|"
                           r"\bpyglet\.window\b|\barcade\.Window\b|\bcurses\.wrapper\(|\bcurses\.initscr\(|"
-                          r"\btextual\.app\b)", re.I),
+                          r"\btextual\.app\b|\.mainloop\(\)|\bShowAndRun\(\)|\bui\.run\()", re.I),
 }
 # A PHP file that emits HTML markup is a page, not only script code.
 PHP_HTML = re.compile(r"<(?:!doctype|html|head|body|div|span|form|input|button|table|p|a|ul|ol|li|h[1-6]|"
@@ -216,8 +257,6 @@ STYLE_PATTERN = re.compile(r"@media\b[^{]*\b(max-width|min-width|orientation|hov
 VIEWPORT = re.compile(r"<meta[^>]+name=[\"']viewport[\"']", re.I)
 # In a page: a script (inline or loaded) and a form that posts to another site are code and an outbound call.
 PAGE_SCRIPT = re.compile(r"<script\b", re.I)
-# Matched over the whole page: a formatter may spread the tag over lines. "//host" is another site too.
-FORM_ELSEWHERE = re.compile(r"<form\b[^>]*?\baction\s*=\s*[\"']?((?:https?:)?//[^\"'\s>]+)", re.I)
 # Whole words of an environment variable name (MODE, not the MODE inside MODEL). Combinations need two of them.
 CONFIG_ENV = re.compile(r"(?:^|_)(ENABLED?|DISABLED?|MODE|FLAGS?|FEATURES?|PROVIDER|BACKEND|DRIVER|REGION|LOCALE|"
                         r"PLAN|TIER)(?:_|$)")
@@ -232,8 +271,10 @@ WORKER_PATH = re.compile(r"(^|/)[^/]*(worker|job|cron|queue|schedul|daemon)[^/]*
 ABSOLUTE_FETCH = re.compile(r"^fetch\(\s*[`'\"]https?://", re.I)
 STORED_WRITE = re.compile(r"(DELETE\s+FROM|TRUNCATE|DROP\s+TABLE|deleteMany|delete_many|\.remove\(\s*\{)", re.I)
 QUOTED = re.compile(r"""(['"])((?:\\.|(?!\1).)*)\1""")
-# Escapes, (?: (?= (?! (?< (?P groups, alternation. Not "(?, ?)": SQL placeholders.
-REGEX_TEXT = re.compile(r"\\[bsdwBSDW.(]|\(\?[:=!<P]|\w\|\w")
+# Escapes, (?: (?= (?! (?< (?P groups, alternation. Not "(?, ?)" or "(?::jsonb)": SQL placeholders and casts.
+REGEX_TEXT = re.compile(r"\\[bsdwBSDW.(]|\(\?(?::(?!:)|[=!<P])|\w\|\w")
+# A statement written out with real spaces is SQL, whatever else the string holds: when unsure, it counts.
+SQL_TEXT = re.compile(r"\b(INSERT\s+INTO|DELETE\s+FROM|UPDATE\s+\w+\s+SET|CREATE\s+TABLE|DROP\s+TABLE)\s", re.I)
 # A source line that is only a comment ("# ... expiry ...", "// ...", "/* ... */"): words there describe, not do.
 # Not #!, #include/#define/#if/#import/#pragma or Rust's #[...], which are code.
 COMMENT_LINE = re.compile(r"^\s*(#(?![!\[]|include|define|if|import|pragma)|//|/\*|\*(?:\s|/|$)|\{/\*)")
@@ -250,7 +291,7 @@ def mentioned_not_used(line, start):
     index = next((i for i, m in enumerate(strings) if m.start() <= start < m.end()), None)
     if index is None:
         return False
-    if REGEX_TEXT.search(strings[index].group(2)):
+    if REGEX_TEXT.search(strings[index].group(2)) and not SQL_TEXT.search(strings[index].group(2)):
         return True
     run = 1
     for step in (-1, 1):
@@ -410,8 +451,9 @@ CANNOT_TELL_NOTE = ("cannot tell = no signal was found, but the detector may hav
 
 
 def skipped(rel):
+    """Under a folder the scan does not read. bin/ is read: it is where hand-written entry points and servers live."""
     parts = rel.replace(os.sep, "/").split("/")[:-1]
-    return any(p in SKIP_DIRS or (p.startswith(".") and p != ".github") for p in parts)
+    return any((p in SKIP_DIRS and p != "bin") or (p.startswith(".") and p != ".github") for p in parts)
 
 
 def norm(name):
@@ -507,28 +549,95 @@ def import_names(ext, line):
     return []
 
 
-def read_lines(path):
-    """The file's lines, or None when it is too big or cannot be read."""
+def regular(path):
+    """True only for a regular file: never open a named pipe, socket or device (it can block forever)."""
+    try:
+        return stat.S_ISREG(os.lstat(path).st_mode)
+    except OSError:
+        return False
+
+
+def read_text(path):
+    """(lines, problem). problem is None when the file was decoded in full as text. A byte-order mark selects
+    UTF-8, UTF-16 or UTF-32; without one the file must be UTF-8. A file that is not UTF-8 is still returned
+    (decoded with replacement characters) so its signals count, but it is not "read in full"."""
+    if not regular(path):
+        return None, "not a regular file"
     try:
         if os.path.getsize(path) > MAX_BYTES:
-            return None
-        with open(path, encoding="utf-8", errors="replace") as handle:
-            return handle.readlines()
+            return None, "too large"
+        with open(path, "rb") as handle:
+            data = handle.read()
     except OSError:
-        return None
+        return None, "unreadable"
+    for bom, codec in ((b"\xef\xbb\xbf", "utf-8-sig"), (b"\xff\xfe\x00\x00", "utf-32"), (b"\x00\x00\xfe\xff", "utf-32"),
+                       (b"\xff\xfe", "utf-16"), (b"\xfe\xff", "utf-16")):
+        if data.startswith(bom):
+            try:
+                return data.decode(codec).splitlines(True), None
+            except UnicodeDecodeError:
+                return None, "not decodable as %s" % codec
+    if b"\x00" in data:
+        return None, "binary, or UTF-16 without a byte-order mark"
+    try:
+        return data.decode("utf-8").splitlines(True), None
+    except UnicodeDecodeError:
+        return data.decode("utf-8", errors="replace").splitlines(True), "not UTF-8"
+
+
+def read_lines(path):
+    """The file's lines, or None when it is not a regular file, too big or cannot be read."""
+    return read_text(path)[0]
 
 
 def template_is_page(name, ext, path):
-    """A generic template is a page when its inner extension is HTML or it holds markup (home.page.tmpl and
-    base.layout.j2 are read: their inner part is a name, not a type). One that cannot be read counts as a page."""
+    """A generic template is a page when its inner extension is HTML or it holds any tag (home.page.tmpl and
+    base.layout.j2 are read: their inner part is a name, not a type). When unsure it is a page: one that cannot be
+    read, or that holds anything that looks like an element."""
     if os.path.splitext(name[:-len(ext)])[1].lower() in (".html", ".htm", ".xhtml"):
         return True
     lines = read_lines(path)
-    return lines is None or any(PHP_HTML.search(line) for line in lines)
+    return lines is None or any(ANY_TAG.search(line) for line in lines)
+
+
+def page_problems(text):
+    """Why a page is not plain HTML that can do nothing but be read: scripts, handlers, forms, script URLs."""
+    found = []
+    for label, pattern in PAGE_NOT_PLAIN:
+        m = pattern.search(text)
+        if m:
+            found.append("%s at line %d" % (label, text.count("\n", 0, m.start()) + 1))
+    return found
+
+
+def forms_elsewhere(text):
+    """(line, url) for every form action or button/input formaction that sends to another site."""
+    out = []
+    for tag in FORM_TAG.finditer(text):
+        for attr in ACTION_ATTR.finditer(tag.group(2)):
+            if attr.group(1) and tag.group(1).lower() == "form":
+                continue   # formaction belongs on a button or input
+            if not attr.group(1) and tag.group(1).lower() != "form":
+                continue   # action belongs on the form
+            value = (attr.group(2) or attr.group(3) or attr.group(4) or "").strip()
+            if re.match(r"(https?:)?//", value, re.I):
+                out.append((text.count("\n", 0, tag.start()) + 1, value))
+    return out
+
+
+def inert_kind(rel, name, ext):
+    """The inert kinds that need no reading: (for static_only, for no_ui), or None when the file is something else."""
+    if name in INERT_NAMES or name.upper().startswith(("LICENSE", "LICENCE", "COPYING")) or ext in INERT_TEXT_EXT:
+        return True, True
+    if ext in INERT_MEDIA_EXT:
+        return True, False   # for no_ui an image or font may belong to an interface
+    if (ext in NO_UI_DATA_EXT or name in NO_UI_NAMES) and not WORKFLOW.search(rel):
+        return False, True
+    return None
 
 
 def gather(root):
-    """Walk the repository once. Returns (signals, facts, counts)."""
+    """Walk the repository once. Returns (signals, counts)."""
     signals = {s: [] for s in SIGNALS}
     seen = set()
 
@@ -539,28 +648,63 @@ def gather(root):
             signals[signal].append({"path": path, "line": line, "match": match.strip()[:80]})
 
     counts = {"files": 0, "web_ui": 0, "native_ui": 0, "script": 0, "style": 0, "manifests": [],
-              "unrecognised": 0, "unrecognised_examples": [], "page_scripts": 0, "ui_files": [],
-              # What was not read, or not read whole: a "does not apply" cannot rest on these files.
-              "unread": [], "partly_read": [], "other_code": [], "rendered_ui": [], "unknown_files": []}
-    ignored = set()   # non-page templates and generated docs: the code map's findings in them do not count either
+              "page_scripts": 0, "ui_files": [], "pages": [], "special": [], "unknown_deps": [],
+              # Files and folders that are not on the inert list for each fact, by group, in the order found.
+              "not_inert": {STATIC_ONLY: {}, NO_UI: {}}}
+
+    def block(rel, group, facts=(STATIC_ONLY, NO_UI)):
+        for fact in facts:
+            paths = counts["not_inert"][fact].setdefault(group, [])
+            if rel not in paths:
+                paths.append(rel)
+
+    def walk_error(exc):
+        rel = os.path.relpath(exc.filename or root, root).replace(os.sep, "/")
+        block(rel + "/", "folder")
+
+    ignored = set()   # non-page templates and generated docs: the code map's findings in them do not count
     generated = set()   # generated source: only signals that could block a "does not apply" count
     redis, queue = [], False   # Redis entries, and whether a job queue (which uses Redis as its broker) was found
-    for dirpath, dirnames, filenames in os.walk(root):
+    for dirpath, dirnames, filenames in os.walk(root, onerror=walk_error):
         rel_dir = os.path.relpath(dirpath, root)
-        dirnames[:] = sorted(d for d in dirnames if not skipped(os.path.normpath(os.path.join(rel_dir, d, "x"))))
+        kept = []
+        for d in sorted(dirnames):
+            rel = os.path.normpath(os.path.join(rel_dir, d)).replace(os.sep, "/")
+            if os.path.islink(os.path.join(dirpath, d)):
+                block(rel + "/", "link")   # not followed: what it points to was not read
+            elif d in SILENT_DIRS:
+                continue   # version control, installed dependencies, build output and caches
+            elif skipped(rel + "/x"):
+                block(rel + "/", "folder")
+            else:
+                kept.append(d)
+        dirnames[:] = kept
         for name in sorted(filenames):
             path = os.path.join(dirpath, name)
             rel = os.path.relpath(path, root).replace(os.sep, "/")
             ext = ".blade.php" if name.lower().endswith(".blade.php") else os.path.splitext(name)[1].lower()
-            if inventory.is_test_path(rel) or name.endswith((".min.js", ".min.css")):
+            if os.path.islink(path):
+                block(rel, "link")
+                continue
+            if not regular(path):
+                counts["special"].append(rel)
+                block(rel, "unread")
+                continue
+            if inventory.is_test_path(rel):
+                test_file(rel, path, ext, block)
+                continue
+            if name.endswith((".min.js", ".min.css")):
+                block(rel, "minified", (NO_UI,) if name.endswith(".min.css") else (STATIC_ONLY, NO_UI))
+                if name.endswith(".min.css"):
+                    counts["style"] += 1
                 continue
             manifest = name in MANIFESTS or name.endswith(".csproj") or re.match(r"requirements[\w.-]*\.txt$", name)
             if manifest:
                 counts["manifests"].append(rel)
-            if not ext and not manifest and name not in NEUTRAL_NAMES and shebang(path):
+            if not ext and not manifest and shebang(path):
                 ext = shebang_ext(path)   # read an extensionless script as the language its #! line names
                 if not ext:
-                    counts["other_code"].append(rel)
+                    block(rel, "other_code")
                     continue
             locale_file = LOCALE_DIR.search(rel) and ext in (".json", ".po", ".yml", ".yaml", ".properties", ".ftl")
             if name == "AndroidManifest.xml" or (ext == ".xml" and "/res/layout" in "/" + rel):
@@ -569,6 +713,7 @@ def gather(root):
                 continue
             if ext == ".po" or locale_file:
                 add("i18n", rel, 1, "translation file")
+                block(rel, "type", (STATIC_ONLY,))
                 continue
             if re.match(r"tailwind\.config\.(js|cjs|mjs|ts)$", name):
                 add("responsive", rel, 1, "Tailwind config (mobile-first breakpoints)")
@@ -577,20 +722,29 @@ def gather(root):
             ui_ext = ext in WEB_UI_EXT
             if ext in GENERIC_TEMPLATE_EXT and not template_is_page(name, ext, path):
                 ignored.add(rel)
-                continue   # a configuration or code template (read: it holds no markup), not a page
+                block(rel, "template")   # a configuration or code template (read: no markup), not inert either
+                continue
             if ext in (".html", ".htm") and any(DOC_GENERATOR.search(line) for line in (read_lines(path) or [])[:40]):
                 ignored.add(rel)
-                continue   # generated API documentation: recognised, and not the product's interface
+                block(rel, "generated_docs")
+                continue   # generated API documentation: not the product's interface, but not inert
+            if ext == ".svg":
+                lines, problem = read_text(path)
+                if problem or page_problems("".join(lines or [])):
+                    block(rel, "page" if not problem else "unread", (STATIC_ONLY,))
+                block(rel, "type", (NO_UI,))
+                continue
+            kind = inert_kind(rel, name, ext)
+            if kind is not None and not manifest:
+                for fact, inert in zip((STATIC_ONLY, NO_UI), kind):
+                    if not inert:
+                        block(rel, "type", (fact,))
+                continue
             if ext in OTHER_CODE_EXT:
-                counts["other_code"].append(rel)
+                block(rel, "other_code")
                 continue
             if not (manifest or ui_ext or ext in STYLE_EXT or ext in SCRIPT_EXT or ext in NATIVE_UI_EXT):
-                if not (ext in NEUTRAL_EXT or name in NEUTRAL_NAMES or name.startswith(".")):
-                    counts["unrecognised"] += 1
-                    if len(counts["unrecognised_examples"]) < MAX_EVIDENCE:
-                        counts["unrecognised_examples"].append(rel)
-                    if ext not in ASSET_EXT:
-                        counts["unknown_files"].append(rel)
+                block(rel, "workflow" if WORKFLOW.search(rel) else "type")
                 continue
             counts["files"] += 1
             if ext in WEB_UI_EXT:
@@ -598,7 +752,7 @@ def gather(root):
                 counts["ui_files"].append(rel)
                 add("web_ui", rel, 1, "UI file (%s)" % ext)
                 if ext not in STATIC_PAGE_EXT:
-                    counts["rendered_ui"].append(rel)
+                    block(rel, "rendered", (STATIC_ONLY,))
             if ext in NATIVE_UI_EXT:
                 counts["native_ui"] += 1
                 add("native_ui", rel, 1, "native UI source (%s)" % ext)
@@ -606,33 +760,46 @@ def gather(root):
                 counts["script"] += 1
             if ext in STYLE_EXT:
                 counts["style"] += 1
+                if ext != ".css":
+                    block(rel, "rendered", (STATIC_ONLY,))   # Sass and Less need a build step
+            if manifest or ext in SCRIPT_EXT:
+                block(rel, "code", (STATIC_ONLY,))
             if ext == ".sql" or ext == ".prisma" or re.search(r"(^|/)(migrations|migrate|alembic)/", rel):
                 if ext in SCRIPT_EXT:
                     add("persistence", rel, 1, "schema or migration file")
-            lines = read_lines(path)
+            lines, problem = read_text(path)
+            if problem:
+                block(rel, "encoding" if lines is not None else "unread")
             if lines is None:
-                if ext not in STYLE_EXT:
-                    counts["unread"].append(rel)
                 continue
             if ext in SCRIPT_EXT and (name.endswith(".d.ts") or any(GENERATED_CODE.search(line) for line in lines[:5])):
                 generated.add(rel)   # type declarations and generated code: parameter names, not behaviour
             if manifest and DEV_REQUIREMENTS.match(name):
                 continue   # development tools, not the product
             declared = json_dependencies(path) if name in ("package.json", "composer.json") else ()
+            if manifest:
+                deps = declared_dependencies(name, path, lines)
+                if deps is None:
+                    block(rel, "manifest", (NO_UI,))   # its dependencies could not be listed, so not checked
+                for dep in deps or []:
+                    if not known_dependency(dep) and dep not in counts["unknown_deps"]:
+                        counts["unknown_deps"].append(dep)
             if ext in STATIC_PAGE_EXT:
                 text = "".join(lines)   # the whole page: long lines, and tags spread over several lines
+                counts["pages"].append(rel)
                 for m in PAGE_SCRIPT.finditer(text):
                     counts["page_scripts"] += 1
                     add("ui_hint", rel, text.count("\n", 0, m.start()) + 1,
                         "page script: " + text[m.start():m.start() + 70])
-                for m in FORM_ELSEWHERE.finditer(text):
-                    add("outbound", rel, text.count("\n", 0, m.start()) + 1,
-                        "form posts to another site: " + m.group(1))
+                for number, url in forms_elsewhere(text):
+                    add("outbound", rel, number, "form posts to another site: " + url)
+                if page_problems(text):
+                    block(rel, "page", (STATIC_ONLY,))
             keep = BLOCKING_SIGNALS if rel in generated else SIGNALS
             for number, line in enumerate(lines, 1):
                 if len(line) > 600:
-                    if ext not in STYLE_EXT and rel not in counts["partly_read"]:
-                        counts["partly_read"].append(rel)
+                    if ext not in STYLE_EXT and ext not in STATIC_PAGE_EXT:
+                        block(rel, "partly_read")
                     continue
                 if ext in STYLE_EXT or ext in (".html", ".htm", ".vue", ".svelte", ".astro"):
                     m = STYLE_PATTERN.search(line)
@@ -675,6 +842,9 @@ def gather(root):
 
     if queue and signals["persistence"] and all((e["path"], e["line"]) in redis for e in signals["persistence"]):
         signals["persistence"] = []   # Redis here is the job queue's broker, not evidence of stored product data
+    if counts["special"]:
+        # ct-inventory.py opens every file it lists; a named pipe would block it. The facts are already blocked.
+        return signals, counts
     diagnostics, texts, config_vars = [], {}, []
     for item in sorted(inventory.scan(root, diagnostics), key=lambda i: i["where"]):
         path, _, line = item["where"].rpartition(":")
@@ -697,9 +867,86 @@ def gather(root):
     return signals, counts
 
 
+REQUIREMENT_NAME = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)")
+
+
+def declared_dependencies(name, path, lines):
+    """The product dependencies a manifest declares, or None when this kind of manifest is not parsed here."""
+    if name.startswith("requirements") and name.endswith(".txt"):
+        return [m.group(1) for line in lines if not line.lstrip().startswith(("#", "-"))
+                for m in [REQUIREMENT_NAME.match(line)] if m]
+    if name in ("pyproject.toml", "Cargo.toml"):
+        try:
+            data = tomllib.loads("".join(lines))
+        except (tomllib.TOMLDecodeError, UnicodeError):
+            return None
+        if name == "Cargo.toml":
+            return list(data.get("dependencies", {}))
+        project = data.get("project", {})
+        reqs = list(project.get("dependencies", []))
+        for extra in project.get("optional-dependencies", {}).values():
+            reqs += extra
+        poetry = data.get("tool", {}).get("poetry", {}).get("dependencies", {})
+        return [m.group(1) for r in reqs if isinstance(r, str) for m in [REQUIREMENT_NAME.match(r)] if m] + \
+            list(poetry)
+    if name == "package.json":
+        try:
+            with open(path, encoding="utf-8") as handle:
+                data = json.load(handle)
+        except (OSError, ValueError):
+            return None
+        return [d for key in ("dependencies", "peerDependencies", "optionalDependencies")
+                for d in (data.get(key) or {}) if isinstance(data.get(key), dict)]
+    if name == "Gemfile":
+        return [m.group(1) for line in lines for m in [re.match(r"^\s*gem\s+['\"]([\w.-]+)['\"]", line)] if m]
+    if name == "go.mod":
+        block, out = False, []
+        for line in lines:
+            text = line.split("//")[0].strip()
+            if text.startswith("require ("):
+                block = True
+            elif block and text == ")":
+                block = False
+            elif block and text:
+                out.append(re.sub(r"/v[0-9]+$", "", text.split()[0]))
+            elif text.startswith("require "):
+                out.append(re.sub(r"/v[0-9]+$", "", text.split()[1]))
+        return out
+    return None
+
+
+def known_dependency(name):
+    """A dependency the scan has an entry for: in DEPS (any category) or known to draw no interface."""
+    n = norm(name)
+    short = n.rsplit("/", 1)[-1] if "/" in n and not n.startswith("@") else n
+    return bool(dep_signals(name)) or n in KNOWN_NON_UI or short in KNOWN_NON_UI or \
+        any(k.endswith("/") and n.startswith(k) for k in KNOWN_NON_UI)
+
+
+def test_file(rel, path, ext, block):
+    """Test code raises no signals, but it is only inert for no_ui when it was read in full as source and shows no
+    interface or server; for static_only it is never inert."""
+    block(rel, "test", (STATIC_ONLY,))
+    if ext not in SCRIPT_EXT or ext in WEB_UI_EXT:
+        block(rel, "test", (NO_UI,))
+        return
+    lines, problem = read_text(path)
+    if problem or lines is None or any(len(line) > 600 for line in lines):
+        block(rel, "test", (NO_UI,))
+        return
+    for line in lines:
+        if is_comment(ext, line):
+            continue
+        if any(s in BLOCKING_SIGNALS for dep in import_names(ext, line) for s in dep_signals(dep)) or any(
+                (m := CODE_PATTERNS[s].search(line)) and not mentioned_not_used(line, m.start())
+                for s in ("http_api", "ui_hint", "web_ui") if s in CODE_PATTERNS):
+            block(rel, "test", (NO_UI,))
+            return
+
+
 def shebang(path):
-    """An extensionless file that starts with #! is a script: a recognised, non-UI type."""
-    if os.path.splitext(path)[1]:
+    """Whether an extensionless regular file starts with #!."""
+    if os.path.splitext(path)[1] or not regular(path):
         return False
     try:
         with open(path, "rb") as handle:
@@ -710,6 +957,8 @@ def shebang(path):
 
 def shebang_ext(path):
     """The extension to read an extensionless #! script as, or None for an interpreter with no patterns here."""
+    if not regular(path):
+        return None
     try:
         with open(path, encoding="utf-8", errors="replace") as handle:
             first = handle.readline()
@@ -762,63 +1011,82 @@ def ui_blockers(counts, signals):
                         % (e["path"], e["line"]))
     if counts["style"]:
         blockers.append("%d style sheet(s) found" % counts["style"])
-    if counts["unrecognised"]:
-        blockers.append("%d file(s) of a type the scan does not recognise, e.g. %s"
-                        % (counts["unrecognised"], ", ".join(counts["unrecognised_examples"][:3])))
+    groups = counts["not_inert"][NO_UI]
+    blockers += not_inert(groups, ["type"], NO_UI)
+    if counts["unknown_deps"]:
+        blockers.append("%d declared dependency(ies) the scan has no entry for, any of which could draw an interface, "
+                        "e.g. %s" % (len(counts["unknown_deps"]), ", ".join(counts["unknown_deps"][:3])))
     if signals["ui_hint"]:
         e = signals["ui_hint"][0]
         blockers.append("a possible user interface was found (%s:%s %s)" % (e["path"], e["line"], e["match"]))
     if not (signals["cli"] or signals["jobs"]):
         blockers.append("no positive sign of another interface (a command-line entry point or a background worker), "
                         "so the absence of a user interface is not established")
-    return blockers + not_read(counts, ("unread", "partly_read", "other_code"))
+    return blockers + not_inert(groups, [g for g in groups if g != "type"], NO_UI)
 
 
-NOT_READ = {
-    "unread": "%d file(s) too large or unreadable, so not read, e.g. %s",
+# Why a file or folder is not on the inert list, per fact. Each names up to three paths.
+NOT_INERT = {
+    "type": {NO_UI: "%d file(s) of a type the scan does not recognise, e.g. %s",
+             STATIC_ONLY: "%d file(s) that are not plain pages, CSS, media, archives, feeds or text, e.g. %s"},
+    "folder": "%d folder(s) skipped or not listable, so not read, e.g. %s",
+    "link": "%d symbolic link(s), not followed, e.g. %s",
+    "unread": "%d file(s) not read (too large, unreadable, binary, or not a regular file), e.g. %s",
+    "encoding": "%d file(s) not valid UTF-8 (or UTF-16/32 with a byte-order mark), e.g. %s",
     "partly_read": "%d file(s) with lines over 600 characters that were not read, e.g. %s",
-    "other_code": "%d source file(s) in a language the scan has no patterns for, e.g. %s",
-    "rendered_ui": "%d UI file(s) rendered by a server or a build (templates, components), e.g. %s",
-    "unknown_files": "%d file(s) of a type the scan does not read, e.g. %s",
+    "minified": "%d minified file(s), not read, e.g. %s",
+    "other_code": "%d script or source file(s) in a language the scan has no patterns for, e.g. %s",
+    "workflow": "%d CI workflow file(s), which can run jobs and call out, e.g. %s",
+    "template": "%d template(s) holding no markup (configuration or code), e.g. %s",
+    "generated_docs": "%d generated documentation page(s), e.g. %s",
+    "test": "%d test or story file(s) that could hold an interface or server, e.g. %s",
+    "code": "%d source or package file(s): code that can store data, call out or check access, e.g. %s",
+    "manifest": "%d manifest(s) whose dependencies this scan does not list (setup.py, pom.xml, ...), e.g. %s",
+    "rendered": "%d file(s) rendered by a server or a build (templates, components, Sass), e.g. %s",
+    "page": "%d page(s) with a script, event handler, form, formaction, javascript: URL or frame, e.g. %s",
 }
 
 
-def not_read(counts, keys):
-    """A "does not apply" may only rest on files that were read: name the ones that were not."""
-    return [NOT_READ[k] % (len(counts[k]), ", ".join(counts[k][:3])) for k in keys if counts[k]]
+def not_inert(groups, keys, fact):
+    """A "does not apply" may only rest on files that were read and found inert: name the ones that were not."""
+    out = []
+    for key in keys:
+        if groups.get(key):
+            text = NOT_INERT[key][fact] if isinstance(NOT_INERT[key], dict) else NOT_INERT[key]
+            out.append(text % (len(groups[key]), ", ".join(groups[key][:3])))
+    return out
 
 
 def facts_from(counts, signals):
-    """Positive reasons a category does not apply. Each holds only with evidence, which the proposal lists."""
+    """Positive reasons a category does not apply. Each holds only with evidence, which the proposal lists, and only
+    when every file and folder was walked and found inert."""
     ui = counts["web_ui"] or counts["native_ui"] or signals["web_ui"] or signals["native_ui"]
     blockers = [] if ui else ui_blockers(counts, signals)
     no_ui = bool(counts["files"]) and not ui and not blockers
     interface = [dict(e, signal=s) for s in ("cli", "jobs") for e in signals[s][:3]]
     no_ui_evidence = [{"path": m, "line": 1, "match": "package manifest", "signal": NO_UI}
                       for m in counts["manifests"][:2]] + interface if no_ui else []
-    static_blockers = []
-    if counts["page_scripts"]:
-        static_blockers.append("%d page script(s), e.g. %s:%s" % (counts["page_scripts"], signals["ui_hint"][0]["path"],
-                                                                  signals["ui_hint"][0]["line"]))
+    groups = counts["not_inert"][STATIC_ONLY]
+    static_blockers = not_inert(groups, list(groups), STATIC_ONLY)
     if signals["outbound"]:
         e = signals["outbound"][0]
         static_blockers.append("an outbound call (%s:%s %s)" % (e["path"], e["line"], e["match"]))
-    static_blockers += not_read(counts, ("rendered_ui", "other_code", "unknown_files", "unread"))
-    static_only = bool(counts["web_ui"]) and not counts["script"] and not static_blockers
-    static_evidence = [{"path": p, "line": 1, "match": "static page: no script, no form posting elsewhere",
-                        "signal": STATIC_ONLY} for p in counts["ui_files"][:MAX_EVIDENCE]] if static_only else []
+    static_only = bool(counts["pages"]) and not counts["script"] and not static_blockers
+    static_evidence = [{"path": p, "line": 1, "match": "plain page: no script, handler, form or frame",
+                        "signal": STATIC_ONLY} for p in counts["pages"][:MAX_EVIDENCE]] if static_only else []
     return {
         NO_UI: {"holds": no_ui and bool(no_ui_evidence),
                 "reason": "classified as a library or command-line tool with no user interface: recognised "
-                          "manifest (%s), a command-line entry point or background worker, no server or HTTP handler, no UI files "
-                          "(HTML, JSX/TSX, Vue, Svelte, server templates, PHP emitting HTML, native app sources), no UI "
-                          "or game toolkit, no markup written by code, and all %d scanned source files are of "
-                          "recognised non-UI types" % (", ".join(counts["manifests"][:3]), counts["files"]),
+                          "manifest (%s), a command-line entry point or background worker, no server or HTTP "
+                          "handler, no UI files (HTML, JSX/TSX, Vue, Svelte, server templates, PHP emitting HTML, "
+                          "native app sources), no UI or game toolkit the scan knows, no markup written by code, and "
+                          "every file and folder was read and is source, a manifest, configuration or text (%d source "
+                          "files)" % (", ".join(counts["manifests"][:3]), counts["files"]),
                 "evidence": no_ui_evidence, "blocked_by": blockers},
         STATIC_ONLY: {"holds": static_only,
-                      "reason": "only static UI files (%d) and styles: no server or script code at all, no page "
-                                "scripts and no form posting to another site, so nothing stores data, calls out, runs "
-                                "jobs or checks access" % counts["web_ui"],
+                      "reason": "only plain static pages (%d) and CSS, media and text: no server or script code at "
+                                "all, no page scripts, event handlers, forms or frames, so nothing stores data, calls "
+                                "out, runs jobs or checks access" % len(counts["pages"]),
                       "evidence": static_evidence, "blocked_by": static_blockers},
     }
 
@@ -930,6 +1198,9 @@ def main(argv=None):
     parser.add_argument("--dry-run", action="store_true",
                         help="print the result and write nothing (for a read-only checkout)")
     args = parser.parse_args(argv)
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):   # a console that cannot show a character gets an escape, not a crash
+            stream.reconfigure(errors="backslashreplace")
     root = os.path.abspath(args.project)
     if not os.path.isdir(root):
         print("Not a folder: %s" % root, file=sys.stderr)

@@ -861,6 +861,181 @@ class TestOnlyWhatWasReadRulesOut(unittest.TestCase):
         self.assertEqual(data["coverage"]["contradictions"][0]["reason"], "2026-01-05")
 
 
+PLAIN_PAGE = {"index.html": "<!doctype html>\n<html><body><h1>Cafe</h1><p>Open daily.</p></body></html>\n",
+              "style.css": "body { margin: 0 }\n"}
+CLI_TOOL = {"pyproject.toml": '[project]\nname = "tool"\n[project.scripts]\ntool = "tool.cli:main"\n',
+            "tool/__init__.py": "", "tool/cli.py": "import argparse\nargparse.ArgumentParser().parse_args()\n"}
+
+
+class TestDoesNotApplyIsAnAllowList(unittest.TestCase):
+    """static_only and no_ui hold only when every file and folder was walked and is on a short list of inert kinds."""
+
+    def result(self, files, setup=None, env=None):
+        with tempfile.TemporaryDirectory() as root:
+            write(root, files)
+            undo = setup(root) if setup else None
+            try:
+                out = subprocess.run([sys.executable, SCRIPT, root, "--json", "--dry-run"], capture_output=True,
+                                     text=True, timeout=60, env=env)
+            finally:
+                if callable(undo):
+                    undo()
+            self.assertNotIn("Traceback", out.stderr)
+            data = json.loads(out.stdout)
+        return {c["id"]: c["decision"] for c in data["categories"]}, data
+
+    def assert_open(self, files, fact, setup=None, named=None):
+        decided, data = self.result(files, setup)
+        self.assertFalse(data["facts"][fact]["holds"], data["facts"][fact])
+        self.assertNotIn("does_not_apply", decided.values())
+        if named:
+            self.assertIn(named, " ".join(data["facts"][fact]["blocked_by"]))
+
+    def test_controls_still_hold(self):
+        _, data = self.result(PLAIN_PAGE)
+        self.assertTrue(data["facts"]["static_only"]["holds"])
+        _, data = self.result(CLI_TOOL)
+        self.assertTrue(data["facts"]["no_ui"]["holds"])
+
+    def test_scripts_and_server_files_with_neutral_names_are_not_inert(self):
+        for rel, text in (("serve.ps1", "$l = New-Object System.Net.HttpListener\nInvoke-RestMethod https://hooks"
+                                        ".slack.com/x\n"),
+                          ("start.bat", "python -m http.server\ncurl -X POST https://hooks.example.com/x\n"),
+                          (".htaccess", "AuthType Basic\nRequire valid-user\nRewriteRule ^api/(.*) https://api"
+                                        ".example.com/$1 [P]\n"),
+                          (".github/workflows/uptime.yml", "on:\n  schedule:\n    - cron: '*/5 * * * *'\n")):
+            with self.subTest(rel):
+                self.assert_open(dict(PLAIN_PAGE, **{rel: text}), "static_only", named=rel)
+        self.assert_open(dict(CLI_TOOL, **{"windows/BackupCtl.ps1": "Add-Type -AssemblyName System.Windows.Forms\n"}),
+                         "no_ui", named="windows/BackupCtl.ps1")
+
+    def test_a_utf16_page_is_decoded_and_a_non_utf8_page_is_not_inert(self):
+        page = ('<!doctype html><html><body><form action="https://formspree.io/f/x" method="post"></form>'
+                '<script>fetch("https://api.example.com/hit")</script></body></html>\n')
+
+        def utf16(root):
+            with open(os.path.join(root, "index.html"), "wb") as handle:
+                handle.write(("﻿" + page).encode("utf-16-le"))
+
+        def latin1(root):
+            with open(os.path.join(root, "index.html"), "wb") as handle:
+                handle.write("<html><body><p>Caf\xe9</p></body></html>\n".encode("latin-1"))
+
+        decided, data = self.result({"style.css": "p {}\n"}, utf16)
+        self.assertTrue(data["signals"]["outbound"]["found"])
+        self.assertNotIn("does_not_apply", decided.values())
+        self.assert_open({"style.css": "p {}\n"}, "static_only", latin1, named="index.html")
+
+    def test_handlers_forms_and_formaction_make_a_page_not_static(self):
+        for body in ('<button onclick="navigator.sendBeacon(\'https://c.example.com/s\')">Go</button>',
+                     '<form name="contact" method="POST" data-netlify="true"><input name="e"></form>',
+                     '<form method="post"><button formaction="https://formspree.io/f/x">Send</button></form>',
+                     '<form method="post" action="/api/login"><input type="password" name="pw"></form>',
+                     '<a href="javascript:save()">Save</a>'):
+            with self.subTest(body[:30]):
+                self.assert_open({"index.html": "<html><body>%s</body></html>\n" % body, "style.css": "a {}\n"},
+                                 "static_only", named="index.html")
+
+    def test_forms_posting_elsewhere_in_other_shapes_are_outbound(self):
+        for form in ('<form method="post"><button formaction="https://formspree.io/f/x">Send</button></form>',
+                     '<form method="post" action=" https://formspree.io/f/x"></form>',
+                     '<form title="Name > email" method="post" action="https://formspree.io/f/x"></form>'):
+            with self.subTest(form[:40]):
+                _, data = self.result({"index.html": "<html><body>%s</body></html>\n" % form})
+                self.assertTrue(data["signals"]["outbound"]["found"])
+
+    def test_a_long_minified_page_with_a_handler_is_not_static(self):
+        page = ("<!doctype html><html><body>" + "<p>Vote for the next topic.</p>" * 35 +
+                "<button onclick=\"fetch('https://api.example.com/vote', {method:'POST'})\">Vote</button></body>"
+                "</html>\n")
+        self.assertGreater(len(page), 600)
+        self.assert_open({"index.html": page}, "static_only")
+
+    def test_media_archives_and_feeds_are_inert_for_a_static_site(self):
+        for rel in ("video.mov", "media/intro.m4a", "media/intro.vtt", "downloads/brochure.zip", "feed.rss",
+                    "feed.atom", "Thumbs.db"):
+            with self.subTest(rel):
+                _, data = self.result(dict(PLAIN_PAGE, **{rel: "x"}))
+                self.assertTrue(data["facts"]["static_only"]["holds"], data["facts"]["static_only"]["blocked_by"])
+
+    def test_a_named_pipe_is_never_opened(self):
+        if not hasattr(os, "mkfifo"):
+            self.skipTest("no named pipes here")
+        self.assert_open(PLAIN_PAGE, "static_only", lambda root: os.mkfifo(os.path.join(root, "events.py")),
+                         named="events.py")
+
+    def test_an_unprintable_reason_still_reports_the_contradiction(self):
+        with tempfile.TemporaryDirectory() as root:
+            write(root, {"requirements.txt": "flask\n", "app.py": "from flask import Flask\n",
+                         ".clickthrough/coverage.yaml": ("checks:\n  - {id: Q07, category: performance, "
+                                                         "status: not_applicable, reason: 'très petit'}\n")})
+            out = subprocess.run([sys.executable, SCRIPT, root, "--dry-run"], capture_output=True, text=True,
+                                 errors="replace", env=dict(os.environ, PYTHONIOENCODING="ascii"))
+        self.assertNotIn("Traceback", out.stderr)
+        self.assertEqual(out.returncode, 3)
+        self.assertIn("CONTRADICTION", out.stdout)
+
+    def test_skipped_linked_and_unlistable_folders_are_named(self):
+        server = "#!/usr/bin/env python3\nfrom flask import Flask\napp = Flask(__name__)\n"
+        self.assert_open(dict(PLAIN_PAGE, **{"bin/serve": server}), "static_only", named="bin")
+        self.assert_open(dict(PLAIN_PAGE, **{"bin/server.py": server}), "static_only", named="bin")
+        self.assert_open(dict(CLI_TOOL, **{"bin/queue-peek.js": "require('http').createServer().listen(3)\n"}),
+                         "no_ui", named="bin")
+        self.assert_open(dict(PLAIN_PAGE, **{"customer-stories.html": "<html><body><script>x()</script></body>"
+                                                                      "</html>\n"}),
+                         "static_only", named="customer-stories.html")
+
+        elsewhere = tempfile.TemporaryDirectory()
+        self.addCleanup(elsewhere.cleanup)
+        write(elsewhere.name, {"index.html": "<html><body>UI</body></html>\n"})
+
+        def link(root):
+            os.symlink(elsewhere.name, os.path.join(root, "webui"))
+        self.assert_open(CLI_TOOL, "no_ui", link, named="webui")
+
+        if hasattr(os, "geteuid") and os.geteuid() == 0:
+            return   # root can list any folder
+
+        def locked(root):
+            os.makedirs(os.path.join(root, "site", "admin"))
+            write(root, {"site/admin/save.php": "<?php file_put_contents('x', $_POST['x']);\n"})
+            os.chmod(os.path.join(root, "site", "admin"), 0)
+            return lambda: os.chmod(os.path.join(root, "site", "admin"), 0o755)
+        decided, data = self.result(PLAIN_PAGE, locked)
+        self.assertFalse(data["facts"]["static_only"]["holds"])
+        self.assertIn("site/admin", " ".join(data["facts"]["static_only"]["blocked_by"]))
+
+    def test_sql_casts_are_not_regular_expressions(self):
+        _, data = self.result({"pom.xml": "<project><artifactId>e</artifactId></project>\n",
+                               "src/Dao.java": ('class Dao { void a(Connection c) {\n'
+                                                '  c.prepareStatement("INSERT INTO events (payload) VALUES (?::jsonb)");'
+                                                '\n} }\n')})
+        self.assertTrue(data["signals"]["persistence"]["found"])
+
+    def test_a_template_with_any_markup_is_a_page(self):
+        decided, data = self.result({
+            "go.mod": "module example.com/board\n\nrequire github.com/spf13/cobra v1.8.0\n",
+            "cmd/serve.go": 'package cmd\nimport "github.com/spf13/cobra"\nvar c = &cobra.Command{Use: "serve"}\n',
+            "ui/html/board.page.tmpl": ('{{define "board"}}<title>Board</title><canvas id="board"></canvas>'
+                                        '<script src="/static/board.js"></script>{{end}}\n')})
+        self.assertTrue(data["signals"]["web_ui"]["found"])
+        self.assertNotEqual(decided["browser_journeys"], "does_not_apply")
+
+    def test_a_dependency_the_scan_does_not_know_keeps_ui_open(self):
+        self.assert_open({"Gemfile": 'source "https://rubygems.org"\ngem "thor"\ngem "glimmer-dsl-libui"\n',
+                          "lib/timer_app.rb": ('require "thor"\nclass TimerApp < Thor\n  desc "start", "open"\n'
+                                               '  def start\n    window("Tea", 300, 120) { button("Start") }.show\n'
+                                               '  end\nend\n')},
+                         "no_ui", named="glimmer-dsl-libui")
+
+    def test_more_ui_toolkits_are_known(self):
+        for rel, text in (("tool/gui.py", "import customtkinter\napp = customtkinter.CTk()\napp.mainloop()\n"),
+                          ("tool/web.py", "from nicegui import ui\nui.run(port=8080)\n"),
+                          ("tool/win.py", "import wx\nframe = wx.Frame(None)\n")):
+            with self.subTest(rel):
+                self.assert_open(dict(CLI_TOOL, **{rel: text}), "no_ui")
+
+
 class TestInvalidInput(unittest.TestCase):
     def test_not_a_folder(self):
         with tempfile.TemporaryDirectory() as root:
