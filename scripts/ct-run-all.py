@@ -18,8 +18,9 @@ One command for CI, a self-hosted machine and a pre-push hook. It does, in order
 
 A project that declares no stack (neither `run.boot` nor `run.base_url`, for
 example a command-line tool) has steps 1 and 4 skipped, and says so; `stack` is
-null in the schedule. When a step of `ct-env.py` fails, its own last message is
-part of the error.
+null in the schedule. When a
+step of `ct-env.py` fails, its own last message (not the product's log) is part
+of the error.
 
 `{test_file}` and `{flow_id}` in the command are replaced for each flow. A command
 with neither gets the test file appended (`-- node` runs `node <test_file>`).
@@ -147,14 +148,20 @@ def needed_env(registry, target):
     return list(dict.fromkeys(names))
 
 
+ENV_PREFIX = 'Clickthrough ct-env: '
+
+
 def env_step(children, env_tool, step, root):
-    """Run one ct-env.py step; (exit code, its last line of output, for the error)."""
+    """Run one ct-env.py step; (exit code, ct-env's own last message, for the error).
+
+    Only lines ct-env prints as itself count: the product's log tail that follows its
+    message is copied to standard error, never used as the reason."""
     code, out = children.run(env_tool + [step], root, merge=True)
     if out:
         sys.stderr.write(out if out.endswith('\n') else out + '\n')
         sys.stderr.flush()
-    lines = [line.strip() for line in out.splitlines() if line.strip()]
-    return code, (lines[-1] if lines else '')
+    own = [line[len(ENV_PREFIX):].strip() for line in out.splitlines() if line.startswith(ENV_PREFIX)]
+    return code, (own[-1] if own else '')
 
 
 def failed(what, step, code, reason):

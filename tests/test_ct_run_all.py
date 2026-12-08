@@ -374,6 +374,19 @@ class StackTests(RunAllTestCase):
         self.assertIn('run.boot exited 3', schedule['error'])
         self.assertEqual(schedule['not_run'][0]['id'], 'F1')
 
+    def test_the_reason_is_ct_envs_message_not_the_products_last_log_line(self):
+        def edit(registry):
+            registry['run']['boot'] = [sys.executable, '-c',
+                                       "print('starting server'); print('KeyError: DATABASE_URL'); "
+                                       "print('Sentry flush: done'); import sys; sys.exit(3)"]
+        root = self.project(registry_edit=edit)
+        done = self.run_all(root)
+        self.assertEqual(done.returncode, 2, done.stderr)
+        error = json.loads(done.stdout)['error']
+        self.assertIn('run.boot exited 3', error)
+        self.assertNotIn('Sentry flush', error)
+        self.assertIn('Sentry flush: done', done.stderr)          # the full output is still shown
+
 
 class InterruptTests(RunAllTestCase):
     def test_sigterm_during_a_flow_stops_the_test_and_takes_the_stack_down(self):
