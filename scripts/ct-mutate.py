@@ -10,11 +10,13 @@ to flows.yaml or receipts. JSON goes to stdout, a short summary to stderr.
 
 The control run on the unmodified copy must exit 0 and record no failed
 assertion (as `ct.py run` would call it a pass). A fault counts as caught only
-when the test both exited non-zero and recorded a failed assertion in
-CT_ASSERTIONS_FILE (the file `ct.py run` reads), twice, and that assertion is
-one the control run also recorded: a placeholder such as "did not finish",
-written before the test crashed, is not a check that saw the wrong outcome. A
-non-zero exit with no such failed assertion (the fault stopped the code loading,
+when the test recorded a failed assertion in CT_ASSERTIONS_FILE (the file
+`ct.py run` reads), twice, whatever its exit code (`ct.py run` fails such a run
+too), and that assertion is one the control run also recorded: a placeholder
+such as "did not finish", written before the test crashed, is not a check that
+saw the wrong outcome. A
+failed run (a non-zero exit, or only failed assertions the control never
+recorded) with no such failed assertion (the fault stopped the code loading,
 the app did not start, the test crashed) is reported as caught_without_assertion
 and does not count as caught. `--exit-code-only` is for tests that record no
 assertions: any non-zero exit then counts as caught, and the report says so.
@@ -35,11 +37,12 @@ from ct_core import digest, identity
 
 SCOPE = ('Results cover only the listed faults in this file. They are not a general '
          'test-quality score and do not show that other breakages would be noticed.')
-CAUGHT_MEANS = ('caught means that in two fresh runs with the fault planted the test command exited non-zero and '
-                'recorded at least one failed assertion in CT_ASSERTIONS_FILE that the control run (no fault, exit 0, '
-                'no failed assertion) also recorded. A non-zero exit with no such failed assertion, for example only '
-                'a "did not finish" placeholder (the fault stopped the code loading or building, the app did not start, the test crashed) '
-                'is caught_without_assertion: the test did not show that it saw the wrong outcome, so it does not '
+CAUGHT_MEANS = ('caught means that in two fresh runs with the fault planted the test command recorded at least one '
+                'failed assertion in CT_ASSERTIONS_FILE that the control run (no fault, exit 0, no failed assertion) also '
+                'recorded, whatever its exit code (ct.py run fails such a run too). A failed run (a non-zero exit, or '
+                'only failed assertions the control never recorded, such as a "did not finish" placeholder) with no '
+                'such failed assertion (the fault stopped the code loading or building, the app did not start, the '
+                'test crashed) is caught_without_assertion: the test did not show that it saw the wrong outcome, so it does not '
                 'count as caught. not_checked means the test said it could not check (a quick-check run that exited '
                 '2, or only not-checked assertions); it is neither caught nor missed. A fault that failed once and '
                 'passed on the repeat is unrepeatable.')
@@ -47,7 +50,7 @@ CAUGHT_MEANS_EXIT_ONLY = ('--exit-code-only: caught means only that the test com
                           'with the fault planted. The reason is not checked: a fault that stops the code loading or '
                           'building, a crash, or an unrelated failure also counts. A quick-check run that exited 2 is '
                           'not_checked. A fault that failed once and passed on the repeat is unrepeatable.')
-# Results of a fault run that exited non-zero; one of these is run again in a fresh copy.
+# Results of a fault run that failed; one of these is run again in a fresh copy.
 FAILED_RUN = ('caught', 'caught_without_assertion')
 LINK_WARNING = ('Dependency folders were linked from the original project, not copied. Anything the test or '
                 "run.reset writes inside them changes the original, and code loaded from them is the original's.")
@@ -337,17 +340,20 @@ def is_quick_check(argv):
 
 
 def fault_result(code, argv, assertions, exit_code_only):
-    """What one finished run with the fault planted shows."""
-    if code == 0:
-        return 'missed'
+    """What one finished run with the fault planted shows.
+
+    The run failed, as `ct.py run` judges it, when the command exited non-zero or recorded a failed
+    assertion; an exit code of 0 does not make a recorded failure a pass."""
     if code == 2 and is_quick_check(argv):
         return 'not_checked'
     if exit_code_only:
-        return 'caught'
-    failed, unchecked, _ = assertions or (0, 0, 0)
+        return 'caught' if code else 'missed'
+    failed, unchecked, not_in_control = assertions or (0, 0, 0)
     if failed and failed == unchecked:
         return 'not_checked'
-    return 'caught' if failed else 'caught_without_assertion'
+    if failed:
+        return 'caught'
+    return 'caught_without_assertion' if code or not_in_control else 'missed'
 
 
 def run_once(root, base, label, flow, command, reset, timeout, link, fault=None, faults_dir=None, exit_code_only=False,
@@ -415,8 +421,8 @@ def summary_text(report):
     if report.get('exit_code_only'):
         lines.append('--exit-code-only: a crash and a failed assertion both count as caught.')
     elif any(r['result'] == 'caught_without_assertion' for f in report['faults'] for r in f['results']):
-        lines.append('caught without assertion: the test exited non-zero but recorded no failed assertion in '
-                     'CT_ASSERTIONS_FILE, so it did not show that it saw the wrong outcome. Not counted as caught.')
+        lines.append('caught without assertion: the run failed but recorded no failed assertion in '
+                     'CT_ASSERTIONS_FILE that the control also recorded, so it did not show that it saw the wrong outcome. Not counted as caught.')
     if report.get('error'):
         lines.append('ERROR: ' + report['error'])
     for warning in report.get('warnings', []):
