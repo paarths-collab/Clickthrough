@@ -26,8 +26,8 @@ class InventoryReviewTest(unittest.TestCase):
         (self.root / ".clickthrough").mkdir()
         (self.root / ".clickthrough" / "flows.yaml").write_text(REGISTRY)
         for i in range(12):  # several files, so walk order could differ between scans
-            (self.root / "server" / f"r{i}.js").write_text(f"app.get('/r{i}', h)\nconst k = process.env.KEY_{i}\n")
-        (self.root / "server" / "orders.js").write_text("app.get('/orders', h)\napp.post('/orders', h)\n")
+            (self.root / "server" / f"r{i}.js").write_text(f"const app = express();\napp.get('/r{i}', h)\nconst k = process.env.KEY_{i}\n")
+        (self.root / "server" / "orders.js").write_text("const app = express();\napp.get('/orders', h)\napp.post('/orders', h)\n")
 
     def scan(self):
         out = subprocess.run([sys.executable, str(INVENTORY), str(self.root), "--json"],
@@ -89,7 +89,7 @@ class InventoryReviewTest(unittest.TestCase):
 
     def test_approve_refuses_a_stale_inventory_or_missing_notes(self):
         self.save_inventory()
-        (self.root / "server" / "orders.js").write_text("app.get('/orders', h)\n")
+        (self.root / "server" / "orders.js").write_text("const app = express();\napp.get('/orders', h)\n")
         result = self.approve("--notes", "reviewed")
         self.assertEqual(result.returncode, 1)
         self.assertIn("stale", result.stderr)

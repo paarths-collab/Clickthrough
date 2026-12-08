@@ -100,10 +100,14 @@ Server route DSLs (static text analysis, route items; METHOD is ANY when the DSL
               `class XController` with no route attribute is conventional routing and is reported
               as could not determine, as are templates that are not string literals.
     Go        .go files: `.GET("/x"` (gin, echo) and `.Get("/x"` (chi) and the other verbs, `.Any`,
-              `.Handle` and `.HandleFunc` (ANY). The http package itself is skipped. Group
-              prefixes (`.Group` / `.Route` / `.Mount`) are not composed: routes are listed without
-              them and each group is reported as could not determine.
-    DRF       `router.register(r'users', ViewSet)` in .py files: ANY /users/ and ANY /users/{pk}/.
+              `.Handle` and `.HandleFunc` (ANY; a Go 1.22 pattern such as "GET /a/{id}" gives its method),
+              only on a receiver that is a router (see "Which calls are routes"). A group assigned
+              from `X.Group("/p")` or `X.PathPrefix("/p").Subrouter()` adds its prefix, so
+              `v1 := r.Group("/v1"); v1.GET("/items", h)` is GET /v1/items. Not composed: chi `.Route` and
+              `.Mount` closures and groups handed to other functions (reported as could not determine);
+              a name assigned two different prefixes in one file is listed under <unresolved prefix>.
+    DRF       `router.register(r'users', ViewSet)` in .py files, when `router` is assigned from
+              DefaultRouter() or SimpleRouter() in the same file: ANY /users/ and ANY /users/{pk}/.
               The prefix of include(router.urls) is not composed; a prefix that is not a string
               literal is reported as could not determine.
     Nuxt      server/api and server/routes files (Nitro) when the nearest package.json lists nuxt or
@@ -112,6 +116,28 @@ Server route DSLs (static text analysis, route items; METHOD is ANY when the DSL
     SvelteKit `+server.ts` / `+server.js` under routes/: the folder path is the URL ((group) dropped,
               [x] -> :x, [[x]] -> :x?, [...rest] -> *rest) and each exported GET / POST / PUT /
               PATCH / DELETE / OPTIONS / HEAD is a method; `fallback` is ANY.
+
+Which calls are routes (Python, JavaScript / TypeScript, Go): a call is a route only when its receiver is
+demonstrably an app or router object, so `row.get("count")`, `cache.get("/x")` and `client.Get("/x")` are not.
+    Python    `NAME = FastAPI() | APIRouter() | Flask() | Blueprint() | Quart() | Sanic()` in the same file, or
+              a name imported from a project module that defines one (re-exports are followed). Decorators
+              `@NAME.get | post | ... | route | api_route | websocket` and the calls `add_url_rule` and
+              `add_api_route` give METHOD path (a websocket is WS). `include_router`, `register_blueprint` and
+              `mount` in non-test files compose prefixes, an app mounted twice is listed under both paths,
+              and a Flask `url_prefix` given at registration replaces the blueprint's own. A name imported
+              from a module that is not in the project counts only for a path that starts with "/" in a
+              file importing fastapi, flask, quart, sanic or starlette. Django `path(` / `re_path(` / `url(`
+              give ANY /x in files importing django.urls.
+    JS / TS   a name assigned from express(), express.Router(), Router(), fastify(), new Hono(), new Elysia(),
+              polka() or restify.createServer(), a parameter typed Express / Application / Router /
+              FastifyInstance / Hono, a parameter named fastify, or a parameter named app or router in a file
+              that imports a server framework. `NAME.route('/x').get(...).post(...)` gives one item per verb.
+              `P.use('/p', NAME)` and Hono `P.route('/p', NAME)` compose the prefix when NAME is a router of
+              the same file; a router that is imported or required, and Fastify `register(X, { prefix })`,
+              are reported as could not determine, as is a route path that is not a string literal.
+A route whose prefix cannot be followed (a router never included or mounted, a computed prefix, a mount of an
+imported router) is listed as `METHOD <unresolved prefix>/path`, never with a guessed path, and the object is
+reported as could not determine.
 
 Scan limits: a file is reported as "no static adapter" only when it can declare
 entry points that nothing here reads: OpenAPI / Swagger documents, serverless.yml,
@@ -163,29 +189,14 @@ def is_test_path(rel):
 MAX_BYTES = 1_500_000
 
 M = r"(get|post|put|patch|delete|options|head|all)"
-def flask_route(m):
-    """@app.route('/x', methods=['POST', 'GET']) -> one entry per method; @app.get('/x') -> GET."""
-    if m.group(1):
-        return f"{m.group(1).upper()} {m.group(2)}"
-    methods = re.search(r"methods\s*=\s*[\[(]([^\])]*)[\])]", m.string)
-    if methods:
-        names = [n.strip(" '\"").upper() for n in methods.group(1).split(",") if n.strip(" '\"")]
-        if names:
-            return f"{'|'.join(names)} {m.group(2)}"
-    return f"GET {m.group(2)}"  # Flask's default when methods is not given
-
-
 PATTERNS = [
     # ---- HTTP routes ----------------------------------------------------
     ("route", re.compile(r"\b(?:app|router|server|api|r|e|g|mux|fastify)\s*\.\s*" + M +
                          r"\s*\(\s*['\"`]([^'\"`]+)", re.I), lambda m: f"{m.group(1).upper()} {m.group(2)}"),
-    ("route", re.compile(r"@(?:app|router|bp|blueprint|api|\w+_router)\s*\.\s*(?:route|" + M +
-                         r")\s*\(\s*['\"]([^'\"]+)", re.I), flask_route),
     ("route", re.compile(r"@(Get|Post|Put|Patch|Delete|Request)Mapping\s*\(\s*(?:value\s*=\s*|path\s*=\s*)?['\"]?([^'\")]*)"),
      lambda m: f"{m.group(1).upper().replace('REQUEST', 'ANY')} {m.group(2) or '/'}"),
     ("route", re.compile(r"@(Get|Post|Put|Patch|Delete|All)\s*\(\s*['\"]?([^'\")]*)"),
      lambda m: f"{m.group(1).upper()} {m.group(2) or '/'}"),
-    ("route", re.compile(r"\b(?:path|re_path|url)\s*\(\s*r?['\"]([^'\"]*)['\"]\s*,"), lambda m: f"ANY /{m.group(1)}"),
     ("route", re.compile(r"\b(get|post|put|patch|delete)\s+['\"](/[^'\"]*)['\"]"), lambda m: f"{m.group(1).upper()} {m.group(2)}"),
     ("route", re.compile(r"\bHandleFunc\s*\(\s*\"([^\"]+)\""), lambda m: f"ANY {m.group(1)}"),
     ("route", re.compile(r"\.route\s*\(\s*\"([^\"]+)\"\s*,\s*(get|post|put|patch|delete)"),
@@ -234,6 +245,15 @@ PATTERNS = [
                        r"os\.getenv\(['\"]|getenv\(\"|env::var\(\"|System\.getenv\(\"|ENV\[['\"])([A-Z][A-Z0-9_]{2,})"),
      lambda m: m.group(1)),
 ]
+
+GENERIC_ROUTE = PATTERNS[0][1]  # any receiver named app / router / r / ...: kept for languages without a receiver reader
+JS_ROUTE_EXT = {".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs"}
+
+
+def reader_owns(ext, kind, pattern):
+    """True when a route reader (Python, JavaScript, Go), not this line pattern, finds the routes of a file of this type."""
+    return kind == "route" and (ext == ".go" or ext in JS_ROUTE_EXT | {".py"} and pattern is GENERIC_ROUTE)
+
 
 def page_from_path(rel):
     rel = rel.replace(os.sep, "/")
@@ -935,6 +955,138 @@ def ws_items(text):
     return items, notes
 
 
+# ---- JavaScript / TypeScript servers: routes only on an app or router object -
+JS_NAME = r"[A-Za-z_$][\w$]*"
+JS_VERBS = r"get|post|put|patch|delete|options|head|all"
+JS_SERVERS = ("express", "fastify", "koa", "koa-router", "@koa/router", "hono", "elysia", "polka", "restify")
+JS_ASSIGN = r"(?<![\w$.])(" + JS_NAME + r")\s*(?::[^=;()]+?)?\s*=(?!=)\s*(?:await\s+)?"
+
+
+def js_imports(text, *modules):
+    """True when the file imports or requires one of the modules (or a path inside it)."""
+    names = "|".join(re.escape(m) for m in modules)
+    return bool(re.search(r"""(?:\bfrom\s*|\brequire\s*\(\s*|\bimport\s*)['"](?:""" + names + r""")(?:/[\w./-]*)?['"]""", text))
+
+
+def js_imported_names(text):
+    """Names the file brings in with import or require."""
+    names = set()
+    for m in re.finditer(r"""\bimport\s+([^'";]+?)\s+from\s*['"]|\b(?:const|let|var)\s+(\{[^}]*\}|""" + JS_NAME + r""")\s*=\s*require\s*\(""", text):
+        names.update(set(re.findall(JS_NAME, m.group(1) or m.group(2))) - {"as", "type"})
+    return names
+
+
+def split_args(text):
+    """The top-level comma-separated arguments of a call, given the text between its parentheses."""
+    parts, depth, start, i = [], 0, 0, 0
+    while i < len(text):
+        if text[i] in "'\"`":
+            i = skip_string(text, i)
+            continue
+        depth += 1 if text[i] in "([{" else -1 if text[i] in ")]}" else 0
+        if text[i] == "," and depth == 0:
+            parts.append(text[start:i])
+            start = i + 1
+        i += 1
+    return [p.strip() for p in parts + [text[start:]] if p.strip()]
+
+
+def join_prefix(*parts):
+    """'/a/b' from path parts; '' when they are all empty."""
+    return "".join("/" + p.strip("/") for p in parts if p.strip("/"))
+
+
+def js_routers(text):
+    """name -> own prefix, for each variable or parameter of the file that holds an app or router object."""
+    routers = {}
+    constructors = [r"express\s*(?:\.\s*Router\s*)?\(", r"polka\s*\(", r"restify\s*\.\s*createServer\s*\(",
+                    r"new\s+Hono\b[^(]*\(", r"new\s+Elysia\s*\("]
+    if js_imports(text, "express", "koa-router", "@koa/router"):
+        constructors.append(r"(?:new\s+)?Router\s*\(")
+    if js_imports(text, "fastify"):
+        constructors.append(r"[Ff]astify\s*\(")
+    for m in re.finditer(JS_ASSIGN + "(?:" + "|".join(constructors) + ")", text):
+        end = match_brace(text, m.end() - 1, len(text), "()")
+        own = (re.compile(r"""\s*\.\s*basePath\s*\(\s*(['"])([^'"]*)\1""").match(text, end) if "Hono" in m.group(0)
+               else re.search(r"""\bprefix\s*:\s*(['"])([^'"]*)\1""", text[m.end():end]) if "Elysia" in m.group(0) else None)
+        routers.setdefault(m.group(1), own.group(2) if own else "")
+    for m in re.finditer(r"(?<![\w$.])(" + JS_NAME + r")\??\s*:\s*(?:\w+\s*\.\s*)?(?:Express|Application|Router|FastifyInstance|Hono)\b", text):
+        routers.setdefault(m.group(1), "")
+    names = ["fastify"] + (["app", "router"] if js_imports(text, *JS_SERVERS) else [])  # parameters named by convention
+    for m in re.finditer(r"[(,]\s*(" + "|".join(names) + r")\s*(?::[^,)=]+)?(?=[,)=])", text):
+        routers.setdefault(m.group(1), "")
+    return routers
+
+
+def js_items(text):
+    """(items, notes) of the routes registered on app and router objects of one comment-free file."""
+    routers = js_routers(text)
+    if not routers:
+        return [], []
+    n, names, imported = len(text), "|".join(map(re.escape, routers)), js_imported_names(text)
+    found, notes, edges = [], [], {}  # edges: router -> [(parent, prefix)]
+    call = lambda m: split_args(text[m.end():match_brace(text, m.end() - 1, n, "()") - 1])
+    for m in re.finditer(r"(?<![\w$.])(" + names + r")\s*\.\s*(?:(" + JS_VERBS + r")|route)\s*\(", text):
+        start = SPACE.match(text, m.end()).end()
+        path = literal_string(text, start)
+        if m.group(2) is None and len(call(m)) != 1:
+            continue  # Hono's P.route('/p', NAME) mounts a router: read below
+        if path is None and text[start:start + 1] != ")":
+            notes.append((m.start(), "route path is computed"))
+        elif path is not None and path.startswith(("/", "*")):
+            if m.group(2):
+                found.append((m.group(1), m.group(2), path, m.start()))
+                continue
+            i = match_brace(text, m.end() - 1, n, "()")  # NAME.route('/x').get(...).post(...)
+            chain = re.compile(r"\s*\.\s*(" + JS_VERBS + r")\s*\(")
+            while chain.match(text, i):
+                verb = chain.match(text, i)
+                found.append((m.group(1), verb.group(1), path, verb.start(1)))
+                i = match_brace(text, verb.end() - 1, n, "()")
+    for m in re.finditer(r"(?<![\w$.])(" + names + r")\s*\.\s*(use|route)\s*\(", text):
+        args = call(m)
+        if not args or m.group(2) == "route" and len(args) < 2:
+            continue
+        first, mounted = args[0], args[-1]
+        prefix = literal_string(first, 0) if first[:1] in "'\"`" else None if m.group(2) == "route" else ""
+        if mounted not in routers and not (mounted.startswith("require(") or mounted in imported):
+            continue
+        if prefix is None:
+            notes.append((m.start(), "routes of the router mounted here are listed without its prefix, which is computed"))
+        elif mounted in routers:
+            edges.setdefault(mounted, []).append((m.group(1), prefix))
+        elif prefix.strip("/"):
+            notes.append((m.start(), f"routes of the router mounted here are listed without the prefix {prefix}"))
+    for m in re.finditer(r"(?<![\w$.])(" + names + r")\s*\.\s*register\s*\(", text):  # Fastify plugin with a prefix
+        args = call(m)
+        option = re.search(r"\bprefix\s*:\s*", args[1]) if len(args) > 1 else None
+        if option:
+            prefix = literal_string(args[1], option.end())
+            notes.append((m.start(), "routes of the router mounted here are listed without " +
+                          (f"the prefix {prefix}" if prefix is not None else "its prefix, which is computed")))
+
+    # A Router object (not an app) only serves under the path something mounts it at. Not mounted in this
+    # file, that path is unknown: its routes carry the marker rather than a guessed path.
+    router_ctor = r"(?:express\s*\.\s*Router|(?:new\s+)?Router)\s*\(" if js_imports(text, "express", "koa-router", "@koa/router") \
+        else r"express\s*\.\s*Router\s*\("
+    subs = {m.group(1): m.start() for m in re.finditer(JS_ASSIGN + router_ctor, text)}
+    subs.update({m.group(1): m.start() for m in re.finditer(r"(?<![\w$.])(" + JS_NAME + r")\??\s*:\s*(?:\w+\s*\.\s*)?Router\b", text)
+                 if m.group(1) not in subs})
+    for name, offset in subs.items():
+        if name not in edges and any(f[0] == name for f in found):
+            notes.append((offset, f"{name} is a router that is not mounted in this file; its routes are listed without their prefix"))
+
+    def prefixes(name, seen=()):
+        if name not in edges or name in seen:
+            return [UNRESOLVED + routers[name] if name in subs and name not in edges else routers[name]]
+        return list(dict.fromkeys(join_prefix(base, prefix, routers[name]) for parent, prefix in edges[name]
+                                  for base in prefixes(parent, seen + (name,))))
+
+    items = [(f"{verb.upper()} {route_under(prefix, path)}", offset)
+             for name, verb, path, offset in found for prefix in prefixes(name)]
+    return items, notes
+
+
 # ---- server route DSLs: Rails, Phoenix, ASP.NET, Go, DRF, Nuxt ---------------
 # Same contract as the readers above: (items, notes) with offsets into the text.
 BLOCK_OPEN = re.compile(r"\bdo(?:\s*\|[^|]*\|)?$")
@@ -944,11 +1096,23 @@ PHOENIX_VERBS = {"get", "post", "put", "patch", "delete", "head", "options"}
 RAILS_SYMBOLS = re.compile(r":\w+(?!\w)(?!\s*=>)(?:\s*,\s*:\w+(?!\w)(?!\s*=>))*")
 CS_VERBS = {"HttpGet": "GET", "HttpPost": "POST", "HttpPut": "PUT", "HttpPatch": "PATCH",
             "HttpDelete": "DELETE", "HttpHead": "HEAD", "HttpOptions": "OPTIONS"}
-GO_ROUTE = re.compile(r"""(?<!\bhttp)\.\s*(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS|Get|Post|Put|Patch|Delete|Head|"""
-                      r"""Options|Any|HandleFunc|Handle)\s*\(\s*"(/[^"]*)\"""")
+GO_ROOTS = (r"gin\.(?:Default|New)|echo\.New|chi\.(?:NewRouter|NewMux)|mux\.NewRouter|http\.NewServeMux|"
+            r"fiber\.New|httprouter\.New")
+GO_TYPES = (r"gin\.(?:Engine|RouterGroup|IRouter|IRoutes)|echo\.(?:Echo|Group)|chi\.(?:Router|Mux)|mux\.Router|"
+            r"http\.ServeMux|fiber\.(?:Router|App)|httprouter\.Router")
+GO_ROUTE = re.compile(r"""\b(\w+)\s*\.\s*(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS|Get|Post|Put|Patch|Delete|Head|"""
+                      r"""Options|Any|HandleFunc|Handle)\s*\(\s*"([^"]*)\"""")
+GO_ROUTER = re.compile(r"""\b(\w+)\s*:?=(?!=)\s*(?:(""" + GO_ROOTS + r""")\s*\(|(\w+)\s*\.\s*(?:Group\s*\(([^)]*)|"""
+                       r"""PathPrefix\s*\(\s*"([^"]*)"\s*\)\s*\.\s*Subrouter\s*\())""")
+GO_DECLARED = re.compile(r"\b(\w+)\s+\*?(" + GO_TYPES + r")\b")
+GO_ROOT_TYPES = r"gin\.Engine|echo\.Echo|chi\.Mux|http\.ServeMux|fiber\.App|httprouter\.Router"
 GO_GROUP = re.compile(r"""\.\s*(?:Group|Route|Mount)\s*\(\s*"([^"]*)\"""")
-DRF_REGISTER = re.compile(r"^[ \t]*[\w.]*[Rr]outer\s*\.\s*register\s*\(", re.M)
+DRF_REGISTER = re.compile(r"^[ \t]*(\w+)\s*\.\s*register\s*\(", re.M)
+DRF_ROUTER = re.compile(r"^[ \t]*(\w+)\s*=\s*(?:\w+\.)?(?:Default|Simple)Router\s*\(", re.M)
 NITRO_FILE = re.compile(r"server/(api|routes)/(.+?)(?:\.(get|post|put|patch|delete|head|options))?\.(?:ts|js|mjs)")
+
+
+UNRESOLVED = "<unresolved prefix>"  # stands in for a route prefix that cannot be followed statically
 
 
 def path_under(prefix, path):
@@ -1157,18 +1321,65 @@ def aspnet_items(text):
     return items, notes
 
 
+def route_under(prefix, path):
+    return path if not prefix else path_under(prefix, path)
+
+
 def go_items(text):
-    """gin / echo / chi style registrations; group prefixes are reported, not composed."""
-    items = [(f"{'ANY' if m.group(1) in ('Any', 'Handle', 'HandleFunc') else m.group(1).upper()} {m.group(2)}", m.start())
-             for m in GO_ROUTE.finditer(text)]
-    notes = [(m.start(), f"routes registered on this group are listed without its prefix {m.group(1)}")
-             for m in GO_GROUP.finditer(text) if m.group(1) not in ("", "/")]
+    """Routes registered on a gin / echo / chi / gorilla / fiber / net/http router, group prefixes composed."""
+    prefixes, first, notes, composed = {}, {}, [], set()  # router name -> its prefixes; where it was first assigned
+    assigned = {m.group(1) for m in GO_ROUTER.finditer(text)}
+    for m in GO_DECLARED.finditer(text):
+        # A parameter or field of a top-level router type is a root; a group or router interface handed in from
+        # elsewhere may sit under any prefix, so its routes get the unresolved marker (unless assigned here).
+        if m.group(1) not in assigned:
+            root = re.fullmatch(GO_ROOT_TYPES, m.group(2))
+            prefixes.setdefault(m.group(1), set()).add("" if root else UNRESOLVED)
+            if not root:
+                first.setdefault(m.group(1), m.start())
+                notes.append((m.start(), f"{m.group(1)} is a router group passed in from elsewhere; its routes are "
+                              "listed without their prefix"))
+    prefix_of = lambda name: next(iter(prefixes[name])) if len(prefixes[name]) == 1 else UNRESOLVED
+    for m in GO_ROUTER.finditer(text):
+        name, root, parent, args, subrouter = m.groups()
+        if root:
+            prefix = ""
+        elif parent not in prefixes:
+            continue
+        elif subrouter is not None:
+            prefix = path_under(prefix_of(parent), subrouter)
+        else:
+            group = re.match(r'\s*"([^"]*)"', args)
+            if group:
+                composed.add(text.find(".", m.end(3)))  # this .Group( is composed here, not reported below
+            else:
+                notes.append((m.start(), "group prefix is not a string literal"))
+            prefix = path_under(prefix_of(parent), group.group(1)) if group else UNRESOLVED
+        prefixes.setdefault(name, set()).add(prefix)
+        first.setdefault(name, m.start())
+    notes += [(first[name], f"{name} is assigned more than one prefix here; its routes are listed without their prefix")
+              for name, found in prefixes.items() if len(found) > 1 and name in first]
+    items = []
+    for m in GO_ROUTE.finditer(text):
+        receiver, verb, path = m.groups()
+        if receiver in prefixes or receiver == "http" and verb in ("Handle", "HandleFunc"):
+            method = "ANY" if verb in ("Any", "Handle", "HandleFunc") else verb.upper()
+            pattern = re.fullmatch(r"(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS) (/.*)", path)  # Go 1.22: "GET /a/{id}"
+            method, path = pattern.groups() if pattern else (method, path)
+            if path.startswith("/"):
+                prefix = prefix_of(receiver) if receiver in prefixes else ""
+                items.append((f"{method} {route_under(prefix, path)}", m.start()))
+    notes += [(m.start(), f"routes registered on this group are listed without its prefix {m.group(1)}")
+              for m in GO_GROUP.finditer(text) if m.group(1) not in ("", "/") and m.start() not in composed]
     return items, notes
 
 
 def drf_items(text):
-    items, notes = [], []
+    """`router.register(...)` calls on a name assigned from DefaultRouter() or SimpleRouter() in this file."""
+    items, notes, routers = [], [], set(DRF_ROUTER.findall(text))
     for m in DRF_REGISTER.finditer(text):
+        if m.group(1) not in routers:
+            continue
         args = text[m.end():match_brace(text, m.end() - 1, len(text), "()") - 1]
         keyword = re.search(r"\bprefix\s*=\s*", args)
         prefix = re.match(r"""[rRuU]?(['"])([^'"\\\n]*)\1\s*(?:,|$)""", args[keyword.end() if keyword else 0:].lstrip())
@@ -1178,6 +1389,260 @@ def drf_items(text):
         base = ("/" + prefix.group(2).strip("/")).rstrip("/")
         items += [(f"ANY {base}/", m.start()), (f"ANY {base}/{{pk}}/", m.start())]
     return items, notes
+
+
+# ---- Python apps and routers: routes read from the syntax tree ----------------
+PY_OBJECTS = {"FastAPI": ("app", None), "Flask": ("app", None), "Quart": ("app", None), "Sanic": ("app", None),
+              "APIRouter": ("router", "prefix"), "Blueprint": ("router", "url_prefix")}  # kind, keyword of its own prefix
+PY_VERBS = {"get", "post", "put", "patch", "delete", "head", "options", "trace"}
+PY_DECORATORS = PY_VERBS | {"route", "api_route", "websocket"}
+PY_CALLS = {"add_url_rule", "add_api_route"}
+PY_FRAMEWORKS = {"fastapi", "flask", "quart", "sanic", "starlette"}
+DJANGO_URLS = {"django.urls", "django.conf.urls"}
+
+
+def find_module(files, rel, dotted, level=0):
+    """Project path of module `dotted` as file `rel` imports it (level = leading dots), or None.
+
+    An absolute name is looked for in the folder of the importing file, then in each folder above it.
+    """
+    parts, folder = [p for p in dotted.split(".") if p], posixpath.dirname(rel)
+    folders = [folder]
+    for _ in range(level - 1):
+        folders = [posixpath.dirname(folders[0])]
+    while not level and folder:
+        folder = posixpath.dirname(folder)
+        folders.append(folder)
+    for base in folders:
+        stem = posixpath.join(base, *parts)
+        for path in ([stem + ".py"] if parts else []) + [posixpath.join(stem, "__init__.py")]:
+            if path in files:
+                return path
+    return None
+
+
+def literal(node):
+    """The value of a string literal node, else None."""
+    return node.value if isinstance(node, ast.Constant) and isinstance(node.value, str) else None
+
+
+def prefix_of(node):
+    """'' when a prefix argument is absent, else its string value (None when computed)."""
+    return "" if node is None or isinstance(node, ast.Constant) and node.value is None else literal(node)
+
+
+def argument(call, index, *names):
+    """The positional argument at `index`, else the keyword argument named one of `names`, else None."""
+    if index is not None and len(call.args) > index:
+        return call.args[index]
+    return next((k.value for k in call.keywords if k.arg in names), None)
+
+
+def call_name(call):
+    func = call.func
+    return func.id if isinstance(func, ast.Name) else func.attr if isinstance(func, ast.Attribute) else None
+
+
+def ref_of(node):
+    """("n", NAME) or ("a", module, NAME) for the names this reader can follow, else None."""
+    if isinstance(node, ast.Name):
+        return ("n", node.id)
+    if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
+        return ("a", node.value.id, node.attr)
+    return None
+
+
+def route_call(call, allowed):
+    """(receiver, methods, path, line) of a route-registering call, or None. methods and path are None when computed."""
+    attr, path = call.func.attr, argument(call, 0, "path", "rule")
+    if attr not in allowed or path is None:
+        return None
+    if attr in PY_VERBS or attr == "websocket":
+        methods = ["WS" if attr == "websocket" else attr.upper()]
+    else:
+        node = argument(call, None, "methods")
+        elements = node.elts if isinstance(node, (ast.List, ast.Tuple, ast.Set)) else None
+        methods = ["GET"] if node is None else [literal(e).upper() for e in elements] if elements is not None and all(
+            literal(e) for e in elements) else None
+    return ref_of(call.func.value), methods, literal(path), call.lineno
+
+
+def link_call(call):
+    """(parent, child, static files?, prefix, prefix replaces the child's own, line) of an include / register / mount call."""
+    attr = call.func.attr
+    if attr == "mount":
+        where, child = argument(call, 0, "path"), argument(call, 1, "app")
+    elif attr in ("include_router", "register_blueprint"):
+        where, child = argument(call, None, "prefix" if attr == "include_router" else "url_prefix"), argument(call, 0, "router", "blueprint")
+    else:
+        return None
+    if child is None or attr == "mount" and where is None:
+        return None
+    given = where is not None and not (isinstance(where, ast.Constant) and where.value is None)
+    static = isinstance(child, ast.Call) and call_name(child) == "StaticFiles"
+    return ref_of(call.func.value), ref_of(child), static, prefix_of(where), attr == "register_blueprint" and given, call.lineno
+
+
+def python_facts(rel, tree, files):
+    """What one parsed Python file declares: imports, apps and routers, route calls, include / mount calls."""
+    facts = {"imports": {}, "objects": {}, "routes": [], "links": [], "django": [], "framework": False, "django_urls": False}
+    imports, defined = facts["imports"], []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                facts["framework"] |= alias.name.split(".")[0] in PY_FRAMEWORKS
+                module = find_module(files, rel, alias.name)
+                if alias.asname and module:
+                    imports[alias.asname] = ("mod", module)
+        elif isinstance(node, ast.ImportFrom):
+            module = node.module or ""
+            facts["framework"] |= not node.level and module.split(".")[0] in PY_FRAMEWORKS
+            facts["django_urls"] |= module in DJANGO_URLS
+            for alias in node.names:
+                sub = find_module(files, rel, f"{module}.{alias.name}", node.level)
+                imports[alias.asname or alias.name] = (
+                    ("mod", sub) if sub else ("attr", find_module(files, rel, module, node.level), alias.name))
+        elif isinstance(node, (ast.Assign, ast.AnnAssign)) and node.value is not None:
+            for target in node.targets if isinstance(node, ast.Assign) else [node.target]:
+                tupled = (isinstance(target, ast.Tuple) and isinstance(node.value, ast.Tuple)
+                          and len(target.elts) == len(node.value.elts))
+                for name, value in zip(target.elts, node.value.elts) if tupled else [(target, node.value)]:
+                    kind = PY_OBJECTS.get(call_name(value)) if isinstance(name, ast.Name) and isinstance(value, ast.Call) else None
+                    if kind:
+                        defined.append((value.lineno, name.id, kind[0], prefix_of(argument(value, None, kind[1])) if kind[1] else ""))
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            for decorator in node.decorator_list:
+                route = route_call(decorator, PY_DECORATORS) if isinstance(decorator, ast.Call) and isinstance(decorator.func, ast.Attribute) else None
+                if route:
+                    facts["routes"].append(route)
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            for found, key in ((route_call(node, PY_CALLS), "routes"), (link_call(node), "links")):
+                if found:
+                    facts[key].append(found)
+        elif isinstance(node, ast.Call) and call_name(node) in ("path", "re_path", "url") and node.args and literal(node.args[0]) is not None:
+            facts["django"].append((f"ANY /{literal(node.args[0])}", node.lineno))
+    for line, name, kind, prefix in sorted(defined):  # one object per name, even when a try and an except both assign it
+        facts["objects"].setdefault(name, (kind, prefix, line))
+    return facts
+
+
+def find_object(facts, path, name, hops):
+    """(file, name) of the app or router `name` of module `path`, following re-exports; "ext" when the module is not in the project."""
+    if path is None:
+        return "ext"
+    module = facts.get(path)
+    if module is None or hops > 5:
+        return None
+    if name in module["objects"]:
+        return (path, name)
+    link = module["imports"].get(name)
+    return find_object(facts, link[1], link[2], hops + 1) if link and link[0] == "attr" else None
+
+
+def resolve_object(facts, rel, ref):
+    """(file, name) of the app or router a reference names, "ext" for a name imported from outside the project, else None."""
+    if ref is None:
+        return None
+    link = facts[rel]["imports"].get(ref[1])
+    if ref[0] == "a":  # module.NAME
+        return find_object(facts, link[1], ref[2], 0) if link and link[0] == "mod" else None
+    if ref[1] in facts[rel]["objects"]:
+        return (rel, ref[1])
+    return find_object(facts, link[1], link[2], 0) if link and link[0] == "attr" else None
+
+
+def resolve_all(facts, rel, ref):
+    """Every project app or router a reference can name. A name that is both imported and assigned here
+    (`from x import app as a` in a try, `a = FastAPI()` as the fallback) names both."""
+    first = resolve_object(facts, rel, ref)
+    link = facts[rel]["imports"].get(ref[1]) if ref and ref[0] == "n" else None
+    imported = find_object(facts, link[1], link[2], 0) if link and link[0] == "attr" and first == (rel, ref[1]) else None
+    return [t for t in (first, imported) if isinstance(t, tuple)]
+
+
+def add_python_routes(pyfiles, found, seen, diagnostics):
+    """Route items for the apps and routers of Python files, with include / mount prefixes composed.
+
+    pyfiles maps a project path to (is_test, text). A router that nothing includes or mounts has an unknown
+    prefix: its routes are listed under <unresolved prefix> and the router is reported.
+    """
+    files, facts = set(pyfiles), {}
+    for rel, (_, text) in sorted(pyfiles.items()):
+        try:
+            facts[rel] = python_facts(rel, ast.parse(text), files)
+        except (SyntaxError, ValueError, RecursionError):
+            diagnostics.append({"path": rel, "reason": "Python AST or dynamic methods need runtime reconciliation"})
+
+    def note(rel, line, reason):
+        entry = {"path": f"{rel}:{line}", "reason": reason}
+        if not pyfiles[rel][0] and entry not in diagnostics:
+            diagnostics.append(entry)
+
+    objects = {(rel, name): spec for rel, f in facts.items() for name, spec in f["objects"].items()}
+    for (rel, name), (_, prefix, line) in sorted(objects.items()):
+        if prefix is None:
+            note(rel, line, "could not determine: router prefix is computed")
+    incoming = {}  # (file, name) -> [(parent or None when unknown, prefix, prefix replaces the object's own)]
+    for rel, f in sorted(facts.items()):
+        for parent_ref, child_ref, static, prefix, replace, line in [] if pyfiles[rel][0] else f["links"]:
+            parent = resolve_object(facts, rel, parent_ref)
+            if static or parent is None or parent == "ext" and not f["framework"]:
+                continue
+            children = resolve_all(facts, rel, child_ref)
+            if not children:
+                note(rel, line, "could not determine: what is mounted here is not an app or router defined in this project")
+                continue
+            if prefix is None:
+                note(rel, line, "could not determine: the prefix of what is mounted here is computed")
+            for child in children:
+                incoming.setdefault(child, []).append((None if parent == "ext" else parent, prefix, replace))
+
+    def under(prefix, segment):
+        return UNRESOLVED if segment is None else path_under(prefix, segment)
+
+    def prefixes(key, seen_keys=()):
+        kind, own, _ = objects[key]
+        if key in seen_keys:
+            return [UNRESOLVED]
+        out = []
+        for parent, prefix, replace in incoming.get(key) or [("root" if kind == "app" else None, "", False)]:
+            for base in [""] if parent == "root" else [UNRESOLVED] if parent is None else prefixes(parent, seen_keys + (key,)):
+                base = under(base, prefix)
+                out.append(base if replace else under(base, own))
+        return list(dict.fromkeys(out))
+
+    def add(rel, what, line):
+        if ("route", what, rel, line) not in seen:
+            seen.add(("route", what, rel, line))
+            found.append({"kind": "route", "what": what, "where": f"{rel}:{line}", "test": pyfiles[rel][0]})
+
+    unknown = set()  # apps and routers whose routes are listed without their full prefix
+    for rel, f in sorted(facts.items()):
+        for ref, methods, path, line in f["routes"]:
+            target = resolve_object(facts, rel, ref)
+            if target is None:
+                continue
+            if target == "ext":  # imported from outside the project: a path that looks like one, in a web framework file
+                if not (methods and path and path.startswith("/") and f["framework"]):
+                    continue
+                bases = [UNRESOLVED]
+            elif path is None or methods is None:
+                note(rel, line, "dynamic route needs runtime reconciliation")
+                continue
+            else:
+                bases = prefixes(target)
+                if any(UNRESOLVED in base for base in bases) and not pyfiles[rel][0]:
+                    unknown.add(target)
+            for base in bases:
+                for method in methods:
+                    add(rel, f"{method} {path_under(base, path)}", line)
+        for what, line in f["django"] if f["django_urls"] else []:
+            add(rel, what, line)
+    for key in sorted(unknown):
+        kind, own, line = objects[key]
+        computed = own is None or any(prefix is None for _, prefix, _ in incoming.get(key, []))
+        note(key[0], line, f"could not determine: {key[1]} " + ("has a computed prefix" if computed else
+             "is not included or mounted anywhere this scan can follow") + "; its routes are listed without their prefix")
 
 
 def nitro_route(root, rel, cache):
@@ -1249,7 +1714,7 @@ def scan(root, diagnostics=None):
     diagnostics = diagnostics if diagnostics is not None else []
     found = []
     seen = set()
-    client, package_cache = {}, {}
+    client, package_cache, pyfiles = {}, {}, {}
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS and not d.startswith(".") or d in (".github",))
         for name in sorted(filenames):
@@ -1292,6 +1757,7 @@ def scan(root, diagnostics=None):
             elif ext == ".cs":
                 add_api_items(found, seen, diagnostics, rel, is_test, blank_comments(text), [aspnet_items])
             elif ext == ".py":
+                pyfiles[rel.replace(os.sep, "/")] = (is_test, text)
                 add_api_items(found, seen, diagnostics, rel, is_test, text, [drf_items])
             elif ext in (".ts", ".js", ".mjs"):
                 what = nitro_route(root, rel, package_cache)
@@ -1301,7 +1767,8 @@ def scan(root, diagnostics=None):
                                   [lambda t: ([(what, default.start() if default else 0)], [])])
             if ext in JS_EXT:
                 masked = blank_comments(text)
-                add_api_items(found, seen, diagnostics, rel, is_test, masked, [graphql_items, trpc_items, action_items, ws_items])
+                readers = [graphql_items, trpc_items, action_items, ws_items] + ([js_items] if ext in JS_ROUTE_EXT else [])
+                add_api_items(found, seen, diagnostics, rel, is_test, masked, readers)
                 if ext in CLIENT_EXT and (ROUTER_IMPORT.search(masked) or NAVIGATION_IMPORT.search(masked)):
                     client[rel.replace(os.sep, "/")] = (is_test, masked) + client_routes(masked)
             if ext in FILE_ROUTE_EXT and not is_test:
@@ -1323,7 +1790,7 @@ def scan(root, diagnostics=None):
                         seen.add(("mcp_tool", tool.group(1), rel))
                         found.append({"kind": "mcp_tool", "what": tool.group(1), "where": f"{rel}:{number}", "test": False})
                 for kind, pattern, label in PATTERNS:
-                    if ext == ".sql" and kind not in ("data_write", "job") or dsl and kind == "route":
+                    if ext == ".sql" and kind not in ("data_write", "job") or dsl and kind == "route" or reader_owns(ext, kind, pattern):
                         continue
                     for match in pattern.finditer(line):
                         try:
@@ -1348,27 +1815,6 @@ def scan(root, diagnostics=None):
                 for number, line in enumerate(lines, 1):
                     if line.strip() and not line.lstrip().startswith("#") and (line.lstrip().startswith("@") or len(line.split()) >= 6):
                         found.append({"kind": "job", "what": line.strip(), "where": f"{rel}:{number}", "test": is_test})
-            if ext == ".py":
-                try:
-                    tree = ast.parse(text)
-                    for node in ast.walk(tree):
-                        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                            continue
-                        for dec in node.decorator_list:
-                            if not isinstance(dec, ast.Call) or not isinstance(dec.func, ast.Attribute) or dec.func.attr not in ("route", "get", "post", "put", "patch", "delete", "head", "options") or not dec.args:
-                                continue
-                            if not isinstance(dec.args[0], ast.Constant) or not isinstance(dec.args[0].value, str):
-                                diagnostics.append({"path": f"{rel}:{dec.lineno}", "reason": "dynamic route needs runtime reconciliation"})
-                                continue
-                            methods = [dec.func.attr.upper()] if dec.func.attr != "route" else ["GET"]
-                            for kw in dec.keywords:
-                                if kw.arg == "methods":
-                                    methods = ast.literal_eval(kw.value)
-                            found[:] = [i for i in found if not (i["kind"] == "route" and i["where"].startswith(rel + ":") and dec.lineno <= int(i["where"].rsplit(":", 1)[1]) <= dec.end_lineno)]
-                            for method in methods:
-                                found.append({"kind": "route", "what": str(method).upper() + " " + dec.args[0].value, "where": f"{rel}:{dec.lineno}", "test": is_test})
-                except (SyntaxError, ValueError, TypeError):
-                    diagnostics.append({"path": rel, "reason": "Python AST or dynamic methods need runtime reconciliation"})
             if name == "vercel.json":
                 try:
                     data = json.load(open(path, encoding="utf-8"))
@@ -1377,6 +1823,7 @@ def scan(root, diagnostics=None):
                                       "where": f"{rel}:1", "test": False})
                 except (ValueError, OSError):
                     pass
+    add_python_routes(pyfiles, found, seen, diagnostics)
     add_client_routes(client, found, seen, diagnostics)
     return found
 

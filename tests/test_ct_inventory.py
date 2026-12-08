@@ -58,13 +58,14 @@ class TestFrameworks(unittest.TestCase):
         "src/app/(group)/projects/page.tsx": "export default function P() {}\n",
         "src/app/(main)/engineering/tests/page.tsx": "export default function T() {}\n",
         "src/app/api/v1/items/route.ts": "export async function GET() {}\nexport async function POST() {}\n",
-        "server/express.js": "app.get('/health', h)\nrouter.post('/api/orders', h)\n",
-        "py/app.py": "@app.route('/login', methods=['POST'])\ndef login(): pass\n@router.get('/items')\ndef items(): pass\n",
+        "server/express.js": "const app = express();\nconst router = express.Router();\napp.get('/health', h)\nrouter.post('/api/orders', h)\napp.use(router)\n",
+        "py/app.py": ("from flask import Flask\napp = Flask(__name__)\n"
+                      "@app.route('/login', methods=['POST'])\ndef login(): pass\n@app.get('/items')\ndef items(): pass\n"),
         "go/main.go": 'http.HandleFunc("/ping", ping)\n',
         "cli/cli.py": "sub.add_parser('export')\n",
         "jobs/worker.ts": "cron.schedule('0 * * * *', run)\n",
         "mail/send.ts": "await resend.emails.send({to})\n",
-        "src/app/x/x.test.ts": "app.get('/should-not-count', h)\n",
+        "src/app/x/x.test.ts": "const app = express();\napp.get('/should-not-count', h)\n",
     }
 
     def test_detects_common_frameworks(self):
@@ -93,7 +94,7 @@ class TestDiscoveryGaps(unittest.TestCase):
         fixtures = {'src/pages/index.astro': '<h1>Home</h1>',
                     'src/routes/+page.svelte': '<h1>Home</h1>',
                     'src/pages/api/orders.ts': 'export default function handler(req, res) {}',
-                    'server/api.py': '@app.post(\n    "/orders"\n)\ndef orders(): pass\n',
+                    'server/api.py': 'from fastapi import FastAPI\napp = FastAPI()\n@app.post(\n    "/orders"\n)\ndef orders(): pass\n',
                     'crontab': '* * * * * /app/report\n'}
         with tempfile.TemporaryDirectory() as tmp:
             for name, text in fixtures.items():
@@ -340,13 +341,14 @@ class TestOtherProjectsUnchanged(unittest.TestCase):
         """Pins the inventory a project with none of the client-router frameworks had before they were supported."""
         files = {
             "package.json": package("express", "next"),
-            "server/express.js": "app.get('/health', h)\nrouter.post('/api/orders', h)\nconst base = { path: '/z', component: Z }\n",
+            "server/express.js": ("const app = express();\nconst router = express.Router();\n"
+                                  "app.get('/health', h)\nrouter.post('/api/orders', h)\nconst base = { path: '/z', component: Z }\napp.use(router)\n"),
             "src/app/projects/page.tsx": "export default function P() {}\n",
             "src/pages/about.tsx": "export default function A() {}\n",
             "src/routes/+page.svelte": "<h1>Home</h1>",
             "public/index.html": "<div id=root></div>",
             "app/routes/x.tsx": "export default function X() {}\n",
-            "py/app.py": "@app.route('/login', methods=['POST'])\ndef login(): pass\n",
+            "py/app.py": "from flask import Flask\napp = Flask(__name__)\n@app.route('/login', methods=['POST'])\ndef login(): pass\n",
         }
         with tempfile.TemporaryDirectory() as tmp:
             build(tmp, files)
@@ -356,9 +358,9 @@ class TestOtherProjectsUnchanged(unittest.TestCase):
             ("page", "/about", "src/pages/about.tsx:1"),
             ("page", "/index.html", "public/index.html:1"),
             ("page", "/projects", "src/app/projects/page.tsx:1"),
-            ("route", "GET /health", "server/express.js:1"),
-            ("route", "POST /api/orders", "server/express.js:2"),
-            ("route", "POST /login", "py/app.py:1"),
+            ("route", "GET /health", "server/express.js:3"),
+            ("route", "POST /api/orders", "server/express.js:4"),
+            ("route", "POST /login", "py/app.py:3"),
         ])
         self.assertEqual(data["diagnostics"], [])
 
@@ -572,9 +574,8 @@ class TestServerRouteDsls(unittest.TestCase):
                         "\tcr.Mount(\"/admin\", sub)\n\tr.Group(\"/\")\n"
                         "\thttp.Get(\"/x\")\n\thttp.Post(\"/y\", \"text/plain\", nil)\n}\n"),
             "client.js": "client.get('/x')\nclient.Get('/y')\nhttp.get('/z')\n"})
-        self.assertEqual(routes, {"GET /items", "POST /items", "ANY /any", "GET /x", "ANY /raw"})
+        self.assertEqual(routes, {"GET /v1/items", "POST /v1/items", "ANY /any", "GET /x", "ANY /raw"})
         self.assertEqual([(n["path"], n["reason"].split(": ", 1)[1]) for n in notes], [
-            ("main.go:5", "routes registered on this group are listed without its prefix /v1"),
             ("main.go:12", "routes registered on this group are listed without its prefix /admin")])
 
     def test_phoenix_router(self):
@@ -631,6 +632,161 @@ class TestServerRouteDsls(unittest.TestCase):
         self.assertEqual(routes, {
             "GET /api/orders", "POST /api/orders", "OPTIONS /api/orders", "GET /items/:id",
             "ANY /files/*rest", "HEAD /files/*rest", "DELETE /blog/:page?/:slug", "GET /pages/x"})
+
+
+class TestRouteReceivers(unittest.TestCase):
+    """A call is a route only when its receiver is demonstrably an app or router; static prefixes are composed."""
+    BACKEND = {
+        "backend/main.py": (
+            "from fastapi import FastAPI\nfrom fastapi.staticfiles import StaticFiles\n"
+            "# retired:\n# old_app = FastAPI()\n# @old_app.get(\"/old\")\n# def old(): pass\n"
+            "try:\n    reports_app = FastAPI(title=\"reports\")\n\n    @reports_app.get(\"/topics\")\n    def topics(): pass\n"
+            "except Exception:\n    reports_app = FastAPI()\n"
+            "from feeds.routers import catalog, spike\n"
+            "feed_app = FastAPI()\nfeed_app.include_router(catalog.router, prefix=\"/api\")\n\n"
+            "@feed_app.get(\"/health\")\ndef feed_health(): pass\n"
+            "from maps.app.api.routes import events as _m_events\n"
+            "maps_app = FastAPI()\nmaps_app.include_router(_m_events.router)\n"
+            "try:\n    from assistant.api import app as chat_app\nexcept ImportError:\n    chat_app = FastAPI()\n"
+            "app = FastAPI()\n\n@app.get(\"/diag\")\ndef diag(): pass\n\n"
+            "app.mount(\"/api/reports\", reports_app)\napp.mount(\"/api/feed\", feed_app)\n"
+            "app.mount(\"/api/maps\", maps_app)\napp.mount(\"/api/assistant\", chat_app)\napp.mount(\"/api\", reports_app)\n"
+            "app.mount(\"/static\", StaticFiles(directory=\"s\"))\n\n"
+            "@app.api_route(\"/health\", methods=[\"GET\", \"HEAD\"])\ndef health(): pass\n"),
+        "backend/feeds/routers/catalog.py": (
+            "from fastapi import APIRouter\nrouter = APIRouter(tags=[\"x\"])\n\n"
+            "@router.get(\"/catalog/{name}\")\ndef catalog(name): pass\n"),
+        "backend/maps/app/api/routes/events.py": (
+            "from fastapi import APIRouter\nrouter = APIRouter(prefix=\"/events\")\n\n"
+            "@router.get(\"/map\")\ndef events_map(): pass\n\n@router.get(\"/{event_id}\")\ndef one(event_id): pass\n\n"
+            "def score(rows):\n    for r in rows:\n        score = r.get(\"impact_score\")\n"),
+        "backend/assistant/api.py": "from fastapi import FastAPI\napp = FastAPI()\n\n@app.post(\"/chat\")\ndef chat(): pass\n",
+        "backend/assistant/dataset_context.py": "def f(r, row):\n    return r.get(\"author\"), row.get(\"count\")\n",
+        "scripts/verify_pipeline.py": "import requests\nr = requests.get(url)\nx = r.get(\"link\")\n",
+        "backend/tests/test_api.py": (
+            "from fastapi import FastAPI\nfrom feeds.routers import catalog\n"
+            "app = FastAPI()\napp.include_router(catalog.router, prefix=\"/zzz\")\n"),
+    }
+
+    def routes(self, files):
+        items, notes = scan_project(files)
+        return {what for kind, what in items if kind == "route"}, notes
+
+    def test_only_apps_and_routers_give_routes_with_their_mount_prefixes(self):
+        routes, notes = self.routes(self.BACKEND)
+        # One item per method: @app.api_route("/health", methods=["GET", "HEAD"]) gives GET /health and HEAD /health.
+        self.assertEqual(routes, {
+            "GET /api/reports/topics", "GET /api/topics", "GET /api/feed/health",
+            "GET /api/feed/api/catalog/{name}", "GET /api/maps/events/map", "GET /api/maps/events/{event_id}",
+            "POST /api/assistant/chat", "GET /diag", "GET /health", "HEAD /health"})
+        self.assertEqual(notes, [])
+
+    def test_a_router_that_is_never_included_is_listed_without_a_guessed_prefix(self):
+        routes, notes = self.routes({"orphan.py": (
+            "from fastapi import APIRouter\nrouter = APIRouter(prefix=\"/orphan\")\n\n@router.get(\"/x\")\ndef x(): pass\n")})
+        self.assertEqual(routes, {"GET <unresolved prefix>/orphan/x"})
+        self.assertEqual([(n["path"], n["reason"]) for n in notes], [
+            ("orphan.py:2", "could not determine: router is not included or mounted anywhere this scan can follow; "
+                            "its routes are listed without their prefix")])
+
+    def test_computed_prefixes_are_reported_not_guessed(self):
+        routes, notes = self.routes({"api.py": (
+            "from fastapi import APIRouter, FastAPI\nPREFIX = '/x'\napp = FastAPI()\nr1 = APIRouter(prefix=PREFIX)\n"
+            "r2 = APIRouter(prefix='/two')\n\n@r1.get('/a')\ndef a(): pass\n\n@r2.get('/b')\ndef b(): pass\n\n"
+            "app.include_router(r1)\napp.include_router(r2, prefix=PREFIX)\napp.mount('/m', make_app())\n"
+            "@app.get(PREFIX)\ndef dyn(): pass\n")})
+        self.assertEqual(routes, {"GET <unresolved prefix>/a", "GET <unresolved prefix>/two/b"})
+        self.assertEqual(sorted((n["path"], n["reason"].split(": ", 1)[1]) for n in notes), sorted([
+            ("api.py:4", "router prefix is computed"),
+            ("api.py:4", "r1 has a computed prefix; its routes are listed without their prefix"),
+            ("api.py:5", "r2 has a computed prefix; its routes are listed without their prefix"),
+            ("api.py:14", "the prefix of what is mounted here is computed"),
+            ("api.py:15", "what is mounted here is not an app or router defined in this project")]))
+
+    def test_flask_blueprint_registered_with_and_without_a_prefix(self):
+        routes, _ = self.routes({"app.py": (
+            "from flask import Flask, Blueprint\napp = Flask(__name__)\n"
+            "bp = Blueprint('b', __name__, url_prefix='/b')\nplain = Blueprint('p', __name__, url_prefix='/p')\n\n"
+            "@bp.route('/x', methods=['POST'])\ndef x(): pass\n\n@plain.route('/y')\ndef y(): pass\n\n"
+            "app.register_blueprint(bp, url_prefix='/v2')\napp.register_blueprint(plain)\n")})
+        self.assertEqual(routes, {"POST /v2/x", "GET /p/y"})
+
+    def test_imports_are_followed_through_packages_and_re_exports(self):
+        routes, _ = self.routes({
+            "app/__init__.py": "",
+            "app/main.py": ("from fastapi import FastAPI\nfrom .api import router\nfrom . import admin\n"
+                            "app = FastAPI()\napp.include_router(router, prefix='/v1')\napp.include_router(admin.router)\n"),
+            "app/api/__init__.py": "from .items import router\n",
+            "app/api/items.py": "from fastapi import APIRouter\nrouter = APIRouter()\n\n@router.get('/items')\ndef items(): pass\n",
+            "app/admin.py": "from fastapi import APIRouter\nrouter = APIRouter(prefix='/admin')\n\n@router.delete('/{id}')\ndef drop(id): pass\n"})
+        self.assertEqual(routes, {"GET /v1/items", "DELETE /admin/{id}"})
+
+    def test_a_receiver_imported_from_outside_the_project_needs_a_path_and_a_web_framework(self):
+        routes, _ = self.routes({"views.py": (
+            "from fastapi import Depends\nfrom somepkg import app\n\n@app.get(\"/ok\")\ndef ok(): pass\n\n"
+            "@app.get(\"not-a-path\")\ndef bad(): pass\n"),
+            "other.py": "from somepkg import app\n\n@app.get(\"/no-framework\")\ndef f(): pass\n",
+            "locals.py": "def f(app):\n    @app.get(\"/param\")\n    def g(): pass\n"})
+        self.assertEqual(routes, {"GET <unresolved prefix>/ok"})
+
+    def test_django_paths_need_django(self):
+        routes, _ = self.routes({"shop/urls.py": "from django.urls import path\nurlpatterns = [path('cart/', v), path(name, v)]\n",
+                                 "other.py": "def path(a, b): return a\nx = path('not-a-url/', 1)\n"})
+        self.assertEqual(routes, {"ANY /cart/"})
+
+    def test_drf_register_needs_a_router_assigned_in_the_file(self):
+        routes, _ = self.routes({"a.py": "router.register(r'users', V)\n",
+                                 "b.py": "from rest_framework.routers import SimpleRouter\nr = SimpleRouter()\nr.register('teams', V)\n"})
+        self.assertEqual(routes, {"ANY /teams/", "ANY /teams/{pk}/"})
+
+    def test_javascript_receivers(self):
+        routes, notes = self.routes({
+            "server/app.js": (
+                "const express = require('express');\nconst axios = require('axios');\nconst v1 = require('./v1');\n"
+                "const app = express();\nconst r = express.Router();\nconst api = axios.create();\nconst m = new Map();\n"
+                "r.get('/items', h);\napp.use('/api', r);\napp.post('/login', h);\napi.get('/users');\nm.get('x');\ncache.get('/y');\n"
+                "app.use('/v1', require('./v1'));\napp.use('/v2', v1);\nr.route('/things').get(h).post(h);\n"
+                "app.get(computed, h);\napp.get('port');\n"),
+            "server/plugin.ts": "export default async function routes(fastify) {\n  fastify.get('/ping', h);\n}\n",
+            "server/hono.ts": ("import { Hono } from 'hono';\nconst sub = new Hono();\nsub.get('/a', c => c.text('a'));\n"
+                               "const app = new Hono().basePath('/base');\napp.route('/sub', sub);\napp.get('/b', h);\n"),
+            "server/fastify.js": ("const Fastify = require('fastify');\nconst app = Fastify();\napp.get('/f', h);\n"
+                                  "app.register(require('./plugin'), { prefix: '/p' });\n"),
+            "server/other.js": "const cache = {};\ncache.get('/x');\nfunction f(app) { app.get('/no-import', h); }\n",
+            "server/v1.js": ("const express = require('express');\nconst router = express.Router();\n"
+                             "router.get('/users', h);\nmodule.exports = router;\n")})
+        self.assertEqual(routes, {"GET /api/items", "POST /login", "GET /api/things", "POST /api/things", "GET /ping",
+                                  "GET /base/sub/a", "GET /base/b", "GET /f", "GET <unresolved prefix>/users"})
+        self.assertEqual(sorted((n["path"], n["reason"].split(": ", 1)[1]) for n in notes), [
+            ("server/app.js:14", "routes of the router mounted here are listed without the prefix /v1"),
+            ("server/app.js:15", "routes of the router mounted here are listed without the prefix /v2"),
+            ("server/app.js:17", "route path is computed"),
+            ("server/fastify.js:4", "routes of the router mounted here are listed without the prefix /p"),
+            ("server/v1.js:2", "router is a router that is not mounted in this file; its routes are listed without their prefix")])
+
+    def test_a_router_used_under_two_prefixes_is_listed_under_both(self):
+        routes, _ = self.routes({"s.js": ("const express = require('express');\nconst app = express();\nconst r = express.Router();\n"
+                                          "r.get('/x', h);\napp.use('/a', r);\napp.use('/b', r);\n")})
+        self.assertEqual(routes, {"GET /a/x", "GET /b/x"})
+
+    def test_go_receivers(self):
+        routes, notes = self.routes({
+            "main.go": ("package main\n\nfunc main() {\n\tr := gin.Default()\n\tv1 := r.Group(\"/v1\")\n\tv1.GET(\"/items\", h)\n"
+                        "\tadmin := v1.Group(\"/admin\")\n\tadmin.DELETE(\"/{id}\", h)\n\tclient := http.DefaultClient\n"
+                        "\tclient.Get(\"/x\")\n\tresp.Header.Get(\"X\")\n\tmux := http.NewServeMux()\n"
+                        "\tmux.HandleFunc(\"GET /a/{id}\", h)\n\tmux.HandleFunc(\"/b\", h)\n\thttp.HandleFunc(\"/c\", h)\n}\n\n"
+                        "func reg(e *echo.Echo) {\n\te.POST(\"/x\", h)\n}\n\n"
+                        "type S struct{ router *gin.Engine }\n\nfunc (s *S) routes() {\n\ts.router.PUT(\"/p\", h)\n}\n"),
+            "twice.go": ("package main\n\nfunc a(r *gin.Engine) {\n\tg := r.Group(\"/one\")\n\tg.GET(\"/x\", h)\n}\n\n"
+                         "func b(r *gin.Engine) {\n\tg := r.Group(\"/two\")\n\tg.GET(\"/y\", h)\n}\n"),
+            "gorilla.go": "package main\n\nfunc g() {\n\tr := mux.NewRouter()\n\ts := r.PathPrefix(\"/api\").Subrouter()\n\ts.HandleFunc(\"/z\", h)\n}\n",
+            "users.go": "package api\n\nfunc RegisterUsers(g *gin.RouterGroup) {\n\tg.GET(\"/users\", h)\n}\n"})
+        self.assertEqual(routes, {"GET /v1/items", "DELETE /v1/admin/{id}", "GET /a/{id}", "ANY /b", "ANY /c", "POST /x",
+                                  "PUT /p", "GET <unresolved prefix>/x", "GET <unresolved prefix>/y", "ANY /api/z",
+                                  "GET <unresolved prefix>/users"})
+        self.assertEqual([(n["path"], n["reason"].split(": ", 1)[1]) for n in notes], [
+            ("twice.go:4", "g is assigned more than one prefix here; its routes are listed without their prefix"),
+            ("users.go:3", "g is a router group passed in from elsewhere; its routes are listed without their prefix")])
 
 
 if __name__ == "__main__":
