@@ -10,7 +10,7 @@ import yaml
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / 'scripts'))
-from ct_core import CATEGORIES, identity
+from ct_core import CATEGORIES, digest, identity
 
 RUNNER = str(ROOT / 'scripts/ct.py')
 CHECK = str(ROOT / 'scripts/ct-check.py')
@@ -40,12 +40,16 @@ class RecordTest(unittest.TestCase):
                     'surfaces': [{'id': 'S1', 'type': 'cli', 'source': 'both', 'location': 'read-value', 'cases': '.clickthrough/cases/S1.yaml'}],
                     'goals': [{'id': 'G1', 'cases': '.clickthrough/cases/G1.yaml'}], 'flows': [flow]}
         for eid in ('S1', 'G1'):
-            (ct / 'cases' / (eid + '.yaml')).write_text(yaml.safe_dump({'id': eid, 'cases': [{'id': eid + '-C1', 'flow': 'F1', 'expectation': 'saved value is correct'}]}))
+            (ct / 'cases' / (eid + '.yaml')).write_text(yaml.safe_dump({'id': eid, 'cases': [{'id': eid + '-C1', 'flow': 'F1', 'expectation': 'saved value is correct', 'source': 'value.txt'}]}))
         (ct / 'coverage.yaml').write_text(yaml.safe_dump({'checks': [{'id': c, 'category': c, 'status': 'not_applicable', 'reason': 'fixture only tests a local read'} for c in CATEGORIES]}))
         source = identity(root)
         registry['inventory_review'] = {**source, 'reviewer': 'fixture reviewer', 'notes': 'one CLI command, all inputs reviewed'}
         (ct / 'inventory.json').write_text(json.dumps({**source, 'items': [{'kind': 'cli', 'what': 'read-value', 'where': 'value.txt:1'}]}))
         (ct / 'flows.yaml').write_text(yaml.safe_dump(registry))
+        # READY needs a person's approval of P0 expectations and the plan (docs/approved-rules.md).
+        for what in (['cases', '--all'], ['plan']):
+            out = self.call(root, sys.executable, str(ROOT / 'scripts/ct-approve.py'), *what, '--by', 'fixture approver')
+            self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
         out = self.call(root, 'bash', str(ROOT / 'scripts/new-run.sh'), '--project', str(root), '--mode', 'continue')
         self.assertEqual(out.returncode, 0, out.stderr)
         return Path(out.stdout.strip()).name
@@ -145,7 +149,10 @@ class RecordTest(unittest.TestCase):
             self.assertNotEqual(code, 0)
             self.assertNotEqual(result['verdict'], 'READY')
 
-    def test_relabelling_a_recorded_receipt_as_executed_needs_a_test(self):
+    def test_relabelled_receipt_is_rejected_when_the_flow_has_no_test_file(self):
+        # The evidence_source label is not authenticated. This catches a relabel only
+        # because an `executed` receipt needs a test_file; an agent that also forges
+        # a test file, command and test hash is not detected (docs/native-evidence.md).
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             run_id = self.project(root)
@@ -184,6 +191,64 @@ class RecordTest(unittest.TestCase):
             code, result = self.gate(root, '--require-ready', '--accept-agent-reported')
             self.assertEqual(code, 1)
             self.assertTrue(any('stale' in e for e in result['errors']), result)
+
+    def test_capture_must_be_a_real_image_or_video_under_the_run(self):
+        def outside(root, run_id):
+            (root / '.clickthrough/elsewhere').mkdir()
+            (root / '.clickthrough/elsewhere/home.png').write_bytes(b'\x89PNG\r\n\x1a\nfixture capture')
+            return '.clickthrough/elsewhere/home.png', 'must be saved under'
+        def renamed(root, run_id):
+            path = f'.clickthrough/runs/{run_id}/walk/fake.png'
+            (root / path).write_text('I saw the home page')
+            return path, 'content is not a png file'
+        def har(root, run_id):
+            path = f'.clickthrough/runs/{run_id}/walk/requests.har'
+            (root / path).write_text('{"log": {"entries": []}}')
+            return path, 'not an image or video'
+        for make in (outside, renamed, har):
+            with self.subTest(make.__name__), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                run_id = self.project(root)
+                args = self.walk(root, run_id, capture=None)
+                path, reason = make(root, run_id)
+                out = self.record(root, run_id, *args, '--artifact', path)
+                self.assertNotEqual(out.returncode, 0, out.stdout)
+                self.assertIn(reason, out.stderr)
+                self.assertEqual(self.flow(root)['status'], 'untested')
+
+    def test_gate_rejects_a_capture_replaced_by_text(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            run_id = self.project(root)
+            self.assertEqual(self.record(root, run_id, *self.walk(root, run_id)).returncode, 0)
+            path = self.receipt_path(root)
+            receipt = json.loads(path.read_text())
+            capture = next(a for a in receipt['artifacts'] if a['path'].endswith('.png'))
+            (root / capture['path']).write_text('not really a screenshot')
+            capture['sha256'] = digest(root / capture['path'])
+            path.write_text(json.dumps(receipt))
+            code, result = self.gate(root, '--accept-agent-reported')
+            self.assertEqual(code, 1)
+            self.assertTrue(any('needs a captured image' in e for e in result['errors']), result)
+
+    def test_receipt_redacts_secrets_from_observations_and_environment(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            run_id = self.project(root)
+            args = self.walk(root, run_id)
+            obs = root / args[1]
+            data = json.loads(obs.read_text())
+            data['steps'][0]['saw'] = 'header Authorization: Bearer abcdef0123456789secret'
+            data['assertions'][0]['observed'] = 'url had token=abcdef0123456789secret'
+            obs.write_text(json.dumps(data))
+            out = self.call(root, sys.executable, RUNNER, '--project', str(root), 'record', '--flow', 'F1', '--run-id', run_id,
+                            '--target', 'local', '--environment', 'staging api_key=abcdef0123456789secret', '--update', *args)
+            self.assertEqual(out.returncode, 0, out.stderr)
+            receipt = self.receipt_path(root)
+            for path in (receipt, receipt.parent / 'observations.json'):
+                text = path.read_text()
+                self.assertNotIn('abcdef0123456789secret', text)
+                self.assertIn('<redacted>', text)
 
     def test_record_reuses_target_guards(self):
         with tempfile.TemporaryDirectory() as tmp:

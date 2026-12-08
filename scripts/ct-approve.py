@@ -11,15 +11,20 @@ printed. It writes `approved_by` and `approved_on` into each case card and
 pins a hash of the expectation in .clickthrough/approvals.yaml, which
 ct-check.py compares on every run. A case whose `source` is missing or
 `assumption` is refused: record where the expectation comes from first.
+A case whose card is outside .clickthrough/ is refused too: writing into a
+product file would change the product fingerprint. If any case card cannot
+be read, nothing is approved.
 Naming a case that is pinned but in no card removes its approval.
 `--all` approves every case not yet approved or changed since approval.
 
-`plan` pins the plan scope: the flow ids, the not_applicable coverage checks
-with their reasons, and the excluded surfaces and areas. It prints that scope;
+`plan` pins the plan scope: the flow ids with their priorities, every coverage
+check id and category, the not_applicable checks with their reasons, and the
+excluded surfaces and areas. It prints that scope;
 run it only after the person saw it and agreed. The approval goes stale when
 the scope changes, not when flows are run.
 
-Exit 1 if any case was refused; the others are still recorded.
+Exit 1 if any case was refused (the others are still recorded), or if the
+registry, approvals file or a case card cannot be read (nothing is recorded).
 See docs/approved-rules.md.
 """
 import argparse
@@ -39,10 +44,12 @@ def write_yaml(path, data, header=""):
     Path(path).write_text(header + yaml.safe_dump(data, sort_keys=False, allow_unicode=True), encoding="utf-8")
 
 
-def approve_cases(root, registry, approvals, ids, everything, by, on):
+def approve_cases(root, registry, approvals, cards, ids, everything, by, on):
     pins = approvals.get("cases") or {}
     wanted, refused, changed = set(ids), [], set()
-    for path, card in check.load_cards(root, registry):
+    audit_dir = (Path(root) / ".clickthrough").resolve()
+    for path, card in cards:
+        inside = (Path(root) / path).resolve().is_relative_to(audit_dir)
         for case in card["cases"]:
             cid = case.get("id") if isinstance(case, dict) else None
             if not isinstance(cid, str) or not (everything or cid in wanted):
@@ -51,6 +58,12 @@ def approve_cases(root, registry, approvals, ids, everything, by, on):
             pin = pins.get(cid)
             current = isinstance(pin, dict) and pin.get("sha256") == check.case_pin(case)
             if everything and current:
+                continue
+            if not inside:
+                # Writing the approval into a product file would change the product
+                # fingerprint and stale every receipt.
+                refused.append(cid)
+                print(f"REFUSED {cid}: its card {path} is outside .clickthrough/; move the card there first")
                 continue
             source = str(case.get("source") or "").strip()
             if not source or source.lower() == "assumption" or not case.get("expectation"):
@@ -78,8 +91,8 @@ def approve_cases(root, registry, approvals, ids, everything, by, on):
 def approve_plan(root, registry, approvals, by, on):
     scope = check.plan_scope(registry, check.read_coverage_checks(root))
     approvals["plan"] = {"approved_by": by, "approved_on": on, "sha256": check.fingerprint(scope), "scope": scope}
-    print(f"plan approved by {by} on {on}: {len(scope['flows'])} flows")
-    for key in ("not_applicable", "excluded"):
+    print(f"plan approved by {by} on {on}: {len(scope['flows'])} flows, {len(scope['checks'])} coverage checks")
+    for key in ("flows", "checks", "not_applicable", "excluded"):
         print(f"  {key}: " + ("none" if not scope[key] else ""))
         for entry in scope[key]:
             print(f"    {entry}")
@@ -106,17 +119,32 @@ def main():
     if args.what == "cases" and bool(args.ids) == args.all:
         parser.error("name case ids, or pass --all")
     root = os.path.dirname(os.path.dirname(os.path.abspath(args.file)))
-    with open(args.file, encoding="utf-8") as handle:
-        registry = yaml.safe_load(handle) or {}
-    if not isinstance(registry, dict):
-        sys.exit("registry must be a YAML object")
-    approvals = check.load_approvals(root)
+    try:
+        with open(args.file, encoding="utf-8") as handle:
+            registry = yaml.safe_load(handle) or {}
+        if not isinstance(registry, dict):
+            raise ValueError("registry must be a YAML object")
+    except (OSError, ValueError, yaml.YAMLError) as exc:
+        print(f"ERROR cannot read {args.file}: {exc}", file=sys.stderr)
+        return 1
+    try:
+        approvals = check.load_approvals(root)
+    except (OSError, ValueError, yaml.YAMLError) as exc:
+        print(f"ERROR {check.APPROVALS} cannot be read: {exc}. Restore it from version control; "
+              "nothing was approved", file=sys.stderr)
+        return 1
     approvals.setdefault("version", 1)
     refused = []
     if args.what == "plan":
         approve_plan(root, registry, approvals, by, args.on)
     else:
-        refused = approve_cases(root, registry, approvals, args.ids, args.all, by, args.on)
+        cards, problems = check.load_cards(root, registry)
+        for path, _, reason in problems:
+            print(f"ERROR case card {path} cannot be read: {reason}", file=sys.stderr)
+        if problems:
+            print("nothing was approved: fix the case cards first", file=sys.stderr)
+            return 1
+        refused = approve_cases(root, registry, approvals, cards, args.ids, args.all, by, args.on)
     write_yaml(os.path.join(root, check.APPROVALS), approvals,
                "# Human approvals, written by ct-approve.py. Protect this file with ct-guard.py\n"
                "# against a trusted base revision; see docs/approved-rules.md.\n")

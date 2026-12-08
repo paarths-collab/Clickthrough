@@ -26,26 +26,43 @@ python3 .clickthrough/bin/ct-approve.py cases --by "product owner, in chat" --al
 
 The script prints every expectation it records, fills `approved_by` and
 `approved_on` in the card, and pins a SHA-256 of the expectation, source,
-approver and date in `.clickthrough/approvals.yaml`. It refuses a case with
-no `source` or with `source: assumption`: an assumption has to be confirmed
-and given a real source first. `--all` approves every case that is not yet
-approved or changed since its approval. Naming a case that is pinned but no
-longer in any card removes its approval. `ct-check.py` never writes approvals.
+the flow the case names, approver and date in `.clickthrough/approvals.yaml`.
+It refuses a case with no `source` or with `source: assumption`: an
+assumption has to be confirmed and given a real source first. It refuses a
+case whose card lives outside `.clickthrough/`, because writing the approval
+into a product file would change the product fingerprint and stale every
+receipt. If any case card cannot be read, or `approvals.yaml` is malformed,
+it stops with an error and records nothing. `--all` approves every case that
+is not yet approved or changed since its approval. Naming a case that is
+pinned but no longer in any card removes its approval. `ct-check.py` never
+writes approvals.
+
+Both scripts read every card a surface or goal names with the same loader,
+whatever the file name: `.clickthrough/cases/S1.md` holding YAML is checked
+exactly like `S1.yaml`. A card that cannot be read is an error when it
+belongs to an entity on a P0 flow, and a warning otherwise; it is never
+skipped silently.
 
 ### What ct-check.py reports
 
 | Situation | Result |
 |---|---|
 | Pin matches the card | Approved. |
-| Approved expectation, source, approver or date edited without re-approval | **Error** naming the case. Restore the approved text, or have a person re-approve it. |
+| Approved expectation, source, flow, approver or date edited without re-approval | **Error** naming the case. Restore the approved text, or have a person re-approve it. |
 | Card names `approved_by` but there is no pin | **Error**: approvals are recorded with `ct-approve.py`, not written by hand. |
 | Pinned case missing from every readable card | **Error**: restore it, or remove the approval explicitly. |
-| No approval, or `source: assumption` | Warning listing the unapproved cases. Not invalid data. |
+| Case card of a P0 surface or goal cannot be read | **Error** naming the card. |
+| No approval | Warning listing the unapproved cases, and how many of them have no `source` or `source: assumption`. Not invalid data. |
 | Unapproved case whose `flow` is P0 | Warning, and the verdict cannot be READY: `CANNOT TELL (P0 expectations not approved by a person: ...)`. |
+| Unapproved case on a P1 or P2 flow, plan not currently approved | The verdict cannot be READY: priorities are not settled until a person approves the plan. |
 
-A case is P0 when the flow it names is P0. Unapproved P1 and P2 cases are
-listed as gaps but do not block READY. `--json` output carries
-`approvals.unapproved_cases` and `approvals.unapproved_p0_cases`.
+A case is P0 when the flow it names is P0. Because the priority decides
+whether an unapproved case blocks, priorities are part of the approved plan
+(below): an unapproved P1 or P2 case is only excused while the plan approval
+is current. Demoting a flow in `flows.yaml` stales the plan and blocks READY
+instead of quietly unblocking the case. `--json` output carries
+`approvals.unapproved_cases` and `approvals.unapproved_p0_cases` (the cases
+that block READY).
 
 ### Existing audits
 
@@ -69,14 +86,17 @@ python3 .clickthrough/bin/ct-approve.py plan --by "product owner, in chat"
 The script prints and pins the plan scope in `.clickthrough/approvals.yaml`
 under `plan`: approver, date, the scope itself and its SHA-256. The scope is:
 
-- the flow ids in `flows.yaml`;
+- the flow ids in `flows.yaml`, each with its priority;
+- every coverage check id with its category, whatever its status, so
+  deleting an open check stales the approval;
 - every `not_applicable` coverage check, with category and reason;
 - every surface with `excluded:` and every area with `status: excluded`,
   with the reason.
 
 Statuses, results and receipts are not part of it, so running flows never
-stales the approval. Adding or removing a flow, or adding, removing or
-re-wording a not-applicable or excluded entry, does.
+stales the approval. Adding or removing a flow, changing a flow's priority,
+adding or removing a coverage check, or adding, removing or re-wording a
+not-applicable or excluded entry, does.
 
 The approval is kept in `approvals.yaml`, not in `flows.yaml`, because
 `flows.yaml` changes on every run and so cannot be a protected path.
@@ -85,9 +105,9 @@ The approval is kept in `approvals.yaml`, not in `flows.yaml`, because
 |---|---|
 | Pin matches the current scope | Plan approved. |
 | No plan approval | Warning `plan not human-approved`. |
-| Scope changed since approval | Warning naming the approver and what changed (`flows added: F12`, `not_applicable added: Q09 ...`). |
+| Scope changed since approval | Warning naming the approver and what changed (`flows added: F12 (P0)`, `checks removed: Q04 (recovery)`, `not_applicable added: Q09 ...`), and the verdict cannot be READY: `CANNOT TELL (plan stale: ...)`. |
 | No current approval, and something is not applicable or excluded | Warning listing those entries, and the verdict cannot be READY: `CANNOT TELL (plan not human-approved: ...)` or `CANNOT TELL (plan stale: ...)`. |
-| No current approval, nothing skipped | Reported only; READY is still possible, since every flow and coverage check must run anyway. |
+| Never approved, nothing skipped, every case approved | Reported only; READY is still possible, since every flow and coverage check must run anyway. |
 
 `--json` output carries `approvals.plan` (`approved`, `stale` or
 `not human-approved`) and `approvals.plan_gaps`. `auto` mode runs never
@@ -113,8 +133,13 @@ python scripts/ct-guard.py --base BASE_COMMIT \
   --path .clickthrough/approvals.yaml --path clickthrough-tests
 ```
 
-Any change to the file then needs independent review. Case cards,
-`coverage.yaml` and `flows.yaml` need no protection for this purpose: an
-edit to an approved case or to the approved scope shows up as a pin mismatch.
-Nothing here checks that the approver named in `--by` is real or entitled to
-approve.
+Any change to the file then needs independent review. An edit to an
+approved case (its expectation, source or flow) or to the approved scope
+(flow ids and priorities, coverage checks, skips and exclusions) shows up as
+a pin mismatch or a stale plan. That does not make the other files safe to
+leave unreviewed. `flows.yaml` changes on every run, so it cannot be a
+protected path, and not everything in it is pinned: which surfaces a flow
+touches, which card a surface or goal points to, and which goal a flow
+serves all change which cases count as P0, and none of them is in a pin.
+Review changes to `flows.yaml` in the pull request like code. Nothing here
+checks that the approver named in `--by` is real or entitled to approve.

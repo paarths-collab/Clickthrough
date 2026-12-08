@@ -25,7 +25,7 @@ APPROVED = {"source": "README.md", "approved_by": "fixture approver", "approved_
 def approve_fixture(root, registry):
     """Pin every case and the plan as approved by the fixture approver (what ct-approve.py records)."""
     pins = {c["id"]: {"approved_by": c["approved_by"], "approved_on": c["approved_on"], "sha256": CT.case_pin(c)}
-            for _, card in CT.load_cards(root, registry) for c in card["cases"] if c.get("approved_by")}
+            for _, card in CT.load_cards(root, registry)[0] for c in card["cases"] if c.get("approved_by")}
     scope = CT.plan_scope(registry, CT.read_coverage_checks(root))
     plan = {"approved_by": "fixture approver", "approved_on": "2026-01-01", "sha256": CT.fingerprint(scope), "scope": scope}
     (root / CT.APPROVALS).write_text(yaml.safe_dump({"version": 1, "cases": pins, "plan": plan}))
@@ -504,6 +504,136 @@ class CheckTest(unittest.TestCase):
         self.assertEqual(results[0].returncode, 0, results[0].stderr)
         self.assertIn('a different reason', results[0].stdout)
         self.assertEqual((code, self.verdict(out)), (0, 'READY'), out)
+
+    # ---- review fixes: one card loader, what the pins cover ---------------
+    @staticmethod
+    def unpin(root, cid):
+        path = root / CT.APPROVALS
+        data = yaml.safe_load(path.read_text())
+        data['cases'].pop(cid, None)
+        path.write_text(yaml.safe_dump(data))
+
+    @staticmethod
+    def edit_flows(root, change):
+        path = root / '.clickthrough/flows.yaml'
+        data = yaml.safe_load(path.read_text())
+        change(data)
+        path.write_text(yaml.safe_dump(data))
+
+    def test_card_with_any_file_name_is_checked_for_approval(self):
+        reg = copy.deepcopy(BASE)
+        reg['surfaces'][0]['cases'] = '.clickthrough/cases/S1.md'
+        def change(root):
+            path = root / '.clickthrough/cases/S1.md'
+            card = yaml.safe_load(path.read_text())
+            card['cases'][0].update(source='assumption')
+            for key in ('approved_by', 'approved_on'):
+                card['cases'][0].pop(key)
+            path.write_text(yaml.safe_dump(card))
+            self.unpin(root, 'S1-C1')
+        code, out = self.run_check(reg, mutate=change, extra_args=['--json', '--require-ready'])
+        result = json.loads(out)
+        self.assertEqual(code, 2, out)
+        self.assertIn('S1-C1', result['approvals']['unapproved_p0_cases'])
+        self.assertNotEqual(result['verdict'], 'READY')
+
+    def test_unreadable_p0_card_is_an_error_before_evaluate(self):
+        def change(root):
+            (root / '.clickthrough/cases/S1.yaml').write_text('cases: [unclosed\n')
+        code, out = self.run_check(BASE, stage='flows', mutate=change)
+        self.assertEqual(code, 1, out)
+        self.assertIn('case card .clickthrough/cases/S1.yaml of P0 S1 cannot be read', out)
+
+    def two_p0_flows(self):
+        reg = copy.deepcopy(BASE)
+        reg['flows'].append(dict(copy.deepcopy(BASE['flows'][0]), id='F2'))
+        return reg
+
+    def test_demoting_a_flow_does_not_unblock_its_unapproved_case(self):
+        def change(root):
+            self.unpin(root, 'S1-C1')
+            self.edit_card(root, approved_by=None, approved_on=None)
+            self.edit_flows(root, lambda d: d['flows'][0].update(priority='P1'))
+        code, out = self.run_check(self.two_p0_flows(), mutate=change, extra_args=['--json', '--require-ready'])
+        result = json.loads(out)
+        self.assertEqual(code, 2, out)
+        self.assertEqual(result['approvals']['plan'], 'stale')
+        self.assertIn('S1-C1', result['approvals']['unapproved_p0_cases'])
+        self.assertTrue(any('flows added: F1 (P1)' in w for w in result['warnings']), result['warnings'])
+
+    def test_demoting_a_flow_stales_the_plan_even_with_nothing_skipped(self):
+        def change(root):
+            self.edit_flows(root, lambda d: d['flows'][0].update(priority='P1'))
+        code, out = self.run_check(self.two_p0_flows(), mutate=change, extra_args=['--require-ready'])
+        self.assertEqual(code, 2, out)
+        self.assertIn('CANNOT TELL (plan stale', self.verdict(out))
+
+    def test_moving_an_approved_case_to_another_flow_needs_reapproval(self):
+        code, out = self.run_check(self.two_p0_flows(), mutate=lambda r: self.edit_card(r, flow='F2'))
+        self.assertEqual(code, 1, out)
+        self.assertIn('ERROR case S1-C1', out)
+
+    def test_deleting_an_open_coverage_check_stales_the_plan(self):
+        results = []
+        def change(root):
+            path = root / '.clickthrough/coverage.yaml'
+            data = yaml.safe_load(path.read_text())
+            data['checks'].append({'id': 'Q-open', 'category': 'recovery', 'status': 'untested'})
+            path.write_text(yaml.safe_dump(data))
+            results.append(self.approve_cli(root, 'plan', '--by', 'fixture approver'))
+            data['checks'].pop()
+            path.write_text(yaml.safe_dump(data))
+        code, out = self.run_check(BASE, mutate=change, extra_args=['--require-ready'])
+        self.assertEqual(results[0].returncode, 0, results[0].stdout + results[0].stderr)
+        self.assertEqual(code, 2, out)
+        self.assertIn('checks removed: Q-open (recovery)', out)
+        self.assertIn('CANNOT TELL (plan stale', self.verdict(out))
+
+    def test_warning_counts_assumed_sources(self):
+        def change(root):
+            self.unpin(root, 'S1-C1')
+            self.edit_card(root, source='assumption', approved_by=None, approved_on=None)
+        code, out = self.run_check(BASE, mutate=change)
+        self.assertIn('1 case expectation(s) not approved by a person (1 with no source or `source: assumption`): S1-C1', out)
+        code, out = self.run_check(BASE, mutate=lambda r: (self.unpin(r, 'S1-C1'), self.edit_card(r, approved_by=None, approved_on=None)))
+        self.assertIn('1 case expectation(s) not approved by a person: S1-C1', out)
+
+    def test_approve_reports_a_malformed_approvals_file_cleanly(self):
+        results = []
+        def change(root):
+            (root / CT.APPROVALS).write_text('cases: [unclosed\n')
+            results.append(self.approve_cli(root, 'plan', '--by', 'product owner'))
+            (root / CT.APPROVALS).write_text('- a list, not a mapping\n')
+            results.append(self.approve_cli(root, 'cases', '--all', '--by', 'product owner'))
+        self.run_check(BASE, mutate=change)
+        for result in results:
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            self.assertNotIn('Traceback', result.stderr)
+            self.assertIn('approvals.yaml cannot be read', result.stderr)
+
+    def test_approve_refuses_a_card_outside_the_audit_folder(self):
+        results = []
+        def change(root):
+            card = (root / '.clickthrough/cases/S1.yaml').read_text()
+            (root / 'docs').mkdir()
+            (root / 'docs/S1.yaml').write_text(card)
+            self.edit_flows(root, lambda d: d['surfaces'][0].update(cases='docs/S1.yaml'))
+            results.append(self.approve_cli(root, 'cases', 'S1-C1', '--by', 'product owner'))
+            results.append((root / 'docs/S1.yaml').read_text() == card)
+        self.run_check(BASE, mutate=change)
+        self.assertEqual(results[0].returncode, 1, results[0].stdout + results[0].stderr)
+        self.assertIn('REFUSED S1-C1', results[0].stdout)
+        self.assertTrue(results[1], 'the product file must not be rewritten')
+
+    def test_approve_refuses_when_a_card_cannot_be_read(self):
+        results = []
+        def change(root):
+            (root / '.clickthrough/cases/G1.yaml').write_text('cases: [unclosed\n')
+            results.append(self.approve_cli(root, 'cases', '--all', '--by', 'product owner'))
+        self.run_check(BASE, mutate=change)
+        self.assertEqual(results[0].returncode, 1)
+        self.assertIn('case card .clickthrough/cases/G1.yaml cannot be read', results[0].stderr)
+        self.assertNotIn('Traceback', results[0].stderr)
 
 
 if __name__ == "__main__":
