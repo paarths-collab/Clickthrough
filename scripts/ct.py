@@ -16,7 +16,7 @@ import sys
 import uuid
 import yaml
 from ct_core import (atomic_json, digest, identity, flow_digest, local_file, redact, SECRET_TEXT, ARTIFACT_TYPES,
-                     EXECUTED, read_registry, run_guard, assertion_problem, hash_artifacts, run_inputs, result_fields,
+                     EXECUTED, evidence_errors, read_registry, run_guard, assertion_problem, hash_artifacts, run_inputs, result_fields,
                      registry_lock, interrupts_held, unblock_interrupts, save_result_in_place)
 try:
     import ct_probe
@@ -82,8 +82,30 @@ def main():
     if args.action in ('status', 'resume', 'recheck'):
         summary = check(root)
         registry = read_registry(root)
-        summary['next_flows'] = [f['id'] for f in registry['flows'] if args.action == 'recheck' or f.get('status') != 'pass']
-        if args.action == 'resume' and summary.get('errors'):
+        # A pass is only as good as its receipt. Use the gate's own validity test, and
+        # its probe verdict, so a stale, missing, altered or unprobed pass is listed to rerun.
+        current = identity(root)
+        problems, untrusted = {}, {}
+        for f in registry['flows']:
+            if f.get('status') in ('pass', 'fail'):
+                found = evidence_errors(root, f, current)
+                if found:
+                    problems[f['id']] = found
+                    if f.get('status') == 'pass':
+                        untrusted[f['id']] = list(found)
+        for fid, reason in (summary.get('probes_not_verified') or {}).items():
+            if any(f.get('id') == fid and f.get('status') == 'pass' for f in registry['flows']):
+                untrusted.setdefault(fid, []).append(f'probes not verified: {reason}')
+        summary['untrusted_passes'] = untrusted
+        summary['stale_flows'] = [f['id'] for f in registry['flows'] if f['id'] in problems and f.get('status') == 'pass']
+        summary['evidence_problems'] = problems
+        summary['next_flows'] = [f['id'] for f in registry['flows'] if f.get('status') != 'pass' or f['id'] in untrusted]
+        if args.action == 'recheck':
+            summary['reused_receipts'] = [f['id'] for f in registry['flows'] if f.get('status') == 'pass' and f['id'] not in untrusted]
+        if untrusted:
+            summary['next_action'] = (f'Rerun next_flows: {len(untrusted)} flow(s) marked pass have a stale, missing or '
+                                      'unverified receipt, then require-ready')
+        elif args.action == 'resume' and summary.get('errors'):
             summary['next_action'] = 'Resolve validation/stale evidence errors before trusting prior passes'
         else:
             summary['next_action'] = 'Execute next_flows, then require-ready' if summary['next_flows'] else 'Review verdict and unresolved checks'
