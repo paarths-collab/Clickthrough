@@ -44,6 +44,14 @@ Follow `.clickthrough/guide.md`. Log each step in `decisions.md`.
    left with no idea what happened. Save what you saw in `evidence/walk/`.
    If you have no way to see the screen, log a tool gap and say the walk
    was not done.
+   A flow you can only walk with your own browser or computer tools, not
+   with a test, can be kept with `ct.py record` (see
+   `docs/native-evidence.md`): it needs the steps, the observations and a
+   capture that shows the product. Prefer a test when you can write one: a
+   test is reusable and anyone can rerun it; a recorded walk is one
+   observation. Recorded passes are labelled agent-reported and do not count
+   toward READY unless the gate is run with `--accept-agent-reported`; say
+   so in the report.
 5. **Sweep the navigation.** As each persona, try every item the product
    offers in its menus (or `--help`, docs, exported API). Each one must
    lead to something real and working, and record every failed request
