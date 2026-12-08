@@ -113,6 +113,19 @@ reports a server it did not start as healthy, refuses a database URL that points
 off the machine unless the target lists it under `remote_dependencies`, runs text
 seed and reset commands with `bash -e -o pipefail`, and accepts `run.reset_check`.
 
+After an independent review: a failing executed receipt that was edited or lost
+its run record still blocks a hand-walked pass, whatever the flow definition says
+now; a critical or high bug marked fixed needs a valid executed pass of one of
+its flows in the named run. `ct-env.py` also refuses bare dotted host values,
+`jdbc:` URLs and hosts hidden behind an `@` in the query (write a local file as
+`./app.db`), and `ct-repeat.py --reset-between` goes through `ct-env.py reset`.
+The service double's control endpoints answer only a loopback Host, so call them
+through `127.0.0.1` or `localhost`. `ct-github.py --input` refuses a verdict made
+for another tree, and `ct-check.py --json` adds `product_sha256` and `commit`.
+`ct-visual.py` decides on pixel counts, `ct-applicable.py` says "cannot tell"
+unless it can positively classify a repository as having no interface, and
+`ct-adopt.py` records failures outside test cases.
+
 The installer recovers from a stale lock, follows a symlinked rules file inside
 the project, rewrites old test paths during migration, and stops when both old
 and new audit folders exist.
