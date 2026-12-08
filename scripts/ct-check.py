@@ -105,6 +105,15 @@ def load_cards(root, registry):
     return cards, problems
 
 
+def inventory_digest(items, diagnostics):
+    """(items_sha256, items_count) of a saved inventory, computed as ct-inventory.py --json does."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("ct_inventory", str(Path(__file__).with_name("ct-inventory.py")))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.items_digest(items, diagnostics)
+
+
 def load_approvals(root):
     path = os.path.join(root, APPROVALS)
     if not os.path.exists(path):
@@ -1329,9 +1338,20 @@ def main():
             if stage >= 3:
                 if inventory_doc.get("product_sha256") != current["product_sha256"]:
                     err("inventory is stale or has no product fingerprint; regenerate it")
+                # The review pins the entry points it reviewed (items_sha256 over the saved items, recomputed
+                # here), so an edit that adds or removes none keeps it current. A legacy review pins the product.
                 review = data.get("inventory_review") or {}
-                if not isinstance(review, dict) or review.get("product_sha256") != current["product_sha256"] or not review.get("reviewer") or not review.get("notes"):
-                    err("inventory needs an independent reconciliation: inventory_review reviewer, notes and current product_sha256")
+                record = ("record it with ct-approve.py inventory --by <reviewer> --notes <what was reconciled>")
+                if not isinstance(review, dict) or not review.get("reviewer") or not review.get("notes"):
+                    err(f"inventory needs an independent reconciliation: {record}")
+                elif review.get("items_sha256"):
+                    reviewed, count = inventory_digest(inventory, inventory_doc.get("diagnostics") or [])
+                    if review["items_sha256"] != reviewed:
+                        err(f"inventory review is stale: entry points changed since the review ({count} now, "
+                            f"{review.get('items_count', '?')} reviewed); reconcile the regenerated inventory and "
+                            "record it with ct-approve.py inventory")
+                elif review.get("product_sha256") != current["product_sha256"]:
+                    err(f"inventory needs an independent reconciliation: {record}")
             inventory_read = True
         except (ValueError, OSError, KeyError, TypeError, AttributeError) as exc:
             inventory = []

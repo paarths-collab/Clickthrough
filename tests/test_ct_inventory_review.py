@@ -105,5 +105,47 @@ class InventoryReviewTest(unittest.TestCase):
         self.assertNotIn(b"\n", raw.replace(b"\r\n", b""))
 
 
+class InventoryReviewGateTest(unittest.TestCase):
+    """The gate keeps a review current while the reviewed entry points are unchanged (items_sha256)."""
+    ITEMS = [{"kind": "route", "what": "GET /", "where": "app.py:1"}]
+
+    def gate(self, review):
+        import os
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import test_ct_check
+        spec = __import__("importlib.util").util.spec_from_file_location("ct_inventory", str(INVENTORY))
+        inventory = __import__("importlib.util").util.module_from_spec(spec)
+        spec.loader.exec_module(inventory)
+        digest, count = inventory.items_digest(self.ITEMS, [])
+
+        def mutate(root):
+            path = root / ".clickthrough" / "flows.yaml"
+            data = yaml.safe_load(path.read_text())
+            data["inventory_review"] = review(digest, count, data["inventory_review"])
+            path.write_text(yaml.safe_dump(data))
+        case = test_ct_check.CheckTest()
+        return case.run_check(test_ct_check.BASE, inventory=self.ITEMS, mutate=mutate)[1]
+
+    def test_a_review_of_the_same_entry_points_stays_current_after_a_product_edit(self):
+        out = self.gate(lambda digest, count, old: {"reviewer": "r", "notes": "n", "items_sha256": digest,
+                                                    "items_count": count, "product_sha256": "0" * 64})
+        self.assertNotIn("inventory needs an independent reconciliation", out)
+        self.assertNotIn("inventory review is stale", out)
+
+    def test_a_review_of_other_entry_points_is_stale_and_names_the_command(self):
+        out = self.gate(lambda digest, count, old: {"reviewer": "r", "notes": "n", "items_sha256": "1" * 64,
+                                                    "items_count": 3, "product_sha256": old["product_sha256"]})
+        self.assertIn("inventory review is stale: entry points changed since the review (1 now, 3 reviewed)", out)
+        self.assertIn("ct-approve.py inventory", out)
+
+    def test_a_missing_review_names_the_command_and_a_legacy_review_pins_the_product(self):
+        out = self.gate(lambda digest, count, old: {})
+        self.assertIn("ct-approve.py inventory --by", out)
+        out = self.gate(lambda digest, count, old: dict(old, product_sha256="0" * 64))
+        self.assertIn("inventory needs an independent reconciliation: record it with ct-approve.py inventory", out)
+        out = self.gate(lambda digest, count, old: old)
+        self.assertNotIn("inventory needs an independent reconciliation", out)
+
+
 if __name__ == "__main__":
     unittest.main()

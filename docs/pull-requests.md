@@ -105,12 +105,15 @@ system shows it green.
 
 - **Any change to a tracked product file.** The product fingerprint covers
   every file Git tracks, the README and this workflow included.
-  `.clickthrough/inventory.json` and `inventory_review` in `flows.yaml` pin that
-  fingerprint, so after any such change the gate answers CANNOT TELL ("inventory
-  is stale", "inventory needs an independent reconciliation") until the pull
-  request regenerates the inventory (`ct-inventory.py`) and records a fresh
-  `inventory_review` with the current `product_sha256`. A correct change without
-  them is red for that reason alone.
+  `.clickthrough/inventory.json` pins that fingerprint, so after any such change
+  the gate answers CANNOT TELL ("inventory is stale") until the pull request
+  regenerates the inventory (`ct-inventory.py`). `inventory_review` in
+  `flows.yaml`, recorded with `ct-approve.py inventory`, pins the entry points
+  that were reviewed (`items_sha256`): a change that adds, removes or renames
+  none keeps it current, and one that does needs a new review ("inventory
+  review is stale"). A review recorded before that pins the product fingerprint
+  and needs recording again after any change. A correct change without them is
+  red for that reason alone.
 - **A failing flow that is not yet triaged.** A flow that fails in CI makes the
   verdict CANNOT TELL, not NOT READY, until `flows.yaml` gives it a
   `failure_class` and a bug in `.clickthrough/bugs.yaml` that lists the flow.
