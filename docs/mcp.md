@@ -127,9 +127,6 @@ file Claude Code uses for project-scoped servers ("storing configurations in a
 
 Run `/mcp` in a session, or `claude mcp list`, to see whether it connected.
 
-**Register the server before you record runs.** Creating `.mcp.json` changes the
-product fingerprint, so receipts recorded before it become stale.
-
 ### By hand, or in another client
 
 A similar server can be registered with the CLI instead of the installer
@@ -171,7 +168,7 @@ capped in size (see [Notes](#notes-on-results)).
 | `ct_doctor` | none | `ct.py doctor`: the first-run `checks` (Python, PyYAML, the install, `.gitignore`, the registry, browser prerequisites), each with the `fix` for a failing one, and `next_action`. A failing check is a result, not a tool error. |
 | `ct_check` | `require_ready` (boolean, optional) | `ct-check.py --json`: `verdict`, `errors`, `warnings`, `blocking_reasons`, coverage, per-flow `status` and `evidence_source` (`executed` or `agent_reported`), `approvals` (unapproved cases, plan state), `reviews` (open findings), bug summaries, plus `exit_code` and `ready`. |
 | `ct_flow` | `flow_id` (string, required) | One flow's registry entry, a summary of its last receipt, and `checker_view`: the status and evidence source the checker reports now. |
-| `ct_affected` | `base` (Git ref, required) | `ct-affected.py --json`: the flows the working tree could affect compared with `base`, or `run_all: true` when the change cannot be narrowed. Flows it does not select are not re-verified. `exit_code` 0 or 3. |
+| `ct_affected` | `base` (Git ref, required) | `ct-affected.py --json`: the flows the working tree could affect compared with `base`, or `run_all: true` when the change cannot be narrowed. Run these first; the gate still requires every flow rerun on the changed product. `exit_code` 0 or 3. |
 | `ct_history` | `flow_id` (string, optional) | `ct-history.py flows --json`: receipts and a stability label per flow (passing, flaky, regressed and so on). |
 | `ct_reviews` | `run_id` (string, optional) | `ct-review.py status --json`: review records and findings with their state (open, resolved, accepted) for a run; the current run by default. |
 
@@ -180,7 +177,8 @@ The tools wrap the existing scripts; none adds logic of its own beyond
 answer "what should I do next": `ct_check` says whether it is READY and why not
 (unapproved P0 expectations, plan approval, open review findings, flows that
 have not passed, open critical or high bugs), `ct_affected` which flows a diff
-touches, `ct_history` which flows are flaky, `ct_reviews` what a reviewer found.
+touches (to run first: the gate still requires every flow rerun on the changed
+product), `ct_history` which flows are flaky, `ct_reviews` what a reviewer found.
 Running a flow is a CLI action (`ct.py run`) so a person can see it.
 
 ### Notes on results

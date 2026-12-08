@@ -44,7 +44,7 @@ session with `ct-run`.
    other route to the same goal (see `ct-patterns`, section D). If the project
    has a registry, `python3 .clickthrough/bin/ct-affected.py --since-receipts`
    lists the registered flows changed since they last ran (`--base origin/main`
-   for a pull request); `CANNOT NARROW` means it
+   for a pull request): run these first; the gate still requires every flow rerun on the changed product. `CANNOT NARROW` means it
    cannot tell, so walk every P0 flow. Flows that already have tests rerun in
    one command: `ct-parallel.py --affected-since origin/main --new-run --gate --update --target local --environment '<stack, data>' -- python3 '{test_file}'`
    (or pipe `ct-affected.py --since-receipts --json` into `ct-parallel.py -`).

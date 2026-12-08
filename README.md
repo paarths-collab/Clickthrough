@@ -150,12 +150,12 @@ Each is a separate script installed into `.clickthrough/bin/`.
 
 | Need | Tool | Guide |
 |---|---|---|
-| A person approves expectations and the plan | `ct-approve.py` | [approved rules](docs/approved-rules.md) |
+| A person approves expectations and the plan (`cases`, `plan`), a changed test after a recorded failure (`test FLOW...` or `test --all-changed`), the inventory review (`inventory`); `list` shows what was agreed | `ct-approve.py` | [approved rules](docs/approved-rules.md) |
 | Record a walk the agent did by hand, labelled as agent-reported | `ct.py record` | [native evidence](docs/native-evidence.md) |
 | Start, reset and stop a declared local environment | `ct-env.py` | [environments](docs/environments.md) |
 | Offline, failed, dropped and slow requests; accessibility | quick-check steps | [quickstart](docs/quickstart.md) |
 | Re-run a flow to tell stable from flaky | `ct-repeat.py` | [flaky detection](docs/flaky.md) |
-| Pick the flows a change affects | `ct-affected.py` | [change-aware selection](docs/change-aware.md) |
+| Pick the flows to run first after a change (the gate still requires every flow rerun on the changed product) | `ct-affected.py` | [change-aware selection](docs/change-aware.md) |
 | Plant listed faults and see which tests notice | `ct-mutate.py` | [test the tests](docs/test-the-tests.md) |
 | Cover pairs of options with few cases | `ct-pairs.py` | [pairwise](docs/pairwise.md) |
 | Hand a sealed packet to a separate reviewer session | `ct-review.py` | [fresh review](docs/fresh-review.md) |
@@ -166,7 +166,7 @@ Each is a separate script installed into `.clickthrough/bin/`.
 | Per-flow pass and fail history; whether a fix is on record | `ct-history.py` | [history](docs/history.md) |
 | Check what an AI agent inside the product did, from a recorded trace | `ct-trace.py` | [AI checks](docs/ai-checks.md) |
 | Run several flows at once without losing results | `ct-parallel.py` | [parallel runs](docs/parallel.md) |
-| Select, run and gate the flows a change affects in one command | `ct-parallel.py --affected-since REF --new-run --gate` | [parallel runs](docs/parallel.md) |
+| Select, run and gate the flows a change affects in one command (a change check: READY still needs every flow rerun) | `ct-parallel.py --affected-since REF --new-run --gate` | [parallel runs](docs/parallel.md) |
 | Verdict on the pull request: summary, annotations, JUnit | `ct-summary.py` | [pull requests](docs/pull-requests.md) |
 | Run every local flow with one command: CI, your own machine, a pre-push hook | `ct-run-all.py` | [GitHub checks](docs/github-checks.md) |
 | Post the verdict to a commit or pull request from any machine, no Actions needed | `ct-github.py` | [GitHub checks](docs/github-checks.md) |

@@ -97,8 +97,11 @@ python3 .clickthrough/bin/ct-parallel.py --affected-since main --new-run --gate 
   and `change_check: {selected, passed, failed, no_result, not_reverified,
   statement}`. The statement reads like "The 3 selected flow(s) passed, and 9
   flow(s) were not re-verified by this batch." It says READY only when the gate
-  does. After a change-focused run the gate is usually `CANNOT TELL`: the
-  unselected flows' receipts were recorded before the change.
+  does. After a change to the product, a run of only the selected flows leaves
+  the gate at `CANNOT TELL (fix the errors above first)`: each flow not rerun
+  has a receipt recorded on the earlier product, which is an error ("stale")
+  until that flow is rerun too. The gate requires every flow rerun on the
+  changed product; `--needs-run` reruns the rest.
 - `--gate` does not change the exit code. Add `--require-ready` to exit at least
   2 when the gate verdict is not READY.
 

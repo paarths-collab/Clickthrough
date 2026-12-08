@@ -105,7 +105,7 @@ python3 .clickthrough/bin/ct-parallel.py --run-id RUN_ID --target local \
 
 `--all` runs every flow; `-` reads ids from stdin, so
 `ct-affected.py --base main --json | ct-parallel.py - ...` reruns what a change
-touched. If `ct-affected.py` says `CANNOT NARROW` (exit 3), it lists every
+touched first; the gate still requires every flow rerun on the changed product. If `ct-affected.py` says `CANNOT NARROW` (exit 3), it lists every
 flow and `ct-parallel.py` refuses until you pass `--all`: run everything.
 `--affected-since REF --new-run --gate` does the selection, the run and the
 gate in one command, and runs every flow itself on `CANNOT NARROW`.

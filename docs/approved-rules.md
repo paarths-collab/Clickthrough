@@ -194,6 +194,20 @@ Git index says; a rewrite that was itself committed is
 caught only by `ct-guard.py` against a trusted base, so add the ledger to
 its protected paths (`--path .clickthrough/history.jsonl`).
 
+## Seeing what was agreed, and the inventory review
+
+`ct-approve.py list` writes nothing. It prints each approved case with its
+expectation, source, approver and date and whether the approval is still
+current, then the cases not approved yet, the plan approval and the inventory
+review (`--json` for the same as data).
+
+`ct-approve.py inventory --by WHO --notes WHAT` records that a person
+reconciled `.clickthrough/inventory.json` (its scan limits, the runtime and the
+docs) as `inventory_review` in flows.yaml. It pins the entry points the reviewer
+saw (`items_sha256`, `items_count`), so the review stays current across product
+edits that change no entry point, and the gate asks for a new one when an entry
+point is added, removed or renamed.
+
 ## What this does not protect against
 
 The pin detects an edit made without re-running the approval. It does not

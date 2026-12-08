@@ -194,10 +194,14 @@ python3 .clickthrough/bin/ct-mutate.py --faults .clickthrough/faults.yaml \
 ```
 
 It plants each fault in a throwaway copy of the project and runs the test
-there. `caught` means the command exited non-zero and recorded a failed
-assertion in `CT_ASSERTIONS_FILE`, in two fresh runs. A non-zero exit with no
-failed assertion (a crash, an import error) is `caught_without_assertion` and
-does not count as caught; make the test record what it saw. `not_checked`
+there. It judges a run as `ct.py run` does (a recorded failed assertion
+fails it even after exit 0): `caught` means that in two fresh runs the test
+recorded, in `CT_ASSERTIONS_FILE`, a failed assertion whose `expected` the
+control run also recorded; a placeholder that reuses the finished check's
+`expected` counts too, a documented limit (`docs/test-the-tests.md`), so write
+placeholders under their own `expected`. A failure with no such assertion (a
+crash, an import error) is `caught_without_assertion` and does not count as
+caught; make the test record what it saw. `not_checked`
 means the test said it could not check (a quick check that exited 2), so it
 is neither caught nor missed. Pass `--exit-code-only` only for a test that
 records no assertions: it counts any non-zero exit as caught. `missed` means

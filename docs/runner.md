@@ -64,7 +64,9 @@ without `.clickthrough/flows.yaml`, `status`, `resume`, `recheck`, `run` and
 refuse, with exit 1 and the step to take, a flow that is not registered, a
 target that is not declared and a run ID that does not exist.
 
-Keep the printed run ID: `CURRENT` is only a convenience for interactive use.
+Keep the run ID: the last part of the folder `ct-new-run.py` (or `new-run.sh`)
+prints. `.clickthrough/runs/CURRENT` holds the latest run ID for a person to
+read; no tool reads it, so `--run-id CURRENT` names no run.
 All seven modes are accepted: review, auto, discover, continue, update, fix,
 recheck. Starting a run never executes tests or changes the product.
 `status`, `resume` and `recheck` list in `next_flows` every flow that has not
@@ -87,9 +89,12 @@ python3 .clickthrough/bin/ct-inventory.py --runtime routes.json --json --out .cl
 The runtime JSON is either OpenAPI `paths`, or `{ "items": [{ "kind": "route",
 "what": "GET /orders", "where": "runtime:1" }] }`. No URLs are fetched.
 Review scan diagnostics, mounted routes, dynamic registrations and the product's
-menus/docs. Fill `inventory_review` in flows.yaml with `reviewer`, `notes` and
-the inventory's `product_sha256`. This is a recorded review assertion, not an
-automatically proven claim of completeness. Catch-all coverage globs are refused.
+menus/docs. Then record the review with `ct-approve.py inventory --by WHO --notes
+WHAT`: it writes `inventory_review` in flows.yaml with the reviewer, date, notes
+and the reviewed entry points' `items_sha256` and `items_count`. The gate keeps
+it current while the entry points stay the same and asks for a new review
+("inventory review is stale") when one is added, removed or renamed. This is a
+recorded review assertion, not an automatically proven claim of completeness. Catch-all coverage globs are refused.
 
 ## Execute one flow
 

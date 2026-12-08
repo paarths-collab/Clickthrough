@@ -37,8 +37,8 @@ updated registry. Read `.clickthrough/guide.md` first.
    for real, and check the result, not the message (saved data, other user's
    view, email, audit row). Then run the other routes to the same goal and the
    flows that share the files you changed (`ct-affected.py --since-receipts`
-   lists them, comparing against what each flow last ran on; `CANNOT NARROW`
-   means run every flow). One command selects, runs and gates them:
+   lists them, comparing against what each flow last ran on: run these first;
+   the gate still requires every flow rerun on the changed product; `CANNOT NARROW` means run every flow). One command selects, runs and gates them:
    `ct-affected.py --since-receipts --json | ct-parallel.py - --new-run --gate --update --target local --environment '<stack, data>' -- python3 '{test_file}'`
    (on `CANNOT NARROW` it refuses: use `ct-parallel.py --needs-run` instead).
    Its `change_check` is a change check, not a release verdict. A test
