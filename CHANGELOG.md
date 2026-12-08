@@ -47,6 +47,21 @@ steps and an accessibility step using a vendored axe-core 4.10.3. New skills:
 array; a string is treated as a description and skipped. A capture for an
 agent-reported receipt must be an image or video inside the run folder.
 
+The gate reads recorded review findings: an open critical or high finding blocks
+READY, a tampered record is an error, and the output says when no current
+independent review is on record. `--require-review` makes a missing review block.
+
+More tools: `ct-intent.py` (requirement gaps and mechanical conflicts),
+`ct-trace.py` (checks on a recorded AI-agent trace), `ct-parallel.py` (several
+flows at once), `ct-history.py` (per-flow history and fix verification) and
+`ct-summary.py` (pull-request summary, annotations, JUnit). `ct.py run --update`
+now edits `flows.yaml` in place, keeping comments, and concurrent updates no
+longer overwrite each other. The CI template executes the flows before the gate.
+
+The installer recovers from a stale lock, follows a symlinked rules file inside
+the project, rewrites old test paths during migration, and stops when both old
+and new audit folders exist.
+
 Development: `scripts/verify` runs lint and tests; CI calls it and reports changes
 to protected paths.
 

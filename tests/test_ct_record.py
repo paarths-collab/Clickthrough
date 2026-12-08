@@ -1,6 +1,5 @@
 """Agent-reported receipts (`ct.py record`) and how the gate keeps them apart from executed ones."""
 import json
-import os
 from pathlib import Path
 import subprocess
 import sys
