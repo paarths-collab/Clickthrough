@@ -124,6 +124,34 @@ Existing audits get the warning and, when they have not-applicable or
 excluded entries (the installed coverage template has none until the agent
 fills it), a CANNOT TELL verdict until the plan is approved. No new errors.
 
+## Regression test changes
+
+The flows of a fixed critical or high bug are its regression check, and the
+run named in `fixed_in.run` proved the fix with a particular test file and
+content. When that flow's test file now has different content, or `flows.yaml`
+names a different file, the gate cannot tell whether the new test still checks
+the fix: an assertion replaced by `True` passes as well as a sound rewrite.
+The gate compares hashes; it cannot judge whether the new assertions are
+sound. So a person reads the change and approves it:
+
+```bash
+python3 .clickthrough/bin/ct-approve.py test F002 --by "product owner, after reading the diff"
+```
+
+This pins the test file and its SHA-256, with approver and date, in
+`.clickthrough/approvals.yaml` under `tests`. A pin of other content does not
+count, so editing the test again needs a new approval.
+
+| Situation | What ct-check.py reports |
+|-----------|--------------------------|
+| Regression test changed or moved since the proving run, no matching approval | Warning naming the bug, flow and file, and the verdict cannot be READY: `CANNOT TELL (regression test changed since the fix was proven, not approved by a person: B001 F002 clickthrough-tests/F002.py)`. |
+| Same, with an approval of the current content | Warning naming who approved it and when; READY is possible. |
+
+`--json` lists them in `regression_tests_changed` (bug, flow, test file, the
+file that proved the fix, the proving run, `changed` or `moved`, and
+`approved_by`/`approved_on` or null). `ct-history.py bugs --fail-on
+test_changed` reports the same comparison for every fixed bug.
+
 ## What this does not protect against
 
 The pin detects an edit made without re-running the approval. It does not
