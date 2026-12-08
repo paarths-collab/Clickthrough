@@ -135,7 +135,8 @@ How it tells stale from failing. Failing flows are those the checker reports as
 
 - the checker's own error for it says `stale result`, `flow expectations
   changed` or `test changed since execution` (every pack version prints these,
-  so this works when the checked tree has an older pack than the hook);
+  so this works when the checked tree has an older pack than the hook), or
+  `test helpers changed since execution` or `stubs changed since execution`;
 - it is marked pass, the checker reports an error for it, and the gate's receipt
   test (`ct_core.evidence_errors`, the test `ct.py resume` uses for
   `stale_flows`) finds its receipt stale, missing or altered. The hook runs that
@@ -165,8 +166,9 @@ files the checker reads that the fingerprint leaves out: the files directly in
 `.clickthrough/` (registry, coverage, inventory, bugs), the case cards, each
 flow's `test_file`, the receipt each `last_run.result` points to, and the
 shared test helpers under `clickthrough-tests/` and `userflow-tests/` that
-receipts bind. So editing a flow's test or a shared helper is checked (the checker calls it "test
-changed since execution", which the hook reports as stale), and a flow that
+receipts bind. So editing a flow's test or a shared helper is checked (the
+checker calls them "test changed since execution" and "test helpers changed
+since execution", and the hook reports either as stale), and a flow that
 is re-run and recorded `fail` is a new state that blocks once. The last state
 and its outcome are kept in `.clickthrough/runs/hook-state.json` (private, not
 part of the product fingerprint). A block is returned as

@@ -30,7 +30,8 @@ import sys
 STATE = '.clickthrough/runs/hook-state.json'
 TIMEOUT = 30  # seconds for the checker; override with CT_HOOK_TIMEOUT
 FAILING = ('fail', 'likely_broken')
-STALE = re.compile(r'^(\S+): (?:stale result|flow expectations changed|test changed since execution)')
+STALE = re.compile(r'^(\S+): (?:stale result|flow expectations changed'
+                   r'|(?:test|test helpers|stubs) changed since execution)')
 MAX_CONTEXT = 1500  # characters of SessionStart context (Claude Code's own cap is 10,000)
 
 
@@ -156,8 +157,8 @@ def stale_ids(root, here, report):
     """Flows whose evidence no longer holds, from the checker's report and the gate's receipt test.
 
     Two sources, and a flow named by either is stale:
-    - the checker's own error text (stale result, changed expectations, changed test), which
-      every pack version prints;
+    - the checker's own error text (stale result, changed expectations, changed test, changed
+      test helpers or stubs);
     - `ct_core.evidence_errors`, the test `ct.py resume` uses for `stale_flows`, run here for
       flows marked pass that the checker also reports an error for (so a hook newer than the
       checked tree does not invent problems that tree's checker does not see). The registry and
