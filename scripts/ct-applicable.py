@@ -196,7 +196,58 @@ VIEWPORT = re.compile(r"<meta[^>]+name=[\"']viewport[\"']", re.I)
 # In a page: a script (inline or loaded) and a form that posts to another site are code and an outbound call.
 PAGE_SCRIPT = re.compile(r"<script\b", re.I)
 FORM_ELSEWHERE = re.compile(r"<form\b[^>]*\baction\s*=\s*[\"']?(https?://[^\"'\s>]+)", re.I)
-CONFIG_ENV = re.compile(r"(ENABLE|DISABLE|MODE|FLAG|FEATURE|PROVIDER|BACKEND|DRIVER|REGION|LOCALE|PLAN|TIER)")
+# Whole words of an environment variable name (MODE, not the MODE inside MODEL). Combinations need two of them.
+CONFIG_ENV = re.compile(r"(?:^|_)(ENABLED?|DISABLED?|MODE|FLAGS?|FEATURES?|PROVIDER|BACKEND|DRIVER|REGION|LOCALE|"
+                        r"PLAN|TIER)(?:_|$)")
+# Job queues that use Redis as their broker: there Redis alone is not the product's stored data.
+QUEUE_DEPS = {"celery", "rq", "dramatiq", "huey", "arq", "bull", "bullmq", "sidekiq", "resque", "kombu"}
+# Languages whose code can declare a native UI; elsewhere these names are only mentioned.
+NATIVE_LANG = {".kt", ".kts", ".java", ".scala", ".swift", ".dart"}
+# What the code map reports that is not evidence on its own: a browser timer is not a background job unless the file
+# is a worker; fetch() to a non-literal or relative URL is the page calling its own server (or a worker's fetch
+# handler); deleting from a Set or Map is not stored data.
+WORKER_PATH = re.compile(r"(^|/)[^/]*(worker|job|cron|queue|schedul|daemon)[^/]*$", re.I)
+ABSOLUTE_FETCH = re.compile(r"^fetch\(\s*[`'\"]https?://", re.I)
+STORED_WRITE = re.compile(r"(DELETE\s+FROM|TRUNCATE|DROP\s+TABLE|deleteMany|delete_many|\.remove\(\s*\{)", re.I)
+QUOTED = re.compile(r"""(['"])((?:\\.|(?!\1).)*)\1""")
+REGEX_TEXT = re.compile(r"\\[bsdwBSDW.(]|\(\?|\w\|\w")   # escapes, groups, alternation
+
+
+def mentioned_not_used(line, start):
+    """A match inside a regular expression, or inside a run of three or more quoted names separated by commas: a
+    table of names (this tool's own pattern tables, a fixture, documentation), not a use."""
+    strings = list(QUOTED.finditer(line))
+    index = next((i for i, m in enumerate(strings) if m.start() <= start < m.end()), None)
+    if index is None:
+        return False
+    if REGEX_TEXT.search(strings[index].group(2)):
+        return True
+    run = 1
+    for step in (-1, 1):
+        i = index
+        while 0 <= i + step < len(strings):
+            a, b = (strings[i], strings[i + step]) if step == 1 else (strings[i + step], strings[i])
+            if not re.fullmatch(r"\s*,\s*", line[a.end():b.start()]):
+                break
+            run += 1
+            i += step
+    return run >= 3
+
+
+def code_map_counts(item, line_text):
+    """Whether a ct-inventory finding is evidence for its signal."""
+    kind, what, path = item["kind"], item["what"], item["where"].rpartition(":")[0]
+    if line_text is not None:
+        start = line_text.lower().find(what.lower()[:20])
+        if start >= 0 and mentioned_not_used(line_text, start):
+            return False
+    if kind == "job" and what.lower().startswith("setinterval"):
+        return bool(WORKER_PATH.search(path))
+    if kind == "outbound" and what.startswith("fetch("):
+        return bool(ABSOLUTE_FETCH.match(what))
+    if kind == "data_write":
+        return bool(STORED_WRITE.search(what))
+    return True
 # ct-inventory item kinds that are evidence for a signal.
 INVENTORY_KINDS = {"page": "web_ui", "route": "http_api", "webhook": "http_api", "cli": "cli", "mcp_tool": "llm",
                    "job": "jobs", "outbound": "outbound", "email": "messaging", "data_write": "persistence"}
@@ -227,6 +278,9 @@ SITE_CONFIG = re.compile(r"^(mkdocs\.ya?ml|docusaurus\.config\.(js|ts|mjs)|_conf
                          r"book\.toml|\.eleventy\.js|eleventy\.config\.(js|mjs|cjs))$")
 
 NO_UI = "no_ui"
+# Something a person or client uses: without one, account, role and expiry names (an SDK's parameters, a model's
+# fields) are not a flow to check.
+SURFACES = ["web_ui", "native_ui", "ui_hint", "http_api"]
 STATIC_ONLY = "static_only"
 
 # The rule table. A category applies when any `applies_if` signal was found.
@@ -279,11 +333,11 @@ RULES = [
      "tool": "ct-double.py (contract), provider sandbox (pass)", "doc": "docs/service-doubles.md",
      "needs": ["running stack", "provider sandbox for a pass"]},
     {"id": "multi_user", "label": "Multi-user, permissions, tenants", "coverage": None,
-     "applies_if": ["auth", "roles"], "not_if": [STATIC_ONLY],
+     "applies_if": ["auth", "roles"], "not_if": [STATIC_ONLY], "needs_surface": SURFACES,
      "tool": "actors and denied steps in browser checks", "doc": "docs/multi-user.md",
      "needs": ["browser", "running stack", "two or more test accounts"]},
     {"id": "time_clock", "label": "Time and expiry (browser clock)", "coverage": None,
-     "applies_if": ["expiry", "jobs"], "not_if": [STATIC_ONLY],
+     "applies_if": ["expiry", "jobs"], "not_if": [STATIC_ONLY], "needs_surface": ["web_ui", "native_ui", "ui_hint"],
      "tool": "clock_install / clock_advance steps", "doc": "docs/multi-user.md#time-clock_install-and-clock_advance",
      "needs": ["browser", "running stack"]},
     {"id": "outcome_probes", "label": "Outcome probes (what was saved or sent)", "coverage": None,
@@ -299,7 +353,7 @@ RULES = [
      "tool": "ct-pairs.py", "doc": "docs/pairwise.md",
      "needs": ["one run per combination"]},
     {"id": "security", "label": "Security flows", "coverage": None,
-     "applies_if": ["http_api", "auth", "roles", "upload", "llm"], "not_if": [STATIC_ONLY],
+     "applies_if": ["http_api", "auth", "roles", "upload", "llm"], "not_if": [STATIC_ONLY], "needs_surface": SURFACES,
      "tool": "ct-security skill", "doc": "skills/ct-security/SKILL.md",
      "needs": ["running stack", "two or more test accounts"]},
     {"id": "localization", "label": "Localization", "coverage": None,
@@ -454,6 +508,7 @@ def gather(root):
     counts = {"files": 0, "web_ui": 0, "native_ui": 0, "script": 0, "style": 0, "manifests": [],
               "unrecognised": 0, "unrecognised_examples": [], "page_scripts": 0, "ui_files": []}
     ignored = set()   # generated files and non-page templates: the code map's findings in them do not count either
+    redis, queue = [], False   # Redis entries, and whether a job queue (which uses Redis as its broker) was found
     for dirpath, dirnames, filenames in os.walk(root):
         rel_dir = os.path.relpath(dirpath, root)
         dirnames[:] = sorted(d for d in dirnames if not skipped(os.path.normpath(os.path.join(rel_dir, d, "x"))))
@@ -547,27 +602,41 @@ def gather(root):
                 else:
                     names = import_names(ext, line)
                 for dep in names:
+                    queue = queue or norm(dep) in QUEUE_DEPS
                     for signal in dep_signals(dep):
                         add(signal, rel, number, line)
+                        if signal == "persistence" and norm(dep) in ("redis", "ioredis"):
+                            redis.append((rel, number))
                 if manifest:
                     continue
                 for signal, pattern in CODE_PATTERNS.items():
                     if signal == "ui_hint" and (ext not in SCRIPT_EXT or ext in WEB_UI_EXT):
                         continue   # markup in a page or a JSX file is already a UI file
+                    if signal == "native_ui" and ext not in NATIVE_LANG:
+                        continue
                     m = pattern.search(line)
-                    if m:
+                    if m and not mentioned_not_used(line, m.start()):
                         add(signal, rel, number, m.group(0))
 
-    diagnostics = []
+    if queue and signals["persistence"] and all((e["path"], e["line"]) in redis for e in signals["persistence"]):
+        signals["persistence"] = []   # Redis here is the job queue's broker, not evidence of stored product data
+    diagnostics, texts, config_vars = [], {}, []
     for item in sorted(inventory.scan(root, diagnostics), key=lambda i: i["where"]):
         path, _, line = item["where"].rpartition(":")
         if item.get("test") or skipped(path) or path in ignored:
             continue
+        if path not in texts:
+            texts[path] = read_lines(os.path.join(root, path)) or []
+        number = int(line or 1)
+        text = texts[path][number - 1] if 0 < number <= len(texts[path]) else None
         signal = INVENTORY_KINDS.get(item["kind"])
-        if signal:
-            add(signal, path, int(line or 1), "%s: %s" % (item["kind"], item["what"]))
+        if signal and code_map_counts(item, text):
+            add(signal, path, number, "%s: %s" % (item["kind"], item["what"]))
         elif item["kind"] == "env" and CONFIG_ENV.search(item["what"]):
-            add("flags", path, int(line or 1), "config variable " + item["what"])
+            config_vars.append((path, number, item["what"]))
+    if len({name for _, _, name in config_vars}) >= 2:
+        for path, number, name in config_vars:
+            add("flags", path, number, "config variable " + name)
     return signals, counts
 
 
@@ -678,7 +747,12 @@ def decide(signals, facts):
         found = [s for s in rule["applies_if"] if signals[s]]
         holding = [f for f in rule["not_if"] if facts[f]["holds"]]
         evidence = [dict(e, signal=s) for s in found for e in signals[s][:MAX_EVIDENCE]]
-        if found:
+        surface = [s for s in rule.get("needs_surface", []) if signals[s]]
+        if found and rule.get("needs_surface") and not surface:
+            decision = "cannot_tell"
+            because = ("signals found: %s, but no user interface or server was found to exercise them (an SDK's "
+                       "parameters or a model's fields are not a flow)" % ", ".join(found))
+        elif found:
             decision = "applies"
             because = "signals found: " + ", ".join(found)
         elif holding and facts[holding[0]]["evidence"]:

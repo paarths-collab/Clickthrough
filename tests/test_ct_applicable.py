@@ -594,6 +594,88 @@ class TestFilesThatAreNotTheInterface(unittest.TestCase):
             self.assertNotEqual(decided[category], "applies", category)
 
 
+class TestOneWordIsNotACategory(unittest.TestCase):
+    """Loose word matches, and one match raising several categories, are not evidence."""
+
+    def decide(self, files):
+        with tempfile.TemporaryDirectory() as root:
+            write(root, files)
+            out = run(root, "--json")
+            self.assertEqual(out.returncode, 0, out.stderr)
+            data = json.loads(out.stdout)
+        return {c["id"]: c["decision"] for c in data["categories"]}, data
+
+    def test_a_front_end_only_site_gets_no_server_categories(self):
+        decided, data = self.decide({
+            "package.json": json.dumps({"name": "portfolio", "dependencies": {"three": "0.160.0"},
+                                        "devDependencies": {"vite": "5.0.0"}}) + "\n",
+            "index.html": '<!doctype html><html><body><canvas id="c"></canvas><script type="module" src="/src/main.js">'
+                          '</script></body></html>\n',
+            "src/main.js": ("const hovered = new Set();\n"
+                            "setInterval(() => spin(), 16);\n"
+                            "canvas.onmouseleave = e => hovered.delete(e.target);\n"
+                            "fetch(url).then(r => r.json());\n"
+                            "fetch(`${BASE}/projects.json`);\n")})
+        for signal in ("jobs", "persistence", "outbound"):
+            self.assertFalse(data["signals"][signal]["found"], signal)
+        for category in ("network_faults", "concurrency", "background", "upgrades", "time_clock", "outcome_probes",
+                         "external_services"):
+            self.assertNotEqual(decided[category], "applies", category)
+
+    def test_a_worker_timer_and_a_call_to_another_site_still_count(self):
+        _, data = self.decide({
+            "package.json": json.dumps({"name": "desk", "dependencies": {"express": "4"}}) + "\n",
+            "worker.js": "setInterval(sendDigests, 60000);\n",
+            "server.js": "fetch('https://hooks.example.com/notify', {method: 'POST'});\n"})
+        self.assertIn("worker.js", {e["path"] for e in data["signals"]["jobs"]["evidence"]})
+        self.assertIn("server.js", {e["path"] for e in data["signals"]["outbound"]["evidence"]})
+
+    def test_configuration_variables_are_whole_words_and_need_two(self):
+        model = {"requirements.txt": "fastapi\n",
+                 "config.py": ("import os\nEMBED = os.environ['HYBRID_EMBED_MODEL']\n"
+                               "OTHER = os.environ['EMBEDDING_MODEL']\nPLANET = os.getenv('PLANET_NAME')\n")}
+        _, data = self.decide(model)
+        self.assertFalse(data["signals"]["flags"]["found"])
+        _, data = self.decide({"requirements.txt": "fastapi\n", "verify.py": "import os\nos.environ.get('CT_DEMO_MODE')\n"})
+        self.assertFalse(data["signals"]["flags"]["found"])   # one dimension is not a combination
+        _, data = self.decide({"requirements.txt": "fastapi\n",
+                               "config.py": "import os\nos.environ['PAYMENT_PROVIDER']\nos.environ['SEARCH_MODE']\n"})
+        self.assertTrue(data["signals"]["flags"]["found"])
+
+    def test_redis_as_a_job_broker_is_not_stored_data(self):
+        decided, data = self.decide({
+            "requirements.txt": "celery\nredis\n",
+            "tasks.py": ("from celery import Celery\napp = Celery('t')\n@app.task\ndef nightly_cleanup():\n    pass\n"
+                         "app.conf.beat_schedule = {'n': {'task': 'tasks.nightly_cleanup', 'schedule': 86400}}\n")})
+        self.assertFalse(data["signals"]["persistence"]["found"])
+        self.assertEqual(decided["background"], "applies")
+        for category in ("concurrency", "upgrades", "performance", "outcome_probes"):
+            self.assertNotEqual(decided[category], "applies", category)
+        _, data = self.decide({"package.json": json.dumps({"name": "g", "dependencies": {"ioredis": "5"}}) + "\n",
+                               "server.js": "const Redis = require('ioredis');\n"})
+        self.assertTrue(data["signals"]["persistence"]["found"])   # without a queue, Redis is the data store
+
+    def test_names_without_a_user_interface_or_server_are_cannot_tell(self):
+        decided, _ = self.decide({
+            "pyproject.toml": '[project]\nname = "lru"\ndependencies = []\n',
+            "lru/cache.py": "class Cache:\n    def __init__(self, ttl=60):\n        self.expires_at = {}\n",
+            "lru/client.py": "def list_runs(organization_id, current_user=None):\n    pass\n"})
+        for category in ("time_clock", "multi_user", "security"):
+            self.assertEqual(decided[category], "cannot_tell", category)
+
+    def test_the_detector_does_not_match_its_own_pattern_tables(self):
+        with tempfile.TemporaryDirectory() as root:
+            os.makedirs(os.path.join(root, "scripts"))
+            for name in ("ct-applicable.py", "ct-inventory.py"):
+                with open(os.path.join(ROOT, "scripts", name), encoding="utf-8") as handle:
+                    write(root, {"scripts/" + name: handle.read()})
+            write(root, {"pyproject.toml": '[project]\nname = "tools"\ndependencies = ["pyyaml"]\n'})
+            data = json.loads(run(root, "--json").stdout)
+        for signal in ("native_ui", "flags", "upload", "jobs", "payments", "messaging"):
+            self.assertFalse(data["signals"][signal]["found"],
+                             "%s: %s" % (signal, data["signals"][signal]["evidence"][:2]))
+
+
 class TestInvalidInput(unittest.TestCase):
     def test_not_a_folder(self):
         with tempfile.TemporaryDirectory() as root:
