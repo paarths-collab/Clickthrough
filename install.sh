@@ -216,10 +216,13 @@ mkdir -p "$ct/bin" "$ct/templates" "$ct/runs" "$project/clickthrough-tests"
 cp "$pack/templates/guide.md" "$ct/guide.md"
 cp "$pack/docs/runner.md" "$pack/docs/service-doubles.md" "$pack/templates/case-card.yaml" "$pack/templates/assertions.json" "$pack/templates/report.md" "$pack/templates/decisions.md" "$pack/templates/ci-github.yml" "$pack/templates/tester-kit.md" "$pack/templates/complaint.yaml" "$ct/templates/"
 cp "$pack/scripts/ct.py" "$pack/scripts/ct_quick.py" "$pack/scripts/ct-guard.py" "$pack/scripts/ct_core.py" "$pack/scripts/ct-new-run.py" "$pack/scripts/new-run.sh" "$pack/scripts/collect-run.sh" "$pack/scripts/ct-check.py" "$pack/scripts/ct-inventory.py" "$pack/scripts/ct-double.py" "$ct/bin/"
-cp "$pack/scripts/ct_record.py" "$pack/scripts/ct_probe.py" "$pack/scripts/ct-approve.py" "$pack/scripts/ct-env.py" "$pack/scripts/ct-repeat.py" "$pack/scripts/ct-affected.py" "$pack/scripts/ct-prune.py" "$pack/scripts/ct-pairs.py" "$pack/scripts/ct-mutate.py" "$pack/scripts/ct-review.py" "$pack/scripts/ct-dashboard.py" "$pack/scripts/ct-mcp.py" "$pack/scripts/ct-hook.py" "$pack/scripts/ct-intent.py" "$pack/scripts/ct-history.py" "$pack/scripts/ct-trace.py" "$pack/scripts/ct-parallel.py" "$pack/scripts/ct-summary.py" "$pack/scripts/ct-github.py" "$pack/scripts/ct-applicable.py" "$pack/scripts/ct-adopt.py" "$pack/scripts/ct-visual.py" "$ct/bin/"
+cp "$pack/scripts/ct_record.py" "$pack/scripts/ct_probe.py" "$pack/scripts/ct-approve.py" "$pack/scripts/ct-env.py" "$pack/scripts/ct-repeat.py" "$pack/scripts/ct-affected.py" "$pack/scripts/ct-prune.py" "$pack/scripts/ct-pairs.py" "$pack/scripts/ct-mutate.py" "$pack/scripts/ct-review.py" "$pack/scripts/ct-dashboard.py" "$pack/scripts/ct-mcp.py" "$pack/scripts/ct-hook.py" "$pack/scripts/ct-intent.py" "$pack/scripts/ct-history.py" "$pack/scripts/ct-trace.py" "$pack/scripts/ct-parallel.py" "$pack/scripts/ct-summary.py" "$pack/scripts/ct-github.py" "$pack/scripts/ct-applicable.py" "$pack/scripts/ct-adopt.py" "$pack/scripts/ct-visual.py" "$pack/scripts/ct-run-all.py" "$ct/bin/"
 mkdir -p "$ct/bin/vendor"
 cp "$pack"/scripts/vendor/* "$ct/bin/vendor/"
-chmod +x "$ct/bin/new-run.sh" "$ct/bin/collect-run.sh" "$ct/bin/ct-check.py" "$ct/bin/ct-inventory.py" "$ct/bin/ct-double.py" "$ct/bin/ct-approve.py" "$ct/bin/ct-env.py" "$ct/bin/ct-repeat.py" "$ct/bin/ct-affected.py" "$ct/bin/ct-prune.py" "$ct/bin/ct-pairs.py" "$ct/bin/ct-mutate.py" "$ct/bin/ct-review.py" "$ct/bin/ct-dashboard.py" "$ct/bin/ct-mcp.py" "$ct/bin/ct-hook.py" "$ct/bin/ct-intent.py" "$ct/bin/ct-history.py" "$ct/bin/ct-trace.py" "$ct/bin/ct-parallel.py" "$ct/bin/ct-summary.py" "$ct/bin/ct-github.py" "$ct/bin/ct-applicable.py" "$ct/bin/ct-adopt.py" "$ct/bin/ct-visual.py" "$ct/bin/ct-guard.py"
+mkdir -p "$ct/sandbox"
+cp "$pack/sandbox/Dockerfile" "$ct/sandbox/Dockerfile"
+cp "$pack/templates/browser-requirements.txt" "$ct/browser-requirements.txt"
+chmod +x "$ct/bin/new-run.sh" "$ct/bin/collect-run.sh" "$ct/bin/ct-check.py" "$ct/bin/ct-inventory.py" "$ct/bin/ct-double.py" "$ct/bin/ct-approve.py" "$ct/bin/ct-env.py" "$ct/bin/ct-repeat.py" "$ct/bin/ct-affected.py" "$ct/bin/ct-prune.py" "$ct/bin/ct-pairs.py" "$ct/bin/ct-mutate.py" "$ct/bin/ct-review.py" "$ct/bin/ct-dashboard.py" "$ct/bin/ct-mcp.py" "$ct/bin/ct-hook.py" "$ct/bin/ct-intent.py" "$ct/bin/ct-history.py" "$ct/bin/ct-trace.py" "$ct/bin/ct-parallel.py" "$ct/bin/ct-summary.py" "$ct/bin/ct-github.py" "$ct/bin/ct-applicable.py" "$ct/bin/ct-adopt.py" "$ct/bin/ct-visual.py" "$ct/bin/ct-guard.py" "$ct/bin/ct-run-all.py"
 echo "folder   -> .clickthrough/ (guide, templates, bin)"
 touch_path .clickthrough
 
@@ -250,7 +253,7 @@ cat <<EOF
 Installed. Next:
   1. Check the runner can start (needs Python and PyYAML):
        python3 .clickthrough/bin/ct.py doctor
-     Until the inventory exists it also lists missing files; that is expected.
+     It exits 0 on a fresh install and names the next step in next_action.
   2. Review the installed files. If you choose to publish them:
        git add$touched
      Sessions only see what is on the branch they start from: merge it

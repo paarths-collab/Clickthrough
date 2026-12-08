@@ -148,3 +148,19 @@ Target checks do not isolate network access. Automated redaction is not a guaran
 of anonymity. Changed-product rechecks conservatively rerun all flows; selective
 reuse of old receipts is intentionally not a full release verdict. Live model
 evaluations require explicitly configured adapters and credentials.
+
+The gate now also answers CANNOT TELL for a check observed with the browser
+clock only, a P0 flow that was not checked, a pass against a deployed target
+(unless `--accept-deployed-target`), and a P0 flow that failed then passed on
+the same product and test. Mutually duplicate critical bugs, changed shared
+test helpers and changed stubs are errors. The quick check gains keyboard,
+duplicate-submit, signed-in session reuse and injected-response steps, and its
+setup errors exit 2. `ct.py doctor` exits 0 on a fresh install and names the
+fix for each failing check; `ct.py run` exports `CT_FLOW_ID` and refuses a
+`--target` that differs from the flow's declared target. `ct-run-all.py` runs
+every local flow with one command, and the CI template uses it, runs the
+protected-paths guard from the base revision and uploads only the JUnit file
+by default. The installer copies the sandbox Dockerfile and
+`browser-requirements.txt`; the sandbox image no longer bakes in a runner copy.
+The service double starts without a machine-name lookup. `scripts/verify`
+gains `--fast`, `--slow` and per-module timings.

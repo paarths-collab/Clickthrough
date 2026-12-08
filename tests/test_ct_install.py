@@ -537,5 +537,16 @@ class HonestPluginInstallTest(unittest.TestCase):
             self.assertTrue(os.access(root / '.clickthrough/bin/ct-guard.py', os.X_OK))
 
 
+    def test_run_all_and_browser_files_are_installed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.assertEqual(install(root, 'claude').returncode, 0)
+            self.assertTrue(os.access(root / '.clickthrough/bin/ct-run-all.py', os.X_OK))
+            self.assertTrue((root / '.clickthrough/sandbox/Dockerfile').is_file())
+            pins = (root / '.clickthrough/browser-requirements.txt').read_text()
+            self.assertIn('playwright==1.58.0', pins)
+            self.assertIn('v1.58.0', (root / '.clickthrough/sandbox/Dockerfile').read_text())
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -144,6 +144,7 @@ Each is a separate script installed into `.clickthrough/bin/`.
 | Check what an AI agent inside the product did, from a recorded trace | `ct-trace.py` | [AI checks](docs/ai-checks.md) |
 | Run several flows at once without losing results | `ct-parallel.py` | [parallel runs](docs/parallel.md) |
 | Verdict on the pull request: summary, annotations, JUnit | `ct-summary.py` | [pull requests](docs/pull-requests.md) |
+| Run every local flow with one command: CI, your own machine, a pre-push hook | `ct-run-all.py` | [GitHub checks](docs/github-checks.md) |
 | Post the verdict to a commit or pull request from any machine, no Actions needed | `ct-github.py` | [GitHub checks](docs/github-checks.md) |
 | Which check categories apply to this repository, with the evidence | `ct-applicable.py` | [applicability](docs/applicability.md) |
 | Use tests you already have as flow evidence | `ct-adopt.py` | [existing tests](docs/existing-tests.md) |

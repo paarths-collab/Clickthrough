@@ -175,7 +175,10 @@ run:
   itself stays as it is, so existing audits do not all turn into CANNOT TELL.
 - **`--require-review`** (off by default) makes a missing or stale evidence
   review block READY: `CANNOT TELL (no current independent review on record;
-  ...)`. Use it in CI once your team records reviews.
+  ...)`. Use it where the review records are: on the machine that holds them,
+  or through `ct-github.py status --require-review`. Review records live in the
+  Git-ignored runs folder, so a fresh CI checkout has none and the flag can
+  only give CANNOT TELL there (see [pull requests](pull-requests.md)).
 
 `--json` carries a `reviews` block: `status` (`current`, `stale` or `none`),
 `required`, `notice`, `runs` read, `records` (review id, run, kind, the
