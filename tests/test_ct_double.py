@@ -124,6 +124,136 @@ class DoubleTest(unittest.TestCase):
         self.assertNotIn('fake-', text)
         self.assertIn('<redacted>', text)
 
+    def raw(self, method, path, headers=None):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        try:
+            conn.request(method, path, headers=headers or {})
+            resp = conn.getresponse()
+            return resp.status, {k.lower(): v for k, v in resp.getheaders()}, resp.read()
+        finally:
+            conn.close()
+
+    def mail(self, address):
+        # leave the shared double as found, so other tests see only their own requests
+        self.addCleanup(self.call, "DELETE", "/_uf/requests?to=" + address)
+        self.call("POST", "/emails", {"from": "app@x.test", "to": [address], "subject": "Reset",
+                                      "html": '<a href="https://app.test/reset?token=t-' + address + '">Reset</a>'})
+
+    def test_control_endpoints_refuse_a_browser_origin(self):
+        self.mail("origin@inbox.test")
+        evil = {"Origin": "https://evil.example"}
+        for method, path in (("GET", "/_uf/inbox"), ("GET", "/_uf/requests"), ("DELETE", "/_uf/requests"),
+                             ("OPTIONS", "/_uf/requests"), ("GET", "/_uf/health")):
+            status, headers, body = self.raw(method, path, evil)
+            self.assertEqual(status, 403, (method, path))
+            self.assertNotIn("origin@inbox.test", body.decode())
+            self.assertFalse([k for k in headers if k.startswith("access-control-")], (method, path, headers))
+        # the refused DELETE cleared nothing
+        status, inbox = self.call("GET", "/_uf/inbox?to=origin@inbox.test")
+        self.assertEqual(len(inbox), 1)
+
+    def test_control_endpoints_send_no_cors_headers_to_test_clients(self):
+        for method in ("GET", "OPTIONS"):
+            status, headers, _ = self.raw(method, "/_uf/requests")
+            self.assertIn(status, (200, 204))
+            self.assertFalse([k for k in headers if k.startswith("access-control-")], headers)
+        self.assertEqual(self.call("GET", "/_uf/health")[0], 200)
+
+    def test_stub_routes_still_answer_cors(self):
+        status, headers, _ = self.raw("GET", "/v1/accounts", {"Origin": "https://app.example"})
+        self.assertEqual(status, 200)
+        self.assertEqual(headers.get("access-control-allow-origin"), "https://app.example")
+        status, headers, _ = self.raw("OPTIONS", "/v1/accounts", {"Origin": "https://app.example"})
+        self.assertEqual(status, 204)
+        self.assertIn("DELETE", headers.get("access-control-allow-methods", ""))
+
+    def test_scoped_delete_clears_only_that_recipient(self):
+        self.mail("keep@inbox.test")
+        self.mail("drop@inbox.test")
+        self.addCleanup(self.call, "DELETE", "/_uf/requests?path=/hooks/scoped-keep")
+        self.call("POST", "/hooks/scoped-keep", {"event": "kept"})
+        status, body = self.call("DELETE", "/_uf/requests?to=drop@inbox.test")
+        self.assertEqual((status, body["scoped"]), (200, True))
+        self.assertEqual(self.call("GET", "/_uf/inbox?to=drop@inbox.test")[1], [])
+        self.assertEqual(len(self.call("GET", "/_uf/inbox?to=keep@inbox.test")[1]), 1)
+        text = json.dumps(self.call("GET", "/_uf/requests")[1])
+        self.assertNotIn("drop@inbox.test", text)
+        self.assertIn("keep@inbox.test", text)
+        self.assertEqual(len(self.call("GET", "/_uf/requests?path=/hooks/scoped-keep")[1]), 1)
+
+    def test_scoped_delete_by_path_leaves_other_paths_and_mail(self):
+        self.mail("pathkeep@inbox.test")
+        self.addCleanup(self.call, "DELETE", "/_uf/requests?path=/hooks/path-b")
+        self.call("POST", "/hooks/path-a", {"event": "a"})
+        self.call("POST", "/hooks/path-b", {"event": "b"})
+        self.call("DELETE", "/_uf/requests?path=/hooks/path-a")
+        self.assertEqual(self.call("GET", "/_uf/requests?path=/hooks/path-a")[1], [])
+        self.assertEqual(len(self.call("GET", "/_uf/requests?path=/hooks/path-b")[1]), 1)
+        self.assertEqual(len(self.call("GET", "/_uf/inbox?to=pathkeep@inbox.test")[1]), 1)
+
+
+class StartupTest(unittest.TestCase):
+    def start(self, *extra):
+        port = free_port()
+        proc = subprocess.Popen([sys.executable, SCRIPT, "--port", str(port), *extra],
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.addCleanup(self.stop, proc)
+        return port, proc
+
+    @staticmethod
+    def stop(proc):
+        if proc.poll() is None:
+            proc.terminate()
+        proc.wait(timeout=5)
+        proc.stdout.close()
+        proc.stderr.close()
+
+    def wait_up(self, port):
+        for _ in range(50):
+            try:
+                urllib.request.urlopen(f"http://127.0.0.1:{port}/_uf/health", timeout=1)
+                return
+            except OSError:
+                time.sleep(0.1)
+        self.fail("ct-double did not start")
+
+    def test_record_file_is_owner_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            record = os.path.join(tmp, "requests.jsonl")
+            port, _ = self.start("--record", record)
+            self.wait_up(port)
+            self.assertEqual(os.stat(record).st_mode & 0o777, 0o600)
+            with self.assertRaises(urllib.error.HTTPError):  # unmatched route: 404, still recorded
+                urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{port}/x", data=b"{}", method="POST"))
+            with open(record, encoding="utf-8") as handle:
+                self.assertEqual(len(handle.readlines()), 1)
+            self.assertEqual(os.stat(record).st_mode & 0o777, 0o600)
+
+    def test_existing_record_file_is_tightened(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            record = os.path.join(tmp, "requests.jsonl")
+            with open(record, "w"):
+                pass
+            os.chmod(record, 0o644)
+            port, _ = self.start("--record", record)
+            self.wait_up(port)
+            self.assertEqual(os.stat(record).st_mode & 0o777, 0o600)
+
+    def test_non_loopback_host_prints_a_warning(self):
+        port, proc = self.start("--host", "0.0.0.0")
+        self.wait_up(port)
+        proc.terminate()
+        _, err = proc.communicate(timeout=5)
+        self.assertIn("warning", err.lower())
+        self.assertIn("0.0.0.0", err)
+
+    def test_loopback_host_prints_no_warning(self):
+        port, proc = self.start("--host", "127.0.0.1")
+        self.wait_up(port)
+        proc.terminate()
+        _, err = proc.communicate(timeout=5)
+        self.assertNotIn("warning", err.lower())
+
 
 if __name__ == "__main__":
     unittest.main()
