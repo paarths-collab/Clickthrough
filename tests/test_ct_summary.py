@@ -405,6 +405,16 @@ class JUnitTests(unittest.TestCase):
             cli("--input", str(src), "--junit", str(out), "--markdown", os.path.join(tmp, "o.md"))
             self.assertEqual(ET.parse(out).getroot().find("testsuite").get("failures"), "2")
 
+    def test_cli_creates_missing_parent_folders_for_the_junit_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "r.json"
+            src.write_text(json.dumps(checker_json("READY")))
+            junit = Path(tmp) / "some" / "new" / "dir" / "j.xml"
+            done = cli("--input", str(src), "--junit", str(junit), "--markdown", os.path.join(tmp, "o.md"))
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertNotIn("cannot write output", done.stderr)
+            self.assertEqual(ET.parse(junit).getroot().find("testsuite").get("failures"), "0")
+
 
 class TemplateTests(unittest.TestCase):
     @classmethod
