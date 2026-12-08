@@ -48,6 +48,14 @@ class CollectRunTests(unittest.TestCase):
         copied = sorted(p.name for p in (self.run_dir / "raw").iterdir())
         self.assertEqual(copied, [SESSION + ".agent-1.jsonl"])
 
+    def test_every_subagent_log_of_the_session_is_collected(self):
+        for name in ("agent-1", "agent-2"):
+            self.write_log(self.logs / SESSION / "subagents" / (name + ".jsonl"), self.project)
+        r = self.collect()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        copied = sorted(p.name for p in (self.run_dir / "raw").iterdir())
+        self.assertEqual(copied, [SESSION + ".agent-1.jsonl", SESSION + ".agent-2.jsonl"])
+
     def test_subagent_log_of_another_project_is_not_collected(self):
         self.write_log(self.logs / SESSION / "subagents" / "agent-1.jsonl", self.tmp / "other")
         r = self.collect()

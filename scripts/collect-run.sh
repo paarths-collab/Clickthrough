@@ -111,6 +111,15 @@ collect_claude() {
   esac
   cp "$file" "$out/$dest"
   copied=1
+  case "$file" in
+    */subagents/*)
+      # A run can use several subagents: take every log of the same session.
+      local sibling sid
+      sid="$(basename "$(dirname "$(dirname "$file")")")"
+      for sibling in "$(dirname "$file")"/*.jsonl; do
+        if [ "$sibling" != "$file" ] && [ -f "$sibling" ]; then cp "$sibling" "$out/$sid.$(basename "$sibling")"; fi
+      done ;;
+  esac
   # Subagent transcripts and large tool results sit in a folder named after the session.
   side="${file%.jsonl}"
   if [ -d "$side" ]; then cp -R "$side" "$out/"; fi
