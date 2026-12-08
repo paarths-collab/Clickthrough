@@ -35,6 +35,10 @@ Read `.clickthrough/guide.md` now. Its rules apply to everything below.
      `ct-evaluate` in recheck mode. `ct.py recheck` lists the flows that need
      running: every flow that has not passed, and every pass whose receipt is
      stale, missing or unverified. A changed product invalidates the old receipts.
+     Flows that have tests rerun in one command:
+     `ct-parallel.py --needs-run --new-run --gate --update --target local --environment '<stack, data>' -- python3 '{test_file}'`
+     (`--affected-since REF` instead of `--needs-run` checks only what a change
+     touched; that is a change check, not a release verdict).
    - `fix`: the request says "fix", "resolve" or "repair". Run the audit
      first if there is no report for this commit, then follow `ct-fix`.
      Fixing is builder work: say that a fresh session should run

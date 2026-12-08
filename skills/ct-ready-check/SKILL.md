@@ -45,7 +45,10 @@ session with `ct-run`.
    has a registry, `python3 .clickthrough/bin/ct-affected.py --since-receipts`
    lists the registered flows changed since they last ran (`--base origin/main`
    for a pull request); `CANNOT NARROW` means it
-   cannot tell, so walk every P0 flow.
+   cannot tell, so walk every P0 flow. Flows that already have tests rerun in
+   one command: `ct-parallel.py --affected-since origin/main --new-run --gate --update --target local --environment '<stack, data>' -- python3 '{test_file}'`
+   (or pipe `ct-affected.py --since-receipts --json` into `ct-parallel.py -`).
+   Its result is a change check, not a release verdict.
 3. **Walk each goal as the user.** Start where they start. Do what they
    do. Then check the result, not the message: come back later (refresh,
    rerun, relaunch), look from anyone else who should or must not see it,

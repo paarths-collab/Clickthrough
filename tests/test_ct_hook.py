@@ -98,7 +98,8 @@ class HookTest(unittest.TestCase):
             self.assertEqual(result['decision'], 'block')
             self.assertIn('F1', result['reason'])
             self.assertIn('stale', result['reason'])
-            self.assertIn('python3 .clickthrough/bin/ct.py recheck', result['reason'])
+            self.assertIn('python3 .clickthrough/bin/ct-parallel.py --needs-run --new-run --gate', result['reason'])
+            self.assertNotIn('re-run each listed flow', result['reason'])
             self.assertEqual(self.hook(root), {})  # same fingerprint: never block twice
             self.assertEqual((ct / 'flows.yaml').read_text(), registry)  # the hook only reads
             (root / 'value.txt').write_text('broken again')
@@ -134,6 +135,53 @@ class HookTest(unittest.TestCase):
                 result = self.hook(root)
                 self.assertNotIn('decision', result)
                 self.assertIn('unverified', result['systemMessage'])
+
+    def test_a_slow_runner_does_not_turn_a_stale_flow_into_an_allow(self):
+        # ct.py resume can take longer than the hook's limit on a large registry; the hook
+        # must not depend on it (it once timed out and allowed the stop).
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ct = self.ready_project(root)
+            self.assertEqual(self.hook(root), {})
+            (ct / 'bin/ct.py').write_text('import time\ntime.sleep(60)\n')
+            (root / 'value.txt').write_text('broken')
+            result = self.hook(root, CT_HOOK_TIMEOUT='20')
+            self.assertEqual(result.get('decision'), 'block', result)
+            self.assertIn('F1', result['reason'])
+
+    def test_an_installed_runner_without_stale_flows_still_blocks(self):
+        # A tree on an older pack: its ct.py resume prints no stale_flows. The hook still sees
+        # the stale flow (the checker's own report) and, once recorded fail, the failing one.
+        old_resume = "import json\nprint(json.dumps({'errors': [], 'flows': [], 'next_flows': []}))\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ct = self.ready_project(root)
+            self.assertEqual(self.hook(root), {})
+            (ct / 'bin/ct.py').write_text(old_resume)
+            (root / 'value.txt').write_text('broken')
+            result = self.hook(root)
+            self.assertEqual(result.get('decision'), 'block', result)
+            self.assertIn('stale evidence', result['reason'])
+            self.assertIn('F1', result['reason'])
+            registry = yaml.safe_load((ct / 'flows.yaml').read_text())
+            registry['flows'][0].update(status='fail', failure_class='PRODUCT_BUG', finding='value is wrong')
+            (ct / 'flows.yaml').write_text(yaml.safe_dump(registry))
+            result = self.hook(root)
+            self.assertEqual(result.get('decision'), 'block', result)
+            self.assertIn('failing: F1', result['reason'])
+
+    def test_a_pass_whose_receipt_is_gone_blocks_as_stale(self):
+        # Not one of the three error phrases: found by the gate's receipt test, as ct.py resume does.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ct = self.ready_project(root)
+            self.assertEqual(self.hook(root), {})
+            receipt = yaml.safe_load((ct / 'flows.yaml').read_text())['flows'][0]['last_run']['result']
+            (root / receipt).unlink()
+            result = self.hook(root)
+            self.assertEqual(result.get('decision'), 'block', result)
+            self.assertIn('stale evidence', result['reason'])
+            self.assertIn('F1', result['reason'])
 
     def test_failing_flow_blocks(self):
         with tempfile.TemporaryDirectory() as tmp:
