@@ -49,7 +49,7 @@ class Fixture:
         else:
             receipt['steps'] = [{'do': 'open the page', 'saw': 'the page'}]
             if passed:
-                (directory / 'shot.png').write_bytes(b'png')
+                (directory / 'shot.png').write_bytes(b'\x89PNG\r\n\x1a\n' + b'fixture')
                 files.add(str((directory / 'shot.png').relative_to(self.root)))
         receipt['artifacts'] = hash_artifacts(self.root, files)
         atomic_json(directory / 'result.json', receipt)
@@ -327,6 +327,64 @@ class BugFixTest(HistoryTestCase):
         self.assertIn('flows', data['not_assessable'][1]['missing'][0])
         text, _ = self.fx.run('bugs')
         self.assertIn('not assessed', text.stdout)
+
+    def test_agent_reported_receipts_alone_never_verify_a_fix(self):
+        self.fx.receipt('found', 'F1', 'fail', product='P1', minute=0, source='agent_reported')
+        self.fx.receipt('fix', 'F1', 'pass', product='P2', minute=10, source='agent_reported')
+        data = self.bug()
+        self.assertEqual(data['bugs'][0]['verdict'], 'fix_agent_reported_only')
+        out, _ = self.fx.run('bugs')
+        self.assertNotIn('fix verified', out.stdout)
+        self.assertIn('only agent-reported', out.stdout)
+
+    def test_an_agent_reported_pass_after_an_executed_fail_is_not_verified(self):
+        self.fx.receipt('found', 'F1', 'fail', product='P1', minute=0)
+        self.fx.receipt('fix', 'F1', 'pass', product='P2', minute=10, source='agent_reported')
+        self.assertEqual(self.bug()['bugs'][0]['verdict'], 'fix_agent_reported_only')
+
+    def test_executed_receipts_verify_even_when_agent_reports_are_mixed_in(self):
+        self.fx.receipt('found', 'F1', 'fail', product='P1', minute=0)
+        self.fx.receipt('found', 'F1', 'fail', product='P1', minute=1, source='agent_reported')
+        self.fx.receipt('fix', 'F1', 'pass', product='P2', minute=10, source='agent_reported')
+        self.fx.receipt('fix', 'F1', 'pass', product='P2', minute=11)
+        result = self.bug()['bugs'][0]['flows']['F1']
+        self.assertEqual(result['verdict'], 'fix_verified')
+        self.assertEqual(result['failing_before_fix']['evidence_source'], 'executed')
+        self.assertEqual(result['passing_after_fix']['evidence_source'], 'executed')
+
+    def test_a_failure_on_the_fixed_product_before_the_pass_is_unstable_not_verified(self):
+        self.fx.receipt('found', 'F1', 'fail', product='P1', minute=0)
+        self.fx.receipt('fix', 'F1', 'fail', product='P2', minute=10)
+        self.fx.receipt('again', 'F1', 'fail', product='P2', minute=11)
+        self.fx.receipt('again2', 'F1', 'pass', product='P2', minute=12)
+        data = self.bug()
+        self.assertEqual(data['bugs'][0]['verdict'], 'fixed_but_unstable')
+        self.assertEqual(data['bugs'][0]['flows']['F1']['failing_on_fixed_product']['run_id'], 'fix')
+        self.assertEqual(self.flow()['stability']['label'], 'flaky')
+        out, _ = self.fx.run('bugs')
+        self.assertIn('unstable', out.stdout)
+        self.assertNotIn('fix verified', out.stdout)
+
+    def test_an_agent_reported_pass_needs_a_real_capture_under_its_run(self):
+        directory = self.fx.receipt('r0', 'F1', 'pass', source='agent_reported')
+        self.assertEqual(self.flow()['valid_receipts'], 1)
+        # A renamed text file is not an image, whatever its suffix.
+        (directory / 'shot.png').write_bytes(b'just a note')
+        path = directory / 'result.json'
+        data = json.loads(path.read_text())
+        data['artifacts'] = hash_artifacts(self.fx.root, [a['path'] for a in data['artifacts']])
+        path.write_text(json.dumps(data))
+        flow = self.flow()
+        self.assertEqual(flow['valid_receipts'], 0)
+        self.assertIn('no capture', '; '.join(flow['invalid_receipts'][0]['problems']))
+        # A real image saved outside the run folder does not count either.
+        elsewhere = self.fx.root / 'shots'
+        elsewhere.mkdir()
+        (elsewhere / 'shot.png').write_bytes(b'\x89PNG\r\n\x1a\n' + b'fixture')
+        data['artifacts'] = hash_artifacts(self.fx.root, [a['path'] for a in data['artifacts']
+                                                           if not a['path'].endswith('.png')] + ['shots/shot.png'])
+        path.write_text(json.dumps(data))
+        self.assertEqual(self.flow()['valid_receipts'], 0)
 
     def test_invalid_receipts_cannot_prove_a_fix(self):
         self.fx.receipt('found', 'F1', 'fail', product='P1', minute=0)

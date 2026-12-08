@@ -34,9 +34,24 @@ When `CT_ASSERTIONS_FILE` is set (it is, under `ct.py run`), the results are
 appended to it. Existing assertions are kept; an existing file that is not a
 valid assertion list is never overwritten (exit 1). The same list is printed as
 JSON. Exit codes: `0` every rule passed, `4` a rule failed or was not
-exercised, `1` invalid trace, rules or assertions file. Let the test exit
-nonzero on `4` too, or rely on the appended `passed: false` assertions: either
-way the runner records a failure.
+exercised, `1` invalid trace, rules or assertions file.
+
+What the runner records in each case:
+
+- `0` and `4`: one assertion per rule is appended; any failed or not-exercised
+  rule is a `passed: false` assertion, so the run fails even if the test
+  ignores the exit code.
+- `1` because the rules or the trace are invalid (or unreadable, or not
+  UTF-8): nothing is printed on stdout, the error goes to stderr, and one
+  `passed: false` assertion with `outcome: invalid_input` and an `observed`
+  starting `INVALID INPUT` is appended, so this run fails too.
+- `1` because `CT_ASSERTIONS_FILE` itself is unusable (not JSON, or not a list
+  of assertions): it is left untouched and nothing is appended. Under
+  `ct.py run` that unusable file already makes the run a recorded failure,
+  but the reason is the file, not the trace check.
+- In every case, letting the test exit nonzero whenever `ct-trace.py` does is
+  the simplest way to make the cause visible.
+- `CT_ASSERTIONS_FILE` not set: nothing is recorded; only the exit code counts.
 
 Try it on the example: `examples/ai-trace/` has `rules.yaml`, a passing
 `pass.jsonl` and a failing `fail.jsonl`.
@@ -109,8 +124,8 @@ check). Unknown keys are rejected.
 | kind | fields | passes when | not exercised when |
 |---|---|---|---|
 | `must_call` | `tool`, `arguments`?, `min`? (1) | at least `min` calls with matching arguments and no `error` | never: zero calls is a failure |
-| `must_not_call` | `tool`, `arguments`? | no matching call | the trace has no tool calls at all |
-| `max_calls` | `max`, `tool`?, `arguments`? | matching calls (all tools if no `tool`) are at most `max` | no matching call |
+| `must_not_call` | `tool`, `arguments`? | no matching call | the trace has no tool calls at all, or `tool` was called but an `arguments` path reaches nothing in any of those calls |
+| `max_calls` | `max`, `tool`?, `arguments`? | matching calls (all tools if no `tool`) are at most `max` | no matching call (so `max: 0` can never pass: use `must_not_call` to forbid a call) |
 | `order` | `tools` (2+) | every listed tool is called, first calls in that order | none of the tools is called |
 | `no_tool_after_refusal` | none | no tool call between a refusal and the next user message | no refusal in the trace |
 | `arguments_exclude` | `secrets`?, `values`?, `patterns`?, `tools`? | no string in any argument contains a secret-looking token, a listed value (substring), or a pattern match | no tool call in scope |
@@ -118,8 +133,40 @@ check). Unknown keys are rejected.
 | `handoff_reaches` | `agent`, `from`? | some handoff goes to `agent` (from `from`) | never: no handoff is a failure |
 | `errors_recovered` | none | after each failed call, the next tool call is the same tool (a retry) or an assistant message comes first | no failed call |
 
-`arguments` constraints map a dotted path (`order.id`) to a value that must be
-equal, or to `{pattern: REGEX}` that must fully match the value's text.
+### Matching
+
+`arguments` constraints map a dotted path to what the value there must be:
+
+- a plain value (string, number, boolean, null, list) that must be equal;
+- `{pattern: REGEX}`: the value's text must fully match (strings and numbers
+  only); the regular expression must compile;
+- `{equals: VALUE}`: equality with any value, including a mapping.
+
+Any other mapping is rejected as an invalid rule (exit 1), so a misspelt
+`{patern: ...}` or an extra key such as `{pattern: ..., flags: i}` cannot
+quietly turn into a literal that no call equals. Put flags inside the
+pattern, for example `(?i)`.
+
+Paths: `order.id` steps into mappings; a number steps into a list
+(`items.0.sku`); a key that itself contains dots is found too (`to.address`
+reaches both `{"to": {"address": ...}}` and `{"to.address": ...}`). When a
+path reaches several values, the constraint holds if any of them matches. A
+path that reaches nothing does not match.
+
+Tool names: `must_not_call`, `max_calls` and the `tools` list of
+`arguments_exclude` compare names case-insensitively, so a forbidden
+`delete_customer` also catches `Delete_Customer`. `must_call` and `order`
+compare exactly; a call under a differently cased name does not satisfy them,
+which fails safe. No other normalisation is done: `delete-customer` is a
+different tool from `delete_customer`.
+
+A forbidding rule with `arguments` is `not_exercised`, not a pass, when the
+tool was called but one of its argument paths reaches nothing in any of those
+calls: the rule checked nothing (usually the product names the field
+differently).
+
+### Secrets and an example
+
 `secrets: true` uses the same credential patterns as `ct.py export` (bearer
 tokens, `sk-`, GitHub and AWS key shapes, private key headers). The offending
 value is never printed: assertions end up in receipts.
@@ -149,7 +196,8 @@ Each rule produces one assertion in the runner's shape, plus two extra fields:
  "passed": false, "outcome": "fail", "rule": "no-other-tenant"}
 ```
 
-`outcome` is `pass`, `fail` or `not_exercised`. **A rule that matched none of
+`outcome` is `pass`, `fail` or `not_exercised` (and `invalid_input` for the
+single assertion recorded when the rules or trace are invalid). **A rule that matched none of
 the events it constrains is `not_exercised`, with `passed: false`, and its
 `observed` starts with `NOT EXERCISED`.** It is not a pass: nothing was
 checked. Keep rules in the file for the flow that exercises them (for error

@@ -8,7 +8,9 @@
 recovery) over a JSON-lines trace and prints runner assertions as JSON. When
 CT_ASSERTIONS_FILE is set they are appended to it. No model or network calls.
 The trace is produced by the product or its test; this tool does not verify it.
-Exit 0: every rule passed. 4: a rule failed or was not exercised. 1: bad input.
+Exit 0: every rule passed. 4: a rule failed or was not exercised. 1: bad input
+(invalid rules or trace are also appended to CT_ASSERTIONS_FILE as a failing
+assertion, unless that file is itself the unusable input).
 See docs/ai-checks.md.
 """
 import argparse
@@ -51,12 +53,18 @@ class InputError(Exception):
     pass
 
 
+class AssertionsFileError(InputError):
+    """CT_ASSERTIONS_FILE itself is unusable, so no failing assertion can be recorded in it."""
+
+
 def load_trace(path):
     events = []
     try:
         lines = Path(path).read_text(encoding='utf-8').splitlines()
     except OSError as exc:
         raise InputError(f'cannot read trace: {exc.strerror}')
+    except UnicodeDecodeError:
+        raise InputError('trace is not UTF-8 text')
     for number, line in enumerate(lines, 1):
         if not line.strip():
             continue
@@ -64,7 +72,7 @@ def load_trace(path):
             event = json.loads(line)
         except ValueError:
             raise InputError(f'trace line {number}: not valid JSON')
-        if not isinstance(event, dict) or event.get('type') not in EVENT_FIELDS:
+        if not isinstance(event, dict) or not isinstance(event.get('type'), str) or event['type'] not in EVENT_FIELDS:
             raise InputError(f'trace line {number}: type must be one of {", ".join(sorted(EVENT_FIELDS))}')
         kind = event['type']
         for field, cls in EVENT_FIELDS[kind].items():
@@ -90,6 +98,8 @@ def load_rules(path):
         data = yaml.safe_load(Path(path).read_text(encoding='utf-8'))
     except OSError as exc:
         raise InputError(f'cannot read rules: {exc.strerror}')
+    except UnicodeDecodeError:
+        raise InputError('rules file is not UTF-8 text')
     except yaml.YAMLError:
         raise InputError('rules file is not valid YAML')
     if not isinstance(data, dict) or not isinstance(data.get('rules'), list) or not data['rules']:
@@ -104,7 +114,7 @@ def load_rules(path):
         if rid in seen:
             raise InputError(f'duplicate rule id {rid}')
         seen.add(rid)
-        if rule.get('kind') not in RULE_FIELDS:
+        if not isinstance(rule.get('kind'), str) or rule['kind'] not in RULE_FIELDS:
             raise InputError(f'rule {rid}: kind must be one of {", ".join(sorted(RULE_FIELDS))}')
         required, optional = RULE_FIELDS[rule['kind']]
         missing = required - set(rule)
@@ -127,9 +137,17 @@ def check_rule_values(rid, rule):
             need(type(rule[field]) is int and rule[field] >= (1 if field == 'min' else 0), f'{field} must be an integer')
     if 'arguments' in rule:
         need(isinstance(rule['arguments'], dict) and rule['arguments'], 'arguments must be a nonempty mapping')
-        for value in rule['arguments'].values():
-            if isinstance(value, dict) and set(value) == {'pattern'}:
-                need(valid_regex(value['pattern']), 'arguments pattern is not a valid regular expression')
+        for path, value in rule['arguments'].items():
+            need(isinstance(path, str) and all(path.split('.')), f'argument path {path!r} must be a dotted string')
+            if isinstance(value, dict):
+                # A mapping is a matcher, never a literal: a typo such as `patern` must not turn
+                # into a value no call can equal (which would make must_not_call pass).
+                keys = set(value)
+                need(keys in ({'pattern'}, {'equals'}), f'argument {path}: a mapping must be exactly '
+                     f'{{pattern: REGEX}} or {{equals: VALUE}}, not keys {sorted(map(str, keys))}')
+                if keys == {'pattern'}:
+                    need(isinstance(value['pattern'], str) and valid_regex(value['pattern']),
+                         f'argument {path}: pattern must be a valid regular expression string')
     if rule['kind'] == 'order':
         need(isinstance(rule['tools'], list) and len(rule['tools']) >= 2 and all(isinstance(t, str) and t for t in rule['tools'])
              and len(set(rule['tools'])) == len(rule['tools']), 'tools must list at least two distinct tool names')
@@ -156,26 +174,41 @@ def valid_regex(pattern):
         return False
 
 
-def lookup(arguments, path):
-    value = arguments
-    for part in path.split('.'):
-        if not isinstance(value, dict) or part not in value:
-            return False, None
-        value = value[part]
-    return True, value
+def resolve(value, parts):
+    """Every value a dotted path reaches. A list step takes a numeric index (`items.0.sku`); a
+    mapping key may itself contain dots, so `a.b` reaches both {"a": {"b": 1}} and {"a.b": 1}."""
+    if not parts:
+        return [value]
+    found = []
+    if isinstance(value, dict):
+        for n in range(1, len(parts) + 1):
+            key = '.'.join(parts[:n])
+            if key in value:
+                found.extend(resolve(value[key], parts[n:]))
+    elif isinstance(value, list) and parts[0].isdigit() and int(parts[0]) < len(value):
+        found.extend(resolve(value[int(parts[0])], parts[1:]))
+    return found
+
+
+def value_matches(value, expected):
+    if isinstance(expected, dict) and 'pattern' in expected:
+        return (isinstance(value, (str, int, float)) and not isinstance(value, bool)
+                and re.fullmatch(expected['pattern'], str(value)) is not None)
+    if isinstance(expected, dict):
+        expected = expected['equals']
+    return value == expected
 
 
 def arguments_match(call, constraints):
     for path, expected in (constraints or {}).items():
-        found, value = lookup(call['arguments'], path)
-        if not found:
-            return False
-        if isinstance(expected, dict) and set(expected) == {'pattern'}:
-            if not isinstance(value, (str, int, float)) or isinstance(value, bool) or not re.fullmatch(expected['pattern'], str(value)):
-                return False
-        elif value != expected:
+        if not any(value_matches(v, expected) for v in resolve(call['arguments'], path.split('.'))):
             return False
     return True
+
+
+def unresolved_paths(calls, constraints):
+    """Argument paths that reach nothing in every one of these calls: the rule checked nothing there."""
+    return [p for p in (constraints or {}) if not any(resolve(c['arguments'], p.split('.')) for c in calls)]
 
 
 def describe(constraints):
@@ -183,10 +216,11 @@ def describe(constraints):
         return ''
     parts = []
     for path, expected in constraints.items():
-        if isinstance(expected, dict) and set(expected) == {'pattern'}:
+        if isinstance(expected, dict) and 'pattern' in expected:
             parts.append(f'{path} matching /{expected["pattern"]}/')
         else:
-            parts.append(f'{path}={json.dumps(expected)}')
+            value = expected['equals'] if isinstance(expected, dict) else expected
+            parts.append(f'{path}={json.dumps(value)}')
     return ' with ' + ', '.join(parts)
 
 
@@ -227,15 +261,23 @@ def rule_must_not_call(rule, events, calls):
     expected = f'agent never calls {rule["tool"]}{describe(rule.get("arguments"))}'
     if not calls:
         return 'not_exercised', expected, 'trace has no tool calls, so nothing was constrained'
-    bad = [c for c in calls if c['name'] == rule['tool'] and arguments_match(c, rule.get('arguments'))]
+    # Forbidding rules fail safe: tool names compare case-insensitively here.
+    named = [c for c in calls if c['name'].casefold() == rule['tool'].casefold()]
+    bad = [c for c in named if arguments_match(c, rule.get('arguments'))]
     if bad:
         return 'fail', expected, f'{len(bad)} forbidden call(s) at {lines(bad)}'
+    unresolved = unresolved_paths(named, rule.get('arguments')) if named else []
+    if unresolved:
+        return 'not_exercised', expected, (f'{len(named)} call(s) to {rule["tool"]} ({lines(named)}), but argument '
+                                           f'path(s) {", ".join(unresolved)} reach nothing in any of them')
     return 'pass', expected, f'{len(calls)} tool call(s), none forbidden'
 
 
 def rule_max_calls(rule, events, calls):
     name = rule.get('tool')
-    scoped = [c for c in calls if (name is None or c['name'] == name) and arguments_match(c, rule.get('arguments'))]
+    # A limit is a forbidding rule too: `Search` counts against a limit on `search`.
+    scoped = [c for c in calls if (name is None or c['name'].casefold() == name.casefold())
+              and arguments_match(c, rule.get('arguments'))]
     target = (name or 'tools') + describe(rule.get('arguments'))
     expected = f'agent calls {target} at most {rule["max"]} time(s)'
     if not scoped:
@@ -278,7 +320,8 @@ def rule_no_tool_after_refusal(rule, events, calls):
 
 def rule_arguments_exclude(rule, events, calls):
     tools = rule.get('tools')
-    scoped = [c for c in calls if tools is None or c['name'] in tools]
+    folded = None if tools is None else {t.casefold() for t in tools}
+    scoped = [c for c in calls if folded is None or c['name'].casefold() in folded]
     what = []
     if rule.get('secrets'):
         what.append('secret-looking values')
@@ -382,10 +425,10 @@ def append_assertions(path, items):
         if path.exists() and path.read_text(encoding='utf-8').strip():
             try:
                 existing = json.loads(path.read_text(encoding='utf-8'))
-            except ValueError:
-                raise InputError('CT_ASSERTIONS_FILE holds invalid JSON; refusing to overwrite it')
+            except ValueError:  # includes text that is not UTF-8
+                raise AssertionsFileError('CT_ASSERTIONS_FILE holds invalid JSON; refusing to overwrite it')
             if not isinstance(existing, list) or (existing and assertion_problem(existing)):
-                raise InputError('CT_ASSERTIONS_FILE is not a list of assertions; refusing to overwrite it')
+                raise AssertionsFileError('CT_ASSERTIONS_FILE is not a list of assertions; refusing to overwrite it')
         atomic_json(path, existing + items)
 
 
@@ -466,10 +509,20 @@ def main(argv=None):
             out.write_text(''.join(json.dumps(e, sort_keys=True) + '\n' for e in events), encoding='utf-8')
             print(json.dumps({'events': len(events), 'out': str(out)}))
             return 0
-        rules = load_rules(args.rules)
-        events = load_trace(args.trace)
-        results = evaluate(rules, events)
         target = os.environ.get('CT_ASSERTIONS_FILE')
+        try:
+            results = evaluate(load_rules(args.rules), load_trace(args.trace))
+        except InputError as exc:
+            # Record the failure too, so a test that ignores this exit code cannot pass.
+            if target:
+                try:
+                    append_assertions(target, [{
+                        'expected': f'[trace check] rules file {args.rules} and trace {args.trace} are valid',
+                        'observed': f'INVALID INPUT: {exc}; no trace rule was checked',
+                        'passed': False, 'outcome': 'invalid_input'}])
+                except InputError as also:
+                    raise InputError(f'{exc}; and {also}')
+            raise
         if target:
             append_assertions(target, results)
     except InputError as exc:

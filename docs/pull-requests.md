@@ -41,15 +41,29 @@ Four outcomes, never blurred:
 | READY | The checker found every P0 flow passing on current evidence. | 0 |
 | NOT READY | A flow that ran, or a confirmed finding, shows the product failing. | 2 |
 | CANNOT TELL | Evidence is incomplete, stale or invalid. Not a pass, not a confirmed failure. | 2 |
-| ERROR | No trustworthy result: checker missing or crashed, output empty, invalid or self-contradictory. | 1 |
+| ERROR | No trustworthy result: checker missing or crashed, output empty, invalid, wrongly typed or self-contradictory. | 1 |
 
-READY is printed only when the JSON says READY, lists no errors, no unverified
-flow and no open critical or high bug, and the checker's exit status (when known)
-is 0. Anything else is an ERROR summary, never a green one.
+READY is printed only when the JSON says READY, lists no errors, lists at
+least one flow and every flow's status is exactly `pass` or `fail` (the
+checker's meaning of tested; `untested`, `unverified`, `blocked`,
+`likely_broken`, a missing status or any other value is not), lists no open
+critical or high bug and no open blocking review finding, and the checker's
+exit status (when known) is 0. Anything else is an ERROR summary, never a green
+one.
 
-The job summary leads with the verdict, then what is blocking, a table of flows
+The output must also have the shape the checker writes, whatever the verdict:
+`errors` and `warnings` lists of strings, `flows` and `bugs` lists of objects
+whose status, severity, evidence source and finding are text, `coverage`,
+`approvals` and `reviews` objects. A field of the wrong type (for example
+`"errors": "boom"` or a list as a flow status) makes the summary ERROR, exit 1.
+
+The job summary leads with the verdict and, when the checker reported it, its
+independent-review line (`Independent review: ...`). A READY without a current
+evidence review always carries "no current independent review on record" there,
+and in a warning annotation. Then come what is blocking, a table of flows
 (status, and whether the pass was **executed** by a test or **agent-reported**),
-open critical and high bugs, coverage, approvals outstanding and warnings.
+open review findings, open critical and high bugs, coverage, approvals
+outstanding and warnings.
 Annotations (`::error` for blocking items, `::warning` for warnings) are capped at
 10 of each kind, GitHub's per-step display limit. JUnit has one testcase per flow
 plus a `release verdict` case: a flow that is neither passed nor failed is

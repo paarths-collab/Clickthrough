@@ -10,9 +10,13 @@ checker in the project) and writes any of:
 
 Four outcomes, never blurred together: READY, NOT READY, CANNOT TELL (not a pass
 and not a confirmed failure) and ERROR (no trustworthy result: the checker did
-not run, its output is missing or invalid, or it contradicts itself). A READY
-summary is written only when the JSON says READY, is self-consistent, and the
-checker's exit status (when known) agrees.
+not run, its output is missing or invalid, has a field of the wrong type, or
+contradicts itself). A READY summary is written only when the JSON says READY,
+every flow's status is pass or fail (the checker's meaning of tested), nothing
+blocking is listed, and the checker's exit status (when known) agrees. The
+checker's independent-review notice is shown next to the verdict, so READY is
+never presented without "no current independent review on record" when the
+checker said so.
 
 Exit status: 0 READY, 2 NOT READY or CANNOT TELL, 1 ERROR (or an output could not
 be written). It posts nothing to any API and needs no token. Every string that
@@ -37,7 +41,10 @@ SENTENCE = {
                  "product works. This is not a pass, and it is not a confirmed failure either.",
     ERROR: "There is no trustworthy result, so nothing here may be read as a pass.",
 }
-UNVERIFIED = ("untested", "unverified", "blocked", "likely_broken")
+# ct-check.py counts a flow as tested only when its status is pass or fail; any other
+# status (untested, unverified, blocked, likely_broken, missing) keeps it from READY.
+TESTED = ("pass", "fail")
+NO_CURRENT_REVIEW = "no current independent review on record"  # ct-check.py's own wording
 ORDER = {"fail": 0, "likely_broken": 1, "blocked": 2, "unverified": 3, "untested": 4}
 SERIOUS = ("critical", "high")
 MAX_TEXT = 300      # characters of any one registry string
@@ -112,10 +119,67 @@ def dicts(value):
     return [x for x in value if isinstance(x, dict)] if isinstance(value, list) else []
 
 
+def text_or_none(value):
+    return value is None or isinstance(value, str)
+
+
+def shape_problems(data):
+    """Fields that are present with the wrong type. The checker never writes these, so the output
+    was not produced by it, or was altered, and nothing in it can be trusted."""
+    problems = []
+
+    def need(ok, message):
+        if not ok:
+            problems.append("The checker output has " + message + ".")
+    for key in ("errors", "warnings"):
+        if key in data:
+            need(isinstance(data[key], list) and all(isinstance(x, str) for x in data[key]),
+                 "`%s` that is not a list of strings" % key)
+    for key in ("flows", "bugs"):
+        if key in data:
+            need(isinstance(data[key], list) and all(isinstance(x, dict) for x in data[key]),
+                 "`%s` that is not a list of objects" % key)
+    for f in dicts(data.get("flows")):
+        need(isinstance(f.get("id"), (str, int)) and not isinstance(f.get("id"), bool), "a flow without an id")
+        need(all(text_or_none(f.get(k)) for k in ("status", "evidence_source", "finding")),
+             "a flow whose status, evidence_source or finding is not text")
+    for b in dicts(data.get("bugs")):
+        need(text_or_none(b.get("status")) and text_or_none(b.get("severity")), "a bug whose status or severity is not text")
+    for key in ("coverage", "approvals"):
+        if key in data:
+            need(isinstance(data[key], dict), "`%s` that is not an object" % key)
+    reviews = data.get("reviews")
+    if reviews is not None:
+        need(isinstance(reviews, dict), "`reviews` that is not an object")
+        if isinstance(reviews, dict):
+            need(isinstance(reviews.get("status"), str) and text_or_none(reviews.get("notice")),
+                 "a `reviews` block without a text status and notice")
+            for key in ("open_blocking", "open_other"):
+                need(isinstance(reviews.get(key, []), list) and all(isinstance(x, dict) for x in reviews.get(key, [])),
+                     "`reviews.%s` that is not a list of objects" % key)
+    return problems
+
+
+def review_notice(reviews):
+    """The line that says whether an independent review is on record; never empty when none is current."""
+    if not reviews:
+        return ""
+    notice = reviews.get("notice") or ""
+    if reviews.get("status") != "current" and NO_CURRENT_REVIEW not in notice:
+        notice = NO_CURRENT_REVIEW + (": " + notice if notice else "")
+    return notice
+
+
+def open_review_findings(reviews):
+    found = dicts((reviews or {}).get("open_blocking")) + dicts((reviews or {}).get("open_other"))
+    return ["%s (%s): %s" % (f.get("finding"), f.get("severity") or "no severity", f.get("statement") or "no statement")
+            for f in found]
+
+
 def interpret(text, exit_code=None, stderr=""):
     """Turn the checker's stdout (and exit status, if known) into a result dict."""
     result = {"kind": ERROR, "verdict": "", "problems": [], "errors": [], "warnings": [], "flows": [],
-              "coverage": {}, "bugs": [], "approvals": {}, "exit_code": exit_code, "stderr": stderr}
+              "coverage": {}, "bugs": [], "approvals": {}, "reviews": None, "exit_code": exit_code, "stderr": stderr}
     problems = result["problems"]
     data = None
     if not text or not text.strip():
@@ -137,10 +201,15 @@ def interpret(text, exit_code=None, stderr=""):
     if kind is None:
         problems.append("The checker output has no recognised verdict.")
         return result
+    shape = shape_problems(data)
+    if shape:
+        problems.extend(shape)
+        return result
     result.update(verdict=verdict, errors=strings(data.get("errors")), warnings=strings(data.get("warnings")),
                   flows=dicts(data.get("flows")), bugs=dicts(data.get("bugs")),
                   coverage=data.get("coverage") if isinstance(data.get("coverage"), dict) else {},
-                  approvals=data.get("approvals") if isinstance(data.get("approvals"), dict) else {})
+                  approvals=data.get("approvals") if isinstance(data.get("approvals"), dict) else {},
+                  reviews=data.get("reviews"))
     if kind == READY:
         serious = [b for b in result["bugs"] if b.get("status") in ("open", "wont_fix") and b.get("severity") in SERIOUS]
         if result["errors"]:
@@ -149,10 +218,12 @@ def interpret(text, exit_code=None, stderr=""):
             problems.append("The JSON says READY but the checker exited with status %s." % exit_code)
         if not result["flows"]:
             problems.append("The JSON says READY but lists no flows.")
-        if any(f.get("status") in UNVERIFIED for f in result["flows"]):
-            problems.append("The JSON says READY but lists flows that were never verified.")
+        if any(f.get("status") not in TESTED for f in result["flows"]):
+            problems.append("The JSON says READY but lists flows that were never verified (status not pass or fail).")
         if serious:
             problems.append("The JSON says READY but lists open critical or high bugs.")
+        if result["reviews"] and dicts(result["reviews"].get("open_blocking")):
+            problems.append("The JSON says READY but lists open blocking review findings.")
     if problems:
         return result
     result["kind"] = kind
@@ -203,7 +274,7 @@ def flow_order(flow):
     status = flow.get("status")
     if status == "pass":
         return 6 if flow_evidence(flow) == "executed" else 5
-    return ORDER.get(status, 4)
+    return ORDER.get(status, 4) if isinstance(status, str) else 4
 
 
 def serious_bugs(result):
@@ -250,6 +321,11 @@ def render_markdown(result):
 
     out.append("Checker verdict: **%s**" % md(result["verdict"]))
     out.append("")
+    notice = review_notice(result["reviews"])
+    if notice:
+        # Next to the verdict, so nobody reads READY as independently reviewed.
+        out.append("Independent review: " + md(notice, 400))
+        out.append("")
     if kind == READY and any(flow_evidence(f) == "agent-reported" for f in result["flows"]):
         out.append("Some passes were reported by an agent with its own tools and were not executed by a test. "
                    "They are marked below and were accepted explicitly.")
@@ -276,6 +352,13 @@ def render_markdown(result):
     else:
         out.append("No flows were reported.")
     out.append("")
+
+    findings = open_review_findings(result["reviews"])
+    if findings:
+        out.append("### Open review findings")
+        out.append("")
+        out.extend(bullets(findings))
+        out.append("")
 
     serious = serious_bugs(result)
     if serious:
@@ -336,6 +419,11 @@ def render_annotations(result):
     warnings.extend(result["warnings"])
     if kind == READY and any(flow_evidence(f) == "agent-reported" for f in result["flows"]):
         warnings.insert(0, "Some passes were agent-reported, not executed by a test")
+    notice = review_notice(result["reviews"])
+    if kind != ERROR and notice and result["reviews"].get("status") != "current" and notice not in warnings:
+        warnings.insert(0, notice)
+    if kind != ERROR:
+        warnings.extend("Open review finding " + f for f in open_review_findings(result["reviews"]))
     lines = []
     shown = errors[:MAX_ANNOTATIONS]
     for i, message in enumerate(shown):
