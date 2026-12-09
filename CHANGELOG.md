@@ -275,4 +275,6 @@ The Claude Code Stop hook example (and so `install.sh --with-hook`) now runs
 message, as the Cursor and Codex examples do. Before, a missing script made
 `python3` exit 2, which Claude Code treats as a block, so the agent was sent
 back with python's error. An entry written by an earlier install is not
-replaced.
+replaced. docs/hooks.md now says that Claude Code shows an intended block as
+"stop hook problem", and that a worktree change made by a chained `cd` command
+that fails is not checked.

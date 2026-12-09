@@ -121,6 +121,18 @@ input fields). So the root is resolved in this order:
    `${CLAUDE_PROJECT_DIR}`;
 3. otherwise the same search from the hook process's own working directory.
 
+Seen live (Claude Code 2.1.337, December 2026): when a chained command such as
+`cd <worktree> && <edit> && <something that fails>` exits non-zero, the edit is
+made in the worktree but the worktree change is not checked. In the live run
+the hook allowed the stop and wrote no state file in the worktree: Claude Code
+had not moved the session's working directory after the failed command, so the
+`Stop` event's `cwd` still named the main checkout, and the hook checked that.
+The same command with a clean `cd` and no failure was checked in the worktree
+and blocked. This comes from when Claude Code lets the working directory follow
+a `cd`; the hook cannot see the edit.
+Check the worktree yourself after a failed chained command, or `cd` into it in
+a command of its own.
+
 If none has a registry, the hook allows. It fingerprints that project, writes
 `.clickthrough/runs/hook-state.json` there and nowhere else, and runs that
 project's own `.clickthrough/bin/ct-check.py` when it exists, so a worktree on a
@@ -190,6 +202,13 @@ hooks reference documents for `Stop`.
 
 Guarantees:
 
+- What the user sees. A block is the documented `Stop` output, but Claude Code
+  labels it as a stop hook problem. Seen live (Claude
+  Code 2.1.337, `claude -p --output-format stream-json`, December 2026): each
+  intended block also produced a `system` notification with the key
+  `stop-hook-error` and the text "stop hook problem · ctrl+o to see". It is
+  the hook working as intended, not a fault: the agent received the reason as
+  "Stop hook feedback" and carried on. Expand it (ctrl+o) to read the reason.
 - It never blocks twice for the same state, and never blocks when
   `stop_hook_active` is true. Claude Code also limits stop hooks on its own:
   the hooks reference (`Stop` input) says "Claude Code applies an
