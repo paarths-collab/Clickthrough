@@ -206,6 +206,19 @@ class OutcomeTest(Base):
         self.p.complaint(final__evidence=[".clickthrough/runs/R9/x.png"])
         self.assertIn("evidence_outside_run", self.kinds(self.one(3)))
 
+    def test_evidence_spelled_differently_still_matches_the_receipt_artifact(self):
+        evidence = self.p.receipt("R1", "F1")
+        for spelling in ("./" + evidence, evidence.replace("/evidence/", "//evidence/"),
+                         evidence.replace("/evidence/", "/x/../evidence/")):
+            self.p.complaint(final__evidence=[spelling])
+            entry = self.one(0)
+            self.assertEqual((entry["support"], entry["problems"]), ("reproduced_executed", []), spelling)
+
+    def test_evidence_that_climbs_out_of_the_run_folder_is_outside_the_run(self):
+        self.p.receipt("R1", "F1")
+        self.p.complaint(final__evidence=[".clickthrough/runs/R1/../R9/x.png"])
+        self.assertIn("evidence_outside_run", self.kinds(self.one(3)))
+
     def test_a_pruned_run_with_a_ledger_fact_is_reproduced_executed_with_a_note(self):
         evidence = self.p.receipt("R1", "F1")
         snap = subprocess.run([sys.executable, str(SCRIPTS / "ct-history.py"), "--project", str(self.p.root),

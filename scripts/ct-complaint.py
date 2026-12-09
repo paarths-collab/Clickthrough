@@ -47,6 +47,7 @@ input or a refused `new`, 3 problems found. Needs PyYAML.
 import argparse
 import json
 import os
+import posixpath
 import re
 import subprocess
 import sys
@@ -300,6 +301,14 @@ def privacy_findings(doc):
     return found
 
 
+def clean_path(entry):
+    """A project-relative path in one spelling: `./a//b/../c` becomes `a/c`, so equal files compare equal."""
+    entry = posixpath.normpath(entry.strip())
+    while entry.startswith("./"):
+        entry = entry[2:]
+    return entry
+
+
 def evidence_in_scope(entry, run_id):
     return entry.startswith(f".clickthrough/runs/{run_id}/") or entry.startswith(".clickthrough/proof/")
 
@@ -311,7 +320,7 @@ def receipt_artifacts(root, receipt):
         data = json.loads(local_file(root, rel).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
-    return {a.get("path") for a in as_list(data.get("artifacts") if isinstance(data, dict) else None)
+    return {clean_path(a.get("path")) for a in as_list(data.get("artifacts") if isinstance(data, dict) else None)
             if isinstance(a, dict) and isinstance(a.get("path"), str)}
 
 
@@ -345,7 +354,7 @@ def outcome_support(root, doc, receipts, history_error):
         return "invalid_outcome", found, notes
 
     run_id, flow = text(final.get("run_id")), text(links.get("flow"))
-    evidence = [e for e in as_list(final.get("evidence")) if isinstance(e, str) and e.strip()]
+    evidence = [clean_path(e) for e in as_list(final.get("evidence")) if isinstance(e, str) and e.strip()]
     run_s, flow_s = shown(run_id, "final.run_id"), shown(flow, "links.flow")
     if not any(a.get("outcome") == "reproduced" for a in attempts):
         found.append(problem("reproduced_without_attempt", "reproduced needs an attempt with outcome reproduced",
