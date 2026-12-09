@@ -405,9 +405,18 @@ One policy applies to reports and CI:
   the same product and test that observed something: a later run whose steps
   could not run does not take its place, so its bug and failure class stay
   required. `--json` lists them in `not_checked`. `ct.py run` keeps
-  `outcome: not_checked` only from the browser quick check's own result
-  (exit 2 and status `not_checked` in `CT_EVIDENCE_DIR/browser/summary.json`);
-  from any other test it removes the label, warns, and records a failure.
+  `outcome: not_checked` only when the command is the installed browser quick
+  check bound as the flow's test (`ct.py check` from the pack's own scripts or
+  `.clickthrough/bin/`, with the flow's `test_file` as its configuration) and
+  it reported a step that could not run (exit 2 and status `not_checked` in
+  `CT_EVIDENCE_DIR/browser/summary.json`). From any other command, such as the
+  flow's own test or a helper it imports writing that summary, it removes the
+  label, warns, and records a failure. The gate and `ct-history.py` apply the
+  same rule to the command a receipt records, so a receipt whose command is
+  not the bound quick check is a failure whatever its assertions say. Limit:
+  the quick check is recognised by its installed path, so a project that
+  replaces `.clickthrough/bin/ct.py` itself changes what may say
+  "not checked"; that file is under the guard's protected paths.
 - A receipt is bound to the fingerprint of the local checkout, but a pass
   recorded with `--target staging` or `production` says what the deployed
   build did, and nothing ties that build to this checkout. Such a pass does

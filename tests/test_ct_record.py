@@ -442,7 +442,10 @@ class RecordTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             run_id = self.project(root, test_file=True)
-            (root / 'clickthrough-tests/F1.py').write_text(
+            # Only the installed quick check (ct.py check, bound to the flow's test file as its configuration) may
+            # say a step could not run. No browser here: a stand-in at the installed path reports what it reports.
+            (root / '.clickthrough/bin').mkdir()
+            (root / '.clickthrough/bin/ct.py').write_text(
                 "import json, os, sys\nfrom pathlib import Path\nevidence = Path(os.environ['CT_EVIDENCE_DIR'])\n"
                 "Path(os.environ['CT_ASSERTIONS_FILE']).write_text(json.dumps([{'expected': 'saved value is correct', "
                 "'observed': 'not run', 'passed': False, 'outcome': 'not_checked', 'case_ids': ['S1-C1', 'G1-C1']}]))\n"
@@ -450,7 +453,7 @@ class RecordTest(unittest.TestCase):
                 "{'status': 'not_checked'}))\nsys.exit(2)\n")
             out = self.call(root, sys.executable, RUNNER, '--project', str(root), 'run', '--flow', 'F1', '--run-id', run_id,
                             '--target', 'local', '--environment', 'local fixture v1', '--update', '--',
-                            sys.executable, 'clickthrough-tests/F1.py')
+                            sys.executable, '.clickthrough/bin/ct.py', 'check', '--config', 'clickthrough-tests/F1.py')
             self.assertEqual(out.returncode, 2, out.stdout + out.stderr)
             code, result = self.gate(root, '--require-ready', '--accept-agent-reported')
             self.assertEqual(list(result['not_checked']), ['F1'], result)

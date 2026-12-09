@@ -160,6 +160,12 @@ invalid evidence, never a pass, and a failing receipt edited that way still
 counts as a failure. A bug's `fixed_in.run` can no longer be the run named in
 its `found_in.run`.
 
+An outcome `not_checked` (a step that could not run) is honoured only when the
+recorded command is the installed quick check bound as the flow's test. A
+flow's own test, or a helper it imports, that labels a failure `not_checked`
+and writes the quick check's summary is recorded, and read by the gate and the
+history, as a failure.
+
 ### Migration
 
 Reinstall, convert P0 case cards to structured YAML, fill coverage.yaml, regenerate

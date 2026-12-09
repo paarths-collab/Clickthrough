@@ -25,7 +25,7 @@ import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from ct_core import (AGENT_REPORTED, ARTIFACT_TYPES, EXECUTED, assertion_problem, capture_problem,  # noqa: E402
-                     content_digest, content_digests, digest, identity, local_file, not_checked_reasons,
+                     content_digest, content_digests, digest, identity, local_file, unchecked_reasons,
                      recorded_assertions_problem, support_digest_at, support_digests, support_files)
 
 LEDGER = '.clickthrough/history.jsonl'
@@ -215,7 +215,7 @@ def make_fact(root, path):
             'test_sha256': receipt.get('test_sha256') if receipt.get('evidence_source', EXECUTED) == EXECUTED else None,
             'evidence_source': receipt.get('evidence_source', EXECUTED),
             'commit': receipt.get('commit') if isinstance(receipt.get('commit'), str) else None,
-            NOT_CHECKED_FIELD: not_checked_reasons(receipt) is not None,
+            NOT_CHECKED_FIELD: unchecked_reasons(root, receipt) is not None,
             SUPPORT_FIELD: receipt.get(SUPPORT_FIELD) if executed and isinstance(receipt.get(SUPPORT_FIELD), str) else None}
     return fact, None
 

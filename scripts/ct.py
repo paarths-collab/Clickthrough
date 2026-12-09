@@ -415,7 +415,8 @@ def main():
     # does not name it (a different, trivial file) would record its outcome as the flow's.
     # It still runs (and a failure still counts), but the receipt records that it is not bound, and the gate
     # does not count such a pass unless --suite-command declared it.
-    binding_problem = command_binding(root, command, flow.get('test_file'))
+    binding_kind = {}
+    binding_problem = command_binding(root, command, flow.get('test_file'), kind=binding_kind)
     inherited = [name for name in CODE_LOADING_ENV if os.environ.get(name)]
     if binding_problem is None and inherited:
         # Set in the runner's own environment, these load other code before or instead of the test.
@@ -509,12 +510,15 @@ def main():
         problem = 'test assertions may not claim source "runner"; only the runner writes those'
     if problem:
         assertions = [{'expected': 'test records its observed assertions', 'observed': f'{problem}; exit {code}', 'passed': False}]
-    elif any(a.get('outcome') == NOT_CHECKED for a in assertions) and not quick_check_not_checked(attempt, code):
+    elif any(a.get('outcome') == NOT_CHECKED for a in assertions) and not (
+            names_test and binding_kind.get('quick_check') is True and quick_check_not_checked(attempt, code)):
         # "Could not run" takes a failure out of the verdict and needs no bug, so only the browser quick
-        # check's own not-checked result may say it; from any other test it stays an observed failure.
-        print('Clickthrough: warning: the test marked assertions outcome "not_checked", but ct.py check did not report '
-              'a step that could not run (exit 2 and status not_checked in CT_EVIDENCE_DIR/browser/summary.json); '
-              'they are recorded as failures', file=sys.stderr)
+        # check's own not-checked result may say it, and only when the bound command is that quick check;
+        # from any other test it stays an observed failure.
+        print('Clickthrough: warning: the test marked assertions outcome "not_checked", but the command is not the '
+              'installed quick check (ct.py check) bound as this flow\'s test, or it did not report a step that could '
+              'not run (exit 2 and status not_checked in CT_EVIDENCE_DIR/browser/summary.json); they are recorded as '
+              'failures', file=sys.stderr)
         assertions = [{k: v for k, v in a.items() if not (k == 'outcome' and v == NOT_CHECKED)} for a in assertions]
     trace_checks = None
     if trace_spec is not None:

@@ -624,10 +624,12 @@ def interpreter_word(root, word, interpreters=()):
 SHADOWED_MODULES = ('pytest', 'unittest')
 
 
-def command_binding(root, command, test_file, interpreters=()):
+def command_binding(root, command, test_file, interpreters=(), kind=None):
     """None when the recorded command is bound to the flow's test file, else the reason it is not, naming
     the word that kept it from binding. The accepted shapes are listed in docs/runner.md. interpreters are
-    paths that count as the interpreter running ct.py, besides this process's own (sys.executable)."""
+    paths that count as the interpreter running ct.py, besides this process's own (sys.executable). A dict
+    passed as kind gets 'quick_check': True when the command is bound as the installed browser quick check."""
+    kind = {} if kind is None else kind
     if not isinstance(command, list) or not command or not all(isinstance(a, str) for a in command):
         return 'the command is not a list of words'
     if not isinstance(test_file, str) or not test_file:
@@ -753,7 +755,8 @@ def command_binding(root, command, test_file, interpreters=()):
     if allowed_programs is None and same(words[0]):
         return None  # the test file itself is the program; its arguments are its own
     if program in QUICK_CHECK_SCRIPTS and allowed_programs is None:
-        return None if quick_check_binds(root, words[0], rest, same) else \
+        kind['quick_check'] = quick_check_binds(root, words[0], rest, same)
+        return None if kind['quick_check'] else \
             'the quick check is not the installed ct.py check with its configuration as the test file'
     if path_problem(words[0]):
         return path_problem(words[0])
@@ -780,7 +783,8 @@ def command_binding(root, command, test_file, interpreters=()):
                 return runner('unittest', args, 'python -m unittest', module_match)
             return f'python -m {module} is not an accepted test runner (pytest, unittest)'
         if Path(rest[index]).name in QUICK_CHECK_SCRIPTS:
-            return None if quick_check_binds(root, rest[index], rest[index + 1:], same) else \
+            kind['quick_check'] = quick_check_binds(root, rest[index], rest[index + 1:], same)
+            return None if kind['quick_check'] else \
                 'the quick check is not the installed ct.py check with its configuration as the test file'
         if same(rest[index]):
             return None
@@ -947,6 +951,24 @@ def observation(assertions, field, ident):
         if found != 'clock':
             found = 'clock' if a.get('flag') == BROWSER_CLOCK_ONLY else 'visual'
     return found
+
+
+def bound_as_quick_check(root, command, test_file, interpreters=()):
+    """Whether a command is bound to the flow's test file as the installed browser quick check (`ct.py check`
+    with that file as its configuration): the only command whose "could not run" ct.py run keeps."""
+    kind = {}
+    return command_binding(root, command, test_file, interpreters, kind) is None and kind.get('quick_check') is True
+
+
+def unchecked_reasons(root, receipt):
+    """not_checked_reasons for a receipt in a project: only when the receipt's recorded command is bound as the
+    quick check for its test file. From any other command an outcome "not_checked" is a failure: a test or
+    helper that writes it (and the quick check's summary) must not take a failure out of the verdict."""
+    reasons = not_checked_reasons(receipt)
+    if reasons is None or receipt.get('test_file_in_command') is False:
+        return None
+    return reasons if bound_as_quick_check(root, receipt.get('command'), receipt.get('test_file'),
+                                           (receipt.get('ct_interpreter'),)) else None
 
 
 def not_checked_reasons(receipt):
@@ -1479,7 +1501,7 @@ def executed_failures(root):
             except (OSError, ValueError):
                 receipt = None
             state = 'invalid' if entry['problems'] or not isinstance(receipt, dict) \
-                else not_checked_reasons(receipt) is not None
+                else unchecked_reasons(root, receipt) is not None
         else:
             state = None
         entry['unchecked'] = history.unchecked(entry['ledger_not_checked'], state)

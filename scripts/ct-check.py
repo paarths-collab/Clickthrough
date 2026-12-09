@@ -22,7 +22,7 @@ import argparse
 import builtins
 from ct_core import (AGENT_REPORTED, BROWSER_CLOCK_ONLY, visual_flag_options, CAPTURE_TYPES, CATEGORIES, TRACE_RULES, trace_rules_outcome,
                      trace_rules_problem, EXECUTED, command_binding, BINDING_DOC, content_digests, digest, redact, identity, evidence_errors,
-                     executed_failures, item_pattern, load_review, local_file, match_pattern, not_checked_reasons,
+                     executed_failures, item_pattern, load_review, local_file, match_pattern, unchecked_reasons,
                      observation, product_files, read_receipt, receipt_source, support_digests, surface_patterns)
 import hashlib
 import json
@@ -960,7 +960,7 @@ def main():
         for f in flows:
             fid, status = f.get("id"), f.get("status")
             receipt = read_receipt(root, f) if status in ("pass", "fail") else None
-            if status == "fail" and not_checked_reasons(receipt) is not None \
+            if status == "fail" and unchecked_reasons(root, receipt) is not None \
                     and ledgered_failure(f).get("ledger_not_checked") is not False:
                 earlier = observed_before(f, receipt)
                 if earlier:
@@ -970,7 +970,7 @@ def main():
                 else:
                     # A step that could not run is not an observed failure (docs/quickstart.md): the flow is
                     # reported as not checked, needs no bug, and can never count as a pass.
-                    not_checked[fid] = not_checked_reasons(receipt)
+                    not_checked[fid] = unchecked_reasons(root, receipt)
                     warn(f"{fid}: not checked, not failed: {'; '.join(not_checked[fid][:3])}. Nothing about the "
                          "product was observed; rerun it once the step can run")
             environment = receipt.get("environment") if receipt else None

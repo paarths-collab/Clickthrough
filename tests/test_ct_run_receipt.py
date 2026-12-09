@@ -162,13 +162,38 @@ class RealReceiptTest(unittest.TestCase):
         self.assertIn('F1: fail but names no bug; add it to .clickthrough/bugs.yaml', data['errors'])
         self.assertNotIn('not checked', data['verdict'])
 
-    def test_the_quick_checks_own_not_checked_result_is_kept(self):
-        self.unchecked_test(2, {'status': 'not_checked'})
+    def test_only_the_installed_quick_check_is_bound_as_the_quick_check(self):
+        from ct_core import bound_as_quick_check
+        quick = ['python3', '.clickthrough/bin/ct.py', 'check', '--config', 'clickthrough.json']
+        self.assertTrue(bound_as_quick_check(self.root, quick, 'clickthrough.json'))
+        self.assertTrue(bound_as_quick_check(self.root, quick[1:], 'clickthrough.json'))
+        own = ['python3', 'clickthrough-tests/F1.py']
+        self.assertIsNone(command_binding(self.root, own, 'clickthrough-tests/F1.py'))  # bound, but not the quick check
+        self.assertFalse(bound_as_quick_check(self.root, own, 'clickthrough-tests/F1.py'))
+        (self.root / 'clickthrough-tests/ct.py').write_text('print(1)\n')  # a file of the same name elsewhere
+        self.assertFalse(bound_as_quick_check(self.root, ['python3', 'clickthrough-tests/ct.py', 'check', '--config',
+                                                          'clickthrough.json'], 'clickthrough.json'))
+
+    def test_a_test_that_forges_the_quick_checks_not_checked_report_records_a_failure(self):
+        # The flow's own test (not the installed quick check) fails, labels its assertion not_checked, writes the
+        # quick check's summary and exits 2. The runner keeps it a failure, and the gate never says "not checked".
+        test = self.root / 'clickthrough-tests/F1.py'
+        test.write_text(
+            'import json, os, sys\n'
+            'from pathlib import Path\n'
+            'browser = Path(os.environ["CT_EVIDENCE_DIR"]) / "browser"\n'
+            'browser.mkdir(parents=True, exist_ok=True)\n'
+            '(browser / "summary.json").write_text(json.dumps({"status": "not_checked"}))\n'
+            'Path(os.environ["CT_ASSERTIONS_FILE"]).write_text(json.dumps([{"expected": "value is correct", '
+            '"observed": "wrong", "passed": False, "outcome": "not_checked"}]))\n'
+            'sys.exit(2)\n')
         out = self.run_flow()
-        self.assertEqual(out.returncode, 2, out.stderr)
-        self.assertEqual(self.receipt()['assertions'][0]['outcome'], 'not_checked')
+        self.assertEqual(out.returncode, 2, out.stdout + out.stderr)  # the runner passes the test's exit code on
+        self.assertIn('the command is not the installed quick check', out.stderr)
+        self.assertNotIn('outcome', self.receipt()['assertions'][0])
         code, data = self.gate()
-        self.assertEqual(list(data['not_checked']), ['F1'], data)
+        self.assertEqual(data['not_checked'], {}, data)
+        self.assertTrue(any(e.startswith('F1: fail needs a failure_class') for e in data['errors']), data['errors'])
 
     def relabel_as_pass(self, drop_runner_assertions=False):
         """Edit only result.json of the latest receipt so it reads as a pass, and the registry to match."""

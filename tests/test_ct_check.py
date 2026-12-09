@@ -1097,6 +1097,7 @@ class QualifiedObservationTest(unittest.TestCase):
             def change(r):
                 r["assertions"] = [{"expected": "the page shows the invoice", "passed": False, "outcome": "not_checked",
                                     "observed": "not run: step 2 not checked"}]
+                r["command"] = quick_check_command(r["test_file"])
                 if also_failed:
                     r["assertions"].append({"expected": "the total is 10", "observed": "12", "passed": False})
             edit_receipt(root, fid, change)
@@ -1125,6 +1126,21 @@ class QualifiedObservationTest(unittest.TestCase):
         code, out = self.run_check(reg, bugs=[], mutate=self.unchecked(fid, also_failed=True))
         self.assertEqual(code, 1, out)
         self.assertIn("F1: fail but names no bug", out)
+
+    def test_a_test_that_is_not_the_bound_quick_check_cannot_say_not_checked(self):
+        # The same receipt, but its command runs the flow's own test rather than the installed quick check:
+        # a test (or a helper it imports) that writes outcome "not_checked" has a failure on record, not a
+        # step that could not run.
+        reg, fid = self.not_checked_registry()
+
+        def own_test(root):
+            self.unchecked(fid)(root)
+            edit_receipt(root, fid, lambda r: r.update(command=["node", r["test_file"]]))
+        code, out = self.run_check(reg, bugs=[], mutate=own_test, extra_args=("--require-ready",))
+        self.assertNotIn("not checked, not failed", out)
+        self.assertIn("F1: fail but names no bug", out)
+        code, out = self.run_check(reg, bugs=[], mutate=own_test, extra_args=("--json",))
+        self.assertEqual(json.loads(out)["not_checked"], {})
 
     def test_an_agent_walk_cannot_label_an_observed_value_not_checked(self):
         # Only the quick check's own report of a step that could not run makes a fail "not checked". An agent
@@ -1438,6 +1454,12 @@ class StaleCoversTest(unittest.TestCase):
             self.assertEqual(ct_core.product_files(root), ["src/a.py"])
 
 
+def quick_check_command(test_file):
+    """The command ct.py run records when the installed browser quick check is the flow's bound test: the only
+    command whose outcome "not_checked" (a step that could not run) the gate honours."""
+    return ["python3", ".clickthrough/bin/ct.py", "check", "--config", test_file]
+
+
 FAILED_ASSERTIONS = [{"expected": "home visible", "observed": "error", "passed": False, "case_ids": ["S1-C1", "G1-C1"]}]
 FAILED_IN = ".clickthrough/runs/r0/evidence/a1/result.json"
 
@@ -1542,7 +1564,7 @@ class FlakyGateTest(unittest.TestCase):
 
     def test_a_run_whose_steps_could_not_run_is_not_one_of_the_two_outcomes(self):
         unchecked = [{"expected": "home visible", "observed": "not run", "passed": False, "outcome": "not_checked"}]
-        code, data = self.check(history_registry(), earlier_failure(assertions=unchecked))
+        code, data = self.check(history_registry(), earlier_failure(assertions=unchecked, command=quick_check_command("t/F1.test.js")))
         self.assertEqual((code, data["verdict"], data["flaky"]), (0, "READY", []), data)
 
     def test_relabelling_a_ledgered_failure_as_not_checked_does_not_clear_it(self):
@@ -1562,7 +1584,7 @@ class FlakyGateTest(unittest.TestCase):
         self.assertEqual([i["failed_in"] for i in data["flaky"]], [[FAILED_IN]])
         # A run whose steps really could not run is recorded so in the ledger, and stays out of the rule.
         unchecked = [{"expected": "home visible", "observed": "not run", "passed": False, "outcome": "not_checked"}]
-        code, data = self.check(history_registry(), both(earlier_failure(assertions=unchecked), snapshot))
+        code, data = self.check(history_registry(), both(earlier_failure(assertions=unchecked, command=quick_check_command("t/F1.test.js")), snapshot))
         self.assertEqual((code, data["verdict"], data["flaky"]), (0, "READY", []), data)
 
     def snapshot(self, root):
@@ -1608,7 +1630,7 @@ class FlakyGateTest(unittest.TestCase):
         # Written before the ledger recorded not_checked: the untouched receipt decides, as it did then.
         unchecked = [{"expected": "home visible", "observed": "not run", "passed": False, "outcome": "not_checked"}]
         old = self.edit_ledger(lambda line: line.pop("not_checked", None))
-        code, data = self.check(history_registry(), both(earlier_failure(assertions=unchecked), self.snapshot, old))
+        code, data = self.check(history_registry(), both(earlier_failure(assertions=unchecked, command=quick_check_command("t/F1.test.js")), self.snapshot, old))
         self.assertEqual((code, data["verdict"], data["flaky"]), (0, "READY", []), data)
 
     def test_a_pruned_failure_kept_by_the_ledger_still_counts(self):
@@ -2138,7 +2160,8 @@ class RecordedHistoryTest(unittest.TestCase):
         code, out = self.run_check(proven_registry(), bugs=[fixed_bug()], files=("README.md", TEST),
                                    mutate=both(failed_before_fix,
                                                earlier_failure(run_id="r2", recorded_at="2026-01-02T00:00:00Z",
-                                                               assertions=unchecked),
+                                                               assertions=unchecked,
+                                                               command=quick_check_command(TEST)),
                                                later_run(run_id="r3", recorded_at="2026-01-03T00:00:00Z")),
                                    extra_args=("--require-ready",))
         # The gate still blocks this input elsewhere (the fix proof); it must not say the bug came back.
@@ -2281,7 +2304,7 @@ class ObservedFailureTest(unittest.TestCase):
         for severity in ("medium", "high"):
             with self.subTest(severity):
                 code, out = self.check(fixed_bug(severity=severity), failed_before_fix,
-                                       failed_on("r2", "2026-01-02T00:00:00Z", assertions=UNCHECKED),
+                                       failed_on("r2", "2026-01-02T00:00:00Z", assertions=UNCHECKED, command=quick_check_command(TEST)),
                                        later_run(run_id="r3", recorded_at="2026-01-03T00:00:00Z"), snapshot, prune_r2)
                 self.assertNotIn("has come back", out)
                 self.assertEqual((code, self.verdict(out)), (0, "READY"), out)
@@ -2290,7 +2313,7 @@ class ObservedFailureTest(unittest.TestCase):
         for fixed_in in ("r1", "r3"):
             with self.subTest(fixed_in):
                 code, out = self.check(fixed_bug(fixed_in={"commit": "x", "run": fixed_in}), failed_before_fix,
-                                       failed_on("r2", "2026-01-02T00:00:00Z", assertions=UNCHECKED),
+                                       failed_on("r2", "2026-01-02T00:00:00Z", assertions=UNCHECKED, command=quick_check_command(TEST)),
                                        later_run(run_id="r3", recorded_at="2026-01-03T00:00:00Z"))
                 self.assertNotIn("also failed on the product that passed", out)
                 self.assertNotIn("passed after failing on the same product", out)
@@ -2460,10 +2483,12 @@ class NotCheckedRecordTest(unittest.TestCase):
         return code, json.loads(out)
 
     def relabel(self, root):
+        # A rerun through the quick check that could not run a step (the only command whose word is taken).
         receipt = json.loads((root / self.CURRENT).read_text())
         for a in receipt["assertions"]:
             if not a["passed"]:
                 a["outcome"] = "not_checked"
+        receipt["command"] = quick_check_command(receipt["test_file"])
         atomic_json(root / self.CURRENT, receipt)
 
     @staticmethod
