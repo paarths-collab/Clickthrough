@@ -168,6 +168,7 @@ Each is a separate script installed into `.clickthrough/bin/`.
 | Check what an AI agent inside the product did, from a recorded trace | `ct-trace.py` | [AI checks](docs/ai-checks.md) |
 | Run several flows at once without losing results | `ct-parallel.py` | [parallel runs](docs/parallel.md) |
 | Select, run and gate the flows a change affects in one command (a change check: READY still needs every flow rerun) | `ct-parallel.py --affected-since REF --new-run --gate` | [parallel runs](docs/parallel.md) |
+| Rerun affected flows while you edit (stops a batch the code has moved past) | `ct-watch.py` | [watch](docs/watch.md) |
 | Verdict on the pull request: summary, annotations, JUnit | `ct-summary.py` | [pull requests](docs/pull-requests.md) |
 | Run every local flow with one command: CI, your own machine, a pre-push hook | `ct-run-all.py` | [GitHub checks](docs/github-checks.md) |
 | Post the verdict to a commit or pull request from any machine, no Actions needed | `ct-github.py` | [GitHub checks](docs/github-checks.md) |

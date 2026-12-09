@@ -66,8 +66,10 @@ refuse, with exit 1 and the step to take, a flow that is not registered, a
 target that is not declared and a run ID that does not exist.
 
 Keep the run ID: the last part of the folder `ct-new-run.py` (or `new-run.sh`)
-prints. `.clickthrough/runs/CURRENT` holds the latest run ID for a person to
-read; no tool reads it, so `--run-id CURRENT` names no run.
+prints. `.clickthrough/runs/CURRENT` holds the latest run ID. `ct-review.py` uses it
+as the default run for `packet` and `status`; no other tool reads it, and
+`--run-id CURRENT` names no run. `ct-new-run.py --keep-current` (used by
+`ct-watch.py`) creates a run without moving it.
 All seven modes are accepted: review, auto, discover, continue, update, fix,
 recheck. Starting a run never executes tests or changes the product.
 `status`, `resume` and `recheck` list in `next_flows` every flow that has not
@@ -530,6 +532,7 @@ runners, so read each tool's row.
 | `ct-summary.py` | READY | error | NOT READY or CANNOT TELL | |
 | `ct-parallel.py` | every selected flow passed | a flow failed | a flow was not run, or a refusal or error | 130 interrupted |
 | `ct-repeat.py` | stable pass | infrastructure error, or a refused `--record` | usage error (bad arguments, no test command, or `--update`) | 3 flaky, 4 stable fail; 130 interrupted (the report lists the attempts so far) |
+| `ct-watch.py` | report mode: ct-check exit 0; run mode: every selected flow passed, none was linked to the change, or the change came from the last batch | run mode: a flow failed | usage error, another watcher runs, a flow was not run, the batch was superseded, a Git operation is in progress, the stack is busy, or a tool failed | 130 stopped |
 | `ct-run-all.py` | every selected flow ran, pass or fail (it never gates: run `ct-check.py` for the verdict) | usage error | a flow was not run (for example credentials missing), or the stack could not start or seed | 130 interrupted |
 | `ct-trace.py check` | every rule passed | invalid trace or rules | | 4 a rule failed |
 | `ct-guard.py` | protected paths unchanged | changed | could not verify | |

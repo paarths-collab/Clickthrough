@@ -106,6 +106,7 @@ whole list. The guides are in the Clickthrough repository's `docs/` folder; only
 | `ct.py run` / `ct.py record` | execute a flow's test / keep a walk made with your own tools (agent-reported) | `docs/runner.md`, `docs/native-evidence.md` |
 | `ct-parallel.py`, `ct-repeat.py` | many flows at once; one flow many times (flaky?) | `docs/parallel.md`, `docs/flaky.md` |
 | `ct-run-all.py` | every local flow with one command (boot, seed, run each, stop): CI, your own machine, a pre-push hook | `docs/github-checks.md` |
+| `ct-watch.py` | while you edit: what a change affects, or rerun it on the local stack; a foreground process, not a service | `docs/watch.md` |
 | `ct-affected.py --since-receipts` or `--base REF` | flows a change could affect, to run first (the gate still requires every flow rerun on the changed product), or `CANNOT NARROW` (run everything) | `docs/change-aware.md` |
 | `ct-mutate.py` | does a flow's test notice a planted fault? | `docs/test-the-tests.md` |
 | `ct-review.py` | packets, findings and their resolution for a fresh-session review | `docs/fresh-review.md` |
