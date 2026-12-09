@@ -243,15 +243,12 @@ data validated, not that the product is ready.
   writes files and standard output, the dashboard is one static page with no
   JavaScript, and only `ct-github.py` and `ct-github-app.py` call an API, with a
   key or token the caller gives.
-- **No isolation of the product.** Local mode runs project code with the
-  user's permissions and network; target checks are procedural guards.
-- **No OS service.** `ct-watch.py` runs only while someone keeps it running:
-  it does not detach, install a login item or service unit, or start from the
-  installer or a hook.
-  JavaScript, and only `ct-github.py` calls an API, with a token the caller gives.
 - **No isolation of the product.** The app `ct-env` boots and the outcome
   probes run on the host with the user's permissions and network; only the
   test command can be isolated (`docs/isolation.md`).
+- **No OS service.** `ct-watch.py` runs only while someone keeps it running:
+  it does not detach, install a login item or service unit, or start from the
+  installer or a hook.
 
 ## Running the tests
 

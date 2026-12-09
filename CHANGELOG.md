@@ -179,6 +179,7 @@ copies the gate verdict. It is not an OS service and starts only when someone
 runs it. `ct-parallel.py --stop-on-change` stops a batch when the product or a
 flow's test inputs change while it runs; it never records or removes a receipt.
 `ct-new-run.py --keep-current` creates a run without moving `runs/CURRENT`.
+
 A target can declare `isolation:` in flows.yaml. With `env` (required, any OS)
 the test command `ct.py run` starts gets only the listed variables, the base
 names and the runner's `CT_*` variables; files and network are not isolated.
