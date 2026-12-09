@@ -263,7 +263,9 @@ waiting for one. The Stop hook checks again when a shared test helper changes.
 four: it now also reports an install lock, `clickthrough-tests/.results/` or
 `clickthrough-tests/stack/env.test` that git does not ignore. A single-file line
 is checked as that file. A test fails when the installer's list and the doctor's
-list differ.
+list differ. The doctor asks git first, so a later `!` rule that un-ignores one
+of these paths fails the check even when the installer's line is still in
+`.gitignore`; only outside a Git repository does the line itself count.
 
 A new run's `decisions.md` now starts as `templates/decisions.md` (the header
 and the fixed entry format the guide asks for) instead of the header line alone.

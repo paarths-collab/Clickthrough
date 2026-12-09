@@ -207,6 +207,30 @@ class DoctorTest(unittest.TestCase):
             self.assertFalse(found['ok'], found)
             self.assertIn('clickthrough-tests/stack/env.test', found['detail'])
 
+    def test_a_later_negation_rule_makes_the_line_not_ignored(self):
+        # The installer's exact line is present, but a later rule un-ignores the path:
+        # git would let those files be committed, so the check must fail.
+        with tempfile.TemporaryDirectory() as tmp:
+            self.installed(tmp)
+            ignore = Path(tmp) / '.gitignore'
+            ignore.write_text(ignore.read_text() + '!clickthrough-tests/stack/env.test\n!.clickthrough/runs/\n')
+            found = checks(ct(tmp, 'doctor'))['gitignore']
+            self.assertFalse(found['ok'], found)
+            self.assertIn('clickthrough-tests/stack/env.test', found['detail'])
+            self.assertIn('.clickthrough/runs/', found['detail'])
+            self.assertNotIn('.clickthrough/proof/', found['detail'])
+
+    def test_outside_a_git_repository_the_installer_lines_count(self):
+        # git cannot answer outside a repository; the installer's own lines are then the evidence.
+        with tempfile.TemporaryDirectory() as tmp:
+            out = subprocess.run(['bash', str(ROOT / 'install.sh'), 'both', tmp], cwd=tmp, text=True, capture_output=True)
+            self.assertEqual(out.returncode, 0, out.stderr)
+            if not (Path(tmp) / '.gitignore').is_file():
+                self.skipTest('the installer writes no .gitignore outside a git repository')
+            env = dict(os.environ, GIT_CEILING_DIRECTORIES=str(Path(tmp).parent))
+            result = subprocess.run([sys.executable, CT, 'doctor'], cwd=tmp, text=True, capture_output=True, env=env)
+            self.assertTrue(checks(result)['gitignore']['ok'], result.stdout)
+
     def test_browser_checks_never_fail_the_doctor(self):
         with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as empty:
             self.installed(tmp)

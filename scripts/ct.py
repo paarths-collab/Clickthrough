@@ -67,20 +67,23 @@ def check(root):
 
 
 def ignored(root, line):
-    """Whether .gitignore covers this path: the installer's own line, or any rule git applies.
+    """Whether git ignores this path, by the installer's line or any other rule.
 
-    A line ending in / is a folder, so git is asked about a file inside it; any other line is a
-    single file (stack/env.test, the install lock) and git is asked about that path itself."""
-    path = root / '.gitignore'
-    if path.is_file() and line in path.read_text(errors='replace').splitlines():
-        return True
+    git is asked first, so a later negation rule (!path) that un-ignores the path counts as not
+    ignored. A line ending in / is a folder, so git is asked about a file inside it; any other line
+    is a single file (stack/env.test, the install lock) and git is asked about that path itself.
+    Only when git cannot answer (no git, or not a repository) does the installer's own line in
+    .gitignore count."""
     probe_path = line + 'probe' if line.endswith('/') else line
     try:
         probe = subprocess.run(['git', '-C', str(root), 'check-ignore', '-q', probe_path],
                                capture_output=True, timeout=10)
+        if probe.returncode in (0, 1):
+            return probe.returncode == 0
     except (OSError, subprocess.TimeoutExpired):
-        return False
-    return probe.returncode == 0
+        pass
+    path = root / '.gitignore'
+    return path.is_file() and line in path.read_text(errors='replace').splitlines()
 
 
 def browser_cache():

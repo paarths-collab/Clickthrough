@@ -46,7 +46,9 @@ sentence that puts a failing check right:
   `AGENTS.md`), `gitignore` (every line the installer adds to `.gitignore` is
   ignored by git: the run, proof and complaints folders, the install backups
   and lock, `clickthrough-tests/.results/` and the single file
-  `clickthrough-tests/stack/env.test`) and
+  `clickthrough-tests/stack/env.test`; git is asked, so a later `!` rule that
+  un-ignores one fails the check, and only outside a Git repository does the
+  installer's line count on its own) and
   `registry` (`flows.yaml` parses).
 - Audit stages, reported but never a failure: `inventory` and `coverage`. A
   fresh install has no inventory yet; `next_action` then names the command
