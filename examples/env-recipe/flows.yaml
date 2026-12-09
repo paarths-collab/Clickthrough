@@ -1,0 +1,38 @@
+# The registry for this example. verify_demo.py copies the example into a temporary Git repository, puts this
+# file at .clickthrough/flows.yaml and picks a free port. Every key under run: that ct-env reads is used here.
+version: 2
+run:
+  boot: [python3, app.py, "8765"]
+  seed: [python3, clickthrough-tests/stack/seed.py]
+  reset: [python3, clickthrough-tests/stack/reset.py]
+  reset_check: [python3, clickthrough-tests/stack/check_seeded.py]
+  dirty: [python3, clickthrough-tests/stack/dirty.py]
+  stop: stop the process started by boot
+  base_url: http://127.0.0.1:8765
+  services:
+    - {name: web, check: "GET /health"}
+  env: [CT_TEST_CLOCK, CT_ADMIN_EMAIL, CT_ADMIN_PASSWORD, CT_MEMBER_EMAIL, CT_MEMBER_PASSWORD, CT_TRIAL_EMAIL,
+        CT_TRIAL_PASSWORD]
+  accounts:
+    P1: [python3, clickthrough-tests/stack/check_login.py, admin]
+    P2: [python3, clickthrough-tests/stack/check_login.py, member]
+    P3: [python3, clickthrough-tests/stack/check_login.py, trial]
+  snapshot:
+    save: [python3, clickthrough-tests/stack/snapshot_save.py]
+    restore: [python3, clickthrough-tests/stack/snapshot_restore.py]
+  clock:
+    now: "GET /__ct/now"
+    set: [python3, clickthrough-tests/stack/set_time.py]
+    tolerance: 5s
+  jobs:
+    expire-trials: [python3, jobs/expire_trials.py]
+targets:
+  - {name: local, url: "http://127.0.0.1:8765", data: writable-test,
+     confirmed_by: "example: a local SQLite file under data/"}
+personas:
+  - {id: P1, name: Admin, goal: "Manage the workspace", env: [CT_ADMIN_EMAIL, CT_ADMIN_PASSWORD]}
+  - {id: P2, name: Member, goal: "Write notes", env: [CT_MEMBER_EMAIL, CT_MEMBER_PASSWORD]}
+  - {id: P3, name: Trial user, goal: "Try the product before paying", env: [CT_TRIAL_EMAIL, CT_TRIAL_PASSWORD]}
+flows:
+  - {id: F001, title: "A member's notes survive a reset", persona: P2}
+  - {id: F002, title: "A trial user is told the trial has ended", persona: P3}
