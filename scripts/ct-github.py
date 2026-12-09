@@ -448,7 +448,7 @@ def parse(argv):
     parser.add_argument("--accept-agent-reported", action="store_true", help="passed on to the checker")
     parser.add_argument("--accept-suite-command", action="store_true",
                         help="passed on to the checker: passes recorded with ct.py run --suite-command count toward a "
-                             "qualified READY (never for a flow with a failure on record)")
+                             "qualified READY (never for a flow with a failure on record or of a bug marked fixed)")
     parser.add_argument("--accept-deployed-target", action="store_true",
                         help="passed on to the checker: passes against staging or production count toward a qualified "
                              "READY (the checker does not check which build answered there)")

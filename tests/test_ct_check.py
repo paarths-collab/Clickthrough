@@ -2011,6 +2011,17 @@ class LowerPriorityFailureTest(unittest.TestCase):
                           "2026-01-01)", ["F2"]))
 
 
+    def test_the_accept_suite_command_help_names_both_exceptions(self):
+        # The code (history_keyed) excludes the flows of a bug marked fixed too, failure on record or not.
+        for script in ("ct-check.py", "ct-github.py", "ct-summary.py"):
+            with self.subTest(script=script):
+                out = subprocess.run([sys.executable, os.path.join(ROOT, "scripts", script), "--help"],
+                                     capture_output=True, text=True)
+                text = " ".join(out.stdout.split())
+                start = text.rindex("--accept-suite-command")
+                self.assertIn("failure on record", text[start:start + 400])
+                self.assertIn("bug marked fixed", text[start:start + 400])
+
     def test_a_severity_lowered_below_blocking_since_a_snapshot_is_named(self):
         reg = copy.deepcopy(BASE)
         reg["flows"].append(dict(copy.deepcopy(P1_FLOW), status="fail", failure_class="SOFTWARE_BUG",

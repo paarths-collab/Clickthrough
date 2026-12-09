@@ -716,7 +716,8 @@ def main():
                         help="let passes an agent recorded with its own tools (ct.py record) count toward READY")
     parser.add_argument("--accept-suite-command", action="store_true",
                         help="let passes recorded with ct.py run --suite-command (a command that does not name the "
-                             "flow's test file) count toward READY, except for flows with a failure on record")
+                             "flow's test file) count toward READY, except for flows with a failure on record and flows "
+                             "of a bug marked fixed")
     parser.add_argument("--accept-deployed-target", action="store_true",
                         help="let passes that ran against staging or production count toward READY; the gate does not "
                              "check which build answered there")
