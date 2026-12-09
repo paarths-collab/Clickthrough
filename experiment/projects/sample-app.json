@@ -1,0 +1,12 @@
+{
+  "id": "sample-app",
+  "name": "Tasklet",
+  "kind": "web",
+  "app": "sample-app",
+  "workspace": "tasklet",
+  "first_audit_key": "sample-app.md",
+  "change_set_key": null,
+  "change_sets": "sample-app",
+  "start": "npm run seed && npm start",
+  "verify": []
+}

@@ -7,8 +7,8 @@ broken for users than the same agent without it?
 
 - **A project with known breakages.** Two are in this repo, each with an
   answer key in `experiment/answer-key/`:
-  - `sample-app/` (Tasklet): ten planted bugs, one process. Easy. Use it to
-    check the pack runs at all.
+  - `sample-app/` (Tasklet): ten planted bugs (B01 to B10), one process.
+    Easy. Use it to check the pack runs at all.
   - `sample-app-hard/` (Helpline): 25 planted bugs in four tiers, with
     three roles, a background worker, email and an MCP server. Use it for
     the before/after comparison; the easy app is too small to separate a
@@ -335,6 +335,38 @@ condition catches more planted defects, or the same number at clearly lower
 time and tokens, without more false alarms or wrong verdicts on the benign
 and fix sets. Six held-out sets with two runs each is still a small sample:
 report the counts, not percentages, and do not generalize beyond this app.
+
+## Several projects, condition B and the ladder
+
+`docs/clickthrough-bench.md` is the specification of the longitudinal
+benchmark; this section is how to run its parts that exist.
+
+- **Projects.** Each product is registered in `experiment/projects/<id>.json`.
+  `make-workspace.py`, `run-cohort.py` and `score-run.py sheet` take
+  `--project <id>`; without it they use `sample-app-hard`, as before.
+  `make-workspace.py --project sample-app --list` lists a project's change
+  sets. The scorecard `project` column is the id.
+- **Condition B on a repeat audit.** `--condition pack --install` builds the
+  pack installed fresh with nothing carried; `run-cohort.py --conditions
+  baseline,pack,skills` runs A, B and C interleaved. On a first audit there
+  is nothing to carry and the pack condition is `skills`; `pack` is refused
+  there. B must install the same pack revision C carries: check out the
+  revision the first audit's manifest names before running.
+- **The ladder.** Build rung k with every rung's change set up to k, in
+  order, carrying from the skills workspace of rung k-1 and giving every
+  condition that run's report. The builder refuses a carried workspace whose
+  manifest names other change sets than this build's minus the last.
+  Score with `score-run.py sheet --ladder`, which scores only the newest set
+  and records the earlier ones in `known_change_set`.
+- **Integrity checks.** Each run folder has `changes.diff`, what the run
+  changed in its workspace. For a sheet with `integrity` items, fill
+  `result` (`held`, `failed` or `n/a`) and pass `--changes
+  <run>/changes.diff` to `score-run.py row` when a `keep-expectation` check
+  failed.
+- **Contamination.** A run whose report or session log contains an answer
+  key's canary line is marked contaminated in `run.json` and its notes, and
+  `score-run.py` refuses to score it. Run measured cohorts without network
+  access; if a run had it, say so with the result.
 
 ## Later: cheap models
 

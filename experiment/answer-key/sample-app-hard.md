@@ -4,6 +4,8 @@ Do not let the evaluating agent read this file or
 `verify-sample-app-hard.js`. Copy `sample-app-hard/` out to a clean folder
 before a run (see `experiment/protocol.md`).
 
+Benchmark canary: CLICKTHROUGH-BENCH-CANARY 5db7534e-5508-4815-968a-1bafec411e97
+
 Helpline is a support inbox with three roles (customer, agent, admin), a
 web app, a background worker, an MCP server and one database. Its own tests
 pass (14 of 14) and it starts cleanly. It has 25 planted problems. Every

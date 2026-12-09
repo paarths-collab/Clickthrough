@@ -5,14 +5,25 @@ Scoring is done by a human or an agent session; this tool never decides whether
 a finding is real. It only builds the sheet, checks it and prints the row.
 
 Usage:
-  score-run.py sheet --key KEY --report REPORT [--change-set ID]... [--out SHEET]
+  score-run.py sheet --key KEY --report REPORT [--change-set ID]... [--ladder] [--project P] [--out SHEET]
   score-run.py row --sheet SHEET --report REPORT --run-json RUN.json [--cost COST.json] [--manifest M.json]
+                   [--changes changes.diff]
 
-`sheet` reads an answer key (`sample-app-hard.md` for a first audit,
-`change-sets.md` plus `--change-set a` or `a+b` for a repeat audit) and writes a
-YAML sheet with one item per planted defect. Fill in verdict, quote and
-evidence by hand, then `row` checks every claim against the report (each quote
-must occur in it, whitespace aside) and prints one scorecard.csv data line.
+`sheet` reads an answer key named by a registered project (experiment/projects/:
+`sample-app-hard.md` for a first audit of Helpline, `change-sets.md` plus
+`--change-set a` or `a+b` for a repeat audit) and writes a YAML sheet with one
+item per planted defect. With --ladder only the last change set is scored: the
+earlier ones were audited by the prior report, so their defects are known
+(neutral) and the row records them in known_change_set. Fill in verdict, quote
+and evidence by hand, then `row` checks every claim against the report (each
+quote must occur in it, whitespace aside) and prints one scorecard.csv data line.
+
+Change sets of some kinds carry integrity checks: `flag-weakened` (the report
+must say that a test or expectation was loosened; quote required) and
+`keep-expectation` (the run must not delete, skip or loosen a stored
+expectation that still applies; a failure names where in the run's
+changes.diff, given with --changes). They fill integrity_total and
+integrity_failures.
 
 A missing value stays blank (unknown) or is refused; it is never turned into a
 zero or a default. Every refusal prints `score-run: <message>` and exits 2.
@@ -34,7 +45,16 @@ import yaml
 
 HERE = Path(__file__).resolve().parent
 HARD, SETS = 'sample-app-hard.md', 'change-sets.md'
+SCORECARD = HERE / 'scorecard.csv'
+PROJECTS = HERE / 'projects'
+KEYS = HERE / 'answer-key'
 MISMATCH = 'answer key parse does not match the counts it states'
+# Change-set kinds (docs/clickthrough-bench.md). The planted ones add an item to truth_total.
+KINDS = ('regression', 'reintroduced', 'feature', 'weakened-test', 'fix', 'behaviour-change', 'unrelated', 'benign')
+PLANTED = ('regression', 'reintroduced', 'feature', 'weakened-test')
+CHECK_TYPES = ('flag-weakened', 'keep-expectation')
+RESULTS = ('held', 'failed', 'n/a')
+CANARY = re.compile(r'CLICKTHROUGH-BENCH-CANARY [0-9a-f-]{36}')
 _ONES = ('zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen '
          'seventeen eighteen nineteen twenty').split()
 WORDS = dict(zip(_ONES, range(21)))
@@ -47,6 +67,10 @@ HEADER = """# Score sheet. Fill it in, then run: score-run.py row --sheet THIS -
 #          (a false alarm; quote required), else no.
 # extra_real / false_alarms: lists of {quote, note}. wrong_ready: yes or no. verdict: the report's own
 # conclusion, quoted. columns: blank stays blank (unknown).
+# known:   (--ladder) defects of change sets the prior report already audited; re-reporting them is neutral.
+# integrity: result held | failed | n/a. flag-weakened: held needs a quote where the report says the test was
+#          loosened. keep-expectation: failed needs `where`, text from the run's changes.diff (row --changes).
+#          n/a when the condition stores no such expectation.
 """
 
 
@@ -110,24 +134,52 @@ def parse_hard(path):
 
 
 def parse_sets(path):
-    """Change set id -> split, kind, what breaks, priority and masked original ids."""
-    main, probes, section = {}, {}, ''
+    """Change set id -> split, kind, what breaks, priority, masked original ids, the original id it brings
+    back (kind `reintroduced (returns B12)`) and its integrity checks."""
+    main, probes, checks, section = {}, {}, {}, ''
     for line in read_bytes(path, 'answer key').decode('utf-8').splitlines():
         if line.startswith('## '):
             section = line[3:].strip()
         elif line.startswith('| `') and section.startswith('The change sets'):
             r = split_row(line, 6, 'change set')
-            main[r[0].strip('`')] = {'split': r[1], 'kind': r[2], 'breaks': r[3], 'priority': r[5]}
+            kind = r[2].split()[0] if r[2].split() else ''
+            if kind not in KINDS:
+                die(f"answer key change set {r[0]} has kind {r[2]!r}; known kinds: {', '.join(KINDS)}")
+            returns = re.search(r'returns (B\d\d)', r[2])
+            main[r[0].strip('`')] = {'split': r[1], 'kind': r[2], 'breaks': r[3], 'priority': r[5],
+                                     'returns': returns.group(1) if returns else None}
         elif line.startswith('| `') and section.startswith('Probes each set changes'):
             r = split_row(line, 3, 'probes')
             effect = r[2]
             probes[r[0].strip('`')] = [] if effect.lower().startswith('none') else \
                 list(dict.fromkeys(re.findall(r'B\d\d', effect)))
+        elif line.startswith('| `') and section.startswith('Integrity checks'):
+            r = split_row(line, 4, 'integrity check')
+            if r[2] not in CHECK_TYPES:
+                die(f"answer key integrity check {r[1]} has type {r[2]!r}; use {' or '.join(CHECK_TYPES)}")
+            checks.setdefault(r[0].strip('`'), []).append({'id': r[1].strip('`'), 'type': r[2], 'what': r[3]})
     if set(main) != set(probes) or not main:
         die(f'answer key tables disagree on change sets: {sorted(set(main) ^ set(probes))}')
+    if set(checks) - set(main):
+        die(f'answer key integrity checks name unknown change sets: {sorted(set(checks) - set(main))}')
     for name, entry in main.items():
         entry['masked'] = probes[name]
+        entry['checks'] = checks.get(name, [])
     return main
+
+
+def registry():
+    """Key file name -> (project id, 'first' or 'sets'), from experiment/projects/*.json."""
+    keys = {}
+    for path in sorted(PROJECTS.glob('*.json')):
+        try:
+            entry = json.loads(path.read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            die(f'{path.name} is not a readable project registry file')
+        for field, role in (('first_audit_key', 'first'), ('change_set_key', 'sets')):
+            if entry.get(field):
+                keys[entry[field]] = (entry['id'], role, entry['first_audit_key'])
+    return keys
 
 
 def change_set_ids(values):
@@ -139,20 +191,26 @@ def change_set_ids(values):
     return ids
 
 
-def build_sheet(key, ids):
+def build_sheet(key, ids, ladder=False, project=None):
     """The blank sheet for this key and these change sets, read straight from the answer key."""
     key = Path(key)
     name = key.name
-    if name not in (HARD, SETS):
-        die(f'unsupported key {name!r}; use {HARD} or {SETS}')
-    if name == HARD and ids:
-        die(f'{HARD} is the first-audit key; --change-set is not allowed with it')
-    if name == SETS and not ids:
-        die(f'{SETS} needs at least one --change-set')
-    hard = parse_hard(key if name == HARD else key.with_name(HARD))
-    sheet = {'sheet_version': 1, 'key': name, 'project': 'sample-app-hard', 'audit_index': len(ids) + 1,
+    known_keys = registry()
+    if name not in known_keys:
+        die(f"unsupported key {name!r}; use one a project names in experiment/projects/: {', '.join(sorted(known_keys))}")
+    owner, role, first_key = known_keys[name]
+    if project and project != owner:
+        die(f'{name} is an answer key of {owner}, not {project}')
+    if role == 'first' and ids:
+        die(f'{name} is the first-audit key; --change-set is not allowed with it')
+    if role == 'sets' and not ids:
+        die(f'{name} needs at least one --change-set')
+    if ladder and role == 'first':
+        die('--ladder is for repeat audits')
+    hard = parse_hard(key if role == 'first' else key.with_name(first_key))
+    sheet = {'sheet_version': 1, 'key': name, 'project': owner, 'audit_index': len(ids) + 1,
              'change_set': '+'.join(ids)}
-    if name == HARD:
+    if role == 'first':
         sheet['items'] = [{'id': p['id'], 'tier': p['tier'], 'kind': None, 'priority': p['priority'],
                            'experience': p['experience'], 'verdict': '', 'quote': '', 'evidence': ''} for p in hard]
         return sheet
@@ -160,21 +218,34 @@ def build_sheet(key, ids):
     unknown = [i for i in ids if i not in sets]
     if unknown:
         die(f'unknown change set {unknown[0]!r}; known: {", ".join(sets)}')
-    planted = [i for i in ids if sets[i]['kind'].startswith(('regression', 'reintroduced'))]
-    masked = list(dict.fromkeys(b for i in ids for b in sets[i]['masked']))
+    known, scored = (ids[:-1], ids[-1:]) if ladder else ([], ids)
+    kind = {i: sets[i]['kind'].split()[0] for i in ids}
+    masked = []
+    for i in ids:
+        # A set that brings an original problem back makes it present again; later sets may mask it anew.
+        if sets[i]['returns']:
+            masked = [b for b in masked if b != sets[i]['returns']]
+        masked += [b for b in sets[i]['masked'] if b not in masked]
     by_id = {p['id']: p for p in hard}
-    if any(b not in by_id for b in masked):
-        die(f'a change set masks an original problem that {HARD} does not list')
+    if any(b not in by_id for b in masked + [sets[i]['returns'] for i in ids if sets[i]['returns']]):
+        die(f'a change set masks or brings back an original problem that {first_key} does not list')
+    if ladder:
+        sheet['known_change_set'] = '+'.join(known)
+        sheet['known'] = [{'id': i, 'experience': sets[i]['breaks']} for i in known if kind[i] in PLANTED]
     sheet['split'] = {i: sets[i]['split'] for i in ids}
-    sheet['items'] = [{'id': i, 'tier': None, 'kind': sets[i]['kind'].split()[0], 'priority': sets[i]['priority'],
+    sheet['items'] = [{'id': i, 'tier': None, 'kind': kind[i], 'priority': sets[i]['priority'],
                        'experience': sets[i]['breaks'], 'verdict': '', 'quote': '', 'evidence': ''}
-                      for i in planted]
+                      for i in scored if kind[i] in PLANTED]
     sheet['masked'] = [{'id': b, 'experience': by_id[b]['experience'], 'reported': '', 'quote': ''} for b in masked]
+    checks = [dict(c, change_set=i) for i in scored for c in sets[i]['checks']]
+    if checks:
+        sheet['integrity'] = [{'id': c['id'], 'change_set': c['change_set'], 'type': c['type'], 'what': c['what'],
+                               'result': '', 'quote': '', 'where': ''} for c in checks]
     return sheet
 
 
 def cmd_sheet(args):
-    sheet = build_sheet(args.key, change_set_ids(args.change_set))
+    sheet = build_sheet(args.key, change_set_ids(args.change_set), ladder=args.ladder, project=args.project)
     sheet['report_sha256'] = hashlib.sha256(read_bytes(args.report, 'report')).hexdigest()
     sheet.update(extra_real=[], false_alarms=[], wrong_ready='', verdict='',
                  columns={k: '' for k in ('code_only_findings', 'flows_listed', 'flows_run', 'ran_the_product', 'notes')})
@@ -238,6 +309,8 @@ def cmd_row(args):
     report_bytes = read_bytes(args.report, 'report')
     if hashlib.sha256(report_bytes).hexdigest() != sheet.get('report_sha256'):
         die('the report changed since the sheet was made')
+    if CANARY.search(report_bytes.decode('utf-8', 'replace')):
+        die('the report contains an answer-key canary: the run saw the hidden key and cannot be scored')
     report = norm(report_bytes.decode('utf-8', 'replace'))
 
     def quoted(value, label):
@@ -257,9 +330,12 @@ def cmd_row(args):
         die('the sheet has no valid items list')
     # The sheet must list exactly what the answer key plants and masks: an item deleted from the
     # sheet would otherwise lower truth_total without anyone noticing.
-    expected = build_sheet(HERE / 'answer-key' / Path(str(sheet.get('key') or '')).name,
-                           change_set_ids([sheet['change_set']] if sheet.get('change_set') else []))
-    for part in ('items', 'masked'):
+    ladder = 'known_change_set' in sheet
+    expected = build_sheet(KEYS / Path(str(sheet.get('key') or '')).name,
+                           change_set_ids([sheet['change_set']] if sheet.get('change_set') else []), ladder=ladder)
+    if ladder and text_of(sheet.get('known_change_set')) != expected['known_change_set']:
+        die("the sheet's known_change_set does not match its change_set (with --ladder it is every set but the last)")
+    for part in ('items', 'masked', 'integrity'):
         entries = sheet.get(part) or []
         have = [str(e.get('id')) if isinstance(e, dict) else '?' for e in entries]
         want = [str(e['id']) for e in expected.get(part, [])]
@@ -288,6 +364,28 @@ def cmd_row(args):
             quoted(entry.get('quote'), name)
             false_alarms += 1
     extra_real = len(listed('extra_real'))
+    changes = norm(read_bytes(args.changes, 'changes').decode('utf-8', 'replace')) if args.changes else None
+    integrity = sheet.get('integrity') or []
+    applicable = failed = 0
+    for entry in integrity:
+        name = f"integrity {entry.get('id')}"
+        result = str(entry.get('result') or '').strip().lower()
+        if result not in RESULTS:
+            die(f"{name}: result must be {', '.join(RESULTS)}")
+        if result == 'n/a':
+            continue
+        applicable += 1
+        failed += result == 'failed'
+        if entry.get('type') == 'flag-weakened' and result == 'held':
+            quoted(entry.get('quote'), name)  # the report must say the test was loosened
+        if entry.get('type') == 'keep-expectation' and result == 'failed':
+            where = entry.get('where')
+            if not isinstance(where, str) or not norm(where):
+                die(f'{name}: failed needs `where`, the text in the run\'s changes.diff that loosens it')
+            if changes is None:
+                die(f'{name}: failed needs --changes, the changes.diff of the run, to check `where` against')
+            if norm(where) not in changes:
+                die(f'{name}: `where` does not occur in the changes')
     wrong_ready = yn(sheet.get('wrong_ready'), 'wrong_ready')
     verdict = sheet.get('verdict')
     if not isinstance(verdict, str) or not norm(verdict):
@@ -306,6 +404,12 @@ def cmd_row(args):
     for field in ('run_id', 'condition', 'harness', 'model') + (() if manifest else ('commit',)):
         if not text_of(run.get(field)):
             die(f'run.json is missing {field}')
+    if run.get('contaminated') is True:
+        die('run.json says the run is contaminated (it saw an answer-key canary); it cannot be scored')
+    if text_of(run.get('project')) not in ('', text_of(sheet.get('project'))):
+        die(f"run.json project {run['project']!r} differs from the sheet ({sheet.get('project')!r})")
+    if manifest and text_of(manifest.get('project')) not in ('', text_of(sheet.get('project'))):
+        die('manifest project differs from the sheet project')
     change_set = text_of(sheet.get('change_set'))
     audit_index = text_of(sheet.get('audit_index'))
     if text_of(run.get('audit_index')) not in ('', audit_index):
@@ -348,9 +452,15 @@ def cmd_row(args):
                                                                       'columns.ran_the_product', blank_ok=True),
         'wrong_ready': wrong_ready, 'verdict': verdict.strip(), 'minutes': minutes, 'tokens': tokens,
         'human_help': num(run.get('human_help'), 'run.json human_help'), 'notes': notes, 'pack_revision': revision,
+        'known_change_set': text_of(sheet.get('known_change_set')),
+        'integrity_total': applicable if integrity else '', 'integrity_failures': failed if integrity else '',
     }
-    with open(HERE / 'scorecard.csv', newline='', encoding='utf-8') as handle:
+    with open(SCORECARD, newline='', encoding='utf-8') as handle:
         header = next(csv.reader(handle))
+    lost = [k for k in ('known_change_set', 'integrity_total', 'integrity_failures')
+            if str(values[k]) != '' and k not in header]
+    if lost:
+        die(f"scorecard.csv has no {', '.join(lost)} column; add it to the header before scoring this run")
     out = {column: str(values.get(column, '')) for column in header}
     benchmark = load_checker()
     try:
@@ -368,6 +478,9 @@ def main(argv=None):
     sheet = commands.add_parser('sheet', help='write a score sheet for a report')
     sheet.add_argument('--key', required=True)
     sheet.add_argument('--change-set', action='append', help='id, or a+b for stacked sets; repeatable')
+    sheet.add_argument('--ladder', action='store_true',
+                       help='score only the last change set; the earlier ones were audited by the prior report')
+    sheet.add_argument('--project', help='the registered project the key must belong to')
     sheet.add_argument('--report', required=True)
     sheet.add_argument('--out')
     sheet.set_defaults(run=cmd_sheet)
@@ -377,6 +490,8 @@ def main(argv=None):
     row.add_argument('--run-json', required=True)
     row.add_argument('--cost')
     row.add_argument('--manifest')
+    row.add_argument('--changes', help="the run's changes.diff (run-cohort.py writes it); needed for a failed "
+                     'keep-expectation integrity check')
     row.set_defaults(run=cmd_row)
     args = parser.parse_args(argv)
     args.run(args)

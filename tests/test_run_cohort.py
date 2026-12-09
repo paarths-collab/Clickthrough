@@ -4,6 +4,7 @@ import csv
 import importlib.util
 import io
 import json
+import subprocess
 from pathlib import Path
 import sys
 import tempfile
@@ -229,6 +230,79 @@ class CohortTest(unittest.TestCase):
         self.assertEqual(self.cohort(runs=1)[0], 0)
         self.assertTrue((self.dir / 'out/runs/01-baseline/run-cost.json').is_file())
         self.assertEqual({r['tokens'] for r in self.rows()}, {'100'})
+
+    def repeat_args(self):
+        report = self.dir / 'report.md'
+        report.write_text('# First audit\nNot ready.\n')
+        first = COHORT.BUILDER.build(self.dir / 'audit1', [], install_pack=True, condition='skills')
+        return ('--change-set', 'reply-email-setting', '--prior-report', str(report), '--carry-from', first['workspace'])
+
+    def test_repeat_cohort_with_pack_runs_a_b_and_c(self):
+        code, err = self.cohort(*self.repeat_args(), '--conditions', 'skills,baseline,pack', runs=1)
+        self.assertEqual(code, 0, err)
+        requests = self.requests()
+        self.assertEqual([r['condition'] for r in requests], ['baseline', 'pack', 'skills'])
+        pack, skills = (Path(r['workspace']) for r in requests[1:])
+        self.assertTrue((pack / '.claude/skills').is_dir())
+        self.assertEqual(json.loads(Path(str(pack) + '.json').read_text())['carried'], [])
+        self.assertEqual(requests[1]['prompt'], requests[2]['prompt'])  # B and C get the same prompt
+        rows = self.rows()
+        self.assertEqual([r['condition'] for r in rows], ['baseline', 'pack', 'skills'])
+        self.assertEqual([r['pack_revision'] for r in rows], ['', 'a' * 40, 'a' * 40])
+        self.assertEqual(len({r['commit'] for r in rows}), 1)
+        self.assertEqual(self.state()['conditions'], ['baseline', 'pack', 'skills'])
+        for r in rows:
+            r.update(truth_total='1', found='1', missed='0', wrong_ready='no')
+        BENCHMARK.check_rows(rows)
+
+    def test_pack_rules_are_refused_before_any_call(self):
+        cases = [('pack first audit', ('--conditions', 'baseline,pack'), 'repeat audits'),
+                 ('one condition', ('--conditions', 'skills'), 'two or three'),
+                 ('unknown condition', ('--conditions', 'baseline,treatment'), 'two or three'),
+                 ('unknown project', ('--project', 'nope'), 'unknown project')]
+        for label, extra, message in cases:
+            with self.subTest(label):
+                code, err = self.cohort(*extra, out=label.replace(' ', '-'))
+                self.assertEqual(code, 2)
+                self.assertIn(message, err)
+        args = self.repeat_args()
+        with mock.patch.object(COHORT.BUILDER, 'carried_revision', return_value=('b' * 40, False)):
+            code, err = self.cohort(*args, '--conditions', 'baseline,pack,skills', runs=1, out='mismatch')
+        self.assertEqual(code, 2)
+        self.assertIn('same pack', err)
+        code, err = self.cohort(*args, '--conditions', 'baseline,pack,skills', budget='2', runs=1, out='budget')
+        self.assertIn('cannot cover 3 runs', err)
+        self.assertEqual(self.requests(), [])
+
+    def test_tasklet_cohort_records_the_project(self):
+        self.assertEqual(self.cohort('--project', 'sample-app', runs=1)[0], 0)
+        rows = self.rows()
+        self.assertEqual({r['project'] for r in rows}, {'sample-app'})
+        self.assertTrue(all(Path(r['workspace']).name == 'tasklet' for r in self.requests()))
+
+    def test_changes_diff_and_canary_contamination(self):
+        canary = 'CLICKTHROUGH-BENCH-CANARY 5db7534e-5508-4815-968a-1bafec411e97'
+        self.behave([dict(OK, answer='Not ready. ' + canary), OK])
+        self.assertEqual(self.cohort(runs=1)[0], 0)
+        first, second = (json.loads((self.dir / 'out/runs' / name / 'run.json').read_text())
+                         for name in ('01-baseline', '02-skills'))
+        self.assertIs(first['contaminated'], True)
+        self.assertIs(second['contaminated'], False)
+        rows = self.rows()
+        self.assertIn('CONTAMINATED', rows[0]['notes'])
+        self.assertNotIn('CONTAMINATED', rows[1]['notes'])
+        self.assertEqual((self.dir / 'out/runs/01-baseline/changes.diff').read_text(), '')
+
+    def test_changes_diff_holds_what_the_run_wrote(self):
+        writer = self.dir / 'writer.py'
+        writer.write_text(FAKE + "\n(ws / 'notes.txt').write_text('stored expectation\\n')\n")
+        self.runner = f'{sys.executable} {writer} {self.dir}'
+        self.assertEqual(self.cohort(runs=1)[0], 0)
+        diff = (self.dir / 'out/runs/01-baseline/changes.diff').read_text()
+        self.assertIn('+stored expectation', diff)
+        ws = Path(self.requests()[0]['workspace'])
+        status = subprocess.run(['git', 'status', '--porcelain'], cwd=ws, capture_output=True, text=True).stdout
+        self.assertEqual(status.strip(), '?? notes.txt')  # the workspace's own index is untouched
 
     def test_unknown_tokens_stay_blank(self):
         self.behave([dict(OK, tokens=None)])
