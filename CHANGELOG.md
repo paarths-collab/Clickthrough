@@ -239,6 +239,13 @@ and reconcile inventory, and execute fresh receipts. Historical records are
 preserved but cannot establish current readiness. See docs/runner.md. Previously
 tracked recordings are not automatically removed from Git or published history.
 
+A flow with a failure recorded before receipts kept what the test imports,
+whose test now imports files from outside the tests folder, gets CANNOT TELL
+once: the gate cannot tell whether those files changed since that failure. A
+person reviews them and approves the test (`ct-approve.py test FLOW --by
+WHO`). A test that imports nothing from outside the tests folder (one that
+drives the product through a subprocess, HTTP or a browser) is not affected.
+
 A pipeline whose flows pass through `--suite-command` now gets CANNOT TELL: name
 each test file in the command (`ct-run-all.py --runner` does), or add
 `--accept-suite-command` to the gate step.

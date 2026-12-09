@@ -927,10 +927,16 @@ def regression_changes(root, facts, flows, approvals, support, bugs=()):
                     helpers.append(f)
         # What the test imports from outside the tests folder (a helper in testutils/, product code): compared
         # only for a flow with a failure on record that recorded it, against every run of it that recorded it.
-        imports, imported = [], None
-        if any(f['status'] == 'fail' and SHA256.fullmatch(str(f.get(IMPORTS_FIELD) or '')) for f in seq):
-            imported = test_imports(root, test_file)['sha256']
+        # A failure recorded before receipts kept that hash cannot show what the test imported then: when the test
+        # imports anything from outside the tests folder now, it counts as changed, so a person approves it once.
+        imports, imported, unrecorded = [], None, []
+        if any(f['status'] == 'fail' for f in seq):
+            current = test_imports(root, test_file)
+            imported = current['sha256']
             imports = [f for f in seq if SHA256.fullmatch(str(f.get(IMPORTS_FIELD) or '')) and f[IMPORTS_FIELD] != imported]
+            if current['files']:
+                unrecorded = [f for f in seq if f['status'] == 'fail' and not SHA256.fullmatch(str(f.get(IMPORTS_FIELD) or ''))]
+                imports += unrecorded
         status, group = next(((name, g) for name, g in (('moved', moved), ('changed', edited), ('helpers_changed', helpers),
                                                          ('imports_changed', imports)) if g),
                              (None, None))
@@ -953,9 +959,11 @@ def regression_changes(root, facts, flows, approvals, support, bugs=()):
                     'approved_by': pin['approved_by'].strip() if approved else None,
                     'approved_on': str(pin.get('approved_on') or '') if approved else None,
                     'restorable': len({(k[0], k[1]) for k in versions}) <= 1 and len({k[2] for k in versions if k[2]}) <= 1
-                    and len({f[IMPORTS_FIELD] for f in seq if SHA256.fullmatch(str(f.get(IMPORTS_FIELD) or ''))}) <= 1,
+                    and len({f[IMPORTS_FIELD] for f in seq if SHA256.fullmatch(str(f.get(IMPORTS_FIELD) or ''))}) <= 1
+                    and not unrecorded,
                     'versions_in': sorted({runs[-1] for runs in versions.values()})[:6],
-                    'helpers_differ': bool(helpers), 'imports_differ': bool(imports)})
+                    'helpers_differ': bool(helpers), 'imports_differ': bool(imports),
+                    'imports_unrecorded_in': [f['run_id'] for f in unrecorded][:6]})
     return out
 
 
@@ -967,8 +975,11 @@ def regression_note(entry):
             'moved': f"flow {fid} now names {test} {tf}, but run {run} ran {entry['proving_test_file']}",
             'helpers_changed': f"the shared test helpers that {test} {tf} of flow {fid} may use differ from those "
                                f"of run {run}",
-            'imports_changed': f"the files outside the tests folder that {test} {tf} of flow {fid} imports differ "
-                               f"from those of run {run}"}[entry['status']]
+            'imports_changed': (f"the files outside the tests folder that {test} {tf} of flow {fid} imports differ "
+                                f"from those of run {run}" if not entry.get('imports_unrecorded_in') else
+                                f"{test} {tf} of flow {fid} imports files from outside the tests folder, and its failure "
+                                f"in run {entry['imports_unrecorded_in'][0]} was recorded before receipts kept their hash, "
+                                "so the gate cannot tell whether they changed since")}[entry['status']]
     lead = f"bug {entry['bug']}: {what}" if entry['bug'] else f"{what}, and a failure of {fid} is on record"
     if entry['approved_by']:
         return (f"{lead}; {entry['approved_by']} approved this test content on {entry['approved_on']}. The gate "

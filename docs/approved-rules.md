@@ -161,7 +161,10 @@ the same import reading `ct-affected.py` uses; nothing is executed. Only for a
 flow with a failure on record: when those files now differ from what any run of
 it on record imported, the change is held like a changed shared helper:
 `CANNOT TELL (test changed since its flow failed, not approved by a person:
-...)` until a person approves the test. A flow with no failure on record is
+...)` until a person approves the test. A failure recorded before receipts
+kept that hash cannot show what the test imported then: when the test now
+imports anything from outside the tests folder, the gate counts it as changed
+and says so, so a person approves it once. A flow with no failure on record is
 not held for it. Product code the test imports counts too, so a fix in a module
 the test imports needs the same approval.
 

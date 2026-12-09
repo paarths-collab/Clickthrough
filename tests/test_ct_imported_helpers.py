@@ -3,6 +3,7 @@
 Each test starts from a project whose flow F1 imports a helper, has the flow fail once, then weakens the helper so
 that the test passes on a broken product. The gate must not say READY on that without a person's approval
 (docs/approved-rules.md, "Regression test changes")."""
+import json
 import os
 from pathlib import Path
 import shutil
@@ -74,6 +75,39 @@ class HelperOutOfSightTest(unittest.TestCase):
         self.start({'testutils/checks.py': STRICT, '.gitignore': '*.py[cod]\n'},
                    "sys.path.insert(0, 'testutils')\nfrom checks import good\n")
         self.assert_held(lambda: sourceless(self.root / 'testutils/checks/__init__.pyc', WEAK))
+
+    def test_a_failure_recorded_before_receipts_kept_the_imports_still_holds_a_changed_helper(self):
+        # As the release before this one wrote it: a receipt with no test_imports fields.
+        self.start({'testutils/__init__.py': '', 'testutils/checks.py': STRICT},
+                   "sys.path.insert(0, '.')\nfrom testutils.checks import good\n")
+
+        def forget_imports():
+            for path in (self.root / '.clickthrough/runs').glob('*/evidence/*/result.json'):
+                receipt = json.loads(path.read_text())
+                for field in ('test_imports', 'test_imports_sha256', 'test_imports_unresolved'):
+                    receipt.pop(field, None)
+                path.write_text(json.dumps(receipt, indent=2))
+            (self.root / 'testutils/checks.py').write_text(WEAK)
+        data = self.assert_held(forget_imports)
+        self.assertIn('was recorded before receipts kept their hash, so the gate cannot tell whether they changed',
+                      ' '.join(data['warnings']))
+        out = self.call(self.root, sys.executable, str(self.ct / 'bin/ct-approve.py'), 'test', 'F1', '--by', 'fixture approver')
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        code, data = self.gate()
+        self.assertEqual(code, 0, data)
+
+    def test_a_test_that_imports_nothing_outside_is_not_held_for_an_old_failure(self):
+        self.start({}, "good = lambda value: value == 'correct'\n")
+
+        def forget_imports():
+            for path in (self.root / '.clickthrough/runs').glob('*/evidence/*/result.json'):
+                receipt = json.loads(path.read_text())
+                for field in ('test_imports', 'test_imports_sha256', 'test_imports_unresolved'):
+                    receipt.pop(field, None)
+                path.write_text(json.dumps(receipt, indent=2))
+            (self.root / 'README.md').write_text('Reads a saved value.\n')  # a new product, so not flaky
+        code, data = self.fail_then(forget_imports)
+        self.assertEqual((code, data['verdict']), (0, 'READY'), data)
 
     def test_a_helper_kept_in_an_audit_folder(self):
         for folder in ('.clickthrough/lib', '.claude/lib', '.agents/lib'):
