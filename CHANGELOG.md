@@ -47,6 +47,17 @@ run by default). Quick checks gain offline, failed, dropped and slow request
 steps and an accessibility step using a vendored axe-core 4.10.3. New skills:
 `ct-repro`, `ct-env`, `ct-review`.
 
+`ct-env.py` gains `prove` (runs the recipe from stopped, including a `run.dirty`
+change that `reset_check` must notice, and records which checks held, tied to a
+digest of the recipe and its scripts), `accounts init` and `accounts check`
+(generated test values in the git-ignored `env.test`; a per-role sign-in check
+that must fail with a wrong password), `snapshot` (save and restore data through
+project-declared commands, hash-checked, marked before-run or after-run), `clock`
+(move a product-provided test time seam and read it back as
+`seam_reports_target`) and `job` (run a declared scheduled job now). None of their
+records is read by the gate. `examples/env-recipe/` is a tested recipe using
+every `run:` key except `install`.
+
 `ct-mutate.py` does not link `node_modules` or `.venv` into its copies unless
 `--link-deps` is given. `ct-env.py` runs `run.stop` only when it is an argument
 array; a string is treated as a description and skipped. A capture for an

@@ -80,3 +80,7 @@ slow test_run_cohort
 slow test_score_run
 fast test_ct_requirements
 fast test_ct_complaint
+slow test_ct_env_accounts
+slow test_ct_env_clock
+slow test_ct_env_prove
+slow test_ct_env_snapshot

@@ -23,7 +23,8 @@ updated registry. Read `.clickthrough/guide.md` first.
 1. **Reproduce.** Run the flow's test (or walk it) and watch it fail. Run it
    through `ct.py run` so a failing receipt is on record: `ct-history.py bugs` cannot verify a fix it
    never saw fail. A report from a user, not an audit, goes through `ct-repro`
-   first. For a
+   first. If a snapshot was saved before the failing run (`ct-env.py
+   snapshot list`), run `ct-env.py snapshot restore NAME` before each rerun. For a
    `likely_broken` flow with no test, write the test first from the flow's
    steps. If it does not fail, the finding may be wrong: mark it
    `pass` with evidence, or note why it cannot be reproduced, and move on.

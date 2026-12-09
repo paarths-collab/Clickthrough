@@ -190,6 +190,12 @@ becomes visible instead of forgotten.
   a log or `CT_EVIDENCE_DIR`. Local values live in the git-ignored
   `clickthrough-tests/stack/env.test` (ct-env). A test that needs an
   unset variable fails and names the variable, not a value.
+- **Server-side expiry, trials, renewals.** When `run.clock` and `run.jobs`
+  are declared: `ct-env.py clock advance 15d`, then `ct-env.py job NAME`,
+  then run the flow and assert the outcome the user sees. Install the browser
+  clock at the server time `clock advance` printed. `seam_reports_target`
+  only says the seam moved; the flow's outcome is the evidence. Move it back
+  with `ct-env.py clock real`.
 - **Saved sign-in state: `clickthrough-tests/.results/auth/`.** Cookies,
   browser storage state or tokens a test saves to skip signing in again go
   in that folder, one file per persona. The installer git-ignores

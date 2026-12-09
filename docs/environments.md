@@ -12,7 +12,19 @@ python3 .clickthrough/bin/ct-env.py reset      # between flows
 python3 .clickthrough/bin/ct-env.py status     # JSON; exit 0 only when up and healthy
 python3 .clickthrough/bin/ct-env.py personas   # who can be signed in as, and which variable NAMES hold the credentials
 python3 .clickthrough/bin/ct-env.py down
+python3 .clickthrough/bin/ct-env.py prove      # from stopped: run the whole recipe and record which checks held
+python3 .clickthrough/bin/ct-env.py accounts init    # generated test values for persona variables, into env.test
+python3 .clickthrough/bin/ct-env.py accounts check   # each role signs in, and is refused with a wrong password
+python3 .clickthrough/bin/ct-env.py snapshot save NAME --before-flow F001
+python3 .clickthrough/bin/ct-env.py clock advance 15d    # through a test-only seam the product provides
+python3 .clickthrough/bin/ct-env.py job expire-trials    # run a scheduled job once, now
 ```
+
+These later commands are described in the sections from "Seed data" on.
+Clickthrough does not make a copy of your application. `ct-env.py` runs the
+stack your `run:` block declares; the isolation is whatever that stack uses
+(containers, a local database). A managed or hosted sandbox is not part of
+this pack.
 
 Global options go before the subcommand: `--project DIR`, `--target NAME`
 (default `local`), `--timeout SECONDS` for one step. `up` also takes `--wait
@@ -78,6 +90,8 @@ not followed: the check fails instead. With no `services`, `GET /` on
   reset writes `.clickthrough/runs/env/<target>-data.json` with `step`, `at`,
   `exit` and `verified` (`true` when the check passed, `false` when the step or
   check failed, `null` when no check is declared); `status` shows it as `data`.
+  After `snapshot restore` the record has `step: restore` and
+  `verified: "not applicable"` (`false` if the restore failed).
 - **`env`** is a list of variable NAMES. These are the only variables copied from
   your shell into the child, on top of `PATH HOME USER LANG LC_ALL TMPDIR TERM`
   and `CT_BASE_URL`. `up` prints which allow-listed names were passed and which
@@ -167,6 +181,7 @@ before it does.
 | Tool | What it checks | What it does not check |
 |---|---|---|
 | `ct-env.py` `up`, `seed`, `reset`, `down`, `status` | The target is listed in `targets:` with `confirmed_by` and `data: writable-test`; targets named `staging` or `production` are refused; `run.base_url` and the target's `url` are on this machine and use the same port. `up`, `seed` and `reset` also refuse a `run.env` value that points at another host, unless the target lists it under `remote_dependencies`. `up`, `seed`, `reset` and `down` take the target's lock exclusively. | `personas` only lists names and reads no target rule. Single-label host names are trusted to be local containers. |
+| `ct-env.py` `prove`, `accounts check`, `snapshot save`/`restore`/`delete`, `clock set`/`advance`/`real`, `job` | The same target rules as `up`, and each takes the target's lock exclusively. All but `snapshot delete` (which runs no command and only removes the local snapshot folder) also refuse `run.env` values that point at another host. Their commands run only as argument arrays. | `accounts init` and `snapshot list` read no target rule (`init` writes only a git-ignored file); `clock now` and `status` read the clock without holding the lock; an argument-array `run.clock.now` runs only when the lock is free, and only after the same `run.env` host check. Where `run.clock.set` or a job connects is not checked. |
 | `ct.py run`, `ct.py record` (and so every `ct-parallel.py`, `ct-repeat.py` and `ct-run-all.py` attempt) | The target is listed with `confirmed_by` and a `data` of `writable-test` or `read-only`; a flow declared for another `target:` is refused; a `read-only` target, and any target named `production`, needs `read_only: true` on the flow (and `production` needs `data: read-only`); the target named `local` must have a loopback URL; `abuse` and `not_allowed` flows run on `local` only. `ct.py run` also refuses a target URL that names an unset variable, and gives the test that URL as `CT_BASE_URL`. | The URL of a target not named `local` is not checked against this machine. The test gets the whole shell environment. |
 | `ct-parallel.py` | The above for each flow, plus a shared lock on the target for the whole batch, so `ct-env` cannot boot, seed, reset or stop it mid-batch. | Data isolation between flows that run together: that rests on `serial_group` and each flow's own data. |
 | `ct-repeat.py --reset-between` | Only the target `local`; the reset between attempts is `ct-env.py reset`, so it gets every `ct-env` check above. | |
@@ -177,3 +192,196 @@ before it does.
 | `ct-double.py` | Binds `127.0.0.1` by default and warns on any other address. The `/_uf/` endpoints refuse a request that carries an `Origin` header or a `Host` that is not this machine. | Stub routes answer any origin. |
 | `ct-dashboard.py`, `ct-hook.py`, `ct-summary.py`, `ct-mcp.py` | Nothing: they run Clickthrough's own checker and scripts and do not contact the product. | |
 | `ct-review.py launch`, `ct-evals.py` | Nothing: they run the reviewer or adapter command you give them, not the product. | |
+
+## Seed data
+
+Clickthrough does not generate sample data. The agent writes the seed with the
+product's own code (its migrations, model layer, sign-up code or API), so the
+data is data the product could have made and passwords are hashed the product's
+way. `ct-env.py seed` runs it, `reset_check` checks it, and `ct-env.py prove`
+shows that reset restores it. Data written around the product's validation could
+pass flows that real users fail. Use fixed values (fixed ids, dates relative to a
+fixed start), so a reset, a snapshot and a clock move give the same data every
+time.
+
+## Test accounts per role
+
+```yaml
+run:
+  accounts:                       # persona id -> argument array; exit 0 = signed in with that role
+    P1: [python3, clickthrough-tests/stack/check_login.py, admin]
+    P2: [python3, clickthrough-tests/stack/check_login.py, member]
+```
+
+- `accounts init` fills `clickthrough-tests/stack/env.test` with generated values
+  for every persona variable that has none: names ending `_PASSWORD` or
+  `_PASSPHRASE` get a random value, names ending `_EMAIL` or `_USERNAME` get
+  `<persona>-<random>@example.com` (`--email-domain` to change it). Other names
+  (API keys, tokens the product issues) are listed as not generated. A line
+  such as `export NAME=` (as in a copied `env.test.example`) counts as no value
+  and is replaced. It never overwrites a non-empty value in the file or one set
+  in your shell, and prints names only. It refuses outside Git, when the file is not git-ignored, and when it is
+  a symbolic link; it writes the file with mode 0600. Load it before `seed`:
+  `. clickthrough-tests/stack/env.test`. Addresses at example.com have no real
+  mailbox; the stack should still send mail to a local catcher.
+- `accounts check` (stack up and seeded) runs each persona's command with
+  `CT_PERSONA` set, then again with each of its password variables replaced by a
+  random value. Per persona: `signs_in` and `wrong_password_refused`, each
+  `yes`, `no`, `cannot tell` or `not run`; results go to
+  `.clickthrough/runs/env/<target>-accounts.json`. A variable unset in this
+  shell gives `cannot tell`, not `no`. A check that passes with the wrong
+  password fails: it does not sign in, or it reads the password from somewhere
+  else. A persona with no password variable gets `not run`; `signs_in: yes`
+  alone is the weaker result. Exit 1 on any failure; `--require-all` also fails a
+  persona with no command. Failure output has `run.env` values scrubbed.
+- What it does not do: create accounts (the seed does), check permissions
+  (permission flows do), or manage staging or production accounts. It is the
+  stack-level check: the account exists after seed or reset and its password
+  works. Configured browser `sessions` and flow tests remain the user-flow
+  evidence.
+
+## Snapshots
+
+```yaml
+run:
+  snapshot:
+    save: [python3, clickthrough-tests/stack/snapshot_save.py]       # write the data into $CT_SNAPSHOT_DIR
+    restore: [python3, clickthrough-tests/stack/snapshot_restore.py] # load it from $CT_SNAPSHOT_DIR
+```
+
+- `snapshot save NAME --before-flow F` keeps the state before flow F runs: build
+  the precondition, save, then run the flow, and keep the snapshot if it fails.
+  `--flow F --run R` keeps the state run R left. A snapshot saved after a run
+  holds the state the run left, which is useful for inspecting it, not for
+  reproducing it. Without either flag the snapshot is `not tied to a run`.
+  `meta.json` records `taken` (`before-run`, `after-run` or `not tied to a run`), the
+  product fingerprint, a digest of `run.snapshot`, `seed`, `reset`, `boot` and
+  the files under `clickthrough-tests/stack/`, and the sha256 of every file.
+  A name is never overwritten; a failed or empty save leaves nothing.
+- `snapshot restore NAME` refuses when a stored file changed, is missing or was
+  added, and when the loader (the digest above) changed since the save, unless
+  `--allow-changed-loader`. A changed product is allowed (after a fix it always
+  has changed) and is printed and recorded as `product_changed_since_save`. The
+  restore script gets a private copy, so it cannot alter the stored snapshot.
+  The data record then says `step: restore, verified: "not applicable"`.
+- `snapshot list` (JSON) and `snapshot delete NAME`. Without `run.snapshot`,
+  save and restore fail: ct-env will not guess how to copy your data. list and
+  delete work on snapshots already saved. All four refuse when a folder on the
+  way to a snapshot is a symbolic link.
+- Snapshots stay in `.clickthrough/runs/env/snapshots/<target>/` on this
+  machine. They hold test data, which can include test credentials: do not
+  commit or share them. `ct-prune.py` does not remove them.
+- To repeat from a snapshot, restore before each attempt; `ct-repeat.py
+  --reset-between` returns to the seed.
+- What it does not do: processes, memory, queues in flight, browser storage,
+  service doubles, external services or the server clock (the clock record at
+  save time is stored as information only). A restore reproduces nothing by
+  itself; a new run of the flow is the evidence.
+
+## Server time and scheduled jobs
+
+```yaml
+run:
+  clock:
+    now: "GET /__ct/now"     # or an argument array that prints the time
+    set: [python3, clickthrough-tests/stack/set_time.py]   # moves the seam to $CT_CLOCK_TO, or back when it is "real"
+    tolerance: 5s
+  jobs:
+    expire-trials: [python3, jobs/expire_trials.py]
+```
+
+The server clock moves only through a seam your product provides: one place its
+code asks for the time, with a test-only way to move it that is read only when a
+flag passed through `run.env` is set (in the example, `CT_TEST_CLOCK=1`).
+Production must never set that flag.
+
+- `clock now` prints host time, the time `run.clock.now` reports (an ISO 8601
+  time with an offset, or JSON with a string `now`) and the offset. `GET` is
+  loopback only and does not follow a redirect off the machine. `clock now`
+  and `status` run without the target's lock, so an argument-array
+  `run.clock.now` runs only when no other ct-env command holds the lock;
+  otherwise they say `cannot tell`. `status` may run `run.clock.now`.
+- `clock set TIME`, `clock advance DURATION` and `clock real` refuse unless both
+  `now` and `set` are declared, run `set` with `CT_CLOCK_TO`, then read `now`
+  again. `set` and `advance` also refuse a move that is not more than twice
+  `run.clock.tolerance` (default 5s), since a clock that did not move would
+  then still read as on target. After the move, if the read-back is also close
+  enough to where a clock that did not move would be now (for example because
+  `set` took a long time, which widens the allowed error), the result is
+  `cannot tell` and `seam_reports_target: false`; after `clock real` the record
+  then says `moved: cannot tell`. `seam_reports_target: true` means the time the product reports through
+  `run.clock.now` moved to the requested time. It does not show that every part
+  of the product uses that clock: database defaults such as `NOW()`, libraries
+  that read the system time, token expiry checks and the operating system's cron
+  may still use real time. Only a flow's outcome shows that. `advance` prints
+  the server time in the form `clock_install` takes; install the browser clock
+  at that time too, or the page and the server disagree.
+- Every move and job run is appended to
+  `.clickthrough/runs/env/<target>-clock.jsonl`. `status` shows the recorded
+  move and, when the stack is up, `live_offset_s` read from the product now (a
+  seam can reset when the stack restarts). After `clock real`, the record says
+  `moved: false` only when the read-back shows real time; otherwise it says
+  `true` or `cannot tell`, and `down` prints a note. A job's line also holds
+  `server_time_before`, the time `run.clock.now` reported just before it ran.
+- `job NAME` runs `run.jobs[NAME]` like a seed step (default timeout 120 s; set
+  another with `--timeout` before the subcommand). It reports that the job ran
+  and its exit code, not what it did.
+- What it does not do: move the operating system clock, container clocks or
+  remote services; set the server's time zone; or change a configured journey's
+  "browser clock only" flag.
+
+## Prove the recipe
+
+`ct-env.py prove` starts from stopped (it refuses when ct-env already has the
+stack up, or the port answers) and runs: `up`; `seed` with `reset_check`;
+`run.dirty` (an argument array that changes seeded data), after which
+`reset_check` must fail; `reset`, after which it must pass; `accounts check`
+when `run.accounts` is declared; `clock advance 1d` and `clock real` when
+`run.clock` is declared; and `down`, with the port free. It stops at the first
+step that fails; without `run.dirty` it goes on, with `reset_restores: cannot
+tell`. It always moves the clock back and stops what it started.
+
+Each property in `.clickthrough/runs/env/<target>-proof.json` is `yes`, `no`,
+`cannot tell` (a step timed out, or nothing could show it) or `not declared`.
+`recipe_checks_passed` is true, and the exit code 0, only when every property is
+`yes` or `not declared`. Without `run.dirty`, `reset_restores` is `cannot tell`.
+The record holds a digest of the `run:` block, the target, the persona ids and
+every file under `clickthrough-tests/stack/` (not `env.test`); `status` shows
+`proof.current: false` once any of them changes.
+
+What it does not show: that the recipe works on a fresh machine or in CI (run
+`prove` there); that data outliving `down` (a volume) was removed; that
+`reset_check` covers the data the flows rely on (`check_discriminates: yes` only
+shows that it notices what `run.dirty` changes). Nothing reads the proof to
+decide a verdict.
+
+`examples/env-recipe/` is a tested recipe: a standard-library app with roles, a
+trial that expires and a test clock seam, whose `run:` block uses every key
+above except `run.install` (it installs nothing). `python3 examples/env-recipe/verify_demo.py` runs it end to end, including
+a broken job that reads the host clock: the seam still reports the target, and
+the trial does not expire.
+
+## Patterns. This pack's tests do not run these
+
+`prove` is how you check yours.
+
+```yaml
+# Postgres in a container, seeded through the product's migrations.
+run:
+  boot: [docker, compose, up, db, web]
+  stop: [docker, compose, down]
+  seed: [npm, run, db:seed:test]
+  snapshot:
+    save: [sh, -c, 'pg_dump -Fc "$DATABASE_URL" > "$CT_SNAPSHOT_DIR/db.dump"']
+    restore: [sh, -c, 'pg_restore --clean -d "$DATABASE_URL" "$CT_SNAPSHOT_DIR/db.dump"']
+```
+
+- libfaketime: wrap `boot` with a timestamp file that `run.clock.set` rewrites.
+  It works for dynamically linked processes on Linux; on macOS,
+  system-protected and statically linked binaries (Go) ignore it.
+- Billing test clocks (for example Stripe's): reuse them rather than rebuild
+  them. Your `run.clock.set` or the test advances the provider's test clock with
+  a test key named under `remote_dependencies`; ct-env does not call the
+  provider and does not check where `set` connects.
+- Backdating data in a seed or reset still works, declared with `server_time`
+  in configured journeys (`docs/multi-user.md`).

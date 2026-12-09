@@ -52,6 +52,7 @@ writes receipts and does not decide readiness.
 | `scripts/ct_record.py` | Writes the `agent_reported` receipt for `ct.py record`. Executes nothing. |
 | `scripts/ct_quick.py` | Runs configured browser checks. `ct.py init`, `check` and `verify` forward here. Results are scoped checks. |
 | `scripts/ct-env.py` | Starts, seeds, resets and stops the local environment declared in the registry's `run:` block. |
+| `scripts/ct_env_accounts.py`, `ct_env_snapshot.py`, `ct_env_clock.py`, `ct_env_prove.py`, `ct_env_run.py` | ct-env's `accounts`, `snapshot`, `clock`/`job` and `prove` subcommands, and their shared helpers. Their records under `runs/env/` are informational; no gate reads them. |
 | `scripts/ct-double.py` | Local stand-in for outside services (email, LLM and webhook presets) that records every request. |
 | `scripts/ct-trace.py` | Checks a recorded AI-agent trace against per-flow rules and appends one assertion per rule (`check`); converts a provider transcript to a trace (`convert`). |
 | `skills/ct-test/SKILL.md` | Writes one end-to-end test per flow against the running product. |

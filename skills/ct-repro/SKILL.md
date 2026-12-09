@@ -33,7 +33,10 @@ watch the product fail or not, and keep a test that shows which. Read
 
 4. **Rebuild that state locally.** Use `ct-env` (`ct-env.py up`, `seed`,
    `reset`; `ct-env.py personas` lists the roles you can sign in as) to seed
-   the role, data and settings. Record each step so the next run can repeat it. Never reproduce
+   the role, data and settings. Record each step so the next run can repeat it. When `run.snapshot`
+   is declared, save the precondition before the attempt (`ct-env.py snapshot save NAME --before-flow F`)
+   and keep it if the attempt fails; a snapshot saved after the run holds what the run left, not the
+   condition. The receipt of a new run, not the snapshot, is the evidence. Never reproduce
    against production, a shared staging tenant or real customer data. If the
    state cannot be built locally, the outcome is `cannot_tell`.
 
