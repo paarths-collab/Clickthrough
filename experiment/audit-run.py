@@ -831,6 +831,9 @@ def audit(target, config, prior=None):
         check_logs(run, ctx)
         check_report(run, ctx)
     problems = cohort_problems(cohort, runs, config) if cohort and len(folders) > 1 else []
+    # What is wrong with the cohort whichever runs are excluded; ct-benchmark.py --exclusions recounts the
+    # clean runs itself, after a person has resolved the unknown ones.
+    before = list(problems)
     if cohort and len(folders) > 1:
         clean = Counter(r.condition for r in runs if r.verdict == CLEAN)
         total = Counter(r.condition for r in runs)
@@ -840,6 +843,7 @@ def audit(target, config, prior=None):
                                 f'excluded: fewer than {config["min_trials"]}')
     return {'target': str(target), 'cohort': str(cohort) if cohort else None,
             'comparable': not problems if len(folders) > 1 else None, 'cohort_problems': problems,
+            'problems_before_exclusions': before,
             'runs': [{'run': r.name, 'run_id': (r.run or {}).get('run_id'), 'condition': r.condition,
                       'verdict': r.verdict, 'evidence': r.evidence} for r in runs]}
 

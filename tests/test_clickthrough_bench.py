@@ -329,14 +329,18 @@ class ScoreKindsTest(unittest.TestCase):
     def test_missing_scorecard_columns_are_refused_not_dropped(self):
         path, _ = self.sheet('fix-search+new-feature', '--ladder')
         self.fill(path)
+        # The saved scorecard has the column; an older header without it is refused, never dropped.
+        self.assertIn('known_change_set', (EXPERIMENT / 'scorecard.csv').read_text().splitlines()[0].split(','))
         with mock.patch.object(SCORE, 'SCORECARD', EXPERIMENT / 'scorecard.csv'):
-            header = (EXPERIMENT / 'scorecard.csv').read_text().splitlines()[0]
             code, _, err = self.row(path, 'fix-search+new-feature')
-        if 'known_change_set' in header:
-            self.assertEqual(code, 0, err)
-        else:
-            self.assertEqual(code, 2)
-            self.assertIn('no known_change_set column', err)
+        self.assertEqual(code, 0, err)
+        old = self.dir / 'old-scorecard.csv'
+        header = self.full.read_text().splitlines()[0].split(',')
+        old.write_text(','.join(c for c in header if c != 'known_change_set') + '\n')
+        with mock.patch.object(SCORE, 'SCORECARD', old):
+            code, _, err = self.row(path, 'fix-search+new-feature')
+        self.assertEqual(code, 2)
+        self.assertIn('no known_change_set column', err)
 
     def test_canary_and_contamination_are_refused(self):
         path, _ = self.sheet('readme')
@@ -384,7 +388,8 @@ def row(condition, audit='2', change_set='a', known='', revision='r1', run_id=No
 
 def three(change_set='a', known='', **extra):
     return [row(c, change_set=change_set, known=known, minutes=m, **extra) for c, m in
-            (('baseline', 10), ('baseline', 11), ('pack', 20), ('pack', 21), ('skills', 30), ('skills', 31))]
+            (('baseline', 10), ('baseline', 11), ('baseline', 12), ('pack', 20), ('pack', 21), ('pack', 22),
+             ('skills', 30), ('skills', 31), ('skills', 32))]
 
 
 class ConditionsTest(unittest.TestCase):
@@ -401,7 +406,7 @@ class ConditionsTest(unittest.TestCase):
         pool = [c for c in output if 'pooled' in c][0]
         self.assertEqual(pool['conditions']['skills']['arm'], 'C')
         self.assertEqual(pool['comparisons']['skills_minus_pack']['conditions']['pack']['arm'], 'B')
-        self.assertEqual(pool['comparisons']['pack_minus_baseline']['conditions']['pack']['runs'], 2)
+        self.assertEqual(pool['comparisons']['pack_minus_baseline']['conditions']['pack']['runs'], 3)
 
     def test_skills_on_a_first_audit_is_b(self):
         rows = [row('baseline', audit='1', change_set=''), row('skills', audit='1', change_set='')]
@@ -416,7 +421,7 @@ class ConditionsTest(unittest.TestCase):
 
     def test_b_and_c_of_different_pack_revisions_are_not_compared(self):
         rows = [r for r in three() if r['condition'] != 'pack'] + \
-               [row('pack', revision='other', minutes=m) for m in (20, 21)]
+               [row('pack', revision='other', minutes=m) for m in (20, 21, 22)]
         cohorts = [c for c in BENCHMARK.summarize(rows, split_of={'a': 'held-out'}) if 'cohort' in c]
         self.assertEqual(len(cohorts), 2)
         for cohort in cohorts:
@@ -465,8 +470,8 @@ class ConditionsTest(unittest.TestCase):
         for r in rows:
             r.update(integrity_total='2', integrity_failures='1' if r['condition'] == 'skills' else '0')
         cohort = BENCHMARK.summarize(rows, split_of={})[0]
-        self.assertEqual(cohort['conditions']['skills']['totals']['integrity_failures'], 2)
-        self.assertEqual(cohort['conditions']['baseline']['totals']['integrity_checks'], 4)
+        self.assertEqual(cohort['conditions']['skills']['totals']['integrity_failures'], 3)
+        self.assertEqual(cohort['conditions']['baseline']['totals']['integrity_checks'], 6)
 
 
 if __name__ == '__main__':

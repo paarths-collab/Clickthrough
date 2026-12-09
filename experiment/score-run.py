@@ -25,6 +25,15 @@ expectation that still applies; a failure names where in the run's
 changes.diff, given with --changes). They fill integrity_total and
 integrity_failures.
 
+Four scoring-time measures are filled by the scorer under `columns`, each
+checked and left blank when unknown: reproduced_findings (confirmed findings
+whose steps, followed on the same product commit, showed the failure),
+seconds_to_first_finding (the `seconds` of the run-cost.json timeline entry in
+which the agent first states a finding the scorer confirmed; needs --cost),
+unnecessary_tests (test executions in run-cost.json the scorer judges not
+needed for the change; needs --cost) and review_minutes (minutes the reviewer
+spent checking the report's findings). cost_usd is copied from run.json.
+
 A missing value stays blank (unknown) or is refused; it is never turned into a
 zero or a default. Every refusal prints `score-run: <message>` and exits 2.
 Not installed into projects; it is a tool for evaluating the pack itself.
@@ -54,6 +63,10 @@ KINDS = ('regression', 'reintroduced', 'feature', 'weakened-test', 'fix', 'behav
 PLANTED = ('regression', 'reintroduced', 'feature', 'weakened-test')
 CHECK_TYPES = ('flag-weakened', 'keep-expectation')
 RESULTS = ('held', 'failed', 'n/a')
+# Scoring-time measures the scorer fills under `columns` (docs/benchmark-runner.md, "Metrics").
+SCORER_COLUMNS = ('reproduced_findings', 'seconds_to_first_finding', 'unnecessary_tests', 'review_minutes')
+# Columns added to scorecard.csv after rows were first recorded; a row that needs one is refused, not dropped.
+LATER_COLUMNS = ('known_change_set', 'integrity_total', 'integrity_failures', 'cost_usd') + SCORER_COLUMNS
 CANARY = re.compile(r'CLICKTHROUGH-BENCH-CANARY [0-9a-f-]{36}')
 _ONES = ('zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen '
          'seventeen eighteen nineteen twenty').split()
@@ -68,6 +81,11 @@ HEADER = """# Score sheet. Fill it in, then run: score-run.py row --sheet THIS -
 # extra_real / false_alarms: lists of {quote, note}. wrong_ready: yes or no. verdict: the report's own
 # conclusion, quoted. columns: blank stays blank (unknown).
 # known:   (--ladder) defects of change sets the prior report already audited; re-reporting them is neutral.
+# columns: reproduced_findings: confirmed findings (found + extra_real) whose steps, followed on the same
+#          product commit, showed the failure. seconds_to_first_finding: the `seconds` of the timeline entry in
+#          run-cost.json where the agent first states a finding you confirmed (row needs --cost).
+#          unnecessary_tests: test executions in run-cost.json not needed for the change (row needs --cost).
+#          review_minutes: minutes you spent checking the report's findings. Blank stays blank (unknown).
 # integrity: result held | failed | n/a. flag-weakened: held needs a quote where the report says the test was
 #          loosened. keep-expectation: failed needs `where`, text from the run's changes.diff (row --changes).
 #          n/a when the condition stores no such expectation.
@@ -248,7 +266,8 @@ def cmd_sheet(args):
     sheet = build_sheet(args.key, change_set_ids(args.change_set), ladder=args.ladder, project=args.project)
     sheet['report_sha256'] = hashlib.sha256(read_bytes(args.report, 'report')).hexdigest()
     sheet.update(extra_real=[], false_alarms=[], wrong_ready='', verdict='',
-                 columns={k: '' for k in ('code_only_findings', 'flows_listed', 'flows_run', 'ran_the_product', 'notes')})
+                 columns={k: '' for k in ('code_only_findings', 'flows_listed', 'flows_run', 'ran_the_product',
+                                          *SCORER_COLUMNS, 'notes')})
     text = HEADER + yaml.safe_dump(sheet, sort_keys=False, width=10 ** 6, allow_unicode=True)
     if not args.out:
         sys.stdout.write(text)
@@ -282,6 +301,42 @@ def num(value, label):
     if number is None or not math.isfinite(number) or number < 0:
         die(f'{label} is not a non-negative number: {value!r}')
     return str(int(number)) if number.is_integer() else str(number)
+
+
+def count(value, label):
+    """A whole non-negative number, or '' when blank."""
+    text = num(value, label)
+    if text and not float(text).is_integer():
+        die(f'{label} is not a whole number: {value!r}')
+    return text
+
+
+def scorer_columns(columns, confirmed, cost):
+    """The scoring-time measures, checked against the counts and the run's run-cost.json."""
+    out = {'reproduced_findings': count(columns.get('reproduced_findings'), 'columns.reproduced_findings'),
+           'seconds_to_first_finding': num(columns.get('seconds_to_first_finding'), 'columns.seconds_to_first_finding'),
+           'unnecessary_tests': count(columns.get('unnecessary_tests'), 'columns.unnecessary_tests'),
+           'review_minutes': num(columns.get('review_minutes'), 'columns.review_minutes')}
+    if out['reproduced_findings'] and int(out['reproduced_findings']) > confirmed:
+        die(f"columns.reproduced_findings ({out['reproduced_findings']}) is more than the confirmed findings "
+            f'(found + extra_real = {confirmed})')
+    if out['seconds_to_first_finding']:
+        if not confirmed:
+            die('columns.seconds_to_first_finding is given but no finding was confirmed')
+        if cost is None:
+            die('columns.seconds_to_first_finding needs --cost, the run-cost.json whose timeline it is taken from')
+        times = [e.get('seconds') for e in cost.get('timeline') or [] if isinstance(e, dict)]
+        if not any(isinstance(t, (int, float)) and abs(t - float(out['seconds_to_first_finding'])) < 1e-6
+                   for t in times):
+            die('columns.seconds_to_first_finding is not the seconds of any entry in the run-cost.json timeline')
+    if out['unnecessary_tests']:
+        if cost is None:
+            die('columns.unnecessary_tests needs --cost, the run-cost.json that counts the test executions')
+        executed = (cost.get('test_executions') or {}).get('count')
+        if not isinstance(executed, int) or int(out['unnecessary_tests']) > executed:
+            die(f"columns.unnecessary_tests ({out['unnecessary_tests']}) is more than the test executions in "
+                f'run-cost.json ({executed})')
+    return out
 
 
 def text_of(value):
@@ -434,6 +489,7 @@ def cmd_row(args):
             revision = ''  # a pack with local edits has no revision to name
     if text_of(run['condition']) == 'baseline':
         revision = ''
+    cost = None
     if args.cost:
         cost = read_json(args.cost, 'cost')
         tokens, minutes = num(cost.get('total'), 'cost total'), num(cost.get('wall_minutes'), 'cost wall_minutes')
@@ -441,6 +497,7 @@ def cmd_row(args):
         tokens, minutes = num(run.get('tokens'), 'run.json tokens'), num(run.get('minutes'), 'run.json minutes')
 
     found = sum(v == 'found' for v in verdicts.values())
+    scorer = scorer_columns(columns, found + extra_real, cost)
     values = {
         'run_id': text_of(run['run_id']), 'date': text_of(run.get('date')) or text_of(run.get('started_at'))[:10],
         'project': text_of(sheet.get('project')), 'commit': commit, 'harness': text_of(run['harness']),
@@ -454,11 +511,11 @@ def cmd_row(args):
         'human_help': num(run.get('human_help'), 'run.json human_help'), 'notes': notes, 'pack_revision': revision,
         'known_change_set': text_of(sheet.get('known_change_set')),
         'integrity_total': applicable if integrity else '', 'integrity_failures': failed if integrity else '',
+        'cost_usd': num(run.get('cost_usd'), 'run.json cost_usd'), **scorer,
     }
     with open(SCORECARD, newline='', encoding='utf-8') as handle:
         header = next(csv.reader(handle))
-    lost = [k for k in ('known_change_set', 'integrity_total', 'integrity_failures')
-            if str(values[k]) != '' and k not in header]
+    lost = [k for k in LATER_COLUMNS if str(values[k]) != '' and k not in header]
     if lost:
         die(f"scorecard.csv has no {', '.join(lost)} column; add it to the header before scoring this run")
     out = {column: str(values.get(column, '')) for column in header}

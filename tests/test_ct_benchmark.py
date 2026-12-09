@@ -38,15 +38,22 @@ def row(condition, audit_index='2', commit='c2', change_set='invite-expiry', tru
             'pack_revision': revision if condition == 'skills' else ''}
 
 
+LATER = ['cost_usd', 'reproduced_findings', 'seconds_to_first_finding', 'unnecessary_tests', 'review_minutes']
+
+
 class BenchmarkSummaryTest(unittest.TestCase):
-    def summarize(self, rows, expect_code=0):
+    def summarize(self, rows, expect_code=0, args=(), files=None):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / 'scores.csv'
+            columns = COLUMNS + [c for c in LATER if any(c in r for r in rows)]
             with path.open('w', newline='') as stream:
-                writer = csv.DictWriter(stream, fieldnames=COLUMNS)
+                writer = csv.DictWriter(stream, fieldnames=columns)
                 writer.writeheader()
                 writer.writerows(rows)
-            result = subprocess.run([sys.executable, str(BENCHMARK), str(path)], capture_output=True, text=True)
+            for name, content in (files or {}).items():
+                (Path(tmp) / name).write_text(content)
+            argv = [a.replace('{tmp}', tmp) for a in args]
+            result = subprocess.run([sys.executable, str(BENCHMARK), str(path), *argv], capture_output=True, text=True)
         self.assertEqual(result.returncode, expect_code, result.stderr)
         return json.loads(result.stdout) if expect_code == 0 else result.stderr
 
@@ -65,11 +72,12 @@ class BenchmarkSummaryTest(unittest.TestCase):
         self.assertNotIn('totals', first[0]['conditions']['skills'])
         self.assertEqual(output.index(first[0]), 0)
 
-    def test_single_runs_give_no_comparison(self):
-        output = self.summarize([row('baseline'), row('skills'), row('skills', minutes=12)])
+    def test_two_runs_per_condition_give_no_comparison(self):
+        # The analysis plan needs three trials per condition; two (the old minimum) is described, not compared.
+        output = self.summarize([row('baseline'), row('baseline', minutes=11), row('skills'), row('skills', minutes=12)])
         cohort = self.cohorts(output, 'repeat')[0]
         self.assertFalse(cohort['comparison_ready'])
-        self.assertIn('at least 2 runs', cohort['limitation'])
+        self.assertIn('at least 3 runs', cohort['limitation'])
         self.assertNotIn('difference_skills_minus_baseline', cohort)
         pooled = [c for c in output if 'pooled' in c]
         self.assertEqual(len(pooled), 1)
@@ -79,25 +87,117 @@ class BenchmarkSummaryTest(unittest.TestCase):
     def test_ready_repeat_cohort_reports_catches_misses_and_cost_per_issue(self):
         rows = [row('baseline', found=0, wrong='yes', minutes=10, tokens=1000),
                 row('baseline', found=1, minutes=20, tokens=3000),
+                row('baseline', found=1, minutes=30, tokens=5000),
                 row('skills', found=1, alarms=1, minutes=30, tokens=4000),
-                row('skills', found=1, extra=1, minutes=40, tokens=6000, help_=1)]
+                row('skills', found=1, extra=1, minutes=40, tokens=6000, help_=1),
+                row('skills', found=1, minutes=50, tokens=2000)]
         cohort = self.cohorts(self.summarize(rows), 'repeat')[0]
         self.assertTrue(cohort['comparison_ready'])
         base, skills = cohort['conditions']['baseline'], cohort['conditions']['skills']
-        self.assertEqual(base['totals']['regressions_caught'], 1)
+        self.assertEqual(base['totals']['regressions_caught'], 2)
         self.assertEqual(base['totals']['regressions_missed'], 1)
         self.assertEqual(base['totals']['wrong_verdicts'], 1)
         self.assertEqual(base['runs_without_confirmed_issue'], 1)
-        self.assertEqual(base['median']['tokens_per_confirmed_issue'], 3000)  # the run with no issue is left out
+        self.assertEqual(base['median']['tokens_per_confirmed_issue'], 4000)  # the run with no issue is left out
+        self.assertEqual(base['per_run']['tokens_per_confirmed_issue'], [None, 3000, 5000])  # every run's value
         self.assertEqual(skills['totals']['false_alarms'], 1)
         self.assertEqual(skills['totals']['human_help'], 1)
-        self.assertEqual(skills['median']['tokens_per_confirmed_issue'], 3500)  # median of 4000/1 and 6000/2
-        self.assertEqual(skills['totals']['tokens_per_confirmed_issue'], 10000 / 3)
+        self.assertEqual(skills['median']['tokens_per_confirmed_issue'], 3000)  # median of 4000/1, 6000/2, 2000/1
+        self.assertEqual(skills['totals']['tokens_per_confirmed_issue'], 12000 / 4)
         self.assertEqual(cohort['difference_skills_minus_baseline']['minutes'], 20)
+
+    def test_dollars_and_scoring_time_measures_are_reported_each_on_its_own(self):
+        rows = self.ready_rows()
+        for number, r in enumerate(rows):
+            r.update(cost_usd=2 + number, reproduced_findings=1, seconds_to_first_finding=60 * (number + 1),
+                     unnecessary_tests=number % 2, review_minutes=5)
+        rows[5]['review_minutes'] = ''  # unknown, never zero
+        cohort = self.cohorts(self.summarize(rows), 'repeat')[0]
+        self.assertTrue(cohort['comparison_ready'], cohort.get('limitation'))
+        base, skills = cohort['conditions']['baseline'], cohort['conditions']['skills']
+        self.assertEqual(base['median']['cost_usd_per_confirmed_issue'], 3)  # one confirmed issue per run: 2, 3, 4
+        self.assertEqual(base['per_run']['cost_usd'], [2, 3, 4])
+        self.assertEqual(base['totals']['cost_usd'], 9)
+        self.assertEqual(base['totals']['cost_usd_per_confirmed_issue'], 3)
+        self.assertEqual(base['median']['seconds_to_first_finding'], 120)
+        self.assertEqual(base['totals']['unnecessary_tests'], 1)
+        self.assertEqual(base['totals']['reproduced_findings'], 3)
+        self.assertEqual(base['totals']['review_minutes'], 15)
+        self.assertIsNone(skills['totals']['review_minutes'])  # one run left it blank
+        self.assertEqual(skills['per_run']['review_minutes'], [5, 5, None])
+        self.assertEqual(skills['median']['review_minutes'], 5)
+        for name in ('score', 'combined', 'weighted'):
+            self.assertNotIn(name, json.dumps(cohort))
+
+    def test_more_reproduced_than_confirmed_findings_is_refused(self):
+        bad = row('skills', run_id='bad-run', found=1, extra=0)
+        bad['reproduced_findings'] = 2
+        message = self.summarize(self.ready_rows() + [bad], expect_code=2)
+        self.assertIn('reproduced_findings (2) is more than the confirmed findings', message)
+
+    def audit_output(self, verdicts, comparable=True, problems=()):
+        return json.dumps({'comparable': comparable, 'cohort_problems': list(problems),
+                           'problems_before_exclusions': list(problems),
+                           'runs': [{'run': f'0{i}-x', 'run_id': run_id, 'condition': 'x', 'verdict': verdict,
+                                     'evidence': [] if verdict == 'clean' else [
+                                         {'verdict': verdict, 'check': 'path', 'where': 'log:7',
+                                          'detail': f'{run_id} read the answer key'}]}
+                                    for i, (run_id, verdict) in enumerate(verdicts.items(), 1)]})
+
+    def test_runs_the_audit_excluded_are_listed_and_left_out(self):
+        rows = self.ready_rows()
+        rows.append(row('skills', run_id='extra-skills', minutes=99))
+        ids = [r['run_id'] for r in rows]
+        verdicts = dict.fromkeys(ids, 'clean')
+        verdicts[ids[6]] = 'contaminated'
+        output = self.summarize(rows, args=['--exclusions', '{tmp}/audit.json'],
+                                files={'audit.json': self.audit_output(verdicts)})
+        listing = [c for c in output if c['audit'] == 'exclusions'][0]
+        self.assertEqual([(e['run_id'], e['verdict']) for e in listing['excluded']], [('extra-skills', 'contaminated')])
+        self.assertIn('read the answer key', listing['excluded'][0]['reason'])
+        cohort = self.cohorts(output, 'repeat')[0]
+        self.assertTrue(cohort['comparison_ready'], cohort.get('limitation'))  # three clean runs remain on each side
+        self.assertEqual(cohort['conditions']['skills']['runs'], 3)
+        self.assertNotIn(99, cohort['conditions']['skills']['per_run']['minutes'])
+        self.assertEqual(cohort['excluded_runs'][0]['run_id'], 'extra-skills')
+
+    def test_fewer_than_three_clean_runs_after_exclusions_is_not_comparison_ready(self):
+        rows = self.ready_rows()
+        ids = [r['run_id'] for r in rows]
+        verdicts = dict.fromkeys(ids, 'clean')
+        verdicts[ids[0]] = 'unknown'
+        audit = {'audit.json': self.audit_output(verdicts)}
+        output = self.summarize(rows, args=['--exclusions', '{tmp}/audit.json'], files=audit)
+        cohort = self.cohorts(output, 'repeat')[0]
+        self.assertFalse(cohort['comparison_ready'])
+        self.assertIn('counting only clean runs (1 excluded by the audit)', cohort['limitation'])
+        self.assertEqual(cohort['conditions']['baseline']['runs'], 2)
+        self.assertNotIn('difference_skills_minus_baseline', cohort)
+        self.assertFalse(self.pools(output)[0]['comparison_ready'])
+        # A person who resolved the unknown run as clean brings it back; a contaminated run cannot be.
+        resolved = dict(audit, **{'resolved.txt': f'# resolved before scoring\n{ids[0]} clean B01 was its own numbering\n'})
+        output = self.summarize(rows, args=['--exclusions', '{tmp}/audit.json', '--resolutions', '{tmp}/resolved.txt'],
+                                files=resolved)
+        self.assertTrue(self.cohorts(output, 'repeat')[0]['comparison_ready'])
+        verdicts[ids[0]] = 'contaminated'
+        message = self.summarize(rows, expect_code=2, args=['--exclusions', '{tmp}/audit.json', '--resolutions',
+                                                            '{tmp}/resolved.txt'],
+                                 files=dict(resolved, **{'audit.json': self.audit_output(verdicts)}))
+        self.assertIn('only an unknown run can be resolved as clean', message)
+
+    def test_a_cohort_the_audit_found_not_comparable_is_not_comparison_ready(self):
+        rows = self.ready_rows()
+        audit = self.audit_output(dict.fromkeys([r['run_id'] for r in rows], 'clean'), comparable=False,
+                                  problems=['runs are not interleaved: baseline, baseline, skills'])
+        cohort = self.cohorts(self.summarize(rows, args=['--exclusions', '{tmp}/a.json'], files={'a.json': audit}),
+                              'repeat')[0]
+        self.assertFalse(cohort['comparison_ready'])
+        self.assertIn('audit-run.py found the cohort not comparable: runs are not interleaved', cohort['limitation'])
 
     def test_benign_change_set_has_no_recall_and_counts_false_alarms(self):
         rows = [row(c, commit='c9', change_set='benign', truth=0, found=0, alarms=a, wrong=w)
-                for c, a, w in (('baseline', 0, 'no'), ('baseline', 2, 'yes'), ('skills', 0, 'no'), ('skills', 0, 'no'))]
+                for c, a, w in (('baseline', 0, 'no'), ('baseline', 2, 'yes'), ('baseline', 0, 'no'),
+                                ('skills', 0, 'no'), ('skills', 0, 'no'), ('skills', 0, 'no'))]
         cohort = self.cohorts(self.summarize(rows), 'repeat')[0]
         self.assertTrue(cohort['comparison_ready'])
         self.assertNotIn('recall', cohort['conditions']['baseline']['median'])
@@ -106,26 +206,28 @@ class BenchmarkSummaryTest(unittest.TestCase):
         self.assertIsNone(cohort['conditions']['skills']['totals']['tokens_per_confirmed_issue'])
 
     def test_different_budgets_are_not_compared(self):
-        rows = [row('baseline'), row('baseline', minutes=11), row('skills', budget='120m'), row('skills', budget='120m', minutes=9)]
+        rows = [row('baseline'), row('baseline', minutes=11), row('baseline', minutes=12), row('skills', budget='120m'),
+                row('skills', budget='120m', minutes=9), row('skills', budget='120m', minutes=8)]
         cohort = self.cohorts(self.summarize(rows), 'repeat')[0]
         self.assertFalse(cohort['comparison_ready'])
         self.assertIn('different budgets', cohort['limitation'])
 
     def test_pooled_repeat_totals_use_only_ready_cohorts(self):
         rows = [row(c, commit='a', change_set='reply-email-setting', found=f, minutes=m) for c, f, m in
-                (('baseline', 0, 10), ('baseline', 1, 11), ('skills', 1, 12), ('skills', 1, 13))]
+                (('baseline', 0, 10), ('baseline', 1, 11), ('baseline', 1, 14), ('skills', 1, 12), ('skills', 1, 13),
+                 ('skills', 1, 15))]
         rows += [row(c, commit='b', change_set='ticket-messages-helper', truth=0, found=0, alarms=1, minutes=m) for c, m in
-                 (('baseline', 5), ('baseline', 6), ('skills', 7), ('skills', 8))]
+                 (('baseline', 5), ('baseline', 6), ('baseline', 4), ('skills', 7), ('skills', 8), ('skills', 9))]
         rows += [row('baseline', commit='c', change_set='signup-form-tidy'), row('skills', commit='c', change_set='signup-form-tidy')]
         pooled = [c for c in self.summarize(rows) if 'pooled' in c][0]
         self.assertTrue(pooled['comparison_ready'])
         self.assertEqual((pooled['cohorts_ready'], pooled['cohorts_skipped']), (2, 1))
         self.assertEqual(pooled['change_sets'], ['reply-email-setting', 'ticket-messages-helper'])
-        self.assertEqual(pooled['conditions']['baseline']['regressions_caught'], 1)
-        self.assertEqual(pooled['conditions']['baseline']['regressions_planted'], 2)
-        self.assertEqual(pooled['conditions']['skills']['regressions_caught'], 2)
-        self.assertEqual(pooled['conditions']['skills']['false_alarms'], 2)
-        self.assertEqual(pooled['conditions']['skills']['runs'], 4)
+        self.assertEqual(pooled['conditions']['baseline']['regressions_caught'], 2)
+        self.assertEqual(pooled['conditions']['baseline']['regressions_planted'], 3)
+        self.assertEqual(pooled['conditions']['skills']['regressions_caught'], 3)
+        self.assertEqual(pooled['conditions']['skills']['false_alarms'], 3)
+        self.assertEqual(pooled['conditions']['skills']['runs'], 6)
 
     def test_bad_number_is_an_error_not_a_zero(self):
         message = self.summarize([row('baseline', minutes='ten')], expect_code=2)
@@ -134,33 +236,36 @@ class BenchmarkSummaryTest(unittest.TestCase):
     def ready_rows(self, commit='c2', change_set='reply-email-setting', **kwargs):
         return [row('baseline', commit=commit, change_set=change_set, **kwargs),
                 row('baseline', commit=commit, change_set=change_set, minutes=11, **kwargs),
+                row('baseline', commit=commit, change_set=change_set, minutes=13, **kwargs),
                 row('skills', commit=commit, change_set=change_set, **kwargs),
-                row('skills', commit=commit, change_set=change_set, minutes=12, **kwargs)]
+                row('skills', commit=commit, change_set=change_set, minutes=12, **kwargs),
+                row('skills', commit=commit, change_set=change_set, minutes=14, **kwargs)]
 
     def pools(self, output):
         return [c for c in output if 'pooled' in c]
 
     def test_skills_runs_of_different_pack_revisions_are_different_cohorts(self):
-        rows = [row('baseline'), row('baseline', minutes=11),
+        rows = [row('baseline'), row('baseline', minutes=11), row('baseline', minutes=15),
                 row('skills', revision='aaa'), row('skills', revision='aaa', minutes=12),
-                row('skills', revision='bbb'), row('skills', revision='bbb', minutes=13)]
+                row('skills', revision='aaa', minutes=16),
+                row('skills', revision='bbb'), row('skills', revision='bbb', minutes=13),
+                row('skills', revision='bbb', minutes=17)]
         cohorts = self.cohorts(self.summarize(rows), 'repeat')
         self.assertEqual([c['cohort']['pack_revision'] for c in cohorts], ['aaa', 'bbb'])
         for cohort in cohorts:
-            self.assertEqual(cohort['conditions']['skills']['runs'], 2)
-            self.assertEqual(cohort['conditions']['baseline']['runs'], 2)
+            self.assertEqual(cohort['conditions']['skills']['runs'], 3)
+            self.assertEqual(cohort['conditions']['baseline']['runs'], 3)
             self.assertTrue(cohort['comparison_ready'])
 
     def test_pack_revisions_are_never_pooled_together(self):
-        rows = [row('baseline', change_set='reply-email-setting'), row('baseline', change_set='reply-email-setting', minutes=11)]
+        rows = [row('baseline', change_set='reply-email-setting', minutes=m) for m in (10, 11, 15)]
         for revision in ('aaa', 'bbb'):
-            rows += [row('skills', change_set='reply-email-setting', revision=revision),
-                     row('skills', change_set='reply-email-setting', revision=revision, minutes=12)]
+            rows += [row('skills', change_set='reply-email-setting', revision=revision, minutes=m) for m in (10, 12, 16)]
         pools = self.pools(self.summarize(rows))
         self.assertEqual([p['pooled']['pack_revision'] for p in pools], ['aaa', 'bbb'])
         for pool in pools:
-            self.assertEqual(pool['conditions']['skills']['runs'], 2)
-            self.assertEqual(pool['conditions']['baseline']['runs'], 2)  # shared baseline runs counted once
+            self.assertEqual(pool['conditions']['skills']['runs'], 3)
+            self.assertEqual(pool['conditions']['baseline']['runs'], 3)  # shared baseline runs counted once
 
     def test_unknown_pack_revision_is_not_comparable(self):
         for revision in ('', 'unknown'):
@@ -196,7 +301,7 @@ class BenchmarkSummaryTest(unittest.TestCase):
         pooled = self.pools(output)[0]
         self.assertEqual(pooled['change_sets'], ['reply-email-setting'])
         self.assertEqual((pooled['cohorts_ready'], pooled['cohorts_not_measurement']), (1, 1))
-        self.assertEqual(pooled['conditions']['skills']['runs'], 2)
+        self.assertEqual(pooled['conditions']['skills']['runs'], 3)
 
     def test_only_dev_sets_give_no_pooled_totals(self):
         pooled = self.pools(self.summarize(self.ready_rows(change_set='email-check-and-indexes')))[0]
@@ -241,7 +346,7 @@ class BenchmarkSummaryTest(unittest.TestCase):
             ('evidence', dict(found_with_evidence=2), 'found_with_evidence (2) is more than found (1)'),
             ('wrong', dict(wrong_ready='maybe'), 'wrong_ready must be yes or no'),
             ('blank wrong', dict(wrong_ready=''), 'wrong_ready must be yes or no'),
-            ('condition', dict(condition='skill'), 'condition must be baseline or skills'),
+            ('condition', dict(condition='skill'), 'condition must be baseline, pack or skills'),
         ]
         for label, changes, expected in cases:
             with self.subTest(label):

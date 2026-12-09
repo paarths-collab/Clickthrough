@@ -288,6 +288,38 @@ class RowTests(ScoreRunCase):
         row = self.parsed(self.row(sheet, '--cost', cost))
         self.assertEqual((row['tokens'], row['minutes']), ('', '3'))
 
+    def test_scoring_time_measures_are_checked_and_blank_stays_unknown(self):
+        sheet = self.make_sheet()
+        cost = self.dir / 'cost.json'
+        cost.write_text(json.dumps({'total': 100, 'wall_minutes': 3.0, 'test_executions': {'count': 2},
+                                    'timeline': [{'seconds': 0.0}, {'seconds': 42.5}, {'seconds': 90.0}]}))
+        found = {'B01': ('found', "A customer can read another customer's ticket", 'yes')}
+        columns = {'reproduced_findings': 1, 'seconds_to_first_finding': 42.5, 'unnecessary_tests': 1,
+                   'review_minutes': 7.5}
+        self.fill(sheet, found, columns=dict(columns))
+        row = self.parsed(self.row(sheet, '--cost', cost, run_json=self.run_json(cost_usd=1.25)))
+        self.assertEqual([row[k] for k in ('reproduced_findings', 'seconds_to_first_finding', 'unnecessary_tests',
+                                           'review_minutes', 'cost_usd')], ['1', '42.5', '1', '7.5', '1.25'])
+        self.fill(sheet, found, columns={})
+        row = self.parsed(self.row(sheet, '--cost', cost))
+        self.assertEqual([row[k] for k in ('reproduced_findings', 'seconds_to_first_finding', 'unnecessary_tests',
+                                           'review_minutes', 'cost_usd')], ['', '', '', '', ''])  # unknown, not 0
+        refused = [({'reproduced_findings': 2}, 'more than the confirmed findings'),
+                   ({'reproduced_findings': 0.5}, 'not a whole number'),
+                   ({'seconds_to_first_finding': 43}, 'not the seconds of any entry'),
+                   ({'unnecessary_tests': 3}, 'more than the test executions'),
+                   ({'review_minutes': -1}, 'not a non-negative number')]
+        for change, message in refused:
+            with self.subTest(change):
+                self.fill(sheet, found, columns=dict(columns, **change))
+                result = self.row(sheet, '--cost', cost)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn(message, result.stderr)
+        self.fill(sheet, found, columns={'seconds_to_first_finding': 42.5})
+        self.assertIn('needs --cost', self.row(sheet).stderr)
+        self.fill(sheet, {}, columns={'seconds_to_first_finding': 42.5})
+        self.assertIn('no finding was confirmed', self.row(sheet, '--cost', cost).stderr)
+
     def test_run_json_must_agree_with_the_sheet(self):
         sheet = self.make_sheet()
         self.fill(sheet, {})
