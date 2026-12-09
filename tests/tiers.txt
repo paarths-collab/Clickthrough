@@ -75,5 +75,6 @@ slow test_ct_review_gate
 slow test_ct_run_all
 slow test_ct_run_receipt
 slow test_ct_trace
+slow test_integrations
 slow test_run_cohort
 slow test_score_run

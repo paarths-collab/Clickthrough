@@ -67,6 +67,7 @@ Verify decides whether stored evidence still supports a verdict.
 | `scripts/ct-visual.py` | Compares journey screenshots with baseline images a person approved (`baseline approve`, `compare`). |
 | `scripts/ct-review.py` | Builds a packet for a separate reviewer session (plan or evidence) and tracks its findings. |
 | `scripts/ct-hook.py` | Opt-in Claude Code Stop hook. Runs `ct-check.py --json` and blocks once per product fingerprint if evidence does not support "done". |
+| `scripts/ct-agent-hook.py` | Opt-in finish check for Cursor and Codex. Runs `ct-hook.py` and answers in each harness's stop-hook format; says CANNOT TELL when the check cannot run. |
 | `scripts/ct-evals.py`, `scripts/ct-benchmark.py` | Run skill behaviour evals through separate adapters, and summarise repeated cohorts. `install.sh` does not copy them. |
 | `skills/ct-evaluate/SKILL.md` | Writes the per-flow report and verdict after the flows have run. |
 | `skills/ct-ready-check/SKILL.md` | Quick check by the session that built a change, before it says "done". |

@@ -274,11 +274,12 @@ Cost: one check, as for `Stop`, per session start or compaction.
 
 ## Other agents
 
-This is a Claude Code mechanism only. Codex, Cursor and other harnesses have
-their own (or no) hook systems; Clickthrough does not provide one for them. For
-those, the rules block and `ct-ready-check` remain the instruction, and
-`python3 .clickthrough/bin/ct-check.py --json --require-ready` in CI or a
-pre-commit step is the enforcement.
+This page covers Claude Code. For Cursor and the Codex CLI,
+`ct-agent-hook.py` runs this same check behind each harness's own stop hook;
+see [Cursor and Codex integrations](integrations.md). It is opt-in in the same
+way. For other harnesses, the rules block and `ct-ready-check` remain the
+instruction, and `python3 .clickthrough/bin/ct-check.py --json --require-ready`
+in CI or a pre-commit step is the enforcement.
 
 ## Shipping it as an option (maintainers)
 

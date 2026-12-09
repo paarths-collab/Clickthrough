@@ -1,0 +1,10 @@
+# Clickthrough read-only MCP server for Codex (docs/integrations.md).
+# Add this table to ~/.codex/config.toml, or to .codex/config.toml in a project
+# Codex trusts. Replace <project> with the absolute path of the product root:
+# the Codex documentation does not describe ${...} expansion in these fields.
+# The same entry from the command line:
+#   codex mcp add clickthrough -- python3 <project>/.clickthrough/bin/ct-mcp.py --project <project>
+
+[mcp_servers.clickthrough]
+command = "python3"
+args = ["<project>/.clickthrough/bin/ct-mcp.py", "--project", "<project>"]
