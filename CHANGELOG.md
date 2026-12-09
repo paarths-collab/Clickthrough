@@ -258,3 +258,7 @@ with such an uncommitted change, while untracked tool caches and the root
 `.mcp.json` no longer count as changes. `ct.py` accepts `--project` after any
 command. `ct-approve.py list` shows test approvals and the changed tests
 waiting for one. The Stop hook checks again when a shared test helper changes.
+
+`experiment/run-cost.py` no longer stops with a KeyError when the first thing
+the agent does is a Skill call; the time before that call is reported under
+"(before first skill)" with no messages and zero tokens.
