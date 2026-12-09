@@ -294,4 +294,7 @@ without running `ct-check.py --require-ready` and quoting its result (its error
 count when it prints no verdict line), plus the step that stopped an audit
 that ended early. Auto mode no longer waits for answers nobody can give: a
 builder session continues with `--independent no`, and a metered budget with no
-stated cap stops after phase 3. The words for a budget stop are given.
+stated cap stops after phase 3. The words for a budget stop are given. The gate
+is run without a pipe or filter, and the skill names its verdict line
+(`Verdict from the registry:`), because a session that filtered the output
+reported no verdict line when the gate had printed one.

@@ -253,6 +253,16 @@ class RunProcedureTest(unittest.TestCase):
         finishing = " ".join(section(read("skills/ct-run/SKILL.md"), "Finishing").split())
         self.assertIn("Run the gate: `python3 .clickthrough/bin/ct-check.py --require-ready`", finishing)
 
+    def test_the_gate_output_is_read_whole_before_saying_there_is_no_verdict_line(self):
+        # A session filtered the gate through grep and tail, missed the verdict line it had
+        # printed, and reported that there was none. The skill names the line and forbids filtering.
+        verdict = re.search(r'print\(f"(Verdict from the registry): ', read("scripts/ct-check.py")).group(1)
+        text = " ".join(read("skills/ct-run/SKILL.md").split())
+        finishing = " ".join(section(read("skills/ct-run/SKILL.md"), "Finishing").split())
+        for where in (text, finishing):
+            self.assertIn("`%s:`" % verdict, where)
+            self.assertIn("without a pipe or filter", where)
+
     def test_the_checklist_names_every_phase_in_order(self):
         checklist = section(read("skills/ct-run/SKILL.md"), "Checklist")
         order = [checklist.index(name) for name in
