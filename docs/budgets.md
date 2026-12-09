@@ -100,10 +100,23 @@ hand; the installer does not add it.
   runs outside the hook is neither counted nor stopped. The model's own thinking
   between tool calls is not capped.
 - Subagent usage counts once the subagent's log is on disk next to the session
-  log. A subagent that is still running may not be counted yet.
+  log (`<session>/subagents/`). In the live check below the log was there while
+  the subagent ran; that was one session, so a subagent that is still running
+  may not always be counted yet.
 - No estimate before a run, no price table, no reading of a plan's remaining
   allowance (CANNOT TELL).
 - Codex and Cursor logs are not in this format: no enforcement there, and
   `status` says CANNOT TELL unless given a Claude Code transcript.
-- Not yet tried in a live Claude Code session with the Stop hook installed; the
-  tests drive the hook with recorded events.
+- The tests drive the hook with recorded events. It was also tried once in a
+  live headless Claude Code session (version 2.1.337) on a copy of the sample
+  app, with a 40,000 uncached-token cap, the budget hook and the Stop hook
+  installed, and one flow marked failing. Seen there: the `Agent` call before
+  the cap was allowed; the subagent's own tool calls went through the same hook
+  (same session log, with an agent id) and its shell command was denied once
+  its usage pushed the count past the cap; `ct.py run` was denied; writing
+  `next.md` was allowed; the Stop hook blocked once, the agent did not retry the
+  rerun, the second stop was allowed and the session ended with no loop; the
+  flow's status was unchanged and `ct-check.py --require-ready` said CANNOT
+  TELL (that registry also had other errors, so this does not show the budget
+  alone caused it). Not tried: background subagents, a minute cap reached in a
+  live session, other Claude Code versions.
