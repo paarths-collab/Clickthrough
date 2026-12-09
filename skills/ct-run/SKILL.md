@@ -33,8 +33,8 @@ Two rules hold in every mode, with or without a human watching:
   the final answer is
   `python3 .clickthrough/bin/ct-check.py --require-ready`, whatever stage the
   audit reached (a partial audit gives CANNOT TELL; that is the honest
-  answer). The final answer quotes its verdict line. When the registry is
-  still incomplete the gate exits 1 and prints its errors and no verdict line:
+  answer). The final answer quotes its verdict line. When the gate prints
+  errors and no verdict line (for example while the registry has no flows),
   quote the error count and the first error, and report CANNOT TELL (never
   READY, and never a verdict of your own presented as the gate's). If the audit stopped
   before phase 5, the final answer also names the step that stopped it, why,
@@ -259,9 +259,9 @@ You come here after phase 5, or from any step that stopped. Do every step.
    the file was not written.
 3. Run the gate: `python3 .clickthrough/bin/ct-check.py --require-ready`.
    This is the last command before your final answer, in every mode and at
-   every stage. Quote its verdict line in the final answer (exit 1 with
-   errors and no verdict line: quote the error count and the first error, and
-   say CANNOT TELL). If the audit stopped early, say which checklist step
+   every stage. Quote its verdict line in the final answer (errors and
+   no verdict line: quote the error count and the first error, and say
+   CANNOT TELL). If the audit stopped early, say which checklist step
    stopped it, why, and what the next session needs (`.clickthrough/next.md`).
 4. Do not fix anything. If the human asks for fixes, that is a builder's
    job, done in another session, followed by `ct-run recheck`.
