@@ -141,6 +141,10 @@ once per product state, and says CANNOT TELL when the check cannot run. The
 installer copies the script but enables nothing. Nothing was run inside Cursor
 or Codex; see docs/integrations.md for what was checked.
 
+The exit code of `ct-check.py --require-ready` always agrees with its verdict
+line: a NOT READY verdict exits 2, also when the data has errors as well (a
+fixed bug that came back with its flow not yet triaged used to exit 1).
+
 ### Migration
 
 Reinstall, convert P0 case cards to structured YAML, fill coverage.yaml, regenerate

@@ -1847,6 +1847,18 @@ class FixedBugBackGateTest(unittest.TestCase):
         self.assertEqual(list(data["fixed_bugs_back"]), ["B001"])
         self.assertEqual(data["failing_flows"], ["F1"])
 
+    def test_a_fixed_bug_that_came_back_exits_with_the_not_ready_code_even_before_triage(self):
+        # The flow failed again and nobody classified it yet: the data has errors, but the verdict line says
+        # NOT READY, so --require-ready exits 2 as the exit-code table says, never 1.
+        failed_again = later_run(status="fail")
+        code, out = self.run_check(proven_registry(), bugs=[fixed_bug()], files=("README.md", TEST),
+                                   mutate=both(failed_before_fix, failed_again), extra_args=("--require-ready",))
+        self.assertIn("ERROR F1: fail needs a failure_class", out)
+        self.assertEqual((code, self.verdict(out)), (2, "NOT READY (a bug marked fixed has come back: B001)"), out)
+        code, out = self.run_check(proven_registry(), bugs=[fixed_bug()], files=("README.md", TEST),
+                                   mutate=both(failed_before_fix, failed_again))
+        self.assertEqual(code, 1, out)  # without --require-ready, invalid data is exit 1
+
     def test_a_product_back_in_a_state_that_failed_before_the_fix_stays_flaky_and_is_warned_about(self):
         def reverted(root):
             # r0 failed on the product as it is now; r1 passed on another (the fixed) product; r2 passes on this

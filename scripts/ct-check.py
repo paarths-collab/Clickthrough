@@ -1896,6 +1896,11 @@ def main():
             "not_ready_reasons": not_ready_reasons(bug_list, flows, came_back, not_checked) if verdict.startswith("NOT READY") else [],
             "reviews": reviews,
             **identity(root)}))  # product_sha256 and commit: the tree this verdict describes
+    # The exit code agrees with the verdict line (docs/runner.md, Exit codes): with --require-ready a NOT READY
+    # verdict exits 2 even when the data also has errors (a fixed bug that came back is NOT READY whatever else
+    # is wrong); otherwise errors exit 1.
+    if args.require_ready and verdict.startswith("NOT READY"):
+        sys.exit(2)
     sys.exit(1 if errors else (2 if args.require_ready and not ready else 0))
 
 

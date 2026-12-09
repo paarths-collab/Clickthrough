@@ -509,7 +509,9 @@ One policy applies to reports and CI:
   seen there, `--json` reports `reviews.records_visible: 0`, and
   `--require-review` says to run the gate where the records are stored.
 - Exit 1: invalid audit data. Exit 2 with `--require-ready`: valid data but not
-  READY. Exit 0 without the flag means validation succeeded, not release approval.
+  READY, and any NOT READY verdict even when the data also has errors (the
+  verdict line and the exit code always agree). Exit 0 without the flag means
+  validation succeeded, not release approval.
 
 ### Exit codes
 
@@ -519,7 +521,7 @@ runners, so read each tool's row.
 
 | Tool | 0 | 1 | 2 | Other |
 | --- | --- | --- | --- | --- |
-| `ct-check.py` | data valid (with `--require-ready`: READY) | invalid audit data | valid data, not READY (only with `--require-ready`) | |
+| `ct-check.py` | data valid (with `--require-ready`: READY) | invalid audit data (never with `--require-ready` and a NOT READY verdict) | not READY (only with `--require-ready`): valid data that is not READY, or a NOT READY verdict, such as a fixed bug that came back, even when the data also has errors | |
 | `ct.py run` | the flow passed | the flow failed, or the run was refused before anything ran (the message says which) | no `flows.yaml` or PyYAML (also the test's own exit 2, which it passes through) | the test's own nonzero exit code; 130 interrupted, no result |
 | `ct.py record` | the walk passed | the walk failed, or it was refused | no `flows.yaml` or PyYAML | 130 interrupted |
 | `ct.py status`, `resume`, `recheck` | done | bad input | no `flows.yaml` or PyYAML | |
