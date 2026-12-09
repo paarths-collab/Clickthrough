@@ -1,4 +1,5 @@
 """scripts/ct-watch.py: rerun what a change affects while you edit, and say only what the tools said."""
+import fcntl
 import importlib.util
 import json
 import os
@@ -196,6 +197,23 @@ class RunModeTest(ProjectCase):
         second = watch.wait_lines(2)[1]
         self.assertEqual(second['outcome'], 'completed')
         self.assertEqual([f['id'] for f in second['batch']['flows']], ['FA'])
+
+    def test_busy_stack_is_reported_once_then_retried(self):
+        folder = self.root / '.clickthrough/runs/env'
+        folder.mkdir(parents=True)
+        lock = (folder / 'local.lock').open('a')
+        self.addCleanup(lock.close)
+        fcntl.flock(lock, fcntl.LOCK_EX)    # as ct-env up, seed, reset or down hold it
+        watch = Watch(self, self.root, '--now')
+        first = watch.wait_lines(1)[0]
+        self.assertEqual(first['outcome'], 'stack_busy')
+        self.assertIn('is changing the local stack', first['error'])
+        self.assertIsNone(first['run_id'])     # the run made for the refused batch is not left behind
+        self.assertEqual(self.runs(), [])
+        fcntl.flock(lock, fcntl.LOCK_UN)
+        second = watch.wait_lines(2)[1]
+        self.assertEqual((second['cycle'], second['outcome']), (2, 'completed'))
+        self.assertEqual(len(self.runs()), 1)
 
     def test_test_writing_into_the_project_does_not_loop(self):
         watch = Watch(self, self.root, '--now', '--max-cycles', '5', '--change-interval', '60',

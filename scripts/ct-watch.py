@@ -53,6 +53,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import shutil
 import signal
 import subprocess
 import sys
@@ -273,6 +274,11 @@ class Watcher:
             text = last_line((folder / 'batch.err').read_text(errors='replace'), f'exit {code}')
             busy = STACK_BUSY in text
             say(('the local stack is busy: ' if busy else 'ct-parallel refused or failed: ') + text)
+            # ct-parallel refused before starting anything: the run made for it a moment ago holds no result.
+            run = self.root / '.clickthrough/runs' / run_id
+            if not any((run / 'evidence').iterdir()) and not (run / 'parallel').exists():
+                shutil.rmtree(run)
+                run_id = None
             return self.record(started, trigger, 'stack_busy' if busy else 'error', run_id=run_id, error=text), 2
         outcome = 'superseded' if batch.get('superseded') else 'completed'
         if outcome == 'superseded':
@@ -312,8 +318,9 @@ class Watcher:
     def after_batch(self, record, trigger_scan, trigger_paths):
         """Which paths the batch is taken to have changed. Candidates are the paths that changed while it ran,
         except the ones that started it and flows.yaml (its own result writes, which the exact state leaves out).
-        They count only when the runner itself saw the product change under a flow (RUNNER_SAW_CHANGE), or, for a superseded batch, when the batch before changed the same paths too: an edit made
-        while the batch ran must still be tested."""
+        They count only when the runner itself saw the product change under a flow (RUNNER_SAW_CHANGE), or,
+        for a superseded batch, when the batch before changed the same paths too: an edit made while the batch
+        ran must still be tested."""
         if record.get('outcome') not in ('completed', 'superseded'):
             self.batch_written = set()
             return
@@ -341,7 +348,6 @@ class Watcher:
                 if retry[0] == 'waiting_git_operation' and ct_changes.git_operation(root):
                     continue
                 trigger, scan, paths = retry[1:]
-                retry = None
             elif first:
                 first = False
                 scan, paths = last_scan, []
@@ -367,8 +373,14 @@ class Watcher:
                 record, code = self.report_cycle(started, trigger)
             else:
                 record, code = self.run_cycle(started, trigger)
+                repeated = retry is not None and retry[0] == record['outcome']
+                retry = None
                 if record['outcome'] in ('waiting_git_operation', 'stack_busy'):
                     retry = (record['outcome'], trigger, scan, paths)
+                    if repeated:   # still busy: retried quietly, printed once; status.json stays current
+                        self.cycle -= 1
+                        atomic_json(self.status_path, dict(record, cycle=self.cycle))
+                        continue
                 self.after_batch(record, scan, paths)
                 # What the batch left behind is compared with the state that started it, so a test that
                 # writes into the project is seen as a change (and named) rather than absorbed.
