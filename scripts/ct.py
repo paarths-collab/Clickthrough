@@ -463,14 +463,20 @@ def main():
         env['CT_BASE_URL'] = base_url
     # Under isolation the test gets only the listed variables, and a sandbox profile checked before it starts.
     argv, env = isolation.start(attempt, env, command) if isolation else (command, env)
-    # Before the test: each probe's expected state must be absent, or it proves nothing.
-    before = ct_probe.run_phase(root, probes, 'before') if probes else {}
-    output = attempt / 'output.txt'
-    with output.open('w') as stream:
-        stream.write('Command: ' + json.dumps(command) + '\n')
-        stream.flush()
+    try:
+        # Before the test: each probe's expected state must be absent, or it proves nothing.
+        before = ct_probe.run_phase(root, probes, 'before') if probes else {}
+        output = attempt / 'output.txt'
+        stream = output.open('w')
+    except BaseException:
+        if isolation:
+            isolation.close()  # the private TMPDIR is removed on every path
+        raise
+    with stream:
         process = None
         try:
+            stream.write('Command: ' + json.dumps(command) + '\n')
+            stream.flush()
             # Held while starting, so a stop cannot land after the test started but
             # before `process` names it; the test itself starts with signals unblocked.
             with interrupts_held():

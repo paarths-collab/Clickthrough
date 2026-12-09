@@ -367,6 +367,38 @@ class RunTest(unittest.TestCase):
         self.assertRegex(out.stderr, 'macOS only|does not exist')
         self.assertEqual(list((self.root / '.clickthrough/runs' / run_id).rglob('evidence/*')), [])
 
+    def test_the_private_tmpdir_is_removed_when_the_run_stops_before_the_test_starts(self):
+        # A stop between isolation.start and the test (a before probe, or output.txt failing to open) still
+        # calls close, which removes the private TMPDIR.
+        import importlib.util
+        from unittest import mock
+        spec = importlib.util.spec_from_file_location('ct_runner_isolation_close', RUNNER)
+        ct = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(ct)
+        run_id = self.project({'env': []})
+        calls = []
+
+        class Fake:
+            def start(self, attempt, env, command):
+                calls.append('start')
+                return list(command), env
+
+            def close(self):
+                calls.append('close')
+
+        real_open = Path.open
+
+        def failing_open(path, *args, **kwargs):
+            if path.name == 'output.txt':
+                raise OSError('disk full')
+            return real_open(path, *args, **kwargs)
+        argv = ['ct.py', '--project', str(self.root), 'run', '--flow', 'F1', '--run-id', run_id, '--target', 'local',
+                '--environment', 'fixture', '--', sys.executable, 'clickthrough-tests/F1.py']
+        with mock.patch.object(ct.ct_isolate, 'prepare', lambda *a: Fake()), mock.patch.object(Path, 'open', failing_open), \
+                mock.patch.object(sys, 'argv', argv), self.assertRaises(OSError):
+            ct.main()
+        self.assertEqual(calls, ['start', 'close'])
+
     def test_parallel_flows_each_get_their_own_record(self):
         flows = ('F1', 'F2', 'F3')
         run_id = self.project({'env': ['CT_FIXTURE_A']}, flows)
