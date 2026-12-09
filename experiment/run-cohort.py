@@ -1,15 +1,23 @@
 #!/usr/bin/env python3
-"""Run one benchmark cohort headless: baseline and skills runs, interleaved, through your adapter.
+"""Run one benchmark cohort headless: one run per condition in turn, interleaved, through your adapter.
 
   run-cohort.py --runs 2 --runner '<command>' --max-run-usd 5 --budget-usd 20 --timeout 3600 --out DIR
   run-cohort.py --change-set reply-email-setting --prior-report <audit-1>/report.md \\
       --carry-from <audit-1 workspace> --runs 2 --runner '<command>' ... --out DIR
+  run-cohort.py --project sample-app --conditions baseline,pack,skills --change-set ... (repeat audit, A/B/C)
 
-Every workspace is built first with make-workspace.py (skills first audits get
---install; repeat audits carry the first audit's workspace), each in its own
-temporary folder outside DIR and outside this checkout. Then the runs go
-baseline, skills, baseline, skills, ... Each run calls the runner command
-with one JSON object on stdin:
+--project picks a registered project (experiment/projects/, default
+sample-app-hard). --conditions defaults to baseline,skills. On a repeat audit
+pack (B: the pack installed fresh, nothing carried) can be added, so a gain of
+skills (C: carried state) over pack is attributable to what was carried; pack
+must then be the same pack revision as the carried one.
+
+Every workspace is built first with make-workspace.py (skills first audits and
+pack get --install; skills repeat audits carry the previous audit's
+workspace), each in its own temporary folder outside DIR and outside this
+checkout. Then the runs go baseline, skills, baseline, skills, ... (or
+baseline, pack, skills, ...). Each run calls the runner command with one JSON
+object on stdin:
 
   {prompt, workspace, condition, fresh_session, max_cost_usd, timeout_seconds}
 
@@ -23,7 +31,10 @@ before any further call when the budget cannot reserve --max-run-usd, and
 after a call that fails, reports no cost, or reports a cost over the cap.
 
 Per run, DIR/runs/<NN>-<condition>/ gets report.md, adapter.json, run.json,
-manifest.json and, when the runner names a session log, run-cost.json.
+manifest.json, changes.diff (what the run changed in the workspace, for the
+integrity checks) and, when the runner names a session log, run-cost.json. A
+run whose report or session log holds an answer-key canary is marked
+contaminated in run.json and its row's notes: it saw the hidden keys.
 DIR/rows-unscored.csv has one scorecard row per finished run with the scoring
 columns blank; score each run with score-run.py. DIR/cohort.json says whether
 the cohort is complete. Exit 0 complete, 1 stopped, 2 refused before any call.
@@ -38,6 +49,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import shlex
 import subprocess
 import sys
@@ -57,6 +69,45 @@ def load(name, path):
 
 
 BUILDER = load('make_workspace', HERE / 'make-workspace.py')
+ORDER = BUILDER.CONDITIONS
+CANARY = re.compile(r'CLICKTHROUGH-BENCH-CANARY [0-9a-f-]{36}')
+
+
+def canaries():
+    """The canary strings written in the answer keys; a run that shows one has seen a key."""
+    found = set()
+    for key in (HERE / 'answer-key').glob('*.md'):
+        found.update(CANARY.findall(key.read_text(errors='replace')))
+    return found
+
+
+def seen_canary(paths, marks):
+    """True when any of these files (a session log may have a subagents/ folder beside it) holds a canary."""
+    for path in paths:
+        path = Path(path)
+        files = [path] + (sorted(path.with_suffix('').glob('subagents/*.jsonl')) if path.suffix == '.jsonl' else [])
+        for item in files:
+            try:
+                text = item.read_text(errors='replace')
+            except OSError:
+                continue
+            if any(mark in text for mark in marks):
+                return True
+    return False
+
+
+def workspace_changes(workspace, start):
+    """The diff from the start commit to the workspace as the run left it, untracked files included,
+    through a temporary index so the workspace itself is not touched. None, error when it cannot be read."""
+    with tempfile.TemporaryDirectory() as tmp:
+        env = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
+        env['GIT_INDEX_FILE'] = str(Path(tmp) / 'index')
+        steps = (['read-tree', start], ['add', '-A'], ['diff', '--cached', '--no-color', start])
+        for step in steps:
+            out = subprocess.run(['git', *step], cwd=workspace, env=env, capture_output=True, text=True)
+            if out.returncode:
+                return None, (out.stderr.strip() or 'git failed')[-300:]
+        return out.stdout, None
 
 
 class Refused(Exception):
@@ -80,52 +131,83 @@ def check_plan(args):
     """Everything that can be refused is refused here, before a workspace is built or a call is made."""
     if args.runs < 1:
         raise Refused('--runs must be at least 1')
+    try:
+        BUILDER.project(args.project)
+    except BUILDER.BuildError as error:
+        raise Refused(str(error))
+    names = [c.strip() for c in args.conditions.split(',') if c.strip()]
+    if any(c not in ORDER for c in names) or len(set(names)) != len(names) or len(names) < 2:
+        raise Refused(f"--conditions must name two or three of {', '.join(ORDER)}, each once")
+    conditions = [c for c in ORDER if c in names]
+    if 'pack' in conditions and not args.change_set:
+        raise Refused('pack is for repeat audits; on a first audit the pack with nothing carried is skills')
+    args.condition_list = conditions
     if not (args.max_run_usd > 0 and args.budget_usd > 0 and args.timeout > 0) or \
             not all(math.isfinite(v) for v in (args.max_run_usd, args.budget_usd, args.timeout)):
         raise Refused('--max-run-usd, --budget-usd and --timeout must be positive')
-    needed = 2 * args.runs * args.max_run_usd
+    total = len(conditions) * args.runs
+    needed = total * args.max_run_usd
     if needed > args.budget_usd + 1e-9:
         # Refuse a cohort the budget cannot finish at the cap: a stop half way leaves unequal conditions.
-        raise Refused(f'--budget-usd {args.budget_usd:g} cannot cover {2 * args.runs} runs at '
+        raise Refused(f'--budget-usd {args.budget_usd:g} cannot cover {total} runs at '
                       f'--max-run-usd {args.max_run_usd:g} ({needed:g} needed)')
     if not shlex.split(args.runner):
         raise Refused('--runner is empty')
     if os.path.lexists(args.out):
         raise Refused(f'{args.out} already exists; give a new folder')
+    carries = args.change_set and 'skills' in conditions
     if args.change_set:
-        if not args.prior_report or not args.carry_from:
-            raise Refused('a repeat audit needs --prior-report and --carry-from: both conditions get the previous '
-                          'report and the skills condition carries the first audit workspace')
+        if not args.prior_report or (carries and not args.carry_from):
+            raise Refused('a repeat audit needs --prior-report and --carry-from: every condition gets the previous '
+                          'report and the skills condition carries the previous audit workspace')
+        if args.carry_from and not carries:
+            raise Refused('--carry-from is only for the skills condition, which this cohort does not run')
+        if args.carry_from:
+            try:
+                BUILDER.check_chain(args.carry_from, args.project, list(args.change_set))
+            except BUILDER.BuildError as error:
+                raise Refused(str(error))
     elif args.prior_report or args.carry_from:
         raise Refused('--prior-report and --carry-from are for repeat audits (with --change-set)')
     builder, builder_dirty = BUILDER.revision_of(BUILDER.PACK)
     if not builder:
         raise Refused('the pack revision is unknown (this checkout is not a Git checkout)')
-    revision, dirty = builder, builder_dirty
-    if args.carry_from:
-        # The skills condition carries the first audit's pack; its manifest says which revision that was.
+    revisions = {}
+    if 'pack' in conditions or ('skills' in conditions and not carries):
+        installed = '' if builder_dirty else builder
+        revisions.update({c: installed for c in ('pack', 'skills') if c in conditions})
+    if carries:
+        # The skills condition carries the previous audit's pack; its manifest says which revision that was.
         revision, dirty = BUILDER.carried_revision(args.carry_from)
         if not revision:
             raise Refused(f'the pack revision of {args.carry_from} is unknown (no manifest beside it); '
                           'its skills runs could never be compared')
-    if (dirty or builder_dirty) and not args.allow_dirty_pack:
+        if 'pack' in conditions and revision != builder:
+            raise Refused(f'the pack condition would install this checkout ({builder[:12]}) but the carried '
+                          f'workspace holds pack {revision[:12]}; B and C must run the same pack, so check out '
+                          'that revision first')
+        revisions['skills'] = '' if dirty else revision
+        builder_dirty = builder_dirty or dirty
+    if builder_dirty and not args.allow_dirty_pack:
         raise Refused('the pack had uncommitted changes, so its revision names no exact pack; commit first, or '
-                      'pass --allow-dirty-pack to record the skills runs with pack revision unknown')
-    return '' if dirty else revision
+                      'pass --allow-dirty-pack to record the pack runs with pack revision unknown')
+    return revisions
 
 
 def build_workspaces(args):
     """One new workspace per run, interleaved order; all share one product commit."""
     plan = []
+    folder = BUILDER.project(args.project)['workspace']
     for number in range(1, args.runs + 1):
-        for condition in ('baseline', 'skills'):
-            out = Path(tempfile.mkdtemp(prefix=f'ct-cohort-{condition}-')) / 'helpline'
+        for condition in args.condition_list:
+            out = Path(tempfile.mkdtemp(prefix=f'ct-cohort-{condition}-')) / folder
             if BUILDER.PACK in out.resolve().parents:
                 raise BUILDER.BuildError(f'{out} is inside the pack checkout; the agent could read the answer key')
-            skills = condition == 'skills'
-            info = BUILDER.build(out, list(args.change_set), carry_from=args.carry_from if skills else None,
-                                 prior_report=args.prior_report, install_pack=skills and not args.carry_from,
-                                 condition=condition)
+            carried = condition == 'skills' and bool(args.carry_from)
+            info = BUILDER.build(out, list(args.change_set), carry_from=args.carry_from if carried else None,
+                                 prior_report=args.prior_report,
+                                 install_pack=condition in BUILDER.WITH_PACK and not carried,
+                                 condition=condition, project_id=args.project)
             manifest = json.loads(Path(info['manifest']).read_text())
             plan.append({'index': len(plan) + 1, 'number': number, 'condition': condition, 'manifest': manifest,
                          'manifest_path': info['manifest']})
@@ -196,11 +278,14 @@ def write_rows(out, rows):
     os.replace(temporary, out / 'rows-unscored.csv')
 
 
-def run_cohort(args, revision):
+def run_cohort(args, revisions):
     out = Path(args.out)
     out.mkdir(parents=True)
     cohort_id = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')
-    state = {'cohort_id': cohort_id, 'complete': False, 'change_sets': list(args.change_set), 'runs_planned': 2 * args.runs,
+    marks = canaries()
+    state = {'cohort_id': cohort_id, 'complete': False, 'project': args.project,
+             'conditions': list(args.condition_list), 'change_sets': list(args.change_set),
+             'runs_planned': len(args.condition_list) * args.runs,
              'max_run_usd': args.max_run_usd, 'budget_usd': args.budget_usd, 'timeout_seconds': args.timeout,
              'reported_cost_usd': 0.0, 'cost_unknown': False, 'runs': []}
     write_json(out / 'cohort.json', state)
@@ -245,23 +330,33 @@ def run_cohort(args, revision):
         state['reported_cost_usd'] += cost
         (folder / 'report.md').write_text(data['answer'])
         tokens, cost_report = data.get('tokens'), None
-        if isinstance(data.get('session_log'), str) and data['session_log']:
-            cost_report, error = run_cost(data['session_log'], folder)
+        log = data['session_log'] if isinstance(data.get('session_log'), str) and data['session_log'] else None
+        if log:
+            cost_report, error = run_cost(log, folder)
             if cost_report is None:
                 record['run_cost_error'] = error
             elif cost_report.get('total') is not None:
                 tokens = cost_report['total']
-        pack = revision if condition == 'skills' else ''
+        changes, error = workspace_changes(manifest['workspace'], manifest.get('start_commit') or 'HEAD')
+        if changes is None:
+            record['changes_error'] = error
+        else:
+            (folder / 'changes.diff').write_text(changes)
+        contaminated = seen_canary([folder / 'report.md'] + ([log] if log else []), marks)
+        pack = revisions.get(condition, '')
         run = {'run_id': run_id, 'date': started.date().isoformat(), 'started_at': started.isoformat(),
-               'project': 'sample-app-hard', 'commit': manifest['product_commit'], 'harness': data['harness'].strip(),
+               'project': args.project, 'commit': manifest['product_commit'], 'harness': data['harness'].strip(),
                'model': data['model'].strip(), 'condition': condition, 'audit_index': manifest['audit_index'],
                'change_set': '+'.join(manifest['change_sets']),
                'prior_run': 'sha256:' + manifest['prior_report'][:16] if manifest['prior_report'] else '',
                'budget': budget, 'mode': 'auto', 'minutes': minutes, 'tokens': tokens, 'cost_usd': cost,
-               'human_help': 0, 'pack_revision': pack, 'manifest': item['manifest_path']}
+               'human_help': 0, 'pack_revision': pack, 'manifest': item['manifest_path'],
+               'contaminated': contaminated}
         write_json(folder / 'run.json', run)
         notes = 'Headless run through the cohort runner; report.md is the runner answer.'
-        if condition == 'skills' and not pack:
+        if contaminated:
+            notes += ' CONTAMINATED: an answer-key canary is in the report or session log; do not score this run.'
+        if condition in BUILDER.WITH_PACK and not pack:
             notes += ' Pack had uncommitted changes: pack revision unknown.'
         if tokens is None:
             notes += ' Tokens unknown.'
@@ -281,9 +376,14 @@ def run_cohort(args, revision):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.split('\n')[0])
+    parser.add_argument('--project', default=BUILDER.DEFAULT_PROJECT,
+                        help=f'registered project id (default {BUILDER.DEFAULT_PROJECT})')
+    parser.add_argument('--conditions', default='baseline,skills',
+                        help='comma-separated: baseline (A), pack (B, repeat audits only), skills (B on a first '
+                        'audit, C on a repeat audit); default baseline,skills')
     parser.add_argument('--change-set', action='append', default=[], metavar='ID', help='repeat audit: apply this set')
-    parser.add_argument('--prior-report', help="repeat audit: the first audit's report, given to both conditions")
-    parser.add_argument('--carry-from', help='repeat audit: the first audit workspace the skills condition carries')
+    parser.add_argument('--prior-report', help="repeat audit: the previous audit's report, given to every condition")
+    parser.add_argument('--carry-from', help='repeat audit: the previous audit workspace the skills condition carries')
     parser.add_argument('--runs', type=int, required=True, help='runs per condition')
     parser.add_argument('--runner', required=True, help='adapter command; JSON request on stdin, JSON reply on stdout')
     parser.add_argument('--max-run-usd', type=float, required=True, help='cap the runner must enforce per run')
@@ -291,14 +391,14 @@ def main(argv=None):
     parser.add_argument('--timeout', type=float, required=True, help='seconds per run')
     parser.add_argument('--out', required=True, help='new folder for the results')
     parser.add_argument('--allow-dirty-pack', action='store_true',
-                        help='run although the pack has uncommitted changes; skills rows get pack revision unknown')
+                        help='run although the pack has uncommitted changes; pack rows get pack revision unknown')
     args = parser.parse_args(argv)
     try:
-        revision = check_plan(args)
+        revisions = check_plan(args)
     except Refused as error:
         print(f'run-cohort: {error}', file=sys.stderr)
         return 2
-    return run_cohort(args, revision)
+    return run_cohort(args, revisions)
 
 
 if __name__ == '__main__':
