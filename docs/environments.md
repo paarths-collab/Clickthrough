@@ -90,6 +90,8 @@ not followed: the check fails instead. With no `services`, `GET /` on
   reset writes `.clickthrough/runs/env/<target>-data.json` with `step`, `at`,
   `exit` and `verified` (`true` when the check passed, `false` when the step or
   check failed, `null` when no check is declared); `status` shows it as `data`.
+  After `snapshot restore` the record has `step: restore` and
+  `verified: "not applicable"` (`false` if the restore failed).
 - **`env`** is a list of variable NAMES. These are the only variables copied from
   your shell into the child, on top of `PATH HOME USER LANG LC_ALL TMPDIR TERM`
   and `CT_BASE_URL`. `up` prints which allow-listed names were passed and which
@@ -179,7 +181,7 @@ before it does.
 | Tool | What it checks | What it does not check |
 |---|---|---|
 | `ct-env.py` `up`, `seed`, `reset`, `down`, `status` | The target is listed in `targets:` with `confirmed_by` and `data: writable-test`; targets named `staging` or `production` are refused; `run.base_url` and the target's `url` are on this machine and use the same port. `up`, `seed` and `reset` also refuse a `run.env` value that points at another host, unless the target lists it under `remote_dependencies`. `up`, `seed`, `reset` and `down` take the target's lock exclusively. | `personas` only lists names and reads no target rule. Single-label host names are trusted to be local containers. |
-| `ct-env.py` `prove`, `accounts check`, `snapshot save`/`restore`/`delete`, `clock set`/`advance`/`real`, `job` | The same target rules as `up`, and each takes the target's lock exclusively. All but `snapshot delete` (which runs no command and only removes the local snapshot folder) also refuse `run.env` values that point at another host. Their commands run only as argument arrays. | `accounts init` and `snapshot list` read no target rule (`init` writes only a git-ignored file); `clock now` and `status` read the clock without the lock, but an argument-array `run.clock.now` still runs only after the same `run.env` host check. Where `run.clock.set` or a job connects is not checked. |
+| `ct-env.py` `prove`, `accounts check`, `snapshot save`/`restore`/`delete`, `clock set`/`advance`/`real`, `job` | The same target rules as `up`, and each takes the target's lock exclusively. All but `snapshot delete` (which runs no command and only removes the local snapshot folder) also refuse `run.env` values that point at another host. Their commands run only as argument arrays. | `accounts init` and `snapshot list` read no target rule (`init` writes only a git-ignored file); `clock now` and `status` read the clock without holding the lock; an argument-array `run.clock.now` runs only when the lock is free, and only after the same `run.env` host check. Where `run.clock.set` or a job connects is not checked. |
 | `ct.py run`, `ct.py record` (and so every `ct-parallel.py`, `ct-repeat.py` and `ct-run-all.py` attempt) | The target is listed with `confirmed_by` and a `data` of `writable-test` or `read-only`; a flow declared for another `target:` is refused; a `read-only` target, and any target named `production`, needs `read_only: true` on the flow (and `production` needs `data: read-only`); the target named `local` must have a loopback URL; `abuse` and `not_allowed` flows run on `local` only. `ct.py run` also refuses a target URL that names an unset variable, and gives the test that URL as `CT_BASE_URL`. | The URL of a target not named `local` is not checked against this machine. The test gets the whole shell environment. |
 | `ct-parallel.py` | The above for each flow, plus a shared lock on the target for the whole batch, so `ct-env` cannot boot, seed, reset or stop it mid-batch. | Data isolation between flows that run together: that rests on `serial_group` and each flow's own data. |
 | `ct-repeat.py --reset-between` | Only the target `local`; the reset between attempts is `ct-env.py reset`, so it gets every `ct-env` check above. | |
@@ -251,7 +253,8 @@ run:
   the precondition, save, then run the flow, and keep the snapshot if it fails.
   `--flow F --run R` keeps the state run R left. A snapshot saved after a run
   holds the state the run left, which is useful for inspecting it, not for
-  reproducing it. `meta.json` records `taken` (`before-run` or `after-run`), the
+  reproducing it. Without either flag the snapshot is `not tied to a run`.
+  `meta.json` records `taken` (`before-run`, `after-run` or `not tied to a run`), the
   product fingerprint, a digest of `run.snapshot`, `seed`, `reset`, `boot` and
   the files under `clickthrough-tests/stack/`, and the sha256 of every file.
   A name is never overwritten; a failed or empty save leaves nothing.
@@ -261,8 +264,10 @@ run:
   has changed) and is printed and recorded as `product_changed_since_save`. The
   restore script gets a private copy, so it cannot alter the stored snapshot.
   The data record then says `step: restore, verified: "not applicable"`.
-- `snapshot list` (JSON) and `snapshot delete NAME`. Without `run.snapshot` it
-  fails: ct-env will not guess how to copy your data.
+- `snapshot list` (JSON) and `snapshot delete NAME`. Without `run.snapshot`,
+  save and restore fail: ct-env will not guess how to copy your data. list and
+  delete work on snapshots already saved. All four refuse when a folder on the
+  way to a snapshot is a symbolic link.
 - Snapshots stay in `.clickthrough/runs/env/snapshots/<target>/` on this
   machine. They hold test data, which can include test credentials: do not
   commit or share them. `ct-prune.py` does not remove them.
@@ -292,12 +297,19 @@ Production must never set that flag.
 
 - `clock now` prints host time, the time `run.clock.now` reports (an ISO 8601
   time with an offset, or JSON with a string `now`) and the offset. `GET` is
-  loopback only and does not follow a redirect off the machine.
+  loopback only and does not follow a redirect off the machine. `clock now`
+  and `status` run without the target's lock, so an argument-array
+  `run.clock.now` runs only when no other ct-env command holds the lock;
+  otherwise they say `cannot tell`. `status` may run `run.clock.now`.
 - `clock set TIME`, `clock advance DURATION` and `clock real` refuse unless both
   `now` and `set` are declared, run `set` with `CT_CLOCK_TO`, then read `now`
   again. `set` and `advance` also refuse a move that is not more than twice
   `run.clock.tolerance` (default 5s), since a clock that did not move would
-  then still read as on target. `seam_reports_target: true` means the time the product reports through
+  then still read as on target. After the move, if the read-back is also close
+  enough to where a clock that did not move would be now (for example because
+  `set` took a long time, which widens the allowed error), the result is
+  `cannot tell` and `seam_reports_target: false`; after `clock real` the record
+  then says `moved: cannot tell`. `seam_reports_target: true` means the time the product reports through
   `run.clock.now` moved to the requested time. It does not show that every part
   of the product uses that clock: database defaults such as `NOW()`, libraries
   that read the system time, token expiry checks and the operating system's cron
