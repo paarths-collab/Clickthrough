@@ -291,4 +291,9 @@ reading does not know (JavaScript and style sheets outside the tests folder
 are read; others are not) are not followed. A file that loads code that way is
 listed in the receipt's `test_imports_unresolved` with the reason, and what it
 loads is not hashed, so a change there is not held. A module name that could
-mean several project files counts as all of them.
+mean several project files counts as all of them, except a standard-library
+name (`json`, `logging`, `http`): a project file of that name counts only at
+the project root or beside the test, where Python finds it ahead of the
+standard library, so a test that drives the product through `subprocess` is
+not tied to an `app/subprocess.py`. One put ahead of the standard library from
+another folder with `sys.path.insert` is not seen.

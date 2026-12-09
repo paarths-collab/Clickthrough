@@ -843,6 +843,9 @@ class ImportGraph:
         self.dynamic_py = []    # opaque product Python files
         self.wild_js, self.wild_py = set(), set()  # opaque test files: they may load any file
         self.read = set()
+        # Folders a standard-library module name may be found in ahead of the standard library (imported_files):
+        # None reads a name like `json` as any project file of that name, which is safe for selection.
+        self.stdlib_roots = None
         self.packages, self.dependencies, self.alias_files = {}, set(), []
         self.read_config()
         if not read_all:
@@ -1027,6 +1030,9 @@ class ImportGraph:
             found |= self.by_stem.get(stem_of(node), set()) | self.by_stem.get(node, set())
         if node.endswith(".py"):
             for name in python_dotted_suffixes(node):
+                if self.stdlib_roots is not None and name.split(".")[0] in sys.stdlib_module_names \
+                        and not self.stdlib_rooted(node, name):
+                    continue  # `import json` loads the standard library's json, not app/json.py
                 found |= self.by_name.get(name, set())
             if wild:
                 found |= self.wild_py
@@ -1037,6 +1043,12 @@ class ImportGraph:
                 found |= importers
         found.discard(node)
         return found
+
+    def stdlib_rooted(self, node, name):
+        """Whether `node` is the file module `name` names when looked up from one of stdlib_roots."""
+        rel = name.replace(".", "/")
+        return any(node in (posixpath.join(r, rel + ".py"), posixpath.join(r, rel, "__init__.py"))
+                   for r in self.stdlib_roots)
 
     def known_package(self, spec):
         package = package_name(spec)
@@ -1073,6 +1085,9 @@ def imported_files(project, test_file, names=None):
     that do so are returned with the reason."""
     project = Path(project)
     graph = ImportGraph(project, set(), lambda path: False, (test_file,), names=names, read_all=False)
+    # A project file named like a standard-library module is loaded instead of it only from a folder ahead of
+    # the standard library: the test's own folder (a script's) or the project root (`-m`, pytest).
+    graph.stdlib_roots = {"", posixpath.dirname(test_file)}
     if test_file not in graph.files:
         graph.files.add(test_file)
     graph.read_file(test_file)

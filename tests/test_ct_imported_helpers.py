@@ -15,7 +15,7 @@ import test_ct_run_receipt  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / 'scripts'))
-from ct_core import support_digest, support_digest_at  # noqa: E402
+from ct_core import support_digest, support_digest_at, test_imports  # noqa: E402
 
 STRICT = test_ct_run_receipt.ImportedHelperOutsideTestsTest.STRICT
 WEAK = 'def good(value):\n    return True\n'
@@ -76,6 +76,38 @@ class HelperOutOfSightTest(unittest.TestCase):
                 self.start({folder + '/checks.py': STRICT}, f"sys.path.insert(0, '{folder}')\nfrom checks import good\n")
                 self.assertEqual(list(self.receipt()['test_imports']), [folder + '/checks.py'])
                 self.assert_held(lambda: (self.root / folder / 'checks.py').write_text(WEAK))
+
+
+class ImportReadingTest(unittest.TestCase):
+    """What test_imports records, read statically, without a run."""
+
+    def project(self, files):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        for name, text in files.items():
+            (root / name).parent.mkdir(parents=True, exist_ok=True)
+            (root / name).write_text(text)
+        return root
+
+    def test_a_standard_library_name_is_not_read_as_a_product_file_elsewhere(self):
+        root = self.project({
+            'clickthrough-tests/F1.py': 'import json, os, subprocess, sys, logging\nimport http.client\n',
+            'tools/json.py': 'Y = 1\n', 'app/subprocess.py': 'Y = 1\n', 'app/util/logging.py': 'Y = 1\n',
+            'app/http.py': 'Y = 1\n', 'app/types.py': 'Y = 1\n'})
+        self.assertEqual(test_imports(root, 'clickthrough-tests/F1.py')['files'], {})
+
+    def test_a_standard_library_name_beside_the_test_or_at_the_root_still_counts(self):
+        # Python finds these ahead of the standard library: the script's folder, or the root with `-m`.
+        root = self.project({'clickthrough-tests/F1.py': 'import json\nimport logging\n',
+                             'json.py': 'Y = 1\n', 'logging/__init__.py': 'Y = 1\n', 'app/json.py': 'Y = 1\n'})
+        self.assertEqual(sorted(test_imports(root, 'clickthrough-tests/F1.py')['files']),
+                         ['json.py', 'logging/__init__.py'])
+
+    def test_other_names_still_mean_every_file_of_that_name(self):
+        root = self.project({'clickthrough-tests/F1.py': 'from checks import good\n',
+                             'testutils/checks.py': 'def good(v): return v\n'})
+        self.assertEqual(list(test_imports(root, 'clickthrough-tests/F1.py')['files']), ['testutils/checks.py'])
 
 
 class LinkedHelperHashTest(unittest.TestCase):

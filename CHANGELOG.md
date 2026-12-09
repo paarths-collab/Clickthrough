@@ -214,6 +214,11 @@ What a test imports is read in the audit's own folders too: a helper kept in
 `.clickthrough/`, `.claude/` or `.agents/` is recorded in `test_imports` and
 held after a failure like one in `testutils/`.
 
+A standard-library module name a test imports (`json`, `logging`,
+`http.client`) is no longer read as every project file of that name: only one
+at the project root or beside the test counts, so a test that only drives the
+product from outside is not held over an unrelated `tools/json.py`.
+
 ### Migration
 
 Reinstall, convert P0 case cards to structured YAML, fill coverage.yaml, regenerate
