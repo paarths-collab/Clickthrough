@@ -1887,7 +1887,8 @@ def main():
                         why.append(r["review_id"] + " was recorded by hand (ct-review.py record), not by ct-review.py "
                                    "launch running a reviewer command; accept it with --accept-self-reported-review")
                     if not r["examined"]:
-                        why.append(r["review_id"] + " lists nothing in `examined`")
+                        why.append(r["review_id"] + " lists nothing in `examined`; review again and list each flow "
+                                   "checked in `examined` (with `captures: []` when only its JSON files were read)")
                 verdict = ("CANNOT TELL (no current evidence review that --require-review accepts: "
                            + "; ".join(why[:5]) + ")")
             elif args.require_review and reviews["agent_reported_unseen"]:

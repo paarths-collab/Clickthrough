@@ -85,6 +85,7 @@ not reproducible from the packet; what remains unverified.
 
 ```json
 {"harness": "...", "model": "...", "fresh_session": true, "packet_sha256": "...",
+ "examined": [{"flow": "F012", "captures": ["<sha256 of each artifact opened>"]}],
  "findings": [{"id": "R1", "target": "F012", "kind": "ambiguous_expectation",
                "statement": "Step 3 expects 'it works'; nothing a test can check.", "severity": "medium"}]}
 ```
@@ -124,9 +125,12 @@ Input: `packet` (absolute path), `kind`, `packet_sha256`, `instructions`
 (the text of `REVIEW.md`), `fresh_session: true`, `max_cost_usd`,
 `timeout_seconds`.
 
-Output: `harness`, `model`, `fresh_session`, `findings` (shape above),
-`cost_usd`. A cost missing or above `--max-cost-usd`, a non-zero exit, a
-timeout or invalid findings record nothing. The adapter chooses and starts
+Output: `harness`, `model`, `fresh_session`, `packet_sha256`, `examined`
+and `findings` (shape above), and `cost_usd`. `examined` lists each flow the
+reviewer checked, with `captures: []` for one whose JSON files only it read: a
+review with an empty `examined` is recorded but never satisfies
+`--require-review`. A cost missing or above `--max-cost-usd`, a non-zero exit,
+a timeout or invalid findings record nothing. The adapter chooses and starts
 the session, loads the `ct-review` skill, and enforces the cost cap with its
 provider; Clickthrough never picks a model or provider and cannot stop a
 provider billing after the adapter is terminated.

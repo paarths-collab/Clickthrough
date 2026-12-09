@@ -403,7 +403,9 @@ class RequireReviewSourceTest(unittest.TestCase):
                 code, result = self.gate(lambda root: write_review(root, review_id="evidence-empty", adapter=adapter,
                                                                    examined=()), *flags)
                 self.assertEqual(code, 2, result)
-                self.assertIn("evidence-empty lists nothing in `examined`", result["verdict"])
+                # The verdict says how to get a review that counts, not only why this one does not.
+                self.assertIn("evidence-empty lists nothing in `examined`; review again and list each flow checked in "
+                              "`examined` (with `captures: []` when only its JSON files were read)", result["verdict"])
 
     def test_a_review_run_through_ct_review_launch_counts(self):
         def mutate(root):

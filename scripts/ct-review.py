@@ -373,8 +373,8 @@ def instructions(kind, manifest):
                   '', 'List in `examined` each of those flows with the sha256 of every capture you opened. '
                   'A review with no findings that does not list them all does not count as a current review.']
     lines += ['', 'List in `examined` every flow whose evidence you checked, with the sha256 of each artifact you '
-              'opened for it (an empty list when you read only the JSON files). A review that lists nothing in '
-              '`examined` does not satisfy `ct-check.py --require-review`.']
+              'opened for it (`"captures": []` for a flow whose JSON files only you read; list the flow all the same). '
+              'A review whose `examined` is empty does not satisfy `ct-check.py --require-review`.']
     lines += ['', '## Findings file', '',
               'Write one JSON (or YAML) file:', '', '```json',
               json.dumps({'harness': 'your harness', 'model': 'your model id', 'fresh_session': True,

@@ -190,7 +190,10 @@ least one flow in `examined`. A review recorded by hand with `ct-review.py
 record` counts only with `--accept-self-reported-review` (also on
 `ct-summary.py --run` and `ct-github.py`), and the READY verdict then says so;
 one that lists nothing examined never counts. `REVIEW.md` asks every reviewer
-to list what it examined.
+to list each flow it checked, with `captures: []` for one whose JSON files only
+it read, the reviewer adapter contract in docs/fresh-review.md lists
+`examined` among the outputs, and the verdict says to review again with the
+flows listed.
 
 A READY verdict names the approvals and edits it rests on: each approved
 change to the test of a flow with a failure on record (approver and date), the

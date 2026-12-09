@@ -69,9 +69,9 @@ in the shape shown in `REVIEW.md`:
 - `packet_sha256`: copied from `manifest.json`. Required: findings without
   it are rejected.
 - `examined`: every flow whose evidence you checked, each with the sha256 of
-  every artifact you opened for it (an empty list when you read only the JSON
-  files). A review that lists nothing here does not satisfy
-  `ct-check.py --require-review`.
+  every artifact you opened for it (`captures: []` for a flow whose JSON files
+  only you read; list the flow all the same). A review whose `examined` is
+  empty does not satisfy `ct-check.py --require-review`.
 - `findings`: each with `id` (R1, R2, ...), `target` (an id from
   `manifest.json` `ids`, or `product`), `kind` (one of the kinds listed in
   `REVIEW.md`), `statement` (what is wrong and why, one or two sentences,
