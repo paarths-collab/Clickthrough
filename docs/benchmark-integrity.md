@@ -207,7 +207,8 @@ Decided now, so that nothing can be dropped after its score is known:
   cohort is scored. A re-run replaces the **whole cohort**, never single
   runs, and the original cohort stays in the published list.
 - **Topping up** after exclusions: if exclusions leave a condition with
-  fewer than three clean runs, whole blocks (one new run of every
+  fewer than three clean runs (`audit-run.py` then reports the cohort as
+  not comparable), whole blocks (one new run of every
   condition) may be added, at most two blocks, decided before any score is
   seen. The added blocks are labelled as such.
 - **Registration.** Every cohort is registered before its first run, in a

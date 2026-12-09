@@ -196,6 +196,10 @@ class AuditTest(unittest.TestCase):
         code, result = self.audit(expect=1)
         self.assertRun(result, '02-skills', 'contaminated', 'answer-key')
         self.assertEqual(self.verdicts(result)['01-baseline'], 'clean')
+        # Settings are equal, but with the run excluded the skills condition has two clean trials, not three.
+        self.assertEqual(result['cohort_problems'], ['2 clean run(s) of skills once runs that are not clean are '
+                                                     'excluded: fewer than 3'])
+        self.assertFalse(result['comparable'])
 
     def test_listing_the_experiment_folder_through_a_relative_path_is_contamination(self):
         self.make()

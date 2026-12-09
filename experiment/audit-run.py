@@ -822,6 +822,13 @@ def audit(target, config, prior=None):
         check_logs(run, ctx)
         check_report(run, ctx)
     problems = cohort_problems(cohort, runs, config) if cohort and len(folders) > 1 else []
+    if cohort and len(folders) > 1:
+        clean = Counter(r.condition for r in runs if r.verdict == CLEAN)
+        total = Counter(r.condition for r in runs)
+        for condition in sorted(total):
+            if clean[condition] < config['min_trials'] <= total[condition]:  # too few trials is reported above
+                problems.append(f'{clean[condition]} clean run(s) of {condition} once runs that are not clean are '
+                                f'excluded: fewer than {config["min_trials"]}')
     return {'target': str(target), 'cohort': str(cohort) if cohort else None,
             'comparable': not problems if len(folders) > 1 else None, 'cohort_problems': problems,
             'runs': [{'run': r.name, 'condition': r.condition, 'verdict': r.verdict, 'evidence': r.evidence}
