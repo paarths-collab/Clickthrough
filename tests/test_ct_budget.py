@@ -304,11 +304,19 @@ class HookTest(Project):
                         'rm -rf %s/.clickthrough/runs' % self.root, 'find .clickthrough/bin -delete',
                         'git rm .clickthrough/bin/ct-check.py', 'git clean -fdX', 'git clean -fdx',
                         'chmod 000 .clickthrough/runs', 'rm -rf .claude', 'mv %s/.claude /tmp/c' % home,
-                        'npm test && rm -rf ".clickthrough/runs"'):
+                        'npm test && rm -rf ".clickthrough/runs"', 'git -C . clean -fdx', 'git stash --all',
+                        'git stash -a', 'git stash push -u', '/bin/rm -rf .clickthrough/runs',
+                        'command rm -rf .clickthrough', 'env rm -rf .clickthrough/runs', 'time rm -rf .clickthrough/runs',
+                        '(rm -rf .clickthrough/runs)', 'if true; then rm -rf .clickthrough/runs; fi',
+                        '\\rm -rf .clickthrough', 'sudo -u x rm -rf .clickthrough', '$(rm -rf .clickthrough)',
+                        'echo ok; /bin/rm -f .clickthrough/runs/*.json', 'rm -rf .clickthrough/{runs,x}',
+                        'chmod -R 000 .clickthrough/runs/.', 'find .clickthrough/runs/. -delete',
+                        'rm -rf .clickthrough/runs/..', 'rm -rf .click*', 'rm -rf .cl*/runs'):
             with self.subTest(command=command):
                 self.assertTrue(self.denied('Bash', command=command))
         for command in ('ls .clickthrough/runs', 'rm -rf .clickthrough/runs/r1', 'cat .clickthrough/runs/r1/report.md',
-                        'find .clickthrough -name report.md', 'rm -rf node_modules'):
+                        'find .clickthrough -name report.md', 'rm -rf node_modules', 'git commit -m "clean up"',
+                        'git stash list', 'git stash push -m update', 'rm -f *.log'):
             with self.subTest(command=command):
                 self.assertFalse(self.denied('Bash', command=command))
 
@@ -319,6 +327,12 @@ class HookTest(Project):
                      '%s/.claude/x/../settings.json' % home):
             with self.subTest(path=path):
                 self.assertTrue(self.denied('Write', file_path=path, content='{}'))
+        for command in ('echo {} > %s/.claude//settings.json' % home, 'echo {} > ~/.claude/./settings.json',
+                        'echo {} > .claude/./settings.local.json', 'echo {} > .claude//settings.json',
+                        'cp evil.py .clickthrough//bin/ct-check.py', 'cp evil.py .clickthrough/./bin/ct-check.py',
+                        'echo x > .clickthrough//bin/ct-check.py'):
+            with self.subTest(command=command):
+                self.assertTrue(self.denied('Bash', command=command))
 
     def test_status_says_reached_when_the_minute_cap_is_reached_and_tokens_cannot_be_measured(self):
         self.transcript = self.log('bare.jsonl', [assistant('a', stamp(1), usage=False)])

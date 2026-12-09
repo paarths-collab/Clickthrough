@@ -31,12 +31,14 @@ gate`, each with `--base REF` at most). While a cap is set it also denies
 Write and Edit tools on the budget files, everything in .clickthrough/bin/ and
 the Claude Code settings (in any letter case, or by another name for the same
 file), and shell commands that plainly name them, run
-`ct-budget.py` other than `status`, run `git clean`, write into
-.clickthrough/bin/, or remove, move or chmod .clickthrough, .clickthrough/runs,
-.clickthrough/bin or .claude (or a glob directly in them). The shell check
-reads the command text only: before the cap, a command that hides the names
-(variables, string building, `cd` first, `xargs`, another language) can still
-change or delete them, and deleting the budget file removes the cap. The agent may record the first cap in the person's
+`ct-budget.py` other than `status`, run `git clean` or `git stash -a/-u`, write
+into .clickthrough/bin/, or remove, move or chmod .clickthrough,
+.clickthrough/runs, .clickthrough/bin or .claude (or a glob that matches them
+or is directly in them). The shell check reads the command text only: before
+the cap, a command that hides the names (variables, string building, `cd`
+first, `xargs`, another language) or reaches them through a wider path (`rm -rf
+.` or `..`) can still change or delete them, and deleting the budget file
+removes the cap. The agent may record the first cap in the person's
 words; only the person raises or clears it, from their own terminal.
 
 This is a stop at tool boundaries for a cooperating agent in Claude Code. It is
@@ -52,10 +54,12 @@ import argparse
 import contextlib
 from datetime import datetime, timezone
 import fcntl
+import fnmatch
 import importlib.util
 import json
 import os
 from pathlib import Path
+import posixpath
 import re
 import sys
 import time
@@ -434,50 +438,77 @@ def same_as_protected(root, raw, cwd):
 
 
 BUDGET_WORDS = ('runs/budget', BUDGET, 'budget-state', 'ct_usage.py', 'ct_core.py', 'ct-hook.py', '.claude/settings')
-WRITE_START = re.compile(r'\s*(?:sudo\s+)?(?:cp|mv|rm|ln|tee|chmod|chown|truncate|install|rsync|dd|touch|unlink)\b')
-
-
-REMOVE_START = re.compile(r'\s*(?:sudo\s+)?(?:rm|rmdir|mv|unlink|rsync|chmod|chown|git\s+(?:rm|mv)|'
-                          r'find\b.*\s-(?:delete|exec))\b')
+# A verb anywhere in a segment, after a space, `(`, `{`, `/` (an absolute path) or `\`: so `/bin/rm`, `(rm`,
+# `env rm`, `sudo -u x rm`, `then rm` and `\rm` count too.
+VERB = r'(?:^|[\s(/{\\])(?:%s)\b'
+WRITE_VERB = re.compile(VERB % 'cp|mv|rm|ln|tee|chmod|chown|truncate|install|rsync|dd|touch|unlink')
+REMOVE_VERB = re.compile(VERB % r'rm|rmdir|mv|unlink|rsync|chmod|chown|find\b.*\s-(?:delete|exec\w*|ok\w*)')
+# `git clean` (and `git stash -a/-u`) remove or move ignored or untracked files, runs/ among them; options such as
+# `-C DIR` or `-c KEY=VALUE` may come between git and the subcommand.
+GIT_CLEAN = re.compile(r'\bgit\b(?:\s+(?:-[Cc]\s+\S+|-\S+))*\s+(?:clean\b|stash\b.*\s(?:-[a-z]*[au]|--all|'
+                       r'--include-untracked)\b)')
 # Folders that hold the budget, the hook's scripts or the settings: removing or moving one removes the cap.
 GUARDED_FOLDERS = ('.clickthrough', '.clickthrough/runs', '.clickthrough/bin', '.claude')
 
 
+def squeeze(text):
+    """`a//b` and `a/./b` are `a/b`: other spellings of the same path."""
+    return re.sub(r'/(?:\./)+', '/', re.sub(r'/+', '/', text))
+
+
+def braces(word):
+    """The words a simple brace expansion such as `.clickthrough/{runs,x}` makes."""
+    match = re.match(r'(.*?)\{([^{}]*)\}(.*)', word)
+    if not match:
+        return [word]
+    return [w for alt in match.group(2).split(',') for w in braces(match.group(1) + alt + match.group(3))]
+
+
+def same_parts(folder, parts):
+    """True when the path parts match the folder's parts, each part as a shell glob (a glob part matches a
+    leading dot only when it starts with one, as in the shell)."""
+    return len(parts) == len(folder) and all(
+        fnmatch.fnmatchcase(f, p) and (p[:1] == '.' or f[:1] != '.') for f, p in zip(folder, parts))
+
+
 def names_guarded_folder(part):
-    """True when a word of `part` is one of GUARDED_FOLDERS (or a path ending in one, or a glob directly in
-    one), with or without `./`, doubled or trailing slashes."""
-    for word in part.split():
-        word = re.sub(r'/+', '/', word.strip('\'"')).rstrip('/')
-        while word.startswith('./'):
-            word = word[2:]
-        for folder in GUARDED_FOLDERS:
-            if word == folder or word.endswith('/' + folder):
-                return True
-            head, _, tail = word.rpartition('/')
-            if (head == folder or head.endswith('/' + folder)) and any(c in tail for c in '*?['):
-                return True
+    """True when a word of `part` (after brace expansion and normalising `.`, `..` and doubled slashes) is one
+    of GUARDED_FOLDERS or a path ending in one, or a glob that matches one (`.click*`, `.cl*/runs`), or a glob
+    directly in one (`.clickthrough/runs/*.json`)."""
+    for raw in part.split():
+        for word in braces(raw.strip('\'"()')):
+            if not word:
+                continue
+            parts = posixpath.normpath(word).split('/')
+            for folder in (f.split('/') for f in GUARDED_FOLDERS):
+                if same_parts(folder, parts[-len(folder):]):
+                    return True
+                if (len(parts) > len(folder) and any(c in parts[-1] for c in '*?[')
+                        and same_parts(folder, parts[-len(folder) - 1:-1])):
+                    return True
     return False
 
 
 def touches_budget(command):
     """True for a shell command that names the budget files, the hook's own scripts or the settings, runs
-    ct-budget.py other than `status`, runs `git clean`, plainly writes into .clickthrough/bin/, or plainly
-    removes or moves .clickthrough, .clickthrough/runs, .clickthrough/bin or .claude (or a glob in them). A
-    heuristic on the text: a command that hides the names (variables, string building, `cd` first, another
-    language) is not caught."""
-    text = command.casefold() if isinstance(command, str) else ''  # case-insensitive file systems
+    ct-budget.py other than `status`, runs `git clean` or `git stash -a/-u`, plainly writes into
+    .clickthrough/bin/, or plainly removes, moves or chmods .clickthrough, .clickthrough/runs,
+    .clickthrough/bin or .claude (or a glob that matches them or is directly in them). A heuristic on the
+    text: a command that hides the names (variables, string building, `cd` first, `xargs`, another language)
+    or reaches them through a wider path (`rm -rf .` or `..`) is not caught."""
+    text = squeeze(command.casefold()) if isinstance(command, str) else ''  # case-insensitive file systems
     if any(word in text for word in BUDGET_WORDS):
         return True
     if any(not re.match(r'\s+status\b', text[m.end():]) for m in re.finditer(r'ct-budget\.py', text)):
         return True
     for part in re.split(r'[|;&\n]', text):
-        if re.search(r'\bgit\s+(?:-\S+\s+)*clean\b', part):  # removes ignored or untracked files, runs/ among them
+        if GIT_CLEAN.search(part):
             return True
-        if REMOVE_START.match(part) and names_guarded_folder(part):
+        if REMOVE_VERB.search(part) and names_guarded_folder(part):
             return True
         if '.clickthrough/bin/' not in part:
             continue
-        if (WRITE_START.match(part) or REMOVE_START.match(part)
+        if (WRITE_VERB.search(part) or REMOVE_VERB.search(part)
                 or re.search(r'>\s*[\'"]?[^\s\'"]*\.clickthrough/bin/', part)
                 or re.search(r'\b(?:sed|perl)\s+(?:-\S+\s+)*-[A-Za-z]*i', part)):
             return True

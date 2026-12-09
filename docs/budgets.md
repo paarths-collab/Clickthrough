@@ -51,7 +51,9 @@ python3 .clickthrough/bin/ct-budget.py clear --by "Sam"
 
 `status` exits 0 (within, or no cap set), 3 (reached) or 2 (CANNOT TELL: no
 log found, the logs do not report the kinds the cap counts, or they are not in
-Claude Code's format). It reads, in order: `--transcript PATH`; the session
+Claude Code's format). When a measured cap (minutes) is reached, `status` exits 3
+even if the token cap cannot be measured, and the reason says the token cap is
+CANNOT TELL. It reads, in order: `--transcript PATH`; the session
 logs the hook recorded; the current run's `raw/` folder (what `collect-run.sh`
 copied). `status --save` writes `tokens`, `minutes` and `tokens_breakdown` into
 the run's `run.json`, counting only log entries from the run's `started_at` on,
@@ -87,15 +89,21 @@ hand; the installer does not add it.
   denies another path to an existing budget file (a symlink or hard link) or
   into the `bin/` folder through a symlinked folder. It also denies shell
   commands that name those files, in any letter case, run `ct-budget.py`
-  other than `status`, run `git clean`, plainly write into `.clickthrough/bin/`
-  (`>`, `cp`, `mv`, `rm`, `tee`, `sed -i` and the like), or plainly remove, move
-  or chmod `.clickthrough`, `.clickthrough/runs`, `.clickthrough/bin` or
-  `.claude` (`rm`, `rmdir`, `mv`, `rsync`, `chmod`, `git rm`, `find ... -delete`;
-  also a glob directly in one of them, such as `.clickthrough/runs/*.json`).
+  other than `status`, run `git clean` or `git stash -a`/`-u` (with any git
+  options before the subcommand, such as `git -C . clean`), plainly write into
+  `.clickthrough/bin/` (`>`, `cp`, `mv`, `rm`, `tee`, `sed -i` and the like), or
+  plainly remove, move or chmod `.clickthrough`, `.clickthrough/runs`,
+  `.clickthrough/bin` or `.claude` (`rm`, `rmdir`, `mv`, `rsync`, `chmod`,
+  `git rm`, `find ... -delete`). The verb counts anywhere in a command segment,
+  so `/bin/rm`, `env rm`, `sudo -u x rm`, `(rm ...)` and `then rm` count too.
+  Paths are compared after squeezing `//`, `/./` and `..` and expanding simple
+  braces; a glob that matches one of these folders (`.click*`, `.cl*/runs`) or
+  sits directly in one (`.clickthrough/runs/*.json`) counts as naming it.
   That shell check reads the command text only. Before the cap, a command that
   hides the names (variables, string building, `cd` into the folder first,
-  `xargs`, another language) can still change or delete them, and deleting the
-  budget file removes the cap: the hook then sees no cap and denies nothing.
+  `xargs`, another language) or reaches them through a wider path (`rm -rf .`,
+  `rm -rf ..`) can still change or delete them, and deleting the budget file
+  removes the cap: the hook then sees no cap and denies nothing.
   At the cap every shell command outside the short read-only list is denied.
   Raising the cap is the person's action, from their own terminal.
 - If the Stop hook asks for flows to be rerun after the cap, those runs are
