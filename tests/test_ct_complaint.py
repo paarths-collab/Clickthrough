@@ -1,6 +1,7 @@
 """ct-complaint.py: complaint records checked against validated receipts, the registry and the bug register."""
 from datetime import date, datetime, timedelta, timezone
 import hashlib
+import importlib.util
 import json
 import shutil
 import subprocess
@@ -216,6 +217,25 @@ class OutcomeTest(Base):
         self.assertEqual(entry["support"], "reproduced_executed")
         self.assertTrue(any("evidence files pruned" in n for n in entry["notes"]))
 
+    def test_a_kept_run_folder_with_a_deleted_receipt_file_is_not_called_pruned(self):
+        self.p.receipt("R1", "F1")
+        snap = subprocess.run([sys.executable, str(SCRIPTS / "ct-history.py"), "--project", str(self.p.root),
+                               "snapshot"], capture_output=True, text=True)
+        self.assertEqual(snap.returncode, 0, snap.stderr)
+        (self.p.root / ".clickthrough/runs/R1/evidence/a1/result.json").unlink()
+        (self.p.root / ".clickthrough/runs/R1/unrelated.txt").write_text("not evidence\n")
+        self.p.complaint(final__evidence=[".clickthrough/runs/R1/unrelated.txt"])
+        entry = self.one(3)
+        self.assertIn("receipt_file_missing", self.kinds(entry))
+        self.assertFalse(any("pruned" in n for n in entry["notes"]))
+
+    def test_receipt_days_are_compared_in_local_time(self):
+        spec = importlib.util.spec_from_file_location("ct_complaint", SCRIPTS / "ct-complaint.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        moment = datetime(2026, 3, 1, 23, 30, tzinfo=timezone.utc)
+        self.assertEqual(module.receipt_day(moment.isoformat()), moment.astimezone().date())
+
     def test_without_ct_history_support_is_cannot_tell(self):
         bin_dir = self.tmp / "bin"
         bin_dir.mkdir()
@@ -313,6 +333,27 @@ class PrivacyAndShapeTest(Base):
         for stream in (out.stdout, out.stderr, text.stdout, text.stderr):
             self.assertNotIn(EMAIL, stream)
             self.assertNotIn("pat.customer", stream)
+
+    def test_flagged_values_in_links_run_and_evidence_are_redacted(self):
+        token = "ghp_" + "abcdefghijklmnopqrstuvwxyz12"
+        phone = "call +1 415 555 0100"
+        self.p.receipt("R1", "F1")
+        self.p.complaint(final__run_id=EMAIL, links__flow=token, links__bug=phone,
+                         final__evidence=[f"notes for {EMAIL}", f".clickthrough/proof/{EMAIL}.png"])
+        out, report = self.p.check()
+        self.assertEqual(out.returncode, 3)
+        entry = report["complaints"][0]
+        self.assertEqual((entry["flow"], entry["run_id"]), ("<redacted: links.flow>", "<redacted: final.run_id>"))
+        kinds = self.kinds(entry)
+        for kind in ("possible_personal_data", "evidence_outside_run", "unknown_flow", "unknown_bug"):
+            self.assertIn(kind, kinds)
+        (self.p.root / ".clickthrough/bugs.yaml").unlink()
+        text = self.p.run("check")
+        again, _ = self.p.check()
+        for stream in (out.stdout, out.stderr, text.stdout, text.stderr, again.stdout, again.stderr):
+            for value in (EMAIL, "pat.customer", token, "415 555 0100"):
+                self.assertNotIn(value, stream)
+        self.assertIn("<redacted: links.flow>", text.stdout)
 
     def test_json_output_carries_no_complaint_text(self):
         self.p.complaint(final__evidence=[self.p.receipt("R1", "F1")])

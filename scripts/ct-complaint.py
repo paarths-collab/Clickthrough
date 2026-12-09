@@ -36,7 +36,10 @@ run; whether it is the user's failure is the reproducer's claim. The only
 child process is `ct-history.py` (next to this file), run read-only. Nothing
 here touches the network, runs a flow, or feeds the readiness gate: complaints
 are Git-ignored, so the linked bug in bugs.yaml is what reaches the gate. No
-complaint text is printed; output carries ids, states and field paths.
+complaint text is printed; output carries ids, states and field paths, and a
+flow, run, bug or evidence value that looks like personal data or a secret is
+shown as `<redacted: field path>`. Receipt days are compared with `received`
+by local calendar day.
 
 Exit codes: 0 nothing to report (open complaints are not problems), 1 invalid
 input or a refused `new`, 3 problems found. Needs PyYAML.
@@ -97,6 +100,11 @@ def privacy_pattern(text):
     return None
 
 
+def shown(value, field):
+    """`value` for output, or `<redacted: field>` when it looks like personal data or a secret."""
+    return f"<redacted: {field}>" if isinstance(value, str) and privacy_pattern(value) else value
+
+
 def problem(kind, message, field=None):
     out = {"kind": kind, "message": message}
     if field:
@@ -121,7 +129,7 @@ def parse_day(value):
 
 def receipt_day(value):
     try:
-        return datetime.fromisoformat(value).date()
+        return datetime.fromisoformat(value).astimezone().date()
     except (TypeError, ValueError):
         return None
 
@@ -285,8 +293,9 @@ def privacy_findings(doc):
         elif isinstance(value, str):
             name = privacy_pattern(value)
             if name:
-                found.append(problem("possible_personal_data", f"{path} looks like it contains a {name}; replace "
-                                     "it with a placeholder such as <customer>", path))
+                found.append(problem("possible_personal_data", f"{path} looks like it contains "
+                                     f"{'an' if name[0] in 'aeiou' else 'a'} {name}; replace it with a placeholder "
+                                     "such as <customer>", path))
     walk(doc, "")
     return found
 
@@ -337,6 +346,7 @@ def outcome_support(root, doc, receipts, history_error):
 
     run_id, flow = text(final.get("run_id")), text(links.get("flow"))
     evidence = [e for e in as_list(final.get("evidence")) if isinstance(e, str) and e.strip()]
+    run_s, flow_s = shown(run_id, "final.run_id"), shown(flow, "links.flow")
     if not any(a.get("outcome") == "reproduced" for a in attempts):
         found.append(problem("reproduced_without_attempt", "reproduced needs an attempt with outcome reproduced",
                              "attempts"))
@@ -351,8 +361,8 @@ def outcome_support(root, doc, receipts, history_error):
                              "links.flow"))
     for n, entry in enumerate(evidence):
         if run_id and not evidence_in_scope(entry, run_id):
-            found.append(problem("evidence_outside_run", f"evidence {entry} is not under .clickthrough/runs/{run_id}/ "
-                                 "or .clickthrough/proof/", f"final.evidence[{n}]"))
+            found.append(problem("evidence_outside_run", f"evidence {shown(entry, f'final.evidence[{n}]')} is not "
+                                 f"under .clickthrough/runs/{run_s}/ or .clickthrough/proof/", f"final.evidence[{n}]"))
     if not run_id or not flow:
         return "reproduced_unsupported", found, notes
     if history_error:
@@ -361,6 +371,7 @@ def outcome_support(root, doc, receipts, history_error):
         return "cannot_tell", found, notes
 
     received = parse_day(complaint.get("received"))
+    pruned_run = not (root / ".clickthrough/runs" / run_id).exists()
     flow_receipts = receipts.get(flow, [])
 
     def in_time(r):
@@ -372,32 +383,33 @@ def outcome_support(root, doc, receipts, history_error):
     chosen = executed or fails
     if not chosen:
         label = "reproduced_without_receipt"
-        found.append(problem("reproduced_without_receipt", f"no valid failing receipt for {flow} in run {run_id}: "
+        found.append(problem("reproduced_without_receipt", f"no valid failing receipt for {flow_s} in run {run_s}: "
                              "No run, no `reproduced`", "final.run_id"))
     else:
         label = "reproduced_executed" if executed else "reproduced_agent_reported"
         notes.append(f"{label}: {CLAIM}")
         if not [r for r in chosen if in_time(r)]:
-            found.append(problem("run_before_complaint", f"every failing receipt for {flow} in run {run_id} was "
-                                 f"recorded before the complaint arrived ({complaint.get('received')})",
+            found.append(problem("run_before_complaint", f"every failing receipt for {flow_s} in run {run_s} was "
+                                 f"recorded before the complaint arrived ({received or '?'}, by local calendar day)",
                                  "final.run_id"))
         matching = [r for r in chosen if in_time(r)] or chosen
-        pruned = [r for r in matching if r.get("source") == "ledger"]
-        if pruned and len(pruned) == len(matching):
-            notes.append("evidence files pruned; the ledger keeps the receipt fact (evidence was not compared with "
-                         "the receipt's artifacts)")
+        if pruned_run:
+            notes.append("evidence files pruned (the run folder is gone); the ledger keeps the receipt fact "
+                         "(evidence was not compared with the receipt's artifacts)")
         else:
-            artifacts = set()
-            for r in matching:
-                artifacts |= receipt_artifacts(root, r) or set()
-            if not any(e in artifacts for e in evidence):
+            read = [receipt_artifacts(root, r) for r in matching]
+            artifacts = set().union(*[a for a in read if a is not None])
+            if all(a is None for a in read):
+                found.append(problem("receipt_file_missing", f"run {run_s} still exists but no matching receipt's "
+                                     "result.json can be read, so the evidence was not compared with the receipt",
+                                     "final.evidence"))
+            elif not any(e in artifacts for e in evidence):
                 found.append(problem("evidence_not_from_receipt", "no final.evidence entry is a hashed artifact of the "
-                                     f"failing receipt for {flow} in run {run_id}", "final.evidence"))
+                                     f"failing receipt for {flow_s} in run {run_s}", "final.evidence"))
         if not any(r["status"] == "fail" and r["evidence_source"] == "executed" and in_time(r) for r in flow_receipts):
-            found.append(problem("no_executed_failure", f"no valid executed failing receipt for {flow} since the "
+            found.append(problem("no_executed_failure", f"no valid executed failing receipt for {flow_s} since the "
                                  "complaint arrived: reproduced by walking the product, but no kept test has failed "
                                  "yet (run it through ct.py run)", "links.flow"))
-    pruned_run = not (root / ".clickthrough/runs" / run_id).exists()
     for n, entry in enumerate(evidence):
         if not evidence_in_scope(entry, run_id):
             continue
@@ -406,7 +418,8 @@ def outcome_support(root, doc, receipts, history_error):
         try:
             local_file(root, entry)
         except ValueError:
-            found.append(problem("evidence_missing", f"evidence {entry} is missing or empty", f"final.evidence[{n}]"))
+            found.append(problem("evidence_missing", f"evidence {shown(entry, f'final.evidence[{n}]')} is missing or "
+                                 "empty", f"final.evidence[{n}]"))
     return label, found, notes
 
 
@@ -416,34 +429,36 @@ def link_problems(doc, registry, bugs, bug_report, bug_error):
     final = doc.get("final") if isinstance(doc.get("final"), dict) else {}
     flow, bug_id, test_file = text(links.get("flow")), text(links.get("bug")), text(links.get("test_file"))
     found, notes, info = [], [], None
+    flow_s = shown(flow, "links.flow")
     if flow:
         if registry is None:
-            found.append(problem("unknown_flow", f"{flow}: .clickthrough/flows.yaml does not exist", "links.flow"))
+            found.append(problem("unknown_flow", f"{flow_s}: .clickthrough/flows.yaml does not exist", "links.flow"))
         elif flow not in registry:
-            found.append(problem("unknown_flow", f"{flow} is not in .clickthrough/flows.yaml", "links.flow"))
+            found.append(problem("unknown_flow", f"{flow_s} is not in .clickthrough/flows.yaml", "links.flow"))
     if bug_id:
-        bug = None
+        bug, bug_s = None, shown(bug_id, "links.bug")
         if bugs is None:
-            found.append(problem("unknown_bug", f"{bug_id}: .clickthrough/bugs.yaml does not exist", "links.bug"))
+            found.append(problem("unknown_bug", f"{bug_s}: .clickthrough/bugs.yaml does not exist", "links.bug"))
         elif bug_id not in bugs:
-            found.append(problem("unknown_bug", f"{bug_id} is not in .clickthrough/bugs.yaml", "links.bug"))
+            found.append(problem("unknown_bug", f"{bug_s} is not in .clickthrough/bugs.yaml", "links.bug"))
         else:
             bug = bugs[bug_id]
             if bug.get("status") == "duplicate":
                 target = bug.get("duplicate_of")
                 if isinstance(target, str) and target in bugs:
-                    notes.append(f"{bug_id} is a duplicate of {target}; checked {target}")
-                    bug_id, bug = target, bugs[target]
+                    target_s = shown(target, "bugs.yaml duplicate_of")
+                    notes.append(f"{bug_s} is a duplicate of {target_s}; checked {target_s}")
+                    bug_id, bug, bug_s = target, bugs[target], target_s
                 else:
-                    notes.append(f"{bug_id} is a duplicate but duplicate_of names no bug in bugs.yaml")
+                    notes.append(f"{bug_s} is a duplicate but duplicate_of names no bug in bugs.yaml")
         if bug is not None:
             if flow and flow not in as_list(bug.get("flows")):
-                found.append(problem("bug_does_not_name_flow", f"{bug_id} does not list {flow} in its flows",
+                found.append(problem("bug_does_not_name_flow", f"{bug_s} does not list {flow_s} in its flows",
                                      "links.bug"))
             if final.get("outcome") == "reproduced" and bug.get("how_known") != "ran":
-                found.append(problem("bug_not_marked_ran", f"{bug_id} has how_known {bug.get('how_known')!r}; a "
+                found.append(problem("bug_not_marked_ran", f"{bug_s} has how_known {bug.get('how_known')!r}; a "
                                      "reproduced complaint's bug is known by running it (how_known: ran)", "links.bug"))
-            info = {"id": bug_id, "status": bug.get("status")}
+            info = {"id": bug_s, "status": bug.get("status")}
             if bug.get("status") == "fixed":
                 entry = (bug_report or {}).get(bug_id)
                 if entry:
@@ -453,7 +468,7 @@ def link_problems(doc, registry, bugs, bug_report, bug_error):
     if test_file and registry and flow in registry:
         registered = registry[flow].get("test_file")
         if registered != test_file:
-            notes.append(f"links.test_file differs from {flow}'s test_file in flows.yaml ({registered or 'none'}); "
+            notes.append(f"links.test_file differs from {flow_s}'s test_file in flows.yaml ({registered or 'none'}); "
                          "flows.yaml is what the gate reads")
     return found, notes, info
 
@@ -544,8 +559,8 @@ def cmd_check(root, args):
         results.append({"id": path.stem, "file": f"{FOLDER}/{path.name}",
                         "received": complaint.get("received") if parse_day(complaint.get("received")) else None,
                         "outcome": outcome or "open", "open": outcome in ("", "not_reproduced", "cannot_tell"),
-                        "support": support, "flow": text(links.get("flow")) or None,
-                        "run_id": text(final.get("run_id")) or None, "bug": bug_info,
+                        "support": support, "flow": shown(text(links.get("flow")), "links.flow") or None,
+                        "run_id": shown(text(final.get("run_id")), "final.run_id") or None, "bug": bug_info,
                         "problems": found, "notes": notes + link_notes})
     problems = sum(len(r["problems"]) for r in results)
     report = {"complaints": results,

@@ -32,8 +32,8 @@ problems and notes. It writes nothing.
 | `reproduced_executed` | `ct-history.py` lists a valid executed failing receipt for `links.flow` in `final.run_id`. |
 | `reproduced_agent_reported` | Only an agent-reported failing receipt exists in that run. Not a problem by itself, but see `no_executed_failure`. |
 | `reproduced_without_receipt` | No valid failing receipt for that flow in that run (a problem: "No run, no `reproduced`"). An edited artifact makes a receipt invalid, so it lands here. |
-| `cannot_tell` | `ct-history.py` could not be run or read. Never a pass. |
-| `open`, `not_reproduced` | Open complaints. Listed, not problems. |
+| `cannot_tell` | Two cases: `final.outcome` is `cannot_tell`, or (for `reproduced`) `ct-history.py` could not be run or read, which also reports `receipts_not_checked`. Never a pass. |
+| `open`, `not_reproduced`, `cannot_tell` | Open complaints (by `final.outcome`). Listed, not problems. |
 
 Problems (exit 3):
 
@@ -41,8 +41,9 @@ Problems (exit 3):
 |---|---|
 | `reproduced_without_attempt`, `_run`, `_evidence`, `_flow` | `reproduced` needs a reproducing attempt, `final.run_id`, `final.evidence` and `links.flow`. |
 | `evidence_outside_run`, `evidence_missing` | Evidence must be files under `.clickthrough/runs/<run_id>/` or `.clickthrough/proof/`. |
-| `evidence_not_from_receipt` | No evidence entry is a hashed artifact of the matching failing receipt. Skipped, with a note, when the run was pruned and only the ledger fact is left. |
-| `run_before_complaint` | Every matching failing receipt was recorded before the complaint arrived. |
+| `evidence_not_from_receipt` | No evidence entry is a hashed artifact of the matching failing receipt. Skipped, with a note, only when the run folder is gone and only the ledger fact is left. |
+| `receipt_file_missing` | The run folder still exists but no matching receipt's `result.json` can be read, so the evidence was not compared. |
+| `run_before_complaint` | Every matching failing receipt was recorded before the complaint arrived (compared by local calendar day, so a run earlier on the same day counts). |
 | `no_executed_failure` | No executed failing receipt for the flow since the complaint arrived: reproduced by walking the product, but no kept test has failed yet. |
 | `receipts_not_checked` | The receipts could not be read. |
 | `not_reproduced_without_attempts`, `cannot_tell_without_reason` | `not_reproduced` needs an attempt with steps; `cannot_tell` needs `final.reason`. |
@@ -64,7 +65,10 @@ Exit codes: 0 nothing to report (open complaints are fine), 1 invalid input
 ## Privacy
 
 Output carries ids, states, dates, run ids and field paths. It never prints
-`reported_text` or any other complaint text, in text or JSON. Complaints are
+`reported_text` or any other complaint text, in text or JSON. A flow, run id,
+bug id or evidence path that looks like personal data or a secret is shown as
+`<redacted: field path>`. The same best-effort patterns decide this, so a
+value they miss is printed as written. Complaints are
 not shown in the dashboard, the MCP server or pull-request summaries.
 
 ## Limits
