@@ -49,6 +49,7 @@ fast test_verify_installer
 fast test_workflow_pins
 slow test_ci_guard_template
 slow test_ci_template
+slow test_claude_runner_example
 slow test_ct_adopt
 slow test_ct_affected
 slow test_ct_affected_gate

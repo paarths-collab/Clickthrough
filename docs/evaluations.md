@@ -62,8 +62,9 @@ audits after a change") has the procedure. The instrument:
   benign sets change nothing the probes can observe.
 - `experiment/run-cohort.py`: runs one cohort headless through a runner command
   you supply (no default runner, model or account). It has the same cost rules
-  as `ct-evals.py` and a reference Claude Code runner; see
-  `experiment/protocol.md`, "Running a cohort headless".
+  as `ct-evals.py`. `experiment/claude-runner-example.py` is an example Claude
+  Code runner, confined and with a cost cap; see `experiment/protocol.md`,
+  "Running a cohort headless".
 - `experiment/score-run.py`: builds the score sheet from the answer key and
   refuses quotes that are not in the report.
 

@@ -270,42 +270,96 @@ hash (the same for both conditions), and `human_help` is 0. Score each run
 with `score-run.py row --run-json <run>/run.json --manifest
 <run>/manifest.json`.
 
-A headless session is not an interactive one: whether a skill triggers by
-itself can differ. This applies equally to both conditions, so the
-comparison stays fair, but say "headless" when you report it.
+For a cohort, give `score-run.py row` no `--cost`: `run.json` already
+holds the session log's tokens, and `--cost` would replace the runner-call
+minutes with the span of the session log, which leaves out the start and
+the stop of the session.
 
-A reference runner for headless Claude Code, to adapt and opt into, not a
-default. The flags were checked against `claude --help` (version 2.1);
-the fields read from the JSON result (`result`, `total_cost_usd`,
-`session_id`, `usage`) and the session log location were not, because
-checking them costs a paid run: confirm them on one cheap run first.
-`bypassPermissions` lets the agent run anything in the workspace, so run
-it inside a container or a throwaway machine.
+#### A headless session is not an interactive one
 
-```python
-#!/usr/bin/env python3
-import json, os, subprocess, sys
-from pathlib import Path
-request = json.load(sys.stdin)
-out = subprocess.run(
-    ['claude', '-p', request['prompt'], '--output-format', 'json',
-     '--max-budget-usd', str(request['max_cost_usd']),
-     '--model', os.environ['CT_MODEL'], '--permission-mode', 'bypassPermissions'],
-    cwd=request['workspace'], capture_output=True, text=True,
-    timeout=request['timeout_seconds'])
-if out.returncode:
-    sys.exit(out.stderr[-1000:])
-result = json.loads(out.stdout)
-usage = result.get('usage') or {}
-kinds = ('input_tokens', 'output_tokens', 'cache_creation_input_tokens', 'cache_read_input_tokens')
-folder = str(Path(request['workspace']).resolve()).replace('/', '-').replace('.', '-')
-log = Path.home() / '.claude/projects' / folder / (result['session_id'] + '.jsonl')
-print(json.dumps({
-    'answer': result['result'], 'harness': 'claude-code-headless', 'model': os.environ['CT_MODEL'],
-    'tokens': sum(usage[k] for k in kinds) if all(k in usage for k in kinds) else None,
-    'cost_usd': result['total_cost_usd'],
-    'session_log': str(log) if log.is_file() else None}))
+What a headless run measures differs from what a person sees in an
+interactive session, and the difference can favour either condition:
+
+- Whether a skill triggers by itself can differ. In the first pilot cohort
+  ([results](../docs/benchmark-results.md)) both headless skills runs
+  loaded `ct-run` by themselves, but neither followed its procedure: no
+  flow list, no per-flow tests, no receipts, no gate. An interactive
+  session may behave differently; that has not been measured.
+- Nobody answers a permission prompt. Anything that would ask is denied,
+  and the denial tells the agent not to retry, so a run without the
+  permission setup below reads code instead of running the product.
+- `CT_BUDGET` decides how far the pack goes. Unset, `ct-run` in auto mode
+  treats the budget as `small` and only discovers, then stops, which makes
+  the comparison unfair to the pack. Set it in the runner's environment
+  (the guide's table maps plans to sizes) and record it in `notes`. The
+  baseline has no pack, so the variable does nothing there.
+- `claude -p` can stay alive after its final turn while a server the agent
+  started in the background is still running. A runner that waits for it
+  to exit (`subprocess.run(..., timeout=...)`) times out and loses the
+  answer and the cost.
+
+Apply the same runner, settings and variables to both conditions, and say
+"headless" when you report the result.
+
+#### Example runner for Claude Code
+
+`experiment/claude-runner-example.py` is the runner the first pilot cohort
+used, made portable. It is an example to read and adapt, not a default:
+it runs only when you pass it as `--runner`, and it needs `CT_MODEL` and
+`CT_BUDGET` set. It refuses to start (exit 2, no session) without a
+positive `max_cost_usd`, for a workspace inside this checkout, or for one
+holding a file of `experiment/answer-key` or `experiment/change-sets`. Per
+run it:
+
+- passes only the prompt, the cap as `--max-budget-usd` and the model;
+- writes a settings file outside the workspace and passes it with
+  `--settings`: Bash, Read, Edit, Write, Glob and Grep allowed without a
+  prompt; Bash only inside Claude Code's OS sandbox, with no unsandboxed
+  escape; reads of this checkout, `~/.claude/projects` and the folders in
+  `CT_RUNNER_DENY_READ` (add the results folder) refused; local servers
+  allowed; network only to the npm, PyPI and Playwright download hosts;
+- runs `claude -p` with `--permission-mode acceptEdits --permission-prompts
+  none`, so anything else that would ask is denied, plus
+  `--strict-mcp-config`, `--no-chrome` and a fixed `--session-id`;
+- removes `CLAUDE*` and `ANTHROPIC_*` variables from the session's
+  environment (name any to keep in `CT_RUNNER_KEEP_ENV`), so a key is not
+  used unless you choose it;
+- when the session log ends with a finished turn and has not grown for
+  `CT_RUNNER_IDLE_SECONDS` (default 300), reads the answer and the cost from
+  the log and stops the session; stopping only the background shells
+  instead wakes the agent for another turn whose text replaces the answer;
+- stops whatever the session left running (its process group and any
+  process started from the workspace), and stops the session itself
+  shortly before run-cohort's timeout, reporting the cost as unknown.
+
+A command in the shape the pilot used (it ran its own copy of this
+runner), with a Python 3.11 venv holding PyYAML first on `PATH` for both
+conditions; add the venv to `CT_RUNNER_ALLOW_READ` when it sits in a denied
+folder:
+
+```bash
+CT_RUNNER_AGENT_TMPDIR="$TMPDIR" TMPDIR=<scratch>/tmp \
+CT_MODEL=sonnet CT_BUDGET=medium CT_RUNNER_DENY_READ=<scratch>/out \
+  python3 experiment/run-cohort.py --runs 2 \
+  --runner 'python3 experiment/claude-runner-example.py' \
+  --max-run-usd 7.5 --budget-usd 30 --timeout 4500 --out <scratch>/out
 ```
+
+`run-cohort.py` builds its workspaces in the temporary folder, so `TMPDIR`
+puts them in a scratch folder, and `CT_RUNNER_AGENT_TMPDIR` gives the agent
+the normal temporary folder back. Keep the results folder out of the
+temporary folder and in `CT_RUNNER_DENY_READ`: a later run must not read an
+earlier run's report.
+
+The flags were checked against `claude --help` of Claude Code 2.1.337. The
+result fields (`result`, `total_cost_usd`, `usage`, `modelUsage`) and the
+log lines it reads (the assistant `stop_reason`, the `cost-state` line's
+`totalCostUSD`) are what that version wrote; confirm them on one cheap run
+before a cohort. With the sandbox on, `nohup` fails ("can't detach from
+console"); a plain background start works. The sandbox needs an OS Claude
+Code can sandbox on, and the session refuses to start without it.
+Settings files that fail validation are ignored silently in `-p` mode, so
+check on that cheap run that a denied folder really cannot be read.
 
 ### Scoring
 

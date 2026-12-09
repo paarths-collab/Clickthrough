@@ -265,3 +265,11 @@ the agent does is a Skill call; the time before that call is reported under
 
 `experiment/run-cohort.py` says the arithmetic when the budget cannot cover
 every run at the cap, and names the largest cap and smallest budget that fit.
+
+`experiment/claude-runner-example.py` is an example runner for
+`run-cohort.py`: one headless Claude Code session per call, confined by a
+settings file and the OS sandbox, with the cost cap passed on. It returns when
+the session waits on a server after its final turn, stops what the session left
+running, and needs `CT_MODEL` and `CT_BUDGET`. The protocol's inline reference
+runner, which waited for ever in that case, is replaced by it, and the protocol
+says how a headless run differs from an interactive session.
