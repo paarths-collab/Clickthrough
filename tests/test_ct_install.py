@@ -548,6 +548,15 @@ class HonestPluginInstallTest(unittest.TestCase):
             self.assertIn('playwright==1.58.0', pins)
             self.assertIn('v1.58.0', (root / '.clickthrough/sandbox/Dockerfile').read_text())
 
+    def test_ct_env_modules_are_installed_beside_it(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.assertEqual(install(root, 'claude').returncode, 0)
+            for name in ('ct_env_run.py', 'ct_env_accounts.py', 'ct_env_clock.py', 'ct_env_snapshot.py', 'ct_env_prove.py'):
+                self.assertTrue((root / '.clickthrough/bin' / name).is_file(), name)
+            help_text = run(root, sys.executable, str(root / '.clickthrough/bin/ct-env.py'), '--help').stdout
+            self.assertIn('prove', help_text)
+
 
 class IgnoredTestValuesTest(unittest.TestCase):
     LINE = 'clickthrough-tests/stack/env.test'
