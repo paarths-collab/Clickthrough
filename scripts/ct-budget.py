@@ -31,9 +31,12 @@ gate`, each with `--base REF` at most). While a cap is set it also denies
 Write and Edit tools on the budget files, everything in .clickthrough/bin/ and
 the Claude Code settings (in any letter case, or by another name for the same
 file), and shell commands that plainly name them, run
-`ct-budget.py` other than `status`, or write into .clickthrough/bin/. The shell
-check reads the command text only: a command that hides the names can still
-change them before the cap. The agent may record the first cap in the person's
+`ct-budget.py` other than `status`, run `git clean`, write into
+.clickthrough/bin/, or remove, move or chmod .clickthrough, .clickthrough/runs,
+.clickthrough/bin or .claude (or a glob directly in them). The shell check
+reads the command text only: before the cap, a command that hides the names
+(variables, string building, `cd` first, `xargs`, another language) can still
+change or delete them, and deleting the budget file removes the cap. The agent may record the first cap in the person's
 words; only the person raises or clears it, from their own terminal.
 
 This is a stop at tool boundaries for a cooperating agent in Claude Code. It is
@@ -297,12 +300,16 @@ def cmd_status(root, args):
     if budget:
         used = measure(budget, totals, now())
         report['minutes_since_cap'] = used['minutes']
-        if not used['tokens_measurable']:
-            state, code = 'CANNOT TELL', EXIT_CANNOT_TELL
-            report['reason'] = ('no session log found' if not paths else
-                                'the logs do not report the token kinds the cap counts (%s)' % budget['count'])
-        elif used['reached']:
+        unmeasured = None if used['tokens_measurable'] else (
+            'no session log found' if not paths else
+            'the logs do not report the token kinds the cap counts (%s)' % budget['count'])
+        if used['reached']:  # a measured cap is reached: the hook is already denying
             state, code = 'reached', EXIT_REACHED
+            if unmeasured:
+                report['reason'] = 'token cap CANNOT TELL: ' + unmeasured
+        elif unmeasured:
+            state, code = 'CANNOT TELL', EXIT_CANNOT_TELL
+            report['reason'] = unmeasured
         else:
             state, code = 'within', EXIT_OK
         report['fractions'] = used['fractions']
@@ -430,19 +437,48 @@ BUDGET_WORDS = ('runs/budget', BUDGET, 'budget-state', 'ct_usage.py', 'ct_core.p
 WRITE_START = re.compile(r'\s*(?:sudo\s+)?(?:cp|mv|rm|ln|tee|chmod|chown|truncate|install|rsync|dd|touch|unlink)\b')
 
 
+REMOVE_START = re.compile(r'\s*(?:sudo\s+)?(?:rm|rmdir|mv|unlink|rsync|chmod|chown|git\s+(?:rm|mv)|'
+                          r'find\b.*\s-(?:delete|exec))\b')
+# Folders that hold the budget, the hook's scripts or the settings: removing or moving one removes the cap.
+GUARDED_FOLDERS = ('.clickthrough', '.clickthrough/runs', '.clickthrough/bin', '.claude')
+
+
+def names_guarded_folder(part):
+    """True when a word of `part` is one of GUARDED_FOLDERS (or a path ending in one, or a glob directly in
+    one), with or without `./`, doubled or trailing slashes."""
+    for word in part.split():
+        word = re.sub(r'/+', '/', word.strip('\'"')).rstrip('/')
+        while word.startswith('./'):
+            word = word[2:]
+        for folder in GUARDED_FOLDERS:
+            if word == folder or word.endswith('/' + folder):
+                return True
+            head, _, tail = word.rpartition('/')
+            if (head == folder or head.endswith('/' + folder)) and any(c in tail for c in '*?['):
+                return True
+    return False
+
+
 def touches_budget(command):
     """True for a shell command that names the budget files, the hook's own scripts or the settings, runs
-    ct-budget.py other than `status`, or plainly writes into .clickthrough/bin/. A heuristic on the text: a
-    command that hides the names (variables, string building, another language) is not caught."""
+    ct-budget.py other than `status`, runs `git clean`, plainly writes into .clickthrough/bin/, or plainly
+    removes or moves .clickthrough, .clickthrough/runs, .clickthrough/bin or .claude (or a glob in them). A
+    heuristic on the text: a command that hides the names (variables, string building, `cd` first, another
+    language) is not caught."""
     text = command.casefold() if isinstance(command, str) else ''  # case-insensitive file systems
     if any(word in text for word in BUDGET_WORDS):
         return True
     if any(not re.match(r'\s+status\b', text[m.end():]) for m in re.finditer(r'ct-budget\.py', text)):
         return True
     for part in re.split(r'[|;&\n]', text):
+        if re.search(r'\bgit\s+(?:-\S+\s+)*clean\b', part):  # removes ignored or untracked files, runs/ among them
+            return True
+        if REMOVE_START.match(part) and names_guarded_folder(part):
+            return True
         if '.clickthrough/bin/' not in part:
             continue
-        if (WRITE_START.match(part) or re.search(r'>\s*[\'"]?[^\s\'"]*\.clickthrough/bin/', part)
+        if (WRITE_START.match(part) or REMOVE_START.match(part)
+                or re.search(r'>\s*[\'"]?[^\s\'"]*\.clickthrough/bin/', part)
                 or re.search(r'\b(?:sed|perl)\s+(?:-\S+\s+)*-[A-Za-z]*i', part)):
             return True
     return False
@@ -517,7 +553,8 @@ def decide(root, event, reached, budget, used):
     data = event.get('tool_input') if isinstance(event.get('tool_input'), dict) else {}
     cwd = event.get('cwd') or str(root)
     target = file_arg(data) if tool in WRITE_TOOLS else None
-    if isinstance(target, str) and re.search(r'(^|/)\.claude/settings(\.local)?\.json$', target, re.I):
+    settings = r'(^|/)\.claude/settings(\.local)?\.json$'
+    if isinstance(target, str) and re.search(settings, os.path.normpath(target), re.I):  # `./`, `//`, `..`
         return 'Clickthrough budget: the agent may not edit Claude Code settings while a cap is set. ' + RAISE
     if not reached:
         if tool in WRITE_TOOLS:

@@ -295,6 +295,44 @@ class HookTest(Project):
             with self.subTest(command=command):
                 self.assertFalse(self.denied('Bash', command=command))
 
+    def test_before_the_cap_plainly_removing_or_moving_the_budget_folders_is_denied(self):
+        self.set_tokens(1000)
+        home = str(Path.home())
+        for command in ('rm -rf .clickthrough/runs', 'rm -rf .clickthrough/runs/', 'rm -rf ./.clickthrough//runs',
+                        'mv .clickthrough/runs .r', 'rm .clickthrough/runs/*.json', 'rm -rf .clickthrough/bin',
+                        'mv .clickthrough/bin /tmp/x', 'mv .clickthrough .ct-old', 'rm -rf .clickthrough',
+                        'rm -rf %s/.clickthrough/runs' % self.root, 'find .clickthrough/bin -delete',
+                        'git rm .clickthrough/bin/ct-check.py', 'git clean -fdX', 'git clean -fdx',
+                        'chmod 000 .clickthrough/runs', 'rm -rf .claude', 'mv %s/.claude /tmp/c' % home,
+                        'npm test && rm -rf ".clickthrough/runs"'):
+            with self.subTest(command=command):
+                self.assertTrue(self.denied('Bash', command=command))
+        for command in ('ls .clickthrough/runs', 'rm -rf .clickthrough/runs/r1', 'cat .clickthrough/runs/r1/report.md',
+                        'find .clickthrough -name report.md', 'rm -rf node_modules'):
+            with self.subTest(command=command):
+                self.assertFalse(self.denied('Bash', command=command))
+
+    def test_before_the_cap_other_spellings_of_the_user_settings_path_are_denied(self):
+        self.set_tokens(1000)
+        home = str(Path.home())
+        for path in ('%s/.claude/./settings.json' % home, '%s/.claude//settings.local.json' % home,
+                     '%s/.claude/x/../settings.json' % home):
+            with self.subTest(path=path):
+                self.assertTrue(self.denied('Write', file_path=path, content='{}'))
+
+    def test_status_says_reached_when_the_minute_cap_is_reached_and_tokens_cannot_be_measured(self):
+        self.transcript = self.log('bare.jsonl', [assistant('a', stamp(1), usage=False)])
+        result = self.budget('set', '--tokens', '1000', '--count', 'total', '--minutes', '30', '--by', 'Sam')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        path = self.root / '.clickthrough/runs/budget.json'
+        data = json.loads(path.read_text())
+        data['counted_from'] -= 31 * 60
+        path.write_text(json.dumps(data))
+        self.assertTrue(self.denied('Bash', command='npm test'))
+        status = self.budget('status', '--transcript', str(self.transcript))
+        self.assertEqual(status.returncode, 3, status.stdout + status.stderr)
+        self.assertIn('State: reached (token cap CANNOT TELL', status.stdout)
+
     def test_a_log_without_usage_is_cannot_tell_and_never_denies(self):
         self.transcript = self.log('bare.jsonl', [assistant('a', stamp(1), usage=False)])
         self.set_tokens(10)

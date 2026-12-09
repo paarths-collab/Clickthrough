@@ -87,11 +87,17 @@ hand; the installer does not add it.
   denies another path to an existing budget file (a symlink or hard link) or
   into the `bin/` folder through a symlinked folder. It also denies shell
   commands that name those files, in any letter case, run `ct-budget.py`
-  other than `status`, or plainly write into `.clickthrough/bin/` (`>`, `cp`,
-  `mv`, `rm`, `tee`, `sed -i` and the like). That shell check reads the command text
-  only: before the cap, a command that hides the names (string building,
-  another language) can still change or remove them. Raising the cap is the
-  person's action, from their own terminal.
+  other than `status`, run `git clean`, plainly write into `.clickthrough/bin/`
+  (`>`, `cp`, `mv`, `rm`, `tee`, `sed -i` and the like), or plainly remove, move
+  or chmod `.clickthrough`, `.clickthrough/runs`, `.clickthrough/bin` or
+  `.claude` (`rm`, `rmdir`, `mv`, `rsync`, `chmod`, `git rm`, `find ... -delete`;
+  also a glob directly in one of them, such as `.clickthrough/runs/*.json`).
+  That shell check reads the command text only. Before the cap, a command that
+  hides the names (variables, string building, `cd` into the folder first,
+  `xargs`, another language) can still change or delete them, and deleting the
+  budget file removes the cap: the hook then sees no cap and denies nothing.
+  At the cap every shell command outside the short read-only list is denied.
+  Raising the cap is the person's action, from their own terminal.
 - If the Stop hook asks for flows to be rerun after the cap, those runs are
   denied; the note tells the agent to write `next.md` and end the session.
 - Stopping changes no flow status. Flows not run stay unrun, so the gate says
