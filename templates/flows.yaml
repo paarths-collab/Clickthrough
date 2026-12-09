@@ -23,6 +23,12 @@ run:
   services: []           # - {name: api, check: "GET /health", logs: "path or command"}
   stubs: []              # third-party services stubbed at the network edge, if any
   env: []                # names of environment variables ct-env.py may pass to these commands
+  # Optional, read only by ct-env.py (docs/environments.md); argument arrays only:
+  # dirty: [python3, clickthrough-tests/stack/dirty.py]             # changes seeded data, so `prove` can show reset_check notices it
+  # accounts: {P1: [python3, clickthrough-tests/stack/check_login.py, admin]}   # per persona: exit 0 = signs in with that role
+  # snapshot: {save: [...], restore: [...]}   # write to / load from $CT_SNAPSHOT_DIR
+  # clock: {now: "GET /__ct/now", set: [...], tolerance: 5s}   # a test-only time seam the product provides
+  # jobs: {expire-trials: [...]}             # scheduled jobs `ct-env.py job NAME` runs once
 
 # Where flows can run. Only add staging and production when the human named them.
 targets: []

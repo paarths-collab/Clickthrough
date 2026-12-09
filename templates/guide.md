@@ -100,6 +100,7 @@ whole list. The guides are in the Clickthrough repository's `docs/` folder; only
 | `ct-pairs.py CARD [--all]` | combinations to test from a case card | `docs/pairwise.md` |
 | `ct-approve.py cases\|plan --by WHO` | a person's approval of expectations or the plan | `docs/approved-rules.md` |
 | `ct-env.py up\|seed\|reset\|status\|personas\|down` | the local test stack from `run:` | `docs/environments.md` |
+| `ct-env.py prove\|accounts\|snapshot\|clock\|job` | check the recipe from stopped; test accounts per role; data snapshots; server test clock; run a job now | `docs/environments.md` |
 | `ct-double.py` | stand-in for outside services that records what the product sends | `docs/service-doubles.md` |
 | `ct-trace.py check\|convert` | rules over a recorded AI-agent trace | `docs/ai-checks.md` |
 | `ct.py doctor` | first-run check: Python, PyYAML, what to run next; works without PyYAML | `docs/runner.md` |

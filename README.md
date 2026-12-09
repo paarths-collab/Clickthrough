@@ -153,6 +153,7 @@ Each is a separate script installed into `.clickthrough/bin/`.
 | A person approves expectations and the plan (`cases`, `plan`), a changed test after a recorded failure (`test FLOW...` or `test --all-changed`), the inventory review (`inventory`); `list` shows what was agreed | `ct-approve.py` | [approved rules](docs/approved-rules.md) |
 | Record a walk the agent did by hand, labelled as agent-reported | `ct.py record` | [native evidence](docs/native-evidence.md) |
 | Start, reset and stop a declared local environment | `ct-env.py` | [environments](docs/environments.md) |
+| Check the environment recipe from stopped, test accounts per role, data snapshots, a server test clock and scheduled jobs | `ct-env.py prove`, `accounts`, `snapshot`, `clock`, `job` | [environments](docs/environments.md) |
 | Offline, failed, dropped and slow requests; accessibility | quick-check steps | [quickstart](docs/quickstart.md) |
 | Re-run a flow to tell stable from flaky | `ct-repeat.py` | [flaky detection](docs/flaky.md) |
 | Pick the flows to run first after a change (the gate still requires every flow rerun on the changed product) | `ct-affected.py` | [change-aware selection](docs/change-aware.md) |

@@ -95,7 +95,9 @@ findings.
     expensive endpoints.
 14. **Secrets.** None in the repo, the client bundle, logs or error
     responses; secret comparisons in constant time; keys stored hashed;
-    encryption keys rotatable.
+    encryption keys rotatable. Test-only seams (a time override such as
+    `run.clock`, a test endpoint) answer only when a test flag is set: one
+    that works without the flag, or that production could set, is a finding.
 
 **G. Privacy** (when the product holds personal data)
 15. **Export and erase are complete.** Every table and file store with

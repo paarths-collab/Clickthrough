@@ -48,6 +48,10 @@ listed under `skipped` with the reason `not a run: ...`:
   `ct-dashboard.py --out` or `--save`;
 - symlinks (reason `symlink`).
 
+Snapshots saved by `ct-env.py snapshot save` (under `runs/env/snapshots/`) are
+not runs, so `ct-prune.py` never removes them; delete them with `ct-env.py
+snapshot delete NAME`.
+
 Screenshots, visual diff images, probe evidence and review packets
 (`runs/<run>/review/`) live inside a run folder and go with it when the run is
 removed. Only the run itself is judged against the rules below.
