@@ -78,3 +78,6 @@ slow test_ct_trace
 slow test_integrations
 slow test_run_cohort
 slow test_score_run
+fast test_ct_changes
+slow test_ct_parallel_supersede
+slow test_ct_watch
