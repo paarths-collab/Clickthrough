@@ -179,8 +179,8 @@ fresh cache folder and read an in-tree `__pycache__` again.
 A pass recorded with `ct.py run --suite-command` (through `ct.py run`,
 `ct-parallel.py`, `ct-run-all.py` or `ct-repeat.py --record`) no longer counts
 toward READY on its own: the gate answers CANNOT TELL and names the flows.
-`ct-check.py --accept-suite-command` (also on `ct-summary.py --run` and
-`ct-github.py`) lets them count toward a READY that names them, except for a
+`ct-check.py --accept-suite-command` (also on `ct-summary.py --run`,
+`ct-github.py` and `ct-parallel.py --gate`) lets them count toward a READY that names them, except for a
 flow with an executed failure on record or one that proves a fixed bug, which
 stays CANNOT TELL until it passes from a command that names its test file.
 

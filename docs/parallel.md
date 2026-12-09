@@ -61,7 +61,8 @@ python3 .clickthrough/bin/ct-parallel.py --run-id RUN_ID --target local \
   `-- npm test -- --grep '{flow_id}'`). Without it such a pass is recorded but
   never counts toward READY, because nothing shows the flow's own test ran;
   with it the receipt records `suite_command: true`, and the gate counts the
-  pass only when `ct-check.py --accept-suite-command` is given, never for a
+  pass only when `ct-check.py --accept-suite-command` (or `ct-parallel.py
+  --gate --accept-suite-command`, which passes it on) is given, never for a
   flow with a failure on record or a fixed bug, and says in the READY verdict
   that it rests on a suite command (see [runner.md](runner.md)). A command that
   does name each test file does not need it.
