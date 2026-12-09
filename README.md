@@ -173,6 +173,7 @@ Each is a separate script installed into `.clickthrough/bin/`.
 | Verdict on the pull request: summary, annotations, JUnit | `ct-summary.py` | [pull requests](docs/pull-requests.md) |
 | Run every local flow with one command: CI, your own machine, a pre-push hook | `ct-run-all.py` | [GitHub checks](docs/github-checks.md) |
 | Post the verdict to a commit or pull request from any machine, no Actions needed | `ct-github.py` | [GitHub checks](docs/github-checks.md) |
+| Post that verdict as your own GitHub App (check run or status; once the App is pinned as the expected source, people without the key cannot post it, but the key's owner and a coding agent on that machine can) | `ct-github-app.py` | [GitHub checks](docs/github-checks.md) |
 | Which check categories apply to this repository, with the evidence | `ct-applicable.py` | [applicability](docs/applicability.md) |
 | Use tests you already have as flow evidence | `ct-adopt.py` | [existing tests](docs/existing-tests.md) |
 | Compare screenshots with baselines a person approved | `ct-visual.py` | [visual checks](docs/visual-checks.md) |

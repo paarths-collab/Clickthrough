@@ -4,6 +4,17 @@ The saved scorecard contains exploratory runs, not evidence of a recall gain.
 The hard demo's baseline and treatment both found 25/25 planted issues. They used
 different commit IDs, and the notes record prompt/triggering limitations.
 
+Cost so far: the baseline run took 12 minutes and 192,969 tokens, the skills
+run 49 minutes and 478,810 tokens. That is one run each, on different product
+commits, with the skill loaded by hand: not a comparison, and not a measure of
+what the pack costs.
+
+There are no case studies on real projects yet; every recorded run is on the
+two bundled demo apps. `experiment/score-run.py` can score a run on your own
+project against a known-issues list written first
+(`experiment/known-issues-template.md`); such rows say "ground truth
+self-reported", because when the list was written cannot be checked.
+
 Use `experiment/protocol.md` with fresh sessions, hidden answer keys, the same
 product commit, harness and model, and at least two runs per condition. Keep the
 product revision separate from commits that only install the pack. Record

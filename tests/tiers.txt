@@ -87,3 +87,4 @@ slow test_ct_env_snapshot
 fast test_ct_changes
 slow test_ct_parallel_supersede
 slow test_ct_watch
+slow test_ct_github_app

@@ -26,6 +26,10 @@ lets a deleted file that only routes point to still be attributed.
 
 A renamed file counts under both its old and its new path.
 
+The only thing reused is a receipt: a pass whose receipt still matches the
+product is not rerun (`ct-parallel.py --needs-run`). Clickthrough never caches
+or skips builds; that is your build tool's job.
+
 ## Without guessing a base: `--since-receipts`
 
 The right base for a flow is the product its last receipt was recorded on, not
