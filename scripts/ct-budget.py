@@ -26,9 +26,11 @@ cap it tells the agent once. Once a cap is reached it denies tool calls that
 start more work (shell commands, subagents, web and MCP tools) and allows
 reading, writing .clickthrough/next.md and the current run's report.md and
 decisions.md, and a few read-only commands (`ct-check.py`, `ct-budget.py
-status`, `ct-dashboard.py`, `ct.py status`). While a cap is set it also denies
+status`, `ct-dashboard.py`, `ct.py status`, `ct-risk.py` and `ct-risk.py
+gate`, each with `--base REF` at most). While a cap is set it also denies
 Write and Edit tools on the budget files, everything in .clickthrough/bin/ and
-the Claude Code settings, and shell commands that plainly name them, run
+the Claude Code settings (in any letter case, or by another name for the same
+file), and shell commands that plainly name them, run
 `ct-budget.py` other than `status`, or write into .clickthrough/bin/. The shell
 check reads the command text only: a command that hides the names can still
 change them before the cap. The agent may record the first cap in the person's
@@ -71,6 +73,7 @@ SUBAGENTS = ('Subagent usage counts once its log is on disk next to the session 
              'running may not be counted yet.')
 READ_ONLY_TOOLS = {'Read', 'Glob', 'Grep', 'LS', 'TodoWrite'}
 WRITE_TOOLS = {'Write', 'Edit', 'MultiEdit', 'NotebookEdit'}
+REF = re.compile(r'[A-Za-z0-9_][A-Za-z0-9_./-]*')
 SAFE_COMMAND = re.compile(r'[A-Za-z0-9_./=:,+@%-]+(?: [A-Za-z0-9_./=:,+@%-]+)*\Z')
 
 
@@ -399,9 +402,28 @@ def inside(root, raw, cwd):
 
 def protected(rel):
     """The budget files, every installed script (the hook imports some and allows others at the cap) and the
-    Claude Code settings."""
+    Claude Code settings. Letter case is ignored: on a case-insensitive file system (the macOS default)
+    `.Clickthrough/BIN/x` is the same file."""
+    rel = rel.casefold()
     return (rel.startswith('.clickthrough/bin/') or rel.startswith('.clickthrough/runs/budget')
             or rel in ('.claude/settings.json', '.claude/settings.local.json'))
+
+
+def same_as_protected(root, raw, cwd):
+    """True when `raw` is, by file identity, a budget file or a file in .clickthrough/bin/: catches another
+    spelling, a symlink or a hard link to them. Only for files and folders that exist."""
+    if not isinstance(raw, str) or not raw or '\0' in raw:
+        return False
+    path = Path(raw) if os.path.isabs(raw) else Path(cwd or root) / raw
+    ct = Path(root) / '.clickthrough'
+    try:
+        if path.exists() and any(other.exists() and os.path.samefile(path, other)
+                                 for other in (ct / 'runs' / BUDGET, ct / 'runs' / STATE)):
+            return True
+        parent = path.parent
+        return parent.exists() and (ct / 'bin').is_dir() and os.path.samefile(parent, ct / 'bin')
+    except OSError:
+        return False
 
 
 BUDGET_WORDS = ('runs/budget', BUDGET, 'budget-state', 'ct_usage.py', 'ct_core.py', 'ct-hook.py', '.claude/settings')
@@ -412,7 +434,7 @@ def touches_budget(command):
     """True for a shell command that names the budget files, the hook's own scripts or the settings, runs
     ct-budget.py other than `status`, or plainly writes into .clickthrough/bin/. A heuristic on the text: a
     command that hides the names (variables, string building, another language) is not caught."""
-    text = command if isinstance(command, str) else ''
+    text = command.casefold() if isinstance(command, str) else ''  # case-insensitive file systems
     if any(word in text for word in BUDGET_WORDS):
         return True
     if any(not re.match(r'\s+status\b', text[m.end():]) for m in re.finditer(r'ct-budget\.py', text)):
@@ -456,6 +478,17 @@ def allowed_command(root, command, cwd):
         return True
     if script == 'ct-budget.py':
         return bool(rest) and rest[0] == 'status' and set(rest[1:]) <= {'--json', '--save'}
+    if script == 'ct-risk.py':  # read-only: runs Git, ct-affected.py and ct-check.py
+        gate = rest[:1] == ['gate']
+        i = 1 if gate else 0
+        while i < len(rest):
+            if rest[i] == '--json' and not gate:
+                i += 1
+            elif rest[i] == '--base' and i + 1 < len(rest) and REF.fullmatch(rest[i + 1]):
+                i += 2
+            else:
+                return False
+        return True
     if script == 'ct-dashboard.py':
         return not rest
     if script == 'ct.py':
@@ -484,14 +517,14 @@ def decide(root, event, reached, budget, used):
     data = event.get('tool_input') if isinstance(event.get('tool_input'), dict) else {}
     cwd = event.get('cwd') or str(root)
     target = file_arg(data) if tool in WRITE_TOOLS else None
-    if isinstance(target, str) and re.search(r'(^|/)\.claude/settings(\.local)?\.json$', target):
+    if isinstance(target, str) and re.search(r'(^|/)\.claude/settings(\.local)?\.json$', target, re.I):
         return 'Clickthrough budget: the agent may not edit Claude Code settings while a cap is set. ' + RAISE
     if not reached:
         if tool in WRITE_TOOLS:
             rel = inside(root, target, cwd)
-            if rel is not None and protected(rel):
+            if (rel is not None and protected(rel)) or same_as_protected(root, target, cwd):
                 return ('Clickthrough budget: %s is part of the budget the person set. The agent may not change it; '
-                        % rel) + RAISE
+                        % (rel or target)) + RAISE
         if tool == 'Bash' and touches_budget(data.get('command')):
             return ('Clickthrough budget: the agent may not set, clear or edit the budget, the installed scripts or '
                     'the hook settings while a cap is set. ' + RAISE)

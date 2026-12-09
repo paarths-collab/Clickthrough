@@ -1,6 +1,7 @@
 """Tests for scripts/ct-budget.py and scripts/ct_usage.py: a token or time cap counted from session logs."""
 from datetime import datetime, timedelta, timezone
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -191,6 +192,11 @@ class HookTest(Project):
                   ('Bash', {'command': 'python3 %sct-budget.py set --tokens 99999 --count total --by human' % bin_}),
                   ('Bash', {'command': 'python3 %sct-budget.py clear --by human' % bin_}),
                   ('Bash', {'command': 'python3 %sct.py run --flow F1' % bin_}),
+                  ('Bash', {'command': 'python3 %sct-risk.py gate -- --accept-agent-reported' % bin_}),
+                  ('Bash', {'command': 'python3 %sct-risk.py gate --json' % bin_}),
+                  ('Bash', {'command': 'python3 %sct-risk.py --base --output=x' % bin_}),
+                  ('Bash', {'command': 'python3 %sct-risk.py rules' % bin_}),
+                  ('Write', {'file_path': '.clickthrough/runs/BUDGET.json', 'content': '{}'}),
                   ('Bash', {'command': 'python3 /elsewhere/.clickthrough/bin/ct-check.py'}),
                   ('Bash', {'command': 'python3 "%sct-check.py"' % bin_}),
                   ('Bash', {'command': 'bash -c ct-check.py'}), ('Bash', {}), ('Bash', {'command': ['x']}),
@@ -215,7 +221,11 @@ class HookTest(Project):
                              % (self.root, bin_)}),
                    ('Bash', {'command': 'python3 %sct-budget.py status --save' % bin_}),
                    ('Bash', {'command': 'python3 %sct-dashboard.py' % bin_}),
-                   ('Bash', {'command': 'python3 %sct.py status --json' % bin_})]
+                   ('Bash', {'command': 'python3 %sct.py status --json' % bin_}),
+                   ('Bash', {'command': 'python3 %sct-risk.py gate' % bin_}),
+                   ('Bash', {'command': 'python3 %sct-risk.py gate --base origin/main' % bin_}),
+                   ('Bash', {'command': 'python3 %sct-risk.py --json' % bin_}),
+                   ('Bash', {'command': 'python3 %sct-risk.py --base main --json' % bin_})]
         for tool, data in allowed:
             with self.subTest(tool=tool, data=data):
                 self.assertFalse(self.denied(tool, **data))
@@ -234,6 +244,28 @@ class HookTest(Project):
         self.assertTrue(self.denied('Write', file_path='.clickthrough/runs/budget-state.json', content='{}'))
         self.assertTrue(self.denied('Edit', file_path=str(Path.home() / '.claude/settings.json')))
         self.assertFalse(self.denied('Write', file_path='src/app.js', content='x'))
+
+    def test_before_the_cap_letter_case_and_other_names_do_not_get_past_the_protection(self):
+        self.set_tokens(1000)
+        for tool, data in (('Write', {'file_path': '.clickthrough/runs/BUDGET.json', 'content': '{}'}),
+                           ('Edit', {'file_path': '.clickthrough/runs/Budget-State.json'}),
+                           ('Write', {'file_path': '.Clickthrough/bin/ct-budget.py', 'content': 'x'}),
+                           ('Write', {'file_path': '.clickthrough/BIN/ct-check.py', 'content': 'x'}),
+                           ('Write', {'file_path': '.claude/Settings.json', 'content': '{}'}),
+                           ('Edit', {'file_path': str(self.root / '.CLAUDE/settings.LOCAL.json')}),
+                           ('Bash', {'command': 'rm .clickthrough/runs/BUDGET.json'}),
+                           ('Bash', {'command': 'cp x .clickthrough/BIN/ct-check.py'}),
+                           ('Bash', {'command': 'echo x > .Clickthrough/bin/ct.py'}),
+                           ('Bash', {'command': 'python3 .clickthrough/bin/CT-BUDGET.PY clear --by me'}),
+                           ('Bash', {'command': 'cat x > .claude/SETTINGS.json'})):
+            with self.subTest(tool=tool, data=data):
+                self.assertTrue(self.denied(tool, **data))
+        (self.root / '.clickthrough/bin').mkdir()
+        (self.root / 'tools').symlink_to(self.root / '.clickthrough/bin')
+        os.link(self.root / '.clickthrough/runs/budget.json', self.root / 'copy.json')
+        self.assertTrue(self.denied('Write', file_path='tools/ct-check.py', content='x'))
+        self.assertTrue(self.denied('Write', file_path='copy.json', content='{}'))
+        self.assertFalse(self.denied('Write', file_path='tools2/ct-check.py', content='x'))
 
     def test_before_the_cap_every_installed_script_is_read_only(self):
         self.set_tokens(1000)

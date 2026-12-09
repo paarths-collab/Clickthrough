@@ -76,13 +76,19 @@ hand; the installer does not add it.
   `python3 .clickthrough/bin/ct-check.py` with `--json`, `--require-ready`,
   `--require-review` or `--stage NAME`; `python3 .clickthrough/bin/ct-budget.py status`
   with `--json` or `--save`; `python3 .clickthrough/bin/ct-dashboard.py`;
-  `python3 .clickthrough/bin/ct.py status` with `--json`.
+  `python3 .clickthrough/bin/ct.py status` with `--json`;
+  `python3 .clickthrough/bin/ct-risk.py` with `--json` or `--base REF`;
+  `python3 .clickthrough/bin/ct-risk.py gate` with `--base REF`. So the final
+  verdict can still go through the risk gate (docs/risk.md).
 - While a cap is set, the hook denies the Write and Edit tools on the budget
   files, on everything in `.clickthrough/bin/` (the hook imports some of those
   scripts and allows others at the cap) and on Claude Code's settings files. It
-  also denies shell commands that name those files, run `ct-budget.py` other
-  than `status`, or plainly write into `.clickthrough/bin/` (`>`, `cp`, `mv`,
-  `rm`, `tee`, `sed -i` and the like). That shell check reads the command text
+  ignores letter case (on macOS `BUDGET.json` is the same file) and also
+  denies another path to an existing budget file (a symlink or hard link) or
+  into the `bin/` folder through a symlinked folder. It also denies shell
+  commands that name those files, in any letter case, run `ct-budget.py`
+  other than `status`, or plainly write into `.clickthrough/bin/` (`>`, `cp`,
+  `mv`, `rm`, `tee`, `sed -i` and the like). That shell check reads the command text
   only: before the cap, a command that hides the names (string building,
   another language) can still change or remove them. Raising the cap is the
   person's action, from their own terminal.
