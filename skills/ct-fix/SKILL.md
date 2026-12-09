@@ -17,6 +17,9 @@ updated registry. Read `.clickthrough/guide.md` first.
 - **No production.** Same rule as the audit: local or test data only.
 - Anything that changes access rules, data deletion, billing, or a
   migration on shared data: describe the change and get a yes first.
+- A fix that would contradict an approved case expectation
+  (`ct-approve.py list`) stops and asks the human; the expectation is not
+  edited to fit the fix.
 
 ## For each finding, in order
 

@@ -1,5 +1,8 @@
 # Decision log
 
+This is the run's work log: Git-ignored, pruned with the run, and not project
+memory. Durable "why" lives elsewhere (`.clickthrough/guide.md`, "Recording a run").
+
 Written by the agent as it works. One entry per meaningful step, added when
 the step happens. Format is fixed so runs from different models and
 harnesses can be compared.

@@ -240,6 +240,13 @@ to work out which steps a cheaper model can follow.
 4. At the end run `.clickthrough/bin/collect-run.sh`. It copies the harness's
    own session log into `raw/`.
 
+`decisions.md` is a per-run work log, not project memory. Durable "why" lives
+in three places: intended behaviour in case cards (`expectation` with a
+`source`) approved with `ct-approve.py`; "this path needs more review" in
+`.clickthrough/risk.yaml` rules with a `why` (`docs/risk.md`); architectural
+decisions in the team's ADRs or `CLAUDE.md`, which the pack reads as context
+but cannot check.
+
 ## Statuses
 
 | Status | Meaning |

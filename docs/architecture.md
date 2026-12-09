@@ -26,6 +26,13 @@ Discover finds what a user can reach and turns it into flows. The inventory is a
 
 Memory holds the state that later runs and the gate read.
 
+Durable "why" has no register of its own. Intended behaviour lives in case cards
+(`expectation` and `source`) pinned by `ct-approve.py`, and the flows that run it
+check it. Paths that need more review live in `.clickthrough/risk.yaml` rules with
+a `why` (`scripts/ct-risk.py`). Architectural decisions live in the team's ADRs or
+`CLAUDE.md`, which the pack reads as context but cannot check. A run's
+`decisions.md` is a work log, pruned with the run.
+
 | File | What it does |
 |---|---|
 | `templates/flows.yaml` | Template for the flow registry, copied to `.clickthrough/flows.yaml`. |

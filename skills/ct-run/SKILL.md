@@ -99,7 +99,11 @@ Read `.clickthrough/guide.md` now. Its rules apply to everything below.
    The scope never shrinks: every flow is still tested, over as many
    sessions as it takes.
 5. **Read `.clickthrough/flows.yaml`.** If it already has content, continue from
-   what is not done. Do not start again from nothing.
+   what is not done. Do not start again from nothing. When the human states
+   how something should behave, record it as a case expectation with
+   `source: "described by <role>"` and ask them to approve it (`ct-cases`,
+   `ct-approve.py cases`). A flow that contradicts an approved expectation is a
+   question for the human, not a change.
 
 ## The phases, in order: list everything, then check everything
 
