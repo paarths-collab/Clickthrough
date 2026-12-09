@@ -60,6 +60,9 @@ def main():
     parser.add_argument('--mode', choices=MODES, default='review')
     parser.add_argument('--condition', choices=('skills', 'baseline'), default='skills')
     parser.add_argument('--independent', choices=('yes', 'no', 'true', 'false'))
+    parser.add_argument('--keep-current', action='store_true',
+                        help='leave .clickthrough/runs/CURRENT pointing at the run it names now (for tools that start '
+                             'runs in the background, so a person\'s current run does not change under them)')
     args = parser.parse_args()
     if args.project is None:
         root = find_project(Path.cwd().resolve())
@@ -83,9 +86,10 @@ def main():
         'condition': args.condition, 'evaluator_independent': None if args.independent is None else args.independent in ('yes', 'true'),
         'started_at': now.isoformat(), 'ended_at': None, 'tokens': None, 'notes': ''})
     (directory / 'decisions.md').write_text('# Decision log\n', encoding='utf-8')
-    temporary = directory.parent / ('.current-' + uuid.uuid4().hex)
-    temporary.write_text(run_id + '\n')
-    temporary.replace(directory.parent / 'CURRENT')
+    if not args.keep_current:
+        temporary = directory.parent / ('.current-' + uuid.uuid4().hex)
+        temporary.write_text(run_id + '\n')
+        temporary.replace(directory.parent / 'CURRENT')
     print(directory)
 
 
