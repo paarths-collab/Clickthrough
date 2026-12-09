@@ -38,11 +38,12 @@ standard library (`git status` every --interval) and does not post anything.
 
 Exit codes (of the last cycle, with --once or --max-cycles):
     0    report mode: ct-check.py exit 0; run mode: every selected flow passed,
-         no flow was linked to the change, or the change was made by the last batch
+         or no flow was linked to the change
     1    run mode: a flow failed (report mode: ct-check.py found invalid data)
     2    usage error, another ct-watch runs on this project, a flow was not run,
-         the batch was superseded, a Git operation is in progress, the stack is
-         busy, or a tool failed
+         the batch was superseded, nothing was tested for the last change
+         (changed_by_batch), a Git operation is in progress, the stack is busy,
+         or a tool failed
     130  stopped (Ctrl-C, SIGTERM, or SIGHUP when the terminal closes)
 
 Needs PyYAML.
@@ -315,17 +316,19 @@ class Watcher:
             process.wait()
 
     # -- the loop -------------------------------------------------------
-    def after_batch(self, record, trigger_scan, trigger_paths):
-        """Which paths the batch is taken to have changed. Candidates are the paths that changed while it ran,
-        except the ones that started it and flows.yaml (its own result writes, which the exact state leaves out).
-        They count only when the runner itself saw the product change under a flow (RUNNER_SAW_CHANGE), or,
-        for a superseded batch, when the batch before changed the same paths too: an edit made while the batch
-        ran must still be tested."""
+    def after_batch(self, record, trigger_scan):
+        """Which paths the batch is taken to have changed. Candidates are the paths whose state differs from the
+        scan that started the batch (a path that started it counts again when it changed again while it ran),
+        except flows.yaml (its own result writes, which the exact state leaves out). They count only when the
+        runner itself saw the product change under a flow (RUNNER_SAW_CHANGE), or, for a superseded batch, when
+        the batch before changed the same paths too. A batch stopped by a change cannot tell an edit made while
+        it ran from a test writing into the project, and an edit must be tested: so the first superseded batch
+        is followed by one more, and only a second one stopped by the same paths ends the loop."""
         if record.get('outcome') not in ('completed', 'superseded'):
-            self.batch_written = set()
+            self.batch_written, self.previous_during = set(), set()
             return
         during = set(ct_changes.changed_paths(trigger_scan, ct_changes.quick_scan(self.root), self.root))
-        during -= set(trigger_paths) | {REGISTRY}
+        during -= {REGISTRY}
         if record['outcome'] == 'superseded':
             self.batch_written = during & self.previous_during
         elif any(text in str(flow.get('reason') or '') for text in RUNNER_SAW_CHANGE
@@ -361,10 +364,13 @@ class Watcher:
                 last_scan, last_exact = scan, exact
                 if self.batch_written and paths and set(paths) <= self.batch_written:
                     say('not testing: only files the last batch ran alongside changed: ' + ', '.join(paths))
-                    record = self.record(now(), trigger, 'changed_by_batch', paths=paths, advice=BATCH_ADVICE)
+                    started = now()
+                    # Nothing was tested for this change: exit 2, never the 0 of "every flow passed".
+                    record = self.record(started, trigger, 'changed_by_batch', paths=paths, advice=BATCH_ADVICE,
+                                         gate=self.gate())
                     self.batch_written = set()
                     self.emit(record)
-                    code = 0
+                    code = 2
                     continue
                 say('change seen: ' + (', '.join(paths[:10]) + (' ...' if len(paths) > 10 else '')
                                        if paths else 'the product fingerprint changed'))
@@ -381,7 +387,7 @@ class Watcher:
                         self.cycle -= 1
                         atomic_json(self.status_path, dict(record, cycle=self.cycle))
                         continue
-                self.after_batch(record, scan, paths)
+                self.after_batch(record, scan)
                 # What the batch left behind is compared with the state that started it, so a test that
                 # writes into the project is seen as a change (and named) rather than absorbed.
                 last_scan = scan

@@ -15,9 +15,20 @@ import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _support import group_alive, read_ints, scaled, wait_for  # noqa: E402
-from watch_fixture import SCRIPTS, command, make_project, receipts, run_all_by_hand, tool  # noqa: E402
+from watch_fixture import SCRIPTS, command, git, make_project, receipts, run_all_by_hand, tool  # noqa: E402
+import test_ct_affected_gate  # noqa: E402  (its READY project; a module, so its tests are not collected here)
 
 FAST = ['--interval', '0.2', '--quiet', '0.5']
+QUIET = 0.5
+
+
+def no_further_cycle(watch, count):
+    """Wait three quiet windows and check that no cycle beyond `count` appeared. Only absence is checked
+    here, so a fixed wait is the test: nothing is decided about another process reaching a state."""
+    time.sleep(3 * QUIET + 0.5)
+    lines = watch.lines()
+    if len(lines) != count:
+        raise AssertionError(f'expected {count} cycle line(s), got {len(lines)}: {lines[count:]}')
 
 
 def load_watch():
@@ -114,6 +125,19 @@ class ReportModeTest(ProjectCase):
         status = json.loads((self.root / '.clickthrough/runs/watch/status.json').read_text())
         self.assertEqual(status, record)
 
+    def test_edit_inside_a_nested_repository_starts_a_cycle(self):
+        nested = self.root / 'vendor/lib'
+        nested.mkdir(parents=True)
+        edit(nested / 'x.js', 'one\n')
+        git(nested, 'init', '-q')
+        git(nested, 'add', '-A')
+        git(nested, 'commit', '-qm', 'nested')
+        watch = Watch(self, self.root, run=False)
+        edit(nested / 'x.js', 'two, longer\n')
+        record = watch.wait_lines(1)[0]
+        self.assertIn('vendor/lib/x.js', record['trigger']['paths'])
+        self.assertIs(record['trigger']['product_changed'], True)
+
     def test_ignored_runs_and_result_fields_are_not_changes(self):
         watch = Watch(self, self.root, run=False)
         (self.root / 'ignored').mkdir()
@@ -183,6 +207,8 @@ class RunModeTest(ProjectCase):
             self.assertNotIn('READY', json.dumps(without_copied_verdicts(record)))
         self.assertEqual(len({line['run_id'] for line in watch.lines()}), 3)
         self.assertEqual((self.root / '.clickthrough/runs/CURRENT').read_bytes(), current)
+        # The last batch's own registry write starts no cycle either.
+        no_further_cycle(watch, 3)
 
     def test_merge_in_progress_waits_then_runs(self):
         run_all_by_hand(self.root)
@@ -232,6 +258,33 @@ class RunModeTest(ProjectCase):
         self.assertEqual(fourth['outcome'], 'changed_by_batch')
         self.assertEqual(sum(1 for line in watch.lines() if 'batch' in line), 2)
 
+    def test_test_writing_into_the_project_does_not_loop_when_it_supersedes_its_batch(self):
+        # The default --change-interval (2 s) and a test that writes out.txt, then keeps running past it:
+        # ct-parallel stops the batch itself. That cannot be told apart from an edit made while the batch ran,
+        # so one more batch runs; when the same file changes under it too, the watcher stops starting batches.
+        watch = Watch(self, self.root, '--now', '--max-cycles', '5',
+                      env={'CT_FIXTURE_WRITE': 'first', 'CT_FIXTURE_SLEEP': '8'})
+        lines = watch.wait_lines(3, timeout=90)
+        self.assertEqual([line['outcome'] for line in lines[:3]], ['superseded', 'superseded', 'changed_by_batch'],
+                         watch.stderr())
+        self.assertEqual(lines[0]['batch']['superseded_by']['paths'], ['out.txt'])
+        self.assertEqual(lines[1]['trigger']['paths'], ['out.txt'])
+        self.assertEqual(lines[2]['paths'], ['out.txt'])
+        self.assertIn('CT_EVIDENCE_DIR', lines[2]['advice'])
+        no_further_cycle(watch, 3)
+        self.assertEqual(sum(1 for line in watch.lines() if 'batch' in line), 2)
+
+    def test_nothing_tested_for_the_last_change_is_not_exit_0(self):
+        # The only batch ran nothing successfully, and the change after it is not tested.
+        watch = Watch(self, self.root, '--now', '--max-cycles', '2', '--change-interval', '60',
+                      env={'CT_FIXTURE_WRITE': '1'})
+        self.assertEqual(watch.process.wait(timeout=scaled(90)), 2, watch.stderr())
+        first, second = watch.lines()
+        self.assertEqual({flow['outcome'] for flow in first['batch']['flows']}, {'error'})
+        self.assertEqual(second['outcome'], 'changed_by_batch')
+        gate = json.loads(tool(self.root, 'ct-check.py', '--json').stdout)
+        self.assertEqual(second['gate']['verdict'], gate['verdict'])
+
     def test_sigterm_during_a_batch_stops_everything(self):
         outside = tempfile.TemporaryDirectory()
         self.addCleanup(outside.cleanup)
@@ -256,6 +309,22 @@ class RunModeTest(ProjectCase):
             self.assertIs(last['batch']['interrupted'], True)
             self.assertEqual(json.loads((root / '.clickthrough/runs/watch/status.json').read_text()), last)
             self.assertNotIn('HOLDA', receipts(root))
+
+
+class ReadyGateTest(unittest.TestCase):
+    def test_ready_appears_only_inside_the_copied_gate_words(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            test_ct_affected_gate.GateGuaranteeTest('ready_project').ready_project(root)
+            out = tool(root, 'ct-watch.py', '--project', str(root), '--now', '--once', '--select', 'all',
+                       '--update', '--environment', 'local fixture', '--', *command())
+            self.assertEqual(out.returncode, 0, out.stderr)
+            record = json.loads(out.stdout)
+            self.assertEqual(record['outcome'], 'completed')
+            self.assertEqual(record['gate']['verdict'], 'READY', record['gate'])
+            self.assertIn('READY', record['batch']['change_check']['statement'])
+            self.assertNotIn('READY', json.dumps(without_copied_verdicts(record)))
+            self.assertNotIn('READY', out.stderr.replace('gate: READY', ''))
 
 
 class VerdictTextTest(unittest.TestCase):

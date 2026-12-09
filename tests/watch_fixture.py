@@ -7,6 +7,8 @@ Two flows, FA and FB, each linked through its surface to one product file
 behaviour from its flow id and the environment, and never decides anything by
 sleeping on another process: it writes its pid (so a test can wait for it to
 start) and, for a HOLD flow, stays busy until the test removes a file.
+CT_FIXTURE_WRITE=1 writes out.txt at the project root at the end of the test,
+CT_FIXTURE_WRITE=first before its CT_FIXTURE_SLEEP.
 """
 import json
 import os
@@ -36,8 +38,12 @@ if flow.startswith('HOLD') and hold:
     start = time.time()
     while os.path.exists(hold) and time.time() - start < 120:
         time.sleep(0.02)
+write = os.environ.get('CT_FIXTURE_WRITE')
+if write == 'first':
+    # A test that writes into the project and then keeps running.
+    Path('out.txt').write_text(uuid.uuid4().hex)
 time.sleep(float(os.environ.get('CT_FIXTURE_SLEEP', '0')))
-if os.environ.get('CT_FIXTURE_WRITE'):
+if write and write != 'first':
     # A test that writes into the project it tests: the product changes under it.
     Path('out.txt').write_text(uuid.uuid4().hex)
 Path(os.environ['CT_ASSERTIONS_FILE']).write_text(json.dumps([{'expected': 'fixture ran', 'observed': flow, 'passed': True}]))
