@@ -80,3 +80,5 @@ slow test_run_cohort
 slow test_score_run
 slow test_ct_isolate
 slow test_ct_isolate_real
+fast test_ct_quick_oom
+slow test_ct_quick_docker_real
