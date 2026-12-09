@@ -11,7 +11,7 @@ import unittest
 import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from _env_recipe import EXAMPLE, ROOT, Recipe  # noqa: E402
+from _env_recipe import CREDENTIALS, EXAMPLE, ROOT, Recipe  # noqa: E402
 from _support import scaled  # noqa: E402
 
 sys.path.insert(0, str(ROOT / 'scripts'))
@@ -119,6 +119,60 @@ class ProveTest(unittest.TestCase):
         self.recipe.run['seed'] = self.recipe.run['seed'] + ['--again']
         self.recipe.save()
         self.assertIs(json.loads(self.recipe.ct('status').stdout)['proof']['current'], False)
+
+    def ignore_real(self, times):
+        """set_time.py ignores the next `times` requests for real time (all of them when times is None)."""
+        path = self.recipe.root / 'clickthrough-tests/stack/set_time.py'
+        guard = ('import os, sys\n'
+                 'if os.environ["CT_CLOCK_TO"] == "real":\n'
+                 '    count = int(open("real-count").read()) if os.path.exists("real-count") else 0\n'
+                 '    open("real-count", "w").write(str(count + 1))\n'
+                 f'    if {times!r} is None or count < {times!r}:\n'
+                 '        sys.exit(0)\n')
+        path.write_text(guard + path.read_text())
+
+    def test_a_clock_that_will_not_go_back_is_reported_and_left_marked_moved(self):
+        self.ignore_real(None)
+        result, proof = self.prove()
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertEqual(proof['properties']['clock_seam_reports_target'], 'no')
+        self.assertTrue(any('could not confirm the clock is back to real time' in n for n in proof['notes']), proof)
+        self.assertIs(self.recipe.record('local-clock.json')['moved'], True)
+        self.assertTrue((self.recipe.root / 'data/test-clock.json').exists())
+        self.assert_stopped()
+
+    def test_a_failed_move_back_is_retried_in_cleanup(self):
+        self.ignore_real(1)
+        result, proof = self.prove()
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertEqual(proof['properties']['clock_seam_reports_target'], 'no')
+        self.assertFalse(any('could not confirm' in n for n in proof['notes']), proof)
+        self.assertFalse((self.recipe.root / 'data/test-clock.json').exists(), 'cleanup did not move the clock back')
+        self.assertIs(self.recipe.record('local-clock.json')['moved'], False)
+        self.assert_stopped()
+
+    def test_a_tolerance_as_wide_as_the_move_is_cannot_tell(self):
+        self.recipe.run['clock']['tolerance'] = '1d'
+        self.recipe.save()
+        result, proof = self.prove()
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertEqual(proof['properties']['clock_seam_reports_target'], 'cannot tell')
+        self.assertFalse(proof['recipe_checks_passed'])
+        self.assertTrue(any('not more than twice run.clock.tolerance' in n for n in proof['notes']), proof)
+        self.assertFalse((self.recipe.root / '.clickthrough/runs/env/local-clock.json').exists())
+        self.assert_stopped()
+
+    def test_run_env_values_in_a_failing_step_are_scrubbed_from_the_proof(self):
+        seed = self.recipe.root / 'clickthrough-tests/stack/seed.py'
+        seed.write_text('import os, sys\nprint("password is", os.environ["CT_ADMIN_PASSWORD"])\nsys.exit(3)\n')
+        result, proof = self.prove()
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertEqual(proof['properties']['seed_verified'], 'no')
+        secret = CREDENTIALS['CT_ADMIN_PASSWORD']
+        self.assertNotIn(secret, result.stdout)
+        self.assertNotIn(secret, (self.recipe.root / '.clickthrough/runs/env/local-proof.json').read_text())
+        self.assertTrue(any('<value of CT_ADMIN_PASSWORD>' in n for n in proof['notes']), proof)
+        self.assert_stopped()
 
     def test_a_failing_up_records_starts_no_and_leaves_nothing_running(self):
         self.recipe.run['boot'] = self.recipe.script('bad_boot.py', 'import sys; sys.exit(4)\n')

@@ -69,14 +69,19 @@ def run_command(env, stack, label, argv, extra=None, timeout=120):
     return code, log
 
 
-def scrubbed_tail(env, stack, log, lines=15):
-    """The log tail through the pack's redaction, with the value of every run.env variable replaced by its name."""
-    text = env.tail(log, lines)
+def scrub(stack, text):
+    """`text` through the pack's redaction, with the value of every run.env variable replaced by its name."""
+    text = str(text)
     for name in stack.run.get('env') or []:
         value = os.environ.get(name, '') if isinstance(name, str) else ''
         if len(value) >= 4:
             text = text.replace(value, f'<value of {name}>')
     return redact(text)
+
+
+def scrubbed_tail(env, stack, log, lines=15):
+    """The log tail, scrubbed as by scrub()."""
+    return scrub(stack, env.tail(log, lines))
 
 
 def stack_files(root, registry):

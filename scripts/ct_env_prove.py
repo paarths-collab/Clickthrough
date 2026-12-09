@@ -2,8 +2,8 @@
 
 From stopped: up, seed (with reset_check), run.dirty then reset_check must fail, reset then reset_check must
 pass, the run.accounts checks, a clock move and back (when run.clock is declared), and down with the port
-free. It stops at the first property that is not `yes`, and always moves the clock back and stops what it
-started. The record, .clickthrough/runs/env/<target>-proof.json, is tied to a digest of the run: block, the
+free. It stops at the first step that fails (without run.dirty it goes on, with reset_restores: cannot tell),
+and always moves the clock back and stops what it started. The record, .clickthrough/runs/env/<target>-proof.json, is tied to a digest of the run: block, the
 target, the persona ids and the files under clickthrough-tests/stack/; `status` shows whether that still
 matches. Nothing reads it to decide a verdict.
 """
@@ -15,7 +15,7 @@ import time
 
 import ct_env_accounts
 import ct_env_clock
-from ct_env_run import Refusal, argv_of, now_text, read_json, recipe_digest, refused, run_command, write_json
+from ct_env_run import Refusal, argv_of, now_text, read_json, recipe_digest, refused, run_command, scrub, write_json
 
 COMMANDS = ('prove',)
 ORDER = ('starts', 'seed_verified', 'check_discriminates', 'reset_restores', 'accounts', 'clock_seam_reports_target',
@@ -156,8 +156,12 @@ def prove(env, stack, args):
             except ct_env_clock.CannotTell as exc:
                 notes.append(f'clock: {exc}')
                 raise Stop()
+            distance = timedelta(days=1)
+            if not ct_env_clock.distinguishable(clock, distance):
+                notes.append('clock: ' + ct_env_clock.too_loose(clock, distance) + '; the clock was not moved')
+                raise Stop()
             moved = True
-            forward = ct_env_clock.move(env, stack, clock, before + timedelta(days=1), 'advance 1d (prove)')
+            forward = ct_env_clock.move(env, stack, clock, before + distance, 'advance 1d (prove)')
             back = ct_env_clock.move(env, stack, clock, None, 'real (prove)')
             moved = not back['seam_reports_target']
             props['clock_seam_reports_target'] = 'yes' if forward['seam_reports_target'] and back['seam_reports_target'] else 'no'
@@ -183,7 +187,7 @@ def prove(env, stack, args):
                 notes.append(f'down: {exc}')
         result = {'target': stack.name, 'at': now_text(), 'run_sha256': digest, 'install': install, 'properties': props,
                   'recipe_checks_passed': all(props[k] in ('yes', 'not declared') for k in ORDER),
-                  'notes': notes, 'limits': limits,
+                  'notes': [scrub(stack, n) for n in notes], 'limits': limits,
                   'logs': {p.name.removeprefix(stack.name + '-').removesuffix('.log'): stack.rel(p)
                            for p in sorted(stack.dir.glob(stack.name + '-*.log')) if p.stat().st_mtime >= started - 1}}
         write_json(stack.dir / f'{stack.name}-proof.json', result)
