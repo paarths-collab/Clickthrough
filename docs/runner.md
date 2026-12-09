@@ -237,9 +237,18 @@ hash. `ct.py run` gives the test (and its command probes) a fresh, empty
 removes it afterwards: Python compiles the source the receipt hashed and never
 reads a `__pycache__` folder. `ct-repeat.py`, `ct-parallel.py` and
 `ct-run-all.py` run through `ct.py run`; `ct-mutate.py` does the same in its
-copy. Limit: a sourceless `.pyc` file (one with no `.py` next to it) outside
-`__pycache__` is still importable; it is product content unless Git ignores it,
-so changing it stales the receipt.
+copy. A compiled file outside `__pycache__` is still importable, and Python
+may load it instead of a hashed source: a folder that holds only
+`__init__.pyc` is a package found before a `.py` module of the same name, an
+extension module (`.so`, `.pyd`) is found before the `.py`, and a sourceless
+`.pyc` needs no source at all. Git often ignores these (`*.py[cod]`), so they
+can be in no product hash. The receipt records each such file Python may load
+for a module the test imports, in the folders the import reading looks in (the
+test's folder, the project root and the folder of each file it reaches), in
+`test_imports` with its hash; for a flow with a failure on record a new or
+changed one is held like a changed helper (docs/approved-rules.md). Limit: one
+in a folder the test adds to `sys.path` that the reading does not see is not
+recorded.
 
 ### What binding does not prove
 

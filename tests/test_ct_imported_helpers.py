@@ -70,6 +70,11 @@ class HelperOutOfSightTest(unittest.TestCase):
                    [('clickthrough-tests/lib', '../testutils')])
         self.assert_held(lambda: (self.root / 'testutils/checks.py').write_text(WEAK))
 
+    def test_an_ignored_compiled_package_that_shadows_the_helper(self):
+        self.start({'testutils/checks.py': STRICT, '.gitignore': '*.py[cod]\n'},
+                   "sys.path.insert(0, 'testutils')\nfrom checks import good\n")
+        self.assert_held(lambda: sourceless(self.root / 'testutils/checks/__init__.pyc', WEAK))
+
     def test_a_helper_kept_in_an_audit_folder(self):
         for folder in ('.clickthrough/lib', '.claude/lib', '.agents/lib'):
             with self.subTest(folder=folder):
@@ -121,10 +126,42 @@ class ImportReadingTest(unittest.TestCase):
                 self.assertEqual(found['files'], {})
                 self.assertEqual([u['path'] for u in found['unresolved']], ['clickthrough-tests/F1.py'], found)
                 self.assertIn('which can run code from a file this cannot follow', found['unresolved'][0]['reason'])
-        # A pattern compiled with re is not code.
+        # A pattern compiled with re is not code, and a subprocess is how a test drives the product.
         root = self.project({'clickthrough-tests/F1.py': 'import re, subprocess\nre.compile("x")\n'
                                                          'subprocess.run(["python3", "app/cli.py"])\n'})
         self.assertEqual(test_imports(root, 'clickthrough-tests/F1.py')['unresolved'], [])
+
+
+def sourceless(path, source):
+    """Write a sourceless .pyc of `source` at path, as `python -m compileall -b` would."""
+    import importlib.util
+    import marshal
+    import struct
+    path.parent.mkdir(parents=True, exist_ok=True)
+    code = compile(source, str(path.with_suffix('.py')), 'exec')
+    path.write_bytes(importlib.util.MAGIC_NUMBER + struct.pack('<III', 0, 0, 0) + marshal.dumps(code))
+
+
+class CompiledModuleTest(unittest.TestCase):
+    """A compiled file Python loads instead of a hashed source, which Git may ignore."""
+    project = ImportReadingTest.project
+
+    def test_compiled_files_that_python_may_load_are_recorded(self):
+        root = self.project({'clickthrough-tests/F1.py': "import sys\nsys.path.insert(0, 'testutils')\nfrom checks import good\n"
+                                                         "from testutils import native\n",
+                             'testutils/checks.py': STRICT, 'testutils/__init__.py': ''})
+        before = test_imports(root, 'clickthrough-tests/F1.py')
+        self.assertEqual(sorted(before['files']), ['testutils/__init__.py', 'testutils/checks.py'])
+        # A package of only __init__.pyc is found before checks.py; an extension module before a .py.
+        sourceless(root / 'testutils/checks/__init__.pyc', WEAK)
+        (root / 'testutils/native.cpython-311-darwin.so').write_bytes(b'\x7fELF')
+        after = test_imports(root, 'clickthrough-tests/F1.py')
+        self.assertEqual(sorted(after['files']), ['testutils/__init__.py', 'testutils/checks.py',
+                                                  'testutils/checks/__init__.pyc', 'testutils/native.cpython-311-darwin.so'])
+        self.assertNotEqual(after['sha256'], before['sha256'])
+        # A cached .pyc in __pycache__ is not one: the runner gives every test a fresh cache folder.
+        sourceless(root / 'testutils/__pycache__/checks.cpython-311.pyc', WEAK)
+        self.assertEqual(test_imports(root, 'clickthrough-tests/F1.py')['sha256'], after['sha256'])
 
 
 class LinkedHelperHashTest(unittest.TestCase):

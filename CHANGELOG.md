@@ -224,6 +224,12 @@ is listed in the receipt's `test_imports_unresolved`, as
 docs/approved-rules.md already said; the file it loads that way is still not
 hashed.
 
+The receipt's `test_imports` also records compiled files Python may load
+instead of a hashed source or without one: a folder holding only
+`__init__.pyc`, an extension module, a sourceless `.pyc`, found for a module
+the test imports. Git often ignores them, so before this a weakened one could
+stand in for a hashed helper unseen.
+
 ### Migration
 
 Reinstall, convert P0 case cards to structured YAML, fill coverage.yaml, regenerate

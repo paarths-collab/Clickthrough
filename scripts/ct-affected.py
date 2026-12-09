@@ -1076,7 +1076,7 @@ class ImportGraph:
         return None
 
 
-def imported_files(project, test_file, names=None):
+def imported_files(project, test_file, names=None, modules=None):
     """(sorted project files `test_file` imports, directly or through other files, {file: why what it loads
     cannot be followed}) by the same static reading ImportGraph does for `ct-affected.py`. Nothing is executed.
 
@@ -1099,6 +1099,17 @@ def imported_files(project, test_file, names=None):
         for path in new:
             reached.add(path)
             graph.read_file(path)
+    if modules is not None:
+        # Where each module the reached files import could be found, without an extension: a dotted name from
+        # the test's folder, the root and every reached file's folder; a relative import as the path it names.
+        folders = {"", posixpath.dirname(test_file)} | {posixpath.dirname(p) for p in reached}
+        for name, importers in graph.by_name.items():
+            if importers & reached:
+                modules.update(posixpath.join(f, name.replace(".", "/")) for f in folders)
+        for path, importers in graph.by_path.items():
+            if importers & reached and path.endswith(".py"):
+                modules.add(posixpath.dirname(path) if path.endswith("/__init__.py") or path == "__init__.py"
+                            else path[:-3])
     return sorted(reached - {test_file}), {p: r for p, r in graph.opaque.items() if p in reached}
 
 

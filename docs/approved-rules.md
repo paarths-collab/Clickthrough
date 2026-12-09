@@ -152,7 +152,9 @@ A test can also import code from outside the tests folder (a `testutils/`
 package, or product code). `ct.py run` records in the receipt the project files
 the test imports, directly or through other files, that lie outside the tests
 folders (a helper kept in `.clickthrough/`, `.claude/` or `.agents/` included;
-the run records in `.clickthrough/runs/` are not read), each with its hash (`test_imports`), their combined hash
+the run records in `.clickthrough/runs/` are not read), and the compiled
+files Python may load for them instead of the source (docs/runner.md), each
+with its hash (`test_imports`), their combined hash
 (`test_imports_sha256`, kept in the ledger too) and the files whose imports
 cannot be followed (`test_imports_unresolved`). It reads them statically, with
 the same import reading `ct-affected.py` uses; nothing is executed. Only for a

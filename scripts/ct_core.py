@@ -299,8 +299,14 @@ def test_imports(root, test_file, names=None):
         for folder in SUPPORT_DIRS:
             names.update(_files_below(root, folder))
         names.update(_own_files(root))
-    files, opaque = affected.imported_files(root, test_file, names=names)
+    modules = set()
+    files, opaque = affected.imported_files(root, test_file, names=names, modules=modules)
     found = {}
+    # Compiled files Python loads instead of, or without, a source file: a folder holding only __init__.pyc (a
+    # package, found before a module of the same name), a sourceless .pyc, an extension module (found before the
+    # .py). Git may ignore them, so no other hash covers them.
+    for name in sorted(_compiled_modules(root, modules)):
+        found[name] = digest(root / name)
     for name in files:
         path = root / name
         # The tests folders are bound by the support hash; any other file the test reaches counts, the audit's
@@ -317,6 +323,24 @@ def test_imports(root, test_file, names=None):
     total = hashlib.sha256(json.dumps(found, sort_keys=True).encode()).hexdigest()
     return {'files': found, 'sha256': total,
             'unresolved': [{'path': p, 'reason': r} for p, r in sorted(opaque.items())]}
+
+
+COMPILED_SUFFIXES = ('.pyc', '.so', '.pyd')
+
+
+def _compiled_modules(root, modules):
+    """Project-relative compiled files that Python may load for the module paths `modules` (no extension)."""
+    import glob
+    out = set()
+    for base in modules:
+        if not base or base.startswith('..') or '__pycache__' in base.split('/'):
+            continue
+        for stem in (base, base + '/__init__'):
+            pattern = glob.escape(str(root / stem))
+            for path in glob.glob(pattern + '.*'):
+                if path.endswith(COMPILED_SUFFIXES) and os.path.isfile(path):
+                    out.add(Path(path).relative_to(root).as_posix())
+    return out
 
 
 def _runs_code_text(path):
