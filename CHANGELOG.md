@@ -289,9 +289,11 @@ tracked recordings are not automatically removed from Git or published history.
 
 A flow with a failure recorded before receipts kept what the test imports,
 whose test now imports files from outside the tests folder, gets CANNOT TELL
-once: the gate cannot tell whether those files changed since that failure. A
-person reviews them and approves the test (`ct-approve.py test FLOW --by
-WHO`). A test that imports nothing from outside the tests folder (one that
+once: the gate cannot tell whether those files changed since that failure.
+The verdict says so (`CANNOT TELL (files a test imports cannot be compared
+with those of its failure, which was recorded before receipts kept them ...`)
+and names the files the test imports now. A person reviews them and approves
+the test (`ct-approve.py test FLOW --by WHO`). A test that imports nothing from outside the tests folder (one that
 drives the product through a subprocess, HTTP or a browser) is not affected.
 
 A pipeline whose flows pass through `--suite-command` now gets CANNOT TELL: name

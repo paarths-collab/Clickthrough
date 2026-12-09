@@ -172,8 +172,12 @@ files changed before the fix was proven. The warning, the verdict and `--json`
 (`regression_tests_changed[].imports_changed_files`) name the files that
 changed, so the person knows which diff to read. A failure recorded before receipts
 kept that hash cannot show what the test imported then: when the test now
-imports anything from outside the tests folder, the gate counts it as changed
-and says so, so a person approves it once. A flow with no failure on record is
+imports anything from outside the tests folder, the gate holds it and says it
+cannot tell (`CANNOT TELL (files a test imports cannot be compared with those
+of its failure, which was recorded before receipts kept them, not approved by
+a person: F002 clickthrough-tests/F002.py imports testutils/checks.py; ...)`,
+naming the files it imports now), so a person reviews them and approves it
+once. A flow with no failure on record is
 not held for it. Product code the test imports counts too, so a fix in a module
 the test imports needs the same approval.
 

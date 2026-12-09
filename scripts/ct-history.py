@@ -964,6 +964,9 @@ def regression_changes(root, facts, flows, approvals, support, bugs=()):
                 unrecorded = [f for f in seq if f['status'] == 'fail' and not SHA256.fullmatch(str(f.get(IMPORTS_FIELD) or ''))]
                 imports += unrecorded
         changed_files = imported_files_changed(root, imports, current['files']) if imports else []
+        if not changed_files and unrecorded and len(unrecorded) == len(imports):
+            # Nothing recorded what the test imported then: name what it imports now, for the person to review.
+            changed_files = sorted(current['files'])
         status, group = next(((name, g) for name, g in (('moved', moved), ('changed', edited), ('helpers_changed', helpers),
                                                          ('imports_changed', imports)) if g),
                              (None, None))
@@ -1021,9 +1024,11 @@ def regression_note(entry):
                                 f"from those of run {run}" + (f" ({', '.join(entry['imports_changed_files'][:5])})"
                                                               if entry.get('imports_changed_files') else "")
                                 if not entry.get('imports_unrecorded_in') else
-                                f"{test} {tf} of flow {fid} imports files from outside the tests folder, and its failure "
-                                f"in run {entry['imports_unrecorded_in'][0]} was recorded before receipts kept their hash, "
-                                "so the gate cannot tell whether they changed since")}[entry['status']]
+                                f"{test} {tf} of flow {fid} imports files from outside the tests folder"
+                                + (f" ({', '.join(entry['imports_changed_files'][:5])})"
+                                   if entry.get('imports_changed_files') else "")
+                                + f", and its failure in run {entry['imports_unrecorded_in'][0]} was recorded before "
+                                "receipts kept their hash, so the gate cannot tell whether they changed since")}[entry['status']]
     lead = f"bug {entry['bug']}: {what}" if entry['bug'] else f"{what}, and a failure of {fid} is on record"
     if entry['approved_by']:
         return (f"{lead}; {entry['approved_by']} approved this test content on {entry['approved_on']}. The gate "
@@ -1034,6 +1039,8 @@ def regression_note(entry):
             f"and approve it (ct-approve.py test {fid} --by WHO{every})"
             + ((f", or restore the files it imports as they were in run {run}" if entry['status'] == 'imports_changed'
                 else f", or restore the test that ran in run {run}") if entry['restorable'] else
+               "; restoring files does not clear it, because that failure did not record what the test imported"
+               if entry['status'] == 'imports_changed' and entry.get('imports_unrecorded_in') else
                "; restoring an older version does not clear it, because runs on record passed or failed with different "
                "versions (last in " + ('runs ' if len(entry['versions_in']) > 1 else 'run ')
                + ", ".join(entry['versions_in']) + ")"))

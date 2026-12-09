@@ -110,8 +110,21 @@ class HelperOutOfSightTest(unittest.TestCase):
                 path.write_text(json.dumps(receipt, indent=2))
             (self.root / 'testutils/checks.py').write_text(WEAK)
         data = self.assert_held(forget_imports)
+        warnings = ' '.join(data['warnings'])
+        self.assertIn('imports files from outside the tests folder (testutils/__init__.py, testutils/checks.py), and '
+                      'its failure in run', warnings)
         self.assertIn('was recorded before receipts kept their hash, so the gate cannot tell whether they changed',
-                      ' '.join(data['warnings']))
+                      warnings)
+        # Not the reason for a test whose runs on record used different versions: nothing recorded what it imported.
+        self.assertNotIn('runs on record passed or failed with different versions', warnings)
+        self.assertIn('restoring files does not clear it, because that failure did not record what the test imported',
+                      warnings)
+        # The verdict says the gate cannot tell, not that files changed, and names the files to review.
+        self.assertEqual(data['verdict'], 'CANNOT TELL (files a test imports cannot be compared with those of its '
+                                          'failure, which was recorded before receipts kept them, not approved by a '
+                                          'person: F1 clickthrough-tests/F1.py imports testutils/__init__.py, '
+                                          'testutils/checks.py; a person who reviewed those files approves the test with '
+                                          'ct-approve.py test FLOW --by NAME)')
         out = self.call(self.root, sys.executable, str(self.ct / 'bin/ct-approve.py'), 'test', 'F1', '--by', 'fixture approver')
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
         code, data = self.gate()
