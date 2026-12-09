@@ -56,7 +56,7 @@ project-declared commands, hash-checked, marked before-run or after-run), `clock
 (move a product-provided test time seam and read it back as
 `seam_reports_target`) and `job` (run a declared scheduled job now). None of their
 records is read by the gate. `examples/env-recipe/` is a tested recipe using
-every key.
+every `run:` key except `install`.
 
 `ct-mutate.py` does not link `node_modules` or `.venv` into its copies unless
 `--link-deps` is given. `ct-env.py` runs `run.stop` only when it is an argument

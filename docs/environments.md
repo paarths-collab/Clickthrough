@@ -179,7 +179,7 @@ before it does.
 | Tool | What it checks | What it does not check |
 |---|---|---|
 | `ct-env.py` `up`, `seed`, `reset`, `down`, `status` | The target is listed in `targets:` with `confirmed_by` and `data: writable-test`; targets named `staging` or `production` are refused; `run.base_url` and the target's `url` are on this machine and use the same port. `up`, `seed` and `reset` also refuse a `run.env` value that points at another host, unless the target lists it under `remote_dependencies`. `up`, `seed`, `reset` and `down` take the target's lock exclusively. | `personas` only lists names and reads no target rule. Single-label host names are trusted to be local containers. |
-| `ct-env.py` `prove`, `accounts check`, `snapshot save`/`restore`/`delete`, `clock set`/`advance`/`real`, `job` | The same target rules as `up`; each also refuses `run.env` values that point at another host and takes the target's lock exclusively. Their commands run only as argument arrays. | `accounts init` and `snapshot list` read no target rule (`init` writes only a git-ignored file); `clock now` and `status` read the clock without the lock. Where `run.clock.set` or a job connects is not checked. |
+| `ct-env.py` `prove`, `accounts check`, `snapshot save`/`restore`/`delete`, `clock set`/`advance`/`real`, `job` | The same target rules as `up`, and each takes the target's lock exclusively. All but `snapshot delete` (which runs no command and only removes the local snapshot folder) also refuse `run.env` values that point at another host. Their commands run only as argument arrays. | `accounts init` and `snapshot list` read no target rule (`init` writes only a git-ignored file); `clock now` and `status` read the clock without the lock, but an argument-array `run.clock.now` still runs only after the same `run.env` host check. Where `run.clock.set` or a job connects is not checked. |
 | `ct.py run`, `ct.py record` (and so every `ct-parallel.py`, `ct-repeat.py` and `ct-run-all.py` attempt) | The target is listed with `confirmed_by` and a `data` of `writable-test` or `read-only`; a flow declared for another `target:` is refused; a `read-only` target, and any target named `production`, needs `read_only: true` on the flow (and `production` needs `data: read-only`); the target named `local` must have a loopback URL; `abuse` and `not_allowed` flows run on `local` only. `ct.py run` also refuses a target URL that names an unset variable, and gives the test that URL as `CT_BASE_URL`. | The URL of a target not named `local` is not checked against this machine. The test gets the whole shell environment. |
 | `ct-parallel.py` | The above for each flow, plus a shared lock on the target for the whole batch, so `ct-env` cannot boot, seed, reset or stop it mid-batch. | Data isolation between flows that run together: that rests on `serial_group` and each flow's own data. |
 | `ct-repeat.py --reset-between` | Only the target `local`; the reset between attempts is `ct-env.py reset`, so it gets every `ct-env` check above. | |
@@ -215,9 +215,10 @@ run:
   for every persona variable that has none: names ending `_PASSWORD` or
   `_PASSPHRASE` get a random value, names ending `_EMAIL` or `_USERNAME` get
   `<persona>-<random>@example.com` (`--email-domain` to change it). Other names
-  (API keys, tokens the product issues) are listed as not generated. It never
-  overwrites a value in the file or one set in your shell, and prints names
-  only. It refuses outside Git, when the file is not git-ignored, and when it is
+  (API keys, tokens the product issues) are listed as not generated. A line
+  such as `export NAME=` (as in a copied `env.test.example`) counts as no value
+  and is replaced. It never overwrites a non-empty value in the file or one set
+  in your shell, and prints names only. It refuses outside Git, when the file is not git-ignored, and when it is
   a symbolic link; it writes the file with mode 0600. Load it before `seed`:
   `. clickthrough-tests/stack/env.test`. Addresses at example.com have no real
   mailbox; the stack should still send mail to a local catcher.
@@ -294,7 +295,9 @@ Production must never set that flag.
   loopback only and does not follow a redirect off the machine.
 - `clock set TIME`, `clock advance DURATION` and `clock real` refuse unless both
   `now` and `set` are declared, run `set` with `CT_CLOCK_TO`, then read `now`
-  again. `seam_reports_target: true` means the time the product reports through
+  again. `set` and `advance` also refuse a move that is not more than twice
+  `run.clock.tolerance` (default 5s), since a clock that did not move would
+  then still read as on target. `seam_reports_target: true` means the time the product reports through
   `run.clock.now` moved to the requested time. It does not show that every part
   of the product uses that clock: database defaults such as `NOW()`, libraries
   that read the system time, token expiry checks and the operating system's cron
@@ -304,8 +307,10 @@ Production must never set that flag.
 - Every move and job run is appended to
   `.clickthrough/runs/env/<target>-clock.jsonl`. `status` shows the recorded
   move and, when the stack is up, `live_offset_s` read from the product now (a
-  seam can reset when the stack restarts). `down` prints a note when the clock
-  was left moved.
+  seam can reset when the stack restarts). After `clock real`, the record says
+  `moved: false` only when the read-back shows real time; otherwise it says
+  `true` or `cannot tell`, and `down` prints a note. A job's line also holds
+  `server_time_before`, the time `run.clock.now` reported just before it ran.
 - `job NAME` runs `run.jobs[NAME]` like a seed step (default timeout 120 s; set
   another with `--timeout` before the subcommand). It reports that the job ran
   and its exit code, not what it did.
@@ -321,8 +326,8 @@ stack up, or the port answers) and runs: `up`; `seed` with `reset_check`;
 `reset_check` must fail; `reset`, after which it must pass; `accounts check`
 when `run.accounts` is declared; `clock advance 1d` and `clock real` when
 `run.clock` is declared; and `down`, with the port free. It stops at the first
-check that is not `yes`, and always moves the clock back and stops what it
-started.
+step that fails; without `run.dirty` it goes on, with `reset_restores: cannot
+tell`. It always moves the clock back and stops what it started.
 
 Each property in `.clickthrough/runs/env/<target>-proof.json` is `yes`, `no`,
 `cannot tell` (a step timed out, or nothing could show it) or `not declared`.
@@ -340,7 +345,7 @@ decide a verdict.
 
 `examples/env-recipe/` is a tested recipe: a standard-library app with roles, a
 trial that expires and a test clock seam, whose `run:` block uses every key
-above. `python3 examples/env-recipe/verify_demo.py` runs it end to end, including
+above except `run.install` (it installs nothing). `python3 examples/env-recipe/verify_demo.py` runs it end to end, including
 a broken job that reads the host clock: the seam still reports the target, and
 the trial does not expire.
 

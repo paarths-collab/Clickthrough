@@ -1,5 +1,6 @@
 # The registry for this example. verify_demo.py copies the example into a temporary Git repository, puts this
-# file at .clickthrough/flows.yaml and picks a free port. Every key under run: that ct-env reads is used here.
+# file at .clickthrough/flows.yaml and picks a free port. Every run: key that ct-env reads is used here except
+# run.install (this app installs nothing). run.stop is a description only; ct-env never runs a string.
 version: 2
 run:
   boot: [python3, app.py, "8765"]
