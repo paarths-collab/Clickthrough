@@ -4,7 +4,8 @@ import fnmatch
 import hashlib
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+import posixpath
 import re
 import subprocess
 import tempfile
@@ -236,9 +237,25 @@ def support_files(root, registry=None):
         for folder in SUPPORT_DIRS:
             for directory, dirs, files in os.walk(root / folder):
                 dirs[:] = [d for d in dirs if d not in SUPPORT_SKIPPED]
-                names.update(str((Path(directory) / f).relative_to(root)) for f in files)
+                # A linked folder is listed as the link (os.walk does not go into it); link_value hashes it.
+                links = [d for d in dirs if (Path(directory) / d).is_symlink()]
+                names.update(str((Path(directory) / f).relative_to(root)) for f in files + links)
     return [name for name in sorted(names) if not set(Path(name).parts) & SUPPORT_SKIPPED
-            and os.path.normpath(name) not in own and not (root / name).is_dir()]
+            and os.path.normpath(name) not in own and ((root / name).is_symlink() or not (root / name).is_dir())]
+
+
+def _files_below(root, folder):
+    """Project-relative paths of the files below `folder`, through linked folders (each real folder once)."""
+    out, seen = set(), set()
+    for directory, dirs, files in os.walk(root / folder, followlinks=True):
+        real = os.path.realpath(directory)
+        if real in seen:
+            dirs[:] = []
+            continue
+        seen.add(real)
+        dirs[:] = [d for d in dirs if d not in GENERATED and d != '.git']
+        out.update((Path(directory) / f).relative_to(root).as_posix() for f in files)
+    return out
 
 
 def test_imports(root, test_file, names=None):
@@ -256,22 +273,54 @@ def test_imports(root, test_file, names=None):
     test_file = Path(os.path.normpath(test_file)).as_posix()
     if names is None:
         # The product files (a plain walk outside Git) and the flow test folders' own files, through which a
-        # test may reach a file outside them.
+        # test may reach a file outside them. A linked folder is read through the link, as Python would.
         names = set(product_files(root))
-        for folder in ('clickthrough-tests', 'userflow-tests'):
-            for directory, dirs, files in os.walk(root / folder):
-                dirs[:] = [d for d in dirs if d not in GENERATED]
-                names.update((Path(directory) / f).relative_to(root).as_posix() for f in files)
+        for name in sorted(names):
+            if (root / name).is_symlink() and (root / name).is_dir():
+                names.update(_files_below(root, name))
+        for folder in SUPPORT_DIRS:
+            names.update(_files_below(root, folder))
     files, opaque = affected.imported_files(root, test_file, names=names)
     found = {}
     for name in files:
         path = root / name
-        if own_path(name) or path.is_symlink() or not path.is_file():
+        if own_path(name) or not path.is_file():
             continue
-        found[name] = content_digest(path)
+        found[name] = content_digest(path)  # through a link, the content it points at
     total = hashlib.sha256(json.dumps(found, sort_keys=True).encode()).hexdigest()
     return {'files': found, 'sha256': total,
             'unresolved': [{'path': p, 'reason': r} for p, r in sorted(opaque.items())]}
+
+
+def link_value(path, raw=False):
+    """What a symlink among the test support files hashes as: its target text and the content it points at (a
+    file's content, or every file under a folder), so a helper reached through a link is bound by its content.
+    A link that points nowhere is its target text only."""
+    value = 'symlink:' + os.readlink(path)
+    try:
+        real = Path(path).resolve(strict=True)
+    except (OSError, RuntimeError):
+        return value
+    hashed = digest if raw else content_digest
+    if real.is_file():
+        return value + ':' + hashed(real)
+    if not real.is_dir():
+        return value
+    entries = {}
+    for directory, dirs, files in os.walk(real):
+        dirs[:] = [d for d in dirs if d not in SUPPORT_SKIPPED]
+        for f in files:
+            file = Path(directory) / f
+            entries[file.relative_to(real).as_posix()] = (('symlink:' + os.readlink(file)) if file.is_symlink()
+                                                         else hashed(file) if file.is_file() else 'other')
+    return value + ':dir:' + _entries_hash(entries)
+
+
+def _entries_hash(entries):
+    h = hashlib.sha256()
+    for name in sorted(entries):
+        h.update(name.encode() + b'\0' + entries[name].encode() + b'\0')
+    return h.hexdigest()
 
 
 def support_digest(root, registry, raw=False):
@@ -283,7 +332,7 @@ def support_digest(root, registry, raw=False):
     h = hashlib.sha256()
     for name in support_files(root, registry):
         path = root / name
-        value = ('symlink:' + os.readlink(path)) if path.is_symlink() else \
+        value = link_value(path, raw) if path.is_symlink() else \
             ((digest if raw else content_digest)(path) if path.is_file() else 'deleted')
         h.update(name.encode() + b'\0' + value.encode() + b'\0')
     return h.hexdigest()
@@ -310,9 +359,11 @@ def support_digest_at(root, registry, commit):
     flows = registry.get('flows') if isinstance(registry, dict) else None
     own = {os.path.normpath(f['test_file']) for f in flows or []
            if isinstance(f, dict) and isinstance(f.get('test_file'), str) and f['test_file']}
-    entries = {}
+    entries, blobs = {}, {}
     for entry in os.fsdecode(listing.stdout).split('\0'):
         meta, _, name = entry.partition('\t')
+        if (meta.split(' ') + ['', ''])[1] == 'blob':
+            blobs[name] = (meta.split(' ')[0], meta.split(' ')[2])
         if not name.startswith(prefix):
             continue
         name = name[len(prefix):]
@@ -322,13 +373,40 @@ def support_digest_at(root, registry, commit):
         mode, kind, sha = (meta.split(' ') + ['', '', ''])[:3]
         if kind == 'blob':
             entries[name] = (mode, sha)
+    def blob_text(sha):
+        blob = subprocess.run(['git', '-C', str(root), 'cat-file', 'blob', sha], capture_output=True)
+        return blob.stdout if blob.returncode == 0 else None
+
+    def value_of(mode, sha):
+        data = blob_text(sha)
+        if data is None:
+            return None
+        return 'symlink:' + os.fsdecode(data) if mode == '120000' else hashlib.sha256(text_bytes(data)).hexdigest()
+
     h = hashlib.sha256()
     for name in sorted(entries):
         mode, sha = entries[name]
-        blob = subprocess.run(['git', '-C', str(root), 'cat-file', 'blob', sha], capture_output=True)
-        if blob.returncode != 0:
+        value = value_of(mode, sha)
+        if value is None:
             return None
-        value = 'symlink:' + os.fsdecode(blob.stdout) if mode == '120000' else hashlib.sha256(text_bytes(blob.stdout)).hexdigest()
+        if mode == '120000':
+            # As link_value: the content the link points at, a file or every file under a folder.
+            target = posixpath.normpath(posixpath.join(posixpath.dirname(prefix + name), value[len('symlink:'):]))
+            if target in blobs:
+                inner = value_of(*blobs[target])
+                if inner is None or blobs[target][0] == '120000':
+                    return None  # a link to a link: resolved on disk, not here
+                value += ':' + inner
+            else:
+                under = {n[len(target) + 1:]: m for n, m in blobs.items() if n.startswith(target + '/')
+                         and not set(PurePosixPath(n[len(target) + 1:]).parts[:-1]) & SUPPORT_SKIPPED}
+                if under:
+                    inside = {}
+                    for rel, (m, sha2) in under.items():
+                        inside[rel] = value_of(m, sha2)
+                        if inside[rel] is None:
+                            return None
+                    value += ':dir:' + _entries_hash(inside)
         h.update(name.encode() + b'\0' + value.encode() + b'\0')
     return h.hexdigest()
 

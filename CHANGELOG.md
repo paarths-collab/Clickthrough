@@ -203,6 +203,13 @@ imports cannot be followed). For a flow with a failure on record, a change in
 those files after the failure is held like a changed shared helper: CANNOT TELL
 until a person approves the test. The ledger keeps their combined hash.
 
+A symbolic link among the test helpers (a file or a folder in
+`clickthrough-tests/`) is hashed by the content it points at, not only by its
+target text, and the import reading follows linked files and folders, so a
+helper reached through a link and weakened after a failure is held like any
+changed helper. Receipts of a project with such a link go stale once after the
+upgrade.
+
 ### Migration
 
 Reinstall, convert P0 case cards to structured YAML, fill coverage.yaml, regenerate

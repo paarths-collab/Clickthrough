@@ -139,7 +139,10 @@ recorded (`test_support_sha256`, kept in the ledger too) have changed, the gate
 cannot tell whether the test still checks what failed: an assertion replaced by
 `True`, directly or in a helper, passes as well as a sound rewrite. The gate
 compares hashes; it cannot judge whether the new assertions are sound. So a
-person reads the change and approves it:
+person reads the change and approves it. A symbolic link in the tests folder
+counts by what it points at: the content of a linked file, or of every file
+in a linked folder, wherever that lies, so a helper reached through a link is
+bound like one kept in the folder.
 
 ```bash
 python3 .clickthrough/bin/ct-approve.py test F002 --by "product owner, after reading the diff"
