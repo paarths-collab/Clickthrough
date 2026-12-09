@@ -2037,6 +2037,49 @@ class LowerPriorityFailureTest(unittest.TestCase):
                                    extra_args=("--json", "--require-ready"))
         self.assertEqual(json.loads(out)["severity_lowered"], [])
 
+    def test_a_blocking_bug_re_filed_under_a_new_id_or_deleted_is_named(self):
+        reg = copy.deepcopy(BASE)
+        reg["flows"].append(dict(copy.deepcopy(P1_FLOW), status="fail", failure_class="SOFTWARE_BUG",
+                                 finding="no error shown", bug="B7"))
+        bug = {"id": "B7", "title": "no error shown", "severity": "high", "status": "open", "how_known": "ran",
+               "proof": ["README.md"], "flows": ["F2"]}
+
+        def snapshot_then(change):
+            def mutate(root):
+                out = subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "ct-history.py"), "snapshot"],
+                                     cwd=root, capture_output=True, text=True)
+                self.assertEqual(out.returncode, 0, out.stderr)
+                edit_bug(change)(root)
+                path = root / ".clickthrough/flows.yaml"
+                data = yaml.safe_load(path.read_text())
+                data["flows"][1]["bug"] = "B8"
+                path.write_text(yaml.safe_dump(data))
+            return mutate
+        refile = snapshot_then(lambda data: data["bugs"][0].update(id="B8", severity="low"))
+        code, out = self.run_check(reg, bugs=[bug], files=TWO_TESTS, mutate=refile, extra_args=("--json", "--require-ready"))
+        data = json.loads(out)
+        self.assertEqual(code, 0, data)
+        self.assertRegex(data["verdict"], r"^READY \(not in bugs\.yaml, recorded as blocking in the ledger: B7 \(high, "
+                                          r"open, snapshot of \d{4}-\d{2}-\d{2}\); 1 lower-priority flow failing: F2")
+        self.assertEqual([v["bug"] for v in data["vanished_from_registry"]["bugs"]], ["B7"])
+        self.assertTrue(any(w.startswith("bug B7 is not in bugs.yaml, but the ledger snapshot") for w in data["warnings"]))
+
+    def test_a_flow_that_failed_on_record_and_is_gone_from_flows_yaml_is_named(self):
+        def renamed(root):
+            ct = root / ".clickthrough/runs"
+            atomic_json(ct / "r0/run.json", dict(json.loads((ct / "r1/run.json").read_text()), run_id="r0",
+                                                 product_sha256="0" * 64))
+            receipt = json.loads((ct / "r1/evidence/F1/result.json").read_text())
+            receipt.update(run_id="r0", flow_id="F9", status="fail", exit_code=1, recorded_at="2025-12-31T00:00:00Z",
+                           assertions=copy.deepcopy(FAILED_ASSERTIONS), product_sha256="0" * 64)
+            atomic_json(ct / "r0/evidence/a1/result.json", receipt)
+        code, out = self.run_check(proven_registry(), files=("README.md", TEST), mutate=renamed,
+                                   extra_args=("--json", "--require-ready"))
+        data = json.loads(out)
+        self.assertEqual(code, 0, data)
+        self.assertEqual(data["verdict"], "READY (not in flows.yaml, failed on record: F9 (run r0))", data)
+        self.assertEqual(data["vanished_from_registry"]["flows"], [{"flow": "F9", "run": "r0"}])
+
 
 class LedgerHistoryTest(unittest.TestCase):
     """A ledger that Git tracks may only grow: removed or changed lines are an error."""

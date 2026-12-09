@@ -215,7 +215,16 @@ approval or an edit that unlocked it says so in the verdict line itself:
   2026-01-02`. `--json` lists these under `severity_lowered`. A snapshot
   records every bug's severity and status in the ledger whenever they changed
   since the last one, so a severity lowered before any snapshot recorded it
-  is not seen.
+  is not seen;
+- each bug a snapshot recorded as `critical` or `high` that `bugs.yaml` no
+  longer lists, deleted or re-filed under another id:
+  `not in bugs.yaml, recorded as blocking in the ledger: B007 (high, open,
+  snapshot of 2026-01-02)`;
+- each flow with an executed failure on record that `flows.yaml` no longer
+  lists, removed or renamed: `not in flows.yaml, failed on record: F002 (run
+  ...)`. `--json` lists both under `vanished_from_registry`. They stay named for
+  as long as the history holds them; the gate cannot tell a duplicate removed
+  on purpose from a failure hidden by renaming.
 
 The history these rules read is the live receipts plus the ledger
 (`.clickthrough/history.jsonl`). A ledger record stays when the receipt at its

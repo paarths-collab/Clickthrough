@@ -323,6 +323,32 @@ def severity_downgrades(root, bugs, blocking=('critical', 'high'), open_states=(
     return out
 
 
+def vanished_records(root, bugs, flow_ids, facts=None, blocking=('critical', 'high')):
+    """What the history records that bugs.yaml and flows.yaml no longer hold, so a READY that rests on deleting it
+    can name it: ({'bugs': [{bug, severity, status, recorded_at}] for bugs a ledger snapshot recorded as blocking
+    that bugs.yaml no longer lists (the last snapshot that did), 'flows': [{flow, run}] for flows with an executed
+    failure on record that flows.yaml no longer lists (the first such run)}. Re-filing a bug under a new id at a
+    lower severity, or renaming a failed flow, shows up here."""
+    listed = set(bug_states(bugs))
+    gone = {}
+    for snap in read_bug_snapshots(root):
+        for bug_id, state in snap['bugs'].items():
+            if bug_id not in listed and state.get('severity') in blocking:
+                gone[bug_id] = {'bug': bug_id, 'severity': state['severity'], 'status': state.get('status'),
+                                'recorded_at': snap['snapshot_at']}
+    if facts is None:
+        try:
+            facts = observed_facts(root)
+        except Invalid:
+            facts = []
+    flows = {}
+    for f in sorted(facts, key=lambda f: f['recorded_at']):
+        if f['status'] == 'fail' and f['evidence_source'] == EXECUTED and f['flow_id'] not in flow_ids:
+            flows.setdefault(f['flow_id'], f['run_id'])
+    return {'bugs': [gone[k] for k in sorted(gone)],
+            'flows': [{'flow': k, 'run': flows[k]} for k in sorted(flows)]}
+
+
 def read_ledger(root):
     """(facts by key, problems). Malformed lines are reported and skipped; the first record for a key wins.
     Bug records (kind "bugs") are not facts: they are read by read_bug_snapshots."""

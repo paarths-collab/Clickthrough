@@ -198,6 +198,11 @@ plan approver and date when lower-priority flows fail, and each open bug whose
 severity was lowered below `high` since a ledger snapshot recorded it as
 blocking. `ct-history.py snapshot` now also records every bug's severity and
 status in the ledger when they changed.
+It also names each bug a snapshot recorded as critical or high that
+`bugs.yaml` no longer lists (deleted, or re-filed under a new id at a lower
+severity) and each flow with an executed failure on record that `flows.yaml`
+no longer lists (removed or renamed); `--json` lists them under
+`vanished_from_registry`.
 
 `ct.py run` records in the receipt the project files outside the tests folder
 that the test imports (read statically, with their hashes, and the files whose

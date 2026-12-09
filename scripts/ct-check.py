@@ -666,6 +666,19 @@ def failing_qualifier(flows, not_checked, plan_approver=None):
             + (f", under the plan approved by {plan_approver}" if plan_approver else "")]
 
 
+def vanished_qualifiers(vanished):
+    """What a READY must say about records the history keeps that bugs.yaml and flows.yaml no longer hold."""
+    out = []
+    if vanished["bugs"]:
+        out.append("not in bugs.yaml, recorded as blocking in the ledger: " + ", ".join(
+            f"{v['bug']} ({v['severity']}, {v['status']}, snapshot of {v['recorded_at'][:10]})" for v in vanished["bugs"][:5])
+            + (" ..." if len(vanished["bugs"]) > 5 else ""))
+    if vanished["flows"]:
+        out.append("not in flows.yaml, failed on record: " + ", ".join(
+            f"{v['flow']} (run {v['run']})" for v in vanished["flows"][:5]) + (" ..." if len(vanished["flows"]) > 5 else ""))
+    return out
+
+
 def approval_qualifiers(changed, downgrades):
     """The approvals and edits a READY rests on, by name: each changed test of a flow with a failure on record
     that a person approved (approver and date), and each bug whose severity was lowered below blocking since a
@@ -1364,6 +1377,7 @@ def main():
 
     # ---- protected gate: a fixed bug back, a changed regression test, a rewritten ledger ----
     tests_changed, gone, damaged, downgrades = [], [], [], []
+    vanished = {"bugs": [], "flows": []}
     if stage >= 3:
         for line in ([came_back[k] for k in sorted(came_back)] + [way_out[k] for k in sorted(way_out)]
                      + reverted_notes(root, revert_items, bug_list)):
@@ -1386,6 +1400,15 @@ def main():
         for d in downgrades:
             warn(f"bug {d['bug']} is {d['to']} in bugs.yaml, but the ledger snapshot of {d['recorded_at']} recorded it "
                  f"as {d['from']}: lowering it below blocking lets READY through, so the verdict names it")
+        vanished = load_history().vanished_records(Path(root), [b for b in bug_list if isinstance(b, dict)],
+                                                   {f.get("id") for f in flows}, history_facts(load_history(), root))
+        for v in vanished["bugs"]:
+            warn(f"bug {v['bug']} is not in bugs.yaml, but the ledger snapshot of {v['recorded_at']} recorded it as "
+                 f"{v['severity']} ({v['status']}): deleting or re-filing a blocking bug lets READY through, so the "
+                 "verdict names it")
+        for v in vanished["flows"]:
+            warn(f"flow {v['flow']} is not in flows.yaml, but its test failed in run {v['run']}: removing or renaming "
+                 "a flow with a failure on record drops what held it, so the verdict names it")
         problem = ledger_rewritten(root)
         if problem:
             err(problem)
@@ -1959,7 +1982,7 @@ def main():
                 + ("; a review recorded by hand, accepted with --accept-self-reported-review"
                    if any(not r["launched"] for r in counted) else ""))
         if ready:
-            qualifiers += approval_qualifiers(tests_changed, downgrades)
+            qualifiers += approval_qualifiers(tests_changed, downgrades) + vanished_qualifiers(vanished)
             qualifiers += failing_qualifier(flows, not_checked, plan_approver)
         if ready and qualifiers:
             verdict = "READY (" + "; ".join(qualifiers) + ")"
@@ -2002,6 +2025,7 @@ def main():
             "fixed_bugs_back": came_back,
             "regression_tests_changed": tests_changed,
             "severity_lowered": downgrades,
+            "vanished_from_registry": vanished,
             "not_ready_reasons": not_ready_reasons(bug_list, flows, came_back, not_checked) if verdict.startswith("NOT READY") else [],
             "reviews": reviews,
             **identity(root)}))  # product_sha256 and commit: the tree this verdict describes
