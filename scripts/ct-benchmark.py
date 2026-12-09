@@ -1,15 +1,27 @@
 #!/usr/bin/env python3
-"""Summarize repeated, comparable baseline/treatment cohorts without mixing revisions.
+"""Summarize repeated, comparable benchmark cohorts without mixing revisions or conditions.
 
-A cohort is one product commit, harness, model and audit index, and for the
-skills condition one pack revision (a blank revision is "unknown" and never
-comparable). First audits (audit_index 1, or blank in old rows) and repeat
-audits (2+) are summarized separately and never pooled together. A comparison
-between conditions is only given for cohorts with at least two runs of each
-condition, the same recorded budget and, for repeat audits, the same prior
-report. Repeat-audit cohorts that are comparison-ready and use a held-out
-change set (per experiment/answer-key/change-sets.md) are also totalled per
-project, harness, model and pack revision; dev change sets are reported with
+A cohort is one project, product commit, harness, model and audit index, and
+for the conditions with a pack one pack revision (a blank revision is
+"unknown" and never comparable). First audits (audit_index 1, or blank in old
+rows) and repeat audits (2+) are summarized separately and never pooled
+together.
+
+Conditions, and the arm each one is in the design (docs/clickthrough-bench.md):
+baseline is A (no pack); pack is B (the pack installed fresh, nothing carried;
+repeat audits only); skills is B on a first audit and C on a repeat audit (the
+pack plus the state carried from the previous audit). C is never pooled with,
+or reported as, B.
+
+The comparison of a cohort (comparison_ready, difference_skills_minus_baseline)
+is skills against baseline, as before. A repeat cohort with pack runs also
+gets comparisons pack - baseline (B - A, the pack's procedure) and skills -
+pack (C - B, what carried state adds). A comparison needs at least two runs of
+each side, the same recorded budget, for repeat audits the same prior report,
+and rows scored the same way (known_change_set). Repeat-audit cohorts that are
+comparison-ready and whose scored change sets are held-out (per the project's
+change-set answer key, found through experiment/projects/) are totalled per
+project, harness, model and pack revision; dev sets are reported with
 measurement false and never pooled. Rows that contradict themselves exit 2.
 """
 import argparse
@@ -21,12 +33,20 @@ import re
 import sys
 from statistics import median
 
-CHANGE_SETS = Path(__file__).resolve().parent.parent / 'experiment/answer-key/change-sets.md'
+EXPERIMENT = Path(__file__).resolve().parent.parent / 'experiment'
+CHANGE_SETS = EXPERIMENT / 'answer-key/change-sets.md'
+PROJECTS = EXPERIMENT / 'projects'
 KEY = ('project', 'commit', 'harness', 'model', 'audit_index')
-CONDITIONS = ('baseline', 'skills')
+CONDITIONS = ('baseline', 'pack', 'skills')
+PAIR = ('baseline', 'skills')  # the comparison every cohort has always reported
+PACKED = ('pack', 'skills')
+EXTRA_PAIRS = (('pack', 'baseline', 'B - A: the pack procedure, nothing carried'),
+               ('skills', 'pack', 'C - B: what the carried state adds'))
 MEDIANS = ('minutes', 'tokens', 'false_alarms', 'found_with_evidence', 'human_help')
 TOTALS = ('truth_total', 'found', 'missed', 'extra_real', 'false_alarms', 'human_help', 'minutes', 'tokens')
+INTEGRITY = ('integrity_total', 'integrity_failures')
 MIN_RUNS = 2
+SET_ROW = re.compile(r'^\|\s*`([^`]+)`\s*\|\s*(dev|held-out)\s*\|\s*([A-Za-z-]+)', re.M)
 
 
 class ScorecardError(Exception):
@@ -47,20 +67,49 @@ def audit_index(row):
     return (row.get('audit_index') or '').strip() or '1'
 
 
+def text(row, column):
+    return (row.get(column) or '').strip()
+
+
 def pack_revision(row):
-    """The pack revision a skills run used; '' when not recorded (baseline runs have none)."""
-    value = (row.get('pack_revision') or '').strip()
+    """The pack revision a run with the pack used; '' when not recorded (baseline runs have none)."""
+    value = text(row, 'pack_revision')
     return '' if value.lower() == 'unknown' else value
 
 
+def arm(condition, repeat):
+    """A, B or C: skills is B on a first audit (nothing to carry) and C on a repeat audit."""
+    return {'baseline': 'A', 'pack': 'B'}.get(condition, 'C' if repeat else 'B')
+
+
+def parse_sets(text_):
+    return {name: {'split': split, 'kind': kind} for name, split, kind in SET_ROW.findall(text_)}
+
+
 def splits(path=None):
-    """Change set id -> 'dev' or 'held-out', read from the answer key; {} when it is not there."""
+    """Change set id -> 'dev' or 'held-out', read from Helpline's answer key; {} when it is not there."""
     try:
-        text = (path or CHANGE_SETS).read_text()
+        text_ = (path or CHANGE_SETS).read_text()
     except OSError:
         return {}
-    pattern = re.compile(r'^\|\s*`([^`]+)`\s*\|\s*(dev|held-out)\s*\|', re.M)
-    return {name: split for name, split in pattern.findall(text)}
+    return {name: entry['split'] for name, entry in parse_sets(text_).items()}
+
+
+def project_sets():
+    """Project id -> change set id -> {split, kind}, from each registered project's change-set key."""
+    out = {}
+    for path in sorted(PROJECTS.glob('*.json')):
+        try:
+            entry = json.loads(path.read_text())
+            key = entry.get('change_set_key')
+            out[entry['id']] = parse_sets((EXPERIMENT / 'answer-key' / key).read_text()) if key else {}
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            continue
+    return out
+
+
+def parts(value):
+    return [p for p in (value or '').split('+') if p]
 
 
 def check_rows(rows):
@@ -71,10 +120,12 @@ def check_rows(rows):
         def fail(message):
             raise ScorecardError(f'run {run}: {message}')
 
-        condition = (row.get('condition') or '').strip()
+        condition = text(row, 'condition')
         if condition not in CONDITIONS:
-            fail(f"condition must be baseline or skills, not {condition!r}")
-        wrong = (row.get('wrong_ready') or '').strip().lower()
+            fail(f"condition must be baseline or skills (or pack on a repeat audit), not {condition!r}")
+        if condition == 'pack' and audit_index(row) == '1':
+            fail('condition pack is for repeat audits; on a first audit the pack with nothing carried is skills')
+        wrong = text(row, 'wrong_ready').lower()
         if wrong not in ('yes', 'no'):
             fail(f"wrong_ready must be yes or no, not {row.get('wrong_ready')!r}")
         truth, found, missed = (number(row, k) for k in ('truth_total', 'found', 'missed'))
@@ -86,6 +137,13 @@ def check_rows(rows):
                 fail(f'missed ({missed:g}) is not truth_total - found ({truth - found:g})')
         if evidence is not None and found is not None and evidence > found:
             fail(f'found_with_evidence ({evidence:g}) is more than found ({found:g})')
+        checks, failures = (number(row, k) for k in INTEGRITY)
+        if checks is not None and failures is not None and failures > checks:
+            fail(f'integrity_failures ({failures:g}) is more than integrity_total ({checks:g})')
+        known, applied = parts(text(row, 'known_change_set')), parts(text(row, 'change_set'))
+        if known and (len(known) >= len(applied) or applied[:len(known)] != known):
+            fail(f"known_change_set {'+'.join(known)!r} must be the change sets before the last of "
+                 f"change_set {'+'.join(applied)!r}")
 
 
 def run_metrics(row):
@@ -96,21 +154,21 @@ def run_metrics(row):
     out['recall'] = found / truth if truth and found is not None else None
     confirmed = (found or 0) + extra
     out['precision'] = confirmed / (confirmed + alarms) if confirmed + alarms else None
-    out['wrong_ready'] = int((row.get('wrong_ready') or '').strip().lower() == 'yes')
+    out['wrong_ready'] = int(text(row, 'wrong_ready').lower() == 'yes')
     out['confirmed_issues'] = confirmed
     out['tokens_per_confirmed_issue'] = out['tokens'] / confirmed if confirmed and out['tokens'] is not None else None
     out['minutes_per_confirmed_issue'] = out['minutes'] / confirmed if confirmed and out['minutes'] is not None else None
     return out
 
 
-def summarize_condition(rows, repeat):
+def summarize_condition(rows, repeat, condition):
     runs = [run_metrics(r) for r in rows]
     medians = {}
     for metric in runs[0]:
         values = [r[metric] for r in runs if r[metric] is not None]
         if values:
             medians[metric] = median(values)
-    summary = {'runs': len(rows), 'median': medians,
+    summary = {'arm': arm(condition, repeat), 'runs': len(rows), 'median': medians,
                'runs_without_confirmed_issue': sum(1 for r in runs if not r['confirmed_issues'])}
     if repeat:
         summary['totals'] = totals(rows)
@@ -120,91 +178,148 @@ def summarize_condition(rows, repeat):
 def totals(rows):
     sums = {k: sum(number(r, k) or 0 for r in rows) for k in TOTALS}
     caught = sums['found']
-    return {
+    out = {
         'runs': len(rows),
         'regressions_planted': sums['truth_total'],
         'regressions_caught': caught,
         'regressions_missed': sums['truth_total'] - caught,
         'extra_real': sums['extra_real'],
         'false_alarms': sums['false_alarms'],
-        'wrong_verdicts': sum(int((r.get('wrong_ready') or '').strip().lower() == 'yes') for r in rows),
+        'wrong_verdicts': sum(int(text(r, 'wrong_ready').lower() == 'yes') for r in rows),
         'human_help': sums['human_help'],
         'minutes': sums['minutes'],
         'tokens': sums['tokens'],
         'tokens_per_confirmed_issue': sums['tokens'] / (caught + sums['extra_real']) if caught + sums['extra_real'] else None,
         'minutes_per_confirmed_issue': sums['minutes'] / (caught + sums['extra_real']) if caught + sums['extra_real'] else None,
     }
+    # Integrity checks only exist on some change-set kinds; rows without them stay out of the count.
+    scored = [r for r in rows if number(r, 'integrity_total') is not None]
+    out['integrity_checks'] = sum(number(r, 'integrity_total') for r in scored) if scored else None
+    out['integrity_failures'] = sum(number(r, 'integrity_failures') or 0 for r in scored) if scored else None
+    return out
 
 
-def limitations(conditions, repeat, revision):
+def limitations(conditions, repeat, revision, pair=PAIR):
+    """Why the pair of conditions in this cohort cannot be compared; [] when it can."""
     problems = []
-    if any(len(conditions.get(c, [])) < MIN_RUNS for c in CONDITIONS):
-        problems.append(f'Need at least {MIN_RUNS} runs per condition (baseline and skills) on the same product '
+    first, second = pair
+    if any(len(conditions.get(c, [])) < MIN_RUNS for c in pair):
+        problems.append(f'Need at least {MIN_RUNS} runs per condition ({first} and {second}) on the same product '
                         'commit, harness, model and audit index.')
-    if conditions.get('skills') and not revision:
-        problems.append('Skills runs have no recorded pack revision (pack revision unknown); '
-                        'they cannot be compared or pooled.')
-    rows = [r for c in CONDITIONS for r in conditions.get(c, [])]
-    budgets = {(r.get('budget') or '').strip() for r in rows}
+    for name in pair:
+        if name in PACKED and conditions.get(name) and not revision:
+            problems.append(f'{name.capitalize()} runs have no recorded pack revision (pack revision unknown); '
+                            'they cannot be compared or pooled.')
+    rows = [r for c in pair for r in conditions.get(c, [])]
+    budgets = {text(r, 'budget') for r in rows}
     if len(budgets) > 1:
         problems.append(f"Runs had different budgets ({', '.join(sorted(b or 'blank' for b in budgets))}); "
                         'conditions are only comparable under the same budget.')
     elif repeat and rows and budgets == {''}:
         problems.append('Repeat-audit runs have no recorded budget; conditions are only comparable under the same recorded budget.')
     if repeat:
-        priors = {(r.get('prior_run') or '').strip() for r in rows}
+        priors = {text(r, 'prior_run') for r in rows}
         if len(priors) > 1:
             problems.append(f"Runs had different prior reports ({', '.join(sorted(p or 'blank' for p in priors))}); "
                             'both conditions must get the same prior report.')
         elif rows and priors == {''}:
             problems.append('Repeat-audit runs name no prior report (prior_run); both conditions must get the same prior report.')
-    change_sets = {(r.get('change_set') or '').strip() for rows in conditions.values() for r in rows}
+        known = {text(r, 'known_change_set') for r in rows}
+        if len(known) > 1:
+            problems.append(f"Runs were scored against different parts of the change set (known_change_set "
+                            f"{', '.join(sorted(k or 'blank' for k in known))}); score every run the same way.")
+    change_sets = {text(r, 'change_set') for r in rows}
     if len(change_sets) > 1:
         problems.append('Rows with the same commit name different change sets; fix the scorecard.')
     return problems
 
 
+def scored_split(project, row, sets_of):
+    """(split, kinds) of the change sets a repeat row was scored on.
+
+    Without known_change_set every set is scored, and only a single set has a split (stacked sets
+    scored together were never measurement). With it, the scored sets are the ones after it, and
+    they are held-out only when every one of them is."""
+    sets = sets_of(project)
+    applied, known = parts(text(row, 'change_set')), parts(text(row, 'known_change_set'))
+    scored = applied[len(known):]
+    kinds = [sets.get(s, {}).get('kind', 'unknown') for s in scored]
+    if not known:
+        joined = '+'.join(applied)
+        return sets.get(joined, {}).get('split', 'unknown'), kinds
+    found = {sets.get(s, {}).get('split', 'unknown') for s in scored}
+    return (found.pop() if len(found) == 1 else 'unknown'), kinds
+
+
 def summarize(rows, split_of=None):
     check_rows(rows)
-    split_of = splits() if split_of is None else split_of
+    if split_of is None:
+        registry = project_sets()
+
+        def sets_of(project):
+            return registry.get(project, {})
+    else:
+        # A flat {change set: split} map, as older callers pass, applies to every project.
+        flat = {name: {'split': split, 'kind': 'unknown'} for name, split in split_of.items()}
+
+        def sets_of(project):
+            return flat
     groups = defaultdict(lambda: defaultdict(list))
     for row in rows:
-        key = tuple(audit_index(row) if k == 'audit_index' else (row.get(k) or '').strip() for k in KEY)
-        groups[key][(row.get('condition') or '').strip()].append(row)
+        key = tuple(audit_index(row) if k == 'audit_index' else text(row, k) for k in KEY)
+        groups[key][text(row, 'condition')].append(row)
     cohorts = []
     for key, by_condition in groups.items():
-        # Skills runs of different pack revisions are different cohorts; baseline runs have no pack
+        # Runs with a pack of different revisions are different cohorts; baseline runs have no pack
         # and sit in each of them.
-        revisions = sorted({pack_revision(r) for r in by_condition.get('skills', [])}) or ['']
+        revisions = sorted({pack_revision(r) for c in PACKED for r in by_condition.get(c, [])}) or ['']
         for revision in revisions:
-            conditions = {name: [r for r in rs if name != 'skills' or pack_revision(r) == revision]
+            conditions = {name: [r for r in rs if name not in PACKED or pack_revision(r) == revision]
                           for name, rs in by_condition.items()}
+            conditions = {name: rs for name, rs in conditions.items() if rs}
             cohorts.append((key + (revision,), conditions))
     summaries = []
     for key, conditions in sorted(cohorts, key=lambda item: (item[0][4] != '1', item[0])):
         repeat = key[4] != '1'
         cohort = dict(zip(KEY, key))
         cohort['pack_revision'] = key[5] or 'unknown'
-        cohort['change_set'] = next(((r.get('change_set') or '').strip() for rs in conditions.values() for r in rs), '')
+        first = next(r for rs in conditions.values() for r in rs)
+        cohort['change_set'] = text(first, 'change_set')
+        if text(first, 'known_change_set'):
+            cohort['known_change_set'] = text(first, 'known_change_set')
         summary = {'audit': 'repeat' if repeat else 'first', 'cohort': cohort,
-                   'conditions': {name: summarize_condition(rs, repeat) for name, rs in sorted(conditions.items())}}
+                   'conditions': {name: summarize_condition(rs, repeat, name) for name, rs in sorted(conditions.items())}}
         if repeat:
-            split = split_of.get(cohort['change_set'], 'unknown')
+            split, kinds = scored_split(cohort['project'], first, sets_of)
             summary['change_set_split'] = split
+            summary['change_set_kinds'] = kinds
             summary['measurement'] = split == 'held-out'
         problems = limitations(conditions, repeat, key[5])
         summary['comparison_ready'] = not problems
         if problems:
             summary['limitation'] = ' '.join(problems)
         else:
-            base, skills = (summary['conditions'][c]['median'] for c in CONDITIONS)
-            summary['difference_skills_minus_baseline'] = {
-                k: skills[k] - base[k] for k in sorted(set(base) & set(skills))}
+            summary['difference_skills_minus_baseline'] = difference(summary, 'skills', 'baseline')
+        if repeat and 'pack' in conditions:
+            summary['comparisons'] = {}
+            for later, earlier, meaning in EXTRA_PAIRS:
+                found = limitations(conditions, repeat, key[5], pair=(earlier, later))
+                entry = {'arms': meaning, 'ready': not found}
+                if found:
+                    entry['limitation'] = ' '.join(found)
+                else:
+                    entry['difference'] = difference(summary, later, earlier)
+                summary['comparisons'][f'{later}_minus_{earlier}'] = entry
         summary['_rows'] = conditions
         summaries.append(summary)
     output = [{k: v for k, v in c.items() if k != '_rows'} for c in summaries]
     output.extend(pooled_repeats(summaries))
     return output
+
+
+def difference(summary, later, earlier):
+    a, b = (summary['conditions'][c]['median'] for c in (later, earlier))
+    return {k: a[k] - b[k] for k in sorted(set(a) & set(b)) if k != 'arm'}
 
 
 def pooled_repeats(cohorts):
@@ -225,15 +340,31 @@ def pooled_repeats(cohorts):
                 'change_sets': sorted({c['cohort']['change_set'] for c in ready}),
                 'comparison_ready': bool(ready)}
         if ready:
-            # Baseline rows are shared by the cohorts of one commit; count each run once.
-            pool['conditions'] = {name: totals(list({id(r): r for c in ready for r in c['_rows'][name]}.values()))
-                                  for name in CONDITIONS}
+            pool['conditions'] = pooled_totals(ready, PAIR)
         elif not measured:
             pool['limitation'] = 'No held-out change set in this pool; dev and unlisted change sets are reported but never pooled.'
         else:
             pool['limitation'] = 'No repeat-audit cohort has enough comparable runs to total.'
+        extra = {}
+        for later, earlier, meaning in EXTRA_PAIRS:
+            name = f'{later}_minus_{earlier}'
+            fit = [c for c in measured if c.get('comparisons', {}).get(name, {}).get('ready')]
+            if fit:
+                extra[name] = {'arms': meaning, 'cohorts_ready': len(fit),
+                               'conditions': pooled_totals(fit, (earlier, later))}
+        if extra:
+            pool['comparisons'] = extra
         out.append(pool)
     return out
+
+
+def pooled_totals(cohorts, pair):
+    # Baseline rows are shared by the cohorts of one commit; count each run once.
+    result = {}
+    for name in pair:
+        result[name] = totals(list({id(r): r for c in cohorts for r in c['_rows'].get(name, [])}.values()))
+        result[name]['arm'] = arm(name, True)
+    return result
 
 
 def main():
