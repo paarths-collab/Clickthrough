@@ -210,6 +210,10 @@ helper reached through a link and weakened after a failure is held like any
 changed helper. Receipts of a project with such a link go stale once after the
 upgrade.
 
+What a test imports is read in the audit's own folders too: a helper kept in
+`.clickthrough/`, `.claude/` or `.agents/` is recorded in `test_imports` and
+held after a failure like one in `testutils/`.
+
 ### Migration
 
 Reinstall, convert P0 case cards to structured YAML, fill coverage.yaml, regenerate

@@ -70,6 +70,13 @@ class HelperOutOfSightTest(unittest.TestCase):
                    [('clickthrough-tests/lib', '../testutils')])
         self.assert_held(lambda: (self.root / 'testutils/checks.py').write_text(WEAK))
 
+    def test_a_helper_kept_in_an_audit_folder(self):
+        for folder in ('.clickthrough/lib', '.claude/lib', '.agents/lib'):
+            with self.subTest(folder=folder):
+                self.start({folder + '/checks.py': STRICT}, f"sys.path.insert(0, '{folder}')\nfrom checks import good\n")
+                self.assertEqual(list(self.receipt()['test_imports']), [folder + '/checks.py'])
+                self.assert_held(lambda: (self.root / folder / 'checks.py').write_text(WEAK))
+
 
 class LinkedHelperHashTest(unittest.TestCase):
     """A link among the test helpers is hashed by what it points at, the same on disk and from Git history."""

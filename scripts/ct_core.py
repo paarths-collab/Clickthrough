@@ -258,9 +258,27 @@ def _files_below(root, folder):
     return out
 
 
+def _own_files(root):
+    """Files in the audit's own folders at the project root that Git tracks or does not ignore (a plain walk
+    outside Git), without .git, the run records or the tests folders. A test can import a helper kept there."""
+    def skip(name):
+        parts = Path(name).parts
+        return not own_path(name) or '.git' in parts or parts[0] in SUPPORT_DIRS or parts[:2] == ('.clickthrough', 'runs')
+    listed = subprocess.run(['git', '-C', str(root), 'ls-files', '-z', '--cached', '--others', '--exclude-standard',
+                             '--', *sorted(OWN - set(SUPPORT_DIRS) - {'.git'})], capture_output=True)
+    if listed.returncode == 0:
+        return {n for n in os.fsdecode(listed.stdout).split('\0') if n and not skip(n)}
+    out = set()
+    for folder in sorted(OWN - set(SUPPORT_DIRS) - {'.git'}):
+        if (root / folder).is_dir():
+            out.update(n for n in _files_below(root, folder) if not skip(n))
+    return out
+
+
 def test_imports(root, test_file, names=None):
-    """What a flow's test imports from the project outside the audit's own folders (OWN), directly or through
-    other files, read statically with ct-affected.py's import reading (nothing is executed):
+    """What a flow's test imports from the project outside the tests folders (SUPPORT_DIRS, bound by the support
+    hash), the audit's other folders included, directly or through other files, read statically with
+    ct-affected.py's import reading (nothing is executed):
     {'files': {path: content sha256}, 'sha256': hash of that map (also when it is empty),
     'unresolved': [{'path', 'reason'}] for files whose loads cannot be followed (a computed module name)}.
     Imports in languages that reading does not know are not seen. A receipt records these, so a helper
@@ -280,11 +298,14 @@ def test_imports(root, test_file, names=None):
                 names.update(_files_below(root, name))
         for folder in SUPPORT_DIRS:
             names.update(_files_below(root, folder))
+        names.update(_own_files(root))
     files, opaque = affected.imported_files(root, test_file, names=names)
     found = {}
     for name in files:
         path = root / name
-        if own_path(name) or not path.is_file():
+        # The tests folders are bound by the support hash; any other file the test reaches counts, the audit's
+        # own folders (a helper kept in .clickthrough/ or .claude/) included.
+        if Path(name).parts[0] in SUPPORT_DIRS or '.git' in Path(name).parts or not path.is_file():
             continue
         found[name] = content_digest(path)  # through a link, the content it points at
     total = hashlib.sha256(json.dumps(found, sort_keys=True).encode()).hexdigest()
