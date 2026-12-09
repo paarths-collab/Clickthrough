@@ -230,6 +230,18 @@ class ListTest(unittest.TestCase):
         self.assertEqual(data["tests_waiting"], ["F1"])
         self.assertEqual(data["tests"][0]["status"], "helpers_changed")
 
+    def test_a_changed_file_the_test_imports_makes_the_approval_not_current(self):
+        # The test imports app/store.py, outside the helper folders: the approval records its hash, and the gate
+        # stops counting the approval when it changes, so list must say so too.
+        self.approve_test_file()
+        (self.root / "app").mkdir()
+        (self.root / "app" / "store.py").write_text("TOTAL = 90\n")
+        self.test_file.write_text("from app.store import TOTAL\nassert TOTAL == 90\n")
+        self.approve_test_file_again()
+        self.assertEqual(self.pin_status(), "current")
+        (self.root / "app" / "store.py").write_text("TOTAL = 91\n")
+        self.assertEqual(self.pin_status(), "imports_changed")
+
     def test_hashes_that_are_not_strings_are_changed_not_a_traceback(self):
         self.approve_test_file(b"def total():\n    return 90\n")
         self.failure_on_record("0" * 64)   # the gate pins F1 and compares the helpers

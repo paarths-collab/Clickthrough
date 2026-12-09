@@ -107,6 +107,19 @@ def record_deployed_pass(root, target='staging'):
     assert out.returncode == 0, out.stdout + out.stderr
 
 
+def record_local_pass(root):
+    """Record a passing receipt for F1 with ct.py run on the local target; return the run id."""
+    out = call(root, sys.executable, str(ROOT / 'scripts/ct-new-run.py'), '--project', str(root), '--mode', 'recheck',
+               '--harness', 'fixture')
+    assert out.returncode == 0, out.stdout + out.stderr
+    run_id = Path(out.stdout.strip().splitlines()[-1]).name
+    out = call(root, sys.executable, str(ROOT / 'scripts/ct.py'), '--project', str(root), 'run', '--flow', 'F1',
+               '--run-id', run_id, '--target', 'local', '--environment', 'fixture local', '--update',
+               '--', sys.executable, 'clickthrough-tests/F1.py')
+    assert out.returncode == 0, out.stdout + out.stderr
+    return run_id
+
+
 def record_suite_command_pass(root):
     """Record a passing receipt for F1 with ct.py run --suite-command: the command runs the test through a
     suite file that does not name it. The checker then says CANNOT TELL, or a qualified READY with

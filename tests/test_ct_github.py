@@ -458,6 +458,41 @@ class AcceptSuiteCommandTests(Fixture):
         self.assertEqual(self.api.requests, [])
 
 
+class AcceptSelfReportedReviewTests(Fixture):
+    def test_checker_run_gets_the_flag(self):
+        import sys
+        from pathlib import Path
+        sys.path.insert(0, os.path.join(ROOT, "tests"))
+        from ci_fixture import make_project, record_local_pass
+        from test_ct_review_gate import EXAMINED, write_review
+        root = Path(self.tmp.name).resolve() / "hand-review"
+        root.mkdir()
+        make_project(root, "correct")
+        run = record_local_pass(root)
+        project = str(root)
+        git(project, "init", "-q")
+        git(project, "add", "-A")
+        git(project, "commit", "-q", "-m", "fixture")
+        git(project, "remote", "add", "origin", "https://github.com/example-org/example-app.git")
+        write_review(root, run=run, adapter=None, examined=EXAMINED)  # recorded by hand (ct-review.py record)
+
+        def status(*flags):
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = GH.main(["status", "--project", project, "--require-review", *flags], _api_base=self.api.base)
+            return code, out.getvalue(), err.getvalue()
+
+        code, out, err = status()
+        self.assertEqual(code, 0, err)
+        self.assertIn('"state": "failure"', out)
+        self.assertIn("was recorded by hand", out)
+        code, out, err = status("--accept-self-reported-review")
+        self.assertEqual(code, 0, err)
+        self.assertIn('"state": "success"', out)
+        self.assertIn("Clickthrough: READY", err)
+        self.assertEqual(self.api.requests, [])
+
+
 class SubfolderProjectTests(unittest.TestCase):
     """The project is app/ inside a larger repository: git status paths are relative to the repository root."""
 

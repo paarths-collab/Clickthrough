@@ -514,6 +514,16 @@ class ProbeRunTest(unittest.TestCase):
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertEqual(self.verdicts(), {'env': 'pass'})
 
+    def test_a_python_command_probe_gets_the_runs_fresh_bytecode_cache(self):
+        # A probe is run in the minimal environment, but with the run's own empty PYTHONPYCACHEPREFIX, so a .pyc
+        # left in the project cannot change what the probe runs.
+        probes = [{'id': 'cache', 'kind': 'command', 'before': False, 'backs': 'item saved', 'stdout_contains': 'ct-pycache-',
+                   'run': [sys.executable, '-c', 'import os; print(os.path.basename(os.environ.get("PYTHONPYCACHEPREFIX", "unset")))']}]
+        self.project(probes)
+        out = self.run_ct()
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(self.verdicts(), {'cache': 'pass'})
+
     def test_output_is_redacted(self):
         probes = [{'id': 'r', 'kind': 'command', 'before': False, 'backs': 'item saved',
                    'run': [sys.executable, '-c', 'print("Authorization: Bearer abcdefghijklmnop")']}]

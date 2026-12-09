@@ -525,6 +525,27 @@ class AcceptSuiteCommandTests(unittest.TestCase):
             self.assertIn("suite command", accepted.stdout)
 
 
+class AcceptSelfReportedReviewTests(unittest.TestCase):
+    def test_run_passes_the_flag_to_the_checker(self):
+        sys.path.insert(0, os.path.join(ROOT, "tests"))
+        from ci_fixture import make_project, record_local_pass
+        from test_ct_review_gate import EXAMINED, write_review
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve() / "project"
+            root.mkdir()
+            make_project(root, "correct")
+            run = record_local_pass(root)
+            write_review(root, run=run, adapter=None, examined=EXAMINED)  # recorded by hand (ct-review.py record)
+            plain = cli("--run", "--project", str(root), "--markdown", "-", "--require-review")
+            self.assertEqual(plain.returncode, 2, plain.stdout + plain.stderr)
+            self.assertIn("recorded by hand", plain.stdout)
+            accepted = cli("--run", "--project", str(root), "--markdown", "-", "--require-review",
+                           "--accept-self-reported-review")
+            self.assertEqual(accepted.returncode, 0, accepted.stdout + accepted.stderr)
+            self.assertTrue(accepted.stdout.startswith("## Clickthrough: READY"), accepted.stdout)
+            self.assertIn("accepted with \\-\\-accept\\-self\\-reported\\-review", accepted.stdout)
+
+
 class TemplateTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
