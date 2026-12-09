@@ -21,21 +21,26 @@ python3 .clickthrough/bin/ct-risk.py rules              # every rule, its patter
 The changed files come from `ct-affected.py`, compared with the commit the
 change started from: `--base REF`, or by default the merge base of HEAD with
 the default branch (`origin/HEAD`, `origin/main`, `origin/master`, `main` or
-`master`, the first that exists), so no remote is needed. On the default branch
-itself that covers only commits not yet pushed, or only uncommitted files when
-there is no remote; the output says so, and `--base REF` names the start.
+`master`, the first that exists), so no remote is needed. When that merge base
+is HEAD itself (you are on the default branch with nothing ahead of it, pushed
+or not), only uncommitted files are compared. A match there is still reported,
+but "no rule matched" becomes CANNOT TELL, because a committed change would not
+be seen; `gate` then asks for a review. Pass `--base REF` (the commit the work
+started from) to compare properly. A repository with no remote whose default
+branch is not called `main` or `master` must always pass `--base`.
 
 `--since-receipts` compares with the product state each flow's receipt was
 recorded on instead. That is useful before testing, but once every flow is
 rerun it no longer sees the change, so `gate` does not take it.
 
-A flow's `status` and `last_run` in `flows.yaml` are receipt bookkeeping that
-`ct.py run` writes after each run. A `flows.yaml` that differs only in those is
+A flow's `status`, `last_run` and `finding` in `flows.yaml` are receipt
+bookkeeping that the runner writes after each run (`ct.py run`, `ct-repeat.py`). A `flows.yaml` that differs only in those is
 listed as "receipt bookkeeping only" and matches no rule; any other edit to it
 still matches `audit-policy`.
 
 Exit codes: 0 no rule matched, 1 consequential, 2 CANNOT TELL (no Git, no
-commit or default branch to compare with, a base that cannot be read, with
+commit or default branch to compare with, nothing matched while HEAD is on the
+default branch, a base that cannot be read, with
 `--since-receipts` no receipt or a receipt whose product state cannot be worked
 out, or unreadable rules or registry) or a usage error.
 

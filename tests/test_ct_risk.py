@@ -231,6 +231,20 @@ class RiskTest(Fixture):
         self.assertEqual(result.returncode, 1, report)
         self.assertIn("only uncommitted changes are seen", report["compared_with"])
 
+    def test_a_committed_change_on_the_default_branch_is_cannot_tell_not_unmatched(self):
+        self.write("src/billing/charge.js", "// new\n")
+        uncommitted = risk(self.dir, "--json")
+        self.assertEqual(uncommitted.returncode, 1, uncommitted.stdout)
+        self.git("add", "-A")
+        self.git("-c", "commit.gpgsign=false", "commit", "-q", "-m", "billing")
+        result = risk(self.dir, "--json")
+        report = json.loads(result.stdout)
+        self.assertEqual((result.returncode, report["verdict"]), (2, "CANNOT TELL"), report)
+        self.assertIn("pass --base REF", report["reason"])
+        self.assertIn("CANNOT TELL", risk(self.dir).stdout)
+        result = risk(self.dir, "--base", "base", "--json")
+        self.assertIn(("src/billing/charge.js", "sensitive-name"), self.rules(json.loads(result.stdout)))
+
     def test_no_default_branch_is_cannot_tell(self):
         self.git("checkout", "-q", "-b", "work")
         for name in ("main", "master"):
@@ -246,6 +260,16 @@ class RiskTest(Fixture):
         self.assertEqual((result.returncode, report["verdict"]), (0, "NO RULE MATCHED"), report)
         self.assertEqual(report["receipt_bookkeeping"], [".clickthrough/flows.yaml"])
         self.assertIn("Receipt bookkeeping only", risk(self.dir, "--since-receipts").stdout)
+
+    def test_a_finding_written_by_the_runner_is_receipt_bookkeeping(self):
+        record_receipts(self)
+        registry = yaml.safe_load(Path(self.dir, ".clickthrough/flows.yaml").read_text())
+        registry["flows"][0]["finding"] = "flaky on this product and test"
+        self.write(".clickthrough/flows.yaml", yaml.safe_dump(registry, sort_keys=False))
+        result = risk(self.dir, "--since-receipts", "--json")
+        report = json.loads(result.stdout)
+        self.assertEqual((result.returncode, report["receipt_bookkeeping"]), (0, [".clickthrough/flows.yaml"]), report)
+        self.assertIn("status, last_run and finding", risk(self.dir, "--since-receipts").stdout)
 
     def test_a_flow_definition_edit_next_to_receipts_is_still_audit_policy(self):
         record_receipts(self)
@@ -348,6 +372,15 @@ class GateCompositionTest(Fixture):
         code, argv, err = self.gate_default()
         self.assertEqual(argv, ["--json", "--stage", "evaluate", "--require-ready"], err)
         self.assertIn("usual bar", err)
+
+    def test_default_base_gate_on_the_default_branch_raises_the_bar_for_a_committed_change(self):
+        self.write("src/billing/charge.js", "// new\n")
+        self.git("add", "-A")
+        self.git("-c", "commit.gpgsign=false", "commit", "-q", "-m", "billing")
+        code, argv, err = self.gate_default()
+        self.assertEqual(argv, ["--json", "--stage", "evaluate", "--require-ready", "--require-review"], err)
+        self.assertIn("CANNOT TELL", err)
+        self.assertIn("pass --base REF", err)
 
     def test_gate_does_not_take_since_receipts(self):
         result = risk(self.dir, "gate", "--since-receipts", script=os.path.join(self.bin, "ct-risk.py"))

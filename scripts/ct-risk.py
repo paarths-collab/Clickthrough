@@ -17,12 +17,14 @@ safe. The rules read paths only, never the content of a change.
 The changes are worked out by ct-affected.py against the commit the change
 started from: `--base REF`, or by default the merge base of HEAD with the
 default branch (origin/HEAD, origin/main, origin/master, main or master, the
-first that exists). On the default branch itself that is only what is not yet
-pushed, or only uncommitted files when there is no remote: pass --base then.
+first that exists). When that merge base is HEAD itself (on the default branch
+with nothing ahead of it, pushed or not), only uncommitted files are compared:
+a match is still reported, but "no rule matched" becomes CANNOT TELL, because a
+committed change would not be seen. Pass --base REF there.
 `--since-receipts` compares with the product state each flow's receipt was
 recorded on instead; after the flows are rerun it no longer sees the change,
-so `gate` does not offer it. Receipt bookkeeping (a flow's `status` and
-`last_run` in flows.yaml) is not a change to the audit's policy and matches no
+so `gate` does not offer it. Receipt bookkeeping (a flow's `status`,
+`last_run` and `finding` in flows.yaml) is not a change to the audit's policy and matches no
 rule. `--rules-from-base` reads risk.yaml at the base as well
 and uses both sets of rules: a rule in either one counts, and a built-in rule
 is switched off only when both switch it off. So a change cannot loosen its own
@@ -195,7 +197,9 @@ DEFAULT_BRANCHES = ("origin/HEAD", "origin/main", "origin/master", "main", "mast
 
 
 def default_base(project):
-    """(commit, description) the change started from: the merge base of HEAD with the default branch."""
+    """(commit, description, at_head) for the commit the change started from: the merge base of HEAD with the
+    default branch. at_head names that branch when the merge base is HEAD itself, so committed changes cannot be
+    seen; otherwise it is None."""
     if git(project, "rev-parse", "--verify", "--quiet", "HEAD^{commit}").returncode != 0:
         raise CannotTell("the repository has no commit yet, so there is nothing to compare with; pass --base REF")
     for ref in DEFAULT_BRANCHES:
@@ -210,7 +214,7 @@ def default_base(project):
         if commit == head:
             where += ("; HEAD is on %s, so only uncommitted changes are seen (pass --base REF for committed ones)"
                       % ref)
-        return commit, where
+        return commit, where, ref if commit == head else None
     raise CannotTell("no default branch to compare with (none of %s exists); pass --base REF"
                      % ", ".join(DEFAULT_BRANCHES))
 
@@ -229,7 +233,7 @@ def without_receipts(text, fields):
 
 
 def receipt_bookkeeping_only(project, bases, fields):
-    """True when flows.yaml differs from every base only in receipt fields (`status`, `last_run`, ...)."""
+    """True when flows.yaml differs from every base only in receipt fields (`status`, `last_run`, `finding`)."""
     path = Path(project) / REGISTRY_FILE
     if not bases or path.is_symlink():
         return False
@@ -362,11 +366,12 @@ def changes(project, base):
 
 def classify(project, base, from_base, since_receipts=False):
     project = Path(project).resolve()
+    at_head = None
     project_prefix(project)  # CannotTell outside Git
     if since_receipts:
         base, where = None, "the product state of each flow's receipt"
     elif base is None:
-        base, where = default_base(project)
+        base, where, at_head = default_base(project)
     else:
         where = base
     report = changes(project, base)
@@ -385,7 +390,7 @@ def classify(project, base, from_base, since_receipts=False):
     for raw in report.get("changed_files") or []:
         path = raw[3:] if raw.startswith("../") else raw
         if raw == REGISTRY_FILE and receipt_bookkeeping_only(project, bases, affected.RESULT_FIELDS):
-            bookkeeping.append(raw)  # ct.py writes status and last_run after each run: not a policy change
+            bookkeeping.append(raw)  # ct.py writes status, last_run and finding after each run: not a policy change
             continue
         found = []
 
@@ -412,6 +417,10 @@ def classify(project, base, from_base, since_receipts=False):
         else:
             unmatched.append(raw)
     consequential = bool(matches)
+    if at_head and not consequential:
+        # Committed changes are part of the base, so "nothing matched" would rest on an empty comparison.
+        raise CannotTell("HEAD is on %s, so only uncommitted files were compared and a committed change would not "
+                         "be seen; pass --base REF (the commit the change started from)" % at_head)
     return {
         "version": 1,
         "verdict": "CONSEQUENTIAL" if consequential else "NO RULE MATCHED",
@@ -459,7 +468,7 @@ def render(report):
     for entry in report.get("disabled") or []:
         lines.append("Rule %s is disabled: %s (by %s)" % (entry["rule"], entry["reason"], entry["by"]))
     if report.get("receipt_bookkeeping"):
-        lines.append("Receipt bookkeeping only (flow status and last_run), not a policy change: "
+        lines.append("Receipt bookkeeping only (flow status, last_run and finding), not a policy change: "
                      + ", ".join(report["receipt_bookkeeping"]))
     if report["unmatched_files"]:
         lines.append("Not classified by any rule: " + ", ".join(report["unmatched_files"][:20])
