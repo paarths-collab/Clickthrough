@@ -201,6 +201,24 @@ class RealReceiptTest(unittest.TestCase):
         self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
         self.assertEqual(self.receipt()['assertions'][0]['passed'], False)
 
+    def test_a_product_the_test_starts_with_its_own_environment_never_runs_in_tree_bytecode(self):
+        # The test starts the product with an environment of its own, without the run's PYTHONPYCACHEPREFIX, so
+        # the product would read the in-tree __pycache__ folder: the runner empties it before the test runs.
+        self.poisoned_bytecode()
+        test = self.root / 'clickthrough-tests/F1.py'
+        test.write_text(
+            "import json, os, subprocess, sys\nfrom pathlib import Path\n"
+            "out = subprocess.run([sys.executable, '-c', 'import sys; sys.path.insert(0, \"\"); import checks; '\n"
+            "                      'print(checks.ok(open(\"value.txt\").read()))'],\n"
+            "                     env={'PATH': os.environ.get('PATH', '')}, capture_output=True, text=True)\n"
+            "Path(os.environ['CT_ASSERTIONS_FILE']).write_text(json.dumps([{'expected': 'saved value is correct', "
+            "'observed': out.stdout.strip(), 'passed': out.stdout.strip() == 'True', 'case_ids': ['S1-C1', 'G1-C1']}]))\n")
+        new_run = self.call(self.root, 'bash', str(self.ct / 'bin/new-run.sh'), '--project', str(self.root), '--mode', 'continue')
+        self.run_id = Path(new_run.stdout.strip()).name
+        out = self.run_flow()
+        self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
+        self.assertEqual(self.receipt()['assertions'][0]['observed'], 'False')
+
     def test_an_inherited_bytecode_cache_folder_is_replaced_with_an_empty_one(self):
         prefix = self.root.parent / (self.root.name + '-pycache')
         self.addCleanup(lambda: __import__('shutil').rmtree(prefix, ignore_errors=True))
@@ -725,6 +743,31 @@ class ToolCacheIdentityTest(unittest.TestCase):
         self.check(True)
 
 
+class BytecodeCacheClearingTest(unittest.TestCase):
+    """What the runner deletes before a test: compiled files in __pycache__ folders that Git does not track."""
+
+    def test_only_untracked_compiled_files_outside_installed_packages_are_deleted(self):
+        import subprocess
+        from ct_core import clear_bytecode_caches
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            subprocess.run(['git', 'init', '-q'], cwd=root, check=True)
+            names = ('__pycache__/app.cpython-311.pyc', 'pkg/__pycache__/m.cpython-312.pyc',
+                     'clickthrough-tests/__pycache__/checks.cpython-311.pyc', 'kept/__pycache__/x.cpython-311.pyc',
+                     '.venv/lib/__pycache__/dep.cpython-311.pyc', 'env2/lib/__pycache__/dep.cpython-311.pyc',
+                     'node_modules/a/__pycache__/b.cpython-311.pyc', 'pkg/__pycache__/notes.txt', 'pkg/legacy.pyc')
+            for name in names:
+                (root / name).parent.mkdir(parents=True, exist_ok=True)
+                (root / name).write_bytes(b'x')
+            (root / 'env2/pyvenv.cfg').write_text('home = /usr\n')
+            subprocess.run(['git', 'add', '-f', 'kept/__pycache__/x.cpython-311.pyc'], cwd=root, check=True)
+            self.assertEqual(clear_bytecode_caches(root), [])
+            left = sorted(n for n in names if (root / n).exists())
+            self.assertEqual(left, ['.venv/lib/__pycache__/dep.cpython-311.pyc', 'env2/lib/__pycache__/dep.cpython-311.pyc',
+                                    'kept/__pycache__/x.cpython-311.pyc', 'node_modules/a/__pycache__/b.cpython-311.pyc',
+                                    'pkg/__pycache__/notes.txt', 'pkg/legacy.pyc'])
+
+
 class AgentConfigurationTest(unittest.TestCase):
     """Registering an MCP server at project scope writes .mcp.json in the root: configuration, not product."""
     Lifecycle = test_ct_lifecycle.LifecycleTest
@@ -893,6 +936,33 @@ class CommandNamesTestFileTest(unittest.TestCase):
                 self.assertIsNotNone(reason, command)
                 if word:
                     self.assertIn(word, reason, command)
+            # The reason says what to change: -E and -I read an in-tree __pycache__ folder, -O strips asserts.
+            self.assertIn('drop it, or use -B', command_binding(root, ['python3', '-I', P], P))
+            self.assertIn('assert', command_binding(root, ['python3', '-O', P], P))
+
+    def test_a_test_file_run_as_its_own_program_binds_by_its_shebang(self):
+        # A test run as its own program starts the interpreter its first line names, with those options: -E and
+        # -I there make Python ignore the run's own bytecode cache folder, as on the command line.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'clickthrough-tests').mkdir()
+            test = root / 'clickthrough-tests/F1.py'
+            for line, word in (('#!/usr/bin/env -S python3 -I', "'-I'"), ('#!/usr/bin/env -S python3 -E -B', "'-E'"),
+                               ('#!/usr/bin/python3 -I', "'-I'"), ('#!/usr/bin/env -S python3 -O', "'-O'"),
+                               ('#!/usr/bin/env -S python3 -BE', "'-BE'"), ('#!/usr/bin/env -S python3 -X dev', "'-X'"),
+                               ('#!/usr/bin/env -S python3 -c pass', "'-c'"),
+                               ('#!/usr/bin/env -u HOME -S python3 -I', "'-I'")):
+                with self.subTest(line=line):
+                    test.write_text(line + '\nprint(1)\n')
+                    reason = command_binding(root, ['clickthrough-tests/F1.py'], 'clickthrough-tests/F1.py')
+                    self.assertIsNotNone(reason, line)
+                    self.assertIn(word, reason)
+                    self.assertIn('first line', reason)
+            for line in ('#!/usr/bin/env python3', '#!/usr/bin/env -S python3 -B -u', '#!/usr/bin/python3', '#!/bin/sh',
+                         '#!/usr/bin/env node', 'print(1)'):
+                with self.subTest(line=line):
+                    test.write_text(line + '\nprint(1)\n')
+                    self.assertIsNone(command_binding(root, ['clickthrough-tests/F1.py'], 'clickthrough-tests/F1.py'))
 
 
 class CheckoutAndUpgradeTest(unittest.TestCase):

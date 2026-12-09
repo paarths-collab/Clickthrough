@@ -347,6 +347,34 @@ def test_imports(root, test_file, names=None):
 COMPILED_SUFFIXES = ('.pyc', '.so', '.pyd')
 
 
+def clear_bytecode_caches(root):
+    """Delete the compiled files in the project's __pycache__ folders that Git does not track, so no program the
+    test starts reads one: a product started with an environment of its own (without the run's empty
+    PYTHONPYCACHEPREFIX) or a test run with -E or -I would. Python writes them again from the hashed source.
+    Folders that hold installed packages (node_modules, a virtual environment, .git) are not entered.
+    Returns the files that could not be deleted."""
+    root = Path(root).resolve()
+    listed = subprocess.run(['git', '-C', str(root), 'ls-files', '-z', '--cached'], capture_output=True)
+    tracked = set(os.fsdecode(listed.stdout).split('\0')) - {''} if listed.returncode == 0 else set()
+    left = []
+    for directory, dirs, files in os.walk(root):
+        here = Path(directory)
+        dirs[:] = [d for d in dirs if d not in ('.git', 'node_modules', '.venv', 'venv', 'site-packages')
+                   and not (here / d / 'pyvenv.cfg').exists() and not (here / d).is_symlink()]
+        if here.name != '__pycache__':
+            continue
+        for name in files:
+            path = here / name
+            if name.endswith('.pyc') and path.relative_to(root).as_posix() not in tracked:
+                try:
+                    path.unlink()
+                except FileNotFoundError:
+                    pass
+                except OSError:
+                    left.append(path.relative_to(root).as_posix())
+    return left
+
+
 def _ignored_sources(root, modules):
     """Project-relative source files on disk that Python may load for the module paths `modules` (no extension):
     `base.py` and `base/__init__.py`, whether or not Git ignores them."""
@@ -756,6 +784,12 @@ def code_loading_env(environ):
     if any('.' in (part.split(':') + ['', '', ''])[2] for part in warnings.split(',')):
         found.append('PYTHONWARNINGS')
     return found
+# Why a Python option before the script is refused, said in the binding reason so the person knows what to change.
+PYTHON_REFUSED = {'E': 'it makes Python ignore the run\'s own bytecode cache folder and read an in-tree __pycache__ '
+                       'folder; drop it, or use -B',
+                  'I': 'it makes Python ignore the run\'s own bytecode cache folder and read an in-tree __pycache__ '
+                       'folder; drop it, or use -B',
+                  'O': 'it strips assert statements, so a test that checks with assert cannot fail; drop it'}
 # Wrappers that run the rest of the command unchanged, never with options of their own, and only in
 # front of the runners of their own ecosystem.
 NODE_RUNNERS = ('playwright', 'jest', 'vitest', 'mocha', 'cypress')
@@ -975,14 +1009,24 @@ def command_binding(root, command, test_file, interpreters=(), kind=None):
             word = args[index]
             if word == '-' or not (word in spec['flags'] or (not word.startswith('--') and len(word) > 1
                                                               and all(c in spec['short'] for c in word[1:]))):
-                return None, f'{word!r} is not an accepted option of {label} before the script'
+                why = next((PYTHON_REFUSED[c] for c in word[1:] if c in PYTHON_REFUSED), None) \
+                    if spec_name == 'python' and not word.startswith('--') else None
+                return None, f'{word!r} is not an accepted option of {label} before the script' + (
+                    f': {why}' if why else '')
             index += 1
         if index >= len(args):
             return None, f'{label} is not given a script'
         return index, None
 
     if allowed_programs is None and same(words[0]):
-        return None  # the test file itself is the program; its arguments are its own
+        # The test file itself is the program; its arguments are its own. Its first line names the interpreter:
+        # for Python, the options there must be ones the `python3 FILE` shape accepts.
+        shebang = _shebang(root / test_file)
+        if shebang and PYTHON_NAME.fullmatch(Path(shebang[0]).name):
+            index, reason = script('python', shebang[1:] + [test_file], Path(shebang[0]).name)
+            if reason:
+                return f'{reason} (on the first line of {test_file})'
+        return None
     if program in QUICK_CHECK_SCRIPTS and allowed_programs is None:
         kind['quick_check'] = quick_check_binds(root, words[0], rest, same)
         return None if kind['quick_check'] else \
@@ -1075,6 +1119,28 @@ def command_binding(root, command, test_file, interpreters=(), kind=None):
         index, reason = script('plain', rest, program)
         return reason or (None if same(rest[index]) else f'{rest[index]!r} is what {program} runs, not {test_file}')
     return f'{words[0]!r} is not one of the accepted test runners'
+
+
+def _shebang(path):
+    """The words of a file's `#!` first line, after `env` and its options (`env -S python3 -I` gives
+    ['python3', '-I']), or None."""
+    import shlex
+    try:
+        with open(path, 'rb') as handle:
+            line = handle.readline(4096)
+    except OSError:
+        return None
+    if not line.startswith(b'#!'):
+        return None
+    try:
+        words = shlex.split(line[2:].decode('utf-8', 'replace'))
+    except ValueError:
+        return None
+    if words and Path(words[0]).name == 'env':
+        words = words[1:]
+        while words and (words[0].startswith('-') or '=' in words[0]):
+            words = words[2:] if words[0] in ('-u', '--unset', '-C', '--chdir') else words[1:]
+    return words or None
 
 
 def config_problem(root, value):

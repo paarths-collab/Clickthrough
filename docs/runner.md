@@ -164,7 +164,7 @@ bound.
 
 | Runner | Shape | Accepted options |
 | --- | --- | --- |
-| The test file itself | `FILE [args]` | anything after the file goes to the test |
+| The test file itself | `FILE [args]` | anything after the file goes to the test; a `#!` first line naming Python may give only the options the Python row accepts |
 | Python | `python3 FILE [args]` (any `python`/`pypy` name) | `-B -u -q -b -bb` before the file (not `-O` or `-OO`, which strip `assert` statements, and not `-E` or `-I`, which make Python ignore the run's own bytecode cache folder) |
 | pytest | `pytest FILE`, `python3 -m pytest FILE` | `-q -v -x -l` (also clustered, `-qx`), `--quiet --verbose --exitfirst --showlocals --no-header --strict-markers`, `--tb STYLE`, `--color yes/no/auto`, `--durations N`, `--timeout N`, `-n N`, `--numprocesses N`, `--maxfail N`, `--junitxml PATH`, and exactly `-p no:cacheprovider` |
 | unittest | `python3 -m unittest FILE` or its dotted module name (not when a package folder of that name exists) | `-v -q -f -b --locals` and their long forms |
@@ -236,11 +236,18 @@ Python loads compiled bytecode from `__pycache__` folders, which are not
 product content, so a `.pyc` there could change what runs without changing any
 hash. `ct.py run` gives the test (and its command probes) a fresh, empty
 `PYTHONPYCACHEPREFIX` folder of the run's own, replacing any inherited one, and
-removes it afterwards: Python compiles the source the receipt hashed and never
-reads a `__pycache__` folder. `python3 -E` and `python3 -I` ignore every
-`PYTHON*` variable, that one included, and would read the in-tree
-`__pycache__` again, so a command with either does not bind (drop the option,
-or use `-B`, which only stops Python writing bytecode). `ct-repeat.py`, `ct-parallel.py` and
+removes it afterwards. A program the test starts with an environment of its
+own (a product started with only `PATH` set) does not get that folder, so
+before the test `ct.py run` also deletes the compiled files in the project's
+`__pycache__` folders that Git does not track (not inside `.git`,
+`node_modules` or a virtual environment); Python writes them again from the
+source. Either way Python compiles the source the receipt hashed. A file it
+cannot delete refuses the run. `python3 -E` and `python3 -I` ignore every
+`PYTHON*` variable, that one included, and would read an in-tree `__pycache__`
+written while the test runs, so a command with either does not bind, and
+neither does a test file run as its own program whose first line (`#!/usr/bin/env
+-S python3 -I`) gives an option the `python3 FILE` shape does not accept (drop
+the option, or use `-B`, which only stops Python writing bytecode). `ct-repeat.py`, `ct-parallel.py` and
 `ct-run-all.py` run through `ct.py run`; `ct-mutate.py` does the same in its
 copy. A compiled file outside `__pycache__` is still importable, and Python
 may load it instead of a hashed source: a folder that holds only
@@ -272,7 +279,10 @@ does not prove any of the following, and the gate accepts them as limits:
   trusted by name and is not hashed (`npx` may also download a runner);
 - files a runner loads on its own that Git ignores, such as a `conftest.py`
   or `sitecustomize.py`: they are in no receipt hash, so they can change what
-  ran and change again afterwards;
+  ran and change again afterwards. The same holds for what a program the
+  test starts (the product itself) loads: a Git-ignored module or package, or
+  a compiled file outside `__pycache__`, is recorded in `test_imports` only
+  when the test itself imports it;
 - a runner configuration that is hashed but narrows which tests run, and
   variables a test sets for itself.
 

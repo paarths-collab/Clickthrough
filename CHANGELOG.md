@@ -176,7 +176,14 @@ not bound, like the other variables that load code before the test.
 A run left unbound by such a variable gets a runner warning and a verdict
 that say to unset it, not to change the command or pass `--suite-command`.
 `python3 -E` and `python3 -I` no longer bind: they make Python ignore that
-fresh cache folder and read an in-tree `__pycache__` again.
+fresh cache folder and read an in-tree `__pycache__` again. A program the test
+starts with an environment of its own does not get the folder either, so
+before the test `ct.py run` also deletes the compiled files in the project's
+`__pycache__` folders that Git does not track (not in `.git`, `node_modules`
+or a virtual environment); a file it cannot delete refuses the run. A test
+file run as its own program whose first line gives Python `-E`, `-I` or another
+option the `python3 FILE` shape does not accept no longer binds either, and the
+reason for an unbound `-E`, `-I` or `-O` says what to change.
 
 A pass recorded with `ct.py run --suite-command` (through `ct.py run`,
 `ct-parallel.py`, `ct-run-all.py` or `ct-repeat.py --record`) no longer counts
