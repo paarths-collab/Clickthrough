@@ -222,7 +222,9 @@ no longer lists (removed or renamed); `--json` lists them under
 The Stop hook (`ct-hook.py`) also blocks once when nothing is stale or failing
 but the gate waits for a person to approve a test, or files it imports, that
 changed after its flow failed; it tells the agent to ask the user, not to
-approve it itself.
+approve it itself. It also blocks once when passes come from a command not
+bound to the flow's test file or from a suite command, which the gate does not
+count toward READY by default.
 
 `ct.py run` records in the receipt the project files outside the tests folder
 that the test imports (read statically, with their hashes, and the files whose

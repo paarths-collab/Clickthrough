@@ -148,6 +148,29 @@ class HookTest(unittest.TestCase):
             (root / 'value.txt').write_text('correct')
             self.assertNotIn('decision', self.hook(root))
 
+    def test_passes_the_gate_does_not_count_block_once_and_say_why(self):
+        # Nothing stale or failing, but the gate answers CANNOT TELL: a suite-command pass, and a pass from a
+        # command that is not bound to its test file (python3 -I here).
+        report = {'version': 1, 'verdict': 'CANNOT TELL (...)', 'errors': [], 'flows': [
+            {'id': 'F1', 'status': 'pass'}, {'id': 'F2', 'status': 'pass'}], 'regression_tests_changed': [],
+            'suite_command_passes': ['F1'], 'command_not_running_test_file': {'F2': ['python3', '-I', 'clickthrough-tests/F2.py']}}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ct = self.ready_project(root)
+            (ct / 'bin/ct-check.py').write_text(f'import json, sys\nprint(json.dumps({report!r}))\n')
+            (root / 'value.txt').write_text('correct\n')  # a new state, so the hook checks again
+            result = self.hook(root)
+            self.assertEqual(result.get('decision'), 'block', result)
+            self.assertIn('suite command: F1', result['reason'])
+            self.assertIn('not bound to the flow\'s test file: F2', result['reason'])
+            self.assertIn('--accept-suite-command', result['reason'])
+            self.assertEqual(self.hook(root), {})  # once per state
+            for key, value in (('suite_command_passes', []), ('command_not_running_test_file', {})):
+                report[key] = value
+            (ct / 'bin/ct-check.py').write_text(f'import json, sys\nprint(json.dumps({report!r}))\n')
+            (root / 'value.txt').write_text('correct')
+            self.assertNotIn('decision', self.hook(root))
+
     def test_checker_timeout_allows_and_says_unverified(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
