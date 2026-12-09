@@ -334,6 +334,28 @@ class HookTest(Project):
             with self.subTest(command=command):
                 self.assertTrue(self.denied('Bash', command=command))
 
+    def test_before_the_cap_dot_dot_globs_quotes_and_other_writers_do_not_get_past_the_shell_check(self):
+        self.set_tokens(1000)
+        for command in ('echo x > .clickthrough/runs/../bin/ct-check.py', 'cp /tmp/x .clickthrough/runs/../bin/ct-check.py',
+                        'echo {} > .claude/skills/../settings.json', 'echo {} > .claude/skills/../settings.local.json',
+                        'cp /tmp/x .clickthrough/b?n/ct-check.py', 'ln -sfn /tmp/x .clickthrough/bin',
+                        'echo x >.clickthrough/bin/ct.py', 'curl --output=.clickthrough/bin/ct.py u',
+                        'git --work-tree . clean -fdx', 'git stash push --al', 'git stash push --include-u',
+                        'git stash -uk', 'echo `rm -rf .clickthrough`', 'x=`rm -rf .clickthrough/runs`',
+                        'rm -rf .clickthrough>/dev/null', 'curl -o .clickthrough/bin/ct-check.py URL',
+                        'git checkout other -- .clickthrough/bin/ct-check.py', 'tar xf a.tar -C .clickthrough/bin',
+                        'unzip -o a.zip -d .clickthrough/bin', 'patch .clickthrough/bin/ct-check.py < p',
+                        'ed -s .clickthrough/bin/ct-check.py', 'python3 /tmp/e.py .clickthrough/bin/ct.py',
+                        '"rm" -rf .clickthrough', "'rm' -rf .clickthrough/runs", 'trash .clickthrough',
+                        'tar --remove-files -cf /tmp/x.tar .clickthrough', 'rm -rf .click""through',
+                        'rm -rf .click\\through'):
+            with self.subTest(command=command):
+                self.assertTrue(self.denied('Bash', command=command))
+        for command in ('python3.13 .clickthrough/bin/ct.py doctor', 'ls .clickthrough/bin', 'cat .clickthrough/bin/ct.py',
+                        'git stash pop --index', 'git status'):
+            with self.subTest(command=command):
+                self.assertFalse(self.denied('Bash', command=command))
+
     def test_status_says_reached_when_the_minute_cap_is_reached_and_tokens_cannot_be_measured(self):
         self.transcript = self.log('bare.jsonl', [assistant('a', stamp(1), usage=False)])
         result = self.budget('set', '--tokens', '1000', '--count', 'total', '--minutes', '30', '--by', 'Sam')

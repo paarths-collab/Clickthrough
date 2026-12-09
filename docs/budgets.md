@@ -90,15 +90,25 @@ hand; the installer does not add it.
   into the `bin/` folder through a symlinked folder. It also denies shell
   commands that name those files, in any letter case, run `ct-budget.py`
   other than `status`, run `git clean` or `git stash -a`/`-u` (with any git
-  options before the subcommand, such as `git -C . clean`), plainly write into
-  `.clickthrough/bin/` (`>`, `cp`, `mv`, `rm`, `tee`, `sed -i` and the like), or
+  options before the subcommand, such as `git -C . clean` or
+  `git --work-tree . clean`, and any prefix git accepts for `--all` or
+  `--include-untracked`), name `.clickthrough/bin/` in a command segment
+  other than by running a script there with python
+  (`python3 .clickthrough/bin/ct.py ...`) or in a read-only command (`cat`,
+  `ls`, `head`, `tail`, `wc`, `stat`, `file`, `grep`, `rg`, `diff`, `cmp`,
+  `test`, `echo`, `printf`, checksums) with no redirect into that folder, or
   plainly remove, move or chmod `.clickthrough`, `.clickthrough/runs`,
   `.clickthrough/bin` or `.claude` (`rm`, `rmdir`, `mv`, `rsync`, `chmod`,
-  `git rm`, `find ... -delete`). The verb counts anywhere in a command segment,
-  so `/bin/rm`, `env rm`, `sudo -u x rm`, `(rm ...)` and `then rm` count too.
-  Paths are compared after squeezing `//`, `/./` and `..` and expanding simple
-  braces; a glob that matches one of these folders (`.click*`, `.cl*/runs`) or
-  sits directly in one (`.clickthrough/runs/*.json`) counts as naming it.
+  `trash`, `tar --remove-files`, `git rm`, `find ... -delete`). Quotes and
+  backslashes are removed from every word first (`"rm"`, `\rm`,
+  `.click""through`), and a segment is also split at backticks, parentheses
+  and `>`. The verb counts anywhere in a command segment, so `/bin/rm`,
+  `env rm`, `sudo -u x rm`, `(rm ...)`, `` `rm ...` `` and `then rm` count
+  too. Each word is compared after squeezing `//`, `/./` and `..` and
+  expanding simple braces (also the value after `=`, as in `--output=PATH`); a
+  glob that matches one of these folders (`.click*`, `.cl*/runs`,
+  `.clickthrough/b?n`) or sits directly in one (`.clickthrough/runs/*.json`)
+  counts as naming it.
   That shell check reads the command text only. Before the cap, a command that
   hides the names (variables, string building, `cd` into the folder first,
   `xargs`, another language) or reaches them through a wider path (`rm -rf .`,
