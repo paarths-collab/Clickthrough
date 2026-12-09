@@ -114,6 +114,7 @@ whole list. The guides are in the Clickthrough repository's `docs/` folder; only
 | `ct-check.py` | validate the registry; `--require-ready` is the release gate | `docs/runner.md` |
 | `ct-history.py flows\|bugs\|snapshot` | stability over time; were fixes seen to work | `docs/history.md` |
 | `ct-prune.py` | list or delete old runs (run `ct-history.py snapshot` first) | `docs/retention.md` |
+| `ct-complaint.py new\|check` | start a complaint record; check its outcome against the receipts (`ct-repro`) | `docs/complaints.md` |
 | `ct-dashboard.py`, `ct-summary.py` | one-page view; pull-request summary | `docs/dashboard.md`, `docs/pull-requests.md` |
 | `ct.py init\|check\|verify` | configured browser journeys: faults, accessibility, several people, clock | `docs/quickstart.md`, `docs/multi-user.md` |
 | `ct-guard.py` | flag edits to reviewed test paths against a trusted base | `docs/quickstart.md` |

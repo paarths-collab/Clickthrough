@@ -112,6 +112,11 @@ class FixRecordTests(unittest.TestCase):
         self.assertIn("ct-history.py bugs --fail-on test_changed", text)
         self.assertIn("`ct-check.py` reports a fixed bug", text)
 
+    def test_repro_checks_the_complaint_before_reporting(self):
+        text = read("skills/ct-repro/SKILL.md")
+        self.assertIn("ct-complaint.py new", text)
+        self.assertIn("ct-complaint.py check <id>", text)
+
 
 class FailedFlowWalkTests(unittest.TestCase):
     """A failed flow is rerun once with a capture of every step; that capture can be its walk.

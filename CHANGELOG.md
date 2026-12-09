@@ -148,6 +148,14 @@ sentences nobody has recorded. A paraphrase is refused, a goal link alone is
 not a mapping, and ticket text is stored only as a hash unless `--keep-text`.
 It reads no code, contacts no ticket system and is not part of the gate.
 
+`ct-complaint.py` starts a complaint record (`new`, refused unless the
+complaints folder is Git-ignored) and `check`s it: a `reproduced` outcome needs
+a valid failing receipt for the linked flow in the named run, recorded after
+the complaint arrived, with evidence from that receipt and an executed failure
+on record. Links to flows and bugs are checked, and possible personal data is
+reported by field path only. It prints no complaint text and is not part of
+the gate.
+
 ### Migration
 
 Reinstall, convert P0 case cards to structured YAML, fill coverage.yaml, regenerate

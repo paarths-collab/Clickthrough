@@ -350,7 +350,8 @@ def candidates(text, source):
 
 
 EMAIL = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
-PHONE = re.compile(r"(?<![\w.-])\+?\(?\d[\d\s().-]{7,}\d(?![\w-])")
+PHONE = re.compile(r"(?<![\w/.:-])(?:\+\d{1,3}[\s.-]?)?\(?\d{2,4}\)?[\s.-]\d{3,4}[\s.-]\d{3,4}(?![\w/:-])"
+                   r"|(?<![\w/.:-])\+\d[\d\s().-]{7,}\d(?![\w/:-])")
 TOKEN_URL = re.compile(r"[?&](?:access_token|token|api_key|apikey|key|sig|signature|auth|password|secret|code)=[^&\s]{6,}",
                        re.I)
 
@@ -360,10 +361,8 @@ def privacy_problem(text):
     text = str(text)
     if EMAIL.search(text):
         return "email address"
-    for match in PHONE.finditer(text):
-        digits = re.sub(r"\D", "", match.group(0))
-        if 9 <= len(digits) <= 15 and not re.fullmatch(r"\d{4}-\d{2}-\d{2}", match.group(0).strip()):
-            return "phone number"
+    if PHONE.search(text):
+        return "phone number"
     if SECRET_TEXT.search(text):
         return "secret or token"
     if TOKEN_URL.search(text):
