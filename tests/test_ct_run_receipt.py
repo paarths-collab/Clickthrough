@@ -793,7 +793,8 @@ class BytecodeCacheClearingTest(unittest.TestCase):
             subprocess.run(['git', 'add', '-f', 'kept/__pycache__/x.cpython-311.pyc'], cwd=root, check=True)
             self.assertEqual(clear_bytecode_caches(root), [])
             left = sorted(n for n in names if (root / n).exists())
-            self.assertEqual(left, ['.venv/lib/__pycache__/dep.cpython-311.pyc', 'env2/lib/__pycache__/dep.cpython-311.pyc',
+            # env2 only claims to be a virtual environment (pyvenv.cfg): folders are skipped by name only.
+            self.assertEqual(left, ['.venv/lib/__pycache__/dep.cpython-311.pyc',
                                     'kept/__pycache__/x.cpython-311.pyc', 'node_modules/a/__pycache__/b.cpython-311.pyc',
                                     'pkg/__pycache__/notes.txt', 'pkg/legacy.pyc'])
 
