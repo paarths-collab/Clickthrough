@@ -1,0 +1,15 @@
+{
+  "id": "sample-app-hard",
+  "name": "Helpline",
+  "kind": "web",
+  "app": "sample-app-hard",
+  "workspace": "helpline",
+  "first_audit_key": "sample-app-hard.md",
+  "change_set_key": "change-sets.md",
+  "change_sets": ".",
+  "start": "npm run seed && npm start",
+  "verify": [
+    "node experiment/answer-key/verify-change-sets.js",
+    "NODE_PATH=<folder with playwright>/node_modules node experiment/answer-key/verify-sample-app-hard.js"
+  ]
+}
