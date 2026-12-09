@@ -17,7 +17,7 @@ credential.
 |---|---|
 | `experiment/runners/claude-code.py` | The runner adapter. Reads one request from `run-cohort.py`, runs one isolated `claude -p` session, prints the reply. |
 | `experiment/runners/fake-claude.py` | A stand-in for `claude` with no model and no cost, for tests and the rehearsal. |
-| `experiment/runners/rehearse.py` | The whole pipeline end to end with the fake: workspaces, cohort, cost, scoring, summary. |
+| `experiment/runners/rehearse.py` | The whole pipeline end to end with the fake: workspaces, cohort, cost, contamination audit, scoring, summary. |
 | `experiment/runners/estimate-budget.py` | Worst-case spend and time from the caps. |
 | `experiment/run-cost.py` | Tokens, time, a dated timeline of tool calls, test executions and models, from the session logs. |
 | `sandbox/agent/Dockerfile` | The image the agent runs in for container isolation. |
@@ -84,10 +84,11 @@ python3 experiment/run-cohort.py --runs 3 \
 
 ### What a run does
 
-1. Makes `<artifacts_dir>/<time>-<condition>-<id>/` with an empty
-   `claude-config/` and `home/`, and copies the MCP file there.
+1. Makes `<artifacts_dir>/<time>-<id>/` with an empty `claude-config/`
+   and `home/`, and copies the MCP file there. The folder name does not say
+   the condition: on the host it is the session's `HOME`.
 2. Reads `claude --version` and records it.
-3. Runs `claude -p <prompt> --output-format json --session-id <new uuid>
+3. Runs `claude -p <prompt> --output-format stream-json --verbose --session-id <new uuid>
    --model ... --effort ... --max-budget-usd <cap> --permission-mode ...
    --permission-prompts none --setting-sources project,local
    --strict-mcp-config --mcp-config <copy>` plus the tool lists, in the
@@ -98,8 +99,14 @@ python3 experiment/run-cohort.py --runs 3 \
    it kills whatever is left in the group, such as a dev server or a browser
    the agent started.
 5. Finds the session log as `claude-config/projects/*/<uuid>.jsonl` and
-   keeps `result.json` (the CLI's raw output), `stderr.txt`, `command.json`
-   (the argv and the environment variable names) and `reply.json`.
+   keeps `output.jsonl` (the CLI's raw output), `result.json` (its last
+   message, the result object), `stderr.txt`, `command.json` (the argv and
+   the environment variable names) and `reply.json`.
+
+`stream-json` is used rather than `json` because its first message, the
+init message, is the only place the CLI lists every tool the session can
+call, MCP and browser tools included. Its last message is the same result
+object `--output-format json` prints. The CLI requires `--verbose` with it.
 
 The reply has the fields `run-cohort.py` reads and a record of the run:
 
@@ -107,12 +114,22 @@ The reply has the fields `run-cohort.py` reads and a record of the run:
 |---|---|
 | `answer` | The result text, or empty when the CLI gave none. |
 | `harness` | `claude-code-headless` and the version Claude Code reported. |
+| `effort` | The `--effort` the session was started with. |
+| `tools` | The sorted names of every tool the session could call, read from the init message; null when the CLI printed none. |
+| `environment` | The container image id, or with host isolation `host <system> <release> <machine>`. A host description shows that two runs were on the same kind of machine, not on the same setup; only the container gives an exact identifier. |
 | `model` | The configured model. `models_reported` lists the models the CLI's result names; `run-cost.py` adds the models in the log. |
 | `tokens` | Always null: the result's usage covers only the main loop, so `run-cohort.py` takes tokens from the session log. |
 | `cost_usd` | The CLI's `total_cost_usd`, or null when it reported none, the output was not JSON, or the run timed out. Never 0 for unknown. |
 | `session_log` | The log path, or null. |
 | `status` | `ok`, `error` (with `subtype`, such as `error_max_budget_usd`) or `timeout`. |
-| `settings`, `isolation`, `claude_version`, `artifacts` | Everything above, plus the SHA-256 of the config and of the MCP file, so two conditions can be shown to have had the same ones. |
+| `settings`, `isolation`, `claude_version`, `artifacts` | Everything above, plus the SHA-256 of the config and of the MCP file, so two conditions can be shown to have had the same ones. `isolation` also has the MCP servers and their status from the init message, and `workspace_in_session`, the workspace path the session saw (`/workspace` in a container), which `audit-run.py` needs to read a container's log. |
+
+`audit-run.py` compares `effort`, `tools` and `environment` across the
+cohort and marks a run that did not record one `unknown`
+(`docs/benchmark-integrity.md`, section 2). `run-cohort.py` copies the
+session log, with its `<session>/` folder of subagent logs and stored tool
+results, into the run's `session/` folder, so the audit and the published
+results need nothing from `artifacts_dir`.
 
 `run-cohort.py` stops the cohort after a reply with an unknown cost, a cost
 over the cap or no answer, as it does for any runner.
@@ -163,10 +180,13 @@ What host isolation does **not** do:
   stops that.
 - A process that starts its own session (`setsid`, a daemon) escapes the
   process-group kill.
-- The workspace path appears in the agent's context. `run-cohort.py` names
-  its temporary folders `ct-cohort-<condition>-...`, so on the host the
-  agent can see which condition it is in. In a container the workspace is
-  always `/workspace`.
+- The workspace path appears in the agent's context. `run-cohort.py` puts
+  each workspace alone in a folder named `ws-<random>` and keeps the
+  manifest in the results folder until the cohort is over, so neither the
+  path nor its neighbours say the condition. The agent can still list
+  `/tmp` (or wherever the workspaces are) and see the other runs' folders;
+  doing so is contamination under the audit. In a container the workspace
+  is always `/workspace`.
 
 ### Container isolation
 
@@ -252,13 +272,13 @@ the answer key and `score-run.py`.
 | Precision | `(found + extra_real) / (found + extra_real + false_alarms)`. | Scoring | Yes. |
 | False READY verdicts | Runs whose report says or implies ready while a P0 problem exists (`wrong_ready = yes`). | Scoring | Yes. |
 | Missed regressions | Repeat audits: planted regressions in the change set the report does not describe, `truth_total - found` with the change-set key. | Scoring | Yes. |
-| Reproducible findings | Of the confirmed findings, those whose report gives steps that, followed by the scorer on the same product commit, show the failure. | Scoring-time input | No. `found_with_evidence` is a different thing (shown by running the product). Needs a sheet field per finding. |
-| Time to first confirmed bug | Seconds from the first log entry to the first timeline entry in which the agent states a finding the scorer confirmed. | Session log (`run-cost.py` `timeline`) plus scoring-time input | The timeline is in. The scorer must name the entry, since the logs cannot tell which statement is a confirmed finding. |
+| Reproducible findings | Of the confirmed findings, those whose report gives steps that, followed by the scorer on the same product commit, show the failure. | Scoring-time input | Scorecard `reproduced_findings`, a count the scorer fills under `columns`; `score-run.py` refuses more than `found + extra_real`. `found_with_evidence` is a different thing (shown by running the product). |
+| Time to first confirmed bug | Seconds from the first log entry to the first timeline entry in which the agent states a finding the scorer confirmed. | Session log (`run-cost.py` `timeline`) plus scoring-time input | Scorecard `seconds_to_first_finding`: the scorer picks the entry, since the logs cannot tell which statement is a confirmed finding, and `score-run.py row --cost` refuses a value that is not the `seconds` of a timeline entry. |
 | Repeat-audit time | `wall_minutes` (and `active_minutes`, gaps over 5 minutes left out) of runs with `audit_index` 2 or more. | Session log, manifest | Yes. |
 | Tokens per confirmed bug | `total` tokens (input + output + cache creation + cache read, unweighted) / confirmed bugs; undefined when none was confirmed. | Session log and scoring | Yes (`tokens_per_confirmed_issue`). Also compare the token kinds. |
-| Compute cost per verified change | `cost_usd` / verified changes. A "verified change" is not yet defined (see open decisions). | Runner reply, scoring | No. `cost_usd` is in `run.json` but not in the scorecard, and the definition needs the owner. |
-| Unnecessary tests executed | Test executions (`run-cost.py` `test_executions`) the scorer judges not needed for the change. | Session log plus scoring-time input | Counts are in; "unnecessary" needs the scorer or a list of the tests each change affects. |
-| Human review effort | Minutes a reviewer spends checking a report's findings, recorded by the reviewer. | Manual | No. Not in any log; needs a scorecard field. |
+| Compute cost per verified change | `cost_usd` / verified changes. A "verified change" is not yet defined; that is for the product owner. | Runner reply, scoring | Partly. `cost_usd` is in the scorecard and `ct-benchmark.py` reports dollars per confirmed issue (`cost_usd_per_confirmed_issue`); "per verified change" needs a definition from the owner. A subscription token's `cost_usd` is an estimate, not money spent. |
+| Unnecessary tests executed | Test executions (`run-cost.py` `test_executions`) the scorer judges not needed for the change. | Session log plus scoring-time input | Scorecard `unnecessary_tests`, a count the scorer fills; `score-run.py row --cost` refuses more than the logged test executions. |
+| Human review effort | Minutes a reviewer spends checking a report's findings, recorded by the reviewer. | Manual | Scorecard `review_minutes`, filled by the reviewer; blank is unknown. |
 
 The log-derived parts are in `run-cost.py`, each with its definition in its
 output:
@@ -282,24 +302,40 @@ python3 experiment/runners/rehearse.py --out <new folder outside this checkout>
 
 It needs Python 3.11+ with PyYAML, the same as `score-run.py`. It puts the
 fake `claude` first on `PATH`, stops if `claude --version` is not the
-fake's, and then runs the real tools: `run-cohort.py` builds four
-workspaces and calls the real adapter for each, `run-cost.py` reads each
-session log, `score-run.py` builds and checks a sheet (filled as for a
-report with no findings), and `ct-benchmark.py` summarises. The
-credential variable is set to a dummy value the fake never reads. A run
-on a clean checkout ends like this (paths shortened):
+fake's, and then runs the real tools: `run-cohort.py` builds six
+workspaces (three runs per condition) and calls the real adapter for each,
+`run-cost.py` reads each copied session log, `audit-run.py` audits the
+cohort from its run folders and must find every run clean and the cohort
+comparable, `score-run.py` builds and checks a sheet (filled as for a
+report with no findings), and `ct-benchmark.py` summarises with the audit
+as its exclusion list. The credential variable is set to a dummy value the
+fake never reads. A run on a clean checkout ends like this (paths and long
+lines shortened):
 
 ```text
 == 3. per run: adapter reply, session log, run-cost
 01-baseline: status ok, cost_usd 0, harness 'claude-code-headless 0.0.0 (fake Claude Code)', tokens 4575,
-  wall_minutes 1.0, timeline entries 5, test executions 2 (1 failed), models {'fake-model': 4}, mcp sha256 24bafb3d9aaf
-02-skills: status ok, cost_usd 0, ... mcp sha256 24bafb3d9aaf
+  ... effort low, 9 tools, environment 'host Darwin 27.2.0 arm64', session log copied ['<uuid>.jsonl']
+02-skills: status ok, cost_usd 0, ...
 ...
-== 5. summary
-  "comparison_ready": true,
-  "difference_skills_minus_baseline": {"confirmed_issues": 0.0, ... "tokens": 0.0, "wrong_ready": 0.0}
-rehearsal complete: 4 runs, no model called, everything under <folder>
+== 4. audit: contamination and equal settings, from the run folders alone
+01-baseline: clean
+02-skills: clean
+03-skills: clean
+04-baseline: clean
+05-baseline: clean
+06-skills: clean
+cohort: comparable
+...
+== 6. summary, with the audit as the exclusion list
+    "comparison_ready": true,
+    "difference_skills_minus_baseline": {"confirmed_issues": 0, "cost_usd": 0.0, ... "wrong_ready": 0}
+rehearsal complete: 6 runs, no model called, everything under <folder>
 ```
+
+`tests/test_benchmark_pipeline.py` does the same cohort in the test suite
+and also adds one forbidden action (a read of an answer key) to one run's
+copied log, which must make that run, and only that run, contaminated.
 
 The rehearsal's rows say `fake` in `harness` and `model`. Never copy them
 into `experiment/scorecard.csv`.
@@ -346,10 +382,17 @@ echo '{"prompt": "Run `echo ok` with Bash. Then give the code word, and list eve
 
 Do it once with `"isolation": "host"` and once with `"container"`. Check:
 
-1. `result.json` has `result`, `total_cost_usd`, `session_id`, `is_error`,
-   `subtype` and `modelUsage`, and `session_id` equals the one the adapter
-   chose. The adapter's field names come from the SDK documentation, not
-   from a real CLI run.
+1. `output.jsonl` starts with an init message (`type` `system`, `subtype`
+   `init`) whose `tools` lists the built-in tools and the browser MCP tools,
+   and `mcp_servers` shows the browser server connected; `result.json` has
+   `result`, `total_cost_usd`, `session_id`, `is_error`, `subtype` and
+   `modelUsage`, and `session_id` equals the one the adapter chose. The
+   adapter's field names come from the SDK documentation, not from a real
+   CLI run. Also check whether `tools` differs between a workspace with the
+   pack installed and one without (for example a `Skill` tool present only
+   when skills exist): `audit-run.py` requires the tool list to be equal
+   across conditions, so a difference the pack itself causes would mark
+   runs contaminated, and needs a decision before any cohort.
 2. The session log is at `claude-config/projects/*/<session id>.jsonl`, and
    `python3 experiment/run-cost.py <log>` gives non-null tokens, the
    configured model under `models`, and a timeline with the Bash call and
@@ -375,10 +418,12 @@ and then the pilot cohort.
 ## What is not verified
 
 - Every statement about the real `claude` binary beyond `claude --help`
-  (version 2.1.337): the JSON result fields, the session log location and
+  (version 2.1.337): the stream-json init message and its `tools` and
+  `mcp_servers` fields, the JSON result fields, the session log location and
   name, the exit code when the cap is hit, and whether the project
   configuration loads under `--setting-sources project,local` with an empty
-  config folder. The confirmation run checks each.
+  config folder. The confirmation run checks each. No real Claude Code
+  session has been run through the adapter, and no cohort of any kind.
 - Nothing in `sandbox/agent/` has been built or run: the image build, the
   `@playwright/mcp` binary name and flags, the internal network, the proxy
   inside Docker and the DNS behaviour.

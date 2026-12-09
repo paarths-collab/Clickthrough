@@ -250,3 +250,22 @@ with such an uncommitted change, while untracked tool caches and the root
 `.mcp.json` no longer count as changes. `ct.py` accepts `--project` after any
 command. `ct-approve.py list` shows test approvals and the changed tests
 waiting for one. The Stop hook checks again when a shared test helper changes.
+
+Benchmark tooling for a longitudinal comparison of standalone Claude Code (A),
+the pack with nothing carried (B, condition `pack` on repeat audits) and the
+pack with accumulated state (C): a project registry and revision ladder
+(`docs/clickthrough-bench.md`), a headless Claude Code runner with per-session
+isolation and a zero-cost rehearsal (`docs/benchmark-runner.md`), and an
+analysis plan fixed before any result, with a contamination audit
+(`experiment/audit-run.py`) and blind scoring (`experiment/blind-score.py`)
+(`docs/benchmark-integrity.md`). The runner records effort, the session's tool
+list and the environment; cohort workspaces no longer name their condition, the
+manifest stays out of the agent's reach, the order inside each block rotates,
+the runner's process group is killed on timeout, and session logs are kept in
+the run folder. A comparison now needs three clean runs per condition;
+`ct-benchmark.py --exclusions` leaves out runs the audit did not mark clean.
+The scorecard gains `known_change_set`, `integrity_total`, `integrity_failures`,
+`cost_usd`, `reproduced_findings`, `seconds_to_first_finding`,
+`unnecessary_tests` and `review_minutes`, each reported on its own. None of it
+has been run against the real Claude Code or in a container, and no cohort has
+been run.

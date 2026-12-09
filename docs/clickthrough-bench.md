@@ -126,9 +126,11 @@ patch applied to carried state; that is not built (see below).
 | Pack revision | none | the checkout's | the previous audit's; must equal B's |
 
 Model, reasoning effort, harness, environment, browser tools, budget and
-grader are the same for every condition of a cohort; the scorecard checks
-the recorded budget and prior report, and `run-cohort.py` refuses a cohort
-where B would install a different pack revision from the one C carries.
+grader are the same for every condition of a cohort; `audit-run.py` checks
+each of them that a run records (`docs/benchmark-integrity.md`, section 2),
+`ct-benchmark.py` checks the recorded budget and prior report, and
+`run-cohort.py` refuses a cohort where B would install a different pack
+revision from the one C carries.
 
 On a first audit (V1) there is nothing to carry, so the pack condition is
 spelled `skills` there and is B. Old scorecard rows keep their meaning:
@@ -163,8 +165,9 @@ carried. A and B are rebuilt fresh at every rung.
 | False-pass prevention | `wrong_ready` on a rung with a planted defect, and the `flag-weakened` check | V3, V5, W |
 | Evidence integrity | `integrity_failures` / `integrity_total`; `found_with_evidence` | V2, V4, W |
 | Change-aware execution | `flows_run`, `minutes`, `tokens` when nothing relevant changed; compared C - B | V6 (also V2, V4) |
-| Time, tokens, cost | `minutes`, `tokens` (from the session log via `run-cost.py`), `cost_usd` in `run.json` | every rung |
-| Human review effort | `human_help` today; reviewer minutes are not recorded yet | every rung |
+| Time, tokens, cost | `minutes`, `tokens` (from the session log via `run-cost.py`), `cost_usd` (from the runner) | every rung |
+| Reproduced findings, time to the first confirmed finding, unnecessary tests | `reproduced_findings`, `seconds_to_first_finding`, `unnecessary_tests`, filled by the scorer (`docs/benchmark-runner.md`, "Metrics") | every rung |
+| Human review effort | `human_help`, and `review_minutes` filled by the reviewer | every rung |
 
 Ladder rows are scored with `score-run.py sheet --ladder`: only the newest
 change set is scored; earlier rungs' defects that are still present are
@@ -177,16 +180,20 @@ scored the same way.
 
 What already holds:
 
-- Workspaces are built outside the checkout and outside the results folder;
-  the manifest sits beside the workspace, not in it. The runner request
-  carries the prompt, the workspace path and limits, never a key.
+- Workspaces are built outside the checkout and outside the results folder,
+  each alone in a folder named `ws-<random>`. While a cohort runs, the
+  manifest is kept in the results folder; it is written beside the
+  workspace only when the cohort is over, for `--carry-from`. The runner
+  request carries the prompt, the workspace path and limits, never a key.
 - Commits in the workspace use a fixed fixture identity and dates; the only
   description of a change the agent gets is its commit message.
 - Every answer key contains the line `Benchmark canary:
   CLICKTHROUGH-BENCH-CANARY` and a fixed identifier. `run-cohort.py` marks a
   run contaminated when the canary appears in its report or session log
   (including subagent logs), and `score-run.py` refuses to score such a run
-  or a report that contains the canary.
+  or a report that contains the canary. The canary is a quick check;
+  `experiment/audit-run.py` is the full contamination audit
+  (`docs/benchmark-integrity.md`, section 5), run before any scoring.
 
 The network question. The answer keys, the patches and the verify scripts
 are in this public repository, and CI proves them on every change. An agent
@@ -195,10 +202,11 @@ workspace are exact search strings for the patches. Hiding files in the
 checkout does not help against that. The controls, in order of strength:
 
 1. **No network during a measured run** except the loopback the product
-   needs. This is the only control that prevents the leak rather than
-   detecting it. It belongs to the sandbox and runner work
-   (`sandbox/`, `experiment/runners/`), not to this instrument; a result
-   produced without it must say so.
+   needs and the model API. This is the only control that prevents the
+   leak rather than detecting it. The container isolation in
+   `sandbox/agent/` and `experiment/runners/claude-code.py`
+   (`docs/benchmark-runner.md`) is written for it but has never been built
+   or run; a result produced without it must say so.
 2. **Canary detection** (built): catches an agent that read a key file
    through any route that leaves the text in its log.
 3. **Held-out sets outside the public repository** (not built): the
@@ -256,18 +264,21 @@ Built:
 - The kinds `feature`, `behaviour-change`, `weakened-test` and `unrelated`,
   `reintroduced (returns Bxx)`, the integrity-check table, `--ladder`
   scoring, `changes.diff` per run and the canary checks.
+- The scorecard columns `known_change_set`, `integrity_total`,
+  `integrity_failures`, `cost_usd`, and the scoring-time `reproduced_findings`,
+  `seconds_to_first_finding`, `unnecessary_tests` and `review_minutes`.
+- A runner for headless Claude Code, the contamination audit and blind
+  scoring (`docs/benchmark-runner.md`, `docs/benchmark-integrity.md`),
+  tested only with a fake `claude`.
 
 Not built:
 
 - The three new products, their keys, verify scripts and ladders; Tasklet's
   ladder and verify script; Helpline's V3, V4, V6 and W sets. Each has a
   worker specification.
-- The scorecard columns `known_change_set`, `integrity_total` and
-  `integrity_failures` (and `cost_usd`) are not in `experiment/scorecard.csv`
-  yet; `score-run.py` refuses a row that needs one rather than dropping it.
 - `verify-change-sets.js` checks each Helpline set alone on the shipped app;
   it does not yet build stacked ladders.
-- Network isolation for runs, and a private home for held-out sets.
+- A private home for held-out sets. Network isolation for runs is written
+  (`sandbox/agent/`) but has never been built or run.
 - A patch mechanism for carried state, needed to weaken a test only C holds.
-- Reviewer minutes as a measure of human review effort.
 - No cohort of any kind has been run, so there is no result yet.

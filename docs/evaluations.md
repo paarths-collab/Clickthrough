@@ -5,13 +5,26 @@ The hard demo's baseline and treatment both found 25/25 planted issues. They use
 different commit IDs, and the notes record prompt/triggering limitations.
 
 Use `experiment/protocol.md` with fresh sessions, hidden answer keys, the same
-product commit, harness and model, and at least two runs per condition. Keep the
+product commit, harness and model, and at least three runs per condition. Keep the
 product revision separate from commits that only install the pack. Record
 `audit_index` (1 for initial audit, 2+ for repeat audits), pack revision, budget,
 confirmed findings, false alarms, wrong readiness, time, tokens and human help.
 Do not combine initial and repeat-audit costs. Test supported harness activation
 separately from explicitly loading the skill. Include a real project and API/CLI
 products before generalizing from the bundled web demos.
+
+Three documents describe the benchmark in full:
+
+- [Clickthrough-Bench](clickthrough-bench.md): the longitudinal benchmark
+  over several projects and a ladder of revisions, the three conditions
+  (A `baseline`, B `pack`, C `skills` on a repeat audit), and what is built.
+- [The benchmark runner](benchmark-runner.md): the headless Claude Code
+  adapter, how each session is isolated, the credential, the metrics and
+  where each comes from, a zero-cost rehearsal and the confirmation run.
+- [Benchmark integrity](benchmark-integrity.md): the analysis plan, fixed
+  before any result: the questions, what must be equal, trials,
+  contamination, exclusions, blind scoring and publication. Where the other
+  documents or the tools disagree with it, it decides.
 
 ```bash
 python3 scripts/ct-benchmark.py experiment/scorecard.csv
@@ -22,15 +35,26 @@ and, for the skills condition, pack revision (the `pack_revision` column; the
 baseline has no pack). Skills runs of different pack revisions are separate
 cohorts and are never pooled. A blank revision, as in every row recorded before
 the column existed, is reported as "pack revision unknown" and is not
-comparable. It reports medians, cost per confirmed issue (tokens and minutes
-per found or extra real issue) and, for repeat audits, totals of regressions
-caught and missed, false alarms and wrong verdicts. First audits (`audit_index`
-1 or blank) and repeat audits are listed separately and never pooled.
+comparable. It reports each metric on its own, as the median and as every
+run's value, never combined into one score: cost per confirmed issue (tokens,
+minutes and dollars per found or extra real issue), the scoring-time measures
+(`reproduced_findings`, `seconds_to_first_finding`, `unnecessary_tests`,
+`review_minutes`) and, for repeat audits, totals of regressions caught and
+missed, false alarms and wrong verdicts. A blank value is unknown: it is left
+out of medians and makes a total null. First audits (`audit_index` 1 or blank)
+and repeat audits are listed separately and never pooled.
+
+`--exclusions <cohort>/audit.json` (the saved output of
+`experiment/audit-run.py <cohort> --json`) leaves out every run the audit did
+not mark clean and lists it with its verdict and evidence; `--resolutions`
+takes the list a person wrote for the audit's unknown runs (`<run_id>
+clean|excluded <reason>`; only an unknown run can be resolved as clean).
 
 It labels a cohort as not comparison-ready, and says why, when it has fewer than
-two runs per condition, unequal or (for repeat audits) unrecorded budgets,
+three clean runs per condition, unequal or (for repeat audits) unrecorded budgets,
 unequal or missing `prior_run` (both conditions must get the same prior report),
-or an unknown pack revision. Repeat cohorts are marked `measurement: true` only
+an unknown pack revision, or an audit that found the cohort itself not
+comparable. Repeat cohorts are marked `measurement: true` only
 when their change set is listed as held-out in
 `experiment/answer-key/change-sets.md`. Dev sets and sets missing from that file
 are still summarized but marked `measurement: false` and never pooled. Only
@@ -39,8 +63,11 @@ totals.
 
 A scorecard row that contradicts itself stops the summary with exit code 2 and
 the run id: `found` above `truth_total`, `missed` other than `truth_total -
-found`, `found_with_evidence` above `found`, `wrong_ready` not yes or no, or
-`condition` not baseline or skills. Blank numbers stay unknown, not zero.
+found`, `found_with_evidence` above `found`, `reproduced_findings` above the
+confirmed findings, a negative number, `wrong_ready` not yes or no, or
+`condition` other than baseline, pack or skills (pack is only valid on a repeat
+audit; on a first audit the pack with nothing carried is skills). Blank numbers
+stay unknown, not zero.
 
 ## Repeat audits
 
@@ -62,8 +89,14 @@ audits after a change") has the procedure. The instrument:
   benign sets change nothing the probes can observe.
 - `experiment/run-cohort.py`: runs one cohort headless through a runner command
   you supply (no default runner, model or account). It has the same cost rules
-  as `ct-evals.py` and a reference Claude Code runner; see
-  `experiment/protocol.md`, "Running a cohort headless".
+  as `ct-evals.py`; see `experiment/protocol.md`, "Running a cohort headless".
+  `experiment/runners/claude-code.py` is a runner for headless Claude Code,
+  described in [the benchmark runner](benchmark-runner.md); it has only been
+  run against a fake `claude`.
+- `experiment/audit-run.py`: checks every finished run for contamination and
+  the cohort for unequal settings, before any report is scored.
+  `experiment/blind-score.py` hands the reports to scorers without their
+  condition. Both are described in [benchmark integrity](benchmark-integrity.md).
 - `experiment/score-run.py`: builds the score sheet from the answer key and
   refuses quotes that are not in the report.
 

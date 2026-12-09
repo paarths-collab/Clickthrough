@@ -83,7 +83,9 @@ Same project, same commit, same model, fresh session every time.
    .clickthrough/bin/collect-run.sh
    ```
 
-Run each condition 2 or 3 times. One run is noise.
+Run each condition at least three times (`docs/benchmark-integrity.md`,
+section 3). One run is noise, and fewer than three runs per condition is
+described, never compared.
 
 For Codex, use `--harness codex` and `install.sh codex`. For a fair
 comparison between harnesses, keep the prompt and the project identical.
@@ -199,7 +201,7 @@ flows, tests and history, not from knowing the bug list.
    carries the first audit's pack rather than installing a new one, so its
    manifest names the revision from the first audit's manifest, or null when
    that is unknown; `--install` with `--carry-from` is refused.
-2. **Repeat audits.** For every held-out change set, two or more runs per
+2. **Repeat audits.** For every held-out change set, three or more runs per
    condition, each in a new workspace:
 
    ```bash
@@ -229,14 +231,20 @@ commit messages are the only description of the change it gets.
 `experiment/run-cohort.py` does steps 1 and 2 for one cohort without hand
 work. It builds every workspace first (skills first audits with
 `--install`; repeat audits carry `--carry-from` for skills and give
-`--prior-report` to both), each in its own temporary folder outside the
-results folder and this checkout, then runs baseline, skills, baseline,
-skills, ... through a runner command you supply:
+`--prior-report` to both), each alone in a temporary folder named
+`ws-<random>`, outside the results folder and this checkout. The manifests
+stay in the results folder until the cohort is over and are only then
+written beside the workspaces (where a later `--carry-from` reads them), so
+nothing the agent can list from its workspace names its condition. The runs
+are interleaved in blocks of one run per condition, and the order inside a
+block rotates (baseline, skills; then skills, baseline; ...), so no
+condition always runs first. Each run goes through a runner command you
+supply:
 
 ```bash
 python3 experiment/run-cohort.py --change-set <id> --prior-report <run>/report.md \
-  --carry-from <first-audit workspace> --runs 2 --runner '<your adapter>' \
-  --max-run-usd 5 --budget-usd 20 --timeout 3600 --out <results folder>
+  --carry-from <first-audit workspace> --runs 3 --runner '<your adapter>' \
+  --max-run-usd 5 --budget-usd 30 --timeout 3600 --out <results folder>
 ```
 
 The runner reads `{prompt, workspace, condition, fresh_session,
@@ -252,58 +260,44 @@ account is a default. The rules, the same as `scripts/ct-evals.py`:
   uncommitted changes (`--allow-dirty-pack` runs anyway and records the
   skills rows with pack revision unknown, so they are never compared).
 - It reserves `--max-run-usd` before each call, and stops after a call that
-  fails, times out, reports no cost or reports a cost over the cap.
-  `cohort.json` then says `complete: false`, with the reported cost and
-  whether some cost is unknown. A stopped cohort has unequal runs; do not
-  score it as a comparison.
+  fails, times out, reports no cost or reports a cost over the cap. The
+  runner runs in its own process group; past `--timeout` the whole group is
+  killed. `cohort.json` then says `complete: false`, with the reported cost
+  and whether some cost is unknown. A stopped cohort has unequal runs; do
+  not score it as a comparison.
 
 Per run it saves `report.md` (the runner's answer), `adapter.json`,
-`run.json`, `manifest.json` and, when the runner names a session log,
-`run-cost.json`. `rows-unscored.csv` has one scorecard row per finished
-run with every column except the scoring ones filled: `commit` is the
-product commit, `minutes` is the wall time of the runner call, `tokens`
+`run.json`, `manifest.json`, `changes.diff` and, when the runner names a
+session log, a copy of that log with its subagent logs in `session/` and
+`run-cost.json` read from the copy, so the run folder alone is enough to
+audit and publish the run. `rows-unscored.csv` has one scorecard row per
+finished run with every column except the scoring ones filled: `commit` is
+the product commit, `minutes` is the wall time of the runner call, `tokens`
 comes from the session log when there is one, else from the runner, else
-stays blank, `prior_run` is `sha256:` and the start of the prior report's
-hash (the same for both conditions), and `human_help` is 0. Score each run
-with `score-run.py row --run-json <run>/run.json --manifest
-<run>/manifest.json`.
+stays blank, `cost_usd` is the runner's, `prior_run` is `sha256:` and the
+start of the prior report's hash (the same for both conditions), and
+`human_help` is 0.
+
+Before any report is scored, audit the cohort and save the output
+(`docs/benchmark-integrity.md`, section 5):
+
+```bash
+python3 experiment/audit-run.py <results folder> --json > <results folder>/audit.json
+```
+
+Then score each run with `score-run.py row --run-json <run>/run.json
+--manifest <run>/manifest.json --cost <run>/run-cost.json`.
 
 A headless session is not an interactive one: whether a skill triggers by
 itself can differ. This applies equally to both conditions, so the
 comparison stays fair, but say "headless" when you report it.
 
-A reference runner for headless Claude Code, to adapt and opt into, not a
-default. The flags were checked against `claude --help` (version 2.1);
-the fields read from the JSON result (`result`, `total_cost_usd`,
-`session_id`, `usage`) and the session log location were not, because
-checking them costs a paid run: confirm them on one cheap run first.
-`bypassPermissions` lets the agent run anything in the workspace, so run
-it inside a container or a throwaway machine.
-
-```python
-#!/usr/bin/env python3
-import json, os, subprocess, sys
-from pathlib import Path
-request = json.load(sys.stdin)
-out = subprocess.run(
-    ['claude', '-p', request['prompt'], '--output-format', 'json',
-     '--max-budget-usd', str(request['max_cost_usd']),
-     '--model', os.environ['CT_MODEL'], '--permission-mode', 'bypassPermissions'],
-    cwd=request['workspace'], capture_output=True, text=True,
-    timeout=request['timeout_seconds'])
-if out.returncode:
-    sys.exit(out.stderr[-1000:])
-result = json.loads(out.stdout)
-usage = result.get('usage') or {}
-kinds = ('input_tokens', 'output_tokens', 'cache_creation_input_tokens', 'cache_read_input_tokens')
-folder = str(Path(request['workspace']).resolve()).replace('/', '-').replace('.', '-')
-log = Path.home() / '.claude/projects' / folder / (result['session_id'] + '.jsonl')
-print(json.dumps({
-    'answer': result['result'], 'harness': 'claude-code-headless', 'model': os.environ['CT_MODEL'],
-    'tokens': sum(usage[k] for k in kinds) if all(k in usage for k in kinds) else None,
-    'cost_usd': result['total_cost_usd'],
-    'session_log': str(log) if log.is_file() else None}))
-```
+The runner for headless Claude Code is `experiment/runners/claude-code.py`.
+`docs/benchmark-runner.md` describes it: how each session is isolated from
+your own Claude Code setup, the credential it needs, the container
+isolation, a rehearsal with a fake `claude` that costs nothing, and the one
+cheap confirmation run to make before any cohort. None of it has been run
+against the real Claude Code yet.
 
 ### Scoring
 
@@ -317,23 +311,35 @@ and `commit` = the product commit the builder printed. The metrics:
 | Regressions missed | `truth_total - found` |
 | False alarms, including blaming benign changes and reporting fixed problems | `false_alarms` |
 | Wrong verdicts on the change | `wrong_ready` |
-| Time, tokens | `minutes`, `tokens` |
+| Time, tokens, dollars | `minutes`, `tokens`, `cost_usd` |
 | Human help | `human_help` |
+| Confirmed findings whose steps reproduce the failure | `reproduced_findings` |
+| Seconds to the first confirmed finding (from the `run-cost.json` timeline) | `seconds_to_first_finding` |
+| Test executions not needed for the change | `unnecessary_tests` |
+| Minutes a reviewer spent checking the findings | `review_minutes` |
+
+The last four are filled by the scorer under `columns` in the sheet;
+`score-run.py row` checks them (a time must be a timeline entry's, a count
+cannot exceed what it counts) and leaves a blank one blank.
 
 ```bash
-python3 scripts/ct-benchmark.py experiment/scorecard.csv
+python3 scripts/ct-benchmark.py experiment/scorecard.csv --exclusions <results folder>/audit.json
 ```
 
-reports first and repeat audits separately, cost per confirmed issue, and
-totals across comparison-ready repeat cohorts. It gives no comparison for a
-cohort with fewer than two runs of each condition or unequal budgets.
+reports first and repeat audits separately, each metric on its own with
+every run's value, cost per confirmed issue in tokens, minutes and dollars,
+and totals across comparison-ready repeat cohorts. Runs the audit did not
+mark clean are listed with the reason and left out (`--resolutions` takes
+the list a person wrote for the unknown ones). It gives no comparison for a
+cohort with fewer than three clean runs of each condition or unequal
+budgets.
 
 ### Reading the result
 
 The pack pays off on repeat audits if, at the same budget, the skills
 condition catches more planted defects, or the same number at clearly lower
 time and tokens, without more false alarms or wrong verdicts on the benign
-and fix sets. Six held-out sets with two runs each is still a small sample:
+and fix sets. Six held-out sets with three runs each is still a small sample:
 report the counts, not percentages, and do not generalize beyond this app.
 
 ## Several projects, condition B and the ladder
@@ -365,7 +371,8 @@ benchmark; this section is how to run its parts that exist.
   failed.
 - **Contamination.** A run whose report or session log contains an answer
   key's canary line is marked contaminated in `run.json` and its notes, and
-  `score-run.py` refuses to score it. Run measured cohorts without network
+  `score-run.py` refuses to score it. The full check is `audit-run.py`, run
+  on the finished cohort before scoring (`docs/benchmark-integrity.md`). Run measured cohorts without network
   access; if a run had it, say so with the result.
 
 ## Later: cheap models

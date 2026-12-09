@@ -16,7 +16,8 @@ harness can be improved, and so cheaper models can be measured later.
   there is none, ask for it; without it you can only score evidence
   quality, not what was missed.
 - **Run facts** from `run.json` or the human: harness, model, condition
-  (`skills` or `baseline`), mode, time, tokens.
+  (`baseline`, `pack` or `skills`; `pack` only on a repeat audit), mode,
+  time, tokens, cost.
 
 This session must not be the one that ran the audit: an auditor that sees
 the known issues stops being a fair test.

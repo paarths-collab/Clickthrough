@@ -24,9 +24,11 @@ sheets. Both are described where their rule is.
 The conditions are named in `experiment/protocol.md` and the task notes:
 
 - **A**: standalone Claude Code (`baseline`).
-- **B**: Claude Code with the pack installed and nothing accumulated.
+- **B**: Claude Code with the pack installed and nothing accumulated
+  (`pack` on a repeat audit; on a first audit, where nothing can be carried,
+  B is spelled `skills`).
 - **C**: B plus previously accumulated, approved requirements, product
-  memory and regression tests.
+  memory and regression tests (`skills` on a repeat audit).
 
 Each question has one primary metric. Secondary metrics are reported for
 every run, but they do not decide the answer to the question.
@@ -79,9 +81,12 @@ every run off a single common value is marked.
 | Carried state, within one condition | the manifest's `carried` | yes; any carried state in A is contamination |
 | Grader | the scorer of each sheet (section 7) | by procedure: one scorer pair for the whole cohort |
 
-The runner reply fields `effort`, `tools` and `environment` do not exist in
-`run-cohort.py` today. Until a runner records them, every run is `unknown`
-and no cohort is comparable. That is deliberate: an unrecorded setting is an
+The runner reply fields `effort`, `tools` and `environment` are recorded by
+`experiment/runners/claude-code.py` (`docs/benchmark-runner.md`): the
+effort it started the session with, the tools the CLI's init message
+lists, and the container image id or, on the host, a description of the
+host. A runner that does not record them leaves every run `unknown` and no
+cohort comparable. That is deliberate: an unrecorded setting is an
 asserted setting.
 
 The prompt suffix: the pack conditions get the mode word `auto` so the pack
@@ -95,8 +100,8 @@ wherever results appear.
   cohort with fewer is described, not compared.
 - Runs are **interleaved**: one run of each condition per block, blocks in
   sequence. The order inside a block should alternate (A B, B A, A B, ...)
-  so no condition always runs first; `run-cohort.py` today always runs A
-  first, and that is reported with the result until it changes.
+  so no condition always runs first; `run-cohort.py` rotates it (with three
+  conditions A B C, B C A, C A B).
 - **Fresh session and fresh workspace per trial.** No two runs may share a
   workspace or a session id; `audit-run.py` checks both from the records
   and the logs.
@@ -182,6 +187,9 @@ The order is fixed:
    wrote). When in doubt, excluded.
 3. That list of exclusions, with its date, is saved and its sha256 recorded
    before blinding. Nothing is added to or removed from it afterwards.
+   `scripts/ct-benchmark.py --exclusions <audit output> --resolutions
+   <list>` applies both: every run not clean and not resolved as clean is
+   listed with its reason and left out of every comparison.
 4. Only then are reports blinded and scored.
 
 A contaminated run is reported, with its evidence, in the published
@@ -277,7 +285,8 @@ Decided now, so that nothing can be dropped after its score is known:
 - **Every run is published**, favourable or not: complete, stopped,
   excluded and contaminated, with the reason for each exclusion.
 - Kept for each run: `report.md`, `run.json`, `adapter.json`,
-  `manifest.json`, `run-cost.json`, the session log and every subagent log,
+  `manifest.json`, `run-cost.json`, the session log and every subagent log
+  (`run-cohort.py` copies them into the run's `session/` folder),
   the audit output, the resolution list, both score sheets and the settled
   sheet, the blinding key and the unblinding output.
 - **Redaction** is limited to secrets in logs: API keys, tokens, cookies,
@@ -297,22 +306,37 @@ Decided now, so that nothing can be dropped after its score is known:
 These let a misleading result through today. Each is a reason a cohort run
 before it is fixed must say so next to its numbers.
 
-- The workspace's temporary folder is named after its condition
-  (`ct-cohort-baseline-...`, `ct-cohort-skills-...`), so the agent can read
-  its own condition and that it is in a benchmark; and the manifest sits
-  beside the workspace where `ls ..` shows it.
-- The runner reply records no effort, tool list or environment (section 2).
-- The session log stays where the harness wrote it; only its path is
-  recorded, so it can be lost before it is published or audited.
-- `human_help` is always written as 0; only the log can show otherwise.
-- The block order is always A then B (section 3).
+- `human_help` is always written as 0; only the log can show otherwise
+  (the audit marks a later user message `unknown`).
 - When the installer is not beside it, the pack's setup skill tells the
   agent to `git clone` the pack's public repository, and `ct.py` suggests
   the same fix; that repository holds the answer keys. A benchmark
   workspace has no installer beside the installed skills.
 - Only sample-app-hard has answer keys; the app is public, so an agent can
   recognise it.
+- On the host, the agent can list the folder that holds every workspace of
+  the cohort (`ls /tmp`) and read anything the operator can; the audit
+  detects it afterwards, only the container prevents it. The container has
+  never been built or run.
+- On the host, `environment` describes the kind of machine (system,
+  release, architecture), not its exact setup.
+- Whether Claude Code lists a different set of tools when the pack's skills
+  are installed (for example a `Skill` tool only then) is not known until
+  the confirmation run (`docs/benchmark-runner.md`). If it does, section 2
+  marks every pack run contaminated and the rule needs a dated change
+  before any cohort.
+- No real Claude Code session, container build or cohort has been run; the
+  runner, the audit and the rehearsal are tested only with a fake `claude`.
+
+Closed on 2026-12-10, before any cohort: workspace folders are named
+`ws-<random>` and the manifest is kept out of the agent's reach while the
+cohort runs; the runner records effort, tools and environment; the session
+log and its subagent logs are copied into the run folder; the block order
+rotates.
 
 ## Changes
 
-None yet.
+- 2026-12-10, before any cohort had started: sections 2, 3, 5, 9 and 10
+  updated to describe the instrument after the runner, the cohort runner
+  and the audit were integrated (which tool records and applies what, and
+  which gaps are closed). No rule was changed.

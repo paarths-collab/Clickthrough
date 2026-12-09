@@ -20,7 +20,9 @@ product commit and committed as "Install Clickthrough", so the product commit
 is the same in every condition. Every build writes a manifest, <out>.json,
 beside the workspace and never inside it: project, product commit, pack
 revision, condition, change sets, audit index, prior report hash, carried
-state, prompt.
+state, prompt. (run-cohort.py has build() write it to its results folder
+instead while the cohort runs, and copies it beside the workspace afterwards;
+--carry-from reads it there.)
 
 Audit 1:        make-workspace.py --condition skills --install
 Repeat audits:  make-workspace.py --condition skills --change-set invite-expiry \\
