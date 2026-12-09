@@ -1549,7 +1549,7 @@ class FlakyGateTest(unittest.TestCase):
         self.assertTrue(any("F1: passed after failing on the same product" in w for w in data["warnings"]))
         # The pass ran another test than the one that failed: a person approves the new test, or it is not READY.
         self.assertEqual((code, data["verdict"]), (2, "CANNOT TELL (test changed since its flow failed, not approved by "
-                                                     "a person: F1 t/F1.test.js)"), data)
+                                                     "a person: F1 t/F1.test.js; a person who reviewed the change approves it with ct-approve.py test FLOW --by NAME)"), data)
         code, data = self.check(history_registry(), both(earlier_failure(test_sha256="0" * 64),
                                                          approve_test(by="Dana Lee")))
         self.assertEqual((code, data["verdict"], data["flaky"]), (0, "READY (test of F1 (t/F1.test.js) changed after its flow failed approved by Dana Lee on "
@@ -1817,7 +1817,8 @@ class ChangedRegressionTestGateTest(unittest.TestCase):
         code, out = self.check(later_run(content="assert True  # weakened\n"))
         self.assertEqual(code, 2, out)
         self.assertEqual(self.verdict(out), "CANNOT TELL (regression test changed since the fix was proven, not approved "
-                                            f"by a person: B001 F1 {TEST})")
+                                            f"by a person: B001 F1 {TEST}; a person who reviewed the change approves it "
+                                            "with ct-approve.py test FLOW --by NAME)")
         self.assertIn(f"WARN  bug B001: regression test {TEST} of flow F1 differs from the test that ran in run r1. The "
                       "gate cannot judge whether the new assertions are sound: have a person review the change and approve "
                       "it (ct-approve.py test F1 --by WHO); restoring an older version does not clear it, because runs on "
@@ -2169,7 +2170,8 @@ class RegressionBaselineTest(unittest.TestCase):
     def assert_blocked(self, code, out):
         self.assertEqual(code, 2, out)
         self.assertEqual(self.verdict(out), "CANNOT TELL (regression test changed since the fix was proven, not approved "
-                                            f"by a person: B001 F1 {TEST})")
+                                            f"by a person: B001 F1 {TEST}; a person who reviewed the change approves it "
+                                            "with ct-approve.py test FLOW --by NAME)")
 
     def test_fixed_in_pointed_at_the_rerun_of_a_weakened_test_does_not_hide_it(self):
         bug = fixed_bug(fixed_in={"commit": "x", "run": "r2"})
@@ -2280,7 +2282,7 @@ class RecordedHistoryTest(unittest.TestCase):
 HISTORY = os.path.join(ROOT, "scripts", "ct-history.py")
 UNCHECKED = [{"expected": "home visible", "observed": "server did not start", "passed": False, "outcome": "not_checked"}]
 REGRESSION_BLOCK = ("CANNOT TELL (regression test changed since the fix was proven, not approved by a person: "
-                    f"B001 F1 {TEST})")
+                    f"B001 F1 {TEST}; a person who reviewed the change approves it with ct-approve.py test FLOW --by NAME)")
 
 
 def snapshot(root):
@@ -2350,12 +2352,13 @@ class HistoryKeyedRegressionTest(unittest.TestCase):
                                        edit_bug(change))
                 self.assertEqual(code, 2, out)
                 self.assertRegex(self.verdict(out), r"^CANNOT TELL \((regression )?test changed .*F1 "
-                                 + TEST.replace(".", r"\.") + r"\)$")
+                                 + TEST.replace(".", r"\.") + r"; a person who reviewed the change approves it with "
+                                 r"ct-approve\.py test FLOW --by NAME\)$")
 
     def test_a_p0_flow_that_failed_then_passed_with_a_weakened_test_needs_a_person(self):
         code, out = self.check(None, failed_on("r0", "2025-12-31T00:00:00Z"), later_run(content=self.WEAKENED))
         self.assertEqual((code, self.verdict(out)), (2, "CANNOT TELL (test changed since its flow failed, not approved "
-                                                         f"by a person: F1 {TEST})"), out)
+                                                         f"by a person: F1 {TEST}; a person who reviewed the change approves it with ct-approve.py test FLOW --by NAME)"), out)
         self.assertIn(f"WARN  test {TEST} of flow F1 differs from the test that ran in run r1, and a failure of F1 is on "
                       "record", out)
 
@@ -2748,3 +2751,21 @@ class ApproveSeveralTestsTest(unittest.TestCase):
         seen = {}
         self.check(self.approve("F1", "--all-changed", seen=seen))
         self.assertEqual(seen["code"], 2, seen["out"])
+
+
+class ProtectedVerdictWordingTest(unittest.TestCase):
+    """What the verdict says about a held regression test: when the change happened, and the next step."""
+
+    def test_changed_imports_are_dated_from_the_failure_not_the_proof(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("ct_check_wording", os.path.join(ROOT, "scripts", "ct-check.py"))
+        check = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(check)
+        held = {"bug": "B002", "flow": "F2", "test_file": "clickthrough-tests/F2.py", "status": "imports_changed",
+                "approved_by": None, "imports_changed_files": ["store.py"]}
+        # The imported files are compared with those of the failing run: in an honest fix they changed before the
+        # fix was proven, so the verdict must not say "since the fix was proven".
+        self.assertEqual(check.protected_verdict("READY", [], [held]),
+                         "CANNOT TELL (files a regression test imports changed since its flow failed, not approved by a "
+                         "person: B002 F2 clickthrough-tests/F2.py imports store.py; a person who reviewed the change "
+                         "approves it with ct-approve.py test FLOW --by NAME)")

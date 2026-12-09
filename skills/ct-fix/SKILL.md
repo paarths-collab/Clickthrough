@@ -62,7 +62,7 @@ updated registry. Read `.clickthrough/guide.md` first.
    If the flow's test imports code from outside `clickthrough-tests/` (a
    `testutils/` helper, or product modules a test loads in process), a change
    to any of those files after the failure, your fix included, gives `CANNOT
-   TELL (files a regression test imports changed since the fix was proven ...)`
+   TELL (files a regression test imports changed since its flow failed ...)`
    naming the files. The gate cannot tell a fix from a weakened helper there:
    report it and ask a person to read the diff and run
    `ct-approve.py test FLOW --by WHO`; do not approve it yourself. A test that

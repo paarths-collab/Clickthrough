@@ -163,8 +163,12 @@ it on record imported, the change is held like a changed shared helper:
 `CANNOT TELL (test changed since its flow failed, not approved by a person:
 ...)`, or `CANNOT TELL (files a test imports changed since its flow failed,
 not approved by a person: F002 clickthrough-tests/F002.py imports
-testutils/checks.py)` when only those files changed, until a person approves
-the test. The warning, the verdict and `--json`
+testutils/checks.py; a person who reviewed the change approves it with
+ct-approve.py test FLOW --by NAME)` when only those files changed, until a
+person approves the test. The imported files are compared with those of the
+failing run, so the verdict dates the change from the failure, also for a
+regression test: in an honest fix of a module the test loads in process, the
+files changed before the fix was proven. The warning, the verdict and `--json`
 (`regression_tests_changed[].imports_changed_files`) name the files that
 changed, so the person knows which diff to read. A failure recorded before receipts
 kept that hash cannot show what the test imported then: when the test now
@@ -185,9 +189,9 @@ one. If any named flow cannot be approved, nothing is.
 
 | Situation | What ct-check.py reports |
 |-----------|--------------------------|
-| Regression test of a fixed bug changed, moved or its helpers changed since a run on record, no matching approval | Warning naming the bug, flow and file, and the verdict cannot be READY: `CANNOT TELL (regression test changed since the fix was proven, not approved by a person: B001 F002 clickthrough-tests/F002.py)`. |
-| Same for a flow that failed on record, no bug marked fixed names it | `CANNOT TELL (test changed since its flow failed, not approved by a person: F002 clickthrough-tests/F002.py)`. |
-| Only the files outside the tests folder that the test imports changed | The same, naming them: `CANNOT TELL (files a regression test imports changed since the fix was proven, not approved by a person: B001 F002 clickthrough-tests/F002.py imports app/store.py)`. |
+| Regression test of a fixed bug changed, moved or its helpers changed since a run on record, no matching approval | Warning naming the bug, flow and file, and the verdict cannot be READY: `CANNOT TELL (regression test changed since the fix was proven, not approved by a person: B001 F002 clickthrough-tests/F002.py; a person who reviewed the change approves it with ct-approve.py test FLOW --by NAME)`. |
+| Same for a flow that failed on record, no bug marked fixed names it | `CANNOT TELL (test changed since its flow failed, not approved by a person: F002 clickthrough-tests/F002.py; a person who reviewed the change approves it with ct-approve.py test FLOW --by NAME)`. |
+| Only the files outside the tests folder that the test imports changed | The same, naming them: `CANNOT TELL (files a regression test imports changed since its flow failed, not approved by a person: B001 F002 clickthrough-tests/F002.py imports app/store.py; a person who reviewed the change approves it with ct-approve.py test FLOW --by NAME)`. |
 | Same, with an approval of the current content | Warning naming who approved it and when; READY is possible, and the READY verdict names the approval: `READY (regression test of B001 (F002 clickthrough-tests/F002.py) approved by Dana Lee on 2026-01-03)`, or `test of F002 (...) changed after its flow failed approved by ...`. |
 
 `--json` lists them in `regression_tests_changed` (bug, flow, test file, the

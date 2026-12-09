@@ -654,7 +654,8 @@ class ImportedHelperOutsideTestsTest(unittest.TestCase):
         self.assertEqual(code, 2, data)
         # The verdict, the warning and --json name the imported file that changed, which is what a person reads.
         self.assertEqual(data['verdict'], 'CANNOT TELL (files a test imports changed since its flow failed, not approved '
-                                          'by a person: F1 clickthrough-tests/F1.py imports testutils/checks.py)', data)
+                                          'by a person: F1 clickthrough-tests/F1.py imports testutils/checks.py; a person '
+                                          'who reviewed the change approves it with ct-approve.py test FLOW --by NAME)', data)
         self.assertTrue(any('the files outside the tests folder that test clickthrough-tests/F1.py of flow F1 imports '
                             'differ from those of run' in w and ' (testutils/checks.py), ' in w
                             for w in data['warnings']), data['warnings'])

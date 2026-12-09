@@ -629,9 +629,12 @@ def protected_verdict(verdict, came_back, changed, missing=(), damaged=()):
     blocking = [c for c in changed if not c["approved_by"]]
     if blocking:
         test = "regression test" if all(c["bug"] for c in blocking) else "test"
-        label = ((f"files a {test} imports changed" if all(c["status"] == "imports_changed" for c in blocking)
-                  else f"{test} changed") + (" since the fix was proven" if test == "regression test"
-                                             else " since its flow failed"))
+        # Imported files are compared with those of the failing run, so in an honest fix they changed before the
+        # fix was proven: dated from the failure.
+        imports_only = all(c["status"] == "imports_changed" for c in blocking)
+        label = ((f"files a {test} imports changed" if imports_only else f"{test} changed")
+                 + (" since the fix was proven" if test == "regression test" and not imports_only
+                    else " since its flow failed"))
 
         def named(c):
             files = c.get("imports_changed_files") or []
@@ -639,7 +642,8 @@ def protected_verdict(verdict, came_back, changed, missing=(), damaged=()):
                         if c["status"] == "imports_changed" and files else "")
             return f"{c['bug'] + ' ' if c['bug'] else ''}{c['flow']} {c['test_file']}{imported}"
         return (f"CANNOT TELL ({label}, not approved by a person: "
-                + "; ".join(named(c) for c in blocking[:5]) + (" ..." if len(blocking) > 5 else "") + ")")
+                + "; ".join(named(c) for c in blocking[:5]) + (" ..." if len(blocking) > 5 else "")
+                + "; a person who reviewed the change approves it with ct-approve.py test FLOW --by NAME)")
     if missing:
         return ("CANNOT TELL (receipts that run.json lists are gone and not in the ledger: " + ", ".join(missing[:5])
                 + (" ..." if len(missing) > 5 else "") + "; restore them, or run ct-history.py snapshot before "

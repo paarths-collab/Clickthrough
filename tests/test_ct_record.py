@@ -497,7 +497,8 @@ class RecordTest(unittest.TestCase):
             code, result = self.gate(root, '--require-ready')
             self.assertEqual((code, result['verdict']),
                              (2, 'CANNOT TELL (test changed since its flow failed, not approved by a person: '
-                                 'F1 clickthrough-tests/F1.py)'), result)
+                                 'F1 clickthrough-tests/F1.py; a person who reviewed the change approves it with '
+                                 'ct-approve.py test FLOW --by NAME)'), result)
             self.assertTrue(any('ct-approve.py test F1 --by WHO' in w and f'(last in run {run_id})' in w
                                 for w in result['warnings']), result['warnings'])
             out = self.call(root, sys.executable, str(ROOT / 'scripts/ct-approve.py'), 'test', 'F1',
