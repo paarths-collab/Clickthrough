@@ -308,9 +308,33 @@ def test_imports(root, test_file, names=None):
         if Path(name).parts[0] in SUPPORT_DIRS or '.git' in Path(name).parts or not path.is_file():
             continue
         found[name] = content_digest(path)  # through a link, the content it points at
+    opaque = dict(opaque)
+    for name in [test_file, *files]:
+        if name not in opaque and name.endswith('.py'):
+            runs = _runs_code_text(root / name)
+            if runs:
+                opaque[name] = f'calls {runs}(), which can run code from a file this cannot follow'
     total = hashlib.sha256(json.dumps(found, sort_keys=True).encode()).hexdigest()
     return {'files': found, 'sha256': total,
             'unresolved': [{'path': p, 'reason': r} for p, r in sorted(opaque.items())]}
+
+
+def _runs_code_text(path):
+    """The first of exec, eval or compile a Python file calls (code from text, which may be read from any file),
+    or None. Only names: `exec(open('testutils/checks.py').read())` and `builtins.exec(...)` alike."""
+    import ast
+    try:
+        tree = ast.parse(Path(path).read_text(encoding='utf-8', errors='replace'))
+    except (OSError, SyntaxError, ValueError, RecursionError, MemoryError):
+        return None
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            func = node.func
+            name = func.id if isinstance(func, ast.Name) else func.attr if isinstance(func, ast.Attribute) and \
+                isinstance(func.value, ast.Name) and func.value.id == 'builtins' else None
+            if name in ('exec', 'eval', 'compile'):
+                return name
+    return None
 
 
 def link_value(path, raw=False):

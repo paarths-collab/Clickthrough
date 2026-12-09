@@ -219,6 +219,11 @@ A standard-library module name a test imports (`json`, `logging`,
 at the project root or beside the test counts, so a test that only drives the
 product from outside is not held over an unrelated `tools/json.py`.
 
+A file the test reaches that runs code from text (`exec`, `eval`, `compile`)
+is listed in the receipt's `test_imports_unresolved`, as
+docs/approved-rules.md already said; the file it loads that way is still not
+hashed.
+
 ### Migration
 
 Reinstall, convert P0 case cards to structured YAML, fill coverage.yaml, regenerate

@@ -285,12 +285,15 @@ checks that the approver named in `--by` is real or entitled to approve.
 
 The imports a test reaches outside the tests folder are read, not observed.
 An import by a computed name (`importlib.import_module(name)`, `__import__`
-of a variable, `runpy`), a file loaded with `exec` or `open`, a subprocess,
-`sys.path` changes the reading cannot see, and imports in languages the
-reading does not know (JavaScript and style sheets outside the tests folder
-are read; others are not) are not followed. A file that loads code that way is
-listed in the receipt's `test_imports_unresolved` with the reason, and what it
-loads is not hashed, so a change there is not held. A module name that could
+of a variable, `runpy`), code run from text with `exec`, `eval` or `compile`
+(`exec(open('testutils/checks.py').read())`), a subprocess, `sys.path` changes
+the reading cannot see, and imports in languages the reading does not know
+(JavaScript and style sheets outside the tests folder are read; others are
+not) are not followed. A Python file that imports by a computed name or runs
+code from text is listed in the receipt's `test_imports_unresolved` with the
+reason. A subprocess is not listed: it is how a test drives the product from
+outside. Either way what such a file loads is not hashed, so a change there is
+not held. A module name that could
 mean several project files counts as all of them, except a standard-library
 name (`json`, `logging`, `http`): a project file of that name counts only at
 the project root or beside the test, where Python finds it ahead of the

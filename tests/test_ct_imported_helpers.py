@@ -109,6 +109,23 @@ class ImportReadingTest(unittest.TestCase):
                              'testutils/checks.py': 'def good(v): return v\n'})
         self.assertEqual(list(test_imports(root, 'clickthrough-tests/F1.py')['files']), ['testutils/checks.py'])
 
+    def test_a_file_that_runs_code_from_text_is_listed_as_unresolved(self):
+        for line in ("exec(open('testutils/checks.py').read())",
+                     "exec(compile(open('testutils/checks.py').read(), 'checks', 'exec'))",
+                     "import builtins\nbuiltins.exec(Path('testutils/checks.py').read_text())",
+                     "good = eval(open('testutils/expr.txt').read())"):
+            with self.subTest(line=line):
+                root = self.project({'clickthrough-tests/F1.py': 'from pathlib import Path\n' + line + '\n',
+                                     'testutils/checks.py': 'def good(v): return v\n'})
+                found = test_imports(root, 'clickthrough-tests/F1.py')
+                self.assertEqual(found['files'], {})
+                self.assertEqual([u['path'] for u in found['unresolved']], ['clickthrough-tests/F1.py'], found)
+                self.assertIn('which can run code from a file this cannot follow', found['unresolved'][0]['reason'])
+        # A pattern compiled with re is not code.
+        root = self.project({'clickthrough-tests/F1.py': 'import re, subprocess\nre.compile("x")\n'
+                                                         'subprocess.run(["python3", "app/cli.py"])\n'})
+        self.assertEqual(test_imports(root, 'clickthrough-tests/F1.py')['unresolved'], [])
+
 
 class LinkedHelperHashTest(unittest.TestCase):
     """A link among the test helpers is hashed by what it points at, the same on disk and from Git history."""
