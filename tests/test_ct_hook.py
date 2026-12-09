@@ -125,6 +125,29 @@ class HookTest(unittest.TestCase):
             self.assertEqual(self.hook(root, {'stop_hook_active': True}), {})
             self.assertEqual(self.hook(root)['decision'], 'block')  # the flag did not consume the block
 
+    def test_a_test_waiting_for_a_persons_approval_blocks_once_and_asks_for_it(self):
+        # The gate holds a changed test (or a file it imports) of a flow that failed; nothing is stale or failing.
+        held = {'version': 1, 'verdict': 'CANNOT TELL (files a test imports changed since its flow failed, not approved '
+                'by a person: F1 clickthrough-tests/F1.py imports testutils/checks.py)', 'errors': [], 'flows': [
+                    {'id': 'F1', 'status': 'pass'}], 'regression_tests_changed': [
+                    {'bug': None, 'flow': 'F1', 'test_file': 'clickthrough-tests/F1.py', 'status': 'imports_changed',
+                     'approved_by': None, 'approved_on': None, 'imports_changed_files': ['testutils/checks.py']}]}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ct = self.ready_project(root)
+            (ct / 'bin/ct-check.py').write_text(f'import json, sys\nprint(json.dumps({held!r}))\nsys.exit(2)\n')
+            (root / 'value.txt').write_text('correct\n')  # a new state, so the hook checks again
+            result = self.hook(root)
+            self.assertEqual(result.get('decision'), 'block', result)
+            self.assertIn('F1 clickthrough-tests/F1.py imports testutils/checks.py', result['reason'])
+            self.assertIn('ct-approve.py test FLOW --by', result['reason'])
+            self.assertIn('do not approve it yourself', result['reason'])
+            self.assertEqual(self.hook(root), {})  # once per state
+            held['regression_tests_changed'][0].update(approved_by='Dana Lee', approved_on='2026-01-03')
+            (ct / 'bin/ct-check.py').write_text(f'import json, sys\nprint(json.dumps({held!r}))\n')
+            (root / 'value.txt').write_text('correct')
+            self.assertNotIn('decision', self.hook(root))
+
     def test_checker_timeout_allows_and_says_unverified(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

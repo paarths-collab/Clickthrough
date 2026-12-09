@@ -128,6 +128,7 @@ On every `Stop` event it reads the hook JSON from stdin and decides:
 | State changed; a flow is stale or failing (see below) | block once: the agent gets the flow IDs and the one command that reruns them (below) |
 | `ct-check.py --json` timed out, crashed or printed non-JSON | allow, and a message says the changes are **unverified**; not remembered, so the next stop checks again |
 | State changed; nothing stale or failing, but the checker reports errors (invalid audit data) | allow, and a message says the changes are **unverified** with the first error; not remembered |
+| State changed; nothing stale or failing, no errors, but the gate waits for a person to approve a test (or files it imports) that changed after its flow failed (`regression_tests_changed` without an approver) | block once: the agent gets the flows and files and is told to ask the user to review and run `ct-approve.py test`, not to approve it itself |
 | State changed; nothing stale or failing | allow |
 
 How it tells stale from failing. Failing flows are those the checker reports as
@@ -185,7 +186,7 @@ Guarantees:
   blocks. The unverified message is returned as `systemMessage`, which Claude
   Code shows to the user only; the agent does not see it. Only a block
   (`reason`) reaches the agent. Untested flows and an incomplete registry do not block either; only
-  stale or failing flows do.
+  stale or failing flows, and a changed test waiting for a person's approval, do.
 - It makes no model calls, never runs the project's tests, and never edits the
   product, the registry or settings. Its only write is the state file.
 - Not a release verdict. It does not run `--require-ready`.

@@ -8,7 +8,10 @@ fingerprint plus the registry, case cards, coverage, flow test files and the
 receipts they point to). Otherwise runs `ct-check.py --json` (no model calls,
 bounded by a timeout), finds stale flows from its errors and the gate's receipt
 test, and blocks at most once per state, naming the one command that reruns them
-(`ct-parallel.py --needs-run --new-run --gate`). When the check cannot
+(`ct-parallel.py --needs-run --new-run --gate`). When nothing is stale or failing
+but the gate waits for a person to approve a test (or files it imports) that
+changed after its flow failed, it blocks once and tells the agent to ask the
+user for that approval, not to give it. When the check cannot
 run it allows, says the result is unverified, and does not remember that
 outcome, so the next stop checks again. It only reads and reports: it never
 edits the product, the registry or settings, and never runs the project's
@@ -231,6 +234,18 @@ def evaluate(root, here):
     errors = [e for e in report.get('errors') or [] if isinstance(e, str)]
     stale = stale_ids(root, here, report)
     failing = flow_ids(report, FAILING)
+    held = [c for c in report.get('regression_tests_changed') or []
+            if isinstance(c, dict) and not c.get('approved_by') and isinstance(c.get('flow'), str)]
+    if not stale and not failing and held and not errors:
+        # Only a person can clear this: the agent must say so, not approve it itself.
+        listing = '; '.join(f"{c['flow']} {c.get('test_file')}" + (
+            ' imports ' + ', '.join(str(p) for p in c['imports_changed_files'][:3])
+            if c.get('status') == 'imports_changed' and c.get('imports_changed_files') else '') for c in held[:5])
+        return 'blocked', ('Clickthrough: do not report this as verified yet. The gate answers CANNOT TELL until a '
+                           'person approves tests that changed after their flow failed (or files they import): '
+                           f'{listing}. The gate cannot judge whether the change keeps the check sound. Tell the user '
+                           'which files changed and ask them to read the diff and run `' + tool(root, here, 'ct-approve.py')
+                           + ' test FLOW --by "THEIR NAME"`; do not approve it yourself.')
     if not stale and not failing:
         if errors:
             return 'unverified', (f'Clickthrough audit data has {len(errors)} error(s), so changes are unverified. '
