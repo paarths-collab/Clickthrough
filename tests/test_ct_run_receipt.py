@@ -244,6 +244,9 @@ class RealReceiptTest(unittest.TestCase):
         self.assertEqual(code, 2, data)
         self.assertEqual(data['verdict'], 'CANNOT TELL (passes run in an environment that sets PYTHONWARNINGS, which can '
                                           'load other code before the test: F1; rerun them with that variable unset)')
+        # Named apart from commands that need changing, so the Stop hook gives the same next step.
+        self.assertEqual(list(data['environment_unbound']), ['F1'])
+        self.assertIn('PYTHONWARNINGS', data['environment_unbound']['F1'])
         out = self.run_flow(env={'PYTHONWARNINGS': 'ignore::DeprecationWarning'})
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertNotIn('binding_problem', self.receipt())

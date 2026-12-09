@@ -2055,6 +2055,8 @@ def main():
             "test_support_sha256": support[0] if stage >= 3 else None,
             "test_support_unbound": unbound,
             "command_not_running_test_file": command_unbound,
+            # The subset of those whose command is bound but ran with a variable that loads code: unset it.
+            "environment_unbound": {k: env_unbound[k] for k in sorted(env_unbound)},
             "suite_command_passes": suite_commands,
             "evidence_targets": {t: [fid for fid, ran_on in targets.items() if ran_on == t] for t in sorted(set(targets.values()))},
             "deployed_revisions_stated_by_caller": stated_revisions,

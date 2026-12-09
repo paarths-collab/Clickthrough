@@ -251,13 +251,22 @@ def evaluate(root, here):
     suite = [str(i) for i in report.get('suite_command_passes') or [] if isinstance(i, str)]
     unbound = sorted(str(i) for i in (report.get('command_not_running_test_file') or {}) if isinstance(i, str)) \
         if isinstance(report.get('command_not_running_test_file'), dict) else []
-    if not stale and not failing and not errors and (suite or unbound):
+    # Bound commands run with an inherited variable that loads code: the next step is to unset it, not to change
+    # the command.
+    by_env = report.get('environment_unbound') if isinstance(report.get('environment_unbound'), dict) else {}
+    env_unbound = [i for i in unbound if i in by_env]
+    unbound = [i for i in unbound if i not in by_env]
+    if not stale and not failing and not errors and (suite or unbound or env_unbound):
         # Passes the gate does not count toward READY by default: say so once, before the agent reports done.
         parts = []
         if unbound:
             parts.append('passes from a command that is not bound to the flow\'s test file: ' + short(unbound)
                          + ' (run `' + tool(root, here, 'ct-check.py') + '` for the reason; change the command as it '
                          'says and rerun them)')
+        if env_unbound:
+            parts.append('passes run in an environment that sets a variable that can load other code before the '
+                         'test: ' + short(env_unbound) + ' (run `' + tool(root, here, 'ct-check.py') + '` for the '
+                         'variable; rerun them with the variables it names unset, with the same command)')
         if suite:
             parts.append('passes from a suite command: ' + short(suite) + ' (rerun them with the test file in the '
                          'command; only the user can decide to accept them with --accept-suite-command, which never '

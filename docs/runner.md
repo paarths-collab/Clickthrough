@@ -330,7 +330,8 @@ command as it says, not to name the file or pass `--suite-command`:
 `CANNOT TELL (passes from a command that names the flow's test file in a form
 the gate does not bind: F1 ('-I' is not an accepted option of python3 before
 the script: ... drop it, or use -B); change the command as that says and rerun
-them)`. `--json` lists them in `command_not_running_test_file`, and
+them)`. `--json` lists them in `command_not_running_test_file`, those left
+unbound only by an inherited variable also in `environment_unbound`, and
 declared suite-command passes in `suite_command_passes`. `ct-summary.py --run`
 and `ct-github.py` pass `--accept-suite-command` on to the checker.
 

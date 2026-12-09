@@ -234,7 +234,9 @@ but the gate waits for a person to approve a test, or files it imports, that
 changed after its flow failed; it tells the agent to ask the user, not to
 approve it itself. It also blocks once when passes come from a command not
 bound to the flow's test file or from a suite command, which the gate does not
-count toward READY by default.
+count toward READY by default. For a pass left unbound only by an inherited
+variable that loads code, which `--json` lists in `environment_unbound`, it
+says to rerun the same command with the variable unset, as the gate does.
 
 `ct.py run` records in the receipt the project files outside the tests folder
 that the test imports (read statically, with their hashes, and the files whose

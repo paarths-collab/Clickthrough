@@ -165,6 +165,18 @@ class HookTest(unittest.TestCase):
             self.assertIn('not bound to the flow\'s test file: F2', result['reason'])
             self.assertIn('--accept-suite-command', result['reason'])
             self.assertEqual(self.hook(root), {})  # once per state
+            # A pass left unbound by an inherited variable: the command is fine, the variable is to be unset.
+            report['command_not_running_test_file']['F3'] = ['python3', 'clickthrough-tests/F3.py']
+            report['environment_unbound'] = {'F3': 'the environment ct.py run was started in sets PYTHONSTARTUP, '
+                                                   'which can load other code before the test'}
+            (ct / 'bin/ct-check.py').write_text(f'import json, sys\nprint(json.dumps({report!r}))\n')
+            (root / 'value.txt').write_text('correct\n\n')
+            result = self.hook(root)
+            self.assertEqual(result.get('decision'), 'block', result)
+            self.assertIn('not bound to the flow\'s test file: F2 (', result['reason'])
+            self.assertIn('passes run in an environment that sets a variable that can load other code before the '
+                          'test: F3 (run `', result['reason'])
+            self.assertIn('rerun them with the variables it names unset', result['reason'])
             for key, value in (('suite_command_passes', []), ('command_not_running_test_file', {})):
                 report[key] = value
             (ct / 'bin/ct-check.py').write_text(f'import json, sys\nprint(json.dumps({report!r}))\n')
