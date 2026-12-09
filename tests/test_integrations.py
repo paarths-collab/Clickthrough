@@ -34,7 +34,11 @@ READY_CLAIM = re.compile(r'(?<!NOT )\bREADY\b')
 def load_module(name, path):
     spec = importlib.util.spec_from_file_location(name, path)
     module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    saved, sys.dont_write_bytecode = sys.dont_write_bytecode, True  # no __pycache__ in integrations/
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        sys.dont_write_bytecode = saved
     return module
 
 
@@ -190,7 +194,8 @@ class Fixture(unittest.TestCase):
 
     def run_hook(self, harness, event=None, raw=None, script=None, **env):
         full = {k: v for k, v in os.environ.items()
-                if k not in ('CLAUDE_PROJECT_DIR', 'CURSOR_PROJECT_DIR', 'CT_HOOK_TIMEOUT', 'CT_AGENT_HOOK_TIMEOUT')}
+                if k not in ('CLAUDE_PROJECT_DIR', 'CURSOR_PROJECT_DIR', 'CT_HOOK_TIMEOUT', 'CT_AGENT_HOOK_TIMEOUT',
+                             'PYTHONDONTWRITEBYTECODE')}  # the harnesses do not set it either
         full.update(env, PYTHONIOENCODING='utf-8:strict')
         data = raw if raw is not None else json.dumps(event if event is not None else self.event(harness))
         out = subprocess.run([sys.executable, str(script or self.bin / 'ct-agent-hook.py'), '--harness', harness],
@@ -281,6 +286,42 @@ class FinishCheckTest(Fixture):
             answer, stderr = self.run_hook(harness, CT_HOOK_TIMEOUT='1')
             self.assertLess(time.monotonic() - started, 20)
             self.assert_cannot_tell(harness, answer, stderr, 'timed out')
+
+    @unittest.skipUnless(os.name == 'posix', 'process groups are POSIX')
+    def test_outer_timeout_leaves_no_checker_running(self):
+        # ct-hook.py's own limit is longer than the adapter's: the adapter cuts it off, and must take the
+        # checker it started with it rather than leave it running with no limit.
+        pids = self.root.parent / 'checker-pids'
+        (self.bin / 'ct-check.py').write_text(
+            'import os, time\n'
+            f'with open({str(pids)!r}, "a") as f:\n    f.write(f"{{os.getpid()}}\\n")\n'
+            'time.sleep(60)\n')
+        survivors = []
+        for harness in self.each():
+            pids.unlink(missing_ok=True)
+            started = time.monotonic()
+            answer, stderr = self.run_hook(harness, CT_HOOK_TIMEOUT='100', CT_AGENT_HOOK_TIMEOUT='2')
+            self.assertLess(time.monotonic() - started, 20)
+            self.assert_cannot_tell(harness, answer, stderr, 'did not answer within 2s')
+            started = [int(p) for p in pids.read_text().split()]
+            self.assertEqual(len(started), 1)
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline and self.alive(started[0]):
+                time.sleep(0.1)
+            if self.alive(started[0]):
+                os.kill(started[0], 9)
+                survivors.append((harness, started[0]))
+        self.assertEqual(survivors, [], 'the checker kept running after the adapter timed out')
+
+    @staticmethod
+    def alive(pid):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        # A killed child of an exited parent is reaped by init; a zombie counts as gone.
+        state = subprocess.run(['ps', '-o', 'stat=', '-p', str(pid)], capture_output=True, text=True).stdout
+        return bool(state.strip()) and not state.strip().startswith('Z')
 
     def test_gate_printing_garbage_is_cannot_tell(self):
         (self.bin / 'ct-check.py').write_text('print("<html>")\n')

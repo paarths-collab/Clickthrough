@@ -74,8 +74,11 @@ Guarantees:
   when the harness says the turn was already continued, and the Cursor example
   sets `loop_limit` to 1. `ct-hook.py` is cut off after `CT_AGENT_HOOK_TIMEOUT`
   seconds (default: `CT_HOOK_TIMEOUT` plus 15, so 45), and the checker inside
-  it after `CT_HOOK_TIMEOUT` (30). The examples' `timeout` (60 seconds) is the
-  outer limit.
+  it after `CT_HOOK_TIMEOUT` (30). On macOS and Linux, cutting off `ct-hook.py`
+  also stops the checker it started. The examples' `timeout` (60 seconds) is the
+  outer limit while the adapter's limit stays below it: if you raise
+  `CT_HOOK_TIMEOUT` above 45 or `CT_AGENT_HOOK_TIMEOUT` above 60, raise the
+  example `timeout` too.
 - **It always exits 0.** Both harnesses treat exit code 2 from a stop hook as
   "continue": Codex uses standard error as the continuation prompt, and Cursor
   documents exit 2 as a block. `python3` itself exits 2 when it cannot open a

@@ -32,6 +32,7 @@ code 2 from a stop hook as "continue the turn".
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 
@@ -98,26 +99,47 @@ def codex_event(event):
     return {'hook_event_name': 'Stop', 'cwd': cwd, 'stop_hook_active': False}, None
 
 
+def stop(run, group):
+    """Kill ct-hook.py and, on POSIX, everything it started (its process group)."""
+    try:
+        if group:
+            os.killpg(run.pid, signal.SIGKILL)
+        else:
+            run.kill()
+    except OSError:
+        pass
+    try:
+        run.communicate(timeout=5)
+    except (subprocess.TimeoutExpired, OSError, ValueError):
+        pass
+
+
 def run_hook(harness, claude_event):
     """Return (block reason, note) from ct-hook.py."""
     hook = Path(__file__).resolve().parent / 'ct-hook.py'
     if not hook.is_file():
         return None, cannot_tell('ct-hook.py is not next to ct-agent-hook.py; reinstall Clickthrough')
     env = dict(os.environ)
+    env['PYTHONDONTWRITEBYTECODE'] = '1'  # ct-hook.py imports ct_core: leave no __pycache__ in .clickthrough/bin
     if harness == 'codex':
         env.pop('CLAUDE_PROJECT_DIR', None)  # only the event cwd decides which project is checked
     else:
         env['CLAUDE_PROJECT_DIR'] = claude_event['cwd']
     limit = timeout_seconds()
+    group = os.name == 'posix'  # its own process group, so a timeout also stops the checker it started
     try:
-        run = subprocess.run([sys.executable, str(hook)], input=json.dumps(claude_event), capture_output=True,
-                             text=True, timeout=limit, cwd=claude_event['cwd'], env=env)
-    except subprocess.TimeoutExpired:
-        return None, cannot_tell(f'ct-hook.py did not answer within {limit:g}s')
+        run = subprocess.Popen([sys.executable, str(hook)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                               stderr=subprocess.PIPE, text=True, cwd=claude_event['cwd'], env=env,
+                               start_new_session=group)
     except OSError as exc:
         return None, cannot_tell(f'ct-hook.py could not start: {exc}')
     try:
-        answer = json.loads(run.stdout)
+        stdout, _ = run.communicate(json.dumps(claude_event), timeout=limit)
+    except subprocess.TimeoutExpired:
+        stop(run, group)
+        return None, cannot_tell(f'ct-hook.py did not answer within {limit:g}s')
+    try:
+        answer = json.loads(stdout)
     except ValueError:
         answer = None
     if run.returncode != 0 or not isinstance(answer, dict):
