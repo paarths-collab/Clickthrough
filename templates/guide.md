@@ -117,6 +117,7 @@ whole list. The guides are in the Clickthrough repository's `docs/` folder; only
 | `ct-guard.py` | flag edits to reviewed test paths against a trusted base | `docs/quickstart.md` |
 | `ct-hook.py`, `ct-mcp.py` | opt-in Claude Code Stop hook; read-only MCP server | `docs/hooks.md`, `docs/mcp.md` |
 | `ct-agent-hook.py` | opt-in finish check for Cursor and Codex (the Stop hook's check in their hook formats) | `docs/integrations.md` |
+| `ct_isolate.py doctor [--target NAME]` | which isolation mechanisms this machine has, and whether a target's `isolation:` check passes here | `docs/isolation.md` |
 
 A tool reports; it does not decide. Say "not verified" for anything a tool
 could not check, and name the tool's stated limit.

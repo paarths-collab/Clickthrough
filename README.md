@@ -178,6 +178,7 @@ Each is a separate script installed into `.clickthrough/bin/`.
 | The runner itself checks saved data and side effects | `probes` in a flow | [outcome checks](docs/outcome-checks.md) |
 | Several users in one journey, denial checks, browser clock | quick-check steps | [multi-user and time](docs/multi-user.md) |
 | Remove old run folders that nothing references | `ct-prune.py` | [retention](docs/retention.md) |
+| Give a flow's test only the variables you list; on macOS only, also hide your home folder and limit writes and network (not a sandbox on Linux) | `isolation:` on a target, `ct_isolate.py doctor` | [isolation](docs/isolation.md) |
 
 The `ct-repro` skill turns a user complaint into a reproduction, and `ct-env` and
 `ct-review` skills drive the matching tools. Contributors: see the

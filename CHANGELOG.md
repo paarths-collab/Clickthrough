@@ -141,6 +141,18 @@ once per product state, and says CANNOT TELL when the check cannot run. The
 installer copies the script but enables nothing. Nothing was run inside Cursor
 or Codex; see docs/integrations.md for what was checked.
 
+A target can declare `isolation:` in flows.yaml. With `env` (required, any OS)
+the test command `ct.py run` starts gets only the listed variables, the base
+names and the runner's `CT_*` variables; files and network are not isolated.
+With `mechanism: sandbox-exec` (macOS only) it also runs under a generated
+profile that hides HOME, limits writes and the network, and denies the
+keychain, clipboard and app-launch services; a check under the same profile
+must show each of these before every test, or nothing runs. The receipt records
+what was applied, by name and hash. The gate is unchanged. Linux, Docker and
+CPU or memory limits for `ct.py run` are not built; see docs/isolation.md.
+`ct.py check --mode docker` now reports an out-of-memory kill as a failure
+naming the 2g limit.
+
 ### Migration
 
 Reinstall, convert P0 case cards to structured YAML, fill coverage.yaml, regenerate

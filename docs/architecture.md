@@ -45,6 +45,7 @@ writes receipts and does not decide readiness.
 |---|---|
 | `scripts/ct.py` (`run`, `record`) | Runs one registered flow's command under a timeout, or writes an agent-reported receipt. Refuses a `--target` other than the flow's declared `target:`. |
 | `scripts/ct_probe.py` | Runs a flow's declared `probes` (HTTP, command, file) before and after its test, independently of the test. |
+| `scripts/ct_isolate.py` | Applies a target's `isolation:` to the test command `ct.py run` starts: listed variables only, and on macOS a `sandbox-exec` profile checked before each test. |
 | `scripts/ct-run-all.py` | The one-command run: starts the stack, seeds it, runs every local flow with a `test_file` through `ct.py run --update`, and stops the stack. Never gates. |
 | `scripts/ct-parallel.py` | Runs several registered flows at once, each through `ct.py run`; flows in one `serial_group` never overlap. |
 | `scripts/ct_record.py` | Writes the `agent_reported` receipt for `ct.py record`. Executes nothing. |
@@ -190,7 +191,10 @@ data validated, not that the product is ready.
   Git-ignored runtime data is outside `product_sha256` (`scripts/ct_core.py`).
 - **Local is a label.** "A local hostname is not proof of local data"
   (`scripts/ct_core.py`). Target checks are procedural guards, not network
-  isolation. Local mode runs project code with no OS network isolation
+  isolation. Without `isolation:` on the target the test command runs with the
+  user's environment, files and network; with `sandbox-exec` (macOS) it runs
+  under a profile checked before the test (`docs/isolation.md`). The quick
+  check's local mode runs project code with no OS network isolation
   (`docs/runner.md`, `scripts/ct_quick.py`).
 - **Approvals are text.** `ct-approve.py --by` requires a non-empty string and
   records it as given. It does not check who the name refers to. The pin makes
@@ -230,8 +234,9 @@ data validated, not that the product is ready.
 - **No hosted service.** Nothing is posted anywhere unless asked: `ct-summary.py`
   writes files and standard output, the dashboard is one static page with no
   JavaScript, and only `ct-github.py` calls an API, with a token the caller gives.
-- **No isolation of the product.** Local mode runs project code with the
-  user's permissions and network; target checks are procedural guards.
+- **No isolation of the product.** The app `ct-env` boots and the outcome
+  probes run on the host with the user's permissions and network; only the
+  test command can be isolated (`docs/isolation.md`).
 
 ## Running the tests
 

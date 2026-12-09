@@ -31,6 +31,8 @@ targets: []
 #     accounts: {owner: CT_OWNER_EMAIL, member: CT_MEMBER_EMAIL}, inbox: CT_INBOX_API_KEY,
 #     confirmed_by: "human, in chat, <date>"}
 #   remote_dependencies: [] on a target lists run.env NAMES a human approved to point at a remote test sandbox
+#   isolation: {env: [CT_OWNER_EMAIL]} on a target gives the test only these variables (docs/isolation.md);
+#     add mechanism: sandbox-exec, network: loopback (macOS only) to also hide HOME and limit writes and network
 #  - {name: production, url: "https://...", data: read-only, confirmed_by: "human, in chat, <date>"}
 
 # Kinds of user. `auth` says how to become them (seeded account, sign-up, token).

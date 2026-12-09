@@ -231,3 +231,25 @@ It refuses, leaving flows.yaml untouched and the receipt in place, when:
   fields changed.
 
 The message names the receipt so the result can be merged by hand.
+
+## Resource limits
+
+What Clickthrough enforces:
+
+- **Concurrency:** `ct-parallel.py --jobs N` runs at most N flows at once;
+  `ct-mcp.py` answers at most 4 requests at a time.
+- **Time:** `ct.py run --timeout` stops the test's whole process group;
+  `ct-parallel.py --timeout` passes it to each run, and `--deadline` stops the
+  batch.
+- **Memory, CPU and processes, in the Docker quick check only:**
+  `ct.py check --mode docker` runs the browser check with `--memory=2g
+  --cpus=2 --pids-limit=256`. When Docker reports the container was killed
+  for running out of memory, the result is a failure that says "stopped by the
+  2g memory limit", instead of an unexplained exit 137. When Docker cannot say,
+  the result is judged as before.
+
+What it does not do: Clickthrough does not cap CPU or memory for tests run on
+the host, including every `ct.py run` and `ct-parallel.py` run. It does not
+measure how much memory a test used, and it does not pick `--jobs` for you.
+An `isolation:` block that asks for `limits` is refused
+([isolation](isolation.md)).
