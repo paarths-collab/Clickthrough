@@ -83,8 +83,9 @@ not followed: the check fails instead. With no `services`, `GET /` on
   and `CT_BASE_URL`. `up` prints which allow-listed names were passed and which
   were unset or empty, never values. An empty value counts as not set (CI gives
   a secret it cannot provide, as on a fork's pull request, as an empty string);
-  it is still copied to the child as your shell has it. Put local test values in your shell or a git-ignored
-  file you export from; do not put them in the registry.
+  it is still copied to the child as your shell has it. Put local test values in your shell or in
+  `clickthrough-tests/stack/env.test`, which the installer git-ignores (commit only an `env.test.example`
+  with the names); do not put them in the registry.
 - **`personas`** lists the variable names each persona's `auth` hint, `env` list
   or the target's `accounts` refer to, and marks a name that is not in `run.env`
   as "not passed to seed/boot": seed would create that account without it.
@@ -156,3 +157,23 @@ to be a local container even if your DNS search domain resolves it elsewhere.
 A stack that runs through service doubles proves the product calls the service
 correctly, not that the real service behaves the same (see
 `docs/service-doubles.md`).
+
+## Where the target rules are enforced
+
+Not every tool reads `targets:`, and the ones that do check different things.
+This table is what each tool that runs commands or sends requests checks
+before it does.
+
+| Tool | What it checks | What it does not check |
+|---|---|---|
+| `ct-env.py` `up`, `seed`, `reset`, `down`, `status` | The target is listed in `targets:` with `confirmed_by` and `data: writable-test`; targets named `staging` or `production` are refused; `run.base_url` and the target's `url` are on this machine and use the same port. `up`, `seed` and `reset` also refuse a `run.env` value that points at another host, unless the target lists it under `remote_dependencies`. `up`, `seed`, `reset` and `down` take the target's lock exclusively. | `personas` only lists names and reads no target rule. Single-label host names are trusted to be local containers. |
+| `ct.py run`, `ct.py record` (and so every `ct-parallel.py`, `ct-repeat.py` and `ct-run-all.py` attempt) | The target is listed with `confirmed_by` and a `data` of `writable-test` or `read-only`; a flow declared for another `target:` is refused; a `read-only` target, and any target named `production`, needs `read_only: true` on the flow (and `production` needs `data: read-only`); the target named `local` must have a loopback URL; `abuse` and `not_allowed` flows run on `local` only. `ct.py run` also refuses a target URL that names an unset variable, and gives the test that URL as `CT_BASE_URL`. | The URL of a target not named `local` is not checked against this machine. The test gets the whole shell environment. |
+| `ct-parallel.py` | The above for each flow, plus a shared lock on the target for the whole batch, so `ct-env` cannot boot, seed, reset or stop it mid-batch. | Data isolation between flows that run together: that rests on `serial_group` and each flow's own data. |
+| `ct-repeat.py --reset-between` | Only the target `local`; the reset between attempts is `ct-env.py reset`, so it gets every `ct-env` check above. | |
+| `ct-run-all.py` | Only the target `local`; stack steps go through `ct-env.py` and flows through `ct.py run`. | |
+| `ct-mutate.py` | A `local` target with `confirmed_by` and `data`; `run.reset` only with `data: writable-test`; every flow it runs must declare `target: local`. The test and the reset run in a throwaway copy with a minimal environment. | The target's URL. |
+| Outcome probes (`ct_probe.py`, inside `ct.py run`) | When the target's URL (for `local`, `run.base_url` if it has none) is a web address that is not on this machine, or names an unset variable, every probe is skipped and the flow is not verified. `http` probes need a loopback URL and stay on its origin. `command` probes need `data: writable-test` and `confirmed_by`, and get `ct-env`'s minimal environment. | Where a `command` probe's own script connects. |
+| `ct.py check` (`ct_quick.py`) | Its own configuration, not `targets:`: `base_url` must be `http://127.0.0.1:PORT`, a port that already answers is refused, the app starts with a minimal environment, and the browser aborts requests that leave that origin. Docker mode adds `--network=none`. | `targets:`, `confirmed_by` and `data`. In local mode the app's own outbound calls are not blocked. |
+| `ct-double.py` | Binds `127.0.0.1` by default and warns on any other address. The `/_uf/` endpoints refuse a request that carries an `Origin` header or a `Host` that is not this machine. | Stub routes answer any origin. |
+| `ct-dashboard.py`, `ct-hook.py`, `ct-summary.py`, `ct-mcp.py` | Nothing: they run Clickthrough's own checker and scripts and do not contact the product. | |
+| `ct-review.py launch`, `ct-evals.py` | Nothing: they run the reviewer or adapter command you give them, not the product. | |

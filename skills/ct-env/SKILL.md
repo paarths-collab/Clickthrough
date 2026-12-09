@@ -40,7 +40,7 @@ in a README or in your head: put it in the registry, then prove it with the tool
 | `run.seed` | Load the test data: at least one account per role, two tenants if the product has tenants, an empty account for first-visit flows. |
 | `run.reset` | Back to the seeded state in seconds, between flows. Required: `ct-env.py reset` fails if it is missing. |
 | `run.stop`, `run.services`, `run.base_url` | A stop command only if `boot` leaves daemons behind (the tool already stops the process group it started), written as an argument array such as `[docker, compose, down]`: a string is treated as a description and never run; one `{name, check: "GET /health"}` or `{name, check: "TCP localhost:PORT"}` per part; the local URL. |
-| `run.env` | The NAMES of the shell variables the product needs, for example `[DATABASE_URL, CT_OWNER_PASSWORD]`. Only these reach the product, plus a minimal base. Local values go in your shell or a git-ignored file, never in the registry. |
+| `run.env` | The NAMES of the shell variables the product needs, for example `[DATABASE_URL, CT_OWNER_PASSWORD]`. Only these reach the product, plus a minimal base. Local values go in your shell or the git-ignored `clickthrough-tests/stack/env.test`, never in the registry. |
 | `personas` | Each kind of user, with an `auth` hint that names the variables holding the credentials, never the credentials. `ct-env.py personas` lists them. |
 | `targets` | A `local` entry with `data: writable-test` and `confirmed_by`. The tool refuses anything else and any non-loopback `base_url`. |
 
@@ -48,10 +48,16 @@ Commands are argument arrays (preferred) or strings; a string runs through
 `bash -c`, except `run.stop`, which runs only as an array: a string there is
 a description and `down` skips it. Put the real work in scripts under `clickthrough-tests/stack/`
 (`seed`, `reset`, optional `up`/`down` wrappers for CI) and point `run:` at them.
-Keep beside them: `env.test` (variable names and local-only values for people
-to export), `accounts.md` (each test account: role, tenant, how to sign in) and
+Keep beside them: `env.test.example` (committed: one `export NAME=` line per
+variable in `run.env` and per persona variable, names only, no values),
+`accounts.md` (each test account: role, tenant, how to sign in) and
 `README.md` (what runs, every stand-in and what it does not cover, what a fresh
-machine needs). Global options (`--project`, `--target`, `--timeout`) go before the
+machine needs). Local values go in `clickthrough-tests/stack/env.test`, a copy
+of the example with the values filled in, which people load with
+`. clickthrough-tests/stack/env.test`. The installer adds that path to
+`.gitignore` (on an older install, check that `git check-ignore` reports it
+before you create the file): never commit it, and never print its values.
+Global options (`--project`, `--target`, `--timeout`) go before the
 subcommand; `up` also takes `--wait SECONDS` and `--reinstall`. `status` prints
 JSON and exits 0 only when everything is up and healthy. Full reference:
 `docs/environments.md`.

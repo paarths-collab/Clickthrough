@@ -244,8 +244,9 @@ for keep in flows.yaml tool-gaps.md bugs.yaml coverage.yaml; do
 done
 
 ignore="$project/.gitignore"
-# Run logs can contain secrets; .results/ is the test tool's scratch output.
-for line in '.clickthrough/runs/' '.clickthrough/proof/' '.clickthrough/complaints/' '.clickthrough-backups/' '.ct-install.lock' 'clickthrough-tests/.results/'; do
+# Run logs can contain secrets; .results/ is the test tool's scratch output and saved sign-in
+# state; stack/env.test holds the local test values (its committed twin, env.test.example, holds names only).
+for line in '.clickthrough/runs/' '.clickthrough/proof/' '.clickthrough/complaints/' '.clickthrough-backups/' '.ct-install.lock' 'clickthrough-tests/.results/' 'clickthrough-tests/stack/env.test'; do
   if [ -f "$ignore" ] && grep -qxF "$line" "$ignore"; then
     echo "ignore   -> .gitignore already has $line"
   else

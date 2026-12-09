@@ -443,6 +443,12 @@ clock only". See [multi-user.md](multi-user.md) for every field and limit.
 
 ## Container execution
 
+Only `ct.py check` runs in the container: its journeys, the browser and the app
+it starts. `ct.py run`, `ct-parallel.py`, `ct-repeat.py`, `ct-run-all.py`,
+`ct-mutate.py`, `ct-env.py` and outcome probes run on the host, with your shell's
+environment or a minimal one built from it, and the target checks in
+`docs/environments.md` ("Where the target rules are enforced") are their only guard.
+
 Build the browser image once from the Clickthrough repo:
 
 ```bash

@@ -171,6 +171,37 @@ For flows whose surface is tagged `intent` (promised, not found), still
 write the test from the intent. It will fail. That is how a missing feature
 becomes visible instead of forgotten.
 
+## Where the test finds the product, the accounts and signed-in state
+
+- **The address: `CT_BASE_URL`.** `ct.py run` sets it to the target's `url`
+  (for the `local` target with no `url`, `run.base_url`), with `$NAME` read
+  from the shell. A `CT_BASE_URL` already in the shell is dropped first, so
+  the test never inherits one; when the target declares no URL it is unset,
+  and when the URL names an unset or empty variable nothing runs. Read the
+  address from `CT_BASE_URL` and fail when it is unset: never hard-code a
+  host or port, and never fall back to another address. `ct.py run` also sets
+  `CT_TARGET`, `CT_FLOW_ID`, `CT_ASSERTIONS_FILE`, `CT_EVIDENCE_DIR` and
+  `CT_RECORD=1`, and passes the rest of the shell's environment unchanged.
+- **Credentials: the persona's variables.** Each persona names the
+  variables that hold its sign-in (its `auth` hint, its `env` list or the
+  target's `accounts`; `ct-env.py personas` lists them). The test reads
+  those variables. Never write a credential into the test, a helper, a
+  fixture or `flows.yaml`, and never print it or put it in an assertion,
+  a log or `CT_EVIDENCE_DIR`. Local values live in the git-ignored
+  `clickthrough-tests/stack/env.test` (ct-env). A test that needs an
+  unset variable fails and names the variable, not a value.
+- **Saved sign-in state: `clickthrough-tests/.results/auth/`.** Cookies,
+  browser storage state or tokens a test saves to skip signing in again go
+  in that folder, one file per persona. The installer git-ignores
+  `clickthrough-tests/.results/`, and the runner leaves it out of the
+  test-helper hash, so writing there during a run does not stale receipts.
+  Never save it under `CT_EVIDENCE_DIR` (evidence is reviewed and shared)
+  or anywhere else under `clickthrough-tests/`.
+
+`ct-mutate.py` gives the test a minimal environment instead (`PATH`,
+`TMPDIR`, a fresh `HOME`, and its own `CT_*` paths): no `CT_BASE_URL` and no
+persona variables reach it (`docs/test-the-tests.md`).
+
 ## Evidence from the test
 
 Have each test save a screenshot of the final state, and of the page at the

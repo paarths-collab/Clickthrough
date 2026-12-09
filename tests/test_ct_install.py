@@ -549,6 +549,47 @@ class HonestPluginInstallTest(unittest.TestCase):
             self.assertIn('v1.58.0', (root / '.clickthrough/sandbox/Dockerfile').read_text())
 
 
+class IgnoredTestValuesTest(unittest.TestCase):
+    LINE = 'clickthrough-tests/stack/env.test'
+
+    def lines(self, root):
+        return (root / '.gitignore').read_text().splitlines()
+
+    def test_every_mode_ignores_the_local_test_values_file(self):
+        for mode in ('claude', 'codex', 'cursor', 'both', 'plugin'):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                out = install(root, mode)
+                self.assertEqual(out.returncode, 0, out.stderr)
+                self.assertEqual(self.lines(root).count(self.LINE), 1)
+
+    def test_reinstall_in_any_mode_does_not_add_the_line_again(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for mode in ('plugin', 'claude', 'claude', 'both'):
+                out = install(root, mode)
+                self.assertEqual(out.returncode, 0, out.stderr)
+            self.assertEqual(self.lines(root).count(self.LINE), 1)
+            self.assertIn('already has ' + self.LINE, out.stdout)
+
+    def test_git_ignores_env_test_but_not_the_committed_example(self):
+        if shutil.which('git') is None:
+            self.skipTest('git is not installed')
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.assertEqual(run(root, 'git', 'init', '-q').returncode, 0)
+            self.assertEqual(install(root, 'claude').returncode, 0)
+            stack = root / 'clickthrough-tests/stack'
+            stack.mkdir(parents=True, exist_ok=True)
+            (stack / 'env.test').write_text('export CT_OWNER_PASSWORD=local-only\n')
+            (stack / 'env.test.example').write_text('export CT_OWNER_PASSWORD=\n')
+            ignored = run(root, 'git', 'check-ignore', '-q', 'clickthrough-tests/stack/env.test')
+            self.assertEqual(ignored.returncode, 0, ignored.stderr)
+            example = run(root, 'git', 'check-ignore', '-q', 'clickthrough-tests/stack/env.test.example')
+            self.assertEqual(example.returncode, 1, example.stderr)
+            self.assertEqual(run(root, 'git', 'check-ignore', '-q', 'clickthrough-tests/.results/auth/owner.json').returncode, 0)
+
+
 def example_stop_entries():
     return json.loads((ROOT / 'hooks/claude-code-stop-hook.example.json').read_text())['hooks']['Stop']
 
