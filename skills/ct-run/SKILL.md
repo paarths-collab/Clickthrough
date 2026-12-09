@@ -12,13 +12,73 @@ user, and recording what happens on every flow.
 
 Read `.clickthrough/guide.md` now. Its rules apply to everything below.
 
+## This skill is a procedure, not advice
+
+Loading this skill means you follow its steps in order. A free-form audit
+(read all the code, poke the app with your own scripts, write up what you
+found) is not this procedure, even when it finds real bugs: it leaves no
+flow list, no tests, no receipts and no gate verdict, so nobody can tell
+what was covered. Bugs you suspect from reading go into the flows and are
+proved by flow tests (guide, hard rule 4); they do not replace the phases.
+
+Two rules hold in every mode, with or without a human watching:
+
+- **Always know the next step.** It is the first unchecked line of the
+  checklist below. Do it; do not skip ahead, do not swap in your own plan.
+  When a step cannot be done (a tool is denied, the product will not start,
+  the budget says stop), record why in `decisions.md` and follow what the
+  step says to do in that case. A step that says "stop" moves you straight to
+  "Finishing".
+- **You may not end the session without the gate.** Your last command before
+  the final answer is
+  `python3 .clickthrough/bin/ct-check.py --require-ready`, whatever stage the
+  audit reached (a partial audit gives CANNOT TELL; that is the honest
+  answer). The final answer quotes its verdict line. When the registry is
+  still incomplete the gate exits 1 and prints its errors and no verdict line:
+  quote the error count and the first error, and report CANNOT TELL (never
+  READY, and never a verdict of your own presented as the gate's). If the audit stopped
+  before phase 5, the final answer also names the step that stopped it, why,
+  and what would let the next session continue (`.clickthrough/next.md`).
+
+At each step, append one line to `decisions.md` as you start it:
+`## <n>. <step> - started` (the guide's format follows under it). A session
+log should show where every step began.
+
+## Checklist
+
+1. Before you start: steps 1 to 5 below (builder, mode, run folder, what
+   was provided and the budget, the registry).
+2. Phase 1, `ct-preflight`.
+3. Phase 2, `ct-discover`.
+4. Phase 3, `ct-catalog` and `ct-flows`, then the plan sign-off (review
+   mode) or "plan not human-approved" (auto mode).
+5. Stop here in `discover` mode, and when the budget says discover first.
+6. Phase 4, `ct-parallel` with `ct-test` and `ct-cases`.
+7. Phase 5, `ct-evaluate`.
+8. Finishing, which ends with the gate.
+
+`recheck`, `fix`, `update` and `continue` start at the line their mode
+(below) sends them to. Every mode ends with line 8.
+
+To load a phase skill: in Claude Code use the Skill tool with its name; in
+other harnesses read its `SKILL.md` (next to this one). Load it when you reach
+its line, follow it fully, run the `ct-check.py --stage` command it ends with,
+and only then go to the next line.
+
+Right after `new-run.sh` (step 3 below) and steps 4 and 5, your next action
+is loading `ct-preflight`. Do not read the product's source files before
+that: phase 1 reads the docs and starts the product, and phase 2 reads the
+code with `ct-inventory.py`. When you find yourself writing your own probe
+script before the flow list exists, you have left the procedure: go back to
+the first unchecked line.
+
 ## Before you start
 
 1. **Are you the builder?** If this session wrote or changed the product's
    code, you carry the builder's assumptions and will test what you meant to
    build, not what a user meets. Say so to the human and recommend a fresh
-   session. If they want you to continue anyway, continue and start the run
-   with `--independent no`. If you did not build it, use `--independent yes`.
+   session. If they want you to continue anyway (or in auto mode, where
+   nobody can answer), continue and start the run with `--independent no`. If you did not build it, use `--independent yes`.
    Say which in the report. Either way, hand the plan and the evidence to a
    fresh session with `.clickthrough/bin/ct-review.py` (`packet`, `launch`,
    `record`; see `docs/fresh-review.md`): its open critical or high findings
@@ -91,9 +151,15 @@ Read `.clickthrough/guide.md` now. Its rules apply to everything below.
    - `small` or unknown: run in `discover` mode first even when asked for
      a full audit: map everything, stop, and tell the human how many
      flows and workflows there are, how many sessions testing may take,
-     and how to continue. Testing starts when they say so.
+     and how to continue. Testing starts when they say so. Discover mode
+     is still phases 1 to 3 in full (preflight, discover, catalog and
+     flows), not a code read. When you stop for the budget, the final answer
+     says so in these words: "Stopped after phase 3: CT_BUDGET is <value, or
+     'not set', which auto mode treats as small>. Set CT_BUDGET=medium or
+     large, or say 'continue', to test the flows."
    - `metered` (pay per use): ask for a spending cap before testing, and
-     stop at it.
+     stop at it. In auto mode, with no cap stated in the request, nobody can
+     answer: stop after phase 3 as for `small`, and say that a cap is needed.
    - `medium` and `large`: carry on.
    The scope never shrinks: every flow is still tested, over as many
    sessions as it takes.
@@ -103,7 +169,9 @@ Read `.clickthrough/guide.md` now. Its rules apply to everything below.
 ## The phases, in order: list everything, then check everything
 
 Each phase is its own skill. Load and follow it fully before moving on. Do
-not merge phases or skip one because it looks unnecessary.
+not merge phases or skip one because it looks unnecessary. Reading the code
+to "get a feel" first is not phase 1: phase 1 starts the product, and
+`ct-code` and `ct-security` reading runs alongside phase 3, not instead of it.
 
 | # | Skill | Question it answers | Moves on when |
 |---|---|---|---|
@@ -167,6 +235,8 @@ during testing.
 
 ## Finishing
 
+You come here after phase 5, or from any step that stopped. Do every step.
+
 1. Run `.clickthrough/bin/collect-run.sh`. If it finds no session log (common
    for a subagent), note that in `decisions.md` and carry on.
 2. Tell the human, in this order, in plain words first (the report's "In plain words"): the verdict; the worst things a user will
@@ -187,9 +257,15 @@ during testing.
    If your harness will not let you write `report.md` (some subagents
    cannot), put the whole report in your final message and say plainly that
    the file was not written.
-3. Do not fix anything. If the human asks for fixes, that is a builder's
+3. Run the gate: `python3 .clickthrough/bin/ct-check.py --require-ready`.
+   This is the last command before your final answer, in every mode and at
+   every stage. Quote its verdict line in the final answer (exit 1 with
+   errors and no verdict line: quote the error count and the first error, and
+   say CANNOT TELL). If the audit stopped early, say which checklist step
+   stopped it, why, and what the next session needs (`.clickthrough/next.md`).
+4. Do not fix anything. If the human asks for fixes, that is a builder's
    job, done in another session, followed by `ct-run recheck`.
-4. Old runs hold screenshots, video and logs, and nothing expires them. Only
+5. Old runs hold screenshots, video and logs, and nothing expires them. Only
    when the human asks: `python3 .clickthrough/bin/ct-history.py snapshot`
    first (it keeps each receipt's facts after the run is gone), then
    `ct-prune.py --older-than 90` to list, and `--delete` to remove runs the

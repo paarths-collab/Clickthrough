@@ -283,3 +283,13 @@ The skills and the guide now name `ct-applicable.py` (in `ct-cases`, where
 `coverage.yaml` is filled), `ct-adopt.py` and `ct-visual.py` (in `ct-test`) and
 `ct-github.py` and `ct-run-all.py` (in `ct-run`), each with what it decides and
 what it does not.
+
+`ct-run` is now a checklist with one next step at a time. Headless sessions
+loaded it and then ran their own audit: no phases, no flows, no gate. The skill
+now says that a free-form audit is not the procedure, that the next action after
+starting the run is loading `ct-preflight`, and that a session may not end
+without running `ct-check.py --require-ready` and quoting its result (its error
+count when the registry is incomplete), plus the step that stopped an audit
+that ended early. Auto mode no longer waits for answers nobody can give: a
+builder session continues with `--independent no`, and a metered budget with no
+stated cap stops after phase 3. The words for a budget stop are given.

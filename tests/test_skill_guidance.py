@@ -238,6 +238,34 @@ class ChangeAwareWordingTest(unittest.TestCase):
         self.assertIn("docs/test-the-tests.md", text)
         self.assertNotIn("`caught` means the command exited non-zero", text)
 
+class RunProcedureTest(unittest.TestCase):
+    """Headless sessions loaded ct-run and then ran their own audit: no phases, no gate. The skill
+    must make the next step and the end of the session unambiguous."""
+
+    def test_the_session_cannot_end_without_the_gate_or_a_named_stop(self):
+        text = " ".join(read("skills/ct-run/SKILL.md").split())
+        self.assertIn("You may not end the session without the gate.", text)
+        self.assertIn("Your last command before the final answer is `python3 .clickthrough/bin/ct-check.py --require-ready`",
+                      text)
+        self.assertIn("names the step that stopped it", text)
+        self.assertIn("quote the error count and the first error", text)
+        self.assertIn("your next action is loading `ct-preflight`", text)
+        finishing = " ".join(section(read("skills/ct-run/SKILL.md"), "Finishing").split())
+        self.assertIn("Run the gate: `python3 .clickthrough/bin/ct-check.py --require-ready`", finishing)
+
+    def test_the_checklist_names_every_phase_in_order(self):
+        checklist = section(read("skills/ct-run/SKILL.md"), "Checklist")
+        order = [checklist.index(name) for name in
+                 ("ct-preflight", "ct-discover", "ct-catalog", "ct-parallel", "ct-evaluate", "Finishing")]
+        self.assertEqual(order, sorted(order))
+        self.assertIn("free-form audit", read("skills/ct-run/SKILL.md"))
+
+    def test_auto_mode_never_waits_for_an_answer(self):
+        text = " ".join(read("skills/ct-run/SKILL.md").split())
+        self.assertIn("In auto mode, with no cap stated in the request, nobody can answer", text)
+        self.assertIn("Stopped after phase 3: CT_BUDGET is", text)
+
+
 class ToolEntriesTest(unittest.TestCase):
     """Each tool is named where an agent needs it, with what it decides and what it does not."""
 
