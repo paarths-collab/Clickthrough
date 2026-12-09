@@ -162,6 +162,7 @@ Each is a separate script installed into `.clickthrough/bin/`.
 | Static HTML view of the audit | `ct-dashboard.py` | [dashboard](docs/dashboard.md) |
 | Read-only audit state for MCP clients | `ct-mcp.py` | [MCP server](docs/mcp.md) (`install.sh … --with-mcp`) |
 | Optional Claude Code Stop hook (`install.sh … --with-hook`) and SessionStart note | `ct-hook.py` | [hooks](docs/hooks.md) |
+| Optional Cursor and Codex rule, MCP and finish-check examples | `ct-agent-hook.py`, `integrations/` | [Cursor and Codex](docs/integrations.md) |
 | Gaps and mechanical conflicts between requirements and flows | `ct-intent.py` | [requirements check](docs/requirements-check.md) |
 | Per-flow pass and fail history; whether a fix is on record | `ct-history.py` | [history](docs/history.md) |
 | Check what an AI agent inside the product did, from a recorded trace | `ct-trace.py` | [AI checks](docs/ai-checks.md) |

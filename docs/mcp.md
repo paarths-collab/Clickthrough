@@ -153,7 +153,8 @@ that does not expand `${...}`. `--timeout SECONDS` (default 60) bounds each
 child command.
 
 Other MCP clients take the same command and arguments in their own
-configuration. Nothing is written to standard output except protocol messages;
+configuration; [Cursor and Codex integrations](integrations.md) has example
+entries for Cursor and the Codex CLI. Nothing is written to standard output except protocol messages;
 log lines go to standard error.
 
 ## Tools

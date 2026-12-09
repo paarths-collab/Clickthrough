@@ -133,6 +133,14 @@ and new audit folders exist.
 Development: `scripts/verify` runs lint and tests; CI calls it and reports changes
 to protected paths.
 
+Cursor and the Codex CLI get opt-in examples in `integrations/`: a Cursor
+project rule generated from the rules block, MCP server entries for both, and a
+stop hook for each that runs `ct-agent-hook.py`. That script runs the Stop hook's
+check and answers in each harness's format; it never says READY, blocks at most
+once per product state, and says CANNOT TELL when the check cannot run. The
+installer copies the script but enables nothing. Nothing was run inside Cursor
+or Codex; see docs/integrations.md for what was checked.
+
 ### Migration
 
 Reinstall, convert P0 case cards to structured YAML, fill coverage.yaml, regenerate

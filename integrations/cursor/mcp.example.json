@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "clickthrough": {
+      "type": "stdio",
+      "command": "python3",
+      "args": [
+        "${workspaceFolder}/.clickthrough/bin/ct-mcp.py",
+        "--project",
+        "${workspaceFolder}"
+      ]
+    }
+  }
+}
