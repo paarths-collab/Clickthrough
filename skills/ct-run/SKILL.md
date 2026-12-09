@@ -249,9 +249,6 @@ You come here after phase 5, or from any step that stopped. Do every step.
    For a pull request, `ct-summary.py --run` turns the gate's output into a
    job summary, annotations and JUnit (`docs/pull-requests.md`). Do not soften it and do not pad
    it. Do not commit anything unless asked.
-   `ct-github.py status` posts the verdict from a machine without Actions:
-   run its dry run only, and add `--send` only when the person asks for it in
-   this session (`docs/github-checks.md`).
    Only when the human asks to post the verdict on GitHub:
    `python3 .clickthrough/bin/ct-github.py status` prints the request, and
    nothing is sent without `--send`. It posts only a verdict about the

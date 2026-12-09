@@ -171,6 +171,7 @@ the complaint arrived, with evidence from that receipt and an executed failure
 on record. Links to flows and bugs are checked, and possible personal data is
 reported by field path only. It prints no complaint text and is not part of
 the gate.
+
 `ct-watch.py` is a foreground watcher: when the tree settles after a change it
 reports what the change affects, or (given a test command, `--update` and
 `--environment`) reruns those flows on the local stack, one run per cycle, and

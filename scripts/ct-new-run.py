@@ -97,15 +97,11 @@ def main():
         'harness': args.harness, 'model': args.model, 'mode': args.mode,
         'condition': args.condition, 'evaluator_independent': None if args.independent is None else args.independent in ('yes', 'true'),
         'started_at': now.isoformat(), 'ended_at': None, 'tokens': None, 'notes': ''})
-    (directory / 'decisions.md').write_text('# Decision log\n', encoding='utf-8')
+    (directory / 'decisions.md').write_text(decisions_template(root), encoding='utf-8')
     if not args.keep_current:
         temporary = directory.parent / ('.current-' + uuid.uuid4().hex)
         temporary.write_text(run_id + '\n')
         temporary.replace(directory.parent / 'CURRENT')
-    (directory / 'decisions.md').write_text(decisions_template(root), encoding='utf-8')
-    temporary = directory.parent / ('.current-' + uuid.uuid4().hex)
-    temporary.write_text(run_id + '\n')
-    temporary.replace(directory.parent / 'CURRENT')
     print(directory)
 
 
