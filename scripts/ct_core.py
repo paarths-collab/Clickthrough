@@ -281,6 +281,9 @@ def test_imports(root, test_file, names=None):
     ct-affected.py's import reading (nothing is executed):
     {'files': {path: content sha256}, 'sha256': hash of that map (also when it is empty),
     'unresolved': [{'path', 'reason'}] for files whose loads cannot be followed (a computed module name)}.
+    A file Git ignores that Python may load for an imported module (a package folder of a plain __init__.py,
+    found before a hashed module of the same name) is recorded too, in the tests folders as well, since the
+    support hash leaves ignored files out.
     Imports in languages that reading does not know are not seen. A receipt records these, so a helper
     outside clickthrough-tests/ that changed after a flow failed is noticed like a changed shared helper."""
     import importlib.util
@@ -299,8 +302,24 @@ def test_imports(root, test_file, names=None):
         for folder in SUPPORT_DIRS:
             names.update(_files_below(root, folder))
         names.update(_own_files(root))
-    modules = set()
-    files, opaque = affected.imported_files(root, test_file, names=names, modules=modules)
+    names = set(names)
+    while True:
+        modules = set()
+        files, opaque = affected.imported_files(root, test_file, names=names, modules=modules)
+        # A source file Git ignores is in no product hash, yet Python finds it like any other: a package folder
+        # of a plain __init__.py is found before a module of the same name. Each one Python may load for a module
+        # the test imports is read too, and what it imports followed.
+        more = _ignored_sources(root, modules) - names
+        if not more:
+            break
+        names |= more
+    # Files under the tests folders are bound by the support hash, unless Git ignores them (support_files leaves
+    # those out): an ignored one is recorded here like any file outside.
+    hashed = set(support_files(root))
+
+    def bound_by_support(name):
+        parts = Path(name).parts
+        return parts[0] in SUPPORT_DIRS and any('/'.join(parts[:i]) in hashed for i in range(1, len(parts) + 1))
     found = {}
     # Compiled files Python loads instead of, or without, a source file: a folder holding only __init__.pyc (a
     # package, found before a module of the same name), a sourceless .pyc, an extension module (found before the
@@ -311,7 +330,7 @@ def test_imports(root, test_file, names=None):
         path = root / name
         # The tests folders are bound by the support hash; any other file the test reaches counts, the audit's
         # own folders (a helper kept in .clickthrough/ or .claude/) included.
-        if Path(name).parts[0] in SUPPORT_DIRS or '.git' in Path(name).parts or not path.is_file():
+        if bound_by_support(name) or '.git' in Path(name).parts or not path.is_file():
             continue
         found[name] = content_digest(path)  # through a link, the content it points at
     opaque = dict(opaque)
@@ -326,6 +345,19 @@ def test_imports(root, test_file, names=None):
 
 
 COMPILED_SUFFIXES = ('.pyc', '.so', '.pyd')
+
+
+def _ignored_sources(root, modules):
+    """Project-relative source files on disk that Python may load for the module paths `modules` (no extension):
+    `base.py` and `base/__init__.py`, whether or not Git ignores them."""
+    out = set()
+    for base in modules:
+        if not base or base.startswith('..') or '__pycache__' in base.split('/') or '.git' in base.split('/'):
+            continue
+        for name in (base + '.py', base + '/__init__.py'):
+            if (root / name).is_file():
+                out.add(name)
+    return out
 
 
 def _compiled_modules(root, modules):

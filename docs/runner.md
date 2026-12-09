@@ -247,8 +247,12 @@ may load it instead of a hashed source: a folder that holds only
 `__init__.pyc` is a package found before a `.py` module of the same name, an
 extension module (`.so`, `.pyd`) is found before the `.py`, and a sourceless
 `.pyc` needs no source at all. Git often ignores these (`*.py[cod]`), so they
-can be in no product hash. The receipt records each such file Python may load
-for a module the test imports, in the folders the import reading looks in (the
+can be in no product hash. The same holds for a source file Git ignores: a
+package folder holding a plain `__init__.py` is found before a hashed `.py`
+module of the same name, in `clickthrough-tests/` (the shared-helper hash
+leaves ignored files out) or outside it. The receipt records each such file Python may load
+for a module the test imports, compiled or an ignored source (and follows what
+an ignored source imports), in the folders the import reading looks in (the
 test's folder, the project root and the folder of each file it reaches), in
 `test_imports` with its hash; for a flow with a failure on record a new or
 changed one is held like a changed helper (docs/approved-rules.md). Limit: one

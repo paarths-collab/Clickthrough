@@ -252,6 +252,11 @@ instead of a hashed source or without one: a folder holding only
 the test imports. Git often ignores them, so before this a weakened one could
 stand in for a hashed helper unseen.
 
+A source file Git ignores is recorded the same way: a package folder holding a
+plain `__init__.py`, found before a hashed helper of the same name, whether it
+sits in `clickthrough-tests/` (where the shared-helper hash leaves ignored
+files out) or outside it, and what it imports is followed.
+
 ### Migration
 
 Reinstall, convert P0 case cards to structured YAML, fill coverage.yaml, regenerate

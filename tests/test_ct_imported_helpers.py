@@ -28,13 +28,13 @@ class HelperOutOfSightTest(unittest.TestCase):
     run_flow, gate, flow, receipt = Base.run_flow, Base.gate, Base.flow, Base.receipt
     new_run, rerun_after = Base.new_run, Base.rerun_after
 
-    def start(self, files, imports, links=()):
+    def start(self, files, imports, links=(), git=False):
         """A ready project with `files` and the symbolic `links` (name, target) whose F1 test runs `imports` (it
-        must bind `good`) before it checks."""
+        must bind `good`) before it checks. git: the project is a Git repository, so Git can ignore files."""
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
-        self.ct, self.runner, self.run_id = self.ready_project(self.root)
+        self.ct, self.runner, self.run_id = self.ready_project(self.root, git=git)
         for name, text in files.items():
             (self.root / name).parent.mkdir(parents=True, exist_ok=True)
             (self.root / name).write_text(text)
@@ -75,6 +75,27 @@ class HelperOutOfSightTest(unittest.TestCase):
         self.start({'testutils/checks.py': STRICT, '.gitignore': '*.py[cod]\n'},
                    "sys.path.insert(0, 'testutils')\nfrom checks import good\n")
         self.assert_held(lambda: sourceless(self.root / 'testutils/checks/__init__.pyc', WEAK))
+
+    def ignored_package(self, folder):
+        """Weaken `good` with a package folder of a plain __init__.py that Git ignores, which Python finds before
+        the module checks.py beside it. No hashed file of the test changes; the product does (a new README), so the
+        pass is not on the product that failed, which the flaky rule would hold on its own."""
+        (self.root / 'README.md').write_text('Reads a saved value.\n')
+        (self.root / folder / 'checks').mkdir()
+        (self.root / folder / 'checks/__init__.py').write_text(WEAK)
+        with (self.root / '.git/info/exclude').open('a') as exclude:
+            exclude.write(f'{folder}/checks/\n')
+
+    def test_an_ignored_source_package_that_shadows_a_helper_in_the_tests_folder(self):
+        self.start({'clickthrough-tests/checks.py': STRICT}, 'from checks import good\n', git=True)
+        data = self.assert_held(lambda: self.ignored_package('clickthrough-tests'))
+        self.assertEqual(data['regression_tests_changed'][0]['imports_changed_files'],
+                         ['clickthrough-tests/checks/__init__.py'])
+
+    def test_an_ignored_source_package_that_shadows_a_helper_outside_the_tests_folder(self):
+        self.start({'testutils/checks.py': STRICT}, "sys.path.insert(0, 'testutils')\nfrom checks import good\n", git=True)
+        data = self.assert_held(lambda: self.ignored_package('testutils'))
+        self.assertEqual(data['regression_tests_changed'][0]['imports_changed_files'], ['testutils/checks/__init__.py'])
 
     def test_a_failure_recorded_before_receipts_kept_the_imports_still_holds_a_changed_helper(self):
         # As the release before this one wrote it: a receipt with no test_imports fields.
