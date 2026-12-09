@@ -1,6 +1,6 @@
 """ct-env.py snapshot: save and restore the test data state through commands the project declares.
 
-  snapshot save NAME (--before-flow F | --flow F --run R) [--note TEXT] [--max-mb N]
+  snapshot save NAME [--before-flow F | --flow F --run R] [--note TEXT] [--max-mb N]
   snapshot list
   snapshot restore NAME [--allow-changed-loader]
   snapshot delete NAME
@@ -8,7 +8,8 @@
 run.snapshot.save writes the data into $CT_SNAPSHOT_DIR; run.snapshot.restore loads it from there. Without
 them nothing is saved: ct-env will not guess how to copy a project's data. Snapshots live in
 .clickthrough/runs/env/snapshots/<target>/ on this machine only. A snapshot never shows that a failure is
-reproduced; only a new run of the flow after a restore can.
+reproduced; only a new run of the flow after a restore can. save, restore, delete and list refuse when a
+folder on the way to a snapshot is a symbolic link, so they never read, write or delete outside the project.
 """
 import hashlib
 import json
@@ -56,8 +57,26 @@ def handle(env, root, stack, args):
         return refused(exc)
 
 
+SNAPSHOT_PARTS = ('.clickthrough', 'runs', 'env', 'snapshots')
+
+
 def folder(root, target):
     return Path(root) / '.clickthrough/runs/env/snapshots' / target
+
+
+def checked(root, target, name=None):
+    """folder(root, target) (/ name), refused when any folder below the project root on the way is a symbolic
+    link or the path resolves outside .clickthrough/runs/env/snapshots/<target>."""
+    root = Path(root)
+    path = root
+    for part in SNAPSHOT_PARTS + (target,) + ((name,) if name else ()):
+        path = path / part
+        if path.is_symlink():
+            raise Refusal(f'{path.relative_to(root)} is a symbolic link; ct-env does not follow it out of the project')
+    inside = (root.resolve() / '.clickthrough/runs/env/snapshots' / target).resolve()
+    if path.resolve() != inside and inside not in path.resolve().parents:
+        raise Refusal(f'{path.relative_to(root)} is not inside the project; ct-env does not follow it')
+    return path
 
 
 def commands(env, run, verb):
@@ -114,8 +133,8 @@ def save(env, stack, args):
     if args.max_mb <= 0:
         raise Refusal('--max-mb must be positive')
     stack.check_destinations()
-    base = folder(stack.root, stack.name)
-    place = base / args.name
+    place = checked(stack.root, stack.name, args.name)
+    base = place.parent
     if place.exists():
         raise Refusal(f'snapshot {args.name} already exists; snapshots are never overwritten (delete it first)')
     base.mkdir(parents=True, exist_ok=True)
@@ -163,7 +182,7 @@ def cmd_list(env, root, args):
         raise Refusal('target name must be letters, digits, _ or -')
     registry = env.read_registry(root)
     out = []
-    base = folder(root, args.target)
+    base = checked(root, args.target)
     for place in sorted(base.iterdir()) if base.is_dir() else []:
         meta = read_json(place / 'meta.json')
         if isinstance(meta, dict):
@@ -174,7 +193,7 @@ def cmd_list(env, root, args):
 
 def restore(env, stack, args):
     argv = commands(env, stack.run, 'restore')
-    place = folder(stack.root, stack.name) / args.name
+    place = checked(stack.root, stack.name, args.name)
     meta = read_json(place / 'meta.json')
     if not isinstance(meta, dict):
         raise Refusal(f'no snapshot {args.name}')
@@ -219,8 +238,8 @@ def restore(env, stack, args):
 
 
 def delete(env, stack, args):
-    place = folder(stack.root, stack.name) / args.name
-    if not place.is_dir() or place.is_symlink():
+    place = checked(stack.root, stack.name, args.name)
+    if not place.is_dir():
         raise Refusal(f'no snapshot {args.name}')
     shutil.rmtree(place)
     env.say(f'deleted snapshot {args.name}')

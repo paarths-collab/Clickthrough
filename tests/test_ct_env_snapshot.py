@@ -1,6 +1,7 @@
 """Tests for `ct-env.py snapshot save|list|restore|delete` (scripts/ct_env_snapshot.py)."""
 import json
 import os
+import shutil
 from pathlib import Path
 import subprocess
 import sys
@@ -135,6 +136,35 @@ class SnapshotTest(unittest.TestCase):
         self.assertEqual(result.returncode, 2)
         self.assertIn('will not guess', result.stderr)
         self.assertFalse((self.base / 's1').exists())
+
+    def test_list_and_delete_work_without_run_snapshot(self):
+        self.saved()
+        del self.recipe.run['snapshot']
+        self.recipe.save()
+        self.assertEqual(len(json.loads(self.ok('snapshot', 'list').stdout)), 1)
+        self.ok('snapshot', 'delete', 's1')
+        self.assertFalse((self.base / 's1').exists())
+
+    def test_save_without_a_mode_is_not_tied_to_a_run(self):
+        self.start()
+        self.ok('snapshot', 'save', 'loose')
+        self.assertEqual(json.loads((self.base / 'loose/meta.json').read_text())['taken'], 'not tied to a run')
+
+    def test_a_symlinked_target_folder_is_not_followed(self):
+        outside = Path(self.recipe.root).parent / (Path(self.recipe.root).name + '-outside')
+        (outside / 'victim').mkdir(parents=True)
+        (outside / 'victim/important.txt').write_text('keep')
+        self.addCleanup(shutil.rmtree, outside, True)
+        self.start()
+        self.base.parent.mkdir(parents=True, exist_ok=True)
+        self.base.symlink_to(outside, target_is_directory=True)
+        for args in (('delete', 'victim'), ('save', 'new'), ('restore', 'victim'), ('list',)):
+            with self.subTest(args=args):
+                result = self.recipe.ct('snapshot', *args)
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertIn('symbolic link', result.stderr)
+        self.assertEqual((outside / 'victim/important.txt').read_text(), 'keep')
+        self.assertFalse((outside / 'new').exists())
 
     def test_prune_leaves_snapshots_and_delete_removes_them(self):
         self.saved()
