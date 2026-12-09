@@ -258,3 +258,9 @@ with such an uncommitted change, while untracked tool caches and the root
 `.mcp.json` no longer count as changes. `ct.py` accepts `--project` after any
 command. `ct-approve.py list` shows test approvals and the changed tests
 waiting for one. The Stop hook checks again when a shared test helper changes.
+
+`ct.py doctor` checks all seven lines the installer adds to `.gitignore`, not
+four: it now also reports an install lock, `clickthrough-tests/.results/` or
+`clickthrough-tests/stack/env.test` that git does not ignore. A single-file line
+is checked as that file. A test fails when the installer's list and the doctor's
+list differ.

@@ -156,8 +156,56 @@ class DoctorTest(unittest.TestCase):
     def test_a_broader_ignore_rule_counts(self):
         with tempfile.TemporaryDirectory() as tmp:
             self.installed(tmp)
-            (Path(tmp) / '.gitignore').write_text('.clickthrough/runs\n.clickthrough/proof\n.clickthrough/complaints\n.clickthrough-backups\n')
+            (Path(tmp) / '.gitignore').write_text('.clickthrough/runs\n.clickthrough/proof\n.clickthrough/complaints\n'
+                                                  '.clickthrough-backups\n*.lock\nclickthrough-tests/.results\n'
+                                                  'clickthrough-tests/stack/*.test\n')
+            found = checks(ct(tmp, 'doctor'))['gitignore']
+            self.assertTrue(found['ok'], found)
+
+    def test_doctor_checks_every_line_the_installer_writes(self):
+        # The installer's loop over .gitignore lines in install.sh, parsed from the script itself.
+        text = (ROOT / 'install.sh').read_text(encoding='utf-8')
+        loop = re.search(r"^for line in (.+); do$", text, re.M)
+        self.assertIsNotNone(loop, 'install.sh no longer has its .gitignore loop')
+        installer = re.findall(r"'([^']+)'", loop.group(1))
+        sys.path.insert(0, str(ROOT / 'scripts'))
+        try:
+            import importlib.util
+            spec = importlib.util.spec_from_file_location('ct_for_doctor_test', CT)
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+        finally:
+            sys.path.pop(0)
+        self.assertEqual(list(module.IGNORE_LINES), installer)
+
+    def test_each_installer_ignore_line_is_checked_on_its_own(self):
+        lines = ('.clickthrough/runs/', '.clickthrough/proof/', '.clickthrough/complaints/', '.clickthrough-backups/',
+                 '.ct-install.lock', 'clickthrough-tests/.results/', 'clickthrough-tests/stack/env.test')
+        with tempfile.TemporaryDirectory() as tmp:
+            self.installed(tmp)
+            ignore = Path(tmp) / '.gitignore'
+            full = ignore.read_text()
             self.assertTrue(checks(ct(tmp, 'doctor'))['gitignore']['ok'])
+            for line in lines:
+                with self.subTest(line=line):
+                    ignore.write_text(full.replace(line + '\n', ''))
+                    found = checks(ct(tmp, 'doctor'))['gitignore']
+                    self.assertFalse(found['ok'], found)
+                    self.assertIn(line, found['detail'])
+                    self.assertIn(line, found['fix'])
+            ignore.write_text(full)
+
+    def test_a_single_file_line_is_checked_as_that_file(self):
+        # Ignoring env.test by a pattern git applies counts; a rule for some other file does not.
+        with tempfile.TemporaryDirectory() as tmp:
+            self.installed(tmp)
+            ignore = Path(tmp) / '.gitignore'
+            ignore.write_text(ignore.read_text().replace('clickthrough-tests/stack/env.test\n', 'env.test\n'))
+            self.assertTrue(checks(ct(tmp, 'doctor'))['gitignore']['ok'])
+            ignore.write_text(ignore.read_text().replace('\nenv.test\n', '\nenv.test.example\n'))
+            found = checks(ct(tmp, 'doctor'))['gitignore']
+            self.assertFalse(found['ok'], found)
+            self.assertIn('clickthrough-tests/stack/env.test', found['detail'])
 
     def test_browser_checks_never_fail_the_doctor(self):
         with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as empty:

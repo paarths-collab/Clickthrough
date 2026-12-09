@@ -43,7 +43,10 @@ sentence that puts a failing check right:
 
 - Required, exit 1 when one fails: `python` (3.11 or newer), `pyyaml`,
   `install` (the tools, the guide and the rules block in `CLAUDE.md` or
-  `AGENTS.md`), `gitignore` (the private run folders are ignored) and
+  `AGENTS.md`), `gitignore` (every line the installer adds to `.gitignore` is
+  ignored by git: the run, proof and complaints folders, the install backups
+  and lock, `clickthrough-tests/.results/` and the single file
+  `clickthrough-tests/stack/env.test`) and
   `registry` (`flows.yaml` parses).
 - Audit stages, reported but never a failure: `inventory` and `coverage`. A
   fresh install has no inventory yet; `next_action` then names the command
