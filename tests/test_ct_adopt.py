@@ -383,6 +383,7 @@ class WrapTest(TempProject):
         self.assertIn('from-junit "$REPORT" --since "$STARTED" --out "$CT_ASSERTIONS_FILE"', script)
         self.assertIn('exit "$CODE"', script)
         self.assertIn('persisted/side_effects', script)
+        self.assertNotIn('ct.py run --flow F001 --run-id', script)  # the steps come only without --script
         syntax = subprocess.run(['bash', '-n'], input=script, text=True, capture_output=True)
         self.assertEqual(syntax.returncode, 0, syntax.stderr)
 

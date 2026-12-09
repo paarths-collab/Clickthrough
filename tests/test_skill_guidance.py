@@ -282,6 +282,16 @@ class ToolEntriesTest(unittest.TestCase):
             self.assertIn("ct-adopt.py", text, rel)
             self.assertIn("proves only what", text, rel)
 
+    def test_adopt_wrap_modes_are_described_as_they_behave(self):
+        # `wrap --script` prints only the wrapper; the steps and the ct.py run
+        # command come from `wrap` without --script (scripts/ct-adopt.py cmd_wrap).
+        text = " ".join(read("skills/ct-test/SKILL.md").split())
+        for sentence in re.split(r"(?<=\.) ", text):
+            if "--script" in sentence:
+                self.assertNotIn("ct.py run", sentence, sentence)
+        self.assertIn("`ct-adopt.py wrap --proposal ID` prints the steps", text)
+        self.assertIn("`--script` prints only the wrapper", text)
+
     def test_visual_needs_a_person_for_baselines_and_changes(self):
         test = " ".join(read("skills/ct-test/SKILL.md").split())
         self.assertIn("ct-visual.py compare", test)

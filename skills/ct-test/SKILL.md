@@ -260,9 +260,11 @@ their runner and the command for one test (names found by pattern; tests made
 by loops or helpers are missed). `ct-adopt.py propose` matches them to flows
 without a `test_file` and writes `.clickthrough/adopt-proposals.yaml`; a match is
 a guess from names and routes, so read the test before you set
-`status: accepted`. `ct-adopt.py wrap --proposal ID --script` prints the wrapper
-and the `ct.py run` command that turn its runner's report into assertions. It
-never edits `flows.yaml` and never marks a flow passed. An adopted test proves
+`status: accepted`. `ct-adopt.py wrap --proposal ID` prints the steps: the
+command that saves the wrapper, the `test_file` to set in `flows.yaml`, and the
+`ct.py run` command; the wrapper turns the runner's report into assertions.
+`--script` prints only the wrapper. `wrap` never edits `flows.yaml` and never
+marks a flow passed. An adopted test proves
 only what that test asserts: what the flow says is saved or sent still needs
 probes (`docs/existing-tests.md`, `docs/outcome-checks.md`), and a builder's
 test that checks the wrong thing passes just the same.
