@@ -12,18 +12,32 @@ anything. A change that matches no rule gets exactly the usual gate.
 ## Ask
 
 ```bash
-python3 .clickthrough/bin/ct-risk.py                    # compare with what each flow's receipt was recorded on
+python3 .clickthrough/bin/ct-risk.py                    # compare with where the branch left the default branch
 python3 .clickthrough/bin/ct-risk.py --base origin/main # compare with a Git ref (a pull request)
 python3 .clickthrough/bin/ct-risk.py --json
 python3 .clickthrough/bin/ct-risk.py rules              # every rule, its patterns and where it came from
 ```
 
-The changed files come from `ct-affected.py`: by default against the product
-state each flow's receipt was recorded on (`--since-receipts`), so no remote
-branch is needed. Exit codes: 0 no rule matched, 1 consequential, 2 CANNOT
-TELL (no Git, a base that cannot be read, no receipt to compare with, a
-receipt whose product state cannot be worked out, or unreadable rules or
-registry) or a usage error.
+The changed files come from `ct-affected.py`, compared with the commit the
+change started from: `--base REF`, or by default the merge base of HEAD with
+the default branch (`origin/HEAD`, `origin/main`, `origin/master`, `main` or
+`master`, the first that exists), so no remote is needed. On the default branch
+itself that covers only commits not yet pushed, or only uncommitted files when
+there is no remote; the output says so, and `--base REF` names the start.
+
+`--since-receipts` compares with the product state each flow's receipt was
+recorded on instead. That is useful before testing, but once every flow is
+rerun it no longer sees the change, so `gate` does not take it.
+
+A flow's `status` and `last_run` in `flows.yaml` are receipt bookkeeping that
+`ct.py run` writes after each run. A `flows.yaml` that differs only in those is
+listed as "receipt bookkeeping only" and matches no rule; any other edit to it
+still matches `audit-policy`.
+
+Exit codes: 0 no rule matched, 1 consequential, 2 CANNOT TELL (no Git, no
+commit or default branch to compare with, a base that cannot be read, with
+`--since-receipts` no receipt or a receipt whose product state cannot be worked
+out, or unreadable rules or registry) or a usage error.
 
 ```
 CONSEQUENTIAL CHANGE: 2 file(s) matched 2 rule(s), compared with origin/main (rules: ...)
@@ -81,12 +95,14 @@ can try new rules.
 
 ```bash
 python3 .clickthrough/bin/ct-risk.py gate
-python3 .clickthrough/bin/ct-risk.py gate -- --accept-agent-reported
+python3 .clickthrough/bin/ct-risk.py gate --base origin/main -- --accept-agent-reported
 ```
 
 `gate` runs `ct-check.py --json --stage evaluate --require-ready`, plus any
 checker options after `--`, and adds `--require-review` when the change is
-consequential or CANNOT TELL. It prints one line on stderr saying which, then
+consequential or CANNOT TELL. It classifies against `--base REF` or the default
+base above, never against the receipts. It prints one line on stderr saying
+which, and what it compared with, then
 the checker's JSON, and exits with the checker's exit code. It never removes a
 flag you passed, never adds an `--accept-*` flag, and refuses `--stage`.
 

@@ -49,7 +49,8 @@ session with `ct-run`.
    one command: `ct-parallel.py --affected-since origin/main --new-run --gate --update --target local --environment '<stack, data>' -- python3 '{test_file}'`
    (or pipe `ct-affected.py --since-receipts --json` into `ct-parallel.py -`).
    Its result is a change check, not a release verdict.
-   Then run `python3 .clickthrough/bin/ct-risk.py --since-receipts`. If it says
+   Then run `python3 .clickthrough/bin/ct-risk.py` (add `--base REF` if the branch
+   did not start from the default branch). If it says
    CONSEQUENTIAL or CANNOT TELL, say so first in your answer, and say that a
    fresh-session evidence review is needed before READY (`ct-risk.py gate`).
    Never record, launch or accept a review of your own work.

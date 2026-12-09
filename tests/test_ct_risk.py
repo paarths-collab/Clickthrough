@@ -25,6 +25,33 @@ def risk(project, *args, script=SCRIPT, env=None):
     return result
 
 
+def record_receipts(fixture):
+    """Start a run and record a receipt for every flow into flows.yaml, as ct.py run --update does."""
+    run_id = os.path.basename(subprocess.run([sys.executable, NEW_RUN, "--project", fixture.dir], capture_output=True,
+                                             text=True, check=True).stdout.strip())
+    run = json.loads(Path(fixture.dir, ".clickthrough/runs", run_id, "run.json").read_text())
+    registry = yaml.safe_load(Path(fixture.dir, ".clickthrough/flows.yaml").read_text())
+    for flow in registry["flows"]:
+        result = f".clickthrough/runs/{run_id}/evidence/{flow['id']}/result.json"
+        fixture.write(result, json.dumps({"flow_id": flow["id"], "run_id": run_id, "commit": run["commit"],
+                                          "product_sha256": run["product_sha256"]}))
+        flow["status"] = "pass"
+        flow["last_run"] = {"commit": run["commit"], "run_id": run_id, "result": result, "evidence": []}
+    fixture.write(".clickthrough/flows.yaml", yaml.safe_dump(registry, sort_keys=False))
+    return run_id
+
+
+def branch_with_change(fixture, *files):
+    """Ignore run folders as an install does, then commit `files` on a new branch off the default branch."""
+    fixture.write(".gitignore", ".clickthrough/runs/\n")
+    fixture.commit_base()
+    fixture.git("checkout", "-q", "-b", "feature/change")
+    for path, text in files:
+        fixture.write(path, text, "a")
+    fixture.git("add", "-A")
+    fixture.git("-c", "commit.gpgsign=false", "commit", "-q", "-m", "change")
+
+
 class RiskTest(Fixture):
     def classify(self, *args, base="base"):
         extra = ["--base", base] if base else []
@@ -154,7 +181,7 @@ class RiskTest(Fixture):
             self.assertEqual(json.loads(result.stdout)["verdict"], "CANNOT TELL")
 
     def test_since_receipts_without_any_receipt_is_cannot_tell(self):
-        result = risk(self.dir, "--json")
+        result = risk(self.dir, "--since-receipts", "--json")
         self.assertEqual(result.returncode, 2)
         self.assertIn("no flow has a receipt", json.loads(result.stdout)["reason"])
 
@@ -177,6 +204,59 @@ class RiskTest(Fixture):
         self.assertEqual((result.returncode, report["base"]), (1, "receipts"), report)
         self.assertIn(("src/projects/page.js", "p0-surface"), self.rules(report))
         self.assertIn(("package-lock.json", "whole-product"), self.rules(report))
+
+    def test_default_base_still_sees_the_change_after_every_flow_is_rerun(self):
+        branch_with_change(self, ("package-lock.json", "{}\n"), ("src/projects/page.js", "// edited\n"))
+        record_receipts(self)  # the rerun the gate needs before it can say READY
+        result = risk(self.dir, "--json")
+        report = json.loads(result.stdout)
+        self.assertEqual(result.returncode, 1, report)
+        self.assertEqual(self.rules(report), [("package-lock.json", "whole-product"),
+                                              ("src/projects/page.js", "p0-surface")])
+        self.assertEqual(report["receipt_bookkeeping"], [".clickthrough/flows.yaml"])
+        self.assertIn("merge base of HEAD", report["compared_with"])
+
+    def test_default_base_after_a_rerun_keeps_an_unmatched_change_unmatched(self):
+        branch_with_change(self, ("src/reports/page.js", "// edited\n"))
+        record_receipts(self)
+        result = risk(self.dir, "--json")
+        report = json.loads(result.stdout)
+        self.assertEqual((result.returncode, report["verdict"]), (0, "NO RULE MATCHED"), report)
+        self.assertEqual(report["unmatched_files"], ["src/reports/page.js"])
+
+    def test_default_base_on_the_default_branch_says_it_sees_uncommitted_changes_only(self):
+        self.write("package-lock.json", "{}\n")
+        result = risk(self.dir, "--json")
+        report = json.loads(result.stdout)
+        self.assertEqual(result.returncode, 1, report)
+        self.assertIn("only uncommitted changes are seen", report["compared_with"])
+
+    def test_no_default_branch_is_cannot_tell(self):
+        self.git("checkout", "-q", "-b", "work")
+        for name in ("main", "master"):
+            subprocess.run(["git", "-C", self.dir, "branch", "-D", name], capture_output=True)
+        result = risk(self.dir, "--json")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("pass --base REF", json.loads(result.stdout)["reason"])
+
+    def test_receipts_written_after_the_run_commit_are_not_a_change(self):
+        record_receipts(self)
+        result = risk(self.dir, "--since-receipts", "--json")
+        report = json.loads(result.stdout)
+        self.assertEqual((result.returncode, report["verdict"]), (0, "NO RULE MATCHED"), report)
+        self.assertEqual(report["receipt_bookkeeping"], [".clickthrough/flows.yaml"])
+        self.assertIn("Receipt bookkeeping only", risk(self.dir, "--since-receipts").stdout)
+
+    def test_a_flow_definition_edit_next_to_receipts_is_still_audit_policy(self):
+        record_receipts(self)
+        registry = yaml.safe_load(Path(self.dir, ".clickthrough/flows.yaml").read_text())
+        registry["flows"][0]["title"] = "Edited title"
+        self.write(".clickthrough/flows.yaml", yaml.safe_dump(registry, sort_keys=False))
+        result = risk(self.dir, "--since-receipts", "--json")
+        report = json.loads(result.stdout)
+        self.assertEqual(result.returncode, 1, report)
+        self.assertIn((".clickthrough/flows.yaml", "audit-policy"), self.rules(report))
+        self.assertEqual(report["receipt_bookkeeping"], [])
 
     def test_json_shape_and_text(self):
         self.write("package-lock.json", "{}\n")
@@ -250,6 +330,28 @@ class GateCompositionTest(Fixture):
         os.remove(os.path.join(self.dir, "package-lock.json"))
         code, argv, err = self.gate()
         self.assertFalse([a for a in argv if a.startswith("--accept")])
+
+    def gate_default(self):
+        result = risk(self.dir, "gate", script=os.path.join(self.bin, "ct-risk.py"))
+        return result.returncode, (json.loads(result.stdout) if result.stdout else None), result.stderr
+
+    def test_default_base_gate_after_a_rerun_names_the_product_files(self):
+        branch_with_change(self, ("package-lock.json", "{}\n"), ("src/projects/page.js", "// edited\n"))
+        record_receipts(self)
+        code, argv, err = self.gate_default()
+        self.assertEqual(argv, ["--json", "--stage", "evaluate", "--require-ready", "--require-review"], err)
+        self.assertIn("p0-surface, whole-product", err)
+
+    def test_default_base_gate_after_a_rerun_keeps_the_usual_bar_for_an_unmatched_change(self):
+        branch_with_change(self, ("src/reports/page.js", "// edited\n"))
+        record_receipts(self)
+        code, argv, err = self.gate_default()
+        self.assertEqual(argv, ["--json", "--stage", "evaluate", "--require-ready"], err)
+        self.assertIn("usual bar", err)
+
+    def test_gate_does_not_take_since_receipts(self):
+        result = risk(self.dir, "gate", "--since-receipts", script=os.path.join(self.bin, "ct-risk.py"))
+        self.assertEqual((result.returncode, result.stdout), (2, ""))
 
     def test_stage_cannot_be_overridden(self):
         code, argv, err = self.gate("--", "--stage", "flows")

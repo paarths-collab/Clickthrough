@@ -2,8 +2,8 @@
 """Say whether a change touches consequential files, and raise the gate's bar for it.
 
 Usage:
-    python3 ct-risk.py [--since-receipts | --base REF] [--rules-from-base] [--json] [--project .]
-    python3 ct-risk.py gate [--since-receipts | --base REF] [-- EXTRA_CT_CHECK_ARGS...]
+    python3 ct-risk.py [--base REF | --since-receipts] [--rules-from-base] [--json] [--project .]
+    python3 ct-risk.py gate [--base REF] [-- EXTRA_CT_CHECK_ARGS...]
     python3 ct-risk.py rules [--json] [--project .]
 
 Classifies each changed file by path rules: built-in ones (whole-product files
@@ -14,9 +14,16 @@ P0 flows) and the project's own rules in .clickthrough/risk.yaml.
 A match is a reason for more review. No match is not a judgment that a file is
 safe. The rules read paths only, never the content of a change.
 
-The changes are worked out by ct-affected.py: against the product state each
-flow's receipt was recorded on (`--since-receipts`, the default), or against a
-Git ref (`--base REF`). `--rules-from-base` reads risk.yaml at the base as well
+The changes are worked out by ct-affected.py against the commit the change
+started from: `--base REF`, or by default the merge base of HEAD with the
+default branch (origin/HEAD, origin/main, origin/master, main or master, the
+first that exists). On the default branch itself that is only what is not yet
+pushed, or only uncommitted files when there is no remote: pass --base then.
+`--since-receipts` compares with the product state each flow's receipt was
+recorded on instead; after the flows are rerun it no longer sees the change,
+so `gate` does not offer it. Receipt bookkeeping (a flow's `status` and
+`last_run` in flows.yaml) is not a change to the audit's policy and matches no
+rule. `--rules-from-base` reads risk.yaml at the base as well
 and uses both sets of rules: a rule in either one counts, and a built-in rule
 is switched off only when both switch it off. So a change cannot loosen its own
 classification. `gate` always does this.
@@ -53,6 +60,7 @@ except ImportError:
 HERE = Path(__file__).resolve().parent
 EXIT_NONE, EXIT_CONSEQUENTIAL, EXIT_CANNOT_TELL = 0, 1, 2
 RULES_FILE = ".clickthrough/risk.yaml"
+REGISTRY_FILE = ".clickthrough/flows.yaml"
 
 SENSITIVE_WORDS = {"auth", "login", "session", "password", "token", "permission", "role", "acl", "oauth", "sso",
                    "payment", "billing", "invoice", "refund", "stripe", "crypto", "erase", "gdpr"}
@@ -182,6 +190,58 @@ def file_at(project, ref, rel):
     return shown.stdout.decode("utf-8", errors="replace")
 
 
+
+DEFAULT_BRANCHES = ("origin/HEAD", "origin/main", "origin/master", "main", "master")
+
+
+def default_base(project):
+    """(commit, description) the change started from: the merge base of HEAD with the default branch."""
+    if git(project, "rev-parse", "--verify", "--quiet", "HEAD^{commit}").returncode != 0:
+        raise CannotTell("the repository has no commit yet, so there is nothing to compare with; pass --base REF")
+    for ref in DEFAULT_BRANCHES:
+        if git(project, "rev-parse", "--verify", "--quiet", ref + "^{commit}").returncode != 0:
+            continue
+        found = git(project, "merge-base", "HEAD", ref)
+        if found.returncode != 0:
+            raise CannotTell("HEAD and %s share no history; pass --base REF" % ref)
+        commit = found.stdout.decode().strip()
+        head = git(project, "rev-parse", "HEAD").stdout.decode().strip()
+        where = "merge base of HEAD and %s" % ref
+        if commit == head:
+            where += ("; HEAD is on %s, so only uncommitted changes are seen (pass --base REF for committed ones)"
+                      % ref)
+        return commit, where
+    raise CannotTell("no default branch to compare with (none of %s exists); pass --base REF"
+                     % ", ".join(DEFAULT_BRANCHES))
+
+
+def without_receipts(text, fields):
+    """The registry with each flow's receipt fields left out, or None when it is not a readable registry."""
+    try:
+        data = yaml.safe_load(text) if text is not None else None
+    except yaml.YAMLError:
+        return None
+    if not isinstance(data, dict) or not isinstance(data.get("flows") or [], list):
+        return None
+    flows = [{k: v for k, v in f.items() if k not in fields} if isinstance(f, dict) else f
+             for f in data.get("flows") or []]
+    return dict(data, flows=flows)
+
+
+def receipt_bookkeeping_only(project, bases, fields):
+    """True when flows.yaml differs from every base only in receipt fields (`status`, `last_run`, ...)."""
+    path = Path(project) / REGISTRY_FILE
+    if not bases or path.is_symlink():
+        return False
+    try:
+        now = without_receipts(path.read_text(encoding="utf-8"), fields)
+    except (OSError, UnicodeDecodeError):
+        return False
+    if now is None:
+        return False
+    return all(without_receipts(file_at(project, ref, REGISTRY_FILE), fields) == now for ref in bases)
+
+
 # ---------------------------------------------------------------- rules
 
 def parse_rules(text, where):
@@ -300,13 +360,20 @@ def changes(project, base):
     return report
 
 
-def classify(project, base, from_base):
+def classify(project, base, from_base, since_receipts=False):
     project = Path(project).resolve()
     project_prefix(project)  # CannotTell outside Git
+    if since_receipts:
+        base, where = None, "the product state of each flow's receipt"
+    elif base is None:
+        base, where = default_base(project)
+    else:
+        where = base
     report = changes(project, base)
     bases = [base] if base is not None else sorted({r["commit"] for r in report.get("per_run") or [] if r.get("commit")})
     rules, disables, sources = effective_rules(project, bases, from_base)
     affected = load_affected()
+    bookkeeping = []
     p0 = {}
     for flow in report.get("affected") or []:
         if flow.get("priority") != "P0":
@@ -317,6 +384,9 @@ def classify(project, base, from_base):
     matches, unmatched = [], []
     for raw in report.get("changed_files") or []:
         path = raw[3:] if raw.startswith("../") else raw
+        if raw == REGISTRY_FILE and receipt_bookkeeping_only(project, bases, affected.RESULT_FIELDS):
+            bookkeeping.append(raw)  # ct.py writes status and last_run after each run: not a policy change
+            continue
         found = []
 
         def hit(rule, why, source="built-in"):
@@ -346,11 +416,13 @@ def classify(project, base, from_base):
         "version": 1,
         "verdict": "CONSEQUENTIAL" if consequential else "NO RULE MATCHED",
         "base": "receipts" if base is None else base,
+        "compared_with": where,
         "rules_source": sources,
         "disabled": [{"rule": rid, **why} for rid, why in sorted(disables.items())],
         "changed_files": report.get("changed_files") or [],
         "matches": matches,
         "unmatched_files": unmatched,
+        "receipt_bookkeeping": bookkeeping,
         "requirements": REQUIREMENTS if consequential else [],
         "notice": ("No rule matched %d other file(s). That is not a judgment that they are safe." % len(unmatched)
                    if consequential else
@@ -359,15 +431,16 @@ def classify(project, base, from_base):
     }
 
 
-def cannot_tell(reason, base):
-    return {"version": 1, "verdict": "CANNOT TELL", "base": "receipts" if base is None else base,
+def cannot_tell(reason, base, since_receipts=False):
+    return {"version": 1, "verdict": "CANNOT TELL",
+            "base": "receipts" if since_receipts else base if base is not None else "default branch",
             "reason": reason, "matches": [], "unmatched_files": [],
             "requirements": ["Treat the change as consequential: get a current independent evidence review."],
             "notice": "The change was not classified. That is not a judgment that it is safe.", "limit": LIMIT}
 
 
 def render(report):
-    against = ("the product state of each flow's receipt" if report["base"] == "receipts" else report["base"])
+    against = report.get("compared_with") or report["base"]
     if report["verdict"] == "CANNOT TELL":
         return "\n".join(["CANNOT TELL: %s" % report["reason"], report["notice"], *report["requirements"]])
     rules = {m["rule"] for m in report["matches"]}
@@ -385,6 +458,9 @@ def render(report):
                      % (len(report["changed_files"]), against, "; ".join(report["rules_source"])))
     for entry in report.get("disabled") or []:
         lines.append("Rule %s is disabled: %s (by %s)" % (entry["rule"], entry["reason"], entry["by"]))
+    if report.get("receipt_bookkeeping"):
+        lines.append("Receipt bookkeeping only (flow status and last_run), not a policy change: "
+                     + ", ".join(report["receipt_bookkeeping"]))
     if report["unmatched_files"]:
         lines.append("Not classified by any rule: " + ", ".join(report["unmatched_files"][:20])
                      + (" (+%d more)" % (len(report["unmatched_files"]) - 20) if len(report["unmatched_files"]) > 20 else ""))
@@ -408,9 +484,9 @@ def print_safe(text, stream=None):
 def run_classify(args):
     base = args.base
     try:
-        report = classify(args.project, base, args.rules_from_base)
+        report = classify(args.project, base, args.rules_from_base, args.since_receipts)
     except CannotTell as exc:
-        report = cannot_tell(str(exc), base)
+        report = cannot_tell(str(exc), base, args.since_receipts)
     print_safe(json.dumps(report, indent=2) if args.json else render(report))
     return {"CONSEQUENTIAL": EXIT_CONSEQUENTIAL, "NO RULE MATCHED": EXIT_NONE}.get(report["verdict"], EXIT_CANNOT_TELL)
 
@@ -431,14 +507,16 @@ def run_gate(args, extra):
     if raise_bar and "--require-review" not in extra:
         command.append("--require-review")
     if report["verdict"] == "CONSEQUENTIAL":
-        line = ("ct-risk gate: consequential change (%d file(s) matched %s); the gate requires a current "
-                "independent review" % (len({m["file"] for m in report["matches"]}),
-                                        ", ".join(sorted({m["rule"] for m in report["matches"]}))))
+        line = ("ct-risk gate: consequential change (%d file(s) matched %s, compared with %s); the gate requires "
+                "a current independent review" % (len({m["file"] for m in report["matches"]}),
+                                                   ", ".join(sorted({m["rule"] for m in report["matches"]})),
+                                                   report["compared_with"]))
     elif report["verdict"] == "CANNOT TELL":
         line = ("ct-risk gate: CANNOT TELL whether the change is consequential (%s); the gate requires a current "
                 "independent review" % report["reason"])
     else:
-        line = "ct-risk gate: no risk rule matched; the gate runs with the usual bar"
+        line = ("ct-risk gate: no risk rule matched (compared with %s); the gate runs with the usual bar"
+                % report["compared_with"])
     print_safe(line, sys.stderr)
     try:
         result = subprocess.run(command, cwd=str(Path(args.project).resolve()))
@@ -494,11 +572,14 @@ def build_parser():
     parser = Parser(prog="ct-risk.py", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="command")
 
-    def since(p):
+    def since(p, receipts=True):
         group = p.add_mutually_exclusive_group()
-        group.add_argument("--since-receipts", action="store_true",
-                           help="compare with the product state each flow's receipt was recorded on (default)")
-        group.add_argument("--base", help="Git ref to compare the working tree with")
+        if receipts:
+            group.add_argument("--since-receipts", action="store_true",
+                               help="compare with the product state each flow's receipt was recorded on; after a "
+                                    "rerun this no longer sees the change")
+        group.add_argument("--base", help="Git ref the change started from (default: the merge base of HEAD with "
+                                          "the default branch)")
         p.add_argument("--project", default=".", help="project root (the folder that holds .clickthrough/)")
 
     classify_parser = sub.add_parser("classify", help="classify the change (the default command)")
@@ -508,7 +589,7 @@ def build_parser():
     classify_parser.add_argument("--json", action="store_true", help="print machine-readable JSON")
     gate_parser = sub.add_parser("gate", help="run the readiness gate, adding --require-review for a consequential "
                                               "change; checker options go after --")
-    since(gate_parser)
+    since(gate_parser, receipts=False)
     rules_parser = sub.add_parser("rules", help="print the built-in and project rules")
     rules_parser.add_argument("--json", action="store_true", help="print machine-readable JSON")
     rules_parser.add_argument("--project", default=".", help="project root (the folder that holds .clickthrough/)")
