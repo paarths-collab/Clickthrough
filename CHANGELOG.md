@@ -264,3 +264,8 @@ four: it now also reports an install lock, `clickthrough-tests/.results/` or
 `clickthrough-tests/stack/env.test` that git does not ignore. A single-file line
 is checked as that file. A test fails when the installer's list and the doctor's
 list differ.
+
+A new run's `decisions.md` now starts as `templates/decisions.md` (the header
+and the fixed entry format the guide asks for) instead of the header line alone.
+`ct-new-run.py` uses the project's `.clickthrough/templates/decisions.md` and
+falls back to the pack's copy.
