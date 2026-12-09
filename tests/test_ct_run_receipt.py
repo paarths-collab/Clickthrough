@@ -5,6 +5,7 @@ runner wrote: test_support_sha256, environment.target and environment.stubs, and
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -1012,6 +1013,62 @@ class CommandNamesTestFileTest(unittest.TestCase):
                     self.assertIsNotNone(reason, line)
                     self.assertIn(word, reason)
                     self.assertIn('first line', reason)
+
+
+class BytecodeClearingTest(unittest.TestCase):
+    """What ct.py run deletes before the test (clear_bytecode_caches): the compiled files in __pycache__ folders
+    that Git does not track, wherever they are, and nothing Git tracks."""
+    git = test_ct_lifecycle.LifecycleTest.git
+
+    def pyc(self, path):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b'not really bytecode')
+        return path
+
+    def test_a_submodules_tracked_compiled_files_are_left_and_the_product_does_not_change(self):
+        from ct_core import clear_bytecode_caches
+        with tempfile.TemporaryDirectory() as tmp:
+            lib, root = Path(tmp) / 'lib', Path(tmp) / 'project'
+            lib.mkdir()
+            root.mkdir()
+            self.git(lib, 'init', '-q')
+            (lib / 'm.py').write_text('X = 1\n')
+            tracked = self.pyc(lib / '__pycache__/m.cpython-311.pyc')
+            self.git(lib, 'add', '-A')
+            self.git(lib, 'commit', '-qm', 'lib')
+            self.git(root, 'init', '-q')
+            (root / 'a.txt').write_text('a\n')
+            self.git(root, 'add', '-A')
+            self.git(root, 'commit', '-qm', 'a')
+            self.git(root, '-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', str(lib), 'vendor/lib')
+            self.git(root, 'commit', '-qm', 'sub')
+            untracked = [self.pyc(root / 'vendor/lib/sub/__pycache__/n.cpython-311.pyc'),
+                         self.pyc(root / 'app/__pycache__/x.cpython-311.pyc')]
+            # Beside a tracked file, the product fingerprint covers it: deleting it would change the product.
+            beside = self.pyc(root / 'vendor/lib/__pycache__/n.cpython-311.pyc')
+            before = identity(root)
+            self.assertEqual(clear_bytecode_caches(root), [])
+            self.assertTrue((root / 'vendor/lib' / tracked.relative_to(lib)).is_file())
+            self.assertTrue(beside.is_file())
+            self.assertEqual([p for p in untracked if p.exists()], [])
+            status = subprocess.run(['git', 'status', '--porcelain'], cwd=root / 'vendor/lib', capture_output=True, text=True)
+            self.assertEqual(status.stdout, '?? __pycache__/n.cpython-311.pyc\n')  # nothing it tracks was deleted
+            self.assertEqual(identity(root), before)
+
+    def test_a_folder_that_only_claims_to_be_a_virtual_environment_is_cleared(self):
+        # A pyvenv.cfg is one line anyone can write next to product code; installed packages stay out by name.
+        from ct_core import clear_bytecode_caches
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'app').mkdir()
+            (root / 'app/pyvenv.cfg').write_text('home = /usr\n')
+            poisoned = self.pyc(root / 'app/__pycache__/calc.cpython-311.pyc')
+            kept = [self.pyc(root / 'env/lib/python3.11/site-packages/__pycache__/six.cpython-311.pyc'),
+                    self.pyc(root / '.venv/lib/__pycache__/x.cpython-311.pyc'),
+                    self.pyc(root / 'node_modules/p/__pycache__/x.cpython-311.pyc')]
+            self.assertEqual(clear_bytecode_caches(root), [])
+            self.assertFalse(poisoned.exists())
+            self.assertEqual([p for p in kept if not p.exists()], [])
 
 
 class CheckoutAndUpgradeTest(unittest.TestCase):

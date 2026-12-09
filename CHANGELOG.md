@@ -179,15 +179,18 @@ that say to unset it, not to change the command or pass `--suite-command`.
 fresh cache folder and read an in-tree `__pycache__` again. A program the test
 starts with an environment of its own does not get the folder either, so
 before the test `ct.py run` also deletes the compiled files in the project's
-`__pycache__` folders that Git does not track (not in `.git`, `node_modules`
-or a virtual environment); a file it cannot delete refuses the run. A test
+`__pycache__` folders that Git tracks no file in (skipping only `.git`,
+`node_modules`, `.venv`, `venv` and `site-packages`, by name, and reading a
+submodule's or nested repository's own Git, so nothing it tracks is deleted
+and the product does not change during the run); a file it cannot delete
+refuses the run. A test
 file run as its own program whose first line gives Python `-E`, `-I` or another
 option the `python3 FILE` shape does not accept no longer binds either, and the
 reason for an unbound `-E`, `-I` or `-O` says what to change. Nor does one
 whose first line runs `env` with an option other than `-S`, such as `-u` or
 `-i`, or sets a variable a leading `env` on the command line may not set, such
-as `PYTHONPYCACHEPREFIX`. A compiled file Git tracks in a `__pycache__`
-folder, which `ct.py run` leaves in place and Python run with `-E` loads, is
+as `PYTHONPYCACHEPREFIX`. A compiled file `ct.py run` leaves in a
+`__pycache__` folder Git tracks files in, which Python run with `-E` loads, is
 recorded in `test_imports` for each module the test imports, so for a flow
 with a failure on record a new or changed one is held like a changed helper.
 A command that

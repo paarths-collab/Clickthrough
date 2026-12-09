@@ -248,22 +248,27 @@ class CompiledModuleTest(unittest.TestCase):
         sourceless(root / 'testutils/__pycache__/checks.cpython-311.pyc', WEAK)
         self.assertEqual(test_imports(root, 'clickthrough-tests/F1.py')['sha256'], after['sha256'])
 
-    def test_compiled_files_git_tracks_in_a_pycache_folder_are_recorded(self):
-        # ct.py run deletes only untracked ones before the test; a tracked one is loaded by Python run with -E or -I.
+    def test_compiled_files_the_runner_leaves_in_a_pycache_folder_are_recorded(self):
+        # ct.py run deletes the compiled files in a __pycache__ folder Git tracks no file in. One Git tracks, or any
+        # in a folder Git tracks files in, stays, and Python run with -E or -I loads it in place of the source.
         root = self.project({'clickthrough-tests/F1.py': "import sys\nsys.path.insert(0, 'testutils')\n"
-                                                         "from checks import good\nimport pkg\n",
+                                                         "from checks import good\nimport pkg\nimport helper\nimport mod\n",
                              'clickthrough-tests/checks.py': STRICT, 'testutils/pkg/__init__.py': '',
-                             'testutils/other.py': STRICT})
+                             'testutils/helper.py': STRICT, 'testutils/other.py': STRICT, 'lib2/mod.py': STRICT})
         git(root, 'init', '-q')
         before = test_imports(root, 'clickthrough-tests/F1.py')
         tracked = ['clickthrough-tests/__pycache__/checks.cpython-311.pyc',
-                   'testutils/pkg/__pycache__/__init__.cpython-311.pyc']
-        for name in tracked + ['testutils/__pycache__/other.cpython-311.pyc']:  # other.py is not imported
+                   'testutils/pkg/__pycache__/__init__.cpython-311.pyc',
+                   'testutils/__pycache__/other.cpython-311.pyc']  # other.py is not imported
+        for name in tracked:
             sourceless(root / name, WEAK)
-        git(root, 'add', '-f', *tracked, 'testutils/__pycache__/other.cpython-311.pyc')
-        sourceless(root / 'testutils/__pycache__/pkg.cpython-311.pyc', WEAK)  # untracked: deleted before a run
+        git(root, 'add', '-f', *tracked)
+        sourceless(root / 'testutils/__pycache__/helper.cpython-311.pyc', WEAK)  # beside a tracked file: kept
+        sourceless(root / 'lib2/__pycache__/mod.cpython-311.pyc', WEAK)  # Git tracks nothing there: deleted
         after = test_imports(root, 'clickthrough-tests/F1.py')
-        self.assertEqual(sorted(after['files']), sorted(tracked + ['testutils/pkg/__init__.py']))
+        self.assertEqual(sorted(after['files']), sorted(list(before['files']) + [
+            'clickthrough-tests/__pycache__/checks.cpython-311.pyc', 'testutils/__pycache__/helper.cpython-311.pyc',
+            'testutils/pkg/__pycache__/__init__.cpython-311.pyc']))
         self.assertNotEqual(after['sha256'], before['sha256'])
 
 

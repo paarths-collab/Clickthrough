@@ -239,15 +239,18 @@ hash. `ct.py run` gives the test (and its command probes) a fresh, empty
 removes it afterwards. A program the test starts with an environment of its
 own (a product started with only `PATH` set) does not get that folder, so
 before the test `ct.py run` also deletes the compiled files in the project's
-`__pycache__` folders that Git does not track (not inside `.git`,
-`node_modules` or a virtual environment); Python writes them again from the
-source. Either way Python compiles the source the receipt hashed. A file it
-cannot delete refuses the run. Compiled files that Git tracks are committed
-content and stay: Python run with `-E` or `-I` (or a program the test starts)
-loads one in place of its source, so the receipt records in `test_imports`,
-with its hash, each one in a `__pycache__` folder for a module the test
-imports (in the tests folder or outside it), and for a flow with a failure on
-record a new or changed one is held like a changed helper. `python3 -E` and `python3 -I` ignore every
+`__pycache__` folders that Git tracks no file in; Python writes them again
+from the source. Either way Python compiles the source the receipt hashed. A
+file it cannot delete refuses the run. Only `.git`, `node_modules`, `.venv`,
+`venv` and `site-packages` folders are skipped, by name: a `pyvenv.cfg` file
+does not keep a folder out. A submodule or nested repository counts with its
+own Git, so nothing it tracks is deleted. A `__pycache__` folder that Git
+tracks files in is left as it is, since the product fingerprint covers every
+file in it. Python run with `-E` or `-I` (or a program the test starts) loads
+a compiled file left there in place of its source, so the receipt records in
+`test_imports`, with its hash, each one for a module the test imports (in the
+tests folder or outside it), and for a flow with a failure on record a new or
+changed one is held like a changed helper. `python3 -E` and `python3 -I` ignore every
 `PYTHON*` variable, that one included, and would read an in-tree `__pycache__`
 written while the test runs, so a command with either does not bind, and
 neither does a test file run as its own program whose first line (`#!/usr/bin/env
