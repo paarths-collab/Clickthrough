@@ -83,6 +83,22 @@ class AccountsInitTest(unittest.TestCase):
         self.assertIn('CT_TRIAL_PASSWORD', second)
         self.assertIn('CT_ADMIN_PASSWORD: kept', again.stdout)
 
+    def test_empty_lines_from_the_shipped_template_are_filled_not_kept(self):
+        template = self.env_file.with_name('env.test.example')
+        self.env_file.write_text(template.read_text() + "export CT_MEMBER_EMAIL=''\n")
+        result = self.init(env={'CT_TRIAL_PASSWORD': 'from-the-shell-123'})
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertNotIn(': kept', result.stdout)
+        self.assertIn('CT_ADMIN_PASSWORD: generated (it was empty in the file)', result.stdout)
+        self.assertIn('CT_TRIAL_PASSWORD: set in this shell; not written. The file sets it empty', result.stdout)
+        values = values_in(self.env_file)
+        self.assertEqual(sorted(values), sorted(set(NO_PERSONA_VALUES) - {'CT_TRIAL_PASSWORD'}))
+        self.assertTrue(all(values.values()), values)
+        text = self.env_file.read_text()
+        self.assertIn('export CT_TEST_CLOCK=1', text)
+        self.assertEqual(text.count('CT_ADMIN_PASSWORD='), 1, 'the empty line was replaced, not duplicated')
+        self.assertIn('wrote 5 value(s)', result.stdout)
+
     def test_refuses_when_the_file_is_not_git_ignored(self):
         (self.recipe.root / '.gitignore').write_text('data/\n')
         result = self.init()

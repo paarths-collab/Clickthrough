@@ -22,7 +22,8 @@ COMMANDS = ('accounts',)
 PASSWORD_NAME = re.compile(r'[A-Za-z0-9_]*_(?:PASSWORD|PASSPHRASE)')
 LOGIN_NAME = re.compile(r'[A-Za-z0-9_]*_(?:EMAIL|USERNAME)')
 DOMAIN = re.compile(r'(?i)[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+')
-ASSIGNMENT = re.compile(r'^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=')
+ASSIGNMENT = re.compile(r'^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$')
+EMPTY_VALUE = re.compile(r'\s*(?:\'\'|""|)\s*(?:#.*)?')
 DEFAULT_FILE = 'clickthrough-tests/stack/env.test'
 CHECK_TIMEOUT = 60
 
@@ -51,12 +52,19 @@ def handle(env, root, stack, args):
 # ---- init ---------------------------------------------------------------------------
 
 def existing_names(path):
+    """(lines, names whose last assignment has a value, {name: line index} for names whose last assignment is
+    empty, such as NAME= or NAME=''). The last one counts because it is the one loading the file leaves set."""
     try:
         text = path.read_text()
     except FileNotFoundError:
-        return [], set()
+        return [], set(), {}
     lines = text.splitlines()
-    return lines, {m.group(1) for m in map(ASSIGNMENT.match, lines) if m}
+    last = {}
+    for index, match in enumerate(map(ASSIGNMENT.match, lines)):
+        if match:
+            last[match.group(1)] = (index, bool(EMPTY_VALUE.fullmatch(match.group(2))))
+    return (lines, {name for name, (_, empty) in last.items() if not empty},
+            {name: index for name, (index, empty) in last.items() if empty})
 
 
 def git_ignored(root, rel):
@@ -68,7 +76,8 @@ def git_ignored(root, rel):
 
 
 def init_values(env, root, target, rel, domain):
-    """{name: 'generated' | 'kept' | 'set in this shell' | 'not generated'} and the lines to write."""
+    """{name: 'generated' | 'kept' | 'set in this shell' | 'not generated'} and the lines to write. A name the
+    file assigns an empty value counts as having none; its line is replaced in place."""
     path = (root / rel)
     if Path(rel).is_absolute() or not path.resolve().parent.is_relative_to(root.resolve()):
         raise Refusal('--file must be a path inside the project')
@@ -79,7 +88,7 @@ def init_values(env, root, target, rel, domain):
                       'be committed')
     if path.is_symlink():
         raise Refusal(f'{rel} is a symbolic link; accounts init writes only a regular file')
-    lines, present = existing_names(path)
+    lines, present, empty = existing_names(path)
     registry = env.read_registry(root)
     status, new = {}, []
     for persona, names in env.persona_names(registry, target):
@@ -87,27 +96,37 @@ def init_values(env, root, target, rel, domain):
         for name in names:
             if name in status:
                 continue
+            note = ' (it was empty in the file)' if name in empty else ''
             if name in present:
                 status[name] = 'kept'
-            elif env.var_state(name) == 'set':
-                status[name] = 'set in this shell; not written'
-            elif PASSWORD_NAME.fullmatch(name):
-                new.append(f"export {name}='{secrets.token_urlsafe(18)}'")
-                status[name] = 'generated'
+                continue
+            if env.var_state(name) == 'set':
+                status[name] = 'set in this shell; not written' + (
+                    '. The file sets it empty, so loading the file clears it' if name in empty else '')
+                continue
+            if PASSWORD_NAME.fullmatch(name):
+                line = f"export {name}='{secrets.token_urlsafe(18)}'"
             elif LOGIN_NAME.fullmatch(name):
-                new.append(f"export {name}='{pid}-{secrets.token_hex(3)}@{domain}'")
-                status[name] = 'generated'
+                line = f"export {name}='{pid}-{secrets.token_hex(3)}@{domain}'"
             else:
-                status[name] = 'not generated: not a sign-in name or password; if the product issues it, have the seed write it'
-    return path, lines, new, status
+                status[name] = ('not generated: not a sign-in name or password; if the product issues it, have the seed '
+                                'write it') + (' (it is empty in the file)' if name in empty else '')
+                continue
+            status[name] = 'generated' + note
+            if name in empty:
+                lines[empty[name]] = line
+            else:
+                new.append(line)
+    written = sum(state.startswith('generated') for state in status.values())
+    return path, lines, new, status, written
 
 
 def init(env, root, args):
-    path, lines, new, status = init_values(env, root, args.target, args.file, args.email_domain)
+    path, lines, new, status, written = init_values(env, root, args.target, args.file, args.email_domain)
     if not status:
         env.say('no persona names a variable; nothing to generate')
         return 0
-    if new:
+    if written:
         path.parent.mkdir(parents=True, exist_ok=True)
         fd, tmp = tempfile.mkstemp(dir=path.parent, prefix='.ct-')
         try:
@@ -121,8 +140,8 @@ def init(env, root, args):
     env.say('Variable NAMES only; values are never printed.')
     for name, state in status.items():
         env.say(f'  {name}: {state}')
-    if new:
-        env.say(f'wrote {len(new)} value(s) to {args.file} (mode 0600, git-ignored)')
+    if written:
+        env.say(f'wrote {written} value(s) to {args.file} (mode 0600, git-ignored)')
     env.say(f'Load it before seed and check: . {args.file}')
     env.say('The seed must create these accounts through the product\'s own sign-up or model code. Addresses at '
             f'{args.email_domain} have no real mailbox; the stack should still send mail to a local catcher.')
