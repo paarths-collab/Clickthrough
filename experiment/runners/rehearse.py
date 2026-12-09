@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Rehearse the whole benchmark pipeline at zero cost, with a fake Claude Code in place of the real one.
 
-  rehearse.py --out DIR [--runs 2] [--allow-dirty-pack]
+  rehearse.py --out DIR [--runs 3] [--allow-dirty-pack]
 
 It runs every real step with the real tools and only the model replaced:
 
@@ -9,10 +9,14 @@ It runs every real step with the real tools and only the model replaced:
 2. run-cohort.py builds the workspaces with make-workspace.py and calls the real adapter
    (claude-code.py) for each run, which isolates the session, kills its process group and
    collects the session log;
-3. run-cost.py reads each session log (run-cohort.py does this);
-4. score-run.py builds a sheet from the answer key, which this script fills as a scorer would
+3. run-cost.py reads each session log, which run-cohort.py has copied into the run folder;
+4. audit-run.py checks every run for contamination and the cohort for unequal settings, from the
+   run folders alone, and its output is saved as audit.json; every run must come out clean and
+   the cohort comparable (with --allow-dirty-pack the pack runs are unknown instead, as the
+   analysis plan requires for a pack with local changes);
+5. score-run.py builds a sheet from the answer key, which this script fills as a scorer would
    for a report with no findings (every item missed), then checks it and prints the row;
-5. ct-benchmark.py summarises the scored rows.
+6. ct-benchmark.py summarises the scored rows, with audit.json as its exclusion list.
 
 No model is called and nothing is billed: the fake writes a session log and reports cost 0. The
 credential variable is set to a dummy value because the adapter refuses to start without one;
@@ -52,7 +56,7 @@ def run(command, env=None, check=True):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     parser.add_argument('--out', required=True, help='new folder for everything the rehearsal writes')
-    parser.add_argument('--runs', type=int, default=2, help='runs per condition (default 2, the comparison minimum)')
+    parser.add_argument('--runs', type=int, default=3, help='runs per condition (default 3, the comparison minimum)')
     parser.add_argument('--allow-dirty-pack', action='store_true', help='passed to run-cohort.py')
     args = parser.parse_args(argv)
     out = Path(args.out).resolve()
@@ -109,9 +113,29 @@ def main(argv=None):
         print(f"{folder.name}: status {reply['status']}, cost_usd {reply['cost_usd']}, harness {reply['harness']!r}, "
               f"tokens {cost['total']}, wall_minutes {cost['wall_minutes']}, timeline entries {len(cost['timeline'])}, "
               f"test executions {cost['test_executions']['count']} ({cost['test_executions']['failed']} failed), "
-              f"models {cost['models']}, mcp sha256 {reply['settings']['mcp_config_sha256'][:12]}")
+              f"models {cost['models']}, mcp sha256 {reply['settings']['mcp_config_sha256'][:12]}, "
+              f"effort {reply['effort']}, {len(reply['tools'] or [])} tools, environment {reply['environment']!r}, "
+              f"session log copied {sorted(p.name for p in (folder / 'session').glob('*.jsonl'))}")
 
-    step('4. scoring: sheet from the answer key, filled as for a report with no findings, then checked')
+    step('4. audit: contamination and equal settings, from the run folders alone')
+    audit = run([sys.executable, EXPERIMENT / 'audit-run.py', cohort, '--json'], env=env, check=False)
+    if audit.returncode == 2 or not audit.stdout.strip():
+        sys.exit(f'rehearse: audit-run.py could not audit the cohort: {audit.stderr[-1500:]}')
+    (out / 'audit.json').write_text(audit.stdout)
+    verdicts = json.loads(audit.stdout)
+    for entry in verdicts['runs']:
+        print(f"{entry['run']}: {entry['verdict']}")
+        for item in entry['evidence']:
+            print(f"  {item['verdict']} {item['check']} {item['where']}: {item['detail']}")
+    print('cohort: ' + ('comparable' if verdicts['comparable'] else 'NOT comparable: '
+                        + '; '.join(verdicts['cohort_problems'])))
+    seen = {e['verdict'] for e in verdicts['runs']}
+    if 'contaminated' in seen or ('unknown' in seen and not args.allow_dirty_pack) or \
+            (not verdicts['comparable'] and not args.allow_dirty_pack):
+        sys.exit('rehearse: the audit did not find every run clean and the cohort comparable; the runner, the '
+                 'cohort runner and the audit disagree')
+
+    step('5. scoring: sheet from the answer key, filled as for a report with no findings, then checked')
     rows = []
     for folder in folders:
         sheet_path = folder / 'sheet.yaml'
@@ -133,8 +157,9 @@ def main(argv=None):
     scorecard.write_text(','.join(header) + '\n' + ''.join(rows))
     print(scorecard.read_text())
 
-    step('5. summary')
-    print(run([sys.executable, PACK / 'scripts' / 'ct-benchmark.py', scorecard], check=False).stdout)
+    step('6. summary, with the audit as the exclusion list')
+    print(run([sys.executable, PACK / 'scripts' / 'ct-benchmark.py', scorecard, '--exclusions', out / 'audit.json'],
+              check=False).stdout)
     print(f'rehearsal complete: {len(folders)} runs, no model called, everything under {out}')
     return 0
 
