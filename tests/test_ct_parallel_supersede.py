@@ -1,7 +1,10 @@
 """ct-parallel.py --stop-on-change stops a batch the code has moved past, and only then."""
+import importlib.util
+import io
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
@@ -13,6 +16,14 @@ import yaml
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _support import read_ints, scaled, wait_for  # noqa: E402
 from watch_fixture import SCRIPTS, command, make_project, read_registry, receipts, tool  # noqa: E402
+
+
+def load_parallel():
+    sys.path.insert(0, str(SCRIPTS))
+    spec = importlib.util.spec_from_file_location('ct_parallel_under_test', SCRIPTS / 'ct-parallel.py')
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 class SupersedeTest(unittest.TestCase):
@@ -147,6 +158,62 @@ class OptionsTest(unittest.TestCase):
                            '--target', 'local', '--environment', 'fixture', '--', *command())
             self.assertEqual(refused.returncode, 2)
             self.assertIn('--keep-current needs --new-run', refused.stderr)
+
+
+class ChangeWatchTest(unittest.TestCase):
+    """The change check itself, in process, with the timing of a real race made certain."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = make_project(Path(tmp.name))
+        self.module = load_parallel()
+
+    def test_an_edit_landing_between_the_scan_and_the_fingerprint_is_named(self):
+        watch = self.module.ChangeWatch(self.root, 0.01)
+        changes = watch.changes
+        # A runner's result write (not a change) is what the scan sees first ...
+        path = self.root / '.clickthrough/flows.yaml'
+        data = yaml.safe_load(path.read_text())
+        data['flows'][0]['status'] = 'pass'
+        path.write_text(yaml.safe_dump(data, sort_keys=False))
+        real = changes.exact_state
+
+        def edit_then_fingerprint(root):
+            # ... and the product edit lands after that scan, just before the fingerprint is taken.
+            (self.root / 'src/a.js').write_text('edited between the two\n')
+            return real(root)
+
+        watch.next = 0
+        original = changes.exact_state
+        changes.exact_state = edit_then_fingerprint
+        self.addCleanup(setattr, changes, 'exact_state', original)
+        with self.assertRaises(self.module.Superseded) as caught:
+            watch.check()
+        self.assertEqual(caught.exception.args[0], {'product_changed': True, 'audit_changed': False,
+                                                    'paths': ['src/a.js']})
+
+    def test_a_failing_change_check_leaves_no_run_behind(self):
+        def broken(root, interval):
+            raise OSError('cannot read the tree')
+
+        self.module.ChangeWatch = broken
+        argv, handlers = sys.argv, {s: signal.getsignal(s) for s in (signal.SIGTERM, signal.SIGHUP)}
+        self.addCleanup(lambda: [signal.signal(s, h) for s, h in handlers.items()])
+        sys.argv = ['ct-parallel.py', '--project', str(self.root), '--all', '--new-run', '--target', 'local',
+                    '--environment', 'fixture', '--stop-on-change', '--', *command()]
+        self.addCleanup(setattr, sys, 'argv', argv)
+        err = io.StringIO()
+        stderr, sys.stderr = sys.stderr, err
+        try:
+            code = self.module.main()
+        finally:
+            sys.stderr = stderr
+        self.assertEqual(code, 2)
+        self.assertIn('cannot read the tree', err.getvalue())
+        runs = self.root / '.clickthrough/runs'
+        self.assertEqual(sorted(p.name for p in runs.iterdir() if (p / 'run.json').is_file()) if runs.is_dir()
+                         else [], [])
 
 
 if __name__ == '__main__':

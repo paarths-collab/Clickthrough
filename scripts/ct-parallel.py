@@ -267,6 +267,8 @@ class ChangeWatch:
         self.last_scan = scan
         moved = self.changes.compare(self.start, self.changes.exact_state(self.root))
         if moved['product_changed'] or moved['audit_changed']:
+            # Scanned again after the exact state: an edit that landed between the two is then named too.
+            scan = self.changes.quick_scan(self.root)
             paths = self.changes.relevant(self.changes.changed_paths(self.start_scan, scan, self.root), moved)
             raise Superseded(dict(moved, paths=paths))
 
@@ -498,9 +500,9 @@ def main():
         if watching is not None:
             print(f'ct-parallel: ct-watch.py is running on this project (pid {watching}); its batches may run the '
                   'same flows on the same stack as this one. See .clickthrough/runs/watch/status.json.', file=sys.stderr)
+        change_watch = ChangeWatch(root, args.change_interval) if args.stop_on_change else None
         if args.new_run:
             args.run_id = new_run(root, args.keep_current)     # only now: a refused selection leaves nothing behind
-        change_watch = ChangeWatch(root, args.change_interval) if args.stop_on_change else None
     except (Usage, ValueError, OSError) as exc:
         print('ct-parallel: ' + str(exc), file=sys.stderr)
         return 2
