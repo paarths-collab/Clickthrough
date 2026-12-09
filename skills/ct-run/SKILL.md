@@ -89,8 +89,12 @@ Read `.clickthrough/guide.md` now. Its rules apply to everything below.
      a full audit: map everything, stop, and tell the human how many
      flows and workflows there are, how many sessions testing may take,
      and how to continue. Testing starts when they say so.
-   - `metered` (pay per use): ask for a spending cap before testing, and
-     stop at it.
+   - `metered` (pay per use): ask for a cap in tokens or minutes before
+     testing, and run `python3 .clickthrough/bin/ct-budget.py set --tokens N --count total|uncached`
+     (or `--minutes M`) `--by "<their words, where>"`. If they give only money,
+     say the pack cannot turn money into tokens and ask for tokens or minutes,
+     or suggest Claude Code's own `--max-budget-usd` for a headless run. On
+     other sizes a cap is optional. Stop at it (docs/budgets.md).
    - `medium` and `large`: carry on.
    The scope never shrinks: every flow is still tested, over as many
    sessions as it takes.
@@ -172,7 +176,9 @@ during testing.
 ## Finishing
 
 1. Run `.clickthrough/bin/collect-run.sh`. If it finds no session log (common
-   for a subagent), note that in `decisions.md` and carry on.
+   for a subagent), note that in `decisions.md` and carry on. Then
+   `python3 .clickthrough/bin/ct-budget.py status --save` records the measured
+   tokens and minutes in `run.json`, or says they are unknown.
 2. Tell the human, in this order, in plain words first (the report's "In plain words"): the verdict; the worst things a user will
    hit, in plain words; what you could not verify and why; where the report
    is; which files you added or changed. `python3 .clickthrough/bin/ct-dashboard.py`

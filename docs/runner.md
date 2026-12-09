@@ -533,6 +533,7 @@ runners, so read each tool's row.
 | `ct-run-all.py` | every selected flow ran, pass or fail (it never gates: run `ct-check.py` for the verdict) | usage error | a flow was not run (for example credentials missing), or the stack could not start or seed | 130 interrupted |
 | `ct-trace.py check` | every rule passed | invalid trace or rules | | 4 a rule failed |
 | `ct-guard.py` | protected paths unchanged | changed | could not verify | |
+| `ct-budget.py` | within the cap, or no cap set | usage error, or refused (nothing written) | CANNOT TELL | 3 the cap is reached; `hook` always exits 0 |
 | `ct-risk.py` | no risk rule matched (not a judgment of safety) | consequential change | CANNOT TELL, or a usage error | `gate` exits with the checker's code |
 
 ## Compare reports and share evidence

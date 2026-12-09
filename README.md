@@ -178,6 +178,7 @@ Each is a separate script installed into `.clickthrough/bin/`.
 | The runner itself checks saved data and side effects | `probes` in a flow | [outcome checks](docs/outcome-checks.md) |
 | Several users in one journey, denial checks, browser clock | quick-check steps | [multi-user and time](docs/multi-user.md) |
 | Remove old run folders that nothing references | `ct-prune.py` | [retention](docs/retention.md) |
+| A token or minute cap a person sets, counted from the session log; an optional Claude Code hook stops new work at it | `ct-budget.py` | [budgets](docs/budgets.md) |
 | Which changed files are consequential (path rules), and a gate that then requires a current independent review | `ct-risk.py` | [consequential changes](docs/risk.md) |
 
 The `ct-repro` skill turns a user complaint into a reproduction, and `ct-env` and

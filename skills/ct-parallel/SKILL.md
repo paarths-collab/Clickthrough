@@ -157,8 +157,8 @@ Keep starting batches until every flow is tested or blocked with a reason.
 Keep the full catalogue, but obey every spending/time cap. A
 smaller usage plan only means more sessions; the registry, the bug
 register and `next.md` carry the work from one session to the next.
-If this session cannot finish (time, context, cost), do not drop flows and
-do not end with "not covered" alone:
+If this session cannot finish (time, context, cost, or a tool call denied by
+the budget hook), do not drop flows and do not end with "not covered" alone:
 - save the registry, tests and `batches.md`; commit only when authorized;
 - write `.clickthrough/next.md`: what is done (X of Y), the next batches, and
   anything the next session needs to know;

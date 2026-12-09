@@ -53,6 +53,7 @@ writes receipts and does not decide readiness.
 | `scripts/ct-double.py` | Local stand-in for outside services (email, LLM and webhook presets) that records every request. |
 | `scripts/ct-trace.py` | Checks a recorded AI-agent trace against per-flow rules and appends one assertion per rule (`check`); converts a provider transcript to a trace (`convert`). |
 | `skills/ct-test/SKILL.md` | Writes one end-to-end test per flow against the running product. |
+| `scripts/ct-budget.py`, `scripts/ct_usage.py` | A token or minute cap a person sets, counted from the Claude Code session logs; `hook` stops new work at the cap. Changes no flow status. |
 
 ## Verify
 
@@ -170,6 +171,7 @@ data validated, not that the product is ready.
 | `.clickthrough/runs/<run-id>/` | `run.json`, `decisions.md`, `raw/`, `evidence/<attempt>/` (receipts and captures). `runs/CURRENT` points to the latest run. |
 | `.clickthrough/runs/dashboard.html`, `runs/<run-id>/summary.json` | Dashboard, and a summary saved with `ct.py status --save`. |
 | `.clickthrough/runs/hook-state.json`, `runs/env/<target>.json` | Stop-hook state and `ct-env` process records. |
+| `.clickthrough/runs/budget.json`, `runs/budget-state.json` | The cap a person set (with its history), and the budget hook's counters and the session logs it read. |
 | `.clickthrough/proof/<bug-id>/`, `.clickthrough/complaints/`, `.clickthrough/next.md` | Bug recordings, complaint records and the note for a long audit. |
 | `.clickthrough/bin/`, `.clickthrough/templates/`, `.clickthrough/guide.md` | Installed scripts, templates and guide. |
 | `clickthrough-tests/` | Flow test files. |
@@ -218,6 +220,7 @@ data validated, not that the product is ready.
 - **Doubles prove call shape only.** `ct-double.py` shows the product calls a
   service correctly, not that the real service behaves the same.
 - **Redaction is best effort** (`docs/runner.md`). Review exports before sharing.
+- **Budget counts are plain token counts from the harness log.** They are not plan usage or money, and the budget hook is a stop for a cooperating agent, not a security boundary (`docs/budgets.md`).
 - **Risk rules are path patterns.** A match is a reason for more review; no match is not a judgment of safety. `ct-risk.py gate` raises the bar only where it is called, and the review it requires is self-reported as independent (`docs/risk.md`).
 
 ## Deliberately not built

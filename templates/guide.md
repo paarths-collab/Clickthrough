@@ -117,6 +117,7 @@ whole list. The guides are in the Clickthrough repository's `docs/` folder; only
 | `ct-guard.py` | flag edits to reviewed test paths against a trusted base | `docs/quickstart.md` |
 | `ct-hook.py`, `ct-mcp.py` | opt-in Claude Code Stop hook; read-only MCP server | `docs/hooks.md`, `docs/mcp.md` |
 | `ct-agent-hook.py` | opt-in finish check for Cursor and Codex (the Stop hook's check in their hook formats) | `docs/integrations.md` |
+| `ct-budget.py set\|status\|hook` | a token or minute cap a person set, counted from the session log | `docs/budgets.md` |
 | `ct-risk.py`, `ct-risk.py gate` | which changed files are consequential; the gate that then requires a current independent review | `docs/risk.md` |
 
 A tool reports; it does not decide. Say "not verified" for anything a tool
@@ -176,6 +177,12 @@ screen.
 | `metered` | API key, Enterprise usage-based | API key, Enterprise/Edu flexible credits | third-party models billed at API prices |
 
 Other platforms: pick the row whose allowance matches, or ask.
+
+A person can set a cap in tokens or minutes with `ct-budget.py set`; in Claude
+Code its optional hook stops new work at the cap and leaves room to write
+`next.md` (`docs/budgets.md`). Counts are tokens from the session log, not plan
+usage or money. Runtime is bounded by each runner's `--timeout`; nothing retries
+automatically (`ct-repeat.py` repeats on purpose).
 
 ## Consequential changes
 
