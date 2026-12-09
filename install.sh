@@ -234,6 +234,8 @@ chmod +x "$ct/bin/new-run.sh" "$ct/bin/collect-run.sh" "$ct/bin/ct-check.py" "$c
 cp "$pack/scripts/ct-risk.py" "$ct/bin/"
 chmod +x "$ct/bin/ct-risk.py"
 cp "$pack/templates/risk.yaml" "$ct/templates/"
+cp "$pack/scripts/ct-budget.py" "$pack/scripts/ct_usage.py" "$ct/bin/"
+chmod +x "$ct/bin/ct-budget.py"
 echo "folder   -> .clickthrough/ (guide, templates, bin)"
 touch_path .clickthrough
 

@@ -80,3 +80,4 @@ slow test_run_cohort
 slow test_score_run
 slow test_ct_risk
 slow test_ci_risk_template
+fast test_ct_budget
