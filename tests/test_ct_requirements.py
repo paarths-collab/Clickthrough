@@ -383,6 +383,25 @@ class CheckTest(Base):
         self.assertEqual([c["text"] for c in report["new_candidates"]], ["Exports must include archived projects."])
         self.check("--strict", expect=3)
 
+    def test_missing_or_unreadable_intent_sources_are_reported_and_fail_with_strict(self):
+        registry = dict(REGISTRY, product={"name": "Fixture",
+                                           "intent_sources": ["docs/prd.md", "docs/spec.md", "docs/bin"]})
+        self.registry(registry)
+        (self.root / "docs/bin").mkdir()
+        self.run_tool("add", "--all-candidates", expect=0)
+        for rid in ("RQ001", "RQ002", "RQ003", "RQ004", "RQ005"):
+            self.run_tool("link", rid, "--to", "F1", expect=0)
+        out, report = self.check(expect=0)
+        states = {e["source"]: e["status"] for e in report["sources"]}
+        self.assertEqual((states["docs/spec.md"], states["docs/bin"]), ("missing", "unreadable"))
+        self.assertEqual(report["summary"]["sources_not_read"], 2)
+        self.assertIn("not looked for in 2 intent source(s)", report["summary"]["result"])
+        out, report = self.check("--strict", expect=3)
+        self.assertIn("could not be read", report["summary"]["result"])
+        text = self.run_tool("check", "--strict", expect=3).stdout
+        self.assertIn("source missing: docs/spec.md", text)
+        self.assertIn("source unreadable: docs/bin", text)
+
     def test_without_a_ledger_check_says_nothing_is_recorded(self):
         _, report = self.check(expect=0)
         self.assertIn("no requirements recorded", report["summary"]["result"])
@@ -447,6 +466,34 @@ class TicketTest(Base):
         self.assertIn("not stored", out.stderr)
         self.assertNotIn("url", self.ledger()["requirements"][0])
         self.assertNotIn("pat.customer", (self.root / ".clickthrough/requirements.yaml").read_text())
+
+    def test_a_ticket_url_with_a_token_in_its_fragment_is_stored_without_it(self):
+        secret = "abcdef1234567890"
+        self.write(".ct-intake/issues.json", json.dumps(
+            [dict(self.GH[0], url=f"https://tracker.example/issues/7#access_token={secret}")]))
+        out = self.add("Archiving must work for team owners.", "ticket:.ct-intake/issues.json#12")
+        self.assertIn("token-like parameter", out.stderr)
+        self.assertNotIn(secret, (self.root / ".clickthrough/requirements.yaml").read_text())
+        self.assertEqual(self.ledger()["requirements"][0]["url"], "https://tracker.example/issues/7")
+
+    def test_requote_with_keep_text_on_a_ticket_record_warns(self):
+        source = "ticket:.ct-intake/issues.json#12"
+        self.add("Archiving must work for team owners.", source)
+        self.write(".ct-intake/issues.json", json.dumps(
+            [dict(self.GH[0], body="Archiving must work for every team owner.")]))
+        out = self.run_tool("requote", "RQ001", "--quote", "Archiving must work for every team owner.",
+                            "--keep-text", expect=0)
+        self.assertIn("--keep-text stores ticket text", out.stderr)
+        self.assertEqual(self.ledger()["requirements"][0]["quote"], "Archiving must work for every team owner.")
+
+    def test_requote_without_keep_text_on_a_ticket_record_stores_no_text_and_does_not_warn(self):
+        source = "ticket:.ct-intake/issues.json#12"
+        self.add("Archiving must work for team owners.", source)
+        self.write(".ct-intake/issues.json", json.dumps(
+            [dict(self.GH[0], body="Archiving must work for every team owner.")]))
+        out = self.run_tool("requote", "RQ001", "--quote", "Archiving must work for every team owner.", expect=0)
+        self.assertNotIn("--keep-text", out.stderr)
+        self.assertNotIn("quote", self.ledger()["requirements"][0])
 
     def test_keep_text_stores_the_quote_and_warns(self):
         out = self.add("Archiving must work for team owners.", "ticket:.ct-intake/issues.json#12", "--keep-text")

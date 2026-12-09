@@ -59,8 +59,10 @@ Every command takes `--project DIR` (before the command) and `--json`.
 Exit codes: 0 nothing to report; 1 invalid input or a refused change; 3 any
 `gone`, `source_missing`, `source_unreadable`, `goal_only`, `no_flow`,
 `unlinked`, `link_unknown` or unknown case anchor. New candidates set exit 3
-only with `--strict`, because the patterns are heuristic. A dismissed record
-is never a problem.
+only with `--strict`, because the patterns are heuristic. An intent source
+that is missing or unreadable is listed and named in the summary, since no
+candidates were looked for in it; with `--strict` it also sets exit 3. A
+dismissed record is never a problem.
 
 When everything is clean, the summary says: every recorded requirement is
 mapped to a flow or dismissed; this does not show that the flow tests it or
@@ -83,10 +85,10 @@ not read yet. Each ticket title is offered as a candidate of kind `title`.
 
 Ticket text can hold customer names and wording. So a ticket record stores the
 ticket id, url, quote hash and length, and the title cut to 80 characters. It
-does not store the quote unless you pass `--keep-text`, which prints a
-warning. A url or title that looks like it holds an email address, a phone
+does not store the quote unless you pass `--keep-text`. `add` and `requote`
+print a warning whenever a ticket record stores its quote. A url or title that looks like it holds an email address, a phone
 number or a secret is not stored (a url keeps its address without the query
-string when that is clean), and stderr names the pattern, never the value.
+string and fragment when that is clean), and stderr names the pattern, never the value.
 These checks are best effort. `check` finds the quote again in the export by
 its hash. Keep exports
 in a Git-ignored folder: the tool warns when an export is tracked by Git. On a

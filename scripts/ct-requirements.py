@@ -46,7 +46,8 @@ with `ct-approve.py`.
 
 Exit codes: 0 nothing to report, 1 invalid input or a refused change, 3 check
 found a problem (gone, source missing, unlinked, goal_only, no_flow,
-link_unknown; new candidates only with --strict). Needs PyYAML.
+link_unknown; new candidates and unread intent sources only with --strict).
+Needs PyYAML.
 """
 import argparse
 import hashlib
@@ -352,7 +353,7 @@ def candidates(text, source):
 EMAIL = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
 PHONE = re.compile(r"(?<![\w/.:-])(?:\+\d{1,3}[\s.-]?)?\(?\d{2,4}\)?[\s.-]\d{3,4}[\s.-]\d{3,4}(?![\w/:-])"
                    r"|(?<![\w/.:-])\+\d[\d\s().-]{7,}\d(?![\w/:-])")
-TOKEN_URL = re.compile(r"[?&](?:access_token|token|api_key|apikey|key|sig|signature|auth|password|secret|code)=[^&\s]{6,}",
+TOKEN_URL = re.compile(r"[?&#](?:access_token|token|api_key|apikey|key|sig|signature|auth|password|secret|code)=[^&\s]{6,}",
                        re.I)
 
 
@@ -783,7 +784,7 @@ def make_record(root, data, sources, source, quote, found_by, kind=None, keep_te
                 if bare and privacy_problem(bare) is None:
                     record["url"] = bare
                     print(f"ct-requirements: warning: the ticket url looks like it contains {article(found)} {found}; "
-                          "stored it without its query string", file=sys.stderr)
+                          "stored it without its query string and fragment", file=sys.stderr)
                 else:
                     print(f"ct-requirements: warning: the ticket url looks like it contains {article(found)} {found}; "
                           "not stored", file=sys.stderr)
@@ -806,6 +807,17 @@ def check_links(root, ids, links):
     if unknown:
         raise Invalid(f"unknown id(s): {', '.join(unknown)}. A link must be a goal, surface or flow in "
                       f"{REGISTRY}, or a case id in a case card the registry names")
+
+
+KEEP_TEXT_WARNING = ("ct-requirements: warning: --keep-text stores ticket text in the committed ledger. Ticket text "
+                     "can hold customer names and wording that the pattern filter does not find; review it before "
+                     "committing.")
+
+
+def warn_ticket_text(records):
+    """Print the --keep-text warning when any of `records` is a ticket record that stores its quote."""
+    if any(parse_ticket_source(r["source"])[0] and r.get("quote") is not None for r in records):
+        print(KEEP_TEXT_WARNING, file=sys.stderr)
 
 
 def cmd_add(root, args, out):
@@ -855,10 +867,8 @@ def cmd_add(root, args, out):
         data["requirements"].append(record)
     if new:
         save_ledger(root, data)
-    if args.keep_text and any(parse_ticket_source(r["source"])[0] for r in new):
-        print("ct-requirements: warning: --keep-text stores ticket text in the committed ledger. Ticket text can "
-              "hold customer names and wording that the pattern filter does not find; review it before committing.",
-              file=sys.stderr)
+    if args.keep_text:
+        warn_ticket_text(new)
     out["added"] = [{"id": r["id"], "source": r["source"], "kind": r["kind"], "text": shown(r)} for r in new]
     lines = [f"added {r['id']} [{r['kind']}] {r['source']}: \"{shown(r)}\"" for r in new] or ["nothing added"]
     if new and not any(r["links"] for r in new):
@@ -889,6 +899,7 @@ def cmd_requote(root, args, out):
         record["kind"] = fresh["kind"]
     record["requoted"] = history
     save_ledger(root, data)
+    warn_ticket_text([record])
     out["requoted"] = {"id": record["id"], "was": old_shown, "now": shown(record), "links": record["links"]}
     return 0, [f"requoted {record['id']} ({record['source']}); id, links and dismissal kept",
                f"  was: \"{old_shown}\"", f"  now: \"{shown(record)}\""]
@@ -970,8 +981,8 @@ def cmd_check(root, args, out):
     known = {r["id"] for r in data["requirements"]}
     unknown_anchors = sorted((rid, case) for rid, cases in anchors.items() if rid not in known for case in cases)
 
-    found, _ = scan_sources(root, None, args.tickets or [], sources)
-    found_all = found
+    found_all, entries = scan_sources(root, None, args.tickets or [], sources)
+    unread = [e for e in entries if e["status"] in ("missing", "unreadable")]
     results = []
     for record in data["requirements"]:
         quote, quote_state, detail = record_text(record, sources)
@@ -1006,20 +1017,27 @@ def cmd_check(root, args, out):
         for r in results:
             counts.setdefault(key, {}).setdefault(r[key], 0)
             counts[key][r[key]] += 1
-    found_problem = bool(problems or unknown_anchors or (args.strict and new_candidates))
+    found_problem = bool(problems or unknown_anchors or (args.strict and (new_candidates or unread)))
     if not data["requirements"]:
         summary = f"no requirements recorded in {LEDGER}; run `scan`, then `add`"
     elif found_problem:
         summary = f"{len(problems)} requirement(s) need attention"
         if unknown_anchors:
             summary += f", and {len(unknown_anchors)} case anchor(s) cite a requirement not in {LEDGER}"
+        if args.strict and unread:
+            summary += f", and {len(unread)} intent source(s) could not be read"
     else:
         summary = ("every recorded requirement is mapped to a flow or dismissed; this does not show that the flow "
                    "tests it or that the product meets it")
-    out.update({"requirements": results, "new_candidates": new_candidates, "unknown_case_anchors":
+    if unread:
+        summary += (f"; new candidates were not looked for in {len(unread)} intent source(s) that could not be read"
+                    + ("" if args.strict else " (not counted as a problem without --strict)"))
+    out.update({"requirements": results, "new_candidates": new_candidates, "sources": entries,
+                "unknown_case_anchors":
                 [{"requirement": rid, "case": case} for rid, case in unknown_anchors],
                 "dismissals_by": {who: {"count": len(rids), "ids": rids} for who, rids in sorted(dismissals.items())},
                 "summary": {"records": len(results), "problems": len(problems), "new_candidates": len(new_candidates),
+                            "sources_not_read": len(unread),
                             "not_checkable_here": not_here, "counts": counts, "result": summary},
                 "notes": notes, "limits": LIMITS})
     lines = []
@@ -1047,6 +1065,10 @@ def cmd_check(root, args, out):
         lines.append(f"{len(new_candidates)} new candidate(s) no record accounts for"
                      + ("" if args.strict else " (not counted as a problem without --strict)") + ":")
         lines += [f"  {c['key']}  {c['source']}:{c['line']}  {c['kind']}  {c['text']}" for c in new_candidates]
+    for entry in entries:
+        if entry["status"] != "ok":
+            lines.append(f"source {entry['status']}: {entry['source']}"
+                         + (f" - {entry['detail']}" if entry.get("detail") else ""))
     for note in notes:
         lines.append(f"note: {note}")
     lines.append(summary + ".")
@@ -1111,7 +1133,8 @@ def main(argv=None):
     dismiss.add_argument("--reason", required=True)
     common(dismiss, tickets=False)
     check = subs.add_parser("check", help="re-check every record against its source and the registry; writes nothing")
-    check.add_argument("--strict", action="store_true", help="also exit 3 on new candidates")
+    check.add_argument("--strict", action="store_true", help="also exit 3 on new candidates and on intent sources "
+                       "that are missing or unreadable")
     common(check)
 
     args = parser.parse_args(argv)
