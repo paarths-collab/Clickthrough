@@ -376,7 +376,7 @@ def check_params(plan, env, evidence, tmpdir):
     paths = []
     for value in CREDENTIAL_PATHS:
         path = os.path.realpath(os.path.expanduser(value))
-        if os.path.lexists(path):
+        if os.path.exists(path):  # a dangling link points at nothing to protect
             paths.append((value, path))
     allowed = [plan['root'], *plan['read'], *plan['read_for_check'], *plan['write']]
     try:
@@ -385,7 +385,7 @@ def check_params(plan, env, evidence, tmpdir):
         entries = []
     for name in entries:
         path = os.path.realpath(os.path.join(home, name))
-        if not _inside(path, home) or any(_inside(path, a) or _inside(a, path) for a in allowed):
+        if not os.path.exists(path) or not _inside(path, home) or any(_inside(path, a) or _inside(a, path) for a in allowed):
             continue
         if not any(label == '~/' + name for label, _ in paths):
             paths.append(('~/' + name, path))
@@ -393,7 +393,7 @@ def check_params(plan, env, evidence, tmpdir):
     if plan.get('user_temp'):
         paths.append(('user temporary folder', plan['user_temp']))
     for path in plan['hide']:
-        if os.path.lexists(path):
+        if os.path.exists(path):
             paths.append(('hide: ' + os.path.relpath(path, plan['root']), path))
     connect = []
     if plan['network'] in ('loopback', 'none'):
