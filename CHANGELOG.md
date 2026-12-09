@@ -290,6 +290,12 @@ each test file in the command (`ct-run-all.py --runner` does), or add
 
 ### Limits
 
+A data file a test reads (expected values in `testdata/expected.json`) outside
+the tests folder is in no test hash, so it can change with the product after a
+failure without a person's approval; the gate cannot tell it from the product
+data a test checks. docs/approved-rules.md says so; keep expected values in the
+test or under `clickthrough-tests/`.
+
 Inventory remains heuristic. Evidence hashes do not establish the truth of an
 assertion. Provider sandbox declarations and exclusion reasons require review.
 Target checks do not isolate network access. Automated redaction is not a guarantee

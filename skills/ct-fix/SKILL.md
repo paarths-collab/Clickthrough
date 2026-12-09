@@ -67,6 +67,9 @@ updated registry. Read `.clickthrough/guide.md` first.
    report it and ask a person to read the diff and run
    `ct-approve.py test FLOW --by WHO`; do not approve it yourself. A test that
    drives the product from outside (subprocess, HTTP, browser) is not held.
+   Keep a regression test's expected values in the test or under
+   `clickthrough-tests/`: a data file it reads from elsewhere is in no test
+   hash, so a change there is not held (docs/approved-rules.md).
 7. **Commit one fix per finding**, with the flow id in the message.
 
 Stop and report instead of guessing when a fix needs a product decision

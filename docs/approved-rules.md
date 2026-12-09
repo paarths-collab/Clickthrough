@@ -324,3 +324,19 @@ the project root or beside the test, where Python finds it ahead of the
 standard library, so a test that drives the product through `subprocess` is
 not tied to an `app/subprocess.py`. One put ahead of the standard library from
 another folder with `sys.path.insert` is not seen.
+
+Files a test reads as data are not recorded at all: a file it opens
+(`open('testdata/expected.json')`, `Path(...).read_text()`, `json.load`)
+outside the tests folder is in no test hash, only in the product fingerprint.
+So expected values kept in such a file can be changed together with the
+product (the original bug put back, and the expected value changed to the
+broken output), and the gate gives READY: the test and its imports are
+unchanged, and the product changed anyway. This is not closed because the gate
+cannot tell an expected value from the product state a test checks: a test
+that reads the product's own output or data file (`value.txt`, a database, a
+report the product writes) reads it the same way, and holding every such
+file after a failure would hold every honest fix. Keep expected values in the
+test file or under `clickthrough-tests/`, where the test hash or the shared
+helper hash binds them and a change after a failure needs a person's
+approval; review a change to a file a regression test reads in the pull
+request.
