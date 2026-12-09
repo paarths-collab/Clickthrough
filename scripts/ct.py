@@ -32,6 +32,10 @@ try:
     import ct_probe
 except ImportError:  # an install that predates outcome probes copied no ct_probe.py
     ct_probe = None
+try:
+    import ct_isolate
+except ImportError:  # an install that predates isolation copied no ct_isolate.py
+    ct_isolate = None
 
 HERE = Path(__file__).resolve().parent
 QUICK = ('init', 'check', 'verify')
@@ -407,6 +411,10 @@ def main():
     if declared_url and base_url is None:
         raise ValueError(f'target {args.target} has url {declared_url!r}, but a variable it names is not set or is empty; set it '
                          'before running, so the test is told where it runs (CT_BASE_URL)')
+    if ct_isolate is None and 'isolation' in target:
+        raise ValueError('target declares isolation but ct_isolate.py is not installed; reinstall Clickthrough')
+    # Declared on the target (docs/isolation.md); refused here, before anything runs, when it cannot be applied.
+    isolation = ct_isolate.prepare(root, registry, args.target, base_url) if ct_isolate else None
     other = other_test_file(root, registry, flow, command)
     if other:
         raise ValueError(f'the command runs {other}, the test file of another flow, but flow {args.flow} has test_file '
@@ -453,6 +461,8 @@ def main():
     env.pop('CT_BASE_URL', None)
     if base_url:
         env['CT_BASE_URL'] = base_url
+    # Under isolation the test gets only the listed variables, and a sandbox profile checked before it starts.
+    argv, env = isolation.start(attempt, env, command) if isolation else (command, env)
     # Before the test: each probe's expected state must be absent, or it proves nothing.
     before = ct_probe.run_phase(root, probes, 'before') if probes else {}
     output = attempt / 'output.txt'
@@ -464,7 +474,7 @@ def main():
             # Held while starting, so a stop cannot land after the test started but
             # before `process` names it; the test itself starts with signals unblocked.
             with interrupts_held():
-                process = subprocess.Popen(command, cwd=root, env=env, stdin=subprocess.DEVNULL, stdout=stream,
+                process = subprocess.Popen(argv, cwd=root, env=env, stdin=subprocess.DEVNULL, stdout=stream,
                                            stderr=subprocess.STDOUT,
                                            start_new_session=True, preexec_fn=unblock_interrupts)
             code = process.wait(timeout=args.timeout)
@@ -486,6 +496,9 @@ def main():
                 raise
             else:
                 raise
+        finally:
+            if isolation:
+                isolation.close()
     after = ct_probe.run_phase(root, probes, 'after') if probes else {}
     if identity(root)['product_sha256'] != source['product_sha256'] or content_digest(test) != test_hash:
         raise ValueError('product or test changed during execution; evidence retained, result not accepted')
@@ -539,6 +552,7 @@ def main():
                                                               for w in command) else {}),
                **({'binding_problem': binding_problem} if binding_problem else {}),
                **({'suite_command': True} if args.suite_command and not names_test else {}),
+               **({'isolation': isolation.record} if isolation else {}),
                'exit_code': code, 'status': status, 'recorded_at': datetime.now(timezone.utc).isoformat(),
                'environment': {'target': args.target, 'description': args.environment, 'stubs': (registry.get('run') or {}).get('stubs', []),
                                **({'base_url': declared_url} if declared_url else {}),
