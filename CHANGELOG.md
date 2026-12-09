@@ -141,6 +141,13 @@ once per product state, and says CANNOT TELL when the check cannot run. The
 installer copies the script but enables nothing. Nothing was run inside Cursor
 or Codex; see docs/integrations.md for what was checked.
 
+`ct-requirements.py` records the product's stated requirements as verbatim
+quotes from intent files or local ticket exports, and `check` reports a quote
+that is gone, a requirement mapped to no flow, and new requirement-like
+sentences nobody has recorded. A paraphrase is refused, a goal link alone is
+not a mapping, and ticket text is stored only as a hash unless `--keep-text`.
+It reads no code, contacts no ticket system and is not part of the gate.
+
 ### Migration
 
 Reinstall, convert P0 case cards to structured YAML, fill coverage.yaml, regenerate

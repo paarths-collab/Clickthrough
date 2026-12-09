@@ -78,7 +78,8 @@ result, not the message (guide: what the user sees, what was saved, it
 lasts, side effects).
 
 Give every case a `source`: the document path, the ticket, "described by
-<role>", or `assumption` when you inferred it. Assumptions are allowed but
+<role>", or `assumption` when you inferred it. A case that tests a recorded
+requirement may cite it as `<path>#RQ001` (`ct-requirements.py check` reads it). Assumptions are allowed but
 stay unapproved: `ct-approve.py` refuses a case with no `source` or an
 `assumption` source until you replace it with a real one.
 

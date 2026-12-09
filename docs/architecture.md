@@ -18,6 +18,7 @@ Discover finds what a user can reach and turns it into flows. The inventory is a
 | `scripts/ct-intent.py` | Reports gaps, questions and conflicts between the registry and the intent sources it names. Never writes `flows.yaml`; `--record` writes the source hashes. |
 | `scripts/ct-applicable.py` | Proposes which check categories apply to a repository, with the file and line of each signal it found. |
 | `scripts/ct-adopt.py` | Scans a project's existing end-to-end tests and wraps one as a flow test (`scan`, `propose`, `wrap`, among others). |
+| `scripts/ct-requirements.py` | Records stated requirements as verbatim quotes from intent files or ticket exports, maps each to flows, and reports quotes that are gone, unmapped or new. Writes only `.clickthrough/requirements.yaml`; not part of the gate. |
 | `skills/ct-discover/SKILL.md` | Maps pages, forms, endpoints, tools, jobs and roles. |
 | `skills/ct-flows/SKILL.md` | Turns the surface map into flows, with variants and routes to each goal. |
 | `skills/ct-cases/SKILL.md` | Lists every case and path for one component or workflow. |
@@ -165,6 +166,7 @@ data validated, not that the product is ready.
 | `.clickthrough/cases/<id>.yaml`, `.clickthrough/approvals.yaml` | Case cards, and the pins written by `ct-approve.py` (plus a person's `flaky:` excuses). |
 | `.clickthrough/intent-sources.json`, `.clickthrough/history.jsonl` | Intent-source hashes from `ct-intent.py --record`; the history ledger from `ct-history.py snapshot`. |
 | `.clickthrough/baselines/` | Approved screenshot baselines for `ct-visual.py`. |
+| `.clickthrough/requirements.yaml` | Requirement quotes and their links, written by `ct-requirements.py`. Holds no approval. |
 | `.clickthrough/inventory.json` | Output of `ct-inventory.py`. |
 | `.clickthrough/runs/<run-id>/` | `run.json`, `decisions.md`, `raw/`, `evidence/<attempt>/` (receipts and captures). `runs/CURRENT` points to the latest run. |
 | `.clickthrough/runs/dashboard.html`, `runs/<run-id>/summary.json` | Dashboard, and a summary saved with `ct.py status --save`. |

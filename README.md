@@ -178,6 +178,7 @@ Each is a separate script installed into `.clickthrough/bin/`.
 | The runner itself checks saved data and side effects | `probes` in a flow | [outcome checks](docs/outcome-checks.md) |
 | Several users in one journey, denial checks, browser clock | quick-check steps | [multi-user and time](docs/multi-user.md) |
 | Remove old run folders that nothing references | `ct-prune.py` | [retention](docs/retention.md) |
+| Record stated requirements as checked quotes and map each to a flow | `ct-requirements.py` | [requirements import](docs/requirements-import.md) |
 
 The `ct-repro` skill turns a user complaint into a reproduction, and `ct-env` and
 `ct-review` skills drive the matching tools. Contributors: see the
