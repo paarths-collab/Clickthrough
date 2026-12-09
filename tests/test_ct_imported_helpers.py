@@ -182,6 +182,16 @@ class ImportReadingTest(unittest.TestCase):
                              'testutils/checks.py': 'def good(v): return v\n'})
         self.assertEqual(list(test_imports(root, 'clickthrough-tests/F1.py')['files']), ['testutils/checks.py'])
 
+    def test_what_ignored_sources_import_is_followed_to_the_end_of_the_chain(self):
+        # Each Git-ignored package imports the next; a helper hidden any number of levels down is recorded.
+        root = self.project({'.gitignore': 'checks/\nextra/\ndeeper/\nlast/\n', 'checks.py': STRICT,
+                             'checks/__init__.py': 'import extra\n', 'extra/__init__.py': 'import deeper\n',
+                             'deeper/__init__.py': 'import last\n', 'last/__init__.py': WEAK,
+                             'clickthrough-tests/test_a.py': 'import checks\n'})
+        git(root, 'init', '-q')
+        self.assertEqual(sorted(test_imports(root, 'clickthrough-tests/test_a.py')['files']),
+                         ['checks.py', 'checks/__init__.py', 'deeper/__init__.py', 'extra/__init__.py', 'last/__init__.py'])
+
     def test_a_file_that_runs_code_from_text_is_listed_as_unresolved(self):
         for line in ("exec(open('testutils/checks.py').read())",
                      "exec(compile(open('testutils/checks.py').read(), 'checks', 'exec'))",
