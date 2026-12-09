@@ -312,7 +312,8 @@ release gate. Every pass/fail needs `last_run.result`: a receipt tied to the run
 current product content, test hash, observed assertions and hashed artifacts.
 Independent review still decides whether those assertions actually test the claim.
 `ct-check.py` exits 0 when the data is valid, 1 when it is invalid, and with
-`--require-ready` 2 when it is valid but not READY.
+`--require-ready` 2 when it is valid but not READY, and 2 for any NOT READY
+verdict even when the data also has errors (a fixed bug that came back).
 
 `ct.py record` keeps a walk made with your own browser or computer tools. It is
 labelled agent-reported, needs a screenshot or video saved inside the run

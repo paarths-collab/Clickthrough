@@ -99,7 +99,8 @@ If you did not see it work, it is not verified.
 You may run `python3 .clickthrough/bin/ct-check.py --require-ready` and quote
 what it prints, exactly: `READY`, `NOT READY`, `CANNOT TELL (<reason>)` or
 `CANNOT TELL, likely NOT READY (<reason>)`. Exit 0 is READY, 2 is valid data
-that is not READY, 1 is invalid data. Under the verdict it prints an
+that is not READY or any NOT READY verdict (also when the data has errors),
+1 is other invalid data. Under the verdict it prints an
 `Independent review:` line; without a recorded evidence review of this exact
 product and registry (`ct-review.py`) it says "no current independent review
 on record". Repeat that line next to READY.

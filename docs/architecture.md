@@ -154,7 +154,8 @@ gate answers CANNOT TELL instead of reporting a product failure
 The CI template calls it.
 
 `ct-check.py` exits 1 for invalid data, and 2 under `--require-ready` when the
-data is valid but the verdict is not READY. Exit 0 without the flag means the
+data is valid but the verdict is not READY, or when the verdict is NOT READY
+whatever else is wrong (a fixed bug that came back). Exit 0 without the flag means the
 data validated, not that the product is ready.
 
 ## Where state lives
