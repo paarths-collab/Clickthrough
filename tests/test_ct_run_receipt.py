@@ -448,7 +448,12 @@ class RealReceiptTest(unittest.TestCase):
         self.assertNotIn('the real test ran', (self.root / self.flow()['last_run']['result']).parent.joinpath(
             'output.txt').read_text())
         self.assertIs(self.receipt()['test_file_in_command'], False)
-        self.assertIn(f'Unset {word} and run again' if inherited else "does not name flow F1's test_file", out.stderr)
+        # A command that names the test file in a refused form is told to change the command; one that does not
+        # name it is told so. Either way the warning names the flow's test file and the word that kept it unbound.
+        self.assertIn(f'Unset {word} and run again' if inherited else "flow F1's test_file", out.stderr)
+        if not inherited:
+            self.assertRegex(out.stderr, r"(does not name|runs) flow F1's test_file clickthrough-tests/F1\.py in a form "
+                                         r"the gate (binds|does not bind)")
         self.assertIn(word, out.stderr)
         self.assertIn('docs/runner.md', out.stderr)
         code, data = self.gate()
