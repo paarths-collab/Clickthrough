@@ -1,4 +1,5 @@
 """Tests for `ct-env.py clock` and `ct-env.py job` (scripts/ct_env_clock.py)."""
+from datetime import datetime, timezone
 import json
 from pathlib import Path
 import sys
@@ -86,6 +87,58 @@ class ClockTest(unittest.TestCase):
         self.assertIn('seam_reports_target: false', result.stdout)
         self.assertFalse(self.recipe.record('local-clock.json')['seam_reports_target'])
 
+    def test_a_real_that_does_not_take_effect_still_counts_as_moved(self):
+        self.ok('up')
+        self.ok('clock', 'advance', '15d')
+        self.recipe.script('clickthrough-tests/stack/set_time.py', (
+            'import os, sys\nif os.environ["CT_CLOCK_TO"] == "real":\n    sys.exit(0)\n'
+            + (self.recipe.root / 'clickthrough-tests/stack/set_time.py').read_text()))
+        result = self.recipe.ct('clock', 'real')
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn('seam_reports_target: false', result.stdout)
+        self.assertNotIn('clock_install', result.stdout)
+        record = self.recipe.record('local-clock.json')
+        self.assertIs(record['moved'], True)
+        self.assertIs(json.loads(self.recipe.ct('status').stdout)['clock']['recorded']['moved'], True)
+        self.assertIn('the server test clock was moved', self.ok('down').stdout)
+
+    def test_a_real_whose_read_back_fails_is_cannot_tell(self):
+        self.ok('up')
+        self.ok('clock', 'advance', '1d')
+        self.recipe.run['clock']['now'] = 'GET /missing'
+        self.recipe.save()
+        self.assertEqual(self.recipe.ct('clock', 'real').returncode, 1)
+        self.assertEqual(self.recipe.record('local-clock.json')['moved'], 'cannot tell')
+        self.assertIn('may still be moved', self.ok('down').stdout)
+
+    def test_a_tolerance_as_wide_as_the_move_is_refused(self):
+        self.recipe.run['clock']['set'] = self.recipe.script('noop_set.py', 'open("set-ran", "w")\n')
+        self.recipe.run['clock']['tolerance'] = '2d'
+        self.recipe.save()
+        self.ok('up')
+        for value in ('1d', '4d'):
+            with self.subTest(value=value):
+                refused = self.recipe.ct('clock', 'advance', value)
+                self.assertEqual(refused.returncode, 2, refused.stdout)
+                self.assertIn('not more than twice run.clock.tolerance', refused.stderr)
+        self.assertFalse((self.recipe.root / 'set-ran').exists())
+        wide = self.recipe.ct('clock', 'advance', '5d')
+        self.assertEqual(wide.returncode, 1, wide.stdout)
+        self.assertIn('seam_reports_target: false', wide.stdout)
+
+    def test_clock_now_runs_an_argument_array_only_after_the_host_check(self):
+        self.recipe.run['clock']['now'] = self.recipe.script('now_marker.py', 'open("now-ran", "w")\n')
+        self.recipe.save()
+        self.ok('up')
+        away = {'CT_TEST_CLOCK': 'postgres://u@db.prod.example.com:5432/app'}
+        result = self.recipe.ct('clock', 'now', env=away)
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertEqual(json.loads(result.stdout)['server_time'], 'cannot tell')
+        self.assertIn('was not run', json.loads(result.stdout)['detail'])
+        clock = json.loads(self.recipe.ct('status', env=away).stdout)['clock']
+        self.assertEqual(clock['live_offset_s'], 'cannot tell')
+        self.assertFalse((self.recipe.root / 'now-ran').exists())
+
     def test_without_now_nothing_is_moved(self):
         self.recipe.run['clock'] = {'set': self.recipe.script('marker_set.py', 'open("set-ran", "w")\n')}
         self.recipe.save()
@@ -142,7 +195,12 @@ class ClockTest(unittest.TestCase):
         result = self.ok('job', 'expire-trials')
         self.assertIn('not what it did', result.stdout)
         self.assertEqual(self.recipe.query("select expired from users where role = 'trial'"), [(1,)])
-        self.assertEqual(self.recipe.record('local-jobs.json')['expire-trials']['exit'], 0)
+        job = self.recipe.record('local-jobs.json')['expire-trials']
+        self.assertEqual(job['exit'], 0)
+        server = ct_env_clock.parse_time(job['server_time_before'])
+        self.assertAlmostEqual((server - datetime.now(timezone.utc)).total_seconds(), FIFTEEN_DAYS, delta=60)
+        history = (self.recipe.root / '.clickthrough/runs/env/local-clock.jsonl').read_text().splitlines()
+        self.assertEqual(json.loads(history[-1])['server_time_before'], job['server_time_before'])
         unknown = self.recipe.ct('job', 'nightly')
         self.assertEqual(unknown.returncode, 2)
         self.assertIn('declared: expire-trials', unknown.stderr)

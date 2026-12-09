@@ -9,9 +9,13 @@ and run a declared scheduled job on demand.
 
 `seam_reports_target: true` means the time the product reports through run.clock.now moved to the requested
 time. It does not show that every part of the product uses that clock; only a flow's outcome shows that.
+A move must be more than twice run.clock.tolerance, or an unmoved clock would also read as on target.
+After `real`, `moved` stays true (or `cannot tell`) until the read-back shows real time.
 Every move and job run is appended to .clickthrough/runs/env/<target>-clock.jsonl.
 """
+import contextlib
 from datetime import datetime, timedelta, timezone
+import io
 import json
 import re
 import ssl
@@ -82,6 +86,17 @@ class CannotTell(Exception):
     pass
 
 
+def distinguishable(cfg, distance):
+    """True when a move of `distance` (a timedelta) is more than twice the read-back tolerance, so a clock that did
+    not move cannot read as on target."""
+    return abs(distance.total_seconds()) > 2 * cfg['tolerance_s']
+
+
+def too_loose(cfg, distance):
+    return (f'cannot tell: the move ({abs(distance.total_seconds()):g}s) is not more than twice run.clock.tolerance '
+            f'({cfg["tolerance_s"]:g}s), so a clock that did not move would also read as on target')
+
+
 def config(env, run):
     """run.clock as {now, set, tolerance_s}, or None when it is not declared."""
     value = run.get('clock')
@@ -137,6 +152,11 @@ def read_now(env, stack, cfg):
         except (OSError, ValueError) as exc:
             raise CannotTell(f'cannot tell the server time: {exc}')
         return parse_reported(body)
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):  # keeps the JSON of `clock now` and `status` clean
+            stack.check_destinations()
+    except env.EnvError as exc:
+        raise CannotTell(f'cannot tell the server time: run.clock.now was not run: {exc}')
     code, log = run_command(env, stack, 'clock-now', now, None, NOW_TIMEOUT)
     if code != 0:
         raise CannotTell('cannot tell the server time: run.clock.now ' + ('timed out' if code is None else f'exited {code}'))
@@ -154,7 +174,7 @@ def move(env, stack, cfg, target, requested):
     code, log = run_command(env, stack, 'clock-set', cfg['set'], {'CT_CLOCK_TO': iso(target) if target else 'real'},
                             SET_TIMEOUT)
     record = {'at': now_text(), 'requested': requested, 'target': iso(target) if target else 'real', 'set_exit': code,
-              'moved': target is not None, 'server_after': None, 'offset_from_host_s': None,
+              'moved': True if target is not None else 'cannot tell', 'server_after': None, 'offset_from_host_s': None,
               'seam_reports_target': False}
     if code != 0:
         record['reason'] = 'run.clock.set ' + ('timed out' if code is None else f'exited {code}') + f'; log: {stack.rel(log)}'
@@ -171,6 +191,8 @@ def move(env, stack, cfg, target, requested):
             goal = target or host
             record.update(server_after=iso(after), offset_from_host_s=round((after - host).total_seconds(), 1),
                           seam_reports_target=abs((after - goal).total_seconds()) <= slack)
+            if target is None:
+                record['moved'] = not record['seam_reports_target']
             if not record['seam_reports_target']:
                 record['reason'] = 'run.clock.now does not report the requested time after run.clock.set'
     last, history = paths(stack)
@@ -183,7 +205,7 @@ def report(env, record):
     env.say(f'seam_reports_target: {str(record["seam_reports_target"]).lower()}')
     if record.get('server_after'):
         env.say(f'server time now: {record["server_after"]} (offset from this machine {record["offset_from_host_s"]}s)')
-        if record['moved']:
+        if record['target'] != 'real':
             env.say(f'browser: install the page clock at the same time, clock_install time {record["server_after"]}')
     if record.get('reason'):
         env.say(record['reason'])
@@ -219,17 +241,18 @@ def cmd_clock(env, stack, args):
         if not args.value:
             raise Refusal(f'clock {args.verb} needs a value')
         try:
-            if args.verb == 'set':
-                target = parse_time(args.value)
-            else:
-                ms = parse_duration(args.value)
-                try:
-                    before = read_now(env, stack, cfg)
-                except CannotTell as exc:
-                    raise Refusal(f'{exc}; nothing was moved')
-                target = before + timedelta(milliseconds=ms)
+            target = parse_time(args.value) if args.verb == 'set' else None
+            ms = parse_duration(args.value) if args.verb == 'advance' else None
         except ValueError as exc:
             raise Refusal(f'clock {args.verb}: {exc}')
+        try:
+            before = read_now(env, stack, cfg)
+        except CannotTell as exc:
+            raise Refusal(f'{exc}; nothing was moved')
+        if target is None:
+            target = before + timedelta(milliseconds=ms)
+        if not distinguishable(cfg, target - before):
+            raise Refusal(too_loose(cfg, target - before) + '; nothing was moved')
         record = move(env, stack, cfg, target, f'{args.verb} {args.value}')
     report(env, record)
     return 0 if record['seam_reports_target'] else 1
@@ -269,8 +292,23 @@ def status(env, stack):
 def down_note(env, stack):
     record = read_json(paths(stack)[0])
     if isinstance(record, dict) and record.get('moved'):
-        env.say('note: the clock record says the server test clock was moved. The seam may keep that time after down '
+        said = 'may still be moved' if record['moved'] == 'cannot tell' else 'was moved'
+        env.say(f'note: the clock record says the server test clock {said}. The seam may keep that time after down '
                 '(for example a file it reads); after the next up, run ct-env.py clock real')
+
+
+def server_time_for_job(env, stack):
+    """The time run.clock.now reports just before a job runs, 'cannot tell', or 'not declared'."""
+    try:
+        cfg = config(env, stack.run)
+    except env.EnvError:
+        return 'cannot tell (run.clock is not valid)'
+    if cfg is None or cfg['now'] is None:
+        return 'not declared'
+    try:
+        return iso(read_now(env, stack, cfg))
+    except CannotTell:
+        return 'cannot tell'
 
 
 def cmd_job(env, stack, args):
@@ -285,8 +323,10 @@ def cmd_job(env, stack, args):
     argv = argv_of(env, jobs[args.name], f'run.jobs.{args.name}')
     stack.check_destinations()
     timeout = args.timeout or JOB_TIMEOUT
+    server_time = server_time_for_job(env, stack)
     code, log = run_command(env, stack, f'job-{args.name}', argv, None, timeout)
-    record = {'at': now_text(), 'job': args.name, 'exit': code, 'timed_out': code is None, 'log': stack.rel(log)}
+    record = {'at': now_text(), 'job': args.name, 'server_time_before': server_time, 'exit': code,
+              'timed_out': code is None, 'log': stack.rel(log)}
     jobs_path = stack.dir / f'{stack.name}-jobs.json'
     previous = read_json(jobs_path)
     write_json(jobs_path, {**(previous if isinstance(previous, dict) else {}), args.name: record})
