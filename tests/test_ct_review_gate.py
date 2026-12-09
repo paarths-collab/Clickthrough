@@ -397,6 +397,13 @@ class RequireReviewSourceTest(unittest.TestCase):
         self.assertEqual(result["verdict"], "READY (reviewed by fixture harness / fixture model (self-reported); a "
                                             "review recorded by hand, accepted with --accept-self-reported-review)")
 
+    def test_the_skills_and_guide_say_which_reviews_require_review_counts(self):
+        # An agent follows these texts; a hand-recorded review followed to the letter must not look sufficient.
+        for name in ("skills/ct-evaluate/SKILL.md", "skills/ct-ready-check/SKILL.md", "skills/ct-run/SKILL.md",
+                     "templates/guide.md", "docs/runner.md"):
+            with self.subTest(name=name), open(os.path.join(ROOT, name), encoding="utf-8") as handle:
+                self.assertIn("--accept-self-reported-review", handle.read())
+
     def test_a_review_that_lists_nothing_examined_never_counts(self):
         for adapter, flags in ((LAUNCHED, ()), (None, ("--accept-self-reported-review",))):
             with self.subTest(launched=bool(adapter)):

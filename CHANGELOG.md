@@ -195,7 +195,8 @@ one that lists nothing examined never counts. `REVIEW.md` asks every reviewer
 to list each flow it checked, with `captures: []` for one whose JSON files only
 it read, the reviewer adapter contract in docs/fresh-review.md lists
 `examined` among the outputs, and the verdict says to review again with the
-flows listed.
+flows listed. The `ct-evaluate`, `ct-ready-check` and `ct-run` skills, the
+guide, docs/runner.md and docs/github-checks.md say the same.
 
 A READY verdict names the approvals and edits it rests on: each approved
 change to the test of a flow with a failure on record (approver and date), the

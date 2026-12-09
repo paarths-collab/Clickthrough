@@ -322,7 +322,10 @@ folder, and does not count toward READY unless the gate is run with
 finding from a fresh-session review (`ct-review.py`) blocks READY until it is
 resolved or a named person accepts it; without a current evidence review the
 gate prints "no current independent review on record", and `--require-review`
-makes that block READY. Say so next to any READY.
+makes that block READY. `--require-review` counts only a review that
+`ct-review.py launch --reviewer` recorded and that lists what it examined; one
+recorded by hand with `ct-review.py record` counts only with
+`--accept-self-reported-review`. Say so next to any READY.
 
 The gate also gives CANNOT TELL when a P0 flow was not checked (every
 unpassed assertion is `outcome: not_checked`), when a case or coverage check

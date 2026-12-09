@@ -569,7 +569,10 @@ One policy applies to reports and CI:
   are reported with who accepted them and why. Without an evidence review of
   the current product and `flows.yaml` the output says "no current
   independent review on record"; add `--require-review` to make that block
-  READY. The gate cannot prove the reviewer was a separate session, and the
+  READY. `--require-review` counts only a review `ct-review.py launch
+  --reviewer` recorded that lists what it examined; a review recorded by hand
+  counts only with `--accept-self-reported-review` (docs/fresh-review.md). The
+  gate cannot prove the reviewer was a separate session, and the
   record seal is keyless.
   Review records are local files inside run folders, which the installer
   keeps out of Git. In a checkout that holds none (a CI job), the notice adds

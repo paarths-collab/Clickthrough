@@ -142,7 +142,8 @@ through. The CANNOT TELL choice for statuses:
 
 `--require-review` makes READY depend on a current independent evidence
 review. It is passed to the checker, which answers CANNOT TELL when none is on
-record, so the status is `failure` (or your `--cannot-tell-state`). With
+record, or when the only one was recorded by hand (unless
+`--accept-self-reported-review` is also given) or lists nothing examined, so the status is `failure` (or your `--cannot-tell-state`). With
 `--input`, a supplied READY without a current review is an ERROR, state `error`.
 
 ```bash

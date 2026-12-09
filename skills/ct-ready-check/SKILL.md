@@ -104,7 +104,9 @@ that is not READY or any NOT READY verdict (also when the data has errors),
 `Independent review:` line; without a recorded evidence review of this exact
 product and registry (`ct-review.py`) it says "no current independent review
 on record". Repeat that line next to READY.
-`--require-review` turns a missing review into CANNOT TELL, and a READY that
+`--require-review` turns a missing review into CANNOT TELL, and so does a
+review recorded by hand (`ct-review.py record`) unless the gate is also given
+`--accept-self-reported-review`, or one that lists nothing in `examined`. A READY that
 counts "agent-reported" passes was run with `--accept-agent-reported`. Quoting
 the gate is not your verdict: the release verdict still comes from a fresh
 `ct-run` session.
