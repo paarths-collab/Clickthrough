@@ -34,9 +34,12 @@ Give the command that runs one test file after `--`. `{test_file}` and
 file appended. `--runner "npx playwright test"` takes the same command as one
 string. Nothing from `flows.yaml` is run by a shell.
 `--suite-command` is passed to every `ct.py run`: give it when the command runs
-each flow's test without naming its `test_file` (only `{flow_id}`), so the
-passes count and the READY verdict says they rest on a suite command (see
-[runner.md](runner.md)).
+each flow's test without naming its `test_file` (only `{flow_id}`). Those
+passes count only when the gate is run with `--accept-suite-command`
+(`ct-summary.py --run --accept-suite-command` in the workflow), never for a flow
+with a failure on record or a fixed bug, and the READY verdict then says they
+rest on a suite command (see [runner.md](runner.md)). The template's
+`--runner` names each test file, so it needs neither flag.
 
 What it does, in order: `ct-env.py up`; `ct-env.py seed` when `run.seed` is
 declared; `ct-new-run.py --mode recheck`; for each flow with a `test_file` and
@@ -160,6 +163,8 @@ make the checker answer CANNOT TELL, because it cannot tell which build answered
 there. `--accept-deployed-target` is passed on to the checker, which then counts
 them toward a READY that names them; the status is then `success`. Use it only
 when you know the deployed target runs the commit you post on.
+`--accept-suite-command` is passed on the same way, for passes recorded with
+`ct.py run --suite-command`.
 
 ## Gate merges
 

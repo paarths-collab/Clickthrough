@@ -497,6 +497,25 @@ class AcceptDeployedTargetTests(unittest.TestCase):
             self.assertIn("deployed target", accepted.stdout)
 
 
+class AcceptSuiteCommandTests(unittest.TestCase):
+    def test_run_passes_the_flag_to_the_checker(self):
+        sys.path.insert(0, os.path.join(ROOT, "tests"))
+        from ci_fixture import make_project, record_suite_command_pass
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve() / "project"
+            root.mkdir()
+            make_project(root, "correct")
+            record_suite_command_pass(root)
+            plain = cli("--run", "--project", str(root), "--markdown", "-")
+            self.assertEqual(plain.returncode, 2, plain.stdout + plain.stderr)
+            self.assertTrue(plain.stdout.startswith("## Clickthrough: CANNOT TELL"), plain.stdout)
+            self.assertIn("suite command", plain.stdout)
+            accepted = cli("--run", "--project", str(root), "--markdown", "-", "--accept-suite-command")
+            self.assertEqual(accepted.returncode, 0, accepted.stdout + accepted.stderr)
+            self.assertTrue(accepted.stdout.startswith("## Clickthrough: READY"), accepted.stdout)
+            self.assertIn("suite command", accepted.stdout)
+
+
 class TemplateTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

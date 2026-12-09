@@ -268,12 +268,21 @@ result, and a failure still counts. It warns, naming the word that kept the
 command from binding, and records `test_file_in_command: false`. Such a pass
 does not count, since it would be another file's outcome under this flow's
 test. If one suite command runs every flow's test without naming the file,
-pass `--suite-command`: the receipt records `suite_command: true` and a READY
-verdict names those passes. The gate reads the recorded command itself, so a
-pass whose command is not bound and is not a declared suite command gives
-`CANNOT TELL (passes from a command that does not run the flow's test file:
-...)`; `--json` lists them in `command_not_running_test_file`, and declared
-suite-command passes in `suite_command_passes`.
+pass `--suite-command`: the receipt records `suite_command: true`. Such a pass
+still does not show that the flow's own test ran, so by default the gate
+answers `CANNOT TELL (N of M passes ran a suite command that does not name the
+flow's test file, ...)`. `ct-check.py --accept-suite-command` lets them count
+toward a READY that names them, except for a flow with an executed failure on
+record (on any product) or one that proves a bug marked fixed: there a test
+that stopped running would hide a failure, so the verdict stays
+`CANNOT TELL (suite-command passes of flows with a failure on record or a fixed
+bug, which --accept-suite-command does not cover: ...)` until the flow passes
+from a command that names its test file. The gate reads the recorded command
+itself, so a pass whose command is not bound and is not a declared suite
+command gives `CANNOT TELL (passes from a command that does not run the flow's
+test file: ...)`; `--json` lists them in `command_not_running_test_file`, and
+declared suite-command passes in `suite_command_passes`. `ct-summary.py --run`
+and `ct-github.py` pass `--accept-suite-command` on to the checker.
 
 The runner sets `CT_FLOW_ID` to the `--flow` value for the command, replacing
 any inherited value, so a test that covers several journeys can check that it

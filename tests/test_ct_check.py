@@ -1869,6 +1869,27 @@ class FixedBugBackGateTest(unittest.TestCase):
         self.assertEqual(list(data["fixed_bugs_back"]), ["B001"])
         self.assertEqual(data["failing_flows"], ["F1"])
 
+    def test_an_accepted_suite_command_never_covers_a_flow_with_a_failure_on_record(self):
+        def suite(root):
+            path = root / ".clickthrough/runs/r1/evidence/F1/result.json"
+            receipt = json.loads(path.read_text())
+            receipt.update(command=["python3", "suite.py"], test_file_in_command=False, suite_command=True)
+            atomic_json(path, receipt)
+        # F1 failed in r0 on an older product (no bug entry), then passed in r1 through a suite command.
+        for bugs, hooks in (([], (failed_before_fix, suite)), ([fixed_bug()], (suite,))):
+            with self.subTest(bugs=bool(bugs)):
+                code, out = self.run_check(proven_registry(), bugs=bugs, files=("README.md", TEST), mutate=both(*hooks),
+                                           extra_args=("--require-ready", "--accept-suite-command"))
+                self.assertEqual(code, 2, out)
+                self.assertEqual(self.verdict(out), "CANNOT TELL (suite-command passes of flows with a failure on record "
+                                 "or a fixed bug, which --accept-suite-command does not cover: F1; rerun them with the "
+                                 "test file in the command)")
+        # With no failure on record and no fixed bug, the accepted suite command counts, and says so.
+        code, out = self.run_check(proven_registry(), files=("README.md", TEST), mutate=suite,
+                                   extra_args=("--require-ready", "--accept-suite-command"))
+        self.assertEqual(code, 0, out)
+        self.assertIn("accepted with --accept-suite-command", self.verdict(out))
+
     def test_a_fixed_bug_that_came_back_exits_with_the_not_ready_code_even_before_triage(self):
         # The flow failed again and nobody classified it yet: the data has errors, but the verdict line says
         # NOT READY, so --require-ready exits 2 as the exit-code table says, never 1.

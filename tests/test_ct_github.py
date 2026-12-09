@@ -425,6 +425,39 @@ class AcceptDeployedTargetTests(Fixture):
         self.assertEqual(self.api.requests, [])
 
 
+class AcceptSuiteCommandTests(Fixture):
+    def test_checker_run_gets_the_flag(self):
+        import sys
+        from pathlib import Path
+        sys.path.insert(0, os.path.join(ROOT, "tests"))
+        from ci_fixture import make_project, record_suite_command_pass
+        root = Path(self.tmp.name).resolve() / "suite"
+        root.mkdir()
+        make_project(root, "correct")
+        record_suite_command_pass(root)
+        project = str(root)
+        git(project, "init", "-q")
+        git(project, "add", "-A")
+        git(project, "commit", "-q", "-m", "fixture")
+        git(project, "remote", "add", "origin", "https://github.com/example-org/example-app.git")
+
+        def status(*flags):
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = GH.main(["status", "--project", project, *flags], _api_base=self.api.base)
+            return code, out.getvalue(), err.getvalue()
+
+        code, out, err = status()
+        self.assertEqual(code, 0, err)
+        self.assertIn('"state": "failure"', out)
+        self.assertIn("Clickthrough: CANNOT TELL", err)
+        code, out, err = status("--accept-suite-command")
+        self.assertEqual(code, 0, err)
+        self.assertIn('"state": "success"', out)
+        self.assertIn("Clickthrough: READY", err)
+        self.assertEqual(self.api.requests, [])
+
+
 class SubfolderProjectTests(unittest.TestCase):
     """The project is app/ inside a larger repository: git status paths are relative to the repository root."""
 

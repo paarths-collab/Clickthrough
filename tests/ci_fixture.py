@@ -105,3 +105,19 @@ def record_deployed_pass(root, target='staging'):
                '--run-id', run_id, '--target', target, '--environment', 'fixture ' + target, '--update', '--',
                sys.executable, 'clickthrough-tests/F1.py')
     assert out.returncode == 0, out.stdout + out.stderr
+
+
+def record_suite_command_pass(root):
+    """Record a passing receipt for F1 with ct.py run --suite-command: the command runs the test through a
+    suite file that does not name it. The checker then says CANNOT TELL, or a qualified READY with
+    --accept-suite-command."""
+    (root / 'clickthrough-tests/suite.py').write_text(
+        "import runpy\nrunpy.run_path('clickthrough-tests/F1.py', run_name='__main__')\n")
+    out = call(root, sys.executable, str(ROOT / 'scripts/ct-new-run.py'), '--project', str(root), '--mode', 'recheck',
+               '--harness', 'fixture')
+    assert out.returncode == 0, out.stdout + out.stderr
+    run_id = Path(out.stdout.strip().splitlines()[-1]).name
+    out = call(root, sys.executable, str(ROOT / 'scripts/ct.py'), '--project', str(root), 'run', '--flow', 'F1',
+               '--run-id', run_id, '--target', 'local', '--environment', 'fixture local', '--suite-command', '--update',
+               '--', sys.executable, 'clickthrough-tests/suite.py')
+    assert out.returncode == 0, out.stdout + out.stderr

@@ -174,12 +174,24 @@ a `__pycache__` folder, which no receipt hashes, can no longer change what ran;
 `DYLD_FRAMEWORK_PATH`, or a `PYTHONWARNINGS` filter naming a dotted category is
 not bound, like the other variables that load code before the test.
 
+A pass recorded with `ct.py run --suite-command` (through `ct.py run`,
+`ct-parallel.py`, `ct-run-all.py` or `ct-repeat.py --record`) no longer counts
+toward READY on its own: the gate answers CANNOT TELL and names the flows.
+`ct-check.py --accept-suite-command` (also on `ct-summary.py --run` and
+`ct-github.py`) lets them count toward a READY that names them, except for a
+flow with an executed failure on record or one that proves a fixed bug, which
+stays CANNOT TELL until it passes from a command that names its test file.
+
 ### Migration
 
 Reinstall, convert P0 case cards to structured YAML, fill coverage.yaml, regenerate
 and reconcile inventory, and execute fresh receipts. Historical records are
 preserved but cannot establish current readiness. See docs/runner.md. Previously
 tracked recordings are not automatically removed from Git or published history.
+
+A pipeline whose flows pass through `--suite-command` now gets CANNOT TELL: name
+each test file in the command (`ct-run-all.py --runner` does), or add
+`--accept-suite-command` to the gate step.
 
 ### Limits
 

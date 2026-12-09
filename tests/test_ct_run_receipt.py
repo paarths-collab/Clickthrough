@@ -349,16 +349,22 @@ class RealReceiptTest(unittest.TestCase):
                                           "rerun them with the test file in the command)")
         self.assertEqual(list(data['command_not_running_test_file']), ['F1'])
 
-    def test_a_declared_suite_command_is_recorded_and_said_in_the_verdict(self):
+    def test_a_declared_suite_command_counts_only_when_accepted(self):
         out = self.run_command(sys.executable, self.TRIVIAL, extra=('--suite-command',))
         self.assertEqual(out.returncode, 0, out.stderr)
         receipt = self.receipt()
         self.assertEqual((receipt['test_file_in_command'], receipt['suite_command']), (False, True))
         code, data = self.gate()
+        self.assertEqual(code, 2, data)
+        self.assertEqual(data['verdict'], "CANNOT TELL (1 of 1 passes ran a suite command that does not name the flow's "
+                                          'test file, so the gate did not check that the test ran: F1; rerun them with '
+                                          'the test file in the command, or accept them with --accept-suite-command)')
+        self.assertEqual(data['suite_command_passes'], ['F1'])
+        code, data = self.gate('--accept-suite-command')
         self.assertEqual(code, 0, data)
         self.assertTrue(data['verdict'].startswith('READY (1 of 1 passes ran a suite command that does not name the '
                                                    "flow's test file (ct.py run --suite-command)"), data['verdict'])
-        self.assertEqual(data['suite_command_passes'], ['F1'])
+        self.assertIn('accepted with --accept-suite-command', data['verdict'])
 
     def test_a_command_that_only_mentions_the_test_file_is_not_bound(self):
         # The trivial file passes; the flow's own test never runs. Mentioning its path (in an option that

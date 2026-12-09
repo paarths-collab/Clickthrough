@@ -668,6 +668,9 @@ def main():
     parser.add_argument("--require-ready", action="store_true", help="exit 2 unless the release verdict is READY")
     parser.add_argument("--accept-agent-reported", action="store_true",
                         help="let passes an agent recorded with its own tools (ct.py record) count toward READY")
+    parser.add_argument("--accept-suite-command", action="store_true",
+                        help="let passes recorded with ct.py run --suite-command (a command that does not name the "
+                             "flow's test file) count toward READY, except for flows with a failure on record")
     parser.add_argument("--accept-deployed-target", action="store_true",
                         help="let passes that ran against staging or production count toward READY; the gate does not "
                              "check which build answered there")
@@ -911,6 +914,7 @@ def main():
     flaky = []  # executed passes of a flow that also failed on the same product and test (docs/flaky.md)
     command_unbound = {}  # flow id -> the command of its executed pass, which does not name the flow's test file
     suite_commands = []  # executed passes run with --suite-command: the command names no test file, by declaration
+    failed_on_record = set()  # flows with an executed failure on record that observed something (any product)
     walk_captures = {}  # sha256 of a capture -> agent-reported passes that list it (one picture, two walks: warned)
     revert_items = []  # executed flows whose current product matches executed failures of the same test (reverted_notes)
     ledger_cache = []
@@ -1084,6 +1088,7 @@ def main():
             except ValueError as exc:
                 err(f"cannot read the run history to compare passes with executed failures: {exc}")
                 failures = []
+            failed_on_record = {x["flow_id"] for x in failures if not x["unchecked"]}
             for f in passing:
                 fid = f.get("id")
                 own = canonical_key(root, (f.get("last_run") or {}).get("result"))
@@ -1865,10 +1870,27 @@ def main():
                        + ", ".join(listing[:10]) + (" ..." if len(listing) > 10 else "")
                        + "; rerun them with the test file in the command)")
         elif ready and suite_commands:
+            # A suite command does not show that the flow's own test ran. It counts only when a person accepts
+            # that, and never for a flow that failed before (or proves a fixed bug): that is where a test that
+            # stopped running would hide a failure.
             passes = sum(1 for f in flows if f.get("status") == "pass")
-            qualifiers.append(f"{len(suite_commands)} of {passes} passes ran a suite command that does not name the flow's "
-                              "test file (ct.py run --suite-command), so the gate did not check that the test ran: "
-                              + ", ".join(suite_commands[:10]) + (" ..." if len(suite_commands) > 10 else ""))
+            fixed_flows = {fid for b in fixed_bugs(bug_list) for fid in b["flows"] if isinstance(fid, str)}
+            history_keyed = [fid for fid in suite_commands if fid in failed_on_record or fid in fixed_flows]
+            listing = ", ".join(suite_commands[:10]) + (" ..." if len(suite_commands) > 10 else "")
+            if not args.accept_suite_command:
+                ready = False
+                verdict = (f"CANNOT TELL ({len(suite_commands)} of {passes} passes ran a suite command that does not "
+                           f"name the flow's test file, so the gate did not check that the test ran: {listing}; rerun "
+                           "them with the test file in the command, or accept them with --accept-suite-command)")
+            elif history_keyed:
+                ready = False
+                verdict = ("CANNOT TELL (suite-command passes of flows with a failure on record or a fixed bug, which "
+                           "--accept-suite-command does not cover: " + ", ".join(history_keyed[:10])
+                           + (" ..." if len(history_keyed) > 10 else "") + "; rerun them with the test file in the command)")
+            else:
+                qualifiers.append(f"{len(suite_commands)} of {passes} passes ran a suite command that does not name the "
+                                  "flow's test file (ct.py run --suite-command), so the gate did not check that the test "
+                                  f"ran: {listing}; accepted with --accept-suite-command")
         if ready and args.require_review:
             # Who reviewed is part of what READY rests on; the gate cannot check it.
             who = [r["reviewer"] for r in reviews["records"] if r["current_evidence_review"]]
