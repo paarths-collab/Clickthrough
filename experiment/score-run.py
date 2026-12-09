@@ -20,7 +20,9 @@ For your own project the sheet records the known-issues file's absolute path and
 sha256; `row` re-reads it from there and refuses when it is missing, was edited
 after the sheet was made, or names another commit than the run. When it was
 written cannot be checked, so every such row's notes start with "ground truth
-self-reported". Nothing here writes to experiment/scorecard.csv.
+self-reported". The sheet also copies the file's "Date written" and "Things that work"
+list for reference; checking false alarms against that list stays a manual step.
+Nothing here writes to experiment/scorecard.csv.
 
 A missing value stays blank (unknown) or is refused; it is never turned into a
 zero or a default. Every refusal prints `score-run: <message>` and exits 2.
@@ -176,7 +178,21 @@ def parse_own(path):
                       'priority': SEVERITIES[severity.lower()], 'how': how})
     if not items:
         die('the known-issues file lists no known issues')
-    return {'project': project, 'commit': commit, 'items': items}
+    return {'project': project, 'commit': commit, 'items': items, 'date_written': field(text, 'Date written'),
+            'things_that_work': things_that_work(lines)}
+
+
+def things_that_work(lines):
+    """The filled bullets under the "Things that work" heading, up to the next heading."""
+    found, inside = [], False
+    for line in lines:
+        if line.startswith('#'):
+            inside = line.lstrip('#').strip().lower().startswith('things that work')
+            continue
+        bullet = re.match(r'^\s*[-*]\s+(.*\S)\s*$', line)
+        if inside and bullet:
+            found.append(bullet.group(1))
+    return found
 
 
 def change_set_ids(values):
@@ -203,7 +219,11 @@ def build_sheet(key, ids):
                 'project': own['project'], 'commit': own['commit'], 'audit_index': 1, 'change_set': '',
                 'items': [{'id': p['id'], 'tier': None, 'kind': None, 'priority': p['priority'],
                            'experience': p['experience'], 'verdict': '', 'quote': '', 'evidence': ''}
-                          for p in own['items']]}
+                          for p in own['items']],
+                # Reference only, copied from the known-issues file and as self-reported as it: use the list
+                # to cross-check false_alarms by hand; row neither reads nor checks it.
+                'self_reported': {'date_written': own['date_written'],
+                                  'things_that_work': own['things_that_work']}}
     if name == HARD and ids:
         die(f'{HARD} is the first-audit key; --change-set is not allowed with it')
     if name == SETS and not ids:
@@ -330,6 +350,8 @@ def cmd_row(args):
                 f'in the sheet, {now[:12]} now)')
         if sheet.get('change_set'):
             die('a sheet for a known-issues file has no change set')
+        if not read_bytes(key, 'known-issues file').startswith(OWN_TITLE.encode()):
+            die(f'the file the sheet names is not a known-issues file starting with "{OWN_TITLE}"')
         expected = build_sheet(key, [])
         if str(sheet.get('commit') or '') != expected['commit']:
             die('the sheet commit does not match the known-issues file')

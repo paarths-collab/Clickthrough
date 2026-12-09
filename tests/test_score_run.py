@@ -1,5 +1,6 @@
 """experiment/score-run.py: score sheets and scorecard rows from a report, offline."""
 import csv
+import hashlib
 import io
 import json
 from pathlib import Path
@@ -348,15 +349,17 @@ OWN_COMMIT = 'a1b2c3d4e5f60718293a4b5c6d7e8f9012345678'
 
 def own_key(rows=(('K1', 'Sign-up always says Name is required', '/signup', 'P0', 'seen it'),
                   ('K2', 'Dashboard counts are wrong', '/dashboard', 'High', 'customer report')),
-            stated=None, commit=OWN_COMMIT, project='Example Shop'):
+            stated=None, commit=OWN_COMMIT, project='Example Shop', works=('Logging in with a password',)):
     """The known-issues template with its blanks filled in, so the parser and the template stay in step."""
-    text = TEMPLATE.read_text().replace('<project>', project)
+    text = TEMPLATE.read_text(encoding='utf-8').replace('<project>', project)
     text = text.replace('- Commit or version used:', f'- Commit or version used: {commit}')
     text = text.replace('- Known problems listed:', f'- Known problems listed: {len(rows) if stated is None else stated}')
     text = text.replace('- Date written:', '- Date written: 2026-12-01')
     lines = [line for line in text.splitlines() if not line.startswith('| K')]
     at = next(i for i, line in enumerate(lines) if line.startswith('|---')) + 1
     lines[at:at] = ['| ' + ' | '.join(r) + ' |' for r in rows]
+    blank = len(lines) - 1 - lines[::-1].index('-')
+    lines[blank:blank + 1] = ['- ' + w for w in works] or ['-']
     return '\n'.join(lines) + '\n'
 
 
@@ -381,6 +384,23 @@ class OwnProjectTests(ScoreRunCase):
         self.assertEqual((data['project'], data['commit'], data['audit_index']), ('Example Shop', OWN_COMMIT, 1))
         self.assertEqual(data['key'], str(self.key.resolve()))
         self.assertEqual(len(data['key_sha256']), 64)
+        self.assertEqual(data['self_reported'], {'date_written': '2026-12-01',
+                                                 'things_that_work': ['Logging in with a password']})
+        self.key.write_text(own_key(works=()))
+        data = self.load(self.make_sheet(self.key, name='no-works.yml'))
+        self.assertEqual(data['self_reported']['things_that_work'], [])
+
+    def test_sheet_pointing_at_a_demo_key_by_hash_is_refused_cleanly(self):
+        demo = self.dir / 'sample-app-hard.md'
+        demo.write_bytes(HARD.read_bytes())
+        sheet = self.own_sheet()
+        data = self.fill(sheet, {})
+        data.update(key=str(demo.resolve()), key_sha256=hashlib.sha256(demo.read_bytes()).hexdigest())
+        self.save(sheet, data)
+        result = self.row(sheet, run_json=self.run_json(commit=OWN_COMMIT))
+        self.assertEqual(result.returncode, 2, result.stdout)
+        self.assertTrue(result.stderr.startswith('score-run: '), result.stderr)
+        self.assertNotIn('Traceback', result.stderr)
 
     def test_key_refusals(self):
         cases = {'count differs': own_key(stated=3), 'no count': own_key(stated=''),
@@ -388,7 +408,7 @@ class OwnProjectTests(ScoreRunCase):
                  'bad severity': own_key(rows=(('K1', 'x', '', 'Urgent', ''),)),
                  'empty row': own_key(rows=(('K1', '', '', 'P1', ''),)),
                  'duplicate id': own_key(rows=(('K1', 'x', '', 'P1', ''), ('K1', 'y', '', 'P2', ''))),
-                 'template as is': TEMPLATE.read_text()}
+                 'template as is': TEMPLATE.read_text(encoding='utf-8')}
         for label, text in cases.items():
             with self.subTest(label):
                 self.key.write_text(text)
