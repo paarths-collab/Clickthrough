@@ -356,6 +356,10 @@ TOKEN_URL = re.compile(r"[?&](?:access_token|token|api_key|apikey|key|sig|signat
                        re.I)
 
 
+def article(name):
+    return "an" if name[:1] in "aeiou" else "a"
+
+
 def privacy_problem(text):
     """The name of the first personal-data or secret pattern in `text`, or None. Never the matched text."""
     text = str(text)
@@ -753,7 +757,8 @@ def make_record(root, data, sources, source, quote, found_by, kind=None, keep_te
         raise Invalid(f"{source}: {detail}")
     problem = privacy_problem(quote)
     if problem:
-        raise Invalid(f"refused: the quote looks like it contains a {problem}, and the ledger is committed. "
+        raise Invalid(f"refused: the quote looks like it contains {article(problem)} {problem}, and the ledger is "
+                      "committed. "
                       "Quote a part without it, or leave this one out")
     flat = norm(flat_quote(quote))
     if flat not in norm(flat_text(text)):
@@ -768,12 +773,28 @@ def make_record(root, data, sources, source, quote, found_by, kind=None, keep_te
         record["quote"] = quote.strip()
     if path:
         ticket = sources.export(path)[ident]
-        if ticket.get("url"):
-            record["url"] = ticket["url"]
+        url = ticket.get("url")
+        if url:
+            found = privacy_problem(url)
+            if found is None:
+                record["url"] = url
+            else:
+                bare = url.split("#", 1)[0].split("?", 1)[0]
+                if bare and privacy_problem(bare) is None:
+                    record["url"] = bare
+                    print(f"ct-requirements: warning: the ticket url looks like it contains {article(found)} {found}; "
+                          "stored it without its query string", file=sys.stderr)
+                else:
+                    print(f"ct-requirements: warning: the ticket url looks like it contains {article(found)} {found}; "
+                          "not stored", file=sys.stderr)
         title = ticket["title"].strip()
         title = title if len(title) <= TITLE_MAX else title[:TITLE_MAX - 3].rstrip() + "..."
-        if title and not privacy_problem(title):
+        found = privacy_problem(title) if title else None
+        if title and found is None:
             record["title"] = title
+        elif found:
+            print(f"ct-requirements: warning: the ticket title looks like it contains {article(found)} {found}; "
+                  "not stored", file=sys.stderr)
         record["quote_length"] = len(flat)
     record.update({"quote_sha256": quote_sha, "kind": kind or kind_of(flat) or found_by, "found_by": found_by,
                    "added_on": date.today().isoformat(), "links": [], "dismissed": None})
@@ -990,6 +1011,8 @@ def cmd_check(root, args, out):
         summary = f"no requirements recorded in {LEDGER}; run `scan`, then `add`"
     elif found_problem:
         summary = f"{len(problems)} requirement(s) need attention"
+        if unknown_anchors:
+            summary += f", and {len(unknown_anchors)} case anchor(s) cite a requirement not in {LEDGER}"
     else:
         summary = ("every recorded requirement is mapped to a flow or dismissed; this does not show that the flow "
                    "tests it or that the product meets it")
@@ -1102,7 +1125,8 @@ def main(argv=None):
                 raise Invalid(f"ticket export {export}: use a project-relative path")
         code, lines = handlers[args.command](root, args, out)
     except Invalid as exc:
-        print(json.dumps({"error": str(exc)}))
+        if args.json:
+            print(json.dumps({"error": str(exc)}))
         print(f"ct-requirements: {exc}", file=sys.stderr)
         return 1
     if args.json:

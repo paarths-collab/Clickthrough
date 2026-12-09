@@ -145,7 +145,8 @@ or Codex; see docs/integrations.md for what was checked.
 quotes from intent files or local ticket exports, and `check` reports a quote
 that is gone, a requirement mapped to no flow, and new requirement-like
 sentences nobody has recorded. A paraphrase is refused, a goal link alone is
-not a mapping, and ticket text is stored only as a hash unless `--keep-text`.
+not a mapping, and a ticket record stores the id, url, quote hash and a title
+cut to 80 characters, and the full quote only with `--keep-text`.
 It reads no code, contacts no ticket system and is not part of the gate.
 
 `ct-complaint.py` starts a complaint record (`new`, refused unless the

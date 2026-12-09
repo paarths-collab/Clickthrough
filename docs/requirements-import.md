@@ -84,7 +84,11 @@ not read yet. Each ticket title is offered as a candidate of kind `title`.
 Ticket text can hold customer names and wording. So a ticket record stores the
 ticket id, url, quote hash and length, and the title cut to 80 characters. It
 does not store the quote unless you pass `--keep-text`, which prints a
-warning. `check` finds the quote again in the export by its hash. Keep exports
+warning. A url or title that looks like it holds an email address, a phone
+number or a secret is not stored (a url keeps its address without the query
+string when that is clean), and stderr names the pattern, never the value.
+These checks are best effort. `check` finds the quote again in the export by
+its hash. Keep exports
 in a Git-ignored folder: the tool warns when an export is tracked by Git. On a
 machine without the export (CI, a fresh clone) those records are
 `not_checkable_here`, and stderr says how many were not checked, or NOTHING

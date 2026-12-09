@@ -189,7 +189,8 @@ class AddTest(Base):
     def test_a_quote_not_in_the_file_is_refused_and_the_ledger_is_untouched(self):
         self.add(ARCHIVE)
         before = (self.root / ".clickthrough/requirements.yaml").read_bytes()
-        out = self.run_tool("add", "--source", "docs/prd.md", "--quote", "Owners can archive any project.", expect=1)
+        out = self.run_tool("add", "--source", "docs/prd.md", "--quote", "Owners can archive any project.", "--json",
+                            expect=1)
         self.assertIn("not in docs/prd.md", out.stderr)
         self.assertEqual(json.loads(out.stdout)["error"].split(":")[0], "refused")
         self.assertEqual((self.root / ".clickthrough/requirements.yaml").read_bytes(), before)
@@ -259,12 +260,15 @@ class AddTest(Base):
 
     def test_a_corrupt_or_hand_edited_ledger_is_invalid_input(self):
         self.write(".clickthrough/requirements.yaml", "version: 1\nrequirements: [oops\n")
-        out = self.run_tool("check", expect=1)
+        out = self.run_tool("check", "--json", expect=1)
         self.assertIn("error", json.loads(out.stdout))
+        out = self.run_tool("check", expect=1)
+        self.assertEqual(out.stdout, "")
+        self.assertIn("ct-requirements:", out.stderr)
         self.add_ok_after_reset()
         text = (self.root / ".clickthrough/requirements.yaml").read_text().replace("Owners must", "Owners may")
         self.write(".clickthrough/requirements.yaml", text)
-        out = self.run_tool("check", expect=1)
+        out = self.run_tool("check", "--json", expect=1)
         self.assertIn("does not match quote_sha256", json.loads(out.stdout)["error"])
 
     def add_ok_after_reset(self):
@@ -352,6 +356,7 @@ class CheckTest(Base):
         self.write(".clickthrough/cases/S1.yaml", yaml.safe_dump(card))
         _, report = self.check(expect=3)
         self.assertEqual(report["unknown_case_anchors"], [{"requirement": "RQ009", "case": "S1-C02"}])
+        self.assertIn("1 case anchor(s) cite a requirement not in", report["summary"]["result"])
 
     def test_dismissed_records_are_listed_by_person_and_do_not_fail(self):
         self.add(ARCHIVE, "docs/prd.md", "--link", "F1")
@@ -422,6 +427,26 @@ class TicketTest(Base):
         self.write(".ct-intake/issues.json", json.dumps(changed))
         _, report = self.check(expect=3)
         self.assertEqual(self.record(report, "RQ001")["quote_state"], "gone")
+
+    def test_a_ticket_url_with_a_token_is_stored_without_its_query_string(self):
+        secret = "s3cr3tvalue123"
+        self.write(".ct-intake/issues.json", json.dumps(
+            [dict(self.GH[0], url=f"https://tracker.example/issues/7?access_token={secret}")]))
+        out = self.add("Archiving must work for team owners.", "ticket:.ct-intake/issues.json#12")
+        self.assertIn("token-like parameter", out.stderr)
+        self.assertNotIn(secret, out.stdout + out.stderr)
+        ledger_text = (self.root / ".clickthrough/requirements.yaml").read_text()
+        self.assertNotIn(secret, ledger_text)
+        self.assertEqual(self.ledger()["requirements"][0]["url"], "https://tracker.example/issues/7")
+        self.write(".ct-intake/issues.json", json.dumps(
+            [dict(self.GH[0], url="https://tracker.example/u/pat.customer@example.com/7")]))
+        self.run_tool("add", "--source", "ticket:.ct-intake/issues.json#12", "--quote",
+                      "Archiving must work for team owners.", expect=1)
+        (self.root / ".clickthrough/requirements.yaml").unlink()
+        out = self.add("Archiving must work for team owners.", "ticket:.ct-intake/issues.json#12")
+        self.assertIn("not stored", out.stderr)
+        self.assertNotIn("url", self.ledger()["requirements"][0])
+        self.assertNotIn("pat.customer", (self.root / ".clickthrough/requirements.yaml").read_text())
 
     def test_keep_text_stores_the_quote_and_warns(self):
         out = self.add("Archiving must work for team owners.", "ticket:.ct-intake/issues.json#12", "--keep-text")

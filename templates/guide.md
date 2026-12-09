@@ -98,7 +98,7 @@ whole list. The guides are in the Clickthrough repository's `docs/` folder; only
 | `new-run.sh`, `collect-run.sh` | start a run folder; copy the session log into it | this file |
 | `ct-inventory.py` | map entry points in the code | `ct-discover` |
 | `ct-intent.py` | gaps, questions and conflicts between registry and intent; `--record` | `docs/requirements-check.md` |
-| `ct-requirements.py scan\|add\|link\|dismiss\|requote\|check` | requirements as quotes checked against their source, each mapped to a flow or dismissed | `docs/requirements-import.md` |
+| `ct-requirements.py scan\|add\|link\|unlink\|dismiss\|requote\|check` | requirements as quotes checked against their source, each mapped to a flow or dismissed | `docs/requirements-import.md` |
 | `ct-pairs.py CARD [--all]` | combinations to test from a case card | `docs/pairwise.md` |
 | `ct-approve.py cases\|plan --by WHO` | a person's approval of expectations or the plan | `docs/approved-rules.md` |
 | `ct-env.py up\|seed\|reset\|status\|personas\|down` | the local test stack from `run:` | `docs/environments.md` |
