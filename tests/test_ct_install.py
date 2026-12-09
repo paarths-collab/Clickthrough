@@ -548,6 +548,15 @@ class HonestPluginInstallTest(unittest.TestCase):
             self.assertIn('playwright==1.58.0', pins)
             self.assertIn('v1.58.0', (root / '.clickthrough/sandbox/Dockerfile').read_text())
 
+    def test_risk_and_budget_files_are_installed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.assertEqual(install(root, 'claude').returncode, 0)
+            for name in ('ct-risk.py', 'ct-budget.py'):
+                self.assertTrue(os.access(root / '.clickthrough/bin' / name, os.X_OK), name)
+            self.assertTrue((root / '.clickthrough/bin/ct_usage.py').is_file())
+            self.assertIn('version: 1', (root / '.clickthrough/templates/risk.yaml').read_text())
+
 
 class IgnoredTestValuesTest(unittest.TestCase):
     LINE = 'clickthrough-tests/stack/env.test'
