@@ -40,8 +40,11 @@ PYTHON = shlex.quote(sys.executable or 'python3')
 PYYAML_FIX = PYTHON + " -m pip install 'PyYAML>=6,<7'"
 INSTALL_FIX = ('git clone --depth 1 https://github.com/paarths-collab/Clickthrough.git /tmp/clickthrough '
                '&& bash /tmp/clickthrough/install.sh both .')
-# Lines install.sh adds to .gitignore: run logs, proof and complaints can hold private data.
-PRIVATE_PATHS = ('.clickthrough/runs/', '.clickthrough/proof/', '.clickthrough/complaints/', '.clickthrough-backups/')
+# Every line install.sh adds to .gitignore: run logs, proof and complaints can hold private data, the
+# backups and lock are install state, .results/ holds saved sign-in state and stack/env.test holds local
+# test values. tests/test_ct_doctor.py fails when this list and install.sh's list differ.
+IGNORE_LINES = ('.clickthrough/runs/', '.clickthrough/proof/', '.clickthrough/complaints/', '.clickthrough-backups/',
+                '.ct-install.lock', 'clickthrough-tests/.results/', 'clickthrough-tests/stack/env.test')
 BROWSER_PIN = '1.58.0'  # the Playwright version of ct_quick's default image tag
 EPILOG = """browser quick check (its own options: ct.py check --help):
   init      write a starter clickthrough.json
@@ -64,15 +67,23 @@ def check(root):
 
 
 def ignored(root, line):
-    """Whether .gitignore covers this private folder: the installer's own line, or any rule git applies."""
-    path = root / '.gitignore'
-    if path.is_file() and line in path.read_text(errors='replace').splitlines():
-        return True
+    """Whether git ignores this path, by the installer's line or any other rule.
+
+    git is asked first, so a later negation rule (!path) that un-ignores the path counts as not
+    ignored. A line ending in / is a folder, so git is asked about a file inside it; any other line
+    is a single file (stack/env.test, the install lock) and git is asked about that path itself.
+    Only when git cannot answer (no git, or not a repository) does the installer's own line in
+    .gitignore count."""
+    probe_path = line + 'probe' if line.endswith('/') else line
     try:
-        probe = subprocess.run(['git', '-C', str(root), 'check-ignore', '-q', line + 'probe'], capture_output=True, timeout=10)
+        probe = subprocess.run(['git', '-C', str(root), 'check-ignore', '-q', probe_path],
+                               capture_output=True, timeout=10)
+        if probe.returncode in (0, 1):
+            return probe.returncode == 0
     except (OSError, subprocess.TimeoutExpired):
-        return False
-    return probe.returncode == 0
+        pass
+    path = root / '.gitignore'
+    return path.is_file() and line in path.read_text(errors='replace').splitlines()
 
 
 def browser_cache():
@@ -112,8 +123,9 @@ def doctor(root):
         absent.append(f'a ct_core.py this Python can load ({CORE_ERROR})')
     add('install', not absent, 'missing: ' + ', '.join(absent) if absent else 'tools, guide and rules block (' + ', '.join(rules) + ')',
         'Install Clickthrough into this project, from its root: ' + INSTALL_FIX)
-    unignored = [line for line in PRIVATE_PATHS if not ignored(root, line)]
-    add('gitignore', not unignored, 'not ignored by git: ' + ', '.join(unignored) if unignored else 'private run folders are ignored',
+    unignored = [line for line in IGNORE_LINES if not ignored(root, line)]
+    add('gitignore', not unignored, 'not ignored by git: ' + ', '.join(unignored) if unignored
+        else 'every path the installer ignores is ignored',
         "printf '%s\\n' " + ' '.join(unignored) + ' >> .gitignore')
     registry = ct / 'flows.yaml'
     if not registry.is_file():

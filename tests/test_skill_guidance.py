@@ -243,5 +243,89 @@ class ChangeAwareWordingTest(unittest.TestCase):
         self.assertIn("docs/test-the-tests.md", text)
         self.assertNotIn("`caught` means the command exited non-zero", text)
 
+class RunProcedureTest(unittest.TestCase):
+    """Headless sessions loaded ct-run and then ran their own audit: no phases, no gate. The skill
+    must make the next step and the end of the session unambiguous."""
+
+    def test_the_session_cannot_end_without_the_gate_or_a_named_stop(self):
+        text = " ".join(read("skills/ct-run/SKILL.md").split())
+        self.assertIn("You may not end the session without the gate.", text)
+        self.assertIn("Your last command before the final answer is `python3 .clickthrough/bin/ct-check.py --require-ready`",
+                      text)
+        self.assertIn("names the step that stopped it", text)
+        self.assertIn("quote the error count and the first error", text)
+        self.assertIn("your next action is loading `ct-preflight`", text)
+        finishing = " ".join(section(read("skills/ct-run/SKILL.md"), "Finishing").split())
+        self.assertIn("Run the gate: `python3 .clickthrough/bin/ct-check.py --require-ready`", finishing)
+
+    def test_the_gate_output_is_read_whole_before_saying_there_is_no_verdict_line(self):
+        # A session filtered the gate through grep and tail, missed the verdict line it had
+        # printed, and reported that there was none. The skill names the line and forbids filtering.
+        verdict = re.search(r'print\(f"(Verdict from the registry): ', read("scripts/ct-check.py")).group(1)
+        text = " ".join(read("skills/ct-run/SKILL.md").split())
+        finishing = " ".join(section(read("skills/ct-run/SKILL.md"), "Finishing").split())
+        for where in (text, finishing):
+            self.assertIn("`%s:`" % verdict, where)
+            self.assertIn("without a pipe or filter", where)
+
+    def test_the_checklist_names_every_phase_in_order(self):
+        checklist = section(read("skills/ct-run/SKILL.md"), "Checklist")
+        order = [checklist.index(name) for name in
+                 ("ct-preflight", "ct-discover", "ct-catalog", "ct-parallel", "ct-evaluate", "Finishing")]
+        self.assertEqual(order, sorted(order))
+        self.assertIn("free-form audit", read("skills/ct-run/SKILL.md"))
+
+    def test_auto_mode_never_waits_for_an_answer(self):
+        text = " ".join(read("skills/ct-run/SKILL.md").split())
+        self.assertIn("In auto mode, with no cap stated in the request, nobody can answer", text)
+        self.assertIn("Stopped after phase 3: CT_BUDGET is", text)
+
+
+class ToolEntriesTest(unittest.TestCase):
+    """Each tool is named where an agent needs it, with what it decides and what it does not."""
+
+    def test_applicable_answers_only_applies_or_cannot_tell(self):
+        for rel in ("skills/ct-cases/SKILL.md", "templates/guide.md"):
+            text = " ".join(read(rel).split())
+            self.assertIn("ct-applicable.py", text, rel)
+            self.assertIn("cannot tell", text, rel)
+            self.assertIn("likely does not apply", text, rel)
+
+    def test_adopt_proves_only_what_the_test_asserts(self):
+        for rel in ("skills/ct-test/SKILL.md", "templates/guide.md"):
+            text = " ".join(read(rel).split())
+            self.assertIn("ct-adopt.py", text, rel)
+            self.assertIn("proves only what", text, rel)
+
+    def test_adopt_wrap_modes_are_described_as_they_behave(self):
+        # `wrap --script` prints only the wrapper; the steps and the ct.py run
+        # command come from `wrap` without --script (scripts/ct-adopt.py cmd_wrap).
+        text = " ".join(read("skills/ct-test/SKILL.md").split())
+        for sentence in re.split(r"(?<=\.) ", text):
+            if "--script" in sentence:
+                self.assertNotIn("ct.py run", sentence, sentence)
+        self.assertIn("`ct-adopt.py wrap --proposal ID` prints the steps", text)
+        self.assertIn("`--script` prints only the wrapper", text)
+
+    def test_visual_needs_a_person_for_baselines_and_changes(self):
+        test = " ".join(read("skills/ct-test/SKILL.md").split())
+        self.assertIn("ct-visual.py compare", test)
+        self.assertIn("never approve your own screenshot", test)
+        self.assertIn("ct-visual.py", read("templates/guide.md"))
+
+    def test_github_posts_only_for_the_checked_out_tree(self):
+        for rel in ("skills/ct-run/SKILL.md", "templates/guide.md"):
+            text = " ".join(read(rel).split())
+            self.assertIn("ct-github.py", text, rel)
+            self.assertIn("differ from HEAD", text, rel)
+            self.assertIn("--send", text, rel)
+
+    def test_run_all_never_gates(self):
+        self.assertIn("ct-run-all.py", read("skills/ct-run/SKILL.md"))
+        self.assertIn("it never gates", " ".join(read("skills/ct-run/SKILL.md").split()))
+        self.assertIn("It never gates", read("templates/guide.md"))
+        self.assertIn("ordering aid", read("templates/guide.md"))
+
+
 if __name__ == "__main__":
     unittest.main()

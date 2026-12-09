@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
 import sys
@@ -219,7 +220,46 @@ class HookTest(unittest.TestCase):
         config = json.loads((ROOT / 'hooks/claude-code-stop-hook.example.json').read_text())
         hook = config['hooks']['Stop'][0]['hooks'][0]
         self.assertEqual(hook['type'], 'command')
-        self.assertTrue(hook['args'][0].endswith('.clickthrough/bin/ct-hook.py'))
+        self.assertIn('.clickthrough/bin/ct-hook.py', hook['command'])
+
+    def run_example(self, project_dir, cwd, payload):
+        """Run the example Stop entry the way Claude Code does: exec form with args, else through a shell.
+
+        `python3` on PATH is this test's interpreter, which has PyYAML."""
+        hook = json.loads((ROOT / 'hooks/claude-code-stop-hook.example.json').read_text())['hooks']['Stop'][0]['hooks'][0]
+        bindir = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, bindir)
+        (bindir / 'python3').write_text('#!/bin/sh\nexec %s "$@"\n' % shlex.quote(sys.executable))
+        (bindir / 'python3').chmod(0o755)
+        env = dict(os.environ, CLAUDE_PROJECT_DIR=str(project_dir), PATH=str(bindir) + os.pathsep + os.environ['PATH'])
+        if 'args' in hook:
+            command = [hook['command']] + [a.replace('${CLAUDE_PROJECT_DIR}', str(project_dir)) for a in hook['args']]
+        else:
+            command = ['sh', '-c', hook['command']]
+        return subprocess.run(command, cwd=cwd, text=True, capture_output=True, env=env, input=json.dumps(payload))
+
+    def test_example_fails_open_when_the_script_is_missing(self):
+        # Exit 2 from a Stop hook means "block" to Claude Code, which feeds stderr to the agent; a
+        # missing script must say "cannot tell" and let the agent stop instead.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out = self.run_example(root, root, {'cwd': tmp, 'hook_event_name': 'Stop', 'stop_hook_active': False})
+            self.assertEqual(out.returncode, 0, out.stderr)
+            result = json.loads(out.stdout)
+            self.assertNotIn('decision', result)
+            self.assertIn('cannot tell', result['systemMessage'])
+            self.assertIn('Not blocked', result['systemMessage'])
+
+    def test_example_passes_a_real_block_through(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.ready_project(root)
+            (root / 'value.txt').write_text('changed')
+            out = self.run_example(root, root, {'cwd': tmp, 'hook_event_name': 'Stop', 'stop_hook_active': False})
+            self.assertEqual(out.returncode, 0, out.stderr)
+            result = json.loads(out.stdout)
+            self.assertEqual(result.get('decision'), 'block', out.stdout + out.stderr)
+            self.assertIn('F1', result['reason'])
 
     def test_example_configuration_is_valid_session_start_hook_json(self):
         config = json.loads((ROOT / 'hooks/claude-code-session-start-hook.example.json').read_text())

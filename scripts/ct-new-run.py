@@ -44,6 +44,18 @@ def dirty_files(root):
             if not left_out(name)}
 
 
+def decisions_template(root):
+    """The text a new run's decisions.md starts with: the project's installed template, else the pack's own.
+
+    The template holds the fixed entry format the guide asks for ("Recording a run"); an older
+    install without it gets the header alone."""
+    for path in (root / '.clickthrough/templates/decisions.md',
+                 Path(__file__).resolve().parent.parent / 'templates/decisions.md'):
+        if path.is_file() and not path.is_symlink():
+            return path.read_text(encoding='utf-8')
+    return '# Decision log\n'
+
+
 def find_project(start):
     """The nearest folder, from start upward, that contains .clickthrough/."""
     for folder in [start, *start.parents]:
@@ -90,6 +102,10 @@ def main():
         temporary = directory.parent / ('.current-' + uuid.uuid4().hex)
         temporary.write_text(run_id + '\n')
         temporary.replace(directory.parent / 'CURRENT')
+    (directory / 'decisions.md').write_text(decisions_template(root), encoding='utf-8')
+    temporary = directory.parent / ('.current-' + uuid.uuid4().hex)
+    temporary.write_text(run_id + '\n')
+    temporary.replace(directory.parent / 'CURRENT')
     print(directory)
 
 

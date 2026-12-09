@@ -100,6 +100,8 @@ whole list. The guides are in the Clickthrough repository's `docs/` folder; only
 | `ct-intent.py` | gaps, questions and conflicts between registry and intent; `--record` | `docs/requirements-check.md` |
 | `ct-requirements.py scan\|add\|link\|unlink\|dismiss\|requote\|check` | requirements as quotes checked against their source, each mapped to a flow or dismissed | `docs/requirements-import.md` |
 | `ct-pairs.py CARD [--all]` | combinations to test from a case card | `docs/pairwise.md` |
+| `ct-applicable.py` | which quality-check categories the repository shows signs of: "applies" with file and line, or "cannot tell" (never "does not apply"; a "likely does not apply" suggestion is for a person to confirm). Writes only `.clickthrough/applicability.yaml` | `docs/applicability.md` |
+| `ct-adopt.py scan\|propose\|wrap` | reuse the project's existing end-to-end tests as flow tests; proposes matches, never edits `flows.yaml` or marks a pass. An adopted test proves only what it asserts | `docs/existing-tests.md` |
 | `ct-approve.py cases\|plan --by WHO` | a person's approval of expectations or the plan | `docs/approved-rules.md` |
 | `ct-env.py up\|seed\|reset\|status\|personas\|down` | the local test stack from `run:` | `docs/environments.md` |
 | `ct-env.py prove\|accounts\|snapshot\|clock\|job` | check the recipe from stopped; test accounts per role; data snapshots; server test clock; run a job now | `docs/environments.md` |
@@ -111,6 +113,8 @@ whole list. The guides are in the Clickthrough repository's `docs/` folder; only
 | `ct-run-all.py` | every local flow with one command (boot, seed, run each, stop): CI, your own machine, a pre-push hook | `docs/github-checks.md` |
 | `ct-watch.py` | while you edit: what a change affects, or rerun it on the local stack; a foreground process, not a service | `docs/watch.md` |
 | `ct-affected.py --since-receipts` or `--base REF` | flows a change could affect, to run first (the gate still requires every flow rerun on the changed product), or `CANNOT NARROW` (run everything) | `docs/change-aware.md` |
+| `ct-run-all.py` | every local flow with one command (boot, seed, run each, stop): CI, your own machine, a pre-push hook. It never gates: run `ct-check.py --require-ready` after it | `docs/github-checks.md` |
+| `ct-affected.py --since-receipts` or `--base REF` | flows a change could affect, to run first: an ordering aid, not a verdict (the gate still requires every flow rerun on the changed product), or `CANNOT NARROW` (run everything) | `docs/change-aware.md` |
 | `ct-mutate.py` | does a flow's test notice a planted fault? | `docs/test-the-tests.md` |
 | `ct-review.py` | packets, findings and their resolution for a fresh-session review | `docs/fresh-review.md` |
 | `ct-check.py` | validate the registry; `--require-ready` is the release gate | `docs/runner.md` |
@@ -118,7 +122,9 @@ whole list. The guides are in the Clickthrough repository's `docs/` folder; only
 | `ct-prune.py` | list or delete old runs (run `ct-history.py snapshot` first) | `docs/retention.md` |
 | `ct-complaint.py new\|check` | start a complaint record; check its outcome against the receipts (`ct-repro`) | `docs/complaints.md` |
 | `ct-dashboard.py`, `ct-summary.py` | one-page view; pull-request summary | `docs/dashboard.md`, `docs/pull-requests.md` |
+| `ct-github.py status\|check\|comment` | post the gate's verdict on a commit or pull request; prints the request unless `--send`, and refuses when product files differ from HEAD or a receipt is for another tree | `docs/github-checks.md` |
 | `ct.py init\|check\|verify` | configured browser journeys: faults, accessibility, several people, clock | `docs/quickstart.md`, `docs/multi-user.md` |
+| `ct-visual.py baseline\|compare` | journey screenshots against baselines a person approved; only "same" passes, and a "changed" step needs a person to judge | `docs/visual-checks.md` |
 | `ct-guard.py` | flag edits to reviewed test paths against a trusted base | `docs/quickstart.md` |
 | `ct-hook.py`, `ct-mcp.py` | opt-in Claude Code Stop hook; read-only MCP server | `docs/hooks.md`, `docs/mcp.md` |
 | `ct-agent-hook.py` | opt-in finish check for Cursor and Codex (the Stop hook's check in their hook formats) | `docs/integrations.md` |

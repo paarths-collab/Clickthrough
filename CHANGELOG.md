@@ -296,3 +296,43 @@ with such an uncommitted change, while untracked tool caches and the root
 `.mcp.json` no longer count as changes. `ct.py` accepts `--project` after any
 command. `ct-approve.py list` shows test approvals and the changed tests
 waiting for one. The Stop hook checks again when a shared test helper changes.
+
+`ct.py doctor` checks all seven lines the installer adds to `.gitignore`, not
+four: it now also reports an install lock, `clickthrough-tests/.results/` or
+`clickthrough-tests/stack/env.test` that git does not ignore. A single-file line
+is checked as that file. A test fails when the installer's list and the doctor's
+list differ. The doctor asks git first, so a later `!` rule that un-ignores one
+of these paths fails the check even when the installer's line is still in
+`.gitignore`; only outside a Git repository does the line itself count.
+
+A new run's `decisions.md` now starts as `templates/decisions.md` (the header
+and the fixed entry format the guide asks for) instead of the header line alone.
+`ct-new-run.py` uses the project's `.clickthrough/templates/decisions.md` and
+falls back to the pack's copy.
+
+The Claude Code Stop hook example (and so `install.sh --with-hook`) now runs
+`ct-hook.py` through a shell with `|| echo` a "cannot tell, not blocked"
+message, as the Cursor and Codex examples do. Before, a missing script made
+`python3` exit 2, which Claude Code treats as a block, so the agent was sent
+back with python's error. An entry written by an earlier install is not
+replaced. docs/hooks.md now says that Claude Code shows an intended block as
+"stop hook problem", and that a worktree change made by a chained `cd` command
+that fails is not checked.
+
+The skills and the guide now name `ct-applicable.py` (in `ct-cases`, where
+`coverage.yaml` is filled), `ct-adopt.py` and `ct-visual.py` (in `ct-test`) and
+`ct-github.py` and `ct-run-all.py` (in `ct-run`), each with what it decides and
+what it does not.
+
+`ct-run` is now a checklist with one next step at a time. Headless sessions
+loaded it and then ran their own audit: no phases, no flows, no gate. The skill
+now says that a free-form audit is not the procedure, that the next action after
+starting the run is loading `ct-preflight`, and that a session may not end
+without running `ct-check.py --require-ready` and quoting its result (its error
+count when it prints no verdict line), plus the step that stopped an audit
+that ended early. Auto mode no longer waits for answers nobody can give: a
+builder session continues with `--independent no`, and a metered budget with no
+stated cap stops after phase 3. The words for a budget stop are given. The gate
+is run without a pipe or filter, and the skill names its verdict line
+(`Verdict from the registry:`), because a session that filtered the output
+reported no verdict line when the gate had printed one.
