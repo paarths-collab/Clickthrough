@@ -70,7 +70,7 @@ One JSON object per cycle on standard output (JSON Lines), and the last one in
 | `completed` | the batch finished. Not that anything passed: see `batch` and `gate` |
 | `superseded` | files changed while the batch ran, so it was stopped; the next cycle tests the new state |
 | `no_flows` | no flow is linked to this change |
-| `changed_by_batch` | only files that changed while the last batch ran changed again; no batch was started (below) |
+| `changed_by_batch` | only files that changed while the last batch ran changed again; no batch was started, `gate` is copied, exit 2 (below) |
 | `waiting_git_operation` | a merge, rebase, cherry-pick, revert or bisect is in progress; the cycle runs when it ends |
 | `stack_busy` | `ct-env` is changing the local stack; retried every interval |
 | `error` | a tool failed; `error` says how |
@@ -91,21 +91,32 @@ So the watcher's own registry writes never start a cycle.
 Scanning is standard-library polling: one `git status` every `--interval`
 seconds (default 2), plus a full fingerprint each time the tree settles. Each
 cycle reports `fingerprint_seconds`, so a slow repository is visible. Nested
-repositories and submodules are scanned with their own `git status`. Outside Git
-there is no cheap scan: the full fingerprint is compared every 10 seconds.
+repositories and submodules are scanned with their own `git status`, up to three
+levels deep. An edit inside a repository nested deeper than that starts no cycle
+until something else changes. Outside Git there is no cheap scan: the full
+fingerprint is compared every 10 seconds by default (`--interval` changes it).
 
 ## Tests that write into the project
 
 A test that writes into the project (a database file, a screenshot in the repo
 root) changes the product it tests. `ct.py run` already refuses such a result
-("product or test changed during execution"). The watcher notices when the next
-change is made only of files that changed while the last batch ran, reports
-`changed_by_batch` with the paths, and does not start another batch, so it does
-not loop. Have the test write to `CT_EVIDENCE_DIR` instead.
+("product or test changed during execution"). When the next change is made only
+of files that changed while the batch ran, the watcher reports
+`changed_by_batch` with the paths and starts no batch, so it does not loop.
+Have the test write to `CT_EVIDENCE_DIR` instead.
+
+- If the batch finished and the runner refused a result because the product
+  changed, the next such change is `changed_by_batch`: one batch.
+- If the batch was stopped (`superseded`, which happens when the test runs
+  longer than `--change-interval`), the change might be your own edit, which
+  must be tested. So one more batch runs. When the same files change while
+  that one runs too, the next change is `changed_by_batch`: two batches.
 
 The watcher cannot tell who changed a file. If you edited one of those files
-yourself while the batch ran, save it again and it is tested. The same goes for
-`superseded`: the reason names the paths, never who changed them.
+yourself while a batch ran, it may be counted as the batch's: save it again and
+it is tested. `changed_by_batch` exits 2, because nothing was tested for that
+change. The same goes for `superseded`: the reason names the paths, never who
+changed them.
 
 ## The Stop hook, and batches you start yourself
 
