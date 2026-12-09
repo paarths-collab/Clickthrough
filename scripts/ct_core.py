@@ -755,8 +755,9 @@ RUNNER_SPECS = {
                      '--maxfail': NUMBER, '--junitxml': 'output', '--junit-xml': 'output'},
                     (('-p', 'no:cacheprovider'),)),
     'unittest': _spec(('-v', '--verbose', '-q', '--quiet', '-f', '--failfast', '-b', '--buffer', '--locals'), 'vqfb'),
-    # Not -O or -OO: they strip assert statements, so a test that checks with assert cannot fail.
-    'python': _spec(('-B', '-u', '-E', '-I', '-q', '-b', '-bb'), 'BuEIqb'),
+    # Not -O or -OO: they strip assert statements, so a test that checks with assert cannot fail. Not -E or -I:
+    # they make Python ignore the run's own empty PYTHONPYCACHEPREFIX and read an in-tree __pycache__ folder.
+    'python': _spec(('-B', '-u', '-q', '-b', '-bb'), 'Buqb'),
     'node': _spec(('--no-warnings', '--enable-source-maps', '--trace-uncaught', '--trace-warnings')),
     'node --test': _spec(('--no-warnings', '--enable-source-maps', '--trace-uncaught', '--trace-warnings'), '',
                          {'--test-reporter': {'spec', 'tap', 'dot', 'junit', 'lcov'},

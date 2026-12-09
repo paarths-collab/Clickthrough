@@ -173,6 +173,8 @@ a `__pycache__` folder, which no receipt hashes, can no longer change what ran;
 `PYTHONEXECUTABLE`, `_JAVA_OPTIONS`, `JDK_JAVA_OPTIONS`, `LD_AUDIT`,
 `DYLD_FRAMEWORK_PATH`, or a `PYTHONWARNINGS` filter naming a dotted category is
 not bound, like the other variables that load code before the test.
+`python3 -E` and `python3 -I` no longer bind: they make Python ignore that
+fresh cache folder and read an in-tree `__pycache__` again.
 
 A pass recorded with `ct.py run --suite-command` (through `ct.py run`,
 `ct-parallel.py`, `ct-run-all.py` or `ct-repeat.py --record`) no longer counts

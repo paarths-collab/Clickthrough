@@ -165,7 +165,7 @@ bound.
 | Runner | Shape | Accepted options |
 | --- | --- | --- |
 | The test file itself | `FILE [args]` | anything after the file goes to the test |
-| Python | `python3 FILE [args]` (any `python`/`pypy` name) | `-B -u -E -I -q -b -bb` before the file (not `-O` or `-OO`, which strip `assert` statements) |
+| Python | `python3 FILE [args]` (any `python`/`pypy` name) | `-B -u -q -b -bb` before the file (not `-O` or `-OO`, which strip `assert` statements, and not `-E` or `-I`, which make Python ignore the run's own bytecode cache folder) |
 | pytest | `pytest FILE`, `python3 -m pytest FILE` | `-q -v -x -l` (also clustered, `-qx`), `--quiet --verbose --exitfirst --showlocals --no-header --strict-markers`, `--tb STYLE`, `--color yes/no/auto`, `--durations N`, `--timeout N`, `-n N`, `--numprocesses N`, `--maxfail N`, `--junitxml PATH`, and exactly `-p no:cacheprovider` |
 | unittest | `python3 -m unittest FILE` or its dotted module name (not when a package folder of that name exists) | `-v -q -f -b --locals` and their long forms |
 | node | `node FILE [args]`, `node --test FILE` | `--no-warnings --enable-source-maps --trace-uncaught --trace-warnings`; with `--test`: `--test-reporter` (built-in), `--test-reporter-destination PATH`, `--test-timeout N`, `--test-concurrency N` |
@@ -235,7 +235,10 @@ product content, so a `.pyc` there could change what runs without changing any
 hash. `ct.py run` gives the test (and its command probes) a fresh, empty
 `PYTHONPYCACHEPREFIX` folder of the run's own, replacing any inherited one, and
 removes it afterwards: Python compiles the source the receipt hashed and never
-reads a `__pycache__` folder. `ct-repeat.py`, `ct-parallel.py` and
+reads a `__pycache__` folder. `python3 -E` and `python3 -I` ignore every
+`PYTHON*` variable, that one included, and would read the in-tree
+`__pycache__` again, so a command with either does not bind (drop the option,
+or use `-B`, which only stops Python writing bytecode). `ct-repeat.py`, `ct-parallel.py` and
 `ct-run-all.py` run through `ct.py run`; `ct-mutate.py` does the same in its
 copy. A compiled file outside `__pycache__` is still importable, and Python
 may load it instead of a hashed source: a folder that holds only

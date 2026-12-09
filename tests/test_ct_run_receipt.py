@@ -860,6 +860,11 @@ class CommandNamesTestFileTest(unittest.TestCase):
             # Options and files that change what python runs: -O strips asserts, and a pytest.py, unittest.py or
             # package of that name in the working folder is imported instead of the runner or the test module.
             no += [(['python3', '-O', P], P, "'-O'"), (['python3', '-OO', P], P, "'-OO'"), (['python3', '-BO', P], P, "'-BO'")]
+            # -E and -I make Python ignore every PYTHON* variable, the run's own empty PYTHONPYCACHEPREFIX included,
+            # so it would read a .pyc from an in-tree __pycache__ folder that no receipt hashes.
+            no += [(['python3', '-E', P], P, "'-E'"), (['python3', '-I', P], P, "'-I'"), (['python3', '-BI', P], P, "'-BI'"),
+                   (['uv', 'run', 'python', '-I', P], P, "'-I'"), (['python3', '-E', '-m', 'pytest', P], P, "'-E'"),
+                   (['python3', '-X', 'pycache_prefix=.', P], P, "'-X'")]
             for command, test_file in yes:
                 if command[:3] in (['python', '-B', '-m'], ['python3', '-m', 'unittest']):
                     shadow = 'pytest' if 'pytest' in command else 'unittest'
