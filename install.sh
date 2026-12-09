@@ -231,6 +231,9 @@ mkdir -p "$ct/sandbox"
 cp "$pack/sandbox/Dockerfile" "$ct/sandbox/Dockerfile"
 cp "$pack/templates/browser-requirements.txt" "$ct/browser-requirements.txt"
 chmod +x "$ct/bin/new-run.sh" "$ct/bin/collect-run.sh" "$ct/bin/ct-check.py" "$ct/bin/ct-inventory.py" "$ct/bin/ct-double.py" "$ct/bin/ct-approve.py" "$ct/bin/ct-env.py" "$ct/bin/ct-repeat.py" "$ct/bin/ct-affected.py" "$ct/bin/ct-prune.py" "$ct/bin/ct-pairs.py" "$ct/bin/ct-mutate.py" "$ct/bin/ct-review.py" "$ct/bin/ct-dashboard.py" "$ct/bin/ct-mcp.py" "$ct/bin/ct-hook.py" "$ct/bin/ct-agent-hook.py" "$ct/bin/ct-intent.py" "$ct/bin/ct-history.py" "$ct/bin/ct-trace.py" "$ct/bin/ct-parallel.py" "$ct/bin/ct-summary.py" "$ct/bin/ct-github.py" "$ct/bin/ct-applicable.py" "$ct/bin/ct-adopt.py" "$ct/bin/ct-visual.py" "$ct/bin/ct-guard.py" "$ct/bin/ct-run-all.py"
+cp "$pack/scripts/ct-risk.py" "$ct/bin/"
+chmod +x "$ct/bin/ct-risk.py"
+cp "$pack/templates/risk.yaml" "$ct/templates/"
 echo "folder   -> .clickthrough/ (guide, templates, bin)"
 touch_path .clickthrough
 
