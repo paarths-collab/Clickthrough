@@ -190,6 +190,52 @@ class ResolveTest(unittest.TestCase):
         wide = ct_isolate.profile({**plan, 'network': 'unrestricted'}, '/ev', '/tmpdir')
         self.assertIn('(allow network-outbound)', wide)
 
+    def test_the_user_temporary_folder_comes_from_macos_not_from_tmpdir(self):
+        from unittest import mock
+        original = ct_isolate.GETCONF
+        self.addCleanup(setattr, ct_isolate, 'GETCONF', original)
+        elsewhere = self.tmp / 'alt-tmp'
+        elsewhere.mkdir()
+        ct_isolate.GETCONF = fake_executable(self.tmp, 'getconf', 'echo /private/var/folders/ab/cdef0123/T/\n')
+        with mock.patch.dict(os.environ, {'TMPDIR': str(elsewhere)}), mock.patch.object(tempfile, 'tempdir', None):
+            self.assertEqual(ct_isolate._user_temp_folder(), '/private/var/folders/ab/cdef0123')
+            ct_isolate.GETCONF = fake_executable(self.tmp, 'getconf2', 'exit 1\n')
+            self.assertIsNone(ct_isolate._user_temp_folder())
+            ct_isolate.GETCONF = str(self.tmp / 'absent')
+            self.assertIsNone(ct_isolate._user_temp_folder())
+
+    def record(self, user_temp):
+        from unittest import mock
+        plan = {**self.plan(), 'user_temp': user_temp}
+        attempt = self.tmp / 'attempt'
+        attempt.mkdir(exist_ok=True)
+        seen = {}
+
+        def judged(plan, params, observed):
+            seen['labels'] = [label for label, _ in params['paths']]
+            return [], {}
+        isolation = ct_isolate.Isolation(plan)
+        with mock.patch.object(ct_isolate, 'run_check', lambda *a: {}), mock.patch.object(ct_isolate, 'judge', judged):
+            isolation.start(attempt, dict(os.environ), ['true'])
+        isolation.close()
+        (attempt / 'isolation.sb').unlink()
+        return isolation.record, seen['labels']
+
+    def test_the_record_claims_the_temporary_folders_only_when_they_were_hidden_and_checked(self):
+        record, labels = self.record('/private/var/folders/ab/cdef0123')
+        self.assertIn('user temporary folder', labels)
+        self.assertTrue(record['files'].startswith("home and this user's temporary folders hidden"), record['files'])
+        record, labels = self.record(None)
+        self.assertNotIn('user temporary folder', labels)
+        self.assertNotIn('temporary', record['files'])
+        self.assertTrue(record['files'].startswith('home hidden except read:'), record['files'])
+        self.assertTrue(any('were not hidden or checked' in item for item in record['not_isolated']), record['not_isolated'])
+
+    def test_no_real_home_entry_name_goes_in_a_label(self):
+        params = ct_isolate.check_params(self.plan(), {}, str(self.tmp / 'ev'), str(self.tmp / 'tmpdir'))
+        allowed = {*ct_isolate.CREDENTIAL_PATHS, 'one other HOME entry', 'user temporary folder'}
+        self.assertTrue({label for label, _ in params['paths']} <= allowed, params['paths'])
+
     def test_a_sandbox_that_does_not_isolate_is_refused_and_leaves_no_attempt(self):
         # Acceptance: the fake runs the check unwrapped, so HOME, the network and the project are not
         # shown isolated, and nothing runs. The check is what backs the claim, not the profile.
@@ -219,7 +265,8 @@ class JudgeTest(unittest.TestCase):
     """The verdict from recorded observations: every claim must be shown, anything else refuses."""
 
     plan = {'network': 'loopback', 'port': 4173}
-    params = {'expected_env': ['CT_EVIDENCE_DIR', 'HOME', 'PATH'], 'paths': [('~/.ssh', '/h/.ssh'), ('hide: .env', '/p/.env')]}
+    params = {'expected_env': ['CT_EVIDENCE_DIR', 'HOME', 'PATH'], 'paths': [('~/.ssh', '/h/.ssh'), ('hide: .env', '/p/.env')],
+              'mach_outside': {name: 0 for name, _ in ct_isolate.MACH_DENIED}}
 
     def problems(self, **change):
         observed = observed_ok(self.params)
@@ -252,6 +299,30 @@ class JudgeTest(unittest.TestCase):
             with self.subTest(words=words):
                 problems, _ = self.problems(**change)
                 self.assertTrue(any(words in p for p in problems), problems)
+
+    def test_only_a_not_privileged_answer_for_a_service_found_outside_is_a_denial(self):
+        names = [name for name, _ in ct_isolate.MACH_DENIED]
+        # 1102 (unknown service) inside shows nothing, even though the lookup failed.
+        problems, verified = self.problems(mach={'com.apple.coreservices.launchservicesd': 1102})
+        self.assertTrue(any('without the sandbox\'s denial (1100)' in p and 'launchservicesd' in p for p in problems), problems)
+        self.assertNotIn('services_denied', verified)
+        # A name macOS does not have outside (1102) is denied inside too (1100), but that shows nothing: it is
+        # named as not present, and its concern still needs another name that was shown denied.
+        params = {**self.params, 'mach_outside': {**self.params['mach_outside'], 'com.apple.securityd': 1102}}
+        problems, verified = ct_isolate.judge(self.plan, params, observed_ok(params))
+        self.assertEqual(problems, [])
+        self.assertEqual(verified['service_names_not_present'], ['com.apple.securityd'])
+        self.assertNotIn('com.apple.securityd', verified['service_names_denied'])
+        self.assertEqual(sorted(verified['service_names_denied']), sorted(n for n in names if n != 'com.apple.securityd'))
+        # When LaunchServices is renamed and the old name is gone, opening apps is no longer shown denied.
+        params = {**self.params, 'mach_outside': {**self.params['mach_outside'], 'com.apple.coreservices.launchservicesd': 1102}}
+        problems, verified = ct_isolate.judge(self.plan, params, observed_ok(params))
+        self.assertTrue(any('opening apps and URLs' in p and 'cannot be shown' in p for p in problems), problems)
+        self.assertNotIn('services_denied', verified)
+        # Without an outside lookup nothing is shown.
+        params = {**self.params, 'mach_outside': None}
+        problems, _ = ct_isolate.judge(self.plan, params, observed_ok(params))
+        self.assertTrue(any('outside the sandbox' in p for p in problems), problems)
 
     def test_an_unreachable_address_without_a_denial_is_not_a_pass(self):
         # A machine with no route answers a timeout or EHOSTUNREACH too: only EPERM shows the sandbox did it.
@@ -412,6 +483,17 @@ class RunTest(unittest.TestCase):
             self.assertEqual(receipt['isolation']['env_passed'], ['CT_FIXTURE_A'])
             attempts.add(attempt)
         self.assertEqual(len(attempts), 3)
+
+
+class SkillTextTest(unittest.TestCase):
+    def test_widening_isolation_needs_approval_first_not_a_notice_after(self):
+        for skill in ('ct-run', 'ct-env'):
+            with self.subTest(skill=skill):
+                text = ' '.join((ROOT / 'skills' / skill / 'SKILL.md').read_text().split())
+                self.assertRegex(text, r'Never remove or widen (a target\'s `isolation:`|it) without (the human\'s|their) approval')
+                self.assertNotIn('gets that name added to `env`, and you tell the human', text)
+        text = ' '.join((ROOT / 'skills/ct-run/SKILL.md').read_text().split())
+        self.assertIn('add it to `env` only after they approve', text)
 
 
 class GateTest(unittest.TestCase):

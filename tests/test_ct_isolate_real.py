@@ -141,7 +141,10 @@ class RealSandboxTest(unittest.TestCase):
         out = call(self.root, sys.executable, str(ROOT / 'scripts/ct-new-run.py'), '--project', str(self.root))
         run_id = Path(out.stdout.strip()).name
         env = {'HOME': str(self.home), 'CT_FIXTURE_LOOPBACK': 'connected' if network == 'loopback' else 'EPERM',
-               'CT_FIXTURE_KEYCHAIN': keychain or '', 'FAKE_SECRET': SENTINEL}
+               'CT_FIXTURE_KEYCHAIN': keychain or '', 'FAKE_SECRET': SENTINEL,
+               # TMPDIR outside /private/var/folders, as in many CI and agent shells: macOS still names the folder.
+               'TMPDIR': str(self.keys.parent / 'alt-tmp') + '/'}
+        (self.keys.parent / 'alt-tmp').mkdir(exist_ok=True)
         out = call(self.root, sys.executable, str(ROOT / 'scripts/ct.py'), 'run', '--flow', 'F1', '--run-id', run_id,
                    '--target', 'local', '--environment', 'fixture', '--update', '--', sys.executable,
                    'clickthrough-tests/F1.py', env=env)
@@ -161,6 +164,8 @@ class RealSandboxTest(unittest.TestCase):
         verified = record['verified']
         self.assertIn('the test itself was not checked', verified['statement'])
         self.assertIn('hide: .env', verified['paths_denied'])
+        self.assertIn('user temporary folder', verified['paths_denied'])
+        self.assertIn("this user's temporary folders hidden", record['files'])
         self.assertEqual(verified['outside_connect'], 'denied (EPERM)')
         self.assertEqual(verified['services_denied'], ['AppleEvents', 'clipboard', 'keychain', 'opening apps and URLs'])
         # The profile the test ran under is the one the check ran under.

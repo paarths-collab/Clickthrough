@@ -64,11 +64,13 @@ CT_BASE_URL`. macOS and Python may add `__CF_USER_TEXT_ENCODING` and
 `LC_CTYPE` inside the process.
 
 Under `sandbox-exec` the test also runs under a profile written for this
-attempt (`isolation.sb` in its evidence folder):
+attempt (`isolation.sb` in its evidence folder). The profile holds this
+machine's absolute paths, such as your home folder; `.clickthrough/runs/` is
+git-ignored, so check it before you share an evidence folder.
 
 | Area | What the profile does |
 |---|---|
-| Files | HOME (both `$HOME` and your account's home folder) and this user's temporary folders under `/private/var/folders` cannot be read, except `read:` paths. The project can be read, **including untracked files such as `.env`**, except `hide:` paths. Other places such as `/etc`, `/opt` and `/tmp` can still be read. |
+| Files | HOME (both `$HOME` and your account's home folder) and this user's temporary folders under `/private/var/folders` cannot be read, except `read:` paths. The folder is the one macOS names (`getconf DARWIN_USER_TEMP_DIR`), not `TMPDIR`. If macOS does not name it, it is not hidden, and the record says so under `not_isolated`. The project can be read, **including untracked files such as `.env`**, except `hide:` paths. Other places such as `/etc`, `/opt` and `/tmp` can still be read. |
 | Writes | Only the attempt's evidence folder (`CT_EVIDENCE_DIR`), a private `TMPDIR` made for this attempt and removed after it, `write:` paths, and `/dev/null`, `/dev/zero`, ttys and `/dev/fd`. The project cannot be written. |
 | Network | `loopback`: connections only to this machine. `none`: no outbound connections, this machine included. `unrestricted`: not isolated. Unix sockets are blocked in every mode except `unrestricted` (so Docker's socket and SSH agents are not reachable). |
 | macOS services | Lookups of `com.apple.SecurityServer` and `com.apple.securityd` (keychain), `com.apple.pasteboard.1` (clipboard), `com.apple.coreservices.launchservicesd` (opening apps and URLs) and `com.apple.coreservices.appleevents` are denied. |
@@ -87,8 +89,8 @@ else runs unless the check shows all of these:
 
 1. Each credential path that exists on the host (`~/.ssh ~/.aws ~/.config/gh
    ~/.netrc ~/.docker/config.json ~/.kube ~/.gnupg ~/.npmrc ~/.pypirc
-   ~/.git-credentials`), one more top-level entry of HOME, the user temporary
-   folder and each existing `hide:` path give `EPERM` when opened or listed.
+   ~/.git-credentials`), one more top-level entry of HOME (recorded as "one
+   other HOME entry", not by name), the user temporary folder and each existing `hide:` path give `EPERM` when opened or listed.
 2. The environment inside is exactly the one built (plus the two names macOS
    and Python add).
 3. For `loopback` and `none`: a connect to `192.0.2.1` (a test address that is
@@ -97,8 +99,13 @@ else runs unless the check shows all of these:
    "cannot tell whether the network is isolated here". For `loopback` a connect
    to the target's port must not be denied (refused, because nothing listens,
    is fine); for `none` it must be denied.
-4. Each denied macOS service lookup fails, and `security list-keychains` and
-   `pbpaste` exit nonzero (their output is discarded).
+4. For each of keychain, clipboard, opening apps and AppleEvents, at least one
+   service name is found outside the sandbox and refused inside with 1100 (not
+   privileged). Any other failure, such as 1102 (unknown service), shows
+   nothing. A name this macOS does not have is listed under
+   `service_names_not_present`, not as denied. No listed name may be reachable
+   inside. `security list-keychains` and `pbpaste` must exit nonzero (their
+   output is discarded).
 5. A write into the project fails; writes into the evidence folder and the
    private `TMPDIR` succeed.
 
@@ -120,8 +127,9 @@ Names, counts, HOME-relative paths and a hash; never a value.
   "read": ["~/.nvm"], "read_added_for_check": ["~/.local/share/uv/python/..."], "write": [], "hide": [".env"],
   "profile_sha256": "...",
   "verified": {"statement": "this sandbox profile was checked by a python3 check run under it before the test; the test itself was not checked",
-               "paths_denied": ["~/.ssh", "user temporary folder", "hide: .env"], "outside_connect": "denied (EPERM)",
+               "paths_denied": ["~/.ssh", "one other HOME entry", "user temporary folder", "hide: .env"], "outside_connect": "denied (EPERM)",
                "loopback_connect": "not denied (ECONNREFUSED: nothing listening)", "services_denied": ["AppleEvents", "clipboard", "keychain", "opening apps and URLs"],
+               "service_names_denied": ["com.apple.SecurityServer", "..."], "service_names_not_present": ["com.apple.securityd"],
                "commands_failed": {"keychain": 1, "clipboard": 1}, "writes": "project denied; evidence folder and TMPDIR writable"},
   "not_isolated": ["services on this machine reachable over loopback", "..."]}
 ```

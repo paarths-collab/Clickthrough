@@ -15,7 +15,7 @@ env-only gives the test only the listed variables (plus PATH HOME USER LANG LC_A
 the runner's CT_* variables). It hides no file and blocks no network.
 
 sandbox-exec (macOS only) also runs the test under a generated sandbox profile: HOME and this user's
-temporary folders unreadable except `read:`, writes only to the evidence folder, a private TMPDIR and
+temporary folders (as macOS names them, not TMPDIR) unreadable except `read:`, writes only to the evidence folder, a private TMPDIR and
 `write:`, the keychain, clipboard, LaunchServices and AppleEvents services denied, and outbound
 connections limited by `network:`. Before each test a small Python check runs under the same profile
 file and environment and must show each of these; if it cannot, nothing runs. The check runs
@@ -79,9 +79,12 @@ REFUSED_KEYS = {
 }
 NETWORKS = ('loopback', 'none', 'unrestricted')
 SANDBOX_EXEC = '/usr/bin/sandbox-exec'  # tests point this at a fake
+GETCONF = '/usr/bin/getconf'  # tests point this at a fake
 CREDENTIAL_PATHS = ('~/.ssh', '~/.aws', '~/.config/gh', '~/.netrc', '~/.docker/config.json', '~/.kube', '~/.gnupg',
                     '~/.npmrc', '~/.pypirc', '~/.git-credentials')
 # macOS services reached by message, not by file: deny-listed in the profile and checked before each test.
+# A name counts as denied only when it is found outside the sandbox (0) and refused inside (1100,
+# BOOTSTRAP_NOT_PRIVILEGED): a denied lookup of a name that does not exist also gives 1100.
 MACH_DENIED = (('com.apple.SecurityServer', 'keychain'), ('com.apple.securityd', 'keychain'),
                ('com.apple.pasteboard.1', 'clipboard'), ('com.apple.coreservices.launchservicesd', 'opening apps and URLs'),
                ('com.apple.coreservices.appleevents', 'AppleEvents'))
@@ -89,10 +92,10 @@ MACH_DENIED = (('com.apple.SecurityServer', 'keychain'), ('com.apple.securityd',
 DENIED_COMMANDS = (('keychain', ['/usr/bin/security', 'list-keychains']), ('clipboard', ['/usr/bin/pbpaste']))
 PROBE_HOST = '192.0.2.1'  # TEST-NET-1: never routed, so only a sandbox denial (EPERM) shows anything
 EPERM = 1
+BOOTSTRAP_NOT_PRIVILEGED = 1100
 CHECK_TIMEOUT = 60
 NOT_ISOLATED_ALWAYS = ['the app started by ct-env', 'seed and reset steps', 'outcome probes']
 NOT_ISOLATED_SANDBOX = [
-    'files outside HOME and this user\'s temporary folders (for example /etc, /opt, /tmp) can be read',
     'other macOS services reached by message: only the keychain, clipboard, LaunchServices and AppleEvents ones are denied',
     'command lines of your other processes',
 ]
@@ -186,10 +189,34 @@ def child_env(pol, env):
 
 
 def _user_temp_folder():
-    """The per-user folder macOS keeps temporary files and caches in (/private/var/folders/xx/yyy), or None."""
-    temp = os.path.realpath(tempfile.gettempdir())
-    match = re.fullmatch(r'(/private/var/folders/[^/]+/[^/]+)/T', temp)
+    """The per-user folder macOS keeps temporary files and caches in (/private/var/folders/xx/yyy), or None.
+
+    Asked from macOS (getconf DARWIN_USER_TEMP_DIR), not read from TMPDIR, which a shell or CI may point elsewhere."""
+    try:
+        result = subprocess.run([GETCONF, 'DARWIN_USER_TEMP_DIR'], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    temp = result.stdout.strip()
+    if result.returncode or not temp:
+        return None
+    match = re.fullmatch(r'(/private/var/folders/[^/]+/[^/]+)/T', os.path.realpath(temp))
     return match.group(1) if match else None
+
+
+def _mach_lookup(names):
+    """{name: bootstrap_look_up result} in this process, outside any sandbox, or None when it cannot be asked.
+    It only looks a name up; it starts nothing."""
+    try:
+        import ctypes
+        lib = ctypes.CDLL('/usr/lib/libSystem.B.dylib')
+        bootstrap = ctypes.c_uint.in_dll(lib, 'bootstrap_port')
+        out = {}
+        for name in names:
+            port = ctypes.c_uint(0)
+            out[name] = int(lib.bootstrap_look_up(bootstrap, name.encode(), ctypes.byref(port)))
+        return out
+    except Exception:
+        return None
 
 
 def _port(base_url):
@@ -388,7 +415,8 @@ def check_params(plan, env, evidence, tmpdir):
         if not os.path.exists(path) or not _inside(path, home) or any(_inside(path, a) or _inside(a, path) for a in allowed):
             continue
         if not any(label == '~/' + name for label, _ in paths):
-            paths.append(('~/' + name, path))
+            # Labelled generically: the entry's real name could be private, and labels go in the receipt.
+            paths.append(('one other HOME entry', path))
             break
     if plan.get('user_temp'):
         paths.append(('user temporary folder', plan['user_temp']))
@@ -403,7 +431,8 @@ def check_params(plan, env, evidence, tmpdir):
     writes = [('project', os.path.join(plan['root'], f'.ct-isolation-check-{token}')),
               ('evidence', os.path.join(evidence, f'.ct-isolation-check-{token}')),
               ('tmpdir', os.path.join(tmpdir, f'.ct-isolation-check-{token}'))]
-    return {'paths': paths, 'connect': connect, 'mach': [n for n, _ in MACH_DENIED],
+    names = [n for n, _ in MACH_DENIED]
+    return {'paths': paths, 'connect': connect, 'mach': names, 'mach_outside': _mach_lookup(names),
             'commands': [list(c) for c in DENIED_COMMANDS], 'writes': writes,
             'expected_env': sorted(env)}
 
@@ -444,15 +473,35 @@ def judge(plan, params, observed):
             problems.append(f'network none, but a loopback connect gave {local!r}, not EPERM')
         else:
             verified['loopback_connect'] = 'denied (EPERM)'
+    outside = params.get('mach_outside')
     if observed.get('mach_error'):
         problems.append(f'could not look up macOS services inside the sandbox ({observed["mach_error"]})')
+    elif not isinstance(outside, dict):
+        problems.append('could not look up macOS services outside the sandbox, so a denial inside cannot be shown')
     else:
         mach = observed.get('mach') or {}
         open_ = [f'{name} ({what})' for name, what in MACH_DENIED if mach.get(name, 0) == 0]
+        # Only a name that exists outside and is refused inside (1100) shows a denial. Any other failure,
+        # such as 1102 (unknown service), shows nothing.
+        shown = [name for name, _ in MACH_DENIED
+                 if outside.get(name) == 0 and mach.get(name) == BOOTSTRAP_NOT_PRIVILEGED]
+        unclear = [f'{name} ({what}) gave {mach.get(name)!r}' for name, what in MACH_DENIED
+                   if outside.get(name) == 0 and mach.get(name) not in (0, BOOTSTRAP_NOT_PRIVILEGED)]
+        absent = [name for name, _ in MACH_DENIED if outside.get(name) != 0]
+        unshown = sorted({what for _, what in MACH_DENIED} - {what for name, what in MACH_DENIED if name in shown})
         if open_:
             problems.append('macOS services reachable inside the sandbox: ' + ', '.join(open_))
-        else:
+        if unclear:
+            problems.append('macOS service lookups that failed inside without the sandbox\'s denial (1100): '
+                            + ', '.join(unclear))
+        if unshown:
+            problems.append('no macOS service for ' + ', '.join(unshown) + ' was found outside the sandbox and denied '
+                            'inside, so its denial cannot be shown')
+        if not (open_ or unclear or unshown):
             verified['services_denied'] = sorted({what for _, what in MACH_DENIED})
+            verified['service_names_denied'] = shown
+            if absent:
+                verified['service_names_not_present'] = absent
     commands = observed.get('commands') or {}
     ran = [label for label, _ in DENIED_COMMANDS if commands.get(label) == 0]
     if ran:
@@ -513,8 +562,15 @@ class Isolation:
                 os.rmdir(evidence)  # ct.py made it just before; nothing else is in it yet
             raise
         network = 'not isolated' if plan['network'] == 'unrestricted' else plan['network']
-        files = ('home and this user\'s temporary folders hidden except read:; project readable (including untracked '
-                 'files such as .env' + (', except hide:' if plan['hide'] else '') + '); project not writable')
+        temp = plan.get('user_temp')
+        files = (('home and this user\'s temporary folders' if temp else 'home') + ' hidden except read:; project '
+                 'readable (including untracked files such as .env' + (', except hide:' if plan['hide'] else '')
+                 + '); project not writable')
+        outside_files = ('files outside HOME and this user\'s temporary folders (for example /etc, /opt, /tmp) can be '
+                         'read' if temp else
+                         'this user\'s temporary folders under /private/var/folders: macOS did not name them '
+                         '(getconf DARWIN_USER_TEMP_DIR), so they were not hidden or checked; files outside HOME (for '
+                         'example /etc, /opt, /tmp) can be read')
         self.record = {**record, 'network': network, 'files': files,
                        'read': [_tilde(p, home) for p in plan['read']],
                        'read_added_for_check': [_tilde(p, home) for p in plan['read_for_check']],
@@ -525,7 +581,7 @@ class Isolation:
                                                  'before the test; the test itself was not checked', **verified},
                        'not_isolated': [*(['network'] if network == 'not isolated' else []),
                                         *(['services on this machine reachable over loopback'] if network == 'loopback' else []),
-                                        *NOT_ISOLATED_SANDBOX, *NOT_ISOLATED_ALWAYS]}
+                                        outside_files, *NOT_ISOLATED_SANDBOX, *NOT_ISOLATED_ALWAYS]}
         return [SANDBOX_EXEC, '-f', str(path), '--', *command], child
 
     def close(self):
