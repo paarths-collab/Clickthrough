@@ -128,6 +128,8 @@ whole list. The guides are in the Clickthrough repository's `docs/` folder; only
 | `ct-agent-hook.py` | opt-in finish check for Cursor and Codex (the Stop hook's check in their hook formats) | `docs/integrations.md` |
 | `ct-github.py status\|check\|comment`, `ct-github-app.py post` | post the verdict to GitHub without Actions; run the dry run only, and add `--send` only when the person asks in this session | `docs/github-checks.md` |
 | `ct_isolate.py doctor [--target NAME]` | which isolation mechanisms this machine has, and whether a target's `isolation:` check passes here | `docs/isolation.md` |
+| `ct-budget.py set\|status\|hook` | a token or minute cap a person set, counted from the session log | `docs/budgets.md` |
+| `ct-risk.py`, `ct-risk.py gate` | which changed files are consequential; the gate that then requires a current independent review | `docs/risk.md` |
 
 A tool reports; it does not decide. Say "not verified" for anything a tool
 could not check, and name the tool's stated limit.
@@ -187,6 +189,24 @@ screen.
 
 Other platforms: pick the row whose allowance matches, or ask.
 
+A person can set a cap in tokens or minutes with `ct-budget.py set`; in Claude
+Code its optional hook stops new work at the cap and leaves room to write
+`next.md` (`docs/budgets.md`). The budget is a cooperative cap, not a security
+control: it stops an honest agent that keeps going by accident, not one that
+decides to remove it. Counts are tokens from the session log, not plan
+usage or money. Runtime is bounded by each runner's `--timeout`; nothing retries
+automatically (`ct-repeat.py` repeats on purpose).
+
+## Consequential changes
+
+`python3 .clickthrough/bin/ct-risk.py` lists changed files that match a risk
+rule (lockfiles, migrations, sign-in and billing paths, API contracts, CI, the
+audit's own files, P0 flows, and the project's own `.clickthrough/risk.yaml`).
+For such a change, gate with `ct-risk.py gate`: it adds `--require-review`, so
+READY needs a current independent evidence review. It only raises the bar, and
+only where it is called; no match is not a judgment of safety
+(`docs/risk.md`).
+
 ## Every finding is an evidence record
 
 Each finding, pass or fail, says:
@@ -232,6 +252,13 @@ to work out which steps a cheaper model can follow.
    yours.
 4. At the end run `.clickthrough/bin/collect-run.sh`. It copies the harness's
    own session log into `raw/`.
+
+`decisions.md` is a per-run work log, not project memory. Durable "why" lives
+in three places: intended behaviour in case cards (`expectation` with a
+`source`) approved with `ct-approve.py`; "this path needs more review" in
+`.clickthrough/risk.yaml` rules with a `why` (`docs/risk.md`); architectural
+decisions in the team's ADRs or `CLAUDE.md`, which the pack reads as context
+but cannot check.
 
 ## Statuses
 

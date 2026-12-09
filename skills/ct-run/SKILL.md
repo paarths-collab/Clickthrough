@@ -159,14 +159,27 @@ the first unchecked line.
      says so in these words: "Stopped after phase 3: CT_BUDGET is <value, or
      'not set', which auto mode treats as small>. Set CT_BUDGET=medium or
      large, or say 'continue', to test the flows."
-   - `metered` (pay per use): ask for a spending cap before testing, and
-     stop at it. In auto mode, with no cap stated in the request, nobody can
-     answer: stop after phase 3 as for `small`, and say that a cap is needed.
+   - `metered` (pay per use): ask for a cap in tokens or minutes before
+     testing, and run `python3 .clickthrough/bin/ct-budget.py set --tokens N --count total|uncached`
+     (or `--minutes M`) `--by "<their words, where>"`. If they give only money,
+     say the pack cannot turn money into tokens and ask for tokens or minutes,
+     or suggest Claude Code's own `--max-budget-usd` for a headless run. On
+     other sizes a cap is optional. Stop at it (docs/budgets.md). The
+     budget is a cooperative cap, not a security control: it stops an
+     honest agent that keeps going by accident, not one that decides to
+     remove it. Never remove, raise or work around it; reaching it is
+     stopped work, never a pass.
+     In auto mode, with no cap stated in the request, nobody can answer:
+     stop after phase 3 as for `small`, and say that a cap is needed.
    - `medium` and `large`: carry on.
    The scope never shrinks: every flow is still tested, over as many
    sessions as it takes.
 5. **Read `.clickthrough/flows.yaml`.** If it already has content, continue from
-   what is not done. Do not start again from nothing.
+   what is not done. Do not start again from nothing. When the human states
+   how something should behave, record it as a case expectation with
+   `source: "described by <role>"` and ask them to approve it (`ct-cases`,
+   `ct-approve.py cases`). A flow that contradicts an approved expectation is a
+   question for the human, not a change.
 
 ## The phases, in order: list everything, then check everything
 
@@ -224,6 +237,13 @@ excluded surface and area with its reason. When they agree, run
 READY needs a current plan approval whenever anything is not applicable or
 excluded (docs/approved-rules.md).
 
+Before sign-off, `python3 .clickthrough/bin/ct-applicable.py` proposes which
+check categories apply. When the audit tests a change, run
+`python3 .clickthrough/bin/ct-risk.py` (docs/risk.md). For a consequential
+change: if flows or case cards changed, hand over a `ct-review.py packet --kind plan`
+before testing, even in auto mode; matched sign-in or billing files add
+`ct-security` to the batch; `p0-surface` matches get `ct-cases` for their flows.
+
 Do not test before the list is complete, and do not stop testing because
 the P0 flows are done: P0 decides the order, not the scope. If the session
 cannot finish, follow `ct-parallel` section 5 (save a checkpoint, `next.md`, tell the
@@ -245,7 +265,9 @@ during testing.
 You come here after phase 5, or from any step that stopped. Do every step.
 
 1. Run `.clickthrough/bin/collect-run.sh`. If it finds no session log (common
-   for a subagent), note that in `decisions.md` and carry on.
+   for a subagent), note that in `decisions.md` and carry on. Then
+   `python3 .clickthrough/bin/ct-budget.py status --save` records the measured
+   tokens and minutes in `run.json`, or says they are unknown.
 2. Tell the human, in this order, in plain words first (the report's "In plain words"): the verdict; the worst things a user will
    hit, in plain words; what you could not verify and why; where the report
    is; which files you added or changed. `python3 .clickthrough/bin/ct-dashboard.py`
@@ -272,6 +294,9 @@ You come here after phase 5, or from any step that stopped. Do every step.
    no verdict line: quote the error count and the first error, and say
    CANNOT TELL). If the audit stopped early, say which checklist step
    stopped it, why, and what the next session needs (`.clickthrough/next.md`).
+   For the verdict on a change, `python3 .clickthrough/bin/ct-risk.py gate`
+   runs this gate and, for a consequential change, also requires a current
+   independent review.
 4. Do not fix anything. If the human asks for fixes, that is a builder's
    job, done in another session, followed by `ct-run recheck`.
 5. Old runs hold screenshots, video and logs, and nothing expires them. Only

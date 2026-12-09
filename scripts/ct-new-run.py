@@ -44,16 +44,27 @@ def dirty_files(root):
             if not left_out(name)}
 
 
+DECISIONS_HEADER = ('# Decision log\n\n'
+                    'This is the run\'s work log: Git-ignored, pruned with the run, and not project\n'
+                    'memory. Durable "why" lives elsewhere (`.clickthrough/guide.md`, "Recording a run").\n')
+
+
 def decisions_template(root):
     """The text a new run's decisions.md starts with: the project's installed template, else the pack's own.
 
-    The template holds the fixed entry format the guide asks for ("Recording a run"); an older
-    install without it gets the header alone."""
+    The template holds the fixed entry format the guide asks for ("Recording a run"); without
+    either, a short header that says the file is a per-run work log."""
     for path in (root / '.clickthrough/templates/decisions.md',
                  Path(__file__).resolve().parent.parent / 'templates/decisions.md'):
-        if path.is_file() and not path.is_symlink():
-            return path.read_text(encoding='utf-8')
-    return '# Decision log\n'
+        if not path.is_file() or path.is_symlink():
+            continue
+        try:
+            text = path.read_text(encoding='utf-8')
+        except (OSError, UnicodeDecodeError):
+            continue
+        if text.strip():
+            return text
+    return DECISIONS_HEADER
 
 
 def find_project(start):

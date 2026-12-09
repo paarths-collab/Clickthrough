@@ -129,5 +129,42 @@ class NewRunDecisionsTest(unittest.TestCase):
         self.assertEqual(self.decisions(out.stdout.strip()), "# Decision log\n\nThis project's own format.\n")
 
 
+class NewRunDecisionLogTest(unittest.TestCase):
+    """decisions.md starts from the template, which says it is a per-run work log and not project memory."""
+    LINE = "not project\nmemory"
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir)
+        os.makedirs(os.path.join(self.dir, ".clickthrough"))
+
+    def decisions(self, script=SCRIPT):
+        out = subprocess.run([sys.executable, script, "--project", self.dir], capture_output=True, text=True,
+                             check=True)
+        with open(os.path.join(out.stdout.strip(), "decisions.md"), encoding="utf-8") as handle:
+            return handle.read()
+
+    def test_pack_template_is_written_when_the_project_has_none(self):
+        with open(os.path.join(ROOT, "templates", "decisions.md"), encoding="utf-8") as handle:
+            template = handle.read()
+        self.assertIn(self.LINE, template)
+        self.assertEqual(self.decisions(), template)
+
+    def test_installed_project_template_is_used(self):
+        os.makedirs(os.path.join(self.dir, ".clickthrough", "templates"))
+        with open(os.path.join(self.dir, ".clickthrough", "templates", "decisions.md"), "w", encoding="utf-8") as handle:
+            handle.write("# Decision log\n\nProject copy.\n")
+        self.assertEqual(self.decisions(), "# Decision log\n\nProject copy.\n")
+
+    def test_missing_template_still_writes_the_work_log_line(self):
+        bin_dir = os.path.join(self.dir, "elsewhere", "bin")
+        os.makedirs(bin_dir)
+        for name in ("ct-new-run.py", "ct_core.py"):
+            shutil.copy(os.path.join(ROOT, "scripts", name), bin_dir)
+        text = self.decisions(os.path.join(bin_dir, "ct-new-run.py"))
+        self.assertTrue(text.startswith("# Decision log\n"))
+        self.assertIn("work log: Git-ignored, pruned with the run, and " + self.LINE, text)
+
+
 if __name__ == "__main__":
     unittest.main()

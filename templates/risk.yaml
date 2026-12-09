@@ -1,0 +1,18 @@
+# Consequential paths for ct-risk.py. Copy to .clickthrough/risk.yaml and commit it.
+# A change that touches a matching file needs a current independent evidence review
+# before `ct-risk.py gate` can pass. Rules only raise the bar; nothing here lowers it.
+# Patterns: `*` and `?` stay inside one folder, `**` crosses folders, `{a,b}` is either,
+# and a pattern without `/` matches the file name in any folder.
+# Do not put secrets or personal data here.
+version: 1
+rules: []
+#  - id: payments
+#    paths: ["src/billing/**", "src/checkout/**"]
+#    why: "money moves; a wrong charge is not reversible"
+disable: []
+# Switch off a heuristic built-in rule (sensitive-name, api-contract or ci-deploy) with who and why.
+# audit-policy, p0-surface and whole-product cannot be switched off. `ct-risk.py gate`
+# honours a disable only when the base revision has it too.
+#  - rule: sensitive-name
+#    reason: "our 'session' folder is a music session, not sign-in"
+#    by: "<who, where>"

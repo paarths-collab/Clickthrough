@@ -236,3 +236,66 @@ jobs:
           else
             not_verified "The guard could not compare the protected paths (exit $status); see the log. This is not a pass."
           fi
+
+      # A summary of the files this pull request changes that a risk rule calls
+      # consequential (ct-risk.py, rules from the base revision and the pull request
+      # together). It approves nothing and never fails for a match: require a code
+      # owner's review for these paths with CODEOWNERS and branch protection. It fails
+      # only when the change could not be classified. See docs/risk.md.
+      - name: Flag consequential changes
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -u
+          summary="${GITHUB_STEP_SUMMARY:-/dev/null}"
+          not_classified() {
+            echo "::error title=Consequential changes not classified::$1"
+            printf '## Consequential changes not classified\n\n%s\n' "$1" >>"$summary"
+            exit 1
+          }
+          case "$BASE_SHA" in
+            *[!0-9a-f]*|"") not_classified "The base commit id is missing or malformed, so nothing was classified." ;;
+          esac
+          git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null \
+            || not_classified "The base commit is not in this clone (the checkout needs fetch-depth 0)."
+          python3 -c 'import yaml' 2>/dev/null || python3 -m pip install --quiet 'PyYAML>=6.0,<7' \
+            || not_classified "Could not install PyYAML, which ct-risk.py needs."
+          # The tools as the base branch has them, so the pull request cannot quieten them.
+          bin="$RUNNER_TEMP/ct-risk-bin"
+          rm -rf "$bin" && mkdir -p "$bin"
+          if git cat-file -e "$BASE_SHA:.clickthrough/bin/ct-risk.py" 2>/dev/null; then
+            git archive "$BASE_SHA" .clickthrough/bin | tar -x -C "$bin" --strip-components=2 \
+              || not_classified "Could not unpack .clickthrough/bin from the base revision."
+            echo "Risk rules: the tools from the base revision."
+          elif [ -f .clickthrough/bin/ct-risk.py ]; then
+            echo "::warning title=ct-risk.py taken from the pull request::The base revision has no .clickthrough/bin/ct-risk.py, so this run used the pull request's own copy, which the pull request can change."
+            cp -R .clickthrough/bin/. "$bin/"
+          else
+            not_classified "Neither the base revision nor this checkout has .clickthrough/bin/ct-risk.py."
+          fi
+          status=0
+          python3 "$bin/ct-risk.py" --base "$BASE_SHA" --rules-from-base >"$RUNNER_TEMP/risk.out" 2>&1 || status=$?
+          # File names come from the pull request: print them so no line becomes a workflow
+          # command (the same protection as the guard step above).
+          stop_token="ct-$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
+          case "$stop_token" in
+            ct-????????????????????????????????) ;;
+            *) not_classified "Could not make a random token to print the output safely." ;;
+          esac
+          echo "::stop-commands::$stop_token"
+          sed -e 's/##\[/#\\#[/g' -e 's/^\([[:space:]]*\):/\1\\:/' -e 's/^/    /' "$RUNNER_TEMP/risk.out"
+          echo "::$stop_token::"
+          if [ "$status" -eq 0 ]; then
+            echo "No consequential-change rule matched. That is not a judgment that the change is safe." >>"$summary"
+          elif [ "$status" -eq 1 ]; then
+            {
+              echo "## Consequential changes"
+              echo
+              echo "These files matched a risk rule. This summary does not enforce review: require a code owner's review for these paths with CODEOWNERS and branch protection."
+              echo
+              sed 's/^/    /' "$RUNNER_TEMP/risk.out"
+            } >>"$summary"
+            echo "::warning title=Consequential changes::Files matched a risk rule. The job summary lists them. This check approves nothing."
+          else
+            not_classified "ct-risk.py could not classify the change (exit $status); see the log. This is not a pass."
+          fi

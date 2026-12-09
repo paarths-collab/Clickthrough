@@ -206,3 +206,4 @@ and dataset sizes, and provider sandbox results separately from service doubles.
 
 The next flows/checks to run, what unlocks them, elapsed time and observed usage.
 Do not estimate token cost as if it were measured. Respect the user's cap.
+Quote `ct-budget.py status` for tokens and minutes, or write "not measured".
