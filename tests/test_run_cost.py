@@ -151,6 +151,56 @@ class RunCostTests(unittest.TestCase):
             self.assertEqual(data[key], original[key])
         self.assertEqual([p.name for p in self.tmp.iterdir() if p.name.startswith(".run-cost-")], [])
 
+    def test_timeline_dates_tool_calls_and_text_once_each(self):
+        text = {"type": "text", "text": "Sign-up is broken."}
+        log = self.write("raw/s.jsonl", [
+            {"type": "user", "timestamp": "2026-01-01T00:00:00Z", "message": {"role": "user", "content": "go"}},
+            assistant("a", "2026-01-01T00:00:10Z", usage(1), [tool_use("t1", "Bash", command="npm test")]),
+            assistant("a", "2026-01-01T00:00:11Z", usage(1), [tool_use("t1", "Bash", command="npm test")]),
+            tool_result("t1", "2026-01-01T00:00:20Z", "ok"),
+            assistant("b", "2026-01-01T00:01:00Z", usage(1), [text]),
+            assistant("b", "2026-01-01T00:01:01Z", usage(1), [text])])
+        self.write("raw/s/subagents/agent-x.jsonl", [
+            assistant("c", "2026-01-01T00:00:30Z", usage(1),
+                      [tool_use("t2", "mcp__playwright__browser_click", element="Save")])])
+        out = self.cost(log)
+        self.assertEqual([(e["seconds"], e["kind"], e.get("tool")) for e in out["timeline"]],
+                         [(10.0, "tool_use", "Bash"), (30.0, "tool_use", "mcp__playwright__browser_click"),
+                          (60.0, "text", None)])
+        self.assertEqual(out["timeline"][0]["detail"], "npm test")
+        self.assertEqual(out["timeline"][1]["log"], "agent-x.jsonl")
+        self.assertEqual(out["timeline"][2]["detail"], "Sign-up is broken.")
+        self.assertIn("not when the agent learned it", out["timeline_definition"])
+
+    def test_test_executions_are_counted_with_their_outcome(self):
+        def failed(tool_id, at):
+            entry = tool_result(tool_id, at, "1 failing")
+            entry["message"]["content"][0]["is_error"] = True
+            return entry
+        log = self.write("s.jsonl", [
+            assistant("a", "2026-01-01T00:00:00Z", usage(1), [tool_use("t1", "Bash", command="cd app && npm test")]),
+            tool_result("t1", "2026-01-01T00:00:01Z", "ok"),
+            assistant("b", "2026-01-01T00:00:02Z", usage(1),
+                      [tool_use("t2", "Bash", command="node --disable-warning=X --test tests/a.test.js")]),
+            failed("t2", "2026-01-01T00:00:03Z"),
+            assistant("c", "2026-01-01T00:00:04Z", usage(1),
+                      [tool_use("t3", "Bash", command="python3 .clickthrough/bin/ct.py run --flow f -- pytest")]),
+            assistant("d", "2026-01-01T00:00:05Z", usage(1), [tool_use("t4", "Bash", command="ls tests"),
+                                                              tool_use("t5", "Read", file_path="/x/test.js")])])
+        tests = self.cost(log)["test_executions"]
+        self.assertEqual((tests["count"], tests["failed"], tests["unknown"]), (3, 1, 1))
+        self.assertEqual(tests["by_runner"], {"npm test": 1, "node --test": 1, "Clickthrough check": 1})
+        self.assertEqual([c["id"] for c in tests["calls"]], ["t1", "t2", "t3"])
+        out = self.cost(log)
+        self.assertIn("Whether a test was necessary is not in the logs", out["test_executions_definition"])
+
+    def test_models_named_in_the_log_are_counted(self):
+        first = assistant("a", "2026-01-01T00:00:00Z", usage(1))
+        first["message"]["model"] = "model-x"
+        second = assistant("b", "2026-01-01T00:00:01Z", usage(1))
+        out = self.cost(self.write("s.jsonl", [first, second]))
+        self.assertEqual(out["models"], {"model-x": 1})
+
     def test_run_json_is_not_changed_when_tokens_are_unknown(self):
         log = self.write("s.jsonl", [assistant("a", "2026-01-01T00:00:00Z", {"input_tokens": 3})])
         run = self.tmp / "run.json"

@@ -9,10 +9,18 @@ folder is searched for every `*.jsonl` below it. The output is JSON on stdout.
 Nothing is estimated: a token kind that no log reports is null, and a line that
 cannot be parsed is counted in `skipped_lines`.
 
+Besides tokens and time it reports what the logs show about the work itself,
+each with its definition in the output: `models` (the model named by each
+assistant message), `timeline` (every tool call and every piece of assistant
+text, with its time from the start of the run, so a scorer can date when a
+finding was first stated) and `test_executions` (shell commands that ran a
+test runner). Whether a finding is confirmed, or a test was needed, is not in
+the logs: those are decided at scoring time.
+
 Not installed into projects; it is a tool for evaluating the pack itself.
 """
 import argparse
-from datetime import datetime
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
@@ -28,6 +36,31 @@ DEFINITION = ('tokens = message.usage of each assistant message, counted once pe
               'cache_creation = cache_creation_input_tokens, cache_read = cache_read_input_tokens. '
               'total = input + output + cache_creation + cache_read: a plain count with no weighting by price. '
               'Cache reads are cheap per token and usually the largest part, so compare kinds as well as the total.')
+TIMELINE_DEFINITION = (
+    'One entry per tool call (kind tool_use) and per assistant text block (kind text), deduplicated across the '
+    'streamed lines of a message, ordered by the timestamp of the log line that first contains it. seconds is '
+    'measured from the earliest timestamp in all logs. detail is the first %d characters of the text, the Bash '
+    'command, or the file path, URL or pattern the tool was given. result_is_error is true when the tool_result '
+    'has is_error true, false when a result was logged without it, null when no result was logged. The log shows when something was written, not when the '
+    'agent learned it.')
+DETAIL_CHARS = 200
+TEST_RUNNERS = (
+    ('Clickthrough check', r'\bct\.py\s+(?:run|recheck|check|verify)\b|\bct-run-all\.py\b|\bct_quick\.py\s+check\b'),
+    ('npm test', r'\b(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?test\b'),
+    ('node --test', r'\bnode\b[^|;&\n]*\s--test\b'),
+    ('playwright test', r'\bplaywright\s+test\b'),
+    ('pytest', r'\bpytest\b'),
+    ('unittest', r'\bpython3?\s+-m\s+unittest\b'),
+    ('jest, vitest or mocha', r'\b(?:jest|vitest|mocha)\b'),
+    ('go test', r'\bgo\s+test\b'),
+    ('cargo test', r'\bcargo\s+test\b'),
+)
+TEST_DEFINITION = (
+    'A test execution is one Bash tool call whose command matches one of these runners, counted once under the '
+    'first that matches: ' + '; '.join(name for name, _ in TEST_RUNNERS) + '. failed counts those whose tool_result '
+    'has is_error true (Claude Code sets it when the command exits non-zero); unknown counts those with no logged '
+    'result. A test run through a script or alias of another name is not counted. Whether a test was necessary is '
+    'not in the logs: it needs the scorer, or a list of the tests each change affects.')
 SKILL_FILE = re.compile(r'(?:^|[\\/])skills[\\/]([^\\/]+)[\\/]SKILL\.md$')
 NO_PHASE = '(before first skill)'
 
@@ -60,6 +93,21 @@ def phase_start(block):
     return None
 
 
+def detail_of(name, data):
+    """A short description of what a tool was given, for the timeline."""
+    for key in ('command', 'file_path', 'url', 'pattern', 'skill', 'path', 'query', 'description'):
+        if isinstance(data.get(key), str):
+            return data[key][:DETAIL_CHARS]
+    return ''
+
+
+def test_runner(command):
+    for name, pattern in TEST_RUNNERS:
+        if re.search(pattern, command):
+            return name
+    return None
+
+
 def result_bytes(content):
     if isinstance(content, str):
         return len(content.encode('utf-8'))
@@ -87,7 +135,7 @@ def finish_tally(tally):
     return out
 
 
-def read_log(path, messages, results, counts):
+def read_log(path, messages, results, counts, events=None):
     """Fill `messages` (by id, usage merged by maximum) and `results` (by tool_use_id).
 
     Returns the entries of this file as (timestamp, message_key or None) in file order.
@@ -124,9 +172,19 @@ def read_log(path, messages, results, counts):
                     value = usage.get(field)
                     if isinstance(value, int) and not isinstance(value, bool):
                         record['usage'][kind] = max(record['usage'].get(kind, 0), value)
-                for block in message.get('content') if isinstance(message.get('content'), list) else []:
+                if isinstance(message.get('model'), str) and message['model']:
+                    record['model'] = message['model']
+                blocks = message.get('content') if isinstance(message.get('content'), list) else []
+                for number, block in enumerate(blocks):
+                    if events is not None and isinstance(block, dict) and block.get('type') == 'text' \
+                            and isinstance(block.get('text'), str) and block['text'].strip():
+                        events.append((stamp, str(path), 'text', (key, number), None, block['text']))
                     if isinstance(block, dict) and block.get('type') == 'tool_use' \
                             and block.get('id') not in record['tool_ids']:
+                        if events is not None:
+                            data = block.get('input') if isinstance(block.get('input'), dict) else {}
+                            events.append((stamp, str(path), 'tool_use', block.get('id'), str(block.get('name')),
+                                           data))
                         record['tool_ids'].add(block.get('id'))
                         record['tools'].append((block.get('id'), str(block.get('name'))))
                         started = phase_start(block)
@@ -136,16 +194,19 @@ def read_log(path, messages, results, counts):
                 for block in message['content']:
                     if isinstance(block, dict) and block.get('type') == 'tool_result':
                         results.setdefault(block.get('tool_use_id'), result_bytes(block.get('content')))
+                        if events is not None:
+                            events.append((stamp, str(path), 'result', block.get('tool_use_id'), None,
+                                           block.get('is_error') is True))
             entries.append((stamp, key))
     return entries
 
 
 def analyse(paths, gap_seconds):
     counts = {'lines': 0, 'skipped_lines': 0, 'bad_timestamps': 0, 'assistant_without_id': 0}
-    messages, results, owners, per_file = {}, {}, {}, []
+    messages, results, owners, per_file, events = {}, {}, {}, [], []
     for path in paths:
         before = set(messages)
-        entries = read_log(path, messages, results, counts)
+        entries = read_log(path, messages, results, counts, events)
         for key in messages:
             if key not in before:
                 owners[key] = str(path)
@@ -202,6 +263,12 @@ def analyse(paths, gap_seconds):
     def minutes(value):
         return None if value is None else round(value, 2)
 
+    timeline, tests = work_of(events, stamps[0] if stamps else None)
+    models = {}
+    for record in messages.values():
+        if record.get('model'):
+            models[record['model']] = models.get(record['model'], 0) + 1
+
     result = dict(finish_tally(total))
     result.update({
         'token_definition': DEFINITION,
@@ -223,9 +290,53 @@ def analyse(paths, gap_seconds):
                         'counts in each, so by_tool does not sum to the total. result_bytes is the size of '
                         'the text of the tool results returned.',
         'unmatched_result_bytes': unmatched,
+        'models': dict(sorted(models.items())),
+        'models_note': 'Assistant messages per model named in the log (message.model); a message that names no '
+                       'model is not counted.',
+        'timeline': timeline,
+        'timeline_definition': TIMELINE_DEFINITION % DETAIL_CHARS,
+        'test_executions': tests,
+        'test_executions_definition': TEST_DEFINITION,
     })
     result.update(counts)
     return result
+
+
+def work_of(events, start):
+    """The timeline and the test executions from the events read_log collected."""
+    outcome = {}
+    for stamp, _, kind, ident, _, value in events:
+        if kind == 'result':
+            outcome.setdefault(ident, value)
+    seen, timeline = set(), []
+    order = sorted(range(len(events)), key=lambda i: (events[i][0] is None, events[i][0] or 0, i))
+    for index in order:
+        stamp, path, kind, ident, name, value = events[index]
+        mark = (kind, ident if ident is not None else index)
+        if kind == 'result' or mark in seen:
+            continue
+        seen.add(mark)
+        entry = {'seconds': None if stamp is None or start is None else round(stamp - start, 3),
+                 'at': None if stamp is None else datetime.fromtimestamp(stamp, timezone.utc).isoformat(),
+                 'log': Path(path).name, 'kind': kind}
+        if kind == 'text':
+            entry['detail'] = value[:DETAIL_CHARS]
+        else:
+            entry.update(tool=name, id=ident, detail=detail_of(name, value), result_is_error=outcome.get(ident))
+            if name == 'Bash' and isinstance(value.get('command'), str):
+                runner = test_runner(value['command'])
+                if runner:
+                    entry['test_runner'] = runner
+        timeline.append(entry)
+    runs = [e for e in timeline if e.get('test_runner')]
+    by_runner = {}
+    for entry in runs:
+        by_runner[entry['test_runner']] = by_runner.get(entry['test_runner'], 0) + 1
+    tests = {'count': len(runs), 'failed': sum(e['result_is_error'] is True for e in runs),
+             'unknown': sum(e['result_is_error'] is None for e in runs), 'by_runner': dict(sorted(by_runner.items())),
+             'calls': [{k: e[k] for k in ('seconds', 'log', 'id', 'test_runner', 'detail', 'result_is_error')}
+                       for e in runs]}
+    return timeline, tests
 
 
 def update_run_json(path, report):
