@@ -504,7 +504,10 @@ class RecordTest(unittest.TestCase):
                             '--by', 'fixture approver')
             self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
             code, result = self.gate(root, '--require-ready')
-            self.assertEqual((code, result['verdict']), (0, 'READY'), result)
+            # READY names the approval it rests on.
+            self.assertEqual(code, 0, result)
+            self.assertRegex(result['verdict'], r'^READY \(test of F1 \(clickthrough-tests/F1\.py\) changed after its '
+                                                r'flow failed approved by fixture approver on \d{4}-\d{2}-\d{2}\)$')
             self.assertTrue(any('passed after failing on the same product' in w and 'ct-repeat' in w
                                 for w in result['warnings']), result['warnings'])
 

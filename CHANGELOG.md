@@ -190,6 +190,13 @@ record` counts only with `--accept-self-reported-review` (also on
 one that lists nothing examined never counts. `REVIEW.md` asks every reviewer
 to list what it examined.
 
+A READY verdict names the approvals and edits it rests on: each approved
+change to the test of a flow with a failure on record (approver and date), the
+plan approver and date when lower-priority flows fail, and each open bug whose
+severity was lowered below `high` since a ledger snapshot recorded it as
+blocking. `ct-history.py snapshot` now also records every bug's severity and
+status in the ledger when they changed.
+
 ### Migration
 
 Reinstall, convert P0 case cards to structured YAML, fill coverage.yaml, regenerate

@@ -200,6 +200,13 @@ run `snapshot` as often as you like, for example before every prune. Invalid
 receipts are never recorded. The ledger is only ever appended to; nothing in
 this tool edits or deletes a line.
 
+`snapshot` also appends one line with `"kind": "bugs"` holding each bug's
+`severity` and `status` from `bugs.yaml`, whenever they differ from the last
+such line (`bug_severities_recorded` in `--json`). It is not a receipt fact:
+`flows` and `bugs` ignore it, and the readiness gate reads it to name a bug
+whose severity was lowered below `high` since a snapshot recorded it as
+`critical` or `high` ([approved rules](approved-rules.md)).
+
 `flows` and `bugs` merge ledger and live receipts by key. Facts from the ledger
 only (the receipt is gone) are marked `ledger only` in text output and
 `"source": "ledger"` in JSON, bug results say `uses_ledger_only_facts`, and

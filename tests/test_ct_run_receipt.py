@@ -109,7 +109,10 @@ class RealReceiptTest(unittest.TestCase):
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
         code, data = self.gate()
         self.assertEqual(data['flaky'], [], data)
-        self.assertEqual((code, data['verdict']), (0, 'READY'), data)
+        # READY names the approval it rests on.
+        self.assertEqual(code, 0, data)
+        self.assertRegex(data['verdict'], r'^READY \(test of F1 \(clickthrough-tests/F1\.py\) changed after its flow '
+                                          r'failed approved by fixture approver on \d{4}-\d{2}-\d{2}\)$')
 
     def test_editing_a_shared_helper_after_a_real_run_stales_it(self):
         (self.root / 'clickthrough-tests/helpers.py').write_text('X = 2  # now always passes\n')

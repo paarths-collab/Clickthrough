@@ -647,13 +647,31 @@ def failing_flows(flows, not_checked):
     return [str(f.get("id")) for f in flows if f.get("status") in ("fail", "likely_broken") and f.get("id") not in not_checked]
 
 
-def failing_qualifier(flows, not_checked):
-    """What a READY must say about flows that fail below P0 (a READY never hides one)."""
+def failing_qualifier(flows, not_checked, plan_approver=None):
+    """What a READY must say about flows that fail below P0 (a READY never hides one), and whose plan approval
+    set the priorities that let them fail."""
     ids = failing_flows(flows, not_checked)
     if not ids:
         return []
     return [f"{len(ids)} lower-priority flow{'' if len(ids) == 1 else 's'} failing: "
-            + ", ".join(ids[:10]) + (" ..." if len(ids) > 10 else "")]
+            + ", ".join(ids[:10]) + (" ..." if len(ids) > 10 else "")
+            + (f", under the plan approved by {plan_approver}" if plan_approver else "")]
+
+
+def approval_qualifiers(changed, downgrades):
+    """The approvals and edits a READY rests on, by name: each changed test of a flow with a failure on record
+    that a person approved (approver and date), and each bug whose severity was lowered below blocking since a
+    ledger snapshot recorded it as blocking. The gate does not judge who may approve; it says who did."""
+    out = []
+    for c in changed:
+        if c["approved_by"]:
+            what = (f"regression test of {c['bug']} ({c['flow']} {c['test_file']})" if c["bug"]
+                    else f"test of {c['flow']} ({c['test_file']}) changed after its flow failed")
+            out.append(f"{what} approved by {c['approved_by']} on {c['approved_on'] or 'an unknown date'}")
+    for d in downgrades:
+        out.append(f"bug {d['bug']} lowered from {d['from']} to {d['to']} since the ledger snapshot of "
+                   f"{d['recorded_at'][:10]}")
+    return out
 
 
 def not_ready_reasons(bug_list, flows, came_back, not_checked):
@@ -1337,7 +1355,7 @@ def main():
             err(f"{len(failing)} failing flows but no .clickthrough/bugs.yaml: list every bug once there")
 
     # ---- protected gate: a fixed bug back, a changed regression test, a rewritten ledger ----
-    tests_changed, gone, damaged = [], [], []
+    tests_changed, gone, damaged, downgrades = [], [], [], []
     if stage >= 3:
         for line in ([came_back[k] for k in sorted(came_back)] + [way_out[k] for k in sorted(way_out)]
                      + reverted_notes(root, revert_items, bug_list)):
@@ -1356,6 +1374,10 @@ def main():
         tests_changed, notes = regression_tests_changed(root, bug_list, flows, pinned, support)
         for line in notes:
             warn(line)
+        downgrades = load_history().severity_downgrades(Path(root), [b for b in bug_list if isinstance(b, dict)])
+        for d in downgrades:
+            warn(f"bug {d['bug']} is {d['to']} in bugs.yaml, but the ledger snapshot of {d['recorded_at']} recorded it "
+                 f"as {d['from']}: lowering it below blocking lets READY through, so the verdict names it")
         problem = ledger_rewritten(root)
         if problem:
             err(problem)
@@ -1596,12 +1618,13 @@ def main():
                  + ", ".join(unapproved[:15]) + (" ..." if len(unapproved) > 15 else ""))
 
     # ---- plan approval: what runs and what is skipped ---------------------
-    plan_state, plan_gaps = None, []
+    plan_state, plan_gaps, plan_approver = None, [], None
     if stage >= 1:
         scope = plan_scope(data, read_coverage_checks(root))
         plan = approvals.get("plan") or {}
         if plan.get("sha256") == fingerprint(scope):
             plan_state = "approved"
+            plan_approver = f"{plan.get('approved_by') or 'unknown approver'} on {plan.get('approved_on') or 'an unknown date'}"
         else:
             plan_state = "stale" if plan else "not human-approved"
             if plan:
@@ -1928,7 +1951,8 @@ def main():
                 + ("; a review recorded by hand, accepted with --accept-self-reported-review"
                    if any(not r["launched"] for r in counted) else ""))
         if ready:
-            qualifiers += failing_qualifier(flows, not_checked)
+            qualifiers += approval_qualifiers(tests_changed, downgrades)
+            qualifiers += failing_qualifier(flows, not_checked, plan_approver)
         if ready and qualifiers:
             verdict = "READY (" + "; ".join(qualifiers) + ")"
         print(f"Verdict from the registry: {verdict}")
@@ -1969,6 +1993,7 @@ def main():
             "failing_flows": failing_flows(flows, not_checked),
             "fixed_bugs_back": came_back,
             "regression_tests_changed": tests_changed,
+            "severity_lowered": downgrades,
             "not_ready_reasons": not_ready_reasons(bug_list, flows, came_back, not_checked) if verdict.startswith("NOT READY") else [],
             "reviews": reviews,
             **identity(root)}))  # product_sha256 and commit: the tree this verdict describes

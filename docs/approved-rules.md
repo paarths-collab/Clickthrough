@@ -158,7 +158,7 @@ one. If any named flow cannot be approved, nothing is.
 |-----------|--------------------------|
 | Regression test of a fixed bug changed, moved or its helpers changed since a run on record, no matching approval | Warning naming the bug, flow and file, and the verdict cannot be READY: `CANNOT TELL (regression test changed since the fix was proven, not approved by a person: B001 F002 clickthrough-tests/F002.py)`. |
 | Same for a flow that failed on record, no bug marked fixed names it | `CANNOT TELL (test changed since its flow failed, not approved by a person: F002 clickthrough-tests/F002.py)`. |
-| Same, with an approval of the current content | Warning naming who approved it and when; READY is possible. |
+| Same, with an approval of the current content | Warning naming who approved it and when; READY is possible, and the READY verdict names the approval: `READY (regression test of B001 (F002 clickthrough-tests/F002.py) approved by Dana Lee on 2026-01-03)`, or `test of F002 (...) changed after its flow failed approved by ...`. |
 
 `--json` lists them in `regression_tests_changed` (bug, flow, test file, the
 file that proved the fix, the proving run, `changed`, `moved` or
@@ -167,6 +167,25 @@ file that proved the fix, the proving run, `changed`, `moved` or
 record, restoring the old content no longer matches every run either, so only
 an approval clears it; the warning says which applies. `ct-history.py bugs
 --fail-on test_changed` reports the same findings, from the same function.
+
+### What a READY verdict names
+
+The gate does not judge who may approve: an approval is a name and a date, and
+the session that built a change can type any name. So a READY that rests on an
+approval or an edit that unlocked it says so in the verdict line itself:
+
+- each changed test of a flow with a failure on record (or of a fixed bug)
+  that was approved, with approver and date, as above;
+- failing flows below P0, with who approved the plan that set those
+  priorities and when: `READY (1 lower-priority flow failing: F002, under the
+  plan approved by product owner on 2026-01-03)`;
+- each bug that is open or `wont_fix` with a severity below `high` while an
+  earlier `ct-history.py snapshot` recorded it as `critical` or `high`:
+  `bug B007 lowered from high to low since the ledger snapshot of
+  2026-01-02`. `--json` lists these under `severity_lowered`. A snapshot
+  records every bug's severity and status in the ledger whenever they changed
+  since the last one, so a severity lowered before any snapshot recorded it
+  is not seen.
 
 The history these rules read is the live receipts plus the ledger
 (`.clickthrough/history.jsonl`). A ledger record stays when the receipt at its

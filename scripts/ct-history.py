@@ -257,8 +257,70 @@ def ledger_problem(record):
     return None
 
 
+# A ledger line of this kind records each bug's severity and status as bugs.yaml said at a snapshot, so a
+# severity lowered later can be named (the gate's READY verdict does). It is not a receipt fact.
+BUGS_KIND = 'bugs'
+
+
+def bug_states(bugs):
+    """{bug id: {'severity', 'status'}} for the bugs.yaml entries that have a string id."""
+    return {b['id']: {'severity': b.get('severity') if isinstance(b.get('severity'), str) else None,
+                      'status': b.get('status') if isinstance(b.get('status'), str) else None}
+            for b in bugs if isinstance(b, dict) and isinstance(b.get('id'), str) and b['id']}
+
+
+def bug_snapshot_problem(record):
+    states = record.get('bugs')
+    if not isinstance(states, dict) or not all(
+            isinstance(k, str) and isinstance(v, dict) and all(v.get(f) is None or isinstance(v.get(f), str)
+                                                              for f in ('severity', 'status'))
+            for k, v in states.items()):
+        return 'bugs record: bugs is not {id: {severity, status}}'
+    if not isinstance(record.get('snapshot_at'), str) or parse_time(record['snapshot_at']) is None:
+        return 'bugs record: snapshot_at is not a timezone-aware timestamp'
+    return None
+
+
+def read_bug_snapshots(root):
+    """The bug records of the ledger in file order: [{'snapshot_at', 'bugs'}]. Malformed ones are skipped
+    (read_ledger reports them)."""
+    path = root / LEDGER
+    if not os.path.lexists(path) or path.is_symlink() or not path.is_file():
+        return []
+    try:
+        lines = path.read_text(encoding='utf-8').splitlines()
+    except (OSError, ValueError):
+        return []
+    out = []
+    for line in lines:
+        try:
+            record = json.loads(line) if line.strip() else None
+        except ValueError:
+            continue
+        if isinstance(record, dict) and record.get('kind') == BUGS_KIND and not bug_snapshot_problem(record):
+            out.append({'snapshot_at': record['snapshot_at'], 'bugs': record['bugs']})
+    return out
+
+
+def severity_downgrades(root, bugs, blocking=('critical', 'high'), open_states=('open', 'wont_fix')):
+    """Bugs that still block when serious (open, wont_fix) whose severity bugs.yaml now gives below blocking,
+    while a ledger snapshot recorded it as blocking: [{bug, from, to, recorded_at}] (the last such snapshot)."""
+    snapshots = read_bug_snapshots(root)
+    out = []
+    for bug_id, now in sorted(bug_states(bugs).items()):
+        if now['status'] not in open_states or now['severity'] in blocking:
+            continue
+        earlier = [s for s in snapshots if (s['bugs'].get(bug_id) or {}).get('severity') in blocking]
+        if earlier:
+            last = earlier[-1]
+            out.append({'bug': bug_id, 'from': last['bugs'][bug_id]['severity'], 'to': now['severity'],
+                        'recorded_at': last['snapshot_at']})
+    return out
+
+
 def read_ledger(root):
-    """(facts by key, problems). Malformed lines are reported and skipped; the first record for a key wins."""
+    """(facts by key, problems). Malformed lines are reported and skipped; the first record for a key wins.
+    Bug records (kind "bugs") are not facts: they are read by read_bug_snapshots."""
     path = root / LEDGER
     facts, problems = {}, []
     if not os.path.lexists(path):
@@ -276,6 +338,11 @@ def read_ledger(root):
             record = json.loads(line)
         except ValueError:
             problems.append({'line': number, 'problem': 'not valid JSON'})
+            continue
+        if isinstance(record, dict) and record.get('kind') == BUGS_KIND:
+            problem = bug_snapshot_problem(record)
+            if problem:
+                problems.append({'line': number, 'problem': problem})
             continue
         problem = ledger_problem(record)
         if problem:
@@ -638,14 +705,24 @@ def snapshot(root):
                 present += 1
             else:
                 conflicts.append(key)  # append-only: the earlier record stays, and the difference is reported
-        if new:
-            lines = ''.join(json.dumps({'v': 1, **{k: f.get(k) for k in ('key', *FACT_FIELDS, *EXTRA_FIELDS)},
-                                        'snapshot_at': now},
-                                       sort_keys=True) + '\n' for f in new)
+        lines = ''.join(json.dumps({'v': 1, **{k: f.get(k) for k in ('key', *FACT_FIELDS, *EXTRA_FIELDS)},
+                                    'snapshot_at': now},
+                                   sort_keys=True) + '\n' for f in new)
+        # Each bug's severity and status, whenever they differ from the last bug record: a severity lowered
+        # later is then named by the gate.
+        try:
+            states = bug_states(read_bugs(root))
+        except Invalid:
+            states = None
+        recorded = read_bug_snapshots(root)
+        bugs_recorded = bool(states) and (not recorded or recorded[-1]['bugs'] != states)
+        if bugs_recorded:
+            lines += json.dumps({'v': 1, 'kind': BUGS_KIND, 'bugs': states, 'snapshot_at': now}, sort_keys=True) + '\n'
+        if lines:
             stream.write(('\n' if text and not text.endswith('\n') else '') + lines)
     return {'ledger': LEDGER, 'appended': len(new), 'already_in_ledger': present,
             'invalid_receipts_skipped': len(invalid), 'conflicts_not_overwritten': conflicts,
-            'ledger_problems': problems}
+            'ledger_problems': problems, 'bug_severities_recorded': bugs_recorded}
 
 
 # ---- the readiness gate's history rules (ct-check.py uses these; `bugs --fail-on` reports them) ----------

@@ -672,7 +672,7 @@ class CheckTest(unittest.TestCase):
         code, out = self.p1_failure_with_every_check_passed(drop_plan=False)
         result = json.loads(out)
         # Still ready (exit 0, a READY verdict), and the line names the failing flow.
-        self.assertEqual((code, result['verdict']), (0, 'READY (1 lower-priority flow failing: F2)'), out)
+        self.assertEqual((code, result['verdict']), (0, 'READY (1 lower-priority flow failing: F2, under the plan approved by fixture approver on 2026-01-01)'), out)
         self.assertEqual(result['approvals']['plan'], 'approved')
 
     def test_scope_change_stales_the_plan_approval(self):
@@ -1552,7 +1552,8 @@ class FlakyGateTest(unittest.TestCase):
                                                      "a person: F1 t/F1.test.js)"), data)
         code, data = self.check(history_registry(), both(earlier_failure(test_sha256="0" * 64),
                                                          approve_test(by="Dana Lee")))
-        self.assertEqual((code, data["verdict"], data["flaky"]), (0, "READY", []), data)
+        self.assertEqual((code, data["verdict"], data["flaky"]), (0, "READY (test of F1 (t/F1.test.js) changed after its flow failed approved by Dana Lee on "
+                                                      "2026-01-03)", []), data)
 
     def test_a_failure_on_an_older_product_is_not_flaky(self):
         def older(root):
@@ -1755,6 +1756,8 @@ def failed_before_fix(root):
 # Under clickthrough-tests/, so that editing a test does not change the product fingerprint.
 TEST = "clickthrough-tests/F1.py"
 OTHER_TEST = "clickthrough-tests/F2.py"
+# A READY that rests on a person's approval of a changed regression test names it (approver and date).
+APPROVED_REGRESSION = f"READY (regression test of B001 (F1 {TEST}) approved by Dana Lee on 2026-01-03)"
 
 
 def proven_registry():
@@ -1829,7 +1832,7 @@ class ChangedRegressionTestGateTest(unittest.TestCase):
 
     def test_a_persons_approval_of_this_content_lets_it_through_and_is_printed(self):
         code, out = self.check(later_run(content="assert total == 90  # rewritten\n"), approve_test())
-        self.assertEqual((code, self.verdict(out)), (0, "READY"), out)
+        self.assertEqual((code, self.verdict(out)), (0, APPROVED_REGRESSION), out)
         self.assertIn(f"WARN  bug B001: regression test {TEST} of flow F1 differs from the test that ran in run r1; Dana "
                       "Lee approved this test content on 2026-01-03. The gate cannot judge whether the new assertions are "
                       "sound", out)
@@ -1999,10 +2002,40 @@ class LowerPriorityFailureTest(unittest.TestCase):
         reg = copy.deepcopy(BASE)
         reg["flows"].append(dict(copy.deepcopy(P1_FLOW), status="fail", failure_class="SOFTWARE_BUG", finding="no error shown"))
         code, out = self.run_check(reg, files=TWO_TESTS, extra_args=("--require-ready",))
-        self.assertEqual((code, self.verdict(out)), (0, "READY (1 lower-priority flow failing: F2)"), out)
+        self.assertEqual((code, self.verdict(out)), (0, "READY (1 lower-priority flow failing: F2, under the plan approved by fixture "
+                                                     "approver on 2026-01-01)"), out)
         code, out = self.run_check(reg, files=TWO_TESTS, extra_args=("--json",))
         data = json.loads(out)
-        self.assertEqual((data["verdict"], data["failing_flows"]), ("READY (1 lower-priority flow failing: F2)", ["F2"]))
+        self.assertEqual((data["verdict"], data["failing_flows"]),
+                         ("READY (1 lower-priority flow failing: F2, under the plan approved by fixture approver on "
+                          "2026-01-01)", ["F2"]))
+
+
+    def test_a_severity_lowered_below_blocking_since_a_snapshot_is_named(self):
+        reg = copy.deepcopy(BASE)
+        reg["flows"].append(dict(copy.deepcopy(P1_FLOW), status="fail", failure_class="SOFTWARE_BUG",
+                                 finding="no error shown", bug="B7"))
+        bug = {"id": "B7", "title": "no error shown", "severity": "high", "status": "open", "how_known": "ran",
+               "proof": ["README.md"], "flows": ["F2"]}
+
+        def snapshot_then_lower(root):
+            out = subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "ct-history.py"), "snapshot", "--json"],
+                                 cwd=root, capture_output=True, text=True)
+            self.assertEqual(out.returncode, 0, out.stderr)
+            self.assertTrue(json.loads(out.stdout)["bug_severities_recorded"], out.stdout)
+            edit_bug(lambda data: data["bugs"][0].update(severity="low"))(root)
+        code, out = self.run_check(reg, bugs=[bug], files=TWO_TESTS, mutate=snapshot_then_lower,
+                                   extra_args=("--json", "--require-ready"))
+        data = json.loads(out)
+        self.assertEqual(code, 0, data)
+        self.assertRegex(data["verdict"], r"^READY \(bug B7 lowered from high to low since the ledger snapshot of "
+                                          r"\d{4}-\d{2}-\d{2}; 1 lower-priority flow failing: F2, under the plan "
+                                          r"approved by fixture approver on 2026-01-01\)$")
+        self.assertEqual([(d["bug"], d["from"], d["to"]) for d in data["severity_lowered"]], [("B7", "high", "low")])
+        # Without a snapshot that recorded it as high, there is nothing on record to name.
+        code, out = self.run_check(reg, bugs=[dict(bug, severity="low")], files=TWO_TESTS,
+                                   extra_args=("--json", "--require-ready"))
+        self.assertEqual(json.loads(out)["severity_lowered"], [])
 
 
 class LedgerHistoryTest(unittest.TestCase):
@@ -2130,7 +2163,7 @@ class RegressionBaselineTest(unittest.TestCase):
         self.assertIn(f"the shared test helpers that regression test {TEST} of flow F1 may use differ from those of "
                       "run r1", out)
         code, out = self.check(fixed_bug(), failed_before_fix, weaken, later_run(), approve_test(), files=files)
-        self.assertEqual((code, self.verdict(out)), (0, "READY"), out)
+        self.assertEqual((code, self.verdict(out)), (0, APPROVED_REGRESSION), out)
         # An approval given before the helper changed does not cover it.
         code, out = self.check(fixed_bug(), failed_before_fix, approve_test(), weaken, later_run(), files=files)
         self.assertEqual(code, 2, out)
@@ -2451,7 +2484,7 @@ class GateAndHistoryAgreeTest(unittest.TestCase):
     def test_an_approved_test_change_is_not_test_changed_in_either(self):
         gate, verdict, code, out = self.history(failed_before_fix, later_run(content="assert total == 90\n"),
                                                 approve_test(), fail_on="test_changed")
-        self.assertEqual((gate, verdict), (0, "READY"))
+        self.assertEqual((gate, verdict), (0, APPROVED_REGRESSION))
         self.assertEqual(code, 0, out)
         self.assertIn("Dana Lee approved this test content", out)
 
@@ -2643,7 +2676,7 @@ class ApproveSeveralTestsTest(unittest.TestCase):
         code, out = self.check(self.approve("--all-changed", seen=seen))
         self.assertEqual(seen["code"], 0, seen["out"])
         self.assertIn(f"test of F1 approved by Dana Lee on 2026-01-03: {TEST}", seen["out"])
-        self.assertEqual((code, self.verdict(out)), (0, "READY"), out)
+        self.assertEqual((code, self.verdict(out)), (0, APPROVED_REGRESSION), out)
 
     def test_several_ids_are_approved_together_or_not_at_all(self):
         seen = {}
@@ -2655,7 +2688,7 @@ class ApproveSeveralTestsTest(unittest.TestCase):
         seen = {}
         code, out = self.check(self.approve("F1", "F1", seen=seen))
         self.assertEqual((seen["code"], list(seen["tests"])), (0, ["F1"]), seen["out"])
-        self.assertEqual((code, self.verdict(out)), (0, "READY"), out)
+        self.assertEqual((code, self.verdict(out)), (0, APPROVED_REGRESSION), out)
 
     def test_ids_and_all_changed_are_not_given_together(self):
         seen = {}
