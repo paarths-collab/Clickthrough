@@ -244,9 +244,11 @@ for keep in flows.yaml tool-gaps.md bugs.yaml coverage.yaml; do
 done
 
 ignore="$project/.gitignore"
-# Run logs can contain secrets; .results/ is the test tool's scratch output.
-for line in '.clickthrough/runs/' '.clickthrough/proof/' '.clickthrough/complaints/' '.clickthrough-backups/' '.ct-install.lock' 'clickthrough-tests/.results/'; do
-  if [ -f "$ignore" ] && grep -qxF "$line" "$ignore"; then
+# Run logs can contain secrets; .results/ is the test tool's scratch output and saved sign-in
+# state; stack/env.test holds the local test values (its committed twin, env.test.example, holds names only).
+for line in '.clickthrough/runs/' '.clickthrough/proof/' '.clickthrough/complaints/' '.clickthrough-backups/' '.ct-install.lock' 'clickthrough-tests/.results/' 'clickthrough-tests/stack/env.test'; do
+  # A line may end in CRLF (git still applies it), so match it with or without the carriage return.
+  if [ -f "$ignore" ] && grep -qxF -e "$line" -e "$line"$'\r' "$ignore"; then
     echo "ignore   -> .gitignore already has $line"
   else
     if [ -s "$ignore" ] && [ -n "$(tail -c1 "$ignore")" ]; then printf '\n' >> "$ignore"; fi

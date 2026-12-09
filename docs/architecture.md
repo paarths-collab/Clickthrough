@@ -174,7 +174,8 @@ data validated, not that the product is ready.
 | `.clickthrough-backups/` | Files the installer replaced. |
 
 `install.sh` adds Git ignore rules for `runs/`, `proof/`, `complaints/`,
-`.clickthrough-backups/`, the installer lock and `clickthrough-tests/.results/`.
+`.clickthrough-backups/`, the installer lock, `clickthrough-tests/.results/` and
+`clickthrough-tests/stack/env.test`, in every mode.
 
 ## Trust boundaries stated in the code and docs
 
