@@ -197,6 +197,12 @@ severity was lowered below `high` since a ledger snapshot recorded it as
 blocking. `ct-history.py snapshot` now also records every bug's severity and
 status in the ledger when they changed.
 
+`ct.py run` records in the receipt the project files outside the tests folder
+that the test imports (read statically, with their hashes, and the files whose
+imports cannot be followed). For a flow with a failure on record, a change in
+those files after the failure is held like a changed shared helper: CANNOT TELL
+until a person approves the test. The ledger keeps their combined hash.
+
 ### Migration
 
 Reinstall, convert P0 case cards to structured YAML, fill coverage.yaml, regenerate

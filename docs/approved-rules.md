@@ -145,8 +145,23 @@ person reads the change and approves it:
 python3 .clickthrough/bin/ct-approve.py test F002 --by "product owner, after reading the diff"
 ```
 
-This pins the test file, its SHA-256 and the hash of the shared helpers, with
-approver and date, in `.clickthrough/approvals.yaml` under `tests`. A pin of
+A test can also import code from outside the tests folder (a `testutils/`
+package, or product code). `ct.py run` records in the receipt the project files
+the test imports, directly or through other files, that lie outside the tests
+folders, each with its hash (`test_imports`), their combined hash
+(`test_imports_sha256`, kept in the ledger too) and the files whose imports
+cannot be followed (`test_imports_unresolved`). It reads them statically, with
+the same import reading `ct-affected.py` uses; nothing is executed. Only for a
+flow with a failure on record: when those files now differ from what any run of
+it on record imported, the change is held like a changed shared helper:
+`CANNOT TELL (test changed since its flow failed, not approved by a person:
+...)` until a person approves the test. A flow with no failure on record is
+not held for it. Product code the test imports counts too, so a fix in a module
+the test imports needs the same approval.
+
+This pins the test file, its SHA-256, the hash of the shared helpers and the
+hash of the files it imports from outside the tests folder, with approver and
+date, in `.clickthrough/approvals.yaml` under `tests`. A pin of
 other content does not count, so editing the test or a helper again needs a
 new approval. A shared helper change touches every flow that uses it: one
 person approves them in one command, naming each flow
@@ -162,7 +177,7 @@ one. If any named flow cannot be approved, nothing is.
 
 `--json` lists them in `regression_tests_changed` (bug, flow, test file, the
 file that proved the fix, the proving run, `changed`, `moved` or
-`helpers_changed`, and
+`helpers_changed` or `imports_changed`, and
 `approved_by`/`approved_on` or null). Once a run with the edited content is on
 record, restoring the old content no longer matches every run either, so only
 an approval clears it; the warning says which applies. `ct-history.py bugs
@@ -263,3 +278,13 @@ touches, which card a surface or goal points to, and which goal a flow
 serves all change which cases count as P0, and none of them is in a pin.
 Review changes to `flows.yaml` in the pull request like code. Nothing here
 checks that the approver named in `--by` is real or entitled to approve.
+
+The imports a test reaches outside the tests folder are read, not observed.
+An import by a computed name (`importlib.import_module(name)`, `__import__`
+of a variable, `runpy`), a file loaded with `exec` or `open`, a subprocess,
+`sys.path` changes the reading cannot see, and imports in languages the
+reading does not know (JavaScript and style sheets outside the tests folder
+are read; others are not) are not followed. A file that loads code that way is
+listed in the receipt's `test_imports_unresolved` with the reason, and what it
+loads is not hashed, so a change there is not held. A module name that could
+mean several project files counts as all of them.

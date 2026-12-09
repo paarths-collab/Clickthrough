@@ -79,7 +79,7 @@ _spec.loader.exec_module(check)
 yaml = check.yaml
 # The comment-keeping, parse-verified text edit of flows.yaml (ct_core.save_result_in_place)
 # only edits flows, so the case edit below reuses its helpers rather than copying them.
-from ct_core import UnsafeEdit, _inline, _node_end, content_digest, content_digests, identity, support_digest  # noqa: E402  (ct-check already put scripts/ on sys.path)
+from ct_core import UnsafeEdit, _inline, _node_end, content_digest, content_digests, identity, support_digest, test_imports  # noqa: E402  (ct-check already put scripts/ on sys.path)
 
 
 def write_atomic(path, text):
@@ -424,7 +424,10 @@ def test_approval_status(root, registry, approvals, changes=None):
             continue
         gate = pinned_now.get(fid)
         helpers_checked = gate["helpers_differ"] if gate else bool(pin.get("test_support_sha256"))
-        problem = history.test_pin_problem(pin, flow.get("test_file"), currents or set(), supports, helpers_checked)
+        imports = None
+        if (gate.get("imports_differ") if gate else bool(pin.get(history.IMPORTS_FIELD))) and currents is not None:
+            imports = test_imports(root, flow.get("test_file"))["sha256"]
+        problem = history.test_pin_problem(pin, flow.get("test_file"), currents or set(), supports, helpers_checked, imports)
         if problem is None:
             status = "current"
         elif problem in ("no_approver", "test_file_changed") or currents is not None:
@@ -501,6 +504,7 @@ def print_list(data):
                  "no_approver": "NOT CURRENT: no approver is recorded, so the gate does not count it",
                  "test_unreadable": "cannot tell: the test file cannot be read",
                  "helpers_changed": "NOT CURRENT: the shared test helpers changed since",
+                 "imports_changed": "NOT CURRENT: the files outside the tests folder that the test imports changed since",
                  "test_file_changed": "NOT CURRENT: the flow names another test file now",
                  "test_missing": "NOT CURRENT: the test file is gone",
                  "flow_missing": "NOT CURRENT: the flow is no longer in flows.yaml"}[t["status"]]
@@ -523,7 +527,9 @@ def approve_test(root, registry, approvals, flow_id, by, on):
         return f"flow {flow_id} has no test file to approve: {exc}"
     # The shared helpers too: a regression test can be weakened through a helper it calls.
     pin = {"test_file": test_file, "test_sha256": content_digest(path),
-           "test_support_sha256": support_digest(root, registry), "approved_by": by, "approved_on": on}
+           "test_support_sha256": support_digest(root, registry),
+           # and what it imports from outside the tests folder, which a flow with a failure on record is held to
+           "test_imports_sha256": test_imports(root, test_file)["sha256"], "approved_by": by, "approved_on": on}
     tests = approvals.get("tests")
     if tests is None:
         tests = approvals["tests"] = {}

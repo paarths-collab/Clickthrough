@@ -823,7 +823,7 @@ class ImportGraph:
     recorded so that the caller widens instead of narrowing.
     """
 
-    def __init__(self, project, changed, is_test_path, test_files=(), names=None):
+    def __init__(self, project, changed, is_test_path, test_files=(), names=None, read_all=True):
         self.project = project
         self.files = (listed_files(project) if names is None else names) | {
             p for p in changed if not p.startswith("../")}
@@ -845,6 +845,8 @@ class ImportGraph:
         self.read = set()
         self.packages, self.dependencies, self.alias_files = {}, set(), []
         self.read_config()
+        if not read_all:
+            return  # the caller reads the files it reaches (imported_files)
         for path in sorted(self.files):
             if set(PurePosixPath(path).parts) & (OWN - TEST_DIRS) and path not in self.test_files \
                     and not in_scope(path, self.scopes):
@@ -1017,15 +1019,18 @@ class ImportGraph:
                     if parts and name != "*":
                         self.add(self.by_name, ".".join(parts + [name]), path)
 
-    def importers(self, node):
+    def importers(self, node, wild=True):
+        """Files that may import `node`. With wild=False, only those whose import of it was read: not the
+        opaque test files that may load any file."""
         found = set(self.by_path.get(node, ()))
         if node.endswith(JS_IMPORTABLE):
             found |= self.by_stem.get(stem_of(node), set()) | self.by_stem.get(node, set())
         if node.endswith(".py"):
             for name in python_dotted_suffixes(node):
                 found |= self.by_name.get(name, set())
-            found |= self.wild_py
-        else:
+            if wild:
+                found |= self.wild_py
+        elif wild:
             found |= self.wild_js
         for folder, importers in self.by_dir.items():
             if folder in ("", ".") or node.startswith(folder + "/"):
@@ -1057,6 +1062,29 @@ class ImportGraph:
         if loaders:
             return f"may be loaded by {loaders[0]}, which {self.opaque[loaders[0]]}"
         return None
+
+
+def imported_files(project, test_file, names=None):
+    """(sorted project files `test_file` imports, directly or through other files, {file: why what it loads
+    cannot be followed}) by the same static reading ImportGraph does for `ct-affected.py`. Nothing is executed.
+
+    A name that may mean several files (a Python module name, a path without its extension) counts as all of
+    them. What a file loads by a computed name, and imports in other languages, are not followed: the files
+    that do so are returned with the reason."""
+    project = Path(project)
+    graph = ImportGraph(project, set(), lambda path: False, (test_file,), names=names, read_all=False)
+    if test_file not in graph.files:
+        graph.files.add(test_file)
+    graph.read_file(test_file)
+    reached = {test_file}
+    while True:
+        new = sorted(f for f in graph.files - reached if graph.importers(f, wild=False) & reached)
+        if not new:
+            break
+        for path in new:
+            reached.add(path)
+            graph.read_file(path)
+    return sorted(reached - {test_file}), {p: r for p, r in graph.opaque.items() if p in reached}
 
 
 def imported_by(chain, opaque=None):

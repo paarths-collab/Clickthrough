@@ -27,7 +27,7 @@ try:
     from ct_core import (atomic_json, digest, identity, flow_digest, local_file, redact, SECRET_TEXT, ARTIFACT_TYPES,
                          EXECUTED, evidence_errors, read_registry, run_guard, assertion_problem, hash_artifacts, run_inputs, result_fields,
                          registry_lock, interrupts_held, unblock_interrupts, save_result_in_place, support_digest, NOT_CHECKED,
-                         command_binding, interpreter_word, content_digest, code_loading_env, registry_shape_problem, BINDING_DOC, target_url, TRACE_RULES, trace_rules_problem, run_trace_rules)
+                         command_binding, interpreter_word, content_digest, code_loading_env, test_imports, registry_shape_problem, BINDING_DOC, target_url, TRACE_RULES, trace_rules_problem, run_trace_rules)
     CORE_ERROR = None
 except (ImportError, SyntaxError) as exc:  # a damaged install: doctor reports it instead of a traceback
     CORE_ERROR = exc
@@ -446,6 +446,12 @@ def main():
     test_hash = content_digest(test)
     # Shared helpers, fixtures and configuration next to the tests: the receipt goes stale when they change.
     support_hash = support_digest(root, registry)
+    # Project files outside the tests folder that the test imports (docs/approved-rules.md): hashed before it runs.
+    try:
+        imports = test_imports(root, flow.get('test_file'))
+    except Exception as exc:  # a reading failure must not stop the run; it is recorded as not followed
+        imports = {'files': {}, 'sha256': None,  # nothing to compare with later
+                   'unresolved': [{'path': flow.get('test_file'), 'reason': f'imports could not be read: {exc}'}]}
     attempt = root / '.clickthrough/runs' / args.run_id / 'evidence' / uuid.uuid4().hex
     attempt.mkdir(mode=0o700)
     assertion_path = attempt / 'assertions.json'
@@ -549,7 +555,9 @@ def main():
     artifacts = hash_artifacts(root, paths)
     receipt = {'version': 1, 'evidence_source': EXECUTED, 'flow_id': args.flow, 'run_id': args.run_id, **source,
                'flow_sha256': flow_digest(flow), 'test_file': flow['test_file'], 'test_sha256': test_hash,
-               'test_support_sha256': support_hash, 'command': command, 'test_file_in_command': names_test,
+               'test_support_sha256': support_hash,
+               'test_imports': imports['files'], 'test_imports_sha256': imports['sha256'],
+               'test_imports_unresolved': imports['unresolved'], 'command': command, 'test_file_in_command': names_test,
                # A program given with a path binds only as the interpreter that ran ct.py: say which one that was,
                # so the gate (perhaps started by another interpreter) can tell.
                **({'ct_interpreter': sys.executable} if any(('/' in w or os.sep in w) and interpreter_word(root, w)

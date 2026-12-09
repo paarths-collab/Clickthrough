@@ -241,6 +241,39 @@ def support_files(root, registry=None):
             and os.path.normpath(name) not in own and not (root / name).is_dir()]
 
 
+def test_imports(root, test_file, names=None):
+    """What a flow's test imports from the project outside the audit's own folders (OWN), directly or through
+    other files, read statically with ct-affected.py's import reading (nothing is executed):
+    {'files': {path: content sha256}, 'sha256': hash of that map (also when it is empty),
+    'unresolved': [{'path', 'reason'}] for files whose loads cannot be followed (a computed module name)}.
+    Imports in languages that reading does not know are not seen. A receipt records these, so a helper
+    outside clickthrough-tests/ that changed after a flow failed is noticed like a changed shared helper."""
+    import importlib.util
+    root = Path(root)
+    spec = importlib.util.spec_from_file_location('ct_affected_imports', Path(__file__).resolve().with_name('ct-affected.py'))
+    affected = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(affected)
+    test_file = Path(os.path.normpath(test_file)).as_posix()
+    if names is None:
+        # The product files (a plain walk outside Git) and the flow test folders' own files, through which a
+        # test may reach a file outside them.
+        names = set(product_files(root))
+        for folder in ('clickthrough-tests', 'userflow-tests'):
+            for directory, dirs, files in os.walk(root / folder):
+                dirs[:] = [d for d in dirs if d not in GENERATED]
+                names.update((Path(directory) / f).relative_to(root).as_posix() for f in files)
+    files, opaque = affected.imported_files(root, test_file, names=names)
+    found = {}
+    for name in files:
+        path = root / name
+        if own_path(name) or path.is_symlink() or not path.is_file():
+            continue
+        found[name] = content_digest(path)
+    total = hashlib.sha256(json.dumps(found, sort_keys=True).encode()).hexdigest()
+    return {'files': found, 'sha256': total,
+            'unresolved': [{'path': p, 'reason': r} for p, r in sorted(opaque.items())]}
+
+
 def support_digest(root, registry, raw=False):
     """Hash of the test support files (support_files), line endings normalised (raw: byte for byte, as
     receipts written before recorded it). A receipt records it as `test_support_sha256`, so a changed shared

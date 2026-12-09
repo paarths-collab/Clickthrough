@@ -145,8 +145,9 @@ since the fix: review the diff`. Precedence is `missing`, then `unknown`, then
 a hash but no file path, so `moved` cannot be detected for it; the hash is
 still compared. Snapshot also records, outside the fields compared with the
 receipt, whether a failing receipt only recorded steps that could not run
-(`not_checked`) and the hash of the shared test helpers (`test_support_sha256`),
-so both survive pruning. A `flows.yaml` that cannot be parsed makes `bugs`
+(`not_checked`), the hash of the shared test helpers (`test_support_sha256`)
+and the hash of the files the test imports from outside the tests folder
+(`test_imports_sha256`), so they survive pruning. A `flows.yaml` that cannot be parsed makes `bugs`
 exit 1.
 
 ### Gating on fixes

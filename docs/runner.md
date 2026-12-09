@@ -460,6 +460,11 @@ One policy applies to reports and CI:
   excluded) that matches no code-map item and no product file is a warning,
   listed in `--json` as `unmatched_covers`: the code moved or was deleted, so
   update `covers` or retire the surface. It does not make any receipt wrong.
+- `ct.py run` records the project files outside the tests folders that the
+  test imports, read statically (`test_imports`, `test_imports_sha256`,
+  `test_imports_unresolved`). They do not make a receipt stale: the product
+  fingerprint covers them. For a flow with a failure on record a change in
+  them needs a person's approval ([approved rules](approved-rules.md)).
 - A receipt is stale when the shared test support changed: `ct.py run`
   records `test_support_sha256`, the hash of every file under
   `clickthrough-tests/` and `userflow-tests/` that Git does not ignore,

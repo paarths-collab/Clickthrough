@@ -16,7 +16,7 @@ import test_ct_lifecycle  # noqa: E402  (its ready_project installs a project an
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / 'scripts'))
-from ct_core import command_binding, command_runs_test_file, read_registry, support_digest  # noqa: E402
+from ct_core import command_binding, command_runs_test_file, identity, read_registry, support_digest  # noqa: E402
 
 
 class RealReceiptTest(unittest.TestCase):
@@ -520,6 +520,114 @@ class RealReceiptTest(unittest.TestCase):
                 else:
                     self.assertIn(name, out.stderr)
                     self.assertIs(self.receipt()['test_file_in_command'], False)
+
+
+
+class TestImportsReadingTest(unittest.TestCase):
+    """ct_core.test_imports reads statically, through files in the tests folder, and names what it cannot follow."""
+
+    def test_imports_are_followed_through_the_tests_folder_and_loads_by_a_computed_name_are_named(self):
+        from ct_core import test_imports
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            files = {'clickthrough-tests/F1.py': 'import helpers\n', 'clickthrough-tests/helpers.py': 'from lib import util\n',
+                     'lib/__init__.py': '', 'lib/util.py': 'X = 1\n', 'lib/other.py': 'Y = 2\n',
+                     'clickthrough-tests/F2.py': 'import importlib\nimportlib.import_module("lib." + "other")\n'}
+            for name, text in files.items():
+                (root / name).parent.mkdir(parents=True, exist_ok=True)
+                (root / name).write_text(text)
+            found = test_imports(root, 'clickthrough-tests/F1.py')
+            self.assertEqual(sorted(found['files']), ['lib/__init__.py', 'lib/util.py'])
+            self.assertEqual(found['unresolved'], [])
+            before = found['sha256']
+            (root / 'lib/util.py').write_text('X = 2\n')
+            self.assertNotEqual(test_imports(root, 'clickthrough-tests/F1.py')['sha256'], before)
+            dynamic = test_imports(root, 'clickthrough-tests/F2.py')
+            self.assertEqual(dynamic['files'], {})
+            self.assertEqual([u['path'] for u in dynamic['unresolved']], ['clickthrough-tests/F2.py'])
+            self.assertIn('computed name', dynamic['unresolved'][0]['reason'])
+
+class ImportedHelperOutsideTestsTest(unittest.TestCase):
+    """A flow's test may import a helper from outside the tests folder (testutils/). The receipt records what it
+    imports, and for a flow with a failure on record a change there needs a person's approval, like a changed
+    shared helper in the tests folder (docs/approved-rules.md)."""
+    Lifecycle = test_ct_lifecycle.LifecycleTest
+    call, install, git, ready_project = Lifecycle.call, Lifecycle.install, Lifecycle.git, Lifecycle.ready_project
+    run_flow, gate, flow, receipt = RealReceiptTest.run_flow, RealReceiptTest.gate, RealReceiptTest.flow, RealReceiptTest.receipt
+    STRICT = 'def good(value):\n    return value == "correct"\n'
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.ct, self.runner, self.run_id = self.ready_project(
+            self.root, files={'testutils/__init__.py': '', 'testutils/checks.py': self.STRICT})
+        test = self.root / 'clickthrough-tests/F1.py'
+        test.write_text(test.read_text().replace("passed':value=='correct'", "passed':good(value)").replace(
+            "from pathlib import Path\n", "from pathlib import Path\nsys.path.insert(0, '.')\nfrom testutils.checks import good\n"))
+        # Only runs of this test are history: the run of the test ready_project wrote is removed.
+        import shutil
+        shutil.rmtree(self.root / '.clickthrough/runs' / self.run_id)
+        self.new_run()
+        self.assertEqual(self.run_flow().returncode, 0)
+
+    def new_run(self):
+        # A product change (testutils/ is product) needs a fresh inventory and a new run.
+        # (written the way ready_project writes them)
+        source = identity(self.root)
+        inventory = self.ct / 'inventory.json'
+        inventory.write_text(json.dumps(dict(json.loads(inventory.read_text()), **source)))
+        registry = yaml.safe_load((self.ct / 'flows.yaml').read_text())
+        registry['inventory_review'].update(source)
+        (self.ct / 'flows.yaml').write_text(yaml.safe_dump(registry))
+        out = self.call(self.root, 'bash', str(self.ct / 'bin/new-run.sh'), '--project', str(self.root), '--mode', 'continue')
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.run_id = Path(out.stdout.strip()).name
+
+    def rerun_after(self, change):
+        change()
+        self.new_run()
+        return self.run_flow()
+
+    def fail_then_weaken(self):
+        self.run_flow(env=dict(os.environ, CT_FIXTURE_CRASH='1'))
+        self.assertEqual(self.receipt()['status'], 'fail')
+        out = self.rerun_after(lambda: (self.root / 'testutils/checks.py').write_text('def good(value):\n    return True\n'))
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+
+    def test_the_receipt_records_what_the_test_imports_from_outside_the_tests_folder(self):
+        receipt = self.receipt()
+        self.assertEqual(sorted(receipt['test_imports']), ['testutils/__init__.py', 'testutils/checks.py'])
+        self.assertRegex(receipt['test_imports_sha256'], '^[0-9a-f]{64}$')
+        self.assertEqual(receipt['test_imports_unresolved'], [])
+
+    def test_a_helper_outside_the_tests_folder_weakened_after_a_failure_needs_a_persons_approval(self):
+        self.fail_then_weaken()
+        code, data = self.gate()
+        self.assertEqual(code, 2, data)
+        self.assertEqual(data['verdict'], 'CANNOT TELL (test changed since its flow failed, not approved by a person: '
+                                          'F1 clickthrough-tests/F1.py)', data)
+        self.assertTrue(any('the files outside the tests folder that test clickthrough-tests/F1.py of flow F1 imports '
+                            'differ from those of run' in w for w in data['warnings']), data['warnings'])
+        out = self.call(self.root, sys.executable, str(self.ct / 'bin/ct-approve.py'), 'test', 'F1', '--by', 'fixture approver')
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        code, data = self.gate()
+        self.assertEqual(code, 0, data)
+        self.assertRegex(data['verdict'], r'^READY \(test of F1 \(clickthrough-tests/F1\.py\) changed after its flow '
+                                          r'failed approved by fixture approver on ')
+        # An approval given before the imported helper changed again does not cover it.
+        out = self.rerun_after(lambda: (self.root / 'testutils/checks.py').write_text('def good(value):\n    return len(value) > 0\n'))
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        code, data = self.gate()
+        self.assertEqual(code, 2, data)
+        self.assertTrue(data['verdict'].startswith('CANNOT TELL (test changed since its flow failed'), data['verdict'])
+
+    def test_without_a_failure_on_record_a_changed_imported_helper_is_not_held(self):
+        out = self.rerun_after(lambda: (self.root / 'testutils/checks.py').write_text(
+            'def good(value):\n    return value in ("correct", "right")\n'))
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        code, data = self.gate()
+        self.assertEqual((code, data['verdict']), (0, 'READY'), data)
 
 
 class ToolCacheIdentityTest(unittest.TestCase):
