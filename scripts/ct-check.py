@@ -21,7 +21,7 @@ and log a tool gap.
 import argparse
 import builtins
 from ct_core import (AGENT_REPORTED, BROWSER_CLOCK_ONLY, visual_flag_options, CAPTURE_TYPES, CATEGORIES, TRACE_RULES, trace_rules_outcome,
-                     trace_rules_problem, EXECUTED, command_binding, BINDING_DOC, ENV_UNBOUND, content_digests, digest, redact, identity, evidence_errors,
+                     trace_rules_problem, EXECUTED, command_binding, command_names_file, BINDING_DOC, ENV_UNBOUND, content_digests, digest, redact, identity, evidence_errors,
                      executed_failures, item_pattern, load_review, local_file, match_pattern, unchecked_reasons,
                      observation, product_files, read_receipt, receipt_source, support_digests, surface_patterns)
 import hashlib
@@ -964,6 +964,7 @@ def main():
     unbound = []  # flows whose executed receipt does not record the test helpers it ran with (an error, from evidence_errors)
     flaky = []  # executed passes of a flow that also failed on the same product and test (docs/flaky.md)
     command_unbound = {}  # flow id -> the command of its executed pass, which does not name the flow's test file
+    refused_form = {}  # flow id -> why a command that names the flow's test file is not bound (an option, a shape)
     env_unbound = {}  # flow id -> why: its pass ran in an environment that can load other code before the test
     suite_commands = []  # executed passes run with --suite-command: the command names no test file, by declaration
     failed_on_record = set()  # flows with an executed failure on record that observed something (any product)
@@ -1082,6 +1083,11 @@ def main():
                             env_unbound[fid] = redact(binding)
                             warn(f"{fid}: pass is not bound to its test: {redact(binding)}; it does not show that test "
                                  f"passed. Rerun it with those variables unset ({BINDING_DOC})")
+                        elif command_names_file(root, receipt.get("command"), receipt.get("test_file")):
+                            refused_form[fid] = redact(binding)
+                            warn(f"{fid}: pass ran {command_unbound[fid]!r}, which names the flow's test file "
+                                 f"{receipt.get('test_file')} in a form the gate does not bind ({redact(binding)}); it "
+                                 f"does not show that test passed. Change the command as that says ({BINDING_DOC})")
                         else:
                             warn(f"{fid}: pass ran {command_unbound[fid]!r}, which does not name the flow's test file "
                                  f"{receipt.get('test_file')} in a form the gate binds ({redact(binding)}); it does not "
@@ -1956,12 +1962,17 @@ def main():
                            + "; rerun them with --target local, or accept them with --accept-deployed-target)")
         if ready and command_unbound:
             ready = False
-            listing = sorted(str(k) for k in command_unbound if k not in env_unbound)
+            listing = sorted(str(k) for k in command_unbound if k not in env_unbound and k not in refused_form)
             parts = []
             if listing:
                 parts.append("passes from a command that does not run the flow's test file: "
                              + ", ".join(listing[:10]) + (" ..." if len(listing) > 10 else "")
                              + "; rerun them with the test file in the command")
+            if refused_form:
+                ids = sorted(refused_form)
+                parts.append("passes from a command that names the flow's test file in a form the gate does not bind: "
+                             + "; ".join(f"{fid} ({refused_form[fid]})" for fid in ids[:5])
+                             + (" ..." if len(ids) > 5 else "") + "; change the command as that says and rerun them")
             if env_unbound:
                 names = sorted({v for why in env_unbound.values() for v in re.findall(r"\b[A-Z_][A-Z0-9_]+\b", why.split(
                     " sets ", 1)[-1].split(", which", 1)[0])})

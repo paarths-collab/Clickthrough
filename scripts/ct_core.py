@@ -861,6 +861,22 @@ RUNNER_SPECS = {
 }
 
 
+def command_names_file(root, command, test_file):
+    """Whether a word of a recorded command is the flow's test file, bound or not: an unbound command that names
+    it needs a change of option or shape, not the file named."""
+    if not isinstance(command, list) or not isinstance(test_file, str) or not test_file:
+        return False
+    root = Path(root).resolve()
+    for word in command:
+        if isinstance(word, str) and word and not word.startswith('-'):
+            try:
+                if (root / word).resolve() == (root / test_file).resolve():
+                    return True
+            except (OSError, RuntimeError, ValueError):
+                continue
+    return False
+
+
 def command_runs_test_file(root, command, test_file):
     """Whether a recorded command runs the flow's test file, so its result is evidence for that file."""
     return command_binding(root, command, test_file) is None

@@ -183,7 +183,10 @@ before the test `ct.py run` also deletes the compiled files in the project's
 or a virtual environment); a file it cannot delete refuses the run. A test
 file run as its own program whose first line gives Python `-E`, `-I` or another
 option the `python3 FILE` shape does not accept no longer binds either, and the
-reason for an unbound `-E`, `-I` or `-O` says what to change.
+reason for an unbound `-E`, `-I` or `-O` says what to change. A command that
+names the flow's test file in a form the gate does not bind gets a runner
+warning and a verdict that give that reason and say to change the command, not
+to name the test file or pass `--suite-command`.
 
 A pass recorded with `ct.py run --suite-command` (through `ct.py run`,
 `ct-parallel.py`, `ct-run-all.py` or `ct-repeat.py --record`) no longer counts

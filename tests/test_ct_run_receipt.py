@@ -351,6 +351,26 @@ class RealReceiptTest(unittest.TestCase):
         return self.call(self.root, sys.executable, self.runner, 'run', '--flow', 'F1', '--run-id', self.run_id, '--target',
                          'local', '--environment', 'local fixture v1', *extra, '--update', '--', *command)
 
+    def test_a_command_that_names_the_test_file_in_a_refused_form_says_what_to_change(self):
+        # python3 -I names the test file, so the next step is to change the option, not to name the file or to
+        # pass --suite-command.
+        out = self.call(self.root, sys.executable, self.runner, 'run', '--flow', 'F1', '--run-id', self.run_id, '--target',
+                        'local', '--environment', 'local fixture v1', '--update', '--', sys.executable, '-I',
+                        'clickthrough-tests/F1.py')
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn("'-I' is not an accepted option", out.stderr)
+        self.assertIn('drop it, or use -B', out.stderr)
+        self.assertNotIn('--suite-command', out.stderr)
+        self.assertNotIn('does not name', out.stderr)
+        code, data = self.gate()
+        self.assertEqual(code, 2, data)
+        self.assertTrue(data['verdict'].startswith(
+            "CANNOT TELL (passes from a command that names the flow's test file in a form the gate does not bind: "
+            "F1 ('-I' is not an accepted option of "), data['verdict'])
+        self.assertTrue(data['verdict'].endswith("drop it, or use -B); change the command as that says and rerun them)"),
+                        data['verdict'])
+        self.assertFalse(any('does not name the flow' in w for w in data['warnings']), data['warnings'])
+
     def test_a_pass_from_a_command_that_does_not_run_the_flows_test_file_is_not_ready(self):
         # The flow keeps test_file F1.py, but the command runs another, trivial file.
         out = self.run_command(sys.executable, self.TRIVIAL)

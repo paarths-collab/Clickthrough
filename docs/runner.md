@@ -308,7 +308,14 @@ bug, which --accept-suite-command does not cover: ...)` until the flow passes
 from a command that names its test file. The gate reads the recorded command
 itself, so a pass whose command is not bound and is not a declared suite
 command gives `CANNOT TELL (passes from a command that does not run the flow's
-test file: ...)`; `--json` lists them in `command_not_running_test_file`, and
+test file: ...)`. When the command does name the test file but in a form the
+gate does not bind (an option such as `python3 -I`, a shape not in the table),
+the runner warning and the verdict give the reason and say to change the
+command as it says, not to name the file or pass `--suite-command`:
+`CANNOT TELL (passes from a command that names the flow's test file in a form
+the gate does not bind: F1 ('-I' is not an accepted option of python3 before
+the script: ... drop it, or use -B); change the command as that says and rerun
+them)`. `--json` lists them in `command_not_running_test_file`, and
 declared suite-command passes in `suite_command_passes`. `ct-summary.py --run`
 and `ct-github.py` pass `--accept-suite-command` on to the checker.
 
