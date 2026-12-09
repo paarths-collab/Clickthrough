@@ -159,6 +159,8 @@ def describe(env, root, registry, target, meta, place):
 
 
 def cmd_list(env, root, args):
+    if not env.SAFE.fullmatch(args.target):
+        raise Refusal('target name must be letters, digits, _ or -')
     registry = env.read_registry(root)
     out = []
     base = folder(root, args.target)
