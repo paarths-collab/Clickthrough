@@ -88,12 +88,14 @@ hand; the installer does not add it.
   with `--json` or `--save`; `python3 .clickthrough/bin/ct-dashboard.py`;
   `python3 .clickthrough/bin/ct.py status` with `--json`;
   `python3 .clickthrough/bin/ct-risk.py` with `--json` or `--base REF`;
-  `python3 .clickthrough/bin/ct-risk.py gate` with `--base REF`. So the final
+  `python3 .clickthrough/bin/ct-risk.py gate` with `--base REF`. These start
+  no test work, but they are not all read-only: `status --save` writes the
+  run's `run.json` and `ct-dashboard.py` writes its HTML page. So the final
   verdict can still go through the risk gate (docs/risk.md).
 - While a cap is set, the hook also denies a Bash command, or a Write or Edit
   path, whose text names `runs/budget.json`, `runs/budget-state.json` or
-  `ct-budget.py` followed by `set` or `clear` (a plain text check, any letter
-  case). This guards against accidents only: a command that spells those
+  `ct-budget.py` followed by `set` or `clear` in the same command, before any
+  `;`, `&`, `|` or parenthesis (a plain text check, any letter case). This guards against accidents only: a command that spells those
   names another way (a variable, a glob, a path relative to `runs/`, another
   language, a moved or deleted folder) gets past it. Because it is plain text,
   while a cap is set it also denies the product's own files whose path
@@ -101,11 +103,14 @@ hand; the installer does not add it.
   person's decision, made from their own terminal.
 - The hook finds the project by `.clickthrough/flows.yaml` or by
   `.clickthrough/runs/budget.json`, so moving `flows.yaml` does not switch the
-  cap off. A missing budget file means no cap: the hook then counts nothing
+  cap off. The search stops at the top level of a linked git worktree, as
+  `ct-hook.py` does: a linked worktree has its own budget, and a worktree
+  nested inside a checkout with a cap is not under that cap. A missing budget file means no cap: the hook then counts nothing
   and denies nothing. A budget file that exists but is a symlink, cannot be
   read or is malformed is not treated as no cap: `status` says CANNOT TELL
   (exit 2), the hook tells the agent once per session that the cap was not
-  checked, and `set` and `clear` refuse until a person fixes or deletes the
+  checked (as context for the agent and as a message shown to the person, on
+  whichever tool call comes first), and `set` and `clear` refuse until a person fixes or deletes the
   file.
 - If the Stop hook asks for flows to be rerun after the cap, those runs are
   denied; the note tells the agent to write `next.md` and end the session.
@@ -113,8 +118,8 @@ hand; the installer does not add it.
   status and no verdict: `ct-check.py` and `ct-risk.py` do not read the budget
   files. Flows not run stay unrun, so the gate says CANNOT TELL and `next.md`
   lists what is left. The scope never shrinks.
-- When the log cannot be measured, the agent is told once that the token cap is
-  not enforced in this session (CANNOT TELL). A minute cap still is.
+- When the log cannot be measured, the agent is told once per session that the
+  token cap is not enforced in that session (CANNOT TELL). A minute cap still is.
 
 ## What it does not do
 

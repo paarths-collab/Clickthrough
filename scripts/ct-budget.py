@@ -26,11 +26,13 @@ entries from the run's started_at on, and records what they cover
 cap it tells the agent once. Once a cap is reached it denies tool calls that
 start more work (shell commands, subagents, web and MCP tools) and allows
 reading, writing .clickthrough/next.md and the current run's report.md and
-decisions.md, and a few read-only commands (`ct-check.py`, `ct-budget.py
-status`, `ct-dashboard.py`, `ct.py status`, `ct-risk.py` and `ct-risk.py
-gate`, each with `--base REF` at most). The hook finds the project by
-.clickthrough/flows.yaml or .clickthrough/runs/budget.json; with no budget
-file there is no cap. A budget file that exists but is a symlink, unreadable
+decisions.md, and a few commands that start no new test work (`ct-check.py`,
+`ct-budget.py status`, `ct-dashboard.py`, `ct.py status`, `ct-risk.py` and
+`ct-risk.py gate`, with only the options listed in docs/budgets.md);
+`status --save` writes run.json and `ct-dashboard.py` writes its HTML page. The hook finds the project by
+.clickthrough/flows.yaml or .clickthrough/runs/budget.json, stopping at the
+top level of a linked git worktree (a linked worktree has its own budget);
+with no budget file there is no cap. A budget file that exists but is a symlink, unreadable
 or malformed is not "no cap": `status` says CANNOT TELL, the hook says once
 per session that the cap was not checked, and `set` and `clear` refuse.
 
@@ -437,16 +439,30 @@ def save_run(root, run_id, paths):
 
 def hook_root(cwd):
     """The project: the registry root ct-hook.py finds (.clickthrough/flows.yaml), or a nearer folder upward that
-    holds .clickthrough/runs/budget.json, so a moved or missing flows.yaml does not switch the cap off."""
+    holds .clickthrough/runs/budget.json, so a moved or missing flows.yaml does not switch the cap off. Like
+    ct-hook.py's find_root, the search stops at the top level of a linked git worktree: a linked worktree has its
+    own budget, and one nested in a checkout never picks up that checkout's cap."""
     base = Path(cwd or os.getcwd()).resolve()
-    by_budget = next((f for f in (base, *base.parents) if os.path.lexists(runs_dir(f) / BUDGET)), None)
+    module = None
     try:
         spec = importlib.util.spec_from_file_location('ct_hook_for_budget', HERE / 'ct-hook.py')
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
+    except Exception:  # noqa: BLE001 - no ct-hook.py: fall back to a plain upward search
+        module = None
+    tree = None
+    if module is not None:
+        start = next((p for p in (base, *base.parents) if p.is_dir()), None)
+        tree = module.git_tree(start) if start else None
+    stop = tree[0] if tree and tree[1] else None
+    folders = [base, *base.parents]
+    if stop is not None and stop in folders:
+        folders = folders[:folders.index(stop) + 1]
+    by_budget = next((f for f in folders if os.path.lexists(runs_dir(f) / BUDGET)), None)
+    if module is not None:
         by_registry = module.find_root(cwd)
-    except Exception:  # noqa: BLE001 - no ct-hook.py: look for the registry upward
-        by_registry = next((f for f in (base, *base.parents) if (f / '.clickthrough/flows.yaml').is_file()), None)
+    else:
+        by_registry = next((f for f in folders if (f / '.clickthrough/flows.yaml').is_file()), None)
     by_registry = Path(by_registry).resolve() if by_registry else None
     if by_budget and (by_registry is None or by_budget.is_relative_to(by_registry)):
         return by_budget
@@ -473,11 +489,12 @@ def inside(root, raw, cwd):
 # spells the names another way (a variable, a glob, a path relative to runs/, another language, a moved or
 # deleted folder) gets past it.
 GUARDED_NAMES = ('runs/' + BUDGET, 'runs/' + STATE)
-GUARDED_COMMAND = re.compile(r'ct-budget\.py(?:\s+\S+)*?\s+(?:set|clear)(?![^\s;&|)])')
+GUARDED_COMMAND = re.compile(r'ct-budget\.py(?:\s+[^\s;&|()]+)*?\s+(?:set|clear)(?![^\s;&|)])')
 
 
 def names_budget(text):
-    """True when the text literally names runs/budget.json, runs/budget-state.json or `ct-budget.py ... set|clear`."""
+    """True when the text literally names runs/budget.json, runs/budget-state.json or `ct-budget.py ... set|clear`
+    within one command (the words between stop at ;, &, | and parentheses)."""
     if not isinstance(text, str):
         return False
     text = text.casefold()
@@ -492,7 +509,8 @@ def bin_script(root, raw, cwd):
 
 
 def allowed_command(root, command, cwd):
-    """True only for the exact read-only commands allowed at the cap; anything unclear is False."""
+    """True only for the exact commands allowed at the cap (they start no test work; `ct-budget.py status --save`
+    writes run.json and ct-dashboard.py writes HTML); anything unclear is False."""
     if not isinstance(command, str):
         return False
     text = command.strip()
@@ -514,7 +532,7 @@ def allowed_command(root, command, cwd):
         return True
     if script == 'ct-budget.py':
         return bool(rest) and rest[0] == 'status' and set(rest[1:]) <= {'--json', '--save'}
-    if script == 'ct-risk.py':  # read-only: runs Git, ct-affected.py and ct-check.py
+    if script == 'ct-risk.py':  # runs Git, ct-affected.py and ct-check.py
         gate = rest[:1] == ['gate']
         i = 1 if gate else 0
         while i < len(rest):
@@ -630,9 +648,9 @@ def run_hook(stream):
                 return None
             state['noted_unreadable'] = noted + [session]
             write_json(state_path, state)
-        if name == 'PostToolUse':
-            return {'hookSpecificOutput': {'hookEventName': 'PostToolUse', 'additionalContext': unreadable_text(problem)}}
-        return {'systemMessage': unreadable_text(problem)}
+        # additionalContext reaches the agent on both events; systemMessage shows the person too.
+        return {'systemMessage': unreadable_text(problem),
+                'hookSpecificOutput': {'hookEventName': name, 'additionalContext': unreadable_text(problem)}}
     if budget is None:  # no budget file, or a cleared cap: no cap
         return None
     with locked(root):
@@ -650,11 +668,13 @@ def run_hook(stream):
         used = measure(budget, meter.totals(budget['counted_from']), now())
         reached = bool(used['reached'])
         messages = []
-        if name == 'PostToolUse' and not used['tokens_measurable'] and not state.get('noted_unmeasurable'):
+        session = str(event.get('session_id') or event.get('transcript_path') or '')
+        unmeasurable = [s for s in state.get('noted_unmeasurable') or [] if isinstance(s, str)]
+        if name == 'PostToolUse' and not used['tokens_measurable'] and session not in unmeasurable:
             messages.append('Clickthrough budget: the token cap cannot be measured from this session\'s log '
                             '(CANNOT TELL); the token cap is not enforced in this session.'
                             + (' The minute cap still is.' if budget.get('minutes_cap') else ''))
-            state['noted_unmeasurable'] = True
+            state['noted_unmeasurable'] = unmeasurable + [session]
         if name == 'PostToolUse':
             messages += notes(budget, used, state)
         reason = decide(root, event, reached, budget, used) if name == 'PreToolUse' else None

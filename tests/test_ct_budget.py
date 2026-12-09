@@ -262,6 +262,9 @@ class HookTest(Project):
         for tool, data in (('Bash', {'command': 'npm test'}),
                            ('Bash', {'command': 'python3 .clickthrough/bin/ct-budget.py status --json'}),
                            ('Bash', {'command': 'python3 .clickthrough/bin/ct-budget.py status --transcript set.jsonl'}),
+                           ('Bash', {'command': 'python3 .clickthrough/bin/ct-budget.py status && clear'}),
+                           ('Bash', {'command': 'python3 .clickthrough/bin/ct-budget.py status; set -e'}),
+                           ('Bash', {'command': 'python3 .clickthrough/bin/ct-budget.py status | grep set'}),
                            ('Bash', {'command': 'npm test -- budget.json'}),
                            ('Write', {'file_path': 'src/config/budget.json', 'content': '{}'}),
                            ('Bash', {'command': 'f=budget; cat .clickthrough/runs/$f.json'}),
@@ -327,6 +330,43 @@ class HookTest(Project):
         status = self.budget('status')
         self.assertEqual(status.returncode, 2, status.stdout)
         self.assertIn('CANNOT TELL', status.stdout)
+
+    def test_the_unmeasurable_note_is_given_once_in_each_session(self):
+        self.transcript = self.log('bare.jsonl', [assistant('a', stamp(1), usage=False)])
+        self.set_tokens(10)
+        for session in ('s1', 's2'):
+            with self.subTest(session=session):
+                event = {'hook_event_name': 'PostToolUse', 'cwd': str(self.root), 'session_id': session,
+                         'transcript_path': str(self.transcript), 'tool_name': 'Bash', 'tool_input': {'command': 'x'}}
+                first = self.budget('hook', stdin=json.dumps(event))
+                self.assertIn('CANNOT TELL', json.loads(first.stdout)['hookSpecificOutput']['additionalContext'])
+                self.assertEqual(self.budget('hook', stdin=json.dumps(event)).stdout.strip(), '')
+
+    def test_an_unusable_budget_file_reaches_the_agent_on_the_first_call(self):
+        (self.root / '.clickthrough/runs/budget.json').write_text('{bad')
+        pre = self.hook('PreToolUse', 'Bash', command='npm test')
+        self.assertEqual(pre['hookSpecificOutput']['hookEventName'], 'PreToolUse')
+        self.assertNotIn('permissionDecision', pre['hookSpecificOutput'])
+        self.assertIn('the cap was not checked', pre['hookSpecificOutput']['additionalContext'])  # agent
+        self.assertIn('the cap was not checked', pre['systemMessage'])  # person
+        self.assertIsNone(self.hook('PostToolUse', 'Bash', command='npm test'))  # already told in this session
+
+    def test_a_linked_worktree_nested_in_a_capped_checkout_has_its_own_budget(self):
+        git = ['git', '-c', 'user.name=t', '-c', 'user.email=t@example.com']
+        for args in (['init', '-q'], ['add', '.clickthrough/flows.yaml'], ['commit', '-qm', 'x'],
+                     ['worktree', 'add', '-q', 'wt']):
+            subprocess.run(git + args, cwd=self.root, check=True, capture_output=True)
+        self.set_tokens(10)
+        self.spend('a', 50)
+        self.assertTrue(self.denied('Bash', command='npm test'))
+        tree = self.root / 'wt'
+        (tree / '.clickthrough/flows.yaml').unlink()
+        for cwd in (tree, tree / '.clickthrough'):
+            with self.subTest(cwd=cwd):
+                event = {'hook_event_name': 'PreToolUse', 'cwd': str(cwd), 'session_id': 's1',
+                         'transcript_path': str(self.transcript), 'tool_name': 'Bash',
+                         'tool_input': {'command': 'npm test'}}
+                self.assertEqual(self.budget('hook', stdin=json.dumps(event)).stdout.strip(), '')
 
     def test_a_minute_cap_uses_the_wall_clock(self):
         result = self.budget('set', '--minutes', '30', '--by', 'Sam')
