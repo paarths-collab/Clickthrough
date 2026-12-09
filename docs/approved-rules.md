@@ -176,8 +176,9 @@ imports anything from outside the tests folder, the gate holds it and says it
 cannot tell (`CANNOT TELL (files a test imports cannot be compared with those
 of its failure, which was recorded before receipts kept them, not approved by
 a person: F002 clickthrough-tests/F002.py imports testutils/checks.py; ...)`,
-naming the files it imports now), so a person reviews them and approves it
-once. A flow with no failure on record is
+naming the files it imports now; `--json` lists the runs of that failure in
+`regression_tests_changed[].imports_unrecorded_in`), so a person reviews them
+and approves it once. A flow with no failure on record is
 not held for it. Product code the test imports counts too, so a fix in a module
 the test imports needs the same approval.
 
