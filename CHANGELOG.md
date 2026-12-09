@@ -273,3 +273,8 @@ the session waits on a server after its final turn, stops what the session left
 running, and needs `CT_MODEL` and `CT_BUDGET`. The protocol's inline reference
 runner, which waited for ever in that case, is replaced by it, and the protocol
 says how a headless run differs from an interactive session.
+
+The first comparable benchmark cohort, a headless pilot on the hard demo with
+two runs per condition, is in `experiment/scorecard.csv` and
+`docs/benchmark-results.md`. It shows no measured gain: both conditions found
+24 or 25 of 25 planted problems, and the pack cost about three times the tokens.

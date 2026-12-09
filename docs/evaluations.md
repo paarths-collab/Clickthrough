@@ -1,8 +1,12 @@
 # Measuring Clickthrough
 
-The saved scorecard contains exploratory runs, not evidence of a recall gain.
-The hard demo's baseline and treatment both found 25/25 planted issues. They used
-different commit IDs, and the notes record prompt/triggering limitations.
+The saved scorecard contains exploratory runs and one small pilot cohort, not
+evidence of a recall gain. The hard demo's earlier baseline and treatment both
+found 25/25 planted issues. They used different commit IDs, and the notes record
+prompt/triggering limitations. In the pilot cohort (two headless runs per
+condition) both conditions found 24 or 25 of 25 and the pack cost about three
+times the tokens; [benchmark results](benchmark-results.md) has the numbers and
+what would have to be run to learn more.
 
 Use `experiment/protocol.md` with fresh sessions, hidden answer keys, the same
 product commit, harness and model, and at least two runs per condition. Keep the
@@ -135,7 +139,9 @@ count is only meaningful with its definition, so the output states it:
 - `wall_minutes` runs from the first to the last timestamp. `active_minutes`
   leaves out gaps longer than `--gap-minutes` (default 5).
 - `by_phase` starts a phase at each `Skill` tool call, or at a `Read` of
-  `skills/<name>/SKILL.md`, named after the skill. `by_tool` gives the tokens of
+  `skills/<name>/SKILL.md`, named after the skill. Time before the first one is under
+  `(before first skill)`; when the first message is itself a `Skill` call,
+  that phase has no messages and zero tokens. `by_tool` gives the tokens of
   the turns that issued each tool (a turn using two tools counts in both), the
   call count, and the size of the results returned.
 - Lines that cannot be parsed are counted in `skipped_lines`. No log lines at
