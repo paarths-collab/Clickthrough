@@ -35,7 +35,7 @@ own configured journeys. This is a scoped check, not a full release verdict.
 **1. Install.** Ask your agent, from your project root:
 
 ```bash
-git clone --depth 1 https://github.com/paarths-collab/Clickthrough.git /tmp/clickthrough && bash /tmp/clickthrough/install.sh both .
+git clone --depth 1 --branch main https://github.com/paarths-collab/Clickthrough.git /tmp/clickthrough && bash /tmp/clickthrough/install.sh both .
 ```
 
 Commit what it adds and merge it into your default branch.

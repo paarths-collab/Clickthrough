@@ -155,7 +155,7 @@ What it does:
 
 `CT_GUARD_MODE` in the step's `env:` picks what a change does:
 
-| Guard result | `warn` (default) | `fail` |
+| Guard result | `warn` | `fail` (default) |
 | --- | --- | --- |
 | Protected paths match the base | job passes | job passes |
 | A protected path changed | warning annotation, job summary "Independent review required" with the paths, job passes | the same summary, error annotation, job fails |
@@ -165,10 +165,11 @@ Any value other than `warn` behaves as `fail`. A pull request that adds a test
 or a flow is flagged like one that weakens a test or deletes a flow: the job
 does not guess which is which. `flows.yaml` also changes when someone commits
 the statuses `ct.py run --update` wrote, so expect the flag on those pull
-requests too; with `warn` it asks for a review, it fails nothing.
-With `fail`, every pull request that touches these paths fails this job,
-including one that only adds a test. Use it only when someone who may merge past
-a failed check handles those pull requests.
+requests too.
+With `fail`, the default, every pull request that touches these paths fails this
+job, including one that only adds a test. Someone other than the author reads
+the changes and merges past the failed check. Switch to `warn` only if nobody
+on the project may do that; `warn` asks for a review and fails nothing.
 
 The guard's output names files from the pull request, and a file name must not
 become a workflow command. Indenting the lines does not prevent that: on a

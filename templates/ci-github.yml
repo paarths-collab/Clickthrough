@@ -159,9 +159,9 @@ jobs:
       - name: Flag changes to protected tests and policy
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          # warn: a changed protected path gives a warning and a summary; the job passes.
-          # fail: the same, and the job fails. "Could not verify" fails in both modes.
-          CT_GUARD_MODE: warn
+          # fail: a changed protected path gives an error and a summary, and the job fails.
+          # warn: the same as a warning, and the job passes. "Could not verify" fails in both modes.
+          CT_GUARD_MODE: fail
           # Protected by default: .clickthrough/approvals.yaml, flows.yaml and bugs.yaml,
           # .clickthrough/bin, .clickthrough/baselines, clickthrough-tests, userflow-tests,
           # clickthrough.json and .github/workflows. .clickthrough/history.jsonl is append-only: new lines at its
