@@ -270,9 +270,16 @@ def read_reviews(root, run_ids, product_sha256, registry_sha256, walked=None):
                                    + ", ".join(missed[:10]))
                 else:
                     seen.update(shown_flows)
+            adapter = record.get("adapter")
+            listed = [e for e in record.get("examined") if isinstance(e, dict) and isinstance(e.get("flow"), str)] \
+                if isinstance(record.get("examined"), list) else []
             block["records"].append({
                 "review_id": rid, "run_id": run_id, "kind": record.get("kind"),
                 "reviewer": {k: reviewer.get(k) for k in ("harness", "model", "fresh_session")},
+                # Recorded by `ct-review.py launch` running a reviewer command, or written by hand (`record`).
+                "launched": isinstance(adapter, dict) and isinstance(adapter.get("command"), str)
+                and bool(adapter["command"].strip()),
+                "examined": len(listed),
                 "self_reported": True, "product_current": product_current, "registry_current": registry_current,
                 "current_evidence_review": current,
                 **({"not_current": not_current} if not_current else {}),
@@ -675,7 +682,11 @@ def main():
                         help="let passes that ran against staging or production count toward READY; the gate does not "
                              "check which build answered there")
     parser.add_argument("--require-review", action="store_true",
-                        help="READY also needs a recorded evidence review (ct-review.py) of this product and flows.yaml")
+                        help="READY also needs a current evidence review (ct-review.py) of this product and flows.yaml, "
+                             "recorded by ct-review.py launch running a reviewer command, that lists what it examined")
+    parser.add_argument("--accept-self-reported-review", action="store_true",
+                        help="with --require-review, also count a review recorded by hand (ct-review.py record); it "
+                             "must still list what it examined")
     args = parser.parse_args()
     if args.require_ready and args.stage != "evaluate":
         parser.error("--require-ready requires --stage evaluate")
@@ -1645,6 +1656,11 @@ def main():
         reviews, problems = read_reviews(root, run_ids, current["product_sha256"], digest(args.file), walked)
         reviews["required"] = args.require_review
         reviews["records_visible"] = len(reviews["records"]) + len(reviews["invalid"])
+        # What --require-review accepts: a current evidence review that lists what it examined, recorded by
+        # `ct-review.py launch` running a reviewer command, or by hand only with --accept-self-reported-review.
+        reviews["accept_self_reported"] = args.accept_self_reported_review
+        reviews["required_review_ids"] = [r["review_id"] for r in reviews["records"] if r["current_evidence_review"]
+                                          and r["examined"] and (r["launched"] or args.accept_self_reported_review)]
         errors.extend(run_problems + problems)
         if reviews["status"] != "current":
             reviews["notice"] = (NO_CURRENT_REVIEW + ": " + (
@@ -1808,6 +1824,18 @@ def main():
                                                "checkout, so run the gate where the review records are stored")
                            + "".join("; " + r["review_id"] + " " + r["not_current"] for r in reviews["records"]
                                      if r.get("not_current"))[:600] + ")")
+            elif args.require_review and not reviews["required_review_ids"]:
+                why = []
+                for r in reviews["records"]:
+                    if not r["current_evidence_review"]:
+                        continue
+                    if not r["launched"] and not args.accept_self_reported_review:
+                        why.append(r["review_id"] + " was recorded by hand (ct-review.py record), not by ct-review.py "
+                                   "launch running a reviewer command; accept it with --accept-self-reported-review")
+                    if not r["examined"]:
+                        why.append(r["review_id"] + " lists nothing in `examined`")
+                verdict = ("CANNOT TELL (no current evidence review that --require-review accepts: "
+                           + "; ".join(why[:5]) + ")")
             elif args.require_review and reviews["agent_reported_unseen"]:
                 listing = reviews["agent_reported_unseen"]
                 verdict = ("CANNOT TELL (agent-reported passes whose captures no current evidence review saw: "
@@ -1893,10 +1921,12 @@ def main():
                                   f"ran: {listing}; accepted with --accept-suite-command")
         if ready and args.require_review:
             # Who reviewed is part of what READY rests on; the gate cannot check it.
-            who = [r["reviewer"] for r in reviews["records"] if r["current_evidence_review"]]
+            counted = [r for r in reviews["records"] if r["review_id"] in reviews["required_review_ids"]]
             qualifiers.append("reviewed by " + ", ".join(dict.fromkeys(
-                f"{w.get('harness') or 'unknown harness'} / {w.get('model') or 'unknown model'}" for w in who))
-                + " (self-reported)")
+                f"{r['reviewer'].get('harness') or 'unknown harness'} / {r['reviewer'].get('model') or 'unknown model'}"
+                for r in counted)) + " (self-reported)"
+                + ("; a review recorded by hand, accepted with --accept-self-reported-review"
+                   if any(not r["launched"] for r in counted) else ""))
         if ready:
             qualifiers += failing_qualifier(flows, not_checked)
         if ready and qualifiers:

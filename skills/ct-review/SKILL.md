@@ -68,6 +68,10 @@ in the shape shown in `REVIEW.md`:
   session has none of the builder's conversation.
 - `packet_sha256`: copied from `manifest.json`. Required: findings without
   it are rejected.
+- `examined`: every flow whose evidence you checked, each with the sha256 of
+  every artifact you opened for it (an empty list when you read only the JSON
+  files). A review that lists nothing here does not satisfy
+  `ct-check.py --require-review`.
 - `findings`: each with `id` (R1, R2, ...), `target` (an id from
   `manifest.json` `ids`, or `product`), `kind` (one of the kinds listed in
   `REVIEW.md`), `statement` (what is wrong and why, one or two sentences,
@@ -80,4 +84,7 @@ every question; say in your reply which questions you checked.
 
 Then stop. The builder's side records the file with
 `ct-review.py record --packet <dir> --findings <file>` and must resolve or
-accept every finding with a stated reason; you do not do that.
+accept every finding with a stated reason; you do not do that. A review
+recorded that way is self-reported: `ct-check.py --require-review` counts it
+only with `--accept-self-reported-review`. A review run through
+`ct-review.py launch --reviewer <command>` counts without it.

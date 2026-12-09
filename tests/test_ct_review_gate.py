@@ -5,8 +5,6 @@ import subprocess
 import sys
 import unittest
 
-import yaml
-
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 sys.path.insert(0, HERE)
@@ -31,8 +29,26 @@ def finding(fid="R1", severity="high", state="open", by=None, reason=None):
             "severity": severity, "state": state, "history": history}
 
 
-def write_review(root, findings=(), kind="evidence", product=None, registry=None, run="r1", review_id=None):
-    """A review record shaped and sealed the way ct-review.py stores one."""
+LAUNCHED = {"command": "fixture-reviewer", "started_at": "2026-01-01T00:00:00Z", "ended_at": "2026-01-01T00:01:00Z",
+            "cost_usd": 0, "max_cost_usd": 1, "timeout_seconds": 60, "output": {}}
+EXAMINED = [{"flow": "F1", "captures": []}]
+
+
+def launched_by_adapter(root, packet, data):
+    """Record `data` (a findings object) the way `ct-review.py launch` does: through a reviewer command."""
+    answer = root / ".clickthrough/runs/r1/answer.json"
+    answer.write_text(json.dumps({"cost_usd": 0, **data}))
+    adapter = root / ".clickthrough/runs/r1/adapter.py"
+    adapter.write_text(f"import sys\nsys.stdin.read()\nprint(open({str(answer)!r}).read())\n")
+    return subprocess.run([sys.executable, REVIEW, "--project", str(root), "launch", "--packet", str(packet),
+                           "--reviewer", f"{sys.executable} {adapter}", "--timeout", "60", "--max-cost-usd", "1"],
+                          capture_output=True, text=True)
+
+
+def write_review(root, findings=(), kind="evidence", product=None, registry=None, run="r1", review_id=None,
+                 adapter=LAUNCHED, examined=EXAMINED):
+    """A review record shaped and sealed the way ct-review.py stores one: by default as `launch` records it
+    (a reviewer command, and a list of what it examined); adapter=None is one recorded by hand."""
     review_id = review_id or f"{kind}-20260101T000000Z-0000000{len(list((root / '.clickthrough/runs').rglob('reviews/*.json')))}"
     record = {"version": 2, "review_id": review_id, "kind": kind, "run_id": run, "recorded_at": "2026-01-01T00:00:00Z",
               "packet": {"path": f".clickthrough/runs/{run}/review/{kind}", "sha256": "0" * 64,
@@ -40,7 +56,8 @@ def write_review(root, findings=(), kind="evidence", product=None, registry=None
                          "registry_sha256": registry or digest(root / ".clickthrough/flows.yaml")},
               "reviewer": {"harness": "fixture harness", "model": "fixture model", "fresh_session": True,
                            "self_reported": True},
-              "adapter": None, "independence": "self-reported", "findings": list(findings)}
+              "adapter": adapter, "independence": "self-reported", "examined": list(examined),
+              "findings": list(findings)}
     record["record_sha256"] = review_record_hash(record)
     path = root / ".clickthrough/runs" / run / "reviews" / (review_id + ".json")
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -224,14 +241,12 @@ class ReviewGateTest(unittest.TestCase):
             packet = root / ".clickthrough/runs/r1/review/evidence"
             review(root, "packet", "--kind", "evidence", "--run-id", "r1", "--out", str(packet))
             manifest = json.loads((packet / "manifest.json").read_text())
-            findings = root / "findings.yaml"
-            findings.write_text(yaml.safe_dump({"harness": "fixture harness", "model": "fixture model",
-                                                "fresh_session": True, "packet_sha256": manifest["packet_sha256"],
-                                                "findings": [{"id": "R1", "target": "F1", "kind": "unsupported_pass",
-                                                              "statement": "No observation of the saved row.",
-                                                              "severity": "high"}]}))
-            review(root, "record", "--packet", str(packet), "--findings", str(findings))
-            findings.unlink()  # a product file would change the fingerprint
+            out = launched_by_adapter(root, packet, {
+                "harness": "fixture harness", "model": "fixture model", "fresh_session": True,
+                "packet_sha256": manifest["packet_sha256"], "examined": EXAMINED,
+                "findings": [{"id": "R1", "target": "F1", "kind": "unsupported_pass",
+                              "statement": "No observation of the saved row.", "severity": "high"}]})
+            self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
             seen["review_id"] = next((root / ".clickthrough/runs/r1/reviews").glob("*.json")).stem
             out = subprocess.run([sys.executable, test_ct_check.CHECK, "--json", "--require-ready", "--require-review"],
                                  cwd=root, capture_output=True, text=True)
@@ -277,10 +292,7 @@ class WalkedPassReviewTest(unittest.TestCase):
                 "packet_sha256": manifest["packet_sha256"], "findings": list(findings)}
         if examined is not None:
             data["examined"] = examined
-        path = root / ".clickthrough/runs/r1/findings.json"
-        path.write_text(json.dumps(data))
-        out = subprocess.run([sys.executable, REVIEW, "--project", str(root), "record", "--packet", str(packet),
-                              "--findings", str(path)], capture_output=True, text=True)
+        out = launched_by_adapter(root, packet, data)
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
         return packet, manifest
 
@@ -348,7 +360,7 @@ class WalkedPassReviewTest(unittest.TestCase):
         def mutate(root):
             # The review is current (same product and flows.yaml) but was built before the walk's capture existed.
             self.review(root, findings=[{"id": "R1", "target": "F1", "kind": "other", "statement": "naming",
-                                         "severity": "low"}])
+                                         "severity": "low"}], examined=EXAMINED)
             self.walk(root)
         code, result = self.gate(mutate, "--require-review", "--accept-agent-reported")
         self.assertEqual(code, 2, result)
@@ -361,6 +373,52 @@ class WalkedPassReviewTest(unittest.TestCase):
         self.assertEqual(result["verdict"], "READY (1 of 1 passes agent-reported, not executed by a test; accepted with "
                                             "--accept-agent-reported; the current evidence review did not see the "
                                             "captures of F1)")
+
+
+class RequireReviewSourceTest(unittest.TestCase):
+    """--require-review counts a review that `ct-review.py launch` recorded and that lists what it examined."""
+    run_check = test_ct_check.CheckTest.run_check
+
+    def gate(self, mutate, *flags):
+        code, out = self.run_check(BASE, mutate=mutate, extra_args=("--json", "--require-ready", "--require-review", *flags))
+        return code, json.loads(out)
+
+    def test_a_review_recorded_by_hand_needs_an_explicit_accept(self):
+        hand = lambda root: write_review(root, review_id="evidence-hand", adapter=None)  # noqa: E731
+        code, result = self.gate(hand)
+        self.assertEqual(code, 2, result)
+        self.assertEqual(result["verdict"], "CANNOT TELL (no current evidence review that --require-review accepts: "
+                                            "evidence-hand was recorded by hand (ct-review.py record), not by "
+                                            "ct-review.py launch running a reviewer command; accept it with "
+                                            "--accept-self-reported-review)")
+        self.assertEqual(result["reviews"]["required_review_ids"], [])
+        code, result = self.gate(hand, "--accept-self-reported-review")
+        self.assertEqual(code, 0, result)
+        self.assertEqual(result["verdict"], "READY (reviewed by fixture harness / fixture model (self-reported); a "
+                                            "review recorded by hand, accepted with --accept-self-reported-review)")
+
+    def test_a_review_that_lists_nothing_examined_never_counts(self):
+        for adapter, flags in ((LAUNCHED, ()), (None, ("--accept-self-reported-review",))):
+            with self.subTest(launched=bool(adapter)):
+                code, result = self.gate(lambda root: write_review(root, review_id="evidence-empty", adapter=adapter,
+                                                                   examined=()), *flags)
+                self.assertEqual(code, 2, result)
+                self.assertIn("evidence-empty lists nothing in `examined`", result["verdict"])
+
+    def test_a_review_run_through_ct_review_launch_counts(self):
+        def mutate(root):
+            packet = root / ".clickthrough/runs/r1/review/evidence"
+            out = subprocess.run([sys.executable, REVIEW, "--project", str(root), "packet", "--kind", "evidence",
+                                  "--run-id", "r1", "--out", str(packet)], capture_output=True, text=True)
+            self.assertEqual(out.returncode, 0, out.stderr)
+            self.assertIn("List in `examined` every flow whose evidence you checked", (packet / "REVIEW.md").read_text())
+            manifest = json.loads((packet / "manifest.json").read_text())
+            out = launched_by_adapter(root, packet, {"harness": "fixture harness", "model": "fixture model",
+                                                     "fresh_session": True, "packet_sha256": manifest["packet_sha256"],
+                                                     "examined": EXAMINED, "findings": []})
+            self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        code, result = self.gate(mutate)
+        self.assertEqual((code, result["verdict"]), (0, REVIEWED), result)
 
 
 if __name__ == "__main__":

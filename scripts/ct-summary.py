@@ -234,6 +234,10 @@ def interpret(text, exit_code=None, stderr="", require_review=False):
         if require_review and (not isinstance(result["reviews"], dict) or result["reviews"].get("status") != "current"):
             problems.append("The JSON says READY but a current independent review was required (--require-review) "
                             "and none is on record.")
+        elif require_review and not (isinstance(result["reviews"].get("required_review_ids"), list)
+                                     and result["reviews"]["required_review_ids"]):
+            problems.append("The JSON says READY but --require-review needs a current evidence review recorded by "
+                            "ct-review.py launch that lists what it examined, and none is on record.")
     if problems:
         return result
     result["kind"] = kind
@@ -241,7 +245,7 @@ def interpret(text, exit_code=None, stderr="", require_review=False):
 
 
 def run_checker(project, accept_agent_reported, require_review=False, accept_deployed_target=False,
-                accept_suite_command=False):
+                accept_suite_command=False, accept_self_reported_review=False):
     checker = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ct-check.py")
     command = [sys.executable, checker, "--json", "--require-ready"]
     if accept_agent_reported:
@@ -252,6 +256,8 @@ def run_checker(project, accept_agent_reported, require_review=False, accept_dep
         command.append("--accept-deployed-target")
     if require_review:
         command.append("--require-review")
+    if accept_self_reported_review:
+        command.append("--accept-self-reported-review")
     try:
         done = subprocess.run(command, cwd=project, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                               stderr=subprocess.PIPE, timeout=CHECK_TIMEOUT, universal_newlines=True,
@@ -531,6 +537,9 @@ def main(argv=None):
                         help="a READY needs a current independent review: passed on to the checker with --run; with "
                              "--input, a READY without one is an ERROR. Review records live in the Git-ignored runs "
                              "folder, so use this on the machine that holds them, not in a fresh CI checkout")
+    parser.add_argument("--accept-self-reported-review", action="store_true",
+                        help="--run only: passed on to the checker, so with --require-review a review recorded by hand "
+                             "(ct-review.py record) counts too")
     parser.add_argument("--markdown", metavar="FILE",
                         help="write Markdown here ('-' for standard output); default $GITHUB_STEP_SUMMARY, else standard output")
     parser.add_argument("--annotations", action="store_true", help="print ::error and ::warning annotations to standard output")
@@ -541,7 +550,7 @@ def main(argv=None):
 
     if args.run:
         result = run_checker(args.project, args.accept_agent_reported, args.require_review, args.accept_deployed_target,
-                             args.accept_suite_command)
+                             args.accept_suite_command, args.accept_self_reported_review)
     else:
         result = load_file(args.input, args.exit_code, args.require_review)
     code = EXIT[result["kind"]]

@@ -421,7 +421,8 @@ class JUnitTests(unittest.TestCase):
 
 REVIEW_NONE = {"status": "none", "notice": "no current independent review on record: no evidence review was recorded",
                "open_blocking": [], "open_other": []}
-REVIEW_CURRENT = {"status": "current", "notice": "", "open_blocking": [], "open_other": []}
+REVIEW_CURRENT = {"status": "current", "notice": "", "open_blocking": [], "open_other": [],
+                  "required_review_ids": ["evidence-1"]}
 
 
 class RequireReviewTests(unittest.TestCase):
@@ -437,6 +438,14 @@ class RequireReviewTests(unittest.TestCase):
     def test_ready_with_a_current_review_stays_ready(self):
         data = checker_json("READY", reviews=REVIEW_CURRENT)
         self.assertEqual(CS.interpret(json.dumps(data), 0, require_review=True)["kind"], CS.READY)
+
+    def test_ready_with_only_a_review_require_review_does_not_accept_is_an_error(self):
+        # Current, but recorded by hand or listing nothing examined: the checker lists no required_review_ids.
+        for reviews in (dict(REVIEW_CURRENT, required_review_ids=[]), {k: v for k, v in REVIEW_CURRENT.items()
+                                                                       if k != "required_review_ids"}):
+            result = CS.interpret(json.dumps(checker_json("READY", reviews=reviews)), 0, require_review=True)
+            self.assertEqual(result["kind"], CS.ERROR)
+            self.assertIn("ct-review.py launch", " ".join(result["problems"]))
 
     def test_other_verdicts_are_unchanged_by_the_flag(self):
         cannot = checker_json("CANNOT TELL (no current independent review on record)", reviews=REVIEW_NONE)

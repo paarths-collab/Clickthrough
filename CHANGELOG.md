@@ -182,6 +182,14 @@ toward READY on its own: the gate answers CANNOT TELL and names the flows.
 flow with an executed failure on record or one that proves a fixed bug, which
 stays CANNOT TELL until it passes from a command that names its test file.
 
+`ct-check.py --require-review` counts only a current evidence review that
+`ct-review.py launch` recorded by running a reviewer command and that lists at
+least one flow in `examined`. A review recorded by hand with `ct-review.py
+record` counts only with `--accept-self-reported-review` (also on
+`ct-summary.py --run` and `ct-github.py`), and the READY verdict then says so;
+one that lists nothing examined never counts. `REVIEW.md` asks every reviewer
+to list what it examined.
+
 ### Migration
 
 Reinstall, convert P0 case cards to structured YAML, fill coverage.yaml, regenerate

@@ -351,7 +351,7 @@ class RequireReviewTests(Fixture):
         self.assertIn("Clickthrough: ERROR", err)
 
     def test_supplied_ready_with_a_current_review_still_passes(self):
-        current = dict(REVIEW_NONE, status="current", notice="")
+        current = dict(REVIEW_NONE, status="current", notice="", required_review_ids=["evidence-1"])
         code, out, err = self.run_main("status", "--require-review", extra={"reviews": current})
         self.assertEqual(code, 0, err)
         self.assertIn('"state": "success"', out)
