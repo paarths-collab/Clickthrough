@@ -324,7 +324,10 @@ def test_imports(root, test_file, names=None):
     # Compiled files Python loads instead of, or without, a source file: a folder holding only __init__.pyc (a
     # package, found before a module of the same name), a sourceless .pyc, an extension module (found before the
     # .py). Git may ignore them, so no other hash covers them.
-    for name in sorted(_compiled_modules(root, modules)):
+    # A compiled file Git tracks in a __pycache__ folder too: ct.py run deletes only untracked ones, and Python run
+    # with -E or -I (or a program started with an environment of its own) loads it in place of the source.
+    reached = {name[:-3] for name in files if name.endswith('.py')}
+    for name in sorted(_compiled_modules(root, modules) | _tracked_bytecode(root, modules | reached)):
         found[name] = digest(root / name)
     for name in files:
         path = root / name
@@ -400,6 +403,31 @@ def _compiled_modules(root, modules):
             for path in glob.glob(pattern + '.*'):
                 if path.endswith(COMPILED_SUFFIXES) and os.path.isfile(path):
                     out.add(Path(path).relative_to(root).as_posix())
+    return out
+
+
+def _tracked_bytecode(root, modules):
+    """Project-relative compiled files in a __pycache__ folder that Git tracks (in the project's repository, or in
+    a submodule or nested repository holding that folder) for the module paths `modules` (no extension)."""
+    folders = {}
+    for base in modules:
+        if not base or base.startswith('..') or '__pycache__' in base.split('/') or '.git' in base.split('/'):
+            continue
+        head, _, name = base.rpartition('/')
+        folders.setdefault((head + '/' if head else '') + '__pycache__', set()).add(name)
+        folders.setdefault(base + '/__pycache__', set()).add('__init__')
+    out = set()
+    for folder, names in sorted(folders.items()):
+        path = Path(root) / folder
+        if not path.is_dir() or path.is_symlink():
+            continue
+        listed = subprocess.run(['git', '-C', str(path), 'ls-files', '-z', '--cached', '--', '.'], capture_output=True)
+        if listed.returncode != 0:
+            continue
+        for file in os.fsdecode(listed.stdout).split('\0'):
+            if file and '/' not in file and file.endswith('.pyc') and file.split('.', 1)[0] in names \
+                    and (path / file).is_file():
+                out.add(f'{folder}/{file}')
     return out
 
 

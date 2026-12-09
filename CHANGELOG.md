@@ -186,7 +186,11 @@ option the `python3 FILE` shape does not accept no longer binds either, and the
 reason for an unbound `-E`, `-I` or `-O` says what to change. Nor does one
 whose first line runs `env` with an option other than `-S`, such as `-u` or
 `-i`, or sets a variable a leading `env` on the command line may not set, such
-as `PYTHONPYCACHEPREFIX`. A command that
+as `PYTHONPYCACHEPREFIX`. A compiled file Git tracks in a `__pycache__`
+folder, which `ct.py run` leaves in place and Python run with `-E` loads, is
+recorded in `test_imports` for each module the test imports, so for a flow
+with a failure on record a new or changed one is held like a changed helper.
+A command that
 names the flow's test file in a form the gate does not bind gets a runner
 warning and a verdict that give that reason and say to change the command, not
 to name the test file or pass `--suite-command`.

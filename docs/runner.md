@@ -242,7 +242,12 @@ before the test `ct.py run` also deletes the compiled files in the project's
 `__pycache__` folders that Git does not track (not inside `.git`,
 `node_modules` or a virtual environment); Python writes them again from the
 source. Either way Python compiles the source the receipt hashed. A file it
-cannot delete refuses the run. `python3 -E` and `python3 -I` ignore every
+cannot delete refuses the run. Compiled files that Git tracks are committed
+content and stay: Python run with `-E` or `-I` (or a program the test starts)
+loads one in place of its source, so the receipt records in `test_imports`,
+with its hash, each one in a `__pycache__` folder for a module the test
+imports (in the tests folder or outside it), and for a flow with a failure on
+record a new or changed one is held like a changed helper. `python3 -E` and `python3 -I` ignore every
 `PYTHON*` variable, that one included, and would read an in-tree `__pycache__`
 written while the test runs, so a command with either does not bind, and
 neither does a test file run as its own program whose first line (`#!/usr/bin/env
@@ -251,7 +256,10 @@ the option, or use `-B`, which only stops Python writing bytecode). An `env` on
 that first line may take only `-S` and set only the variables a leading `env`
 on the command line may: `#!/usr/bin/env -S PYTHONPYCACHEPREFIX=.cache/py
 python3` would replace the run's own folder, and `env -u` or `env -i` would drop
-it, so those do not bind either. `ct-repeat.py`, `ct-parallel.py` and
+it, so those do not bind either. A first line that does not name Python
+(`#!/bin/sh`) is not checked: like `sh FILE`, such a test may start any program
+with any option, and what it starts is written in the hashed test file.
+`ct-repeat.py`, `ct-parallel.py` and
 `ct-run-all.py` run through `ct.py run`; `ct-mutate.py` does the same in its
 copy. A compiled file outside `__pycache__` is still importable, and Python
 may load it instead of a hashed source: a folder that holds only

@@ -130,6 +130,19 @@ class HelperOutOfSightTest(unittest.TestCase):
         code, data = self.fail_then(forget_imports)
         self.assertEqual((code, data['verdict']), (0, 'READY'), data)
 
+    def test_a_compiled_helper_git_tracks_in_a_pycache_folder(self):
+        # ct.py run deletes only the compiled files Git does not track. A tracked one stays where Python run with -E
+        # (from a first line such as `#!/bin/sh` that execs python3 -E "$0") loads it in place of the hashed helper.
+        self.start({'clickthrough-tests/checks.py': STRICT}, 'from checks import good\n', git=True)
+
+        def track_weak_bytecode():
+            (self.root / 'README.md').write_text('Reads a saved value.\n')
+            sourceless(self.root / 'clickthrough-tests/__pycache__/checks.cpython-311.pyc', WEAK)
+            self.git(self.root, 'add', '-f', 'clickthrough-tests/__pycache__/checks.cpython-311.pyc')
+        data = self.assert_held(track_weak_bytecode)
+        self.assertEqual(data['regression_tests_changed'][0]['imports_changed_files'],
+                         ['clickthrough-tests/__pycache__/checks.cpython-311.pyc'])
+
     def test_a_helper_kept_in_an_audit_folder(self):
         for folder in ('.clickthrough/lib', '.claude/lib', '.agents/lib'):
             with self.subTest(folder=folder):
@@ -187,6 +200,13 @@ class ImportReadingTest(unittest.TestCase):
         self.assertEqual(test_imports(root, 'clickthrough-tests/F1.py')['unresolved'], [])
 
 
+def git(root, *args):
+    import subprocess
+    env = {**os.environ, 'GIT_AUTHOR_NAME': 't', 'GIT_AUTHOR_EMAIL': 't@example.test',
+           'GIT_COMMITTER_NAME': 't', 'GIT_COMMITTER_EMAIL': 't@example.test'}
+    subprocess.run(['git', '-c', 'commit.gpgsign=false', *args], cwd=root, check=True, env=env, capture_output=True)
+
+
 def sourceless(path, source):
     """Write a sourceless .pyc of `source` at path, as `python -m compileall -b` would."""
     import importlib.util
@@ -217,6 +237,24 @@ class CompiledModuleTest(unittest.TestCase):
         # A cached .pyc in __pycache__ is not one: the runner gives every test a fresh cache folder.
         sourceless(root / 'testutils/__pycache__/checks.cpython-311.pyc', WEAK)
         self.assertEqual(test_imports(root, 'clickthrough-tests/F1.py')['sha256'], after['sha256'])
+
+    def test_compiled_files_git_tracks_in_a_pycache_folder_are_recorded(self):
+        # ct.py run deletes only untracked ones before the test; a tracked one is loaded by Python run with -E or -I.
+        root = self.project({'clickthrough-tests/F1.py': "import sys\nsys.path.insert(0, 'testutils')\n"
+                                                         "from checks import good\nimport pkg\n",
+                             'clickthrough-tests/checks.py': STRICT, 'testutils/pkg/__init__.py': '',
+                             'testutils/other.py': STRICT})
+        git(root, 'init', '-q')
+        before = test_imports(root, 'clickthrough-tests/F1.py')
+        tracked = ['clickthrough-tests/__pycache__/checks.cpython-311.pyc',
+                   'testutils/pkg/__pycache__/__init__.cpython-311.pyc']
+        for name in tracked + ['testutils/__pycache__/other.cpython-311.pyc']:  # other.py is not imported
+            sourceless(root / name, WEAK)
+        git(root, 'add', '-f', *tracked, 'testutils/__pycache__/other.cpython-311.pyc')
+        sourceless(root / 'testutils/__pycache__/pkg.cpython-311.pyc', WEAK)  # untracked: deleted before a run
+        after = test_imports(root, 'clickthrough-tests/F1.py')
+        self.assertEqual(sorted(after['files']), sorted(tracked + ['testutils/pkg/__init__.py']))
+        self.assertNotEqual(after['sha256'], before['sha256'])
 
 
 class LinkedHelperHashTest(unittest.TestCase):
