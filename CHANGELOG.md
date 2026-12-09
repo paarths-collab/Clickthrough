@@ -141,6 +141,22 @@ once per product state, and says CANNOT TELL when the check cannot run. The
 installer copies the script but enables nothing. Nothing was run inside Cursor
 or Codex; see docs/integrations.md for what was checked.
 
+`ct-requirements.py` records the product's stated requirements as verbatim
+quotes from intent files or local ticket exports, and `check` reports a quote
+that is gone, a requirement mapped to no flow, and new requirement-like
+sentences nobody has recorded. A paraphrase is refused, a goal link alone is
+not a mapping, and a ticket record stores the id, url, quote hash and a title
+cut to 80 characters, and the full quote only with `--keep-text`.
+It reads no code, contacts no ticket system and is not part of the gate.
+
+`ct-complaint.py` starts a complaint record (`new`, refused unless the
+complaints folder is Git-ignored) and `check`s it: a `reproduced` outcome needs
+a valid failing receipt for the linked flow in the named run, recorded after
+the complaint arrived, with evidence from that receipt and an executed failure
+on record. Links to flows and bugs are checked, and possible personal data is
+reported by field path only. It prints no complaint text and is not part of
+the gate.
+
 ### Migration
 
 Reinstall, convert P0 case cards to structured YAML, fill coverage.yaml, regenerate

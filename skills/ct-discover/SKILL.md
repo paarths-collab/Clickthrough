@@ -32,7 +32,17 @@ missing or changed, and conflicting expectations. It reads files only and
 never edits `flows.yaml`; a person answers its questions. After you have
 reconciled the registry with it, `ct-intent.py --record` stores the intent
 files' hashes so the next run can tell which ones changed. URLs and prose
-sources are listed, not checked (`docs/requirements-check.md`). If there is no written intent at all, ask the human for a
+sources are listed, not checked (`docs/requirements-check.md`).
+
+Then record the requirements themselves: `ct-requirements.py scan` lists
+requirement-like sentences in the intent files. Add the real ones with
+`ct-requirements.py add --candidate KEY`, and the ones you found by reading
+with `add --source PATH --quote "<verbatim text>"` (a paraphrase is refused).
+Map each with `ct-requirements.py link RQnnn --to <flow id>`, or leave it for
+the human to dismiss, then run `ct-requirements.py check`. A mapping is your
+claim, not proof the flow tests it (`docs/requirements-import.md`).
+
+If there is no written intent at all, ask the human for a
 short description. If you are in auto mode and cannot ask, write the
 purpose from the product's own UI text, and say in the report that intent
 was inferred and missing features cannot be detected.

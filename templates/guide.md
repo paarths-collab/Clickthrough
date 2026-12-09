@@ -83,6 +83,7 @@ to the result they can see and that is still there when they come back.
 | `.clickthrough/coverage.yaml` | Quality checks (accessibility, devices, recovery and the rest) and which apply. The gate reads it. Commit it when authorized. |
 | `.clickthrough/approvals.yaml` | A person's approvals of expectations and of the plan, written only by `ct-approve.py`. Must be committed, or the approvals are gone in the next clone; it is in `ct-guard.py`'s default protected paths (`docs/approved-rules.md`). |
 | `.clickthrough/intent-sources.json` | Hashes of the intent documents, written by `ct-intent.py --record`. Commit it when authorized, or the next clone cannot tell which documents changed. |
+| `.clickthrough/requirements.yaml` | Requirement quotes and their links, written only by `ct-requirements.py`. An index, not an approval. Commit it when authorized. |
 | `clickthrough-tests/` | One test file per flow, plus `<surface-id>.cases.*` table tests. May be committed when authorized. |
 
 ## Tools
@@ -97,6 +98,7 @@ whole list. The guides are in the Clickthrough repository's `docs/` folder; only
 | `new-run.sh`, `collect-run.sh` | start a run folder; copy the session log into it | this file |
 | `ct-inventory.py` | map entry points in the code | `ct-discover` |
 | `ct-intent.py` | gaps, questions and conflicts between registry and intent; `--record` | `docs/requirements-check.md` |
+| `ct-requirements.py scan\|add\|link\|unlink\|dismiss\|requote\|check` | requirements as quotes checked against their source, each mapped to a flow or dismissed | `docs/requirements-import.md` |
 | `ct-pairs.py CARD [--all]` | combinations to test from a case card | `docs/pairwise.md` |
 | `ct-approve.py cases\|plan --by WHO` | a person's approval of expectations or the plan | `docs/approved-rules.md` |
 | `ct-env.py up\|seed\|reset\|status\|personas\|down` | the local test stack from `run:` | `docs/environments.md` |
@@ -112,6 +114,7 @@ whole list. The guides are in the Clickthrough repository's `docs/` folder; only
 | `ct-check.py` | validate the registry; `--require-ready` is the release gate | `docs/runner.md` |
 | `ct-history.py flows\|bugs\|snapshot` | stability over time; were fixes seen to work | `docs/history.md` |
 | `ct-prune.py` | list or delete old runs (run `ct-history.py snapshot` first) | `docs/retention.md` |
+| `ct-complaint.py new\|check` | start a complaint record; check its outcome against the receipts (`ct-repro`) | `docs/complaints.md` |
 | `ct-dashboard.py`, `ct-summary.py` | one-page view; pull-request summary | `docs/dashboard.md`, `docs/pull-requests.md` |
 | `ct.py init\|check\|verify` | configured browser journeys: faults, accessibility, several people, clock | `docs/quickstart.md`, `docs/multi-user.md` |
 | `ct-guard.py` | flag edits to reviewed test paths against a trusted base | `docs/quickstart.md` |
