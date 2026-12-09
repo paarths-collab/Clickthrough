@@ -1038,6 +1038,13 @@ def command_binding(root, command, test_file, interpreters=(), kind=None):
         # The test file itself is the program; its arguments are its own. Its first line names the interpreter:
         # for Python, the options there must be ones the `python3 FILE` shape accepts.
         shebang = _shebang(root / test_file)
+        if shebang and Path(shebang[0]).name == 'env':
+            # env there runs the interpreter with the environment it is given: it may set only what a leading env
+            # on the command line may, and take no option that drops variables (-u, -i), such as the run's own
+            # PYTHONPYCACHEPREFIX.
+            shebang, reason = _shebang_env(shebang[1:])
+            if reason:
+                return f'{reason} (on the first line of {test_file})'
         if shebang and PYTHON_NAME.fullmatch(Path(shebang[0]).name):
             index, reason = script('python', shebang[1:] + [test_file], Path(shebang[0]).name)
             if reason:
@@ -1138,8 +1145,8 @@ def command_binding(root, command, test_file, interpreters=(), kind=None):
 
 
 def _shebang(path):
-    """The words of a file's `#!` first line, after `env` and its options (`env -S python3 -I` gives
-    ['python3', '-I']), or None."""
+    """The words of a file's `#!` first line (`#!/usr/bin/env -S python3 -I` gives
+    ['/usr/bin/env', '-S', 'python3', '-I']), or None."""
     import shlex
     try:
         with open(path, 'rb') as handle:
@@ -1152,11 +1159,39 @@ def _shebang(path):
         words = shlex.split(line[2:].decode('utf-8', 'replace'))
     except ValueError:
         return None
-    if words and Path(words[0]).name == 'env':
-        words = words[1:]
-        while words and (words[0].startswith('-') or '=' in words[0]):
-            words = words[2:] if words[0] in ('-u', '--unset', '-C', '--chdir') else words[1:]
     return words or None
+
+
+def _shebang_env(words):
+    """(the words env runs, None) for the words after `env` on a first line, or (None, why it is not bound): only
+    -S (split the rest into words) is accepted, and only the variables a leading env on the command line may set."""
+    import shlex
+    words = list(words)
+    while words:
+        word = words[0]
+        try:
+            if word in ('-S', '--split-string'):
+                words = words[1:]
+                continue
+            if word.startswith('--split-string='):
+                words = shlex.split(word.split('=', 1)[1]) + words[1:]
+                continue
+            if word.startswith('-S'):
+                words = shlex.split(word[2:]) + words[1:]
+                continue
+        except ValueError:
+            return None, f'{word!r} cannot be read as words'
+        if word.startswith('-'):
+            return None, (f'{word!r}: env there may take only -S; other options (-u, -i ...) change the '
+                          'environment the run gives the test')
+        if '=' not in word:
+            break
+        name = word.split('=', 1)[0]
+        if not (name in BINDING_ENV or name.startswith(BINDING_ENV_PREFIXES)):
+            return None, (f'{word!r}: env there may only set {", ".join(sorted(BINDING_ENV))} or LC_*, which do not '
+                          'change what code runs')
+        words = words[1:]
+    return words or None, None
 
 
 def config_problem(root, value):

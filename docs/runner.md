@@ -164,7 +164,7 @@ bound.
 
 | Runner | Shape | Accepted options |
 | --- | --- | --- |
-| The test file itself | `FILE [args]` | anything after the file goes to the test; a `#!` first line naming Python may give only the options the Python row accepts |
+| The test file itself | `FILE [args]` | anything after the file goes to the test; a `#!` first line naming Python may give only the options the Python row accepts, and `env` there may take only `-S` and set only what a leading `env` may |
 | Python | `python3 FILE [args]` (any `python`/`pypy` name) | `-B -u -q -b -bb` before the file (not `-O` or `-OO`, which strip `assert` statements, and not `-E` or `-I`, which make Python ignore the run's own bytecode cache folder) |
 | pytest | `pytest FILE`, `python3 -m pytest FILE` | `-q -v -x -l` (also clustered, `-qx`), `--quiet --verbose --exitfirst --showlocals --no-header --strict-markers`, `--tb STYLE`, `--color yes/no/auto`, `--durations N`, `--timeout N`, `-n N`, `--numprocesses N`, `--maxfail N`, `--junitxml PATH`, and exactly `-p no:cacheprovider` |
 | unittest | `python3 -m unittest FILE` or its dotted module name (not when a package folder of that name exists) | `-v -q -f -b --locals` and their long forms |
@@ -247,7 +247,11 @@ cannot delete refuses the run. `python3 -E` and `python3 -I` ignore every
 written while the test runs, so a command with either does not bind, and
 neither does a test file run as its own program whose first line (`#!/usr/bin/env
 -S python3 -I`) gives an option the `python3 FILE` shape does not accept (drop
-the option, or use `-B`, which only stops Python writing bytecode). `ct-repeat.py`, `ct-parallel.py` and
+the option, or use `-B`, which only stops Python writing bytecode). An `env` on
+that first line may take only `-S` and set only the variables a leading `env`
+on the command line may: `#!/usr/bin/env -S PYTHONPYCACHEPREFIX=.cache/py
+python3` would replace the run's own folder, and `env -u` or `env -i` would drop
+it, so those do not bind either. `ct-repeat.py`, `ct-parallel.py` and
 `ct-run-all.py` run through `ct.py run`; `ct-mutate.py` does the same in its
 copy. A compiled file outside `__pycache__` is still importable, and Python
 may load it instead of a hashed source: a folder that holds only

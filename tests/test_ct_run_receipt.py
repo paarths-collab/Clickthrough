@@ -977,7 +977,7 @@ class CommandNamesTestFileTest(unittest.TestCase):
                                ('#!/usr/bin/python3 -I', "'-I'"), ('#!/usr/bin/env -S python3 -O', "'-O'"),
                                ('#!/usr/bin/env -S python3 -BE', "'-BE'"), ('#!/usr/bin/env -S python3 -X dev', "'-X'"),
                                ('#!/usr/bin/env -S python3 -c pass', "'-c'"),
-                               ('#!/usr/bin/env -u HOME -S python3 -I', "'-I'")):
+                               ('#!/usr/bin/env -S python3 -B -I', "'-I'")):
                 with self.subTest(line=line):
                     test.write_text(line + '\nprint(1)\n')
                     reason = command_binding(root, ['clickthrough-tests/F1.py'], 'clickthrough-tests/F1.py')
@@ -985,10 +985,33 @@ class CommandNamesTestFileTest(unittest.TestCase):
                     self.assertIn(word, reason)
                     self.assertIn('first line', reason)
             for line in ('#!/usr/bin/env python3', '#!/usr/bin/env -S python3 -B -u', '#!/usr/bin/python3', '#!/bin/sh',
-                         '#!/usr/bin/env node', 'print(1)'):
+                         '#!/usr/bin/env node', 'print(1)', '#!/usr/bin/env -S TZ=UTC LC_ALL=C python3',
+                         '#!/usr/bin/env -STZ=UTC python3', '#!/usr/bin/env --split-string=python3 -B'):
                 with self.subTest(line=line):
                     test.write_text(line + '\nprint(1)\n')
                     self.assertIsNone(command_binding(root, ['clickthrough-tests/F1.py'], 'clickthrough-tests/F1.py'))
+
+    def test_env_on_a_test_files_first_line_may_not_change_what_runs(self):
+        # env on the first line runs the interpreter with the environment it is given: a variable there replaces
+        # the run's own empty bytecode cache folder (or loads other code), and -u or -i drops it. Only what a
+        # leading env on the command line may set is accepted.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'clickthrough-tests').mkdir()
+            test = root / 'clickthrough-tests/F1.py'
+            for line, word in (('#!/usr/bin/env -S PYTHONPYCACHEPREFIX=.cache/py python3', 'PYTHONPYCACHEPREFIX'),
+                               ('#!/usr/bin/env -SPYTHONPYCACHEPREFIX=.cache/py python3', 'PYTHONPYCACHEPREFIX'),
+                               ('#!/usr/bin/env --split-string=PYTHONPATH=x python3', 'PYTHONPATH'),
+                               ('#!/usr/bin/env -u PYTHONPYCACHEPREFIX python3', "'-u'"),
+                               ('#!/usr/bin/env -i python3', "'-i'"),
+                               ('#!/usr/bin/env -u HOME -S python3 -I', "'-u'"),
+                               ('#!/usr/bin/env -S NODE_OPTIONS=--require=./x.js node', 'NODE_OPTIONS')):
+                with self.subTest(line=line):
+                    test.write_text(line + '\nprint(1)\n')
+                    reason = command_binding(root, ['clickthrough-tests/F1.py'], 'clickthrough-tests/F1.py')
+                    self.assertIsNotNone(reason, line)
+                    self.assertIn(word, reason)
+                    self.assertIn('first line', reason)
 
 
 class CheckoutAndUpgradeTest(unittest.TestCase):
