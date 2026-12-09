@@ -105,6 +105,48 @@ python3 .clickthrough/bin/ct-parallel.py --affected-since main --new-run --gate 
 - `--gate` does not change the exit code. Add `--require-ready` to exit at least
   2 when the gate verdict is not READY.
 
+## Stopping a batch the code has moved past: `--stop-on-change`
+
+```bash
+python3 .clickthrough/bin/ct-parallel.py --needs-run --new-run --gate --update --stop-on-change \
+  --target local --environment 'local stack v1' -- python3 '{test_file}'
+```
+
+With `--stop-on-change`, ct-parallel records the product fingerprint and the
+audit inputs (each flow's definition, test files, case cards, shared helpers)
+when it starts, and checks them every `--change-interval` seconds (default 2).
+When either changes, it stops the batch as for Ctrl-C:
+
+- running flows become `error` with reason "superseded: product files changed
+  while it ran (an edit, or the test writing into the project): PATHS";
+- flows not yet started become `not_run` ("superseded: not started");
+- the summary gains `superseded: true` and `superseded_by: {product_changed,
+  audit_changed, paths}`, and the exit code is 2. With `--gate`, the gate still
+  runs and its verdict is copied.
+
+Why stop: a flow running across the change would have its result refused by
+`ct.py run` anyway (it rechecks the product after the test). Flows not yet
+started would have tested the new code validly; they are stopped because the
+selection was made for the earlier state, not because their results would be
+wrong. Flows that finished before the change keep their receipts, and the gate
+judges them as always (stale against the new product).
+
+It only stops: it never records, removes or rewrites a receipt, and it stops
+only its own batch, never another process. A flow's `status`, `last_run` and
+`finding` (what `--update` writes), files under `.clickthrough/runs/` and
+Git-ignored files do not count as changes. It cannot tell an edit from a test
+writing into the project, and says so. Without the option nothing changes and
+the summary has no `superseded` key. In CI the checkout does not change during
+a job, so there it never fires; the CI template's `concurrency` block cancels
+older runs instead ([GitHub checks](github-checks.md)).
+
+`--keep-current` (with `--new-run`) creates the run without moving
+`.clickthrough/runs/CURRENT`, which `ct-review.py` reads by default.
+
+When `ct-watch.py` runs on the project, a batch you start yourself prints a
+warning and adds `watch_running: {pid}` to its summary: the two batches would
+share one stack. See [watch](watch.md).
+
 ## One stack, shared data
 
 Parallel flows do not get their own stack. They all use the one stack of

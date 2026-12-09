@@ -232,6 +232,12 @@ gate.
 A commit status lives on the commit, not on the pull request: a new push needs
 a new run.
 
+A newer push cancels the older run (the template's `concurrency` block): its
+gate step is skipped and its check shows as cancelled; the cleanup and artifact
+steps still run. The newer run starts from a fresh checkout and does not see the
+older run's receipts. On your own machine, `ct-watch.py` and `ct-parallel.py
+--stop-on-change` do the same for local batches ([watch](watch.md)).
+
 There is no service here that watches a repository and posts verdicts by
 itself. That needs a long-running process holding a token, which is hosted
 infrastructure and is kept out of this repository.

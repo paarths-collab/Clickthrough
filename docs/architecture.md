@@ -49,6 +49,8 @@ writes receipts and does not decide readiness.
 | `scripts/ct_probe.py` | Runs a flow's declared `probes` (HTTP, command, file) before and after its test, independently of the test. |
 | `scripts/ct-run-all.py` | The one-command run: starts the stack, seeds it, runs every local flow with a `test_file` through `ct.py run --update`, and stops the stack. Never gates. |
 | `scripts/ct-parallel.py` | Runs several registered flows at once, each through `ct.py run`; flows in one `serial_group` never overlap. |
+| `scripts/ct-watch.py` | Foreground watcher: when the tree settles after a change, reports what `ct-affected.py --since-receipts` selects, or reruns it through `ct-parallel.py --stop-on-change` on the local target. Not an OS service. |
+| `scripts/ct_changes.py` | Cheap scan of the working tree and the exact product and audit state, for `ct-watch.py` and `ct-parallel.py --stop-on-change`. Writes nothing. |
 | `scripts/ct_record.py` | Writes the `agent_reported` receipt for `ct.py record`. Executes nothing. |
 | `scripts/ct_quick.py` | Runs configured browser checks. `ct.py init`, `check` and `verify` forward here. Results are scoped checks. |
 | `scripts/ct-env.py` | Starts, seeds, resets and stops the local environment declared in the registry's `run:` block. |
@@ -173,6 +175,7 @@ data validated, not that the product is ready.
 | `.clickthrough/runs/<run-id>/` | `run.json`, `decisions.md`, `raw/`, `evidence/<attempt>/` (receipts and captures). `runs/CURRENT` points to the latest run. |
 | `.clickthrough/runs/dashboard.html`, `runs/<run-id>/summary.json` | Dashboard, and a summary saved with `ct.py status --save`. |
 | `.clickthrough/runs/hook-state.json`, `runs/env/<target>.json` | Stop-hook state and `ct-env` process records. |
+| `.clickthrough/runs/watch/` | `ct-watch.py`'s lock (`watch.lock`, holding its pid), its last cycle (`status.json`) and the last batch's output. |
 | `.clickthrough/proof/<bug-id>/`, `.clickthrough/complaints/`, `.clickthrough/next.md` | Bug recordings, complaint records and the note for a long audit. |
 | `.clickthrough/bin/`, `.clickthrough/templates/`, `.clickthrough/guide.md` | Installed scripts, templates and guide. |
 | `clickthrough-tests/` | Flow test files. |
@@ -236,6 +239,9 @@ data validated, not that the product is ready.
   JavaScript, and only `ct-github.py` calls an API, with a token the caller gives.
 - **No isolation of the product.** Local mode runs project code with the
   user's permissions and network; target checks are procedural guards.
+- **No OS service.** `ct-watch.py` runs only while someone keeps it running:
+  it does not detach, install a login item or service unit, or start from the
+  installer or a hook.
 
 ## Running the tests
 

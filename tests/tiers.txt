@@ -84,3 +84,6 @@ slow test_ct_env_accounts
 slow test_ct_env_clock
 slow test_ct_env_prove
 slow test_ct_env_snapshot
+fast test_ct_changes
+slow test_ct_parallel_supersede
+slow test_ct_watch

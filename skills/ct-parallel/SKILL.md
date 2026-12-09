@@ -126,6 +126,13 @@ had no result, 130 interrupted. Details: `docs/parallel.md`.
 This tool runs tests; it does not replace helpers writing them, the
 separate verifier, or per-batch data.
 
+**A watcher may already be running.** `ct-watch.py` reruns affected flows on
+the local stack while code is edited (`docs/watch.md`). Before starting a
+batch, read `.clickthrough/runs/watch/status.json`: while its `outcome` is
+`running`, do not start a second batch on the same stack; wait, or read its
+result. Its lines are a log, not evidence: the gate's verdict is only what
+`ct-check.py` says. It is never a substitute for rerunning every flow.
+
 ## A flow that passes only sometimes: `ct-repeat.py`
 
 A flow that passes only sometimes is a failing flow. Run it several times,

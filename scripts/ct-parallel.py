@@ -5,6 +5,7 @@ Usage:
     python3 ct-parallel.py (--run-id RUN_ID | --new-run) --target local --environment TEXT
         (FLOW_ID ... | --all | - | --affected-since REF | --needs-run)
         [--jobs N] [--timeout SECONDS] [--deadline SECONDS] [--update] [--gate [--require-ready]]
+        [--stop-on-change [--change-interval SECONDS]] [--keep-current]
         -- COMMAND ... {flow_id} ... {test_file} ...
 
 One command for "run what my change affects and say where that leaves me":
@@ -32,6 +33,14 @@ SIGTERM (`error`, reason "deadline"). Either way the summary says
 `deadline_reached: true` and the exit code is 2. Set it below the tool-call
 limit of the agent that runs this, or run the tool in the background.
 
+`--stop-on-change` stops the batch when the product, a flow's definition, a
+test file, a case card or a shared test helper changes while it runs (checked
+every --change-interval seconds, default 2). Running flows become `error`
+("superseded: ..." naming the changed paths), flows not yet started `not_run`;
+the summary says `superseded: true` and the exit code is 2. It only stops: it
+never records, removes or rewrites a receipt. It does not say who changed the
+files: an edit and a test writing into the project look the same.
+
 Every flow uses the one stack of --target. For the whole batch ct-parallel holds
 a shared lock on it, so `ct-env reset`, `seed`, `up` and `down` refuse to run
 until the batch ends, and ct-parallel refuses to start while one of them runs.
@@ -50,7 +59,8 @@ Exit codes (the worst flow outcome wins):
          changes this only with --require-ready
     1    at least one flow ran and failed (its receipt says why)
     2    a flow was not run (except a flow declared for another target that
-         --all, --affected-since or --needs-run selected), the --deadline was reached, or the runner refused or crashed without a receipt,
+         --all, --affected-since or --needs-run selected), the --deadline was reached, the batch was
+         superseded (--stop-on-change), or the runner refused or crashed without a receipt,
          or the arguments or selection were invalid, or ct-parallel itself hit an
          error (it then stops every running flow and still prints the summary),
          or (with --gate --require-ready) the release gate is not READY
@@ -85,6 +95,10 @@ class Usage(Exception):
 
 
 class DeadlineReached(Exception):
+    pass
+
+
+class Superseded(Exception):
     pass
 
 
@@ -205,12 +219,58 @@ def hold_stack(root, target):
     return handle
 
 
-def new_run(root):
-    process = subprocess.run([sys.executable, str(HERE / 'ct-new-run.py'), '--project', str(root), '--mode', 'recheck'],
+def new_run(root, keep_current=False):
+    process = subprocess.run([sys.executable, str(HERE / 'ct-new-run.py'), '--project', str(root), '--mode', 'recheck',
+                              *(['--keep-current'] if keep_current else [])],
                              cwd=root, capture_output=True, text=True)
     if process.returncode != 0 or not process.stdout.strip():
         raise Usage('ct-new-run.py failed: ' + last_line(process.stderr, f'exit {process.returncode}'))
     return Path(process.stdout.strip()).name
+
+
+def watcher_pid(root):
+    """The pid of a ct-watch.py holding .clickthrough/runs/watch/watch.lock, or None. Never creates the file."""
+    path = root / '.clickthrough/runs/watch/watch.lock'
+    try:
+        handle = open(path)
+    except OSError:
+        return None
+    with handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            return None
+        except BlockingIOError:
+            text = handle.read().strip()
+            return int(text) if text.isdigit() else 0
+
+
+class ChangeWatch:
+    """--stop-on-change: compares the tree with its state when the batch started (ct_changes.py)."""
+
+    def __init__(self, root, interval):
+        import ct_changes   # only with --stop-on-change: the default path imports nothing new
+        self.changes, self.root, self.interval = ct_changes, root, interval
+        self.start_scan = ct_changes.quick_scan(root)
+        self.last_scan = self.start_scan
+        self.start = ct_changes.exact_state(root)
+        # Outside Git there is no cheap scan: the exact state is compared, less often.
+        self.every = interval if self.start_scan is not None else max(interval, 10)
+        self.next = time.monotonic() + self.every
+
+    def check(self):
+        if time.monotonic() < self.next:
+            return
+        self.next = time.monotonic() + self.every
+        scan = self.changes.quick_scan(self.root)
+        if scan is not None and scan == self.last_scan:
+            return
+        self.last_scan = scan
+        moved = self.changes.compare(self.start, self.changes.exact_state(self.root))
+        if moved['product_changed'] or moved['audit_changed']:
+            # Scanned again after the exact state: an edit that landed between the two is then named too.
+            scan = self.changes.quick_scan(self.root)
+            paths = self.changes.relevant(self.changes.changed_paths(self.start_scan, scan, self.root), moved)
+            raise Superseded(dict(moved, paths=paths))
 
 
 def gate(root):
@@ -377,6 +437,12 @@ def main():
     parser.add_argument('--suite-command', action='store_true',
                         help='the command runs each flow\'s test without naming its test_file (one suite command for all flows); '
                              'passed to every ct.py run, which records it on the receipt and in the READY verdict')
+    parser.add_argument('--stop-on-change', action='store_true',
+                        help='stop the batch when the product or a flow\'s test inputs change while it runs')
+    parser.add_argument('--change-interval', type=float, default=2,
+                        help='with --stop-on-change: seconds between checks (default 2)')
+    parser.add_argument('--keep-current', action='store_true',
+                        help='with --new-run: leave .clickthrough/runs/CURRENT unchanged')
     parser.add_argument('--deployed-revision',
                         help='what a staging or production target runs (a commit or version), as stated by you; passed to every '
                              'ct.py run, which records it and the gate repeats it as stated, not verified')
@@ -404,6 +470,10 @@ def main():
             raise Usage('give exactly one of --run-id RUN_ID and --new-run')
         if args.require_ready and not args.gate:
             raise Usage('--require-ready needs --gate')
+        if args.keep_current and not args.new_run:
+            raise Usage('--keep-current needs --new-run')
+        if args.change_interval <= 0:
+            raise Usage('--change-interval must be positive')
         root = Path(args.project).resolve()
         if args.run_id is not None and ('/' in args.run_id or args.run_id in ('', '.', '..')
                                         or not (root / '.clickthrough/runs' / args.run_id / 'run.json').is_file()):
@@ -424,8 +494,15 @@ def main():
             if test_file is not None and not isinstance(test_file, str):
                 raise Usage(f'{fid}: test_file must be a project-relative path string')
         stack_lock = hold_stack(root, args.target)   # held until this process exits
+        watching = watcher_pid(root)
+        if watching is not None and watching == os.getppid():
+            watching = None     # this batch is the watcher's own
+        if watching is not None:
+            print(f'ct-parallel: ct-watch.py is running on this project (pid {watching}); its batches may run the '
+                  'same flows on the same stack as this one. See .clickthrough/runs/watch/status.json.', file=sys.stderr)
+        change_watch = ChangeWatch(root, args.change_interval) if args.stop_on_change else None
         if args.new_run:
-            args.run_id = new_run(root)     # only now: a refused selection leaves nothing behind
+            args.run_id = new_run(root, args.keep_current)     # only now: a refused selection leaves nothing behind
     except (Usage, ValueError, OSError) as exc:
         print('ct-parallel: ' + str(exc), file=sys.stderr)
         return 2
@@ -443,6 +520,7 @@ def main():
     interrupted = False
     error = None
     deadline_reached = False
+    superseded = None
     end = None if args.deadline is None else began + args.deadline
     try:
         while pending or running:
@@ -452,6 +530,8 @@ def main():
                 pending, deadline_reached = [], True
             if end is not None and running and time.monotonic() >= end:
                 raise DeadlineReached(f'deadline of {args.deadline:g}s reached')
+            if change_watch is not None:
+                change_watch.check()
             busy = {job['flow'].get('serial_group') for job in running} - {None}
             for job in list(pending):
                 if len(running) >= args.jobs:
@@ -478,6 +558,11 @@ def main():
             interrupted, why = True, 'interrupted'
         elif isinstance(exc, DeadlineReached):
             deadline_reached, why = True, 'deadline'
+        elif isinstance(exc, Superseded):
+            superseded = exc.args[0]
+            why = ('superseded: product files changed while it ran (an edit, or the test writing into the '
+                   'project): ' + (', '.join(superseded['paths']) or 'paths not known'))
+            print('ct-parallel: ' + why + '; stopping every running flow', file=sys.stderr)
         else:
             error = f'{type(exc).__name__}: {exc}'
             why = 'stopped after a ct-parallel error'
@@ -491,19 +576,24 @@ def main():
             if job['outcome'] == 'error':
                 job['reason'] = why + '; ' + job['reason']
         for job in pending:
-            job['reason'] = why + ' before it started'
+            job['reason'] = ('superseded: not started (the selection was made for the earlier state)'
+                             if superseded else why + ' before it started')
 
     # A flow declared for another target is reported, but it fails the batch only when
     # it was asked for by id: --all, --affected-since and --needs-run take every target's flows.
     named = selection['by'] in ('ids', 'stdin')
     worst = max([RANK[job['outcome']] for job in jobs
                  if named or not (job['reason'] or '').startswith('declared for target ')] or [0])
-    code = 130 if interrupted else (2 if error or deadline_reached else worst)
+    code = 130 if interrupted else (2 if error or deadline_reached or superseded else worst)
     extra = {}
+    if args.stop_on_change:
+        extra.update(superseded=bool(superseded), superseded_by=superseded)
+    if watching is not None:
+        extra['watch_running'] = {'pid': watching}
     if args.gate:
         skipped = 'the batch was interrupted' if interrupted else ('ct-parallel hit an error' if error else None)
         result = None if skipped else gate(root)
-        extra = {'gate': result, 'change_check': change_check(jobs, list(flows), result, skipped)}
+        extra.update(gate=result, change_check=change_check(jobs, list(flows), result, skipped))
         if args.require_ready and not (result and is_ready(result['verdict'])):
             code = max(code, 2)
     summary = {'version': 1, 'run_id': args.run_id, 'target': args.target, 'selection': selection, 'jobs': args.jobs,

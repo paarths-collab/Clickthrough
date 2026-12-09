@@ -167,6 +167,13 @@ the complaint arrived, with evidence from that receipt and an executed failure
 on record. Links to flows and bugs are checked, and possible personal data is
 reported by field path only. It prints no complaint text and is not part of
 the gate.
+`ct-watch.py` is a foreground watcher: when the tree settles after a change it
+reports what the change affects, or (given a test command, `--update` and
+`--environment`) reruns those flows on the local stack, one run per cycle, and
+copies the gate verdict. It is not an OS service and starts only when someone
+runs it. `ct-parallel.py --stop-on-change` stops a batch when the product or a
+flow's test inputs change while it runs; it never records or removes a receipt.
+`ct-new-run.py --keep-current` creates a run without moving `runs/CURRENT`.
 
 ### Migration
 
