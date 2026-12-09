@@ -165,8 +165,25 @@ class ResolveTest(unittest.TestCase):
         docker.write_text('')
         self.refused('reaches Docker', read=[str(docker)])
 
+    def test_library_folders_holding_keychains_or_browser_cookies_are_refused(self):
+        from unittest import mock
+        home = self.tmp / 'home'
+        for folder in ('Library/Keychains', 'Library/Application Support/Google/Chrome', 'Library/Caches/ms-playwright'):
+            (home / folder).mkdir(parents=True)
+        with mock.patch.dict(os.environ, {'HOME': str(home)}):
+            self.refused('credential path ~/Library/Keychains', read=['~/Library'])
+            self.refused('credential path ~/Library/Application Support/Google/Chrome',
+                         read=['~/Library/Application Support'])
+            self.assertEqual(self.plan(read=['~/Library/Caches/ms-playwright'])['read'],
+                             [str(home / 'Library/Caches/ms-playwright')])
+
+    def test_a_hide_path_may_be_absent_but_read_and_write_paths_must_exist(self):
+        self.assertEqual(self.plan(hide=['.env'])['hide'], [str(self.root / '.env')])
+        self.refused('does not exist', write=[str(self.tmp / 'nowhere')])
+
     def test_loopback_to_a_remote_target_is_refused(self):
         self.refused('cannot reach', base_url='https://staging.example.com')
+        self.refused('Unix sockets such as SSH agents can be reached', base_url='https://staging.example.com')
         self.assertEqual(self.plan(base_url=None)['port'], None)
         self.assertEqual(self.plan()['port'], 4173)
 
@@ -185,6 +202,8 @@ class ResolveTest(unittest.TestCase):
         self.assertIn('(deny network-outbound)\n(allow network-outbound (remote ip "localhost:*"))', text)
         for name, _ in ct_isolate.MACH_DENIED:
             self.assertIn(f'(global-name "{name}")', text)
+        # `open` uses the com.apple.lsd.* names, so the whole prefix is denied, not only launchservicesd.
+        self.assertIn('(global-name-prefix "com.apple.lsd.")', text)
         none = ct_isolate.profile({**plan, 'network': 'none'}, '/ev', '/tmpdir')
         self.assertNotIn('allow network-outbound', none)
         wide = ct_isolate.profile({**plan, 'network': 'unrestricted'}, '/ev', '/tmpdir')
@@ -231,6 +250,23 @@ class ResolveTest(unittest.TestCase):
         self.assertTrue(record['files'].startswith('home hidden except read:'), record['files'])
         self.assertTrue(any('were not hidden or checked' in item for item in record['not_isolated']), record['not_isolated'])
 
+    def test_an_unrestricted_record_says_unix_socket_agents_can_be_reached(self):
+        from unittest import mock
+        records = {}
+        for network in ('unrestricted', 'loopback'):
+            plan = {**self.plan(), 'network': network, 'user_temp': None}
+            attempt = self.tmp / f'attempt-{network}'
+            attempt.mkdir()
+            isolation = ct_isolate.Isolation(plan)
+            with mock.patch.object(ct_isolate, 'run_check', lambda *a: {}), \
+                    mock.patch.object(ct_isolate, 'judge', lambda *a: ([], {})):
+                isolation.start(attempt, dict(os.environ), ['true'])
+            isolation.close()
+            records[network] = isolation.record['not_isolated']
+        self.assertIn(ct_isolate.UNIX_SOCKETS_OPEN, records['unrestricted'])
+        self.assertIn('SSH', ct_isolate.UNIX_SOCKETS_OPEN)
+        self.assertNotIn(ct_isolate.UNIX_SOCKETS_OPEN, records['loopback'])
+
     def test_no_real_home_entry_name_goes_in_a_label(self):
         params = ct_isolate.check_params(self.plan(), {}, str(self.tmp / 'ev'), str(self.tmp / 'tmpdir'))
         allowed = {*ct_isolate.CREDENTIAL_PATHS, 'one other HOME entry', 'user temporary folder'}
@@ -257,6 +293,7 @@ def observed_ok(params):
             'paths': {label: 'EPERM' for label, _ in params['paths']},
             'connect': {'outside': 'EPERM', 'loopback': 'ECONNREFUSED'},
             'mach': {name: 1100 for name, _ in ct_isolate.MACH_DENIED},
+            'launch': 'not found',
             'commands': {'keychain': 1, 'clipboard': 1},
             'writes': {'project': 'EPERM', 'evidence': 'written', 'tmpdir': 'written'}}
 
@@ -266,7 +303,7 @@ class JudgeTest(unittest.TestCase):
 
     plan = {'network': 'loopback', 'port': 4173}
     params = {'expected_env': ['CT_EVIDENCE_DIR', 'HOME', 'PATH'], 'paths': [('~/.ssh', '/h/.ssh'), ('hide: .env', '/p/.env')],
-              'mach_outside': {name: 0 for name, _ in ct_isolate.MACH_DENIED}}
+              'mach_outside': {name: 0 for name, _ in ct_isolate.MACH_DENIED}, 'launch_outside': 'found'}
 
     def problems(self, **change):
         observed = observed_ok(self.params)
@@ -280,6 +317,20 @@ class JudgeTest(unittest.TestCase):
         self.assertEqual(verified['paths_denied'], ['~/.ssh', 'hide: .env'])
         self.assertEqual(verified['outside_connect'], 'denied (EPERM)')
         self.assertEqual(verified['services_denied'], ['AppleEvents', 'clipboard', 'keychain', 'opening apps and URLs'])
+        self.assertIn('refused inside', verified['launch_services'])
+
+    def test_opening_apps_is_claimed_only_when_launch_services_refuses_inside(self):
+        # Name lookups alone missed `open`: LaunchServices must also refuse a real (read-only) question inside.
+        problems, verified = self.problems(launch='found')
+        self.assertTrue(any('LaunchServices answered inside the sandbox' in p for p in problems), problems)
+        self.assertNotIn('services_denied', verified)
+        for inside, outside in (('not found', 'not found'), ('OSError', 'found'), (None, 'found')):
+            with self.subTest(inside=inside, outside=outside):
+                params = {**self.params, 'launch_outside': outside}
+                observed = {**observed_ok(params), 'launch': inside}
+                problems, verified = ct_isolate.judge(self.plan, params, observed)
+                self.assertTrue(any('cannot be shown denied' in p for p in problems), problems)
+                self.assertNotIn('services_denied', verified)
 
     def test_each_failure_is_named(self):
         cases = {
@@ -314,8 +365,9 @@ class JudgeTest(unittest.TestCase):
         self.assertEqual(verified['service_names_not_present'], ['com.apple.securityd'])
         self.assertNotIn('com.apple.securityd', verified['service_names_denied'])
         self.assertEqual(sorted(verified['service_names_denied']), sorted(n for n in names if n != 'com.apple.securityd'))
-        # When LaunchServices is renamed and the old name is gone, opening apps is no longer shown denied.
-        params = {**self.params, 'mach_outside': {**self.params['mach_outside'], 'com.apple.coreservices.launchservicesd': 1102}}
+        # When LaunchServices is renamed and the old names are gone, opening apps is no longer shown denied.
+        gone = {n: 1102 for n, what in ct_isolate.MACH_DENIED if what == 'opening apps and URLs'}
+        params = {**self.params, 'mach_outside': {**self.params['mach_outside'], **gone}}
         problems, verified = ct_isolate.judge(self.plan, params, observed_ok(params))
         self.assertTrue(any('opening apps and URLs' in p and 'cannot be shown' in p for p in problems), problems)
         self.assertNotIn('services_denied', verified)

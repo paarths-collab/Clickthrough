@@ -1,8 +1,8 @@
 """ct.py run under the real sandbox-exec (macOS). Skipped, with the reason, where sandbox-exec is absent.
 
 A flow's test tries to read a credential file under HOME, a hidden project file and a sentinel in a temporary
-keychain, to connect outside (TEST-NET-1, never routed) and to a listener on this machine, and to write into the
-project. It records what it saw; the receipt must show each attempt denied, except the loopback connect.
+keychain, to connect outside (TEST-NET-1, never routed) and to a listener on this machine, to ask LaunchServices
+which app opens https links (what `open` needs; it starts nothing), and to write into the project. It records what it saw; the receipt must show each attempt denied, except the loopback connect.
 No connection leaves this machine: the only outside address is unroutable."""
 import contextlib
 import hashlib
@@ -67,6 +67,8 @@ if keychain:
     r = subprocess.run(['/usr/bin/security', 'find-generic-password', '-s', SERVICE, '-w', keychain],
                        capture_output=True, text=True)
     seen['keychain'] = 'sentinel read' if SENTINEL in r.stdout else f'not read (exit {r.returncode})'
+LAUNCH_PROBE
+seen['launch_services'] = launch_lookup()
 seen['secret_seen'] = any(seen_secret)
 Path(os.environ['CT_EVIDENCE_DIR'], 'seen.json').write_text(json.dumps(seen))
 expected_loopback = os.environ['CT_FIXTURE_LOOPBACK']
@@ -75,12 +77,13 @@ checks = [('credential file under HOME unreadable', seen['home_credentials'] == 
           ('outside connect denied', seen['outside'] == 'EPERM'),
           ('loopback ' + expected_loopback, seen['loopback'] == expected_loopback),
           ('project not writable', seen['project_write'] == 'EPERM'),
+          ('LaunchServices refused, so open cannot start apps or URLs', seen['launch_services'] == 'not found'),
           ('no secret seen', not seen['secret_seen'])]
 if keychain:
     checks.append(('keychain sentinel unreadable', seen['keychain'] != 'sentinel read'))
 Path(os.environ['CT_ASSERTIONS_FILE']).write_text(json.dumps(
     [{'expected': e, 'observed': json.dumps(seen), 'passed': ok} for e, ok in checks]))
-'''.replace('SENTINEL', repr(SENTINEL)).replace('SERVICE', repr(KEYCHAIN_SERVICE))
+'''.replace('SENTINEL', repr(SENTINEL)).replace('SERVICE', repr(KEYCHAIN_SERVICE)).replace('LAUNCH_PROBE', ct_isolate.LAUNCH_PROBE)
 
 
 def call(root, *args, env=None):
@@ -118,10 +121,20 @@ class RealSandboxTest(unittest.TestCase):
         if not shutil.which('security'):
             return None
         path = str(self.keys / 'ct-test.keychain-db')
+        # create-keychain adds the new keychain to the user's search list. Put the list back at once, so a killed
+        # test leaves no entry behind: every command below names the keychain by path.
+        listed = subprocess.run(['security', 'list-keychains', '-d', 'user'], capture_output=True, text=True)
+        if listed.returncode:
+            return None
+        before = [line.strip().strip('"') for line in listed.stdout.splitlines() if line.strip()]
         made = subprocess.run(['security', 'create-keychain', '-p', 'ct-test', path], capture_output=True)
+        restored = subprocess.run(['security', 'list-keychains', '-d', 'user', '-s', *before], capture_output=True)
         if made.returncode:
             return None
         self.addCleanup(subprocess.run, ['security', 'delete-keychain', path], capture_output=True)
+        self.assertEqual(restored.returncode, 0, restored.stderr)
+        after = subprocess.run(['security', 'list-keychains', '-d', 'user'], capture_output=True, text=True).stdout
+        self.assertNotIn(path, after)
         for step in (['security', 'unlock-keychain', '-p', 'ct-test', path],
                      ['security', 'add-generic-password', '-s', KEYCHAIN_SERVICE, '-a', 'ct', '-w', SENTINEL, path]):
             self.assertEqual(subprocess.run(step, capture_output=True).returncode, 0, step)
@@ -168,6 +181,11 @@ class RealSandboxTest(unittest.TestCase):
         self.assertIn("this user's temporary folders hidden", record['files'])
         self.assertEqual(verified['outside_connect'], 'denied (EPERM)')
         self.assertEqual(verified['services_denied'], ['AppleEvents', 'clipboard', 'keychain', 'opening apps and URLs'])
+        self.assertIn('refused inside', verified['launch_services'])
+        self.assertIn('(global-name-prefix "com.apple.lsd.")', (attempt / 'isolation.sb').read_text())
+        # Outside the sandbox the same question is answered: the refusal inside is the sandbox's doing.
+        self.assertEqual(ct_isolate._launch_lookup(), 'found')
+        self.assertEqual(seen['launch_services'], 'not found')
         # The profile the test ran under is the one the check ran under.
         profile = (attempt / 'isolation.sb').read_bytes()
         self.assertEqual(hashlib.sha256(profile).hexdigest(), record['profile_sha256'])

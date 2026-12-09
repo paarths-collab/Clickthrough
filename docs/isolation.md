@@ -44,11 +44,14 @@ targets:
   `DYLD_INSERT_LIBRARIES` and the rest of the list in `ct_core.py`) are refused.
 - `auto` means `sandbox-exec` on macOS. On any other OS it refuses and says so.
   It never falls back to a weaker mechanism.
-- `read`, `write` and `hide` are checked before anything runs. Refused: a path
-  that does not exist, HOME itself or a folder holding it, anything under
-  `~/.docker` or named `docker.sock`, a path that holds or is inside one of the
-  credential paths below, and a `write` path inside the project (writes there
-  would change the product the receipt hashes).
+- `read`, `write` and `hide` are checked before anything runs. Refused: a
+  `read` or `write` path that does not exist, HOME itself or a folder holding
+  it, anything under `~/.docker` or named `docker.sock`, a path that holds or
+  is inside one of the credential paths below (so `~/Library` and
+  `~/Library/Application Support` are refused; name a narrower folder such as
+  `~/Library/Caches/ms-playwright`), and a `write` path inside the project
+  (writes there would change the product the receipt hashes). A `hide` path
+  may be absent; it is checked only when it exists.
 - Unknown keys, `mechanism: docker` or `bwrap`, `limits` and `image` are
   refused with the reason.
 
@@ -72,12 +75,13 @@ git-ignored, so check it before you share an evidence folder.
 |---|---|
 | Files | HOME (both `$HOME` and your account's home folder) and this user's temporary folders under `/private/var/folders` cannot be read, except `read:` paths. The folder is the one macOS names (`getconf DARWIN_USER_TEMP_DIR`), not `TMPDIR`. If macOS does not name it, it is not hidden, and the record says so under `not_isolated`. The project can be read, **including untracked files such as `.env`**, except `hide:` paths. Other places such as `/etc`, `/opt` and `/tmp` can still be read. |
 | Writes | Only the attempt's evidence folder (`CT_EVIDENCE_DIR`), a private `TMPDIR` made for this attempt and removed after it, `write:` paths, and `/dev/null`, `/dev/zero`, ttys and `/dev/fd`. The project cannot be written. |
-| Network | `loopback`: connections only to this machine. `none`: no outbound connections, this machine included. `unrestricted`: not isolated. Unix sockets are blocked in every mode except `unrestricted` (so Docker's socket and SSH agents are not reachable). |
-| macOS services | Lookups of `com.apple.SecurityServer` and `com.apple.securityd` (keychain), `com.apple.pasteboard.1` (clipboard), `com.apple.coreservices.launchservicesd` (opening apps and URLs) and `com.apple.coreservices.appleevents` are denied. |
+| Network | `loopback`: connections only to this machine. `none`: no outbound connections, this machine included. `unrestricted`: not isolated, **including Unix sockets**: a test can reach SSH, GPG and password-manager agents and Docker's socket even though variables such as `SSH_AUTH_SOCK` are withheld. Under `loopback` and `none` Unix sockets are blocked. |
+| macOS services | Lookups of `com.apple.SecurityServer` and `com.apple.securityd` (keychain), `com.apple.pasteboard.1` (clipboard), `com.apple.coreservices.launchservicesd` and every `com.apple.lsd.*` name (opening apps and URLs, which is what `open` uses) and `com.apple.coreservices.appleevents` are denied. |
 
 Use `loopback` for a local target. `loopback` with a target URL on another
 host is refused: the test could not reach it. For a remote staging target use
-`unrestricted`; files and environment are still isolated.
+`unrestricted`; files and environment are still isolated, but Unix sockets are
+not, so SSH, GPG and password-manager agents on this machine can be reached.
 
 ## The check before each test
 
@@ -89,7 +93,9 @@ else runs unless the check shows all of these:
 
 1. Each credential path that exists on the host (`~/.ssh ~/.aws ~/.config/gh
    ~/.netrc ~/.docker/config.json ~/.kube ~/.gnupg ~/.npmrc ~/.pypirc
-   ~/.git-credentials`), one more top-level entry of HOME (recorded as "one
+   ~/.git-credentials ~/Library/Keychains ~/Library/Cookies ~/Library/Safari`
+   and the Chrome, Firefox, Edge, Brave and Arc folders under
+   `~/Library/Application Support`), one more top-level entry of HOME (recorded as "one
    other HOME entry", not by name), the user temporary folder and each existing `hide:` path give `EPERM` when opened or listed.
 2. The environment inside is exactly the one built (plus the two names macOS
    and Python add).
@@ -105,7 +111,9 @@ else runs unless the check shows all of these:
    nothing. A name this macOS does not have is listed under
    `service_names_not_present`, not as denied. No listed name may be reachable
    inside. `security list-keychains` and `pbpaste` must exit nonzero (their
-   output is discarded).
+   output is discarded). Asking LaunchServices which app opens `https` links
+   (a read-only question; nothing is opened) must be answered outside and
+   refused inside, which shows `open` cannot start apps or URLs from the test.
 5. A write into the project fails; writes into the evidence folder and the
    private `TMPDIR` succeed.
 
@@ -129,6 +137,7 @@ Names, counts, HOME-relative paths and a hash; never a value.
   "verified": {"statement": "this sandbox profile was checked by a python3 check run under it before the test; the test itself was not checked",
                "paths_denied": ["~/.ssh", "one other HOME entry", "user temporary folder", "hide: .env"], "outside_connect": "denied (EPERM)",
                "loopback_connect": "not denied (ECONNREFUSED: nothing listening)", "services_denied": ["AppleEvents", "clipboard", "keychain", "opening apps and URLs"],
+               "launch_services": "asking LaunchServices which app opens https links: answered outside, refused inside",
                "service_names_denied": ["com.apple.SecurityServer", "..."], "service_names_not_present": ["com.apple.securityd"],
                "commands_failed": {"keychain": 1, "clipboard": 1}, "writes": "project denied; evidence folder and TMPDIR writable"},
   "not_isolated": ["services on this machine reachable over loopback", "..."]}
@@ -209,8 +218,11 @@ because the project is not writable:
   databases, proxies and SSH tunnels, not only the app.
 - Files outside HOME and the user temporary folders (`/etc`, `/opt`, `/tmp`,
   `/Applications`) stay readable. So do the command lines of your other
-  processes. Only the five macOS services listed above are denied; other
+  processes. Only the macOS services listed above are denied; other
   services reached by message are not.
+- With `network: unrestricted`, Unix-socket agents (SSH, GPG, password
+  managers) on this machine can be reached; the record lists this under
+  `not_isolated`.
 - The app `ct-env` boots, `run.seed` and `run.reset`, and outcome probes still
   run on the host with `ct-env`'s minimal environment and full network.
 - It does not stop a test from writing to a remote target it can reach. See

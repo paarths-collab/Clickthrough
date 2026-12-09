@@ -81,13 +81,40 @@ NETWORKS = ('loopback', 'none', 'unrestricted')
 SANDBOX_EXEC = '/usr/bin/sandbox-exec'  # tests point this at a fake
 GETCONF = '/usr/bin/getconf'  # tests point this at a fake
 CREDENTIAL_PATHS = ('~/.ssh', '~/.aws', '~/.config/gh', '~/.netrc', '~/.docker/config.json', '~/.kube', '~/.gnupg',
-                    '~/.npmrc', '~/.pypirc', '~/.git-credentials')
+                    '~/.npmrc', '~/.pypirc', '~/.git-credentials', '~/Library/Keychains', '~/Library/Cookies',
+                    '~/Library/Safari', '~/Library/Application Support/Google/Chrome',
+                    '~/Library/Application Support/Firefox', '~/Library/Application Support/Microsoft Edge',
+                    '~/Library/Application Support/BraveSoftware', '~/Library/Application Support/Arc')
 # macOS services reached by message, not by file: deny-listed in the profile and checked before each test.
 # A name counts as denied only when it is found outside the sandbox (0) and refused inside (1100,
 # BOOTSTRAP_NOT_PRIVILEGED): a denied lookup of a name that does not exist also gives 1100.
 MACH_DENIED = (('com.apple.SecurityServer', 'keychain'), ('com.apple.securityd', 'keychain'),
                ('com.apple.pasteboard.1', 'clipboard'), ('com.apple.coreservices.launchservicesd', 'opening apps and URLs'),
+               ('com.apple.lsd.open', 'opening apps and URLs'), ('com.apple.lsd.openurl', 'opening apps and URLs'),
                ('com.apple.coreservices.appleevents', 'AppleEvents'))
+# `open` reaches LaunchServices through the com.apple.lsd.* names, not only launchservicesd: all of them are denied.
+MACH_DENIED_PREFIXES = ('com.apple.lsd.',)
+# A read-only LaunchServices question (which app opens https links) that starts nothing. It must be answered
+# outside and refused inside: that shows `open` cannot reach LaunchServices, beyond the name lookups.
+LAUNCH_PROBE = r'''
+def launch_lookup():
+    try:
+        import ctypes
+        cf = ctypes.CDLL('/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation')
+        cs = ctypes.CDLL('/System/Library/Frameworks/CoreServices.framework/CoreServices')
+        cf.CFURLCreateWithBytes.restype = ctypes.c_void_p
+        cf.CFURLCreateWithBytes.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_long, ctypes.c_uint32, ctypes.c_void_p]
+        cs.LSCopyDefaultApplicationURLForURL.restype = ctypes.c_void_p
+        cs.LSCopyDefaultApplicationURLForURL.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p]
+        text = b'https://example.invalid/'
+        url = cf.CFURLCreateWithBytes(None, text, len(text), 0x08000100, None)
+        if not url:
+            return 'no url'
+        error = ctypes.c_void_p(0)
+        return 'found' if cs.LSCopyDefaultApplicationURLForURL(url, 0xFFFFFFFF, ctypes.byref(error)) else 'not found'
+    except Exception as e:
+        return type(e).__name__
+'''
 # Commands that must fail inside: they read the keychain search list and the clipboard. Output is discarded.
 DENIED_COMMANDS = (('keychain', ['/usr/bin/security', 'list-keychains']), ('clipboard', ['/usr/bin/pbpaste']))
 PROBE_HOST = '192.0.2.1'  # TEST-NET-1: never routed, so only a sandbox denial (EPERM) shows anything
@@ -95,6 +122,8 @@ EPERM = 1
 BOOTSTRAP_NOT_PRIVILEGED = 1100
 CHECK_TIMEOUT = 60
 NOT_ISOLATED_ALWAYS = ['the app started by ct-env', 'seed and reset steps', 'outcome probes']
+UNIX_SOCKETS_OPEN = ('Unix sockets, such as SSH, GPG or password-manager agents and the Docker socket, can be reached '
+                     '(network: unrestricted)')
 NOT_ISOLATED_SANDBOX = [
     'other macOS services reached by message: only the keychain, clipboard, LaunchServices and AppleEvents ones are denied',
     'command lines of your other processes',
@@ -165,7 +194,7 @@ def policy(registry, target_name):
     network = block.get('network')
     if network not in NETWORKS:
         raise ValueError(f'{label}: network is required with mechanism {mechanism}: loopback (this machine only), none, '
-                         'or unrestricted (files and environment still isolated)')
+                         'or unrestricted (files and environment still isolated; Unix sockets such as SSH agents reachable)')
     out['network'] = network
     for key in ('read', 'write', 'hide'):
         value = block.get(key, [])
@@ -308,7 +337,7 @@ def resolve(pol, root, base_url, platform=None):
     if pol['network'] == 'loopback' and host and host not in ('localhost', '127.0.0.1', '::1'):
         raise ValueError(f'isolation network loopback, but the target URL points at {host}, which a loopback-only test '
                          'cannot reach; use network: unrestricted for a remote target (files and environment are still '
-                         'isolated)')
+                         'isolated, but Unix sockets such as SSH agents can be reached)')
     plan['port'] = port
     return plan
 
@@ -338,15 +367,24 @@ def profile(plan, evidence, tmpdir):
         lines.append('(allow network-outbound (remote ip "localhost:*"))')
     elif plan['network'] == 'unrestricted':
         lines.append('(allow network-outbound)')
-    lines.append('(deny mach-lookup ' + ' '.join(f'(global-name "{n}")' for n, _ in MACH_DENIED) + ')')
+    lines.append('(deny mach-lookup ' + ' '.join(f'(global-name "{n}")' for n, _ in MACH_DENIED)
+                 + ''.join(f' (global-name-prefix "{p}")' for p in MACH_DENIED_PREFIXES) + ')')
     return '\n'.join(lines) + '\n'
 
 
+def _launch_lookup():
+    """LAUNCH_PROBE's answer in this process, outside any sandbox."""
+    space = {}
+    exec(LAUNCH_PROBE, space)
+    return space['launch_lookup']()
+
+
 # Runs under the sandbox, with -I -S: standard library only, no site packages. Prints one JSON object.
-CHECK = r'''
+CHECK = LAUNCH_PROBE + r'''
 import ctypes, errno, json, os, socket, subprocess, sys
 p = json.loads(sys.argv[1])
 out = {'env': sorted(os.environ), 'paths': {}, 'connect': {}, 'mach': {}, 'commands': {}, 'writes': {}}
+out['launch'] = launch_lookup()
 for label, path in p['paths']:
     try:
         if os.path.isdir(path):
@@ -433,6 +471,7 @@ def check_params(plan, env, evidence, tmpdir):
               ('tmpdir', os.path.join(tmpdir, f'.ct-isolation-check-{token}'))]
     names = [n for n, _ in MACH_DENIED]
     return {'paths': paths, 'connect': connect, 'mach': names, 'mach_outside': _mach_lookup(names),
+            'launch_outside': _launch_lookup(),
             'commands': [list(c) for c in DENIED_COMMANDS], 'writes': writes,
             'expected_env': sorted(env)}
 
@@ -497,7 +536,15 @@ def judge(plan, params, observed):
         if unshown:
             problems.append('no macOS service for ' + ', '.join(unshown) + ' was found outside the sandbox and denied '
                             'inside, so its denial cannot be shown')
-        if not (open_ or unclear or unshown):
+        launch, launch_outside = observed.get('launch'), params.get('launch_outside')
+        if launch == 'found':
+            problems.append('LaunchServices answered inside the sandbox, so a test could open apps and URLs')
+        elif launch_outside != 'found' or launch != 'not found':
+            problems.append(f'opening apps and URLs cannot be shown denied: asking LaunchServices which app opens https '
+                            f'links gave {launch_outside!r} outside and {launch!r} inside')
+        else:
+            verified['launch_services'] = 'asking LaunchServices which app opens https links: answered outside, refused inside'
+        if not (open_ or unclear or unshown) and 'launch_services' in verified:
             verified['services_denied'] = sorted({what for _, what in MACH_DENIED})
             verified['service_names_denied'] = shown
             if absent:
@@ -579,7 +626,7 @@ class Isolation:
                        'profile_sha256': _sha256(text),
                        'verified': {'statement': 'this sandbox profile was checked by a python3 check run under it '
                                                  'before the test; the test itself was not checked', **verified},
-                       'not_isolated': [*(['network'] if network == 'not isolated' else []),
+                       'not_isolated': [*(['network', UNIX_SOCKETS_OPEN] if network == 'not isolated' else []),
                                         *(['services on this machine reachable over loopback'] if network == 'loopback' else []),
                                         outside_files, *NOT_ISOLATED_SANDBOX, *NOT_ISOLATED_ALWAYS]}
         return [SANDBOX_EXEC, '-f', str(path), '--', *command], child

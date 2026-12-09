@@ -146,8 +146,9 @@ the test command `ct.py run` starts gets only the listed variables, the base
 names and the runner's `CT_*` variables; files and network are not isolated.
 With `mechanism: sandbox-exec` (macOS only) it also runs under a generated
 profile that hides HOME, limits writes and the network, and denies the
-keychain, clipboard and app-launch services; a check under the same profile
-must show each of these before every test, or nothing runs. The receipt records
+keychain, clipboard and app-launch services (`open` included); a check under
+the same profile must show each of these before every test, or nothing runs.
+With `network: unrestricted`, Unix sockets such as SSH agents stay reachable. The receipt records
 what was applied, by name and hash. The gate is unchanged. Linux, Docker and
 CPU or memory limits for `ct.py run` are not built; see docs/isolation.md.
 `ct.py check --mode docker` now reports an out-of-memory kill as a failure
