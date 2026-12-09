@@ -264,7 +264,8 @@ the agent does is a Skill call; the time before that call is reported under
 "(before first skill)" with no messages and zero tokens.
 
 `experiment/run-cohort.py` says the arithmetic when the budget cannot cover
-every run at the cap, and names the largest cap and smallest budget that fit.
+every run at the cap, and names the largest cap and smallest budget that fit,
+in cents, each one accepted when given back.
 
 `experiment/claude-runner-example.py` is an example runner for
 `run-cohort.py`: one headless Claude Code session per call, confined by a
