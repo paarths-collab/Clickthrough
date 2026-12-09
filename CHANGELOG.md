@@ -203,7 +203,12 @@ status in the ledger when they changed.
 that the test imports (read statically, with their hashes, and the files whose
 imports cannot be followed). For a flow with a failure on record, a change in
 those files after the failure is held like a changed shared helper: CANNOT TELL
-until a person approves the test. The ledger keeps their combined hash.
+until a person approves the test. The ledger keeps their combined hash. The
+warning, the verdict (`CANNOT TELL (files a regression test imports changed
+since the fix was proven ...: B001 F002 clickthrough-tests/F002.py imports
+app/store.py)`) and `--json` (`imports_changed_files`) name the files that
+changed. Product modules a test loads in process count too, so a fix there
+needs a person's approval; the `ct-fix` skill says so.
 
 A symbolic link among the test helpers (a file or a folder in
 `clickthrough-tests/`) is hashed by the content it points at, not only by its

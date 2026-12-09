@@ -605,10 +605,13 @@ class ImportedHelperOutsideTestsTest(unittest.TestCase):
         self.fail_then_weaken()
         code, data = self.gate()
         self.assertEqual(code, 2, data)
-        self.assertEqual(data['verdict'], 'CANNOT TELL (test changed since its flow failed, not approved by a person: '
-                                          'F1 clickthrough-tests/F1.py)', data)
+        # The verdict, the warning and --json name the imported file that changed, which is what a person reads.
+        self.assertEqual(data['verdict'], 'CANNOT TELL (files a test imports changed since its flow failed, not approved '
+                                          'by a person: F1 clickthrough-tests/F1.py imports testutils/checks.py)', data)
         self.assertTrue(any('the files outside the tests folder that test clickthrough-tests/F1.py of flow F1 imports '
-                            'differ from those of run' in w for w in data['warnings']), data['warnings'])
+                            'differ from those of run' in w and ' (testutils/checks.py), ' in w
+                            for w in data['warnings']), data['warnings'])
+        self.assertEqual(data['regression_tests_changed'][0]['imports_changed_files'], ['testutils/checks.py'])
         out = self.call(self.root, sys.executable, str(self.ct / 'bin/ct-approve.py'), 'test', 'F1', '--by', 'fixture approver')
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
         code, data = self.gate()
@@ -620,7 +623,7 @@ class ImportedHelperOutsideTestsTest(unittest.TestCase):
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
         code, data = self.gate()
         self.assertEqual(code, 2, data)
-        self.assertTrue(data['verdict'].startswith('CANNOT TELL (test changed since its flow failed'), data['verdict'])
+        self.assertTrue(data['verdict'].startswith('CANNOT TELL (files a test imports changed since its flow failed'), data['verdict'])
 
     def test_without_a_failure_on_record_a_changed_imported_helper_is_not_held(self):
         out = self.rerun_after(lambda: (self.root / 'testutils/checks.py').write_text(

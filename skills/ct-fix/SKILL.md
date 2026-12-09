@@ -59,6 +59,14 @@ updated registry. Read `.clickthrough/guide.md` first.
    agent-reported pass never verifies. Exit 3 means a fixed bug is not
    verified or its regression test changed since the fix (`docs/history.md`). In `decisions.md`: what was wrong, what you
    changed, how you proved it.
+   If the flow's test imports code from outside `clickthrough-tests/` (a
+   `testutils/` helper, or product modules a test loads in process), a change
+   to any of those files after the failure, your fix included, gives `CANNOT
+   TELL (files a regression test imports changed since the fix was proven ...)`
+   naming the files. The gate cannot tell a fix from a weakened helper there:
+   report it and ask a person to read the diff and run
+   `ct-approve.py test FLOW --by WHO`; do not approve it yourself. A test that
+   drives the product from outside (subprocess, HTTP, browser) is not held.
 7. **Commit one fix per finding**, with the flow id in the message.
 
 Stop and report instead of guessing when a fix needs a product decision

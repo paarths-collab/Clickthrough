@@ -937,6 +937,7 @@ def regression_changes(root, facts, flows, approvals, support, bugs=()):
             if current['files']:
                 unrecorded = [f for f in seq if f['status'] == 'fail' and not SHA256.fullmatch(str(f.get(IMPORTS_FIELD) or ''))]
                 imports += unrecorded
+        changed_files = imported_files_changed(root, imports, current['files']) if imports else []
         status, group = next(((name, g) for name, g in (('moved', moved), ('changed', edited), ('helpers_changed', helpers),
                                                          ('imports_changed', imports)) if g),
                              (None, None))
@@ -963,8 +964,23 @@ def regression_changes(root, facts, flows, approvals, support, bugs=()):
                     and not unrecorded,
                     'versions_in': sorted({runs[-1] for runs in versions.values()})[:6],
                     'helpers_differ': bool(helpers), 'imports_differ': bool(imports),
-                    'imports_unrecorded_in': [f['run_id'] for f in unrecorded][:6]})
+                    'imports_unrecorded_in': [f['run_id'] for f in unrecorded][:6],
+                    'imports_changed_files': changed_files})
     return out
+
+
+def imported_files_changed(root, facts, now):
+    """The files outside the tests folder that a test imports now ({path: hash}) and that differ from what one of
+    `facts` recorded (added, removed or changed), read from the newest of their receipts still on disk; [] when
+    none of them is (pruned, or recorded before receipts kept the list)."""
+    for fact in reversed(facts):
+        try:
+            then = json.loads((Path(root) / fact['key']).read_text(encoding='utf-8')).get('test_imports')
+        except (OSError, ValueError):
+            continue
+        if isinstance(then, dict) and SHA256.fullmatch(str(fact.get(IMPORTS_FIELD) or '')):
+            return sorted(p for p in set(then) | set(now) if then.get(p) != now.get(p))
+    return []
 
 
 def regression_note(entry):
@@ -976,7 +992,9 @@ def regression_note(entry):
             'helpers_changed': f"the shared test helpers that {test} {tf} of flow {fid} may use differ from those "
                                f"of run {run}",
             'imports_changed': (f"the files outside the tests folder that {test} {tf} of flow {fid} imports differ "
-                                f"from those of run {run}" if not entry.get('imports_unrecorded_in') else
+                                f"from those of run {run}" + (f" ({', '.join(entry['imports_changed_files'][:5])})"
+                                                              if entry.get('imports_changed_files') else "")
+                                if not entry.get('imports_unrecorded_in') else
                                 f"{test} {tf} of flow {fid} imports files from outside the tests folder, and its failure "
                                 f"in run {entry['imports_unrecorded_in'][0]} was recorded before receipts kept their hash, "
                                 "so the gate cannot tell whether they changed since")}[entry['status']]

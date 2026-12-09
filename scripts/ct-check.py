@@ -520,7 +520,8 @@ def reverted_notes(root, flaky, bug_list):
 
 
 def regression_tests_changed(root, bug_list, flows, approvals, support):
-    """([{bug, flow, test_file, proving_test_file, run, status, approved_by, approved_on}], warnings) from
+    """([{bug, flow, test_file, proving_test_file, run, status, approved_by, approved_on, imports_changed_files}],
+    warnings) from
     ct-history.py regression_changes: every flow with an observed executed failure on record whose test file,
     content or shared helpers differ from any executed run of it on record, whatever bugs.yaml says. The gate
     compares hashes; it cannot judge whether new assertions are sound."""
@@ -532,7 +533,7 @@ def regression_tests_changed(root, bug_list, flows, approvals, support):
                                          [b for b in bug_list if isinstance(b, dict)])
     notes = [history.regression_note(c) for c in changes]
     return [{k: c[k] for k in ("bug", "flow", "test_file", "proving_test_file", "run", "status", "approved_by",
-                               "approved_on")} for c in changes], notes
+                               "approved_on", "imports_changed_files")} for c in changes], notes
 
 
 def ledger_failures(root, history):
@@ -627,11 +628,18 @@ def protected_verdict(verdict, came_back, changed, missing=(), damaged=()):
         return verdict
     blocking = [c for c in changed if not c["approved_by"]]
     if blocking:
-        label = ("regression test changed since the fix was proven" if all(c["bug"] for c in blocking)
-                 else "test changed since its flow failed")
+        test = "regression test" if all(c["bug"] for c in blocking) else "test"
+        label = ((f"files a {test} imports changed" if all(c["status"] == "imports_changed" for c in blocking)
+                  else f"{test} changed") + (" since the fix was proven" if test == "regression test"
+                                             else " since its flow failed"))
+
+        def named(c):
+            files = c.get("imports_changed_files") or []
+            imported = (" imports " + ", ".join(files[:3]) + (" ..." if len(files) > 3 else "")
+                        if c["status"] == "imports_changed" and files else "")
+            return f"{c['bug'] + ' ' if c['bug'] else ''}{c['flow']} {c['test_file']}{imported}"
         return (f"CANNOT TELL ({label}, not approved by a person: "
-                + "; ".join(f"{c['bug'] + ' ' if c['bug'] else ''}{c['flow']} {c['test_file']}" for c in blocking[:5])
-                + (" ..." if len(blocking) > 5 else "") + ")")
+                + "; ".join(named(c) for c in blocking[:5]) + (" ..." if len(blocking) > 5 else "") + ")")
     if missing:
         return ("CANNOT TELL (receipts that run.json lists are gone and not in the ledger: " + ", ".join(missing[:5])
                 + (" ..." if len(missing) > 5 else "") + "; restore them, or run ct-history.py snapshot before "

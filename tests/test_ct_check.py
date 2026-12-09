@@ -1848,7 +1848,7 @@ class ChangedRegressionTestGateTest(unittest.TestCase):
         data = json.loads(out)
         self.assertEqual(data["regression_tests_changed"], [
             {"bug": "B001", "flow": "F1", "test_file": TEST, "proving_test_file": TEST, "run": "r1",
-             "status": "changed", "approved_by": None, "approved_on": None}])
+             "status": "changed", "approved_by": None, "approved_on": None, "imports_changed_files": []}])
 
 
 class FixedBugBackGateTest(unittest.TestCase):
