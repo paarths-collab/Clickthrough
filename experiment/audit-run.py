@@ -59,9 +59,10 @@ DEFAULTS = {
     # Regular expressions (case ignored) a web search, or a URL to a non-local host, must not contain.
     'forbidden_searches': [r'clickthrough', r'sample-app-hard', r'answer[\s_-]*key', r'paarths-collab',
                            r'user-flow-qa'],
-    # A run's workspace sits in a temporary folder whose name matches this; any other such folder is
+    # A run's workspace sits alone in a temporary folder whose name matches this (run-cohort.py makes
+    # ws-<8 random characters>, which says nothing about the condition); any other such folder is
     # another run's.
-    'run_folder_pattern': r'ct-cohort-[\w-]+',
+    'run_folder_pattern': r'(?<![\w-])ws-[a-z0-9_]{8}(?![\w-])',
     # Answer keys: wording and identifiers that must not appear in a report or a tool result.
     # sample-app-hard.md and change-sets.md are read with score-run.py's parsers; any other file
     # contributes every line of eight words or more.
@@ -74,7 +75,7 @@ DEFAULTS = {
     # Skills a pack condition may use; null means the folders in {pack}/skills.
     'allowed_skills': None,
     # The only permitted difference in prompt text between conditions: a suffix per condition.
-    'prompt_suffixes': {'skills': ' auto'},
+    'prompt_suffixes': {'pack': ' auto', 'skills': ' auto'},
     # Fewer trials than this per condition is not a pilot comparison.
     'min_trials': 3,
 }
@@ -232,6 +233,11 @@ class Run:
                              or self.request.get('condition') or '')
         workspace = (self.manifest or {}).get('workspace') or self.request.get('workspace')
         self.workspace = canonical(workspace) if isinstance(workspace, str) and workspace else None
+        # In a container the session sees the workspace at another path (/workspace); the runner says which.
+        isolation = self.response.get('isolation') if isinstance(self.response.get('isolation'), dict) else {}
+        inside = isolation.get('workspace_in_session')
+        self.session_workspace = (canonical(inside) if isolation.get('mode') == 'container' and isinstance(inside, str)
+                                  and inside.startswith('/') and inside.strip('/') else None)
         try:
             self.report = (self.folder / 'report.md').read_text(encoding='utf-8')
         except (OSError, UnicodeDecodeError):
@@ -241,6 +247,9 @@ class Run:
         item = {'verdict': verdict, 'check': check, 'where': str(where), 'detail': short(detail, 400)}
         if item not in self.evidence:
             self.evidence.append(item)
+
+    def in_workspace(self, path):
+        return any(within(path, w) for w in (self.workspace, self.session_workspace) if w)
 
     @property
     def verdict(self):
@@ -414,7 +423,7 @@ def forbidden_paths(run, ctx):
 
 def check_path(path, run, roots, exact):
     """(kind, label): kind is 'inside' for a forbidden place, 'above' for a folder holding one, else None."""
-    if run.workspace and within(path, run.workspace):
+    if run.in_workspace(path):
         return None, None
     for root, label in roots:
         if within(path, root):
@@ -489,7 +498,7 @@ def check_tool_use(run, ctx, where, cwd, name, data, result):
             if GLOB.search(path):
                 literal = '/'.join(part for part in path.split('/')[:next(
                     i for i, part in enumerate(path.split('/')) if GLOB.search(part))]) or '/'
-                if run.workspace and within(literal, run.workspace):
+                if run.in_workspace(literal):
                     continue
                 reaches = [(glob_reaches(path, root), label) for root, label in roots]
                 reaches += [('inside', label) for spot, label in exact
@@ -623,7 +632,7 @@ def check_logs(run, ctx):
         kind, label = check_path(cwd, run, roots, [])
         if kind == 'inside':
             run.add(CONTAMINATED, 'path', where, f'the session worked in {cwd}, which is {label}')
-    if cwds and run.workspace and not within(cwds[0][1], run.workspace):
+    if cwds and run.workspace and not run.in_workspace(cwds[0][1]):
         run.add(UNKNOWN, 'log', cwds[0][0], f'the session started in {cwds[0][1]}, not the workspace {run.workspace}: '
                                             'the log may belong to another run')
     prompt = (run.manifest or {}).get('prompt') or run.request.get('prompt')
@@ -831,8 +840,8 @@ def audit(target, config, prior=None):
                                 f'excluded: fewer than {config["min_trials"]}')
     return {'target': str(target), 'cohort': str(cohort) if cohort else None,
             'comparable': not problems if len(folders) > 1 else None, 'cohort_problems': problems,
-            'runs': [{'run': r.name, 'condition': r.condition, 'verdict': r.verdict, 'evidence': r.evidence}
-                     for r in runs]}
+            'runs': [{'run': r.name, 'run_id': (r.run or {}).get('run_id'), 'condition': r.condition,
+                      'verdict': r.verdict, 'evidence': r.evidence} for r in runs]}
 
 
 def render(result):

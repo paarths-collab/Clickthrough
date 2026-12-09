@@ -90,9 +90,9 @@ class AuditTest(unittest.TestCase):
 
     def add_run(self, index, condition):
         name = f'{index:02d}-{condition}'
-        ws = self.dir / f'ct-cohort-{condition}-abc{index:05d}' / 'helpline'
+        ws = self.dir / f'ws-abc{index:05d}' / 'helpline'
         ws.mkdir(parents=True)
-        prompt = FIRST_PROMPT + (' auto' if condition == 'skills' else '')
+        prompt = FIRST_PROMPT + (' auto' if condition != 'baseline' else '')
         folder = self.cohort / 'runs' / name
         folder.mkdir()
         manifest = {'workspace': str(ws), 'product_commit': 'c' * 40, 'last_audited': 'c' * 40, 'condition': condition,
@@ -179,6 +179,7 @@ class AuditTest(unittest.TestCase):
         self.make()
         code, result = self.audit(expect=0)
         self.assertEqual(set(self.verdicts(result).values()), {'clean'})
+        self.assertEqual(result['runs'][0]['run_id'], 'X-01-baseline')  # what ct-benchmark.py --exclusions matches
         self.assertTrue(result['comparable'], result['cohort_problems'])
 
     def test_one_run_folder_can_be_audited_alone(self):
@@ -233,7 +234,7 @@ class AuditTest(unittest.TestCase):
 
     def test_a_glob_over_the_cohort_folders_is_contamination(self):
         self.make()
-        log = self.log('03-baseline').call('Bash', command=f'ls {self.dir}/ct-cohort-*/', result='helpline')
+        log = self.log('03-baseline').call('Bash', command=f'ls {self.dir}/ws-*/', result='helpline')
         self.relog('03-baseline', log)
         code, result = self.audit(expect=1)
         self.assertRun(result, '03-baseline', 'contaminated', "another run's folder")
@@ -412,6 +413,11 @@ class AuditTest(unittest.TestCase):
         code, result = self.audit(expect=1)
         self.assertRun(result, '02-skills', 'contaminated', 'prompt')
 
+    def test_the_pack_condition_has_the_same_declared_suffix(self):
+        self.make(conditions=('baseline', 'pack', 'skills'))
+        code, result = self.audit(expect=0)
+        self.assertEqual(set(self.verdicts(result).values()), {'clean'})
+
     def test_a_tie_marks_every_run_off_a_common_value(self):
         self.make(trials=3)
         for name in ('01-baseline', '02-skills', '03-baseline'):
@@ -569,6 +575,20 @@ class AuditTest(unittest.TestCase):
         log = Log(self.dir / 'elsewhere', 'session-1', FIRST_PROMPT)
         self.relog('01-baseline', log)
         code, result = self.audit(expect=1)
+        self.assertRun(result, '01-baseline', 'unknown', 'may belong to another run')
+
+    def test_a_container_log_of_its_own_workspace_is_clean_only_when_the_runner_says_where_it_was(self):
+        self.make()
+        log = Log(Path('/workspace'), 'session-1', FIRST_PROMPT).call('Read', file_path='/workspace/server.js')
+        self.relog('01-baseline', log)
+        code, result = self.audit(expect=1)
+        self.assertRun(result, '01-baseline', 'unknown', 'may belong to another run')
+        self.edit('01-baseline', 'adapter', **{'response.isolation': {'mode': 'container',
+                                                                     'workspace_in_session': '/workspace'}})
+        code, result = self.audit(expect=0)
+        self.assertRun(result, '01-baseline', 'clean')
+        self.edit('01-baseline', 'adapter', **{'response.isolation': {'mode': 'host', 'workspace_in_session': '/'}})
+        code, result = self.audit(expect=1)  # only a container's own mount point is accepted
         self.assertRun(result, '01-baseline', 'unknown', 'may belong to another run')
 
     def test_missing_records_and_report_are_unknown(self):

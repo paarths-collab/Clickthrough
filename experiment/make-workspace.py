@@ -242,13 +242,16 @@ def check_condition(condition, change_sets, install_pack, carry_from):
                          'from the previous audit, and the protocol carries it, not a new one')
 
 
-def build(out, change_sets, carry_from=None, prior_report=None, install_pack=False, condition=None, project_id=None):
-    """Build the workspace; with a condition, also write its manifest beside it."""
+def build(out, change_sets, carry_from=None, prior_report=None, install_pack=False, condition=None, project_id=None,
+          manifest=None):
+    """Build the workspace; with a condition, also write its manifest beside it, or at `manifest` when given
+    (run-cohort.py keeps it out of the agent's reach until the cohort has finished)."""
     entry = project(project_id)
     app, folder = app_of(entry), change_set_dir(entry)
     check_condition(condition, change_sets, install_pack, carry_from)
-    if condition is not None and manifest_path(out).exists():
-        raise BuildError(f'{manifest_path(out)} already exists; give a new folder')
+    target = Path(manifest) if manifest else manifest_path(out)
+    if condition is not None and target.exists():
+        raise BuildError(f'{target} already exists; give a new folder')
     known = sorted(p.stem for p in folder.glob('*.patch'))
     unknown = [c for c in change_sets if c not in known]
     if unknown:
@@ -288,11 +291,11 @@ def build(out, change_sets, carry_from=None, prior_report=None, install_pack=Fal
             'product_commit': product, 'change_sets': list(change_sets), 'audit_index': len(change_sets) + 1,
             'carried': carried, 'start_commit': git(root, 'rev-parse', 'HEAD').stdout.strip()}
     if condition is not None:
-        info['manifest'] = str(write_manifest(info, condition, prior_report, install_pack, carry_from))
+        info['manifest'] = str(write_manifest(info, condition, prior_report, install_pack, carry_from, target))
     return info
 
 
-def write_manifest(info, condition, prior_report, installed, carry_from):
+def write_manifest(info, condition, prior_report, installed, carry_from, path=None):
     builder, builder_dirty = revision_of(PACK)
     if installed:
         source, (revision, dirty) = 'installed', (builder, builder_dirty)
@@ -325,7 +328,7 @@ def write_manifest(info, condition, prior_report, installed, carry_from):
         'prompt': prompt(info, condition),
         'created_at': datetime.now(timezone.utc).isoformat(),
     }
-    path = manifest_path(info['workspace'])
+    path = Path(path) if path else manifest_path(info['workspace'])
     with open(path, 'x') as stream:
         json.dump(data, stream, indent=2)
         stream.write('\n')

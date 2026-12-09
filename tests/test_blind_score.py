@@ -46,7 +46,7 @@ class BlindTest(unittest.TestCase):
                 index += 1
                 folder = cohort / 'runs' / f'{index:02d}-{condition}'
                 folder.mkdir(parents=True)
-                ws = self.dir / f'ct-cohort-{condition}-abc{index:05d}' / 'helpline'
+                ws = self.dir / f'ws-abc{index:05d}' / 'helpline'
                 (folder / 'manifest.json').write_text(json.dumps(
                     {'workspace': str(ws), 'condition': condition, 'audit_index': 2, 'change_sets': ['signup-form-tidy']}))
                 (folder / 'run.json').write_text(json.dumps(
@@ -72,7 +72,7 @@ class BlindTest(unittest.TestCase):
         self.assertEqual(sorted(p.name for p in out.iterdir()),
                          ['R01', 'R02', 'R03', 'R04', 'R05', 'R06', 'index.csv', 'second-scorer.txt'])
         handed = '\n'.join(p.read_text() for p in out.rglob('*') if p.is_file()).lower()
-        for word in ('baseline', 'skills', 'clickthrough', 'ct-run', 'ct.py', 'ct-cohort', '20261209t'):
+        for word in ('baseline', 'skills', 'clickthrough', 'ct-run', 'ct.py', 'ct-cohort', 'ws-abc', '20261209t'):
             self.assertNotIn(word, handed)
         self.assertIn('name is required', handed)
         self.assertEqual(handed.count('[masked]'), 6 + 3 * 3)  # every workspace path, three pack words per skills run

@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Run one benchmark cohort headless: one run per condition in turn, interleaved, through your adapter.
 
-  run-cohort.py --runs 2 --runner '<command>' --max-run-usd 5 --budget-usd 20 --timeout 3600 --out DIR
+  run-cohort.py --runs 3 --runner '<command>' --max-run-usd 5 --budget-usd 30 --timeout 3600 --out DIR
   run-cohort.py --change-set reply-email-setting --prior-report <audit-1>/report.md \\
-      --carry-from <audit-1 workspace> --runs 2 --runner '<command>' ... --out DIR
+      --carry-from <audit-1 workspace> --runs 3 --runner '<command>' ... --out DIR
   run-cohort.py --project sample-app --conditions baseline,pack,skills --change-set ... (repeat audit, A/B/C)
 
 --project picks a registered project (experiment/projects/, default
@@ -15,9 +15,15 @@ must then be the same pack revision as the carried one.
 Every workspace is built first with make-workspace.py (skills first audits and
 pack get --install; skills repeat audits carry the previous audit's
 workspace), each in its own temporary folder outside DIR and outside this
-checkout. Then the runs go baseline, skills, baseline, skills, ... (or
-baseline, pack, skills, ...). Each run calls the runner command with one JSON
-object on stdin:
+checkout. The folder name (ws-<random>) says nothing about the condition, and
+the manifest is kept in DIR/manifests/ while the cohort runs, so nothing the
+agent can list from its workspace names its condition. When the cohort ends
+(complete or stopped) each manifest is also written beside its workspace, where
+make-workspace.py --carry-from looks for it. The runs are interleaved in blocks
+of one run per condition, and the order inside a block rotates: baseline,
+skills, then skills, baseline, ... (with three conditions A B C, B C A, C A B),
+so no condition always runs first. Each run calls the runner command with one
+JSON object on stdin:
 
   {prompt, workspace, condition, fresh_session, max_cost_usd, timeout_seconds}
 
@@ -26,17 +32,21 @@ and expects one JSON object on stdout:
   {answer, harness, model, tokens, cost_usd, session_log?}
 
 The runner must start a new session in the workspace and enforce the cost cap
-itself. No runner, model or credentials are chosen here. The cohort stops
+itself. No runner, model or credentials are chosen here. The runner runs in its
+own process group; past --timeout the whole group is killed. The cohort stops
 before any further call when the budget cannot reserve --max-run-usd, and
-after a call that fails, reports no cost, or reports a cost over the cap.
+after a call that fails, times out, reports no cost, or reports a cost over the
+cap.
 
 Per run, DIR/runs/<NN>-<condition>/ gets report.md, adapter.json, run.json,
 manifest.json, changes.diff (what the run changed in the workspace, for the
-integrity checks) and, when the runner names a session log, run-cost.json. A
+integrity checks) and, when the runner names a session log, a copy of that log
+with its <session>/ folder (subagent logs, stored tool results) in session/,
+and run-cost.json read from the copy, so an audit needs nothing outside DIR. A
 run whose report or session log holds an answer-key canary is marked
 contaminated in run.json and its row's notes: it saw the hidden keys.
 DIR/rows-unscored.csv has one scorecard row per finished run with the scoring
-columns blank; score each run with score-run.py. DIR/cohort.json says whether
+columns blank and cost_usd from the runner; score each run with score-run.py. DIR/cohort.json says whether
 the cohort is complete. Exit 0 complete, 1 stopped, 2 refused before any call.
 
 Not installed into projects; it is a tool for evaluating the pack itself.
@@ -51,6 +61,8 @@ import os
 from pathlib import Path
 import re
 import shlex
+import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -194,20 +206,32 @@ def check_plan(args):
     return revisions
 
 
-def build_workspaces(args):
-    """One new workspace per run, interleaved order; all share one product commit."""
+def block_order(conditions, number):
+    """The order of block `number` (from 1): rotated by one each block, so A B, B A, A B, ... and with
+    three conditions A B C, B C A, C A B. No condition always runs first."""
+    shift = (number - 1) % len(conditions)
+    return list(conditions[shift:]) + list(conditions[:shift])
+
+
+def build_workspaces(args, manifests):
+    """One new workspace per run, interleaved order; all share one product commit.
+
+    Each workspace sits alone in a temporary folder whose name says nothing about its condition; its
+    manifest goes to `manifests` (in the results folder), not beside it, until the cohort is over."""
     plan = []
     folder = BUILDER.project(args.project)['workspace']
+    manifests.mkdir()
     for number in range(1, args.runs + 1):
-        for condition in args.condition_list:
-            out = Path(tempfile.mkdtemp(prefix=f'ct-cohort-{condition}-')) / folder
+        for condition in block_order(args.condition_list, number):
+            out = Path(tempfile.mkdtemp(prefix='ws-')) / folder
             if BUILDER.PACK in out.resolve().parents:
                 raise BUILDER.BuildError(f'{out} is inside the pack checkout; the agent could read the answer key')
             carried = condition == 'skills' and bool(args.carry_from)
             info = BUILDER.build(out, list(args.change_set), carry_from=args.carry_from if carried else None,
                                  prior_report=args.prior_report,
                                  install_pack=condition in BUILDER.WITH_PACK and not carried,
-                                 condition=condition, project_id=args.project)
+                                 condition=condition, project_id=args.project,
+                                 manifest=manifests / f'{len(plan) + 1:02d}-{condition}.json')
             manifest = json.loads(Path(info['manifest']).read_text())
             plan.append({'index': len(plan) + 1, 'number': number, 'condition': condition, 'manifest': manifest,
                          'manifest_path': info['manifest']})
@@ -217,18 +241,36 @@ def build_workspaces(args):
     return plan
 
 
+def publish_manifests(plan):
+    """Once no agent is running: each manifest beside its workspace, where --carry-from looks for it."""
+    for item in plan:
+        beside = BUILDER.manifest_path(item['manifest']['workspace'])
+        if Path(item['manifest']['workspace']).is_dir() and not os.path.lexists(beside):
+            shutil.copyfile(item['manifest_path'], beside)
+
+
 def invoke(command, request, timeout):
+    """Run the runner in a process group of its own; past the timeout the whole group is killed, so
+    nothing it started (a session, a server, a browser) keeps running or spending."""
     try:
-        out = subprocess.run(shlex.split(command), input=json.dumps(request), text=True, capture_output=True,
-                             timeout=timeout)
-    except subprocess.TimeoutExpired:
-        raise Stop(f'runner did not finish within {timeout:g} seconds; its cost is unknown')
+        process = subprocess.Popen(shlex.split(command), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                   stderr=subprocess.PIPE, text=True, start_new_session=True)
     except OSError as error:
         raise Stop(f'runner could not start: {error}')
-    if out.returncode:
-        raise Stop(f'runner exited {out.returncode}; its cost is unknown: {out.stderr.strip()[-500:]}')
     try:
-        data = json.loads(out.stdout)
+        stdout, stderr = process.communicate(json.dumps(request), timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+        process.communicate()
+        raise Stop(f'runner did not finish within {timeout:g} seconds; its process group was killed and its '
+                   'cost is unknown')
+    if process.returncode:
+        raise Stop(f'runner exited {process.returncode}; its cost is unknown: {stderr.strip()[-500:]}')
+    try:
+        data = json.loads(stdout)
     except ValueError:
         raise Stop('runner printed no JSON object; its cost is unknown')
     if not isinstance(data, dict):
@@ -250,6 +292,22 @@ def check_answer(data, cap):
     if tokens is not None and (isinstance(tokens, bool) or not isinstance(tokens, (int, float)) or tokens < 0):
         raise Stop('runner reported tokens that are not a non-negative number or null', cost)
     return cost
+
+
+def keep_session_log(log, folder):
+    """Copy the session log and its <session>/ folder (subagent logs, stored tool results) into the run
+    folder, so the audit and the published results need nothing outside it. (copy, None) or (None, error)."""
+    source = Path(log)
+    target = folder / 'session'
+    try:
+        target.mkdir()
+        shutil.copy2(source, target / source.name)
+        side = source.with_suffix('')
+        if side.is_dir():
+            shutil.copytree(side, target / side.name, symlinks=True)
+    except OSError as error:
+        return None, f'the session log could not be copied: {error}'
+    return target / source.name, None
 
 
 def run_cost(log, folder):
@@ -290,7 +348,7 @@ def run_cohort(args, revisions):
              'reported_cost_usd': 0.0, 'cost_unknown': False, 'runs': []}
     write_json(out / 'cohort.json', state)
     try:
-        plan = build_workspaces(args)
+        plan = build_workspaces(args, out / 'manifests')
     except BUILDER.BuildError as error:
         state['stopped'] = f'workspace build failed before any run: {error}'
         write_json(out / 'cohort.json', state)
@@ -298,11 +356,26 @@ def run_cohort(args, revisions):
         return 1
     budget = f'usd {args.max_run_usd:g} per run; timeout {args.timeout:g} s'
     rows = []
+    try:
+        finished = run_plan(args, revisions, plan, state, out, cohort_id, marks, budget, rows)
+    finally:
+        publish_manifests(plan)
+    if finished:
+        state['complete'] = True
+    write_rows(out, rows)
+    write_json(out / 'cohort.json', state)
+    if not state['complete']:
+        print(f"run-cohort: stopped: {state['stopped']}", file=sys.stderr)
+    return 0 if state['complete'] else 1
+
+
+def run_plan(args, revisions, plan, state, out, cohort_id, marks, budget, rows):
+    """Every planned run in turn; False when the cohort stopped."""
     for item in plan:
         manifest, condition = item['manifest'], item['condition']
         if state['reported_cost_usd'] + args.max_run_usd > args.budget_usd + 1e-9:
             state['stopped'] = 'budget cannot reserve another run at the cap'
-            break
+            return False
         run_id = f"{cohort_id}-{item['index']:02d}-{condition}"
         folder = out / 'runs' / f"{item['index']:02d}-{condition}"
         folder.mkdir(parents=True)
@@ -325,13 +398,18 @@ def run_cohort(args, revisions):
             else:
                 state['reported_cost_usd'] += stop.cost
             state['stopped'] = f'{run_id}: {stop}'
-            break
+            return False
         minutes = round((time.monotonic() - clock) / 60, 2)
         state['reported_cost_usd'] += cost
         (folder / 'report.md').write_text(data['answer'])
         tokens, cost_report = data.get('tokens'), None
         log = data['session_log'] if isinstance(data.get('session_log'), str) and data['session_log'] else None
         if log:
+            kept, error = keep_session_log(log, folder)
+            if kept is None:
+                record['session_log_error'] = error
+            else:
+                log = kept
             cost_report, error = run_cost(log, folder)
             if cost_report is None:
                 record['run_cost_error'] = error
@@ -351,6 +429,7 @@ def run_cohort(args, revisions):
                'prior_run': 'sha256:' + manifest['prior_report'][:16] if manifest['prior_report'] else '',
                'budget': budget, 'mode': 'auto', 'minutes': minutes, 'tokens': tokens, 'cost_usd': cost,
                'human_help': 0, 'pack_revision': pack, 'manifest': item['manifest_path'],
+               'session_log': str(Path(log).relative_to(folder)) if log and folder in Path(log).parents else log,
                'contaminated': contaminated}
         write_json(folder / 'run.json', run)
         notes = 'Headless run through the cohort runner; report.md is the runner answer.'
@@ -360,18 +439,12 @@ def run_cohort(args, revisions):
             notes += ' Pack had uncommitted changes: pack revision unknown.'
         if tokens is None:
             notes += ' Tokens unknown.'
-        rows.append({**{k: number(v) if k in ('minutes', 'tokens', 'human_help') else str(v)
+        rows.append({**{k: number(v) if k in ('minutes', 'tokens', 'human_help', 'cost_usd') else str(v)
                         for k, v in run.items()}, **dict.fromkeys(SCORING, ''), 'notes': notes})
         write_rows(out, rows)
         record['status'] = 'done'
         write_json(out / 'cohort.json', state)
-    else:
-        state['complete'] = True
-    write_rows(out, rows)
-    write_json(out / 'cohort.json', state)
-    if not state['complete']:
-        print(f"run-cohort: stopped: {state['stopped']}", file=sys.stderr)
-    return 0 if state['complete'] else 1
+    return True
 
 
 def main(argv=None):

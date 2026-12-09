@@ -37,9 +37,10 @@ import shutil
 import sys
 
 MASK = '[masked]'
-# Words that name the pack or its run folders; a report of the skills condition would otherwise say so.
+# Words that name the pack or its run folders (ct-cohort-... from before the folders were neutral,
+# ws-<random> now); a report of the skills condition would otherwise say so.
 DEFAULT_MASKS = [r'\.?clickthrough\b', r'\bct-[a-z][a-z-]*[a-z](?:\.py)?\b', r'\bct(?:_[a-z]+)?\.py\b',
-                 r'ct-cohort-[\w-]+', r'\b\d{8}T\d{6}Z-\d\d-[\w-]+']
+                 r'ct-cohort-[\w-]+', r'(?<![\w-])ws-[a-z0-9_]{8}(?![\w-])', r'\b\d{8}T\d{6}Z-\d\d-[\w-]+']
 COUNTED = {'found': 'found', 'partly': 'not found', 'missed': 'not found'}
 
 
