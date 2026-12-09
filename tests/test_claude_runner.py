@@ -125,6 +125,16 @@ class AdapterTest(unittest.TestCase):
         self.assertEqual(json.loads((folder / 'reply.json').read_text()), reply)
         settings = reply['settings']
         self.assertEqual((settings['effort'], settings['account'], settings['max_cost_usd']), ('high', 'test account', 5))
+        # What audit-run.py compares across a cohort, read from the run: the effort it was started with, the
+        # tools the session's init message listed (the browser MCP tool included) and the machine.
+        self.assertEqual(reply['effort'], 'high')
+        self.assertEqual(reply['tools'], sorted(['Bash', 'Edit', 'Glob', 'Grep', 'Read', 'Task', 'TodoWrite', 'Write',
+                                                 'mcp__playwright__browser_navigate']))
+        self.assertTrue(reply['environment'].startswith('host '))
+        self.assertEqual(reply['isolation']['mcp_servers'], [{'name': 'playwright', 'status': 'connected'}])
+        self.assertEqual(reply['isolation']['workspace_in_session'], str(self.workspace))
+        # The run folder holds the session's HOME; its name must not say the condition.
+        self.assertNotIn('baseline', folder.name)
         self.assertEqual(settings['mcp_config_sha256'], ADAPTER.sha256(self.dir / 'mcp.json'))
         cost = subprocess.run([sys.executable, str(ROOT / 'experiment' / 'run-cost.py'), reply['session_log']],
                               capture_output=True, text=True)
@@ -135,7 +145,7 @@ class AdapterTest(unittest.TestCase):
         self.adapter()
         argv = self.calls()[-1]['argv']
         joined = ' '.join(argv)
-        for part in ('--output-format json', '--model test-model', '--effort high', '--max-budget-usd 5',
+        for part in ('--output-format stream-json --verbose', '--model test-model', '--effort high', '--max-budget-usd 5',
                      '--permission-mode bypassPermissions', '--permission-prompts none',
                      '--setting-sources project,local', '--strict-mcp-config'):
             self.assertIn(part, joined)
@@ -214,8 +224,9 @@ class AdapterTest(unittest.TestCase):
 
     def test_output_that_is_not_json_leaves_cost_unknown(self):
         _, reply, _ = self.adapter(mode='garbage')
-        self.assertEqual((reply['status'], reply['cost_usd']), ('error', None))
-        self.assertIn('this is not json', Path(reply['artifacts']['result_json']).read_text())
+        self.assertEqual((reply['status'], reply['cost_usd'], reply['tools']), ('error', None, None))
+        self.assertIsNone(reply['artifacts']['result_json'])
+        self.assertIn('this is not json', Path(reply['artifacts']['output']).read_text())
 
     def test_a_timeout_kills_the_whole_process_group(self):
         config = dict(self.config, timeout_seconds=3)
@@ -255,6 +266,8 @@ class AdapterTest(unittest.TestCase):
         self.assertEqual(code, 0, err)
         self.assertEqual(reply['status'], 'ok')
         self.assertEqual(reply['isolation']['image_id'], 'sha256:' + 'f' * 64)
+        self.assertEqual(reply['environment'], 'sha256:' + 'f' * 64)
+        self.assertEqual(reply['isolation']['workspace_in_session'], '/workspace')
         self.assertTrue(Path(reply['session_log']).is_file())
         runs = [json.loads(line) for line in (self.dir / 'docker.jsonl').read_text().splitlines()]
         session = next(r for r in runs if r['argv'][0] == 'run' and '--name' in r['argv'])

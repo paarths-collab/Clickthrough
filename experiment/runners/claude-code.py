@@ -12,6 +12,14 @@ The reply (one JSON object on stdout): the fields run-cohort.py reads,
 
   {answer, harness, model, tokens, cost_usd, session_log}
 
+the three settings audit-run.py checks for equality across a cohort, each read from the run itself
+and null when it could not be,
+
+  effort        the --effort the session was started with
+  tools         the sorted names of every tool the session could call, built-in, browser and MCP,
+                from the CLI's init message
+  environment   the container image id, or for host isolation a description of the host
+
 plus a record of what was used (`settings`, `isolation`, `claude_version`, `status`, `artifacts`).
 
 Nothing has a default that could differ between conditions: the model, reasoning effort, cost cap,
@@ -23,7 +31,7 @@ configuration is. The environment is built from nothing but PATH, the variables 
 and the credential variable. The host login is therefore not used: the credential must be an API
 key (ANTHROPIC_API_KEY) or a token from `claude setup-token` (CLAUDE_CODE_OAUTH_TOKEN).
 
-A cost the CLI does not report is null, never zero. A run that times out has its whole process
+A cost the CLI does not report is null, never zero, and so is a tool list the CLI did not print. A run that times out has its whole process
 group (or its container) killed and is reported with cost_usd null and status "timeout"; run-cohort
 then stops the cohort with the cost unknown. The raw CLI output, stderr, the exact command and the
 session log are kept under artifacts_dir.
@@ -38,6 +46,7 @@ import json
 import math
 import os
 from pathlib import Path
+import platform
 import re
 import shutil
 import signal
@@ -173,7 +182,9 @@ def check_request(request, config):
 
 def claude_args(config, prompt, session_id, mcp_path):
     """The claude command line. The prompt comes first so the tool lists, which take several values, end it."""
-    args = ['-p', prompt, '--output-format', 'json', '--session-id', session_id,
+    # stream-json (which needs --verbose) starts with the init message, the only place the CLI names
+    # every tool the session can call; its last line is the same result object --output-format json gives.
+    args = ['-p', prompt, '--output-format', 'stream-json', '--verbose', '--session-id', session_id,
             '--model', config['model'], '--effort', config['effort'],
             '--max-budget-usd', f"{config['max_cost_usd']:g}",
             '--permission-mode', config['permission_mode'], '--permission-prompts', 'none',
@@ -282,13 +293,39 @@ def find_log(config_dir, session_id):
     return str(found[0]) if len(found) == 1 else None
 
 
-def read_result(path):
-    """The CLI's JSON result object, or None. Field names are the ones the SDK documents for its result."""
+def read_stream(path):
+    """(init, result): the CLI's init message and its result object from stream-json output, each None
+    when absent. Field names are the ones the Agent SDK documents for these messages."""
+    init = result = None
     try:
-        data = json.loads(Path(path).read_text(encoding='utf-8'))
-    except (OSError, ValueError):
+        lines = Path(path).read_text(encoding='utf-8', errors='replace').splitlines()
+    except OSError:
+        return None, None
+    for line in lines:
+        try:
+            data = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(data, dict):
+            continue
+        if data.get('type') == 'system' and data.get('subtype') == 'init' and init is None:
+            init = data
+        elif data.get('type') == 'result':
+            result = data
+    return init, result
+
+
+def tools_of(init):
+    """The sorted tool names the init message lists; None when it lists none or is missing."""
+    tools = (init or {}).get('tools')
+    if not isinstance(tools, list) or not tools or not all(isinstance(t, str) and t for t in tools):
         return None
-    return data if isinstance(data, dict) else None
+    return sorted(set(tools))
+
+
+def host_environment():
+    """What can be said about a host run's machine without naming it: OS, release and architecture."""
+    return f'host {platform.system()} {platform.release()} {platform.machine()}'
 
 
 def cost_of(result):
@@ -332,7 +369,8 @@ def run(config, request):
         raise Refused(f"{config['credential_env']} is not set; the host login is not used (see the docs)")
     session_id = str(uuid.uuid4())
     stamp = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')
-    folder = Path(config['artifacts_dir']) / f"{stamp}-{request['condition']}-{session_id[:8]}"
+    # The folder holds the session's HOME and config folder, so its name must not say the condition.
+    folder = Path(config['artifacts_dir']) / f'{stamp}-{session_id[:8]}'
     paths = {'folder': folder, 'config_dir': folder / 'claude-config', 'home': folder / 'home', 'tmp': folder / 'tmp',
              'mcp': folder / 'mcp.json'}
     for key in ('config_dir', 'home', 'tmp'):
@@ -360,9 +398,11 @@ def run(config, request):
         {'argv': command, 'cwd': cwd, 'env_names': sorted(env if config['isolation'] == 'host' else []),
          'started_at': datetime.now(timezone.utc).isoformat()}, indent=2) + '\n')
     deadline = config['timeout_seconds'] - MARGIN_SECONDS
-    code, timed_out, seconds = run_process(command, env, cwd, folder / 'result.json', folder / 'stderr.txt',
+    code, timed_out, seconds = run_process(command, env, cwd, folder / 'output.jsonl', folder / 'stderr.txt',
                                            deadline, on_timeout)
-    result = read_result(folder / 'result.json')
+    init, result = read_stream(folder / 'output.jsonl')
+    if result is not None:
+        (folder / 'result.json').write_text(json.dumps(result, indent=2) + '\n')
     log = find_log(paths['config_dir'], session_id)
     cost = None if timed_out else cost_of(result)
     if timed_out:
@@ -377,6 +417,10 @@ def run(config, request):
     model_usage = result.get('modelUsage') if result and isinstance(result.get('modelUsage'), dict) else {}
     reply = {
         'answer': answer, 'harness': f'claude-code-headless {version}', 'model': config['model'],
+        # The settings audit-run.py compares across a cohort: the effort on the command line, the tools
+        # the session itself listed, and the image or host it ran on.
+        'effort': config['effort'], 'tools': tools_of(init),
+        'environment': image if config['isolation'] == 'container' else host_environment(),
         # Tokens come from the session log through run-cost.py; the result's usage covers the main loop only.
         'tokens': None, 'cost_usd': cost, 'session_log': log,
         'status': status, 'error': error, 'exit_code': code, 'timed_out': timed_out, 'wall_seconds': seconds,
@@ -385,9 +429,12 @@ def run(config, request):
         'claude_version': version, 'condition': request['condition'], 'settings': settings_record(config),
         'isolation': {'mode': config['isolation'], 'fresh_config_dir': True, 'fresh_home': True,
                       'setting_sources': 'project,local', 'strict_mcp_config': True, 'image_id': image,
+                      'workspace_in_session': '/workspace' if config['isolation'] == 'container' else workspace,
+                      'mcp_servers': (init or {}).get('mcp_servers'), 'init_model': (init or {}).get('model'),
                       'workspace_mcp_json_present': (Path(workspace) / '.mcp.json').exists(),
                       'managed_settings_present': [p for p in MANAGED if Path(p).exists()]},
-        'artifacts': {'folder': str(folder), 'result_json': str(folder / 'result.json'),
+        'artifacts': {'folder': str(folder), 'output': str(folder / 'output.jsonl'),
+                      'result_json': str(folder / 'result.json') if result is not None else None,
                       'stderr': str(folder / 'stderr.txt'), 'command': str(folder / 'command.json')},
     }
     (folder / 'reply.json').write_text(json.dumps(reply, indent=2) + '\n')
