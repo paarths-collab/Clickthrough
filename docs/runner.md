@@ -218,11 +218,28 @@ Everything else leaves the command unbound, including:
 `ct.py run` also does not bind a run when its own environment sets a variable
 that loads other code before the test, or changes what it checks: `BASH_ENV`,
 `ENV`, `ZDOTDIR`, `NODE_OPTIONS`, `NODE_PATH`, `PYTHONPATH`, `PYTHONSTARTUP`,
-`PYTHONHOME`, `PYTHONUSERBASE`, `PYTHONOPTIMIZE` (it strips `assert`
-statements), `PYTHONINSPECT`, `PYTEST_ADDOPTS`, `PYTEST_PLUGINS`, `RUBYOPT`,
-`RUBYLIB`, `PERL5OPT`, `PERL5LIB`, `PERLLIB`, `JAVA_TOOL_OPTIONS`, `GOFLAGS`,
-`LD_PRELOAD`, `DYLD_INSERT_LIBRARIES` or `DYLD_LIBRARY_PATH`. The receipt
-records why as `binding_problem`. The test is started with no standard input.
+`PYTHONHOME`, `PYTHONUSERBASE`, `PYTHONPLATLIBDIR`, `PYTHONEXECUTABLE`,
+`PYTHONOPTIMIZE` (it strips `assert` statements), `PYTHONINSPECT`,
+`PYTHONWARNINGS` when a filter names a warning category by a dotted path (Python
+imports that module at start), `PYTEST_ADDOPTS`, `PYTEST_PLUGINS`, `RUBYOPT`,
+`RUBYLIB`, `PERL5OPT`, `PERL5LIB`, `PERLLIB`, `JAVA_TOOL_OPTIONS`,
+`_JAVA_OPTIONS`, `JDK_JAVA_OPTIONS`, `GOFLAGS`, `LD_PRELOAD`, `LD_AUDIT`,
+`DYLD_INSERT_LIBRARIES`, `DYLD_LIBRARY_PATH` or `DYLD_FRAMEWORK_PATH`. The
+receipt records why as `binding_problem`. The test is started with no standard
+input. Left out on purpose: `LD_LIBRARY_PATH`, which many CI images and conda
+environments set, and `PYTHONIOENCODING` and `PYTHONBREAKPOINT`, which load no
+test code on their own; refusing them would unbind ordinary setups.
+
+Python loads compiled bytecode from `__pycache__` folders, which are not
+product content, so a `.pyc` there could change what runs without changing any
+hash. `ct.py run` gives the test (and its command probes) a fresh, empty
+`PYTHONPYCACHEPREFIX` folder of the run's own, replacing any inherited one, and
+removes it afterwards: Python compiles the source the receipt hashed and never
+reads a `__pycache__` folder. `ct-repeat.py`, `ct-parallel.py` and
+`ct-run-all.py` run through `ct.py run`; `ct-mutate.py` does the same in its
+copy. Limit: a sourceless `.pyc` file (one with no `.py` next to it) outside
+`__pycache__` is still importable; it is product content unless Git ignores it,
+so changing it stales the receipt.
 
 ### What binding does not prove
 

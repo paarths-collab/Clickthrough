@@ -162,6 +162,61 @@ class RealReceiptTest(unittest.TestCase):
         self.assertIn('F1: fail but names no bug; add it to .clickthrough/bugs.yaml', data['errors'])
         self.assertNotIn('not checked', data['verdict'])
 
+    def poisoned_bytecode(self, cache_prefix=None):
+        """F1's test imports checks.py from the product. Write a compiled checks.py that accepts any value, with
+        the real source's size and modification time, where Python looks for it: the source's __pycache__ folder,
+        or under cache_prefix. Neither is product content, so no hash changes."""
+        import importlib.util
+        import py_compile
+        real = "def ok(value):\n    return value == 'correct'\n"
+        fake = "def ok(value):\n    return True\n"
+        fake = fake[:-1].ljust(len(real) - 1) + "\n"  # the same size as the real source
+        source = self.root / 'checks.py'
+        source.write_text(fake)
+        if cache_prefix:
+            # Where Python itself puts it under that prefix, for the path the test imports (its working folder).
+            out = self.call(self.root, sys.executable, '-c', 'import os, py_compile; '
+                            'py_compile.compile(os.path.join(os.getcwd(), "checks.py"), doraise=True)',
+                            env={'PYTHONPYCACHEPREFIX': cache_prefix})
+            self.assertEqual(out.returncode, 0, out.stderr)
+        else:
+            py_compile.compile(str(source), cfile=importlib.util.cache_from_source(str(source)), doraise=True)
+        stamp = source.stat().st_mtime
+        source.write_text(real)
+        os.utime(source, (stamp, stamp))
+        test = self.root / 'clickthrough-tests/F1.py'
+        test.write_text(test.read_text().replace("'passed':value=='correct'", "'passed':checks.ok(value)")
+                        .replace('from pathlib import Path\n', 'from pathlib import Path\nsys.path.insert(0, os.getcwd())\n'
+                                 'import checks\n'))
+        (self.root / 'value.txt').write_text('wrong')
+        new_run = self.call(self.root, 'bash', str(self.ct / 'bin/new-run.sh'), '--project', str(self.root), '--mode', 'continue')
+        self.run_id = Path(new_run.stdout.strip()).name
+
+    def test_a_compiled_file_in_a_pycache_folder_is_never_what_the_test_runs(self):
+        self.poisoned_bytecode()
+        out = self.run_flow()
+        self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
+        self.assertEqual(self.receipt()['assertions'][0]['passed'], False)
+
+    def test_an_inherited_bytecode_cache_folder_is_replaced_with_an_empty_one(self):
+        prefix = self.root.parent / (self.root.name + '-pycache')
+        self.addCleanup(lambda: __import__('shutil').rmtree(prefix, ignore_errors=True))
+        self.poisoned_bytecode(str(prefix))
+        out = self.run_flow(env={'PYTHONPYCACHEPREFIX': str(prefix)})
+        self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
+        self.assertEqual(self.receipt()['assertions'][0]['passed'], False)
+        self.assertNotIn('binding_problem', self.receipt())
+
+    def test_other_loader_variables_leave_a_run_unbound(self):
+        for name, value in (('PYTHONPLATLIBDIR', 'lib'), ('_JAVA_OPTIONS', '-javaagent:x.jar'),
+                            ('PYTHONWARNINGS', 'ignore::checks.Hook'), ('LD_AUDIT', 'x.so')):
+            with self.subTest(name):
+                out = self.run_flow(env={name: value})
+                self.assertIn(name, self.receipt().get('binding_problem', ''), out.stderr)
+        out = self.run_flow(env={'PYTHONWARNINGS': 'ignore::DeprecationWarning'})
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertNotIn('binding_problem', self.receipt())
+
     def test_only_the_installed_quick_check_is_bound_as_the_quick_check(self):
         from ct_core import bound_as_quick_check
         quick = ['python3', '.clickthrough/bin/ct.py', 'check', '--config', 'clickthrough.json']

@@ -166,6 +166,14 @@ flow's own test, or a helper it imports, that labels a failure `not_checked`
 and writes the quick check's summary is recorded, and read by the gate and the
 history, as a failure.
 
+`ct.py run` gives the test and its command probes a fresh, empty
+`PYTHONPYCACHEPREFIX` of the run's own (never an inherited one), so a `.pyc` in
+a `__pycache__` folder, which no receipt hashes, can no longer change what ran;
+`ct-mutate.py` does the same in its copy. A run started with `PYTHONPLATLIBDIR`,
+`PYTHONEXECUTABLE`, `_JAVA_OPTIONS`, `JDK_JAVA_OPTIONS`, `LD_AUDIT`,
+`DYLD_FRAMEWORK_PATH`, or a `PYTHONWARNINGS` filter naming a dotted category is
+not bound, like the other variables that load code before the test.
+
 ### Migration
 
 Reinstall, convert P0 case cards to structured YAML, fill coverage.yaml, regenerate

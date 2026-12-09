@@ -172,6 +172,15 @@ class MutateTests(unittest.TestCase):
         path.write_text(source)
         self.before = identity(self.project)
 
+    def test_the_test_gets_an_empty_bytecode_cache_of_its_own(self):
+        # Python then compiles the copy's source instead of loading a .pyc it did not compile from it.
+        self.set_test(GOOD_TEST.replace("seen == 'hello'}]", "seen == 'hello' and empty}]").replace(
+            'import app\n', "import app\nprefix = os.environ.get('PYTHONPYCACHEPREFIX', '')\n"
+            "empty = bool(prefix) and os.path.isdir(prefix) and not os.listdir(prefix)\n"))
+        result, report = self.run_tool(self.faults([SAVE_FAULT]), ['F001'])
+        self.assertEqual([c['result'] for c in report['controls']], ['passed'], result.stderr)
+        self.assertEqual(self.results(report, 'M001')['F001']['result'], 'caught')
+
     def test_failing_assertion_is_caught(self):
         result, report = self.run_tool(self.faults([SAVE_FAULT]), ['F001'])
         self.assertEqual(result.returncode, 0, result.stderr)

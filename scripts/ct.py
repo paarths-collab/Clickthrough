@@ -5,6 +5,7 @@ Commands execute only when explicitly supplied to `run -- ...`. `record` writes
 a receipt for a walk an agent did with its own tools; it executes nothing.
 """
 import argparse
+import atexit
 import contextlib
 import signal
 from datetime import datetime, timezone
@@ -13,8 +14,10 @@ import os
 import re
 from pathlib import Path
 import shlex
+import shutil
 import subprocess
 import sys
+import tempfile
 import uuid
 try:
     import yaml
@@ -24,7 +27,7 @@ try:
     from ct_core import (atomic_json, digest, identity, flow_digest, local_file, redact, SECRET_TEXT, ARTIFACT_TYPES,
                          EXECUTED, evidence_errors, read_registry, run_guard, assertion_problem, hash_artifacts, run_inputs, result_fields,
                          registry_lock, interrupts_held, unblock_interrupts, save_result_in_place, support_digest, NOT_CHECKED,
-                         command_binding, interpreter_word, content_digest, CODE_LOADING_ENV, registry_shape_problem, BINDING_DOC, target_url, TRACE_RULES, trace_rules_problem, run_trace_rules)
+                         command_binding, interpreter_word, content_digest, code_loading_env, registry_shape_problem, BINDING_DOC, target_url, TRACE_RULES, trace_rules_problem, run_trace_rules)
     CORE_ERROR = None
 except (ImportError, SyntaxError) as exc:  # a damaged install: doctor reports it instead of a traceback
     CORE_ERROR = exc
@@ -417,7 +420,7 @@ def main():
     # does not count such a pass unless --suite-command declared it.
     binding_kind = {}
     binding_problem = command_binding(root, command, flow.get('test_file'), kind=binding_kind)
-    inherited = [name for name in CODE_LOADING_ENV if os.environ.get(name)]
+    inherited = code_loading_env(os.environ)
     if binding_problem is None and inherited:
         # Set in the runner's own environment, these load other code before or instead of the test.
         binding_problem = (f'the environment ct.py run was started in sets {", ".join(inherited)}, which can load '
@@ -454,6 +457,14 @@ def main():
     env.pop('CT_BASE_URL', None)
     if base_url:
         env['CT_BASE_URL'] = base_url
+    # Python loads compiled bytecode from __pycache__ folders, which are not product content: a .pyc there can
+    # change what runs without changing any hash. A fresh, empty cache folder of the run's own (never an
+    # inherited PYTHONPYCACHEPREFIX) makes Python compile the source the receipt hashed. Removed afterwards.
+    pycache = tempfile.mkdtemp(prefix='ct-pycache-')
+    atexit.register(shutil.rmtree, pycache, True)
+    env['PYTHONPYCACHEPREFIX'] = pycache
+    if probes and probes.get('env') is not None:
+        probes['env']['PYTHONPYCACHEPREFIX'] = pycache
     # Before the test: each probe's expected state must be absent, or it proves nothing.
     before = ct_probe.run_phase(root, probes, 'before') if probes else {}
     output = attempt / 'output.txt'

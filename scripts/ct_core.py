@@ -524,10 +524,24 @@ BINDING_ENV_PREFIXES = ('LC_',)
 # Inherited by ct.py run from its own environment, these load other code before (or instead of) the test,
 # so a run made with any of them set is not bound either.
 # PYTHONOPTIMIZE belongs here too: it strips assert statements, so a test that checks with assert cannot fail.
+# PYTHONPYCACHEPREFIX is not listed: ct.py run replaces it with a fresh, empty folder of the run's own.
+# Left out on purpose (docs/runner.md): LD_LIBRARY_PATH (set by many CI images and conda), PYTHONIOENCODING
+# and PYTHONBREAKPOINT (a breakpoint() call only), which would refuse ordinary setups for little gain.
 CODE_LOADING_ENV = ('BASH_ENV', 'ENV', 'ZDOTDIR', 'NODE_OPTIONS', 'NODE_PATH', 'PYTHONPATH', 'PYTHONSTARTUP',
-                    'PYTHONHOME', 'PYTHONUSERBASE', 'PYTHONOPTIMIZE', 'PYTHONINSPECT', 'PYTEST_ADDOPTS',
-                    'PYTEST_PLUGINS', 'RUBYOPT', 'RUBYLIB', 'PERL5OPT', 'PERL5LIB', 'PERLLIB', 'JAVA_TOOL_OPTIONS',
-                    'GOFLAGS', 'LD_PRELOAD', 'DYLD_INSERT_LIBRARIES', 'DYLD_LIBRARY_PATH')
+                    'PYTHONHOME', 'PYTHONUSERBASE', 'PYTHONPLATLIBDIR', 'PYTHONEXECUTABLE', 'PYTHONOPTIMIZE',
+                    'PYTHONINSPECT', 'PYTEST_ADDOPTS', 'PYTEST_PLUGINS', 'RUBYOPT', 'RUBYLIB', 'PERL5OPT', 'PERL5LIB',
+                    'PERLLIB', 'JAVA_TOOL_OPTIONS', '_JAVA_OPTIONS', 'JDK_JAVA_OPTIONS', 'GOFLAGS', 'LD_PRELOAD',
+                    'LD_AUDIT', 'DYLD_INSERT_LIBRARIES', 'DYLD_LIBRARY_PATH', 'DYLD_FRAMEWORK_PATH')
+
+
+def code_loading_env(environ):
+    """The names in environ that load other code before or instead of the test: CODE_LOADING_ENV with a value,
+    and PYTHONWARNINGS when a filter names a warning category by a dotted path, which Python imports at start."""
+    found = [name for name in CODE_LOADING_ENV if environ.get(name)]
+    warnings = environ.get('PYTHONWARNINGS') or ''
+    if any('.' in (part.split(':') + ['', '', ''])[2] for part in warnings.split(',')):
+        found.append('PYTHONWARNINGS')
+    return found
 # Wrappers that run the rest of the command unchanged, never with options of their own, and only in
 # front of the runners of their own ecosystem.
 NODE_RUNNERS = ('playwright', 'jest', 'vitest', 'mocha', 'cypress')
