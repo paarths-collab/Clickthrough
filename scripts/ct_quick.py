@@ -1628,9 +1628,11 @@ def docker_command(root, config, out, image, env_names=()):
     """env_names: variables read by value_env steps. Only the names go on the command line; docker reads each value
     from this process's environment, so a credential never appears in the argument list."""
     passed = [arg for name in env_names for arg in ('-e', name)]
+    # --memory-swap equal to --memory: no swap on top, so the stated limit is the real one.
     # No --rm: the caller reads OOMKilled from the stopped container, then removes it with docker rm -f on every path.
     return ['docker', 'run', '--init', '--network=none', '--read-only', '--cap-drop=ALL',
-            '--security-opt=no-new-privileges', '--pids-limit=256', f'--memory={MEMORY_LIMIT}', '--cpus=2',
+            '--security-opt=no-new-privileges', '--pids-limit=256', f'--memory={MEMORY_LIMIT}',
+            f'--memory-swap={MEMORY_LIMIT}', '--cpus=2',
             '--shm-size=256m', '--tmpfs=/tmp:rw,nosuid,size=512m', f'--user={os.getuid()}:{os.getgid()}', '-e', 'HOME=/tmp', *passed,
             '-v', f'{root}:/project:ro', '-v', f'{out}:/evidence:rw', '-w', '/project', image,
             'python', f'/project/{RUNNER_DIR}/ct_quick.py', 'check', '--config', '/project/' + str(config.relative_to(root)),
@@ -1877,7 +1879,7 @@ def run(argv=None):
         command = docker_command(stage, stage / path.relative_to(root), out, args.image, secret_names(config))
         if args.flow:
             command += ['--flow', args.flow]
-        name = 'ct-' + uuid.uuid4().hex
+        name = 'ct-quick-' + uuid.uuid4().hex
         command[2:2] = ['--name', name]
         try:
             image = image_id(args.image)
@@ -1891,6 +1893,9 @@ def run(argv=None):
             if killed:
                 # Observed by this runner, not the run inside: a memory kill is a failure with its cause named.
                 report.update(status='fail', error=OUT_OF_MEMORY, stopped_by=OUT_OF_MEMORY)
+                if (out / 'summary.json').exists() and report.get('runner_sha256') != staged:
+                    report['error'] += ('; the results also came from another runner (expected runner_sha256 '
+                                        f'{staged}, the results say {report.get("runner_sha256")})')
             elif report.get('runner_sha256') != staged:
                 # Results from any other runner, such as a copy baked into the image, are not this pack's results.
                 report.update(status='error', error='the sandbox did not run the runner that started it '

@@ -243,7 +243,7 @@ What Clickthrough enforces:
   batch.
 - **Memory, CPU and processes, in the Docker quick check only:**
   `ct.py check --mode docker` runs the browser check with `--memory=2g
-  --cpus=2 --pids-limit=256`. When Docker reports the container was killed
+  --memory-swap=2g --cpus=2 --pids-limit=256` (no swap on top of the 2g). When Docker reports the container was killed
   for running out of memory, the result is a failure that says "stopped by the
   2g memory limit", instead of an unexplained exit 137. When Docker cannot say,
   the result is judged as before.

@@ -16,7 +16,7 @@ quick = base.quick
 
 
 class OutOfMemoryTest(unittest.TestCase):
-    def docker_main(self, oom='false', summary=True, run_raises=None, exit_code=137):
+    def docker_main(self, oom='false', summary=True, run_raises=None, exit_code=137, runner_sha=None):
         """main in Docker mode with subprocess.run replaced. Returns (exit code, summary, calls, assertions)."""
         calls = []
 
@@ -34,7 +34,7 @@ class OutOfMemoryTest(unittest.TestCase):
                     flow = {'id': 'F001', 'title': 'x', 'status': 'fail', 'error': 'Step 2: nope', 'steps': []}
                     (Path(evidence) / 'summary.json').write_text(json.dumps(
                         {'status': 'fail', 'mode': 'local', 'flows': [flow],
-                         'runner_sha256': __import__('hashlib').sha256(runner.read_bytes()).hexdigest()}))
+                         'runner_sha256': runner_sha or __import__('hashlib').sha256(runner.read_bytes()).hexdigest()}))
                 return subprocess.CompletedProcess(command, exit_code, '', '')
             if command[:2] == ['docker', 'inspect']:
                 return subprocess.CompletedProcess(command, 0, oom + '\n', '')
@@ -68,6 +68,7 @@ class OutOfMemoryTest(unittest.TestCase):
     def removed(self, calls):
         run = next(c for c in calls if c[:2] == ['docker', 'run'])
         name = run[run.index('--name') + 1]
+        self.assertTrue(name.startswith('ct-quick-'), name)
         return ['docker', 'rm', '-f', name] in calls
 
     def test_an_out_of_memory_kill_is_a_fail_that_names_the_limit(self):
@@ -80,6 +81,14 @@ class OutOfMemoryTest(unittest.TestCase):
                 self.assertTrue(self.removed(calls))
                 inspect = calls.index(next(c for c in calls if c[:2] == ['docker', 'inspect']))
                 self.assertLess(inspect, calls.index(next(c for c in calls if c[:3] == ['docker', 'rm', '-f'])))
+
+    def test_an_out_of_memory_kill_still_names_results_from_another_runner(self):
+        code, report, _, _ = self.docker_main(oom='true', runner_sha='0' * 64)
+        self.assertEqual((code, report['status']), (1, 'fail'))
+        self.assertIn('stopped by the 2g memory limit', report['error'])
+        self.assertIn('another runner', report['error'])
+        code, report, _, _ = self.docker_main(oom='true')
+        self.assertNotIn('another runner', report['error'])
 
     def test_without_an_out_of_memory_kill_nothing_changes(self):
         code, report, calls, _ = self.docker_main(oom='false')
@@ -95,6 +104,7 @@ class OutOfMemoryTest(unittest.TestCase):
         run = quick.docker_command(Path('/project'), Path('/project/config.json'), Path('/out'), 'image')
         self.assertNotIn('--rm', run)
         self.assertIn('--memory=2g', run)
+        self.assertIn('--memory-swap=2g', run)  # no swap on top of the limit
         code, report, calls, _ = self.docker_main(run_raises=subprocess.TimeoutExpired(['docker'], 600))
         self.assertEqual((code, report['status']), (2, 'error'))
         self.assertTrue(self.removed(calls))
