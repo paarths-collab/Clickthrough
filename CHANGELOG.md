@@ -336,3 +336,25 @@ stated cap stops after phase 3. The words for a budget stop are given. The gate
 is run without a pipe or filter, and the skill names its verdict line
 (`Verdict from the registry:`), because a session that filtered the output
 reported no verdict line when the gate had printed one.
+`experiment/run-cost.py` no longer stops with a KeyError when the first thing
+the agent does is a Skill call; the time before that call is reported under
+"(before first skill)" with no messages and zero tokens.
+`experiment/run-cohort.py` says the arithmetic when the budget cannot cover
+every run at the cap, and names the largest cap and smallest budget that fit,
+in cents, each one accepted when given back.
+`experiment/claude-runner-example.py` is an example runner for
+`run-cohort.py`: one headless Claude Code session per call, confined by a
+settings file and the OS sandbox, with the cost cap passed on. It returns when
+the session waits on a server after its final turn, stops what the session left
+running (a daemon that left the workspace too, by a marker variable it
+inherits), returns before `run-cohort.py`'s timeout, passes the cap with every
+digit, and needs `CT_MODEL` and `CT_BUDGET`. A later session cannot read an
+earlier run's workspace or answer: the runner's records are always denied, and
+a denied folder that holds the workspace is denied to the Read tool entry by
+entry. The protocol's inline reference
+runner, which waited for ever in that case, is replaced by it, and the protocol
+says how a headless run differs from an interactive session.
+The first comparable benchmark cohort, a headless pilot on the hard demo with
+two runs per condition, is in `experiment/scorecard.csv` and
+`docs/benchmark-results.md`. It shows no measured gain: both conditions found
+24 or 25 of 25 planted problems, and the pack cost about three times the tokens.

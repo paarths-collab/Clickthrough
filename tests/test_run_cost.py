@@ -85,6 +85,25 @@ class RunCostTests(unittest.TestCase):
         self.assertEqual(set(out["by_phase"]), {"ct-new"})
         self.assertEqual(out["by_phase"]["ct-new"]["input"], 3)
 
+    def test_a_skill_call_as_the_first_action_does_not_crash(self):
+        # A headless session log starts with the prompt and other lines that are
+        # not assistant messages; when the first assistant message is the Skill
+        # call, the time before it has no phase of its own yet.
+        log = self.write("s.jsonl", [
+            {"type": "user", "timestamp": "2026-01-01T00:00:00Z",
+             "message": {"role": "user", "content": "Evaluate this project."}},
+            {"type": "attachment", "timestamp": "2026-01-01T00:00:06Z"},
+            assistant("a", "2026-01-01T00:00:12Z", usage(1, 2, 3, 4),
+                      [tool_use("t1", "Skill", skill="ct-run")]),
+            assistant("b", "2026-01-01T00:01:12Z", usage(1, 1, 1, 1))])
+        out = self.cost(log)
+        self.assertEqual(out["total"], 14)
+        self.assertEqual(out["wall_minutes"], 1.2)
+        self.assertEqual(out["by_phase"]["ct-run"]["total"], 14)
+        self.assertEqual(out["by_phase"]["ct-run"]["active_minutes"], 1.1)
+        before = out["by_phase"]["(before first skill)"]
+        self.assertEqual((before["messages"], before["total"], before["active_minutes"]), (0, 0, 0.1))
+
     def test_by_tool_counts_issuing_turns_and_result_bytes(self):
         log = self.write("s.jsonl", [
             assistant("a", "2026-01-01T00:00:00Z", usage(0, 5),

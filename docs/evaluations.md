@@ -1,8 +1,12 @@
 # Measuring Clickthrough
 
-The saved scorecard contains exploratory runs, not evidence of a recall gain.
-The hard demo's baseline and treatment both found 25/25 planted issues. They used
-different commit IDs, and the notes record prompt/triggering limitations.
+The saved scorecard contains exploratory runs and one small pilot cohort, not
+evidence of a recall gain. The hard demo's earlier baseline and treatment both
+found 25/25 planted issues. They used different commit IDs, and the notes record
+prompt/triggering limitations. In the pilot cohort (two headless runs per
+condition) both conditions found 24 or 25 of 25 and the pack cost about three
+times the tokens; [benchmark results](benchmark-results.md) has the numbers and
+what would have to be run to learn more.
 
 Cost so far: the baseline run took 12 minutes and 192,969 tokens, the skills
 run 49 minutes and 478,810 tokens. That is one run each, on different product
@@ -73,8 +77,9 @@ audits after a change") has the procedure. The instrument:
   benign sets change nothing the probes can observe.
 - `experiment/run-cohort.py`: runs one cohort headless through a runner command
   you supply (no default runner, model or account). It has the same cost rules
-  as `ct-evals.py` and a reference Claude Code runner; see
-  `experiment/protocol.md`, "Running a cohort headless".
+  as `ct-evals.py`. `experiment/claude-runner-example.py` is an example Claude
+  Code runner, confined and with a cost cap; see `experiment/protocol.md`,
+  "Running a cohort headless".
 - `experiment/score-run.py`: builds the score sheet from the answer key and
   refuses quotes that are not in the report.
 
@@ -145,7 +150,9 @@ count is only meaningful with its definition, so the output states it:
 - `wall_minutes` runs from the first to the last timestamp. `active_minutes`
   leaves out gaps longer than `--gap-minutes` (default 5).
 - `by_phase` starts a phase at each `Skill` tool call, or at a `Read` of
-  `skills/<name>/SKILL.md`, named after the skill. `by_tool` gives the tokens of
+  `skills/<name>/SKILL.md`, named after the skill. Time before the first one is under
+  `(before first skill)`; when the first message is itself a `Skill` call,
+  that phase has no messages and zero tokens. `by_tool` gives the tokens of
   the turns that issued each tool (a turn using two tools counts in both), the
   call count, and the size of the results returned.
 - Lines that cannot be parsed are counted in `skipped_lines`. No log lines at

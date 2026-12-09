@@ -256,14 +256,20 @@ class BenchmarkSummaryTest(unittest.TestCase):
         rows[0].update(missed='', found_with_evidence='')
         self.assertTrue(self.cohorts(self.summarize(rows), 'repeat')[0]['comparison_ready'])
 
-    def test_the_saved_scorecard_summarizes_and_every_row_is_unknown_revision(self):
+    def test_the_saved_scorecard_summarizes_and_only_the_pilot_cohort_is_comparable(self):
+        # The rows recorded before the pack_revision column stay "unknown" and are never compared; the
+        # 2026-12-09 headless pilot (two runs per condition, one pack revision) is comparison-ready and
+        # shows no recall difference. docs/benchmark-results.md reports it.
         result = subprocess.run([sys.executable, str(BENCHMARK), str(ROOT / 'experiment/scorecard.csv')],
                                 capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         output = json.loads(result.stdout)
-        self.assertGreaterEqual(len(output), 1)
+        ready = [c for c in output if c['comparison_ready']]
+        self.assertEqual([c['cohort']['commit'] for c in ready], ['3e9e8ff60905c1f33d093a665b07f8448e03b4da'])
+        self.assertEqual(ready[0]['difference_skills_minus_baseline']['recall'], 0.0)
         for cohort in output:
-            self.assertFalse(cohort['comparison_ready'])
+            if cohort['comparison_ready']:
+                continue
             self.assertEqual(cohort['cohort']['pack_revision'], 'unknown')
             if 'skills' in cohort['conditions']:
                 self.assertIn('pack revision unknown', cohort['limitation'])

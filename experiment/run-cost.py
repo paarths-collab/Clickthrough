@@ -81,8 +81,10 @@ def add_usage(tally, usage):
             tally['tokens'][kind] += value
 
 
-def finish_tally(tally):
-    out = {kind: tally['tokens'][kind] if tally['seen'][kind] else None for kind in KINDS}
+def finish_tally(tally, empty_is_zero=False):
+    # A phase with no messages used no tokens: zero is known there, not unknown.
+    out = {kind: tally['tokens'][kind] if tally['seen'][kind] or (empty_is_zero and not tally['messages'])
+           else None for kind in KINDS}
     out['total'] = sum(out.values()) if all(value is not None for value in out.values()) else None
     return out
 
@@ -196,7 +198,10 @@ def analyse(paths, gap_seconds):
             if stamp is None:
                 continue
             if previous is not None and 0 <= stamp - previous <= gap_seconds:
-                phases[current]['seconds'] += stamp - previous
+                # The first message may itself start a phase (a Skill call as the
+                # first action), so the time before it can be the only part of
+                # its phase.
+                phases.setdefault(current, {'tally': empty_tally(), 'seconds': 0.0})['seconds'] += stamp - previous
             previous = stamp
 
     def minutes(value):
@@ -210,7 +215,7 @@ def analyse(paths, gap_seconds):
         'active_minutes': minutes(active),
         'active_gap_minutes': gap_seconds / 60,
         'logs': len(paths),
-        'by_phase': {name: dict(finish_tally(data['tally']), messages=data['tally']['messages'],
+        'by_phase': {name: dict(finish_tally(data['tally'], empty_is_zero=True), messages=data['tally']['messages'],
                                 active_minutes=minutes(data['seconds'] / 60))
                      for name, data in phases.items()},
         'by_phase_note': 'A phase starts at a Skill tool call or a Read of skills/<name>/SKILL.md, in the same '

@@ -142,7 +142,8 @@ python3 .clickthrough/bin/ct-check.py --json --require-ready
 
 See [the runner and upgrade guide](docs/runner.md),
 [service-double failure scenarios](docs/service-doubles.md), and
-[behavioral evaluations and benchmarks](docs/evaluations.md).
+[behavioral evaluations and benchmarks](docs/evaluations.md), and
+[benchmark results](docs/benchmark-results.md).
 
 ### More tools
 
@@ -191,7 +192,10 @@ Raw recordings stay private and Git-ignored. Share reviewed sanitized exports.
 The recorded hard-demo baseline and treatment both found 25/25 planted issues;
 the treatment produced a reusable flow/test record at higher initial cost. These
 exploratory runs do not establish a detection improvement. The benchmark tooling
-requires repeated comparable cohorts before presenting a comparison.
+requires repeated comparable cohorts before presenting a comparison. The first
+such cohort, a small headless pilot, shows no measured gain: both conditions
+found 24 or 25 of 25, and the pack cost about three times the tokens. See
+[benchmark results](docs/benchmark-results.md).
 
 ## License
 
