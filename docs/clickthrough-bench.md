@@ -46,10 +46,10 @@ The five projects:
 | `sample-app` | Tasklet: task tracker | web | 10 | specified | built, no verify script, no change sets |
 | `sample-api` | Stockroom: inventory and orders JSON API with keys, idempotency, webhooks, a worker | api | 19 specified | specified | not built |
 | `sample-cli` | Tally: bank CSV importer and monthly reports | cli | 19 specified | specified | not built |
-| `sample-ai` | Deskmate: assistant with tools, retrieval and a trace, driven by a deterministic stand-in model | ai | 18 specified | specified | not built |
+| `sample-ai` | Deskmate: desk booking for several companies, with an assistant that calls tools, keeps memory and writes a trace; a deterministic planner stands in for the model | ai | 18 specified | specified | not built |
 
 Every project runs offline with one command, needs no external service and
-no model key (the AI project's "model" is a scripted local stand-in, so the
+no model key (the AI project's "model" is a deterministic planner, so the
 same conversation always gives the same tool calls; see
 `docs/ai-checks.md`). Every first-audit key has the same shape as
 `experiment/answer-key/sample-app-hard.md`: ids `B01`..., tiers T1 to T4,
