@@ -78,3 +78,4 @@ slow test_ct_trace
 slow test_integrations
 slow test_run_cohort
 slow test_score_run
+slow test_ct_github_app

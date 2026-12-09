@@ -174,6 +174,9 @@ during testing.
    For a pull request, `ct-summary.py --run` turns the gate's output into a
    job summary, annotations and JUnit (`docs/pull-requests.md`). Do not soften it and do not pad
    it. Do not commit anything unless asked.
+   `ct-github.py status` posts the verdict from a machine without Actions:
+   run its dry run only, and add `--send` only when the person asks for it in
+   this session (`docs/github-checks.md`).
    If your harness will not let you write `report.md` (some subagents
    cannot), put the whole report in your final message and say plainly that
    the file was not written.
