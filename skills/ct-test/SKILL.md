@@ -130,6 +130,17 @@ write the same scenario in your own test tool.
 | signing in once, a password | top-level `sessions` and the flow's `signed_in`; `value_env` on `fill` | Never put a password in `value`. `value_env` names an environment variable (exit 2 if unset) and keeps the secret out of the steps, the report and the trace (the trace stops before that step), but a screenshot or video still shows a secret typed into a plain text field. |
 | data left by earlier journeys | `"isolation": "per_flow"` at the top of the configuration | Restarts the app with an empty `CT_DATA_DIR` for each journey. It resets only what the app keeps under `CT_DATA_DIR`; a database or service outside it is not reset. |
 
+**How the page looks: `ct-visual.py`.** These journeys save a screenshot of
+each step. `ct-visual.py compare --flow F --run RUN_ID` checks them against
+baselines a person approved and writes a diff image; only `same` passes, and
+it exits 4 on any change, missing baseline or step it cannot compare. It cannot
+tell a redesign from a broken layout: a person looks at the diff. Record a
+baseline only after a person in this conversation agreed the screenshot is
+right (`ct-visual.py baseline approve --flow F --step N --image PATH --by "<who, where>"`);
+never approve your own screenshot, and never `--replace` a baseline to make a
+comparison pass. Pixels only match on the same viewport, fonts and browser
+build (`docs/visual-checks.md`).
+
 Details: `docs/quickstart.md`, `docs/multi-user.md`. These journeys write their
 own output folder and no receipt, and never touch `flows.yaml`: a pass there
 does not make a flow `pass` or count toward READY, and passes no coverage check.
@@ -240,6 +251,21 @@ the test exited 0 with the product broken, so that test is not evidence for
 the flow: fix the test. `not_applied` is not a catch. It covers only the faults you listed, runs only `local` flows, and
 changes no status or receipt. If the test talks to a server started from the
 original project, it cannot see the fault (`docs/test-the-tests.md`).
+
+## Tests the project already has: `ct-adopt.py`
+
+If the project already has end-to-end or integration tests, see whether they
+cover a flow before writing a new one. `ct-adopt.py scan` lists the test files,
+their runner and the command for one test (names found by pattern; tests made
+by loops or helpers are missed). `ct-adopt.py propose` matches them to flows
+without a `test_file` and writes `.clickthrough/adopt-proposals.yaml`; a match is
+a guess from names and routes, so read the test before you set
+`status: accepted`. `ct-adopt.py wrap --proposal ID --script` prints the wrapper
+and the `ct.py run` command that turn its runner's report into assertions. It
+never edits `flows.yaml` and never marks a flow passed. An adopted test proves
+only what that test asserts: what the flow says is saved or sent still needs
+probes (`docs/existing-tests.md`, `docs/outcome-checks.md`), and a builder's
+test that checks the wrong thing passes just the same.
 
 ## Order of work
 

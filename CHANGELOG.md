@@ -278,3 +278,8 @@ back with python's error. An entry written by an earlier install is not
 replaced. docs/hooks.md now says that Claude Code shows an intended block as
 "stop hook problem", and that a worktree change made by a chained `cd` command
 that fails is not checked.
+
+The skills and the guide now name `ct-applicable.py` (in `ct-cases`, where
+`coverage.yaml` is filled), `ct-adopt.py` and `ct-visual.py` (in `ct-test`) and
+`ct-github.py` and `ct-run-all.py` (in `ct-run`), each with what it decides and
+what it does not.

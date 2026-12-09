@@ -238,5 +238,41 @@ class ChangeAwareWordingTest(unittest.TestCase):
         self.assertIn("docs/test-the-tests.md", text)
         self.assertNotIn("`caught` means the command exited non-zero", text)
 
+class ToolEntriesTest(unittest.TestCase):
+    """Each tool is named where an agent needs it, with what it decides and what it does not."""
+
+    def test_applicable_answers_only_applies_or_cannot_tell(self):
+        for rel in ("skills/ct-cases/SKILL.md", "templates/guide.md"):
+            text = " ".join(read(rel).split())
+            self.assertIn("ct-applicable.py", text, rel)
+            self.assertIn("cannot tell", text, rel)
+            self.assertIn("likely does not apply", text, rel)
+
+    def test_adopt_proves_only_what_the_test_asserts(self):
+        for rel in ("skills/ct-test/SKILL.md", "templates/guide.md"):
+            text = " ".join(read(rel).split())
+            self.assertIn("ct-adopt.py", text, rel)
+            self.assertIn("proves only what", text, rel)
+
+    def test_visual_needs_a_person_for_baselines_and_changes(self):
+        test = " ".join(read("skills/ct-test/SKILL.md").split())
+        self.assertIn("ct-visual.py compare", test)
+        self.assertIn("never approve your own screenshot", test)
+        self.assertIn("ct-visual.py", read("templates/guide.md"))
+
+    def test_github_posts_only_for_the_checked_out_tree(self):
+        for rel in ("skills/ct-run/SKILL.md", "templates/guide.md"):
+            text = " ".join(read(rel).split())
+            self.assertIn("ct-github.py", text, rel)
+            self.assertIn("differ from HEAD", text, rel)
+            self.assertIn("--send", text, rel)
+
+    def test_run_all_never_gates(self):
+        self.assertIn("ct-run-all.py", read("skills/ct-run/SKILL.md"))
+        self.assertIn("it never gates", " ".join(read("skills/ct-run/SKILL.md").split()))
+        self.assertIn("It never gates", read("templates/guide.md"))
+        self.assertIn("ordering aid", read("templates/guide.md"))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -39,6 +39,9 @@ Read `.clickthrough/guide.md` now. Its rules apply to everything below.
      `ct-parallel.py --needs-run --new-run --gate --update --target local --environment '<stack, data>' -- python3 '{test_file}'`
      (`--affected-since REF` instead of `--needs-run` checks only what a change
      touched; that is a change check, not a release verdict).
+     When the registry declares a local stack (`run:`), `ct-run-all.py -- python3 '{test_file}'`
+     boots and seeds it, runs every local flow that has a test and stops it;
+     it never gates, so run the gate after it.
    - `fix`: the request says "fix", "resolve" or "repair". Run the audit
      first if there is no report for this commit, then follow `ct-fix`.
      Fixing is builder work: say that a fresh session should run
@@ -174,6 +177,13 @@ during testing.
    For a pull request, `ct-summary.py --run` turns the gate's output into a
    job summary, annotations and JUnit (`docs/pull-requests.md`). Do not soften it and do not pad
    it. Do not commit anything unless asked.
+   Only when the human asks to post the verdict on GitHub:
+   `python3 .clickthrough/bin/ct-github.py status` prints the request, and
+   nothing is sent without `--send`. It posts only a verdict about the
+   checked-out commit: it refuses when product files differ from HEAD or a
+   receipt was recorded for another tree (`--allow-mismatch` posts a
+   "Not for this commit" status that is never success). A status from your
+   machine is an attestation, not enforcement (`docs/github-checks.md`).
    If your harness will not let you write `report.md` (some subagents
    cannot), put the whole report in your final message and say plainly that
    the file was not written.

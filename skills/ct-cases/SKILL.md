@@ -176,3 +176,15 @@ categories into concrete checks; include their IDs in assertion `check_ids`.
 State browser versions, data volumes, performance thresholds and provider sandbox
 versus double before running. `not_applicable` needs a reason; an untested or
 blocked check never becomes a pass merely because its card exists.
+
+To see which categories the repository shows signs of, run
+`python3 .clickthrough/bin/ct-applicable.py` (`--dry-run` writes nothing). For
+each category it answers only "applies", with the files and lines that show
+it, or "cannot tell". It never says a category does not apply: at most a
+"cannot tell" row carries the suggestion "likely does not apply", with its
+evidence, for a person to confirm or reject. Treat "cannot tell" as applies.
+It writes only `.clickthrough/applicability.yaml`, a proposal; it never edits
+`coverage.yaml` and approves nothing. A check becomes `not_applicable` only
+when a person agrees, at the plan sign-off (`ct-approve.py plan`). Exit 3 means
+`coverage.yaml` already marks a category not applicable that the signals say
+applies: show that to the person (`docs/applicability.md`).
