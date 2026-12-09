@@ -304,7 +304,8 @@ Apply the same runner, settings and variables to both conditions, and say
 #### Example runner for Claude Code
 
 `experiment/claude-runner-example.py` is the runner the first pilot cohort
-used, made portable. It is an example to read and adapt, not a default:
+used, made portable and since confined further: the pilot's runner did not
+deny earlier runs' folders to the Read tool. It is an example to read and adapt, not a default:
 it runs only when you pass it as `--runner`, and it needs `CT_MODEL` and
 `CT_BUDGET` set. It refuses to start (exit 2, no session) without a
 positive `max_cost_usd`, for a workspace inside this checkout, or for one
@@ -315,9 +316,13 @@ run it:
 - writes a settings file outside the workspace and passes it with
   `--settings`: Bash, Read, Edit, Write, Glob and Grep allowed without a
   prompt; Bash only inside Claude Code's OS sandbox, with no unsandboxed
-  escape; reads of this checkout, `~/.claude/projects` and the folders in
-  `CT_RUNNER_DENY_READ` (add the results folder) refused; local servers
-  allowed; network only to the npm, PyPI and Playwright download hosts;
+  escape; reads of this checkout, `~/.claude/projects`, the runner's own
+  records (`CT_RUNNER_STATE`) and the folders in `CT_RUNNER_DENY_READ`
+  refused; local servers allowed; network only to the npm, PyPI and
+  Playwright download hosts. A denied folder that holds the workspace is
+  denied to the sandbox whole, with the workspace reopened, and to the Read
+  tool entry by entry as it is when the session starts, because a Read rule
+  cannot be reopened for the workspace;
 - runs `claude -p` with `--permission-mode acceptEdits --permission-prompts
   none`, so anything else that would ask is denied, plus
   `--strict-mcp-config`, `--no-chrome` and a fixed `--session-id`;
@@ -328,9 +333,13 @@ run it:
   `CT_RUNNER_IDLE_SECONDS` (default 300), reads the answer and the cost from
   the log and stops the session; stopping only the background shells
   instead wakes the agent for another turn whose text replaces the answer;
-- stops whatever the session left running (its process group and any
-  process started from the workspace), and stops the session itself
-  shortly before run-cohort's timeout, reporting the cost as unknown.
+- stops whatever the session left running: its process group, any process
+  whose command line or current folder is in the workspace, and any process
+  whose environment holds the session's `CT_RUNNER_SESSION` marker. A
+  process that clears its environment and leaves the workspace is not found;
+- stops the session a fifth of run-cohort's timeout before it (at most a
+  minute), reporting the cost as unknown, and returns before run-cohort's
+  timeout would kill it.
 
 A command in the shape the pilot used (it ran its own copy of this
 runner), with a Python 3.11 venv holding PyYAML first on `PATH` for both
@@ -339,17 +348,19 @@ folder:
 
 ```bash
 CT_RUNNER_AGENT_TMPDIR="$TMPDIR" TMPDIR=<scratch>/tmp \
-CT_MODEL=sonnet CT_BUDGET=medium CT_RUNNER_DENY_READ=<scratch>/out \
+CT_MODEL=sonnet CT_BUDGET=medium CT_RUNNER_DENY_READ=<scratch> \
+CT_RUNNER_STATE=<scratch>/state \
   python3 experiment/run-cohort.py --runs 2 \
   --runner 'python3 experiment/claude-runner-example.py' \
   --max-run-usd 7.5 --budget-usd 30 --timeout 4500 --out <scratch>/out
 ```
 
-`run-cohort.py` builds its workspaces in the temporary folder, so `TMPDIR`
-puts them in a scratch folder, and `CT_RUNNER_AGENT_TMPDIR` gives the agent
-the normal temporary folder back. Keep the results folder out of the
-temporary folder and in `CT_RUNNER_DENY_READ`: a later run must not read an
-earlier run's report.
+`run-cohort.py` builds every workspace in the temporary folder before the
+first run, so `TMPDIR` puts them in a scratch folder, and
+`CT_RUNNER_AGENT_TMPDIR` gives the agent the normal temporary folder back.
+Deny the whole scratch folder, which holds the workspaces, the runner's
+records and the results: a later run must not read an earlier run's
+workspace, report or answer. Its own workspace is reopened.
 
 The flags were checked against `claude --help` of Claude Code 2.1.337. The
 result fields (`result`, `total_cost_usd`, `usage`, `modelUsage`) and the

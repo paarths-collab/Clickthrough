@@ -271,7 +271,12 @@ in cents, each one accepted when given back.
 `run-cohort.py`: one headless Claude Code session per call, confined by a
 settings file and the OS sandbox, with the cost cap passed on. It returns when
 the session waits on a server after its final turn, stops what the session left
-running, and needs `CT_MODEL` and `CT_BUDGET`. The protocol's inline reference
+running (a daemon that left the workspace too, by a marker variable it
+inherits), returns before `run-cohort.py`'s timeout, passes the cap with every
+digit, and needs `CT_MODEL` and `CT_BUDGET`. A later session cannot read an
+earlier run's workspace or answer: the runner's records are always denied, and
+a denied folder that holds the workspace is denied to the Read tool entry by
+entry. The protocol's inline reference
 runner, which waited for ever in that case, is replaced by it, and the protocol
 says how a headless run differs from an interactive session.
 

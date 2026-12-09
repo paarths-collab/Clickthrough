@@ -14,13 +14,16 @@ Environment (nothing is chosen for you):
   CT_BUDGET                required: passed to the agent (small, medium, large
                            or metered); unset, the pack in auto mode only discovers
   CT_RUNNER_DENY_READ      folders the agent may not read, separated by the
-                           path separator (add the results folder); this
-                           checkout and ~/.claude/projects are always denied
+                           path separator: the scratch folder holding the
+                           workspaces and the results; this checkout,
+                           ~/.claude/projects and CT_RUNNER_STATE are always
+                           denied
   CT_RUNNER_ALLOW_READ     folders to allow again inside a denied one (a tool venv)
   CT_RUNNER_AGENT_TMPDIR   TMPDIR for the agent, when run-cohort.py itself was
                            started with a TMPDIR the agent may not read
-  CT_RUNNER_STATE          folder for per-run settings and records (default: a
-                           new temporary folder); never inside the workspace
+  CT_RUNNER_STATE          folder for every run's settings and records, the
+                           same for the whole cohort (default: ct-runner-state
+                           in the temporary folder); never inside the workspace
   CT_RUNNER_IDLE_SECONDS   how long the session log must be still after the
                            final turn before the session is stopped (default 300)
   CT_RUNNER_KEEP_ENV       names of CLAUDE*/ANTHROPIC_* variables to pass on
@@ -35,7 +38,10 @@ What it does, all of it the same for both conditions:
     Glob and Grep allowed without a prompt, Bash only inside Claude Code's OS
     sandbox with no way out of it, reads of the denied folders refused, local
     servers allowed, network only to the npm, PyPI and Playwright download
-    hosts. --permission-mode acceptEdits with --permission-prompts none denies
+    hosts. A denied folder that holds the workspace is denied to the sandbox
+    whole (the workspace reopened) and to the Read tool entry by entry, as it
+    is when the session starts: so earlier runs' workspaces and answers are
+    refused to both. --permission-mode acceptEdits with --permission-prompts none denies
     anything else that would ask;
   - --strict-mcp-config (no MCP servers of yours), --no-chrome, and a fixed
     --session-id so the session log can be found;
@@ -43,10 +49,14 @@ What it does, all of it the same for both conditions:
     started in the background is running. When the session log ends with a
     finished turn and has not grown for CT_RUNNER_IDLE_SECONDS, the answer and
     the cost are read from the log and the session is stopped;
-  - after the session, whatever it left running (its process group, and any
-    process started from the workspace) is stopped;
-  - the session stops a minute before run-cohort.py's timeout (sooner for a
-    short one), so it is never left running.
+  - after the session, whatever it left running is stopped: its process
+    group, any process whose command line or current folder is in the
+    workspace, and any process whose environment holds the session's
+    CT_RUNNER_SESSION marker (a process that clears its environment and
+    leaves the workspace is not found);
+  - the session is stopped a fifth of run-cohort.py's timeout before it, at
+    most a minute, and stopping fits in that margin, so the runner returns
+    before run-cohort.py kills it.
 
 Checked against `claude --help` of Claude Code 2.1.337. The result fields
 (result, total_cost_usd, usage, modelUsage, session_id) and the log lines it
@@ -86,19 +96,42 @@ def folders(name):
     return [str(Path(p).expanduser().resolve()) for p in os.environ.get(name, '').split(os.pathsep) if p.strip()]
 
 
-def settings_for(workspace):
-    deny = list(dict.fromkeys([str(PACK), str(HOME / '.claude' / 'projects')] + folders('CT_RUNNER_DENY_READ')))
-    # A Read rule cannot be reopened for the workspace, so a denied folder holding it is left to the sandbox,
-    # whose allowRead reopens the workspace for Bash.
-    rules = [d for d in deny if not str(workspace).startswith(d.rstrip('/') + '/')]
+def read_rules(denied, workspace):
+    """Read rules for the denied folders. A Read rule cannot be reopened for the workspace, so a denied folder
+    holding it is denied entry by entry instead: everything in it that is not on the way to the workspace, as
+    it is when the session starts. Earlier runs' workspaces and records are there by then."""
+    rules = []
+    for folder in denied:
+        top = Path(folder)
+        if workspace != top and top not in workspace.parents:
+            rules.append(f'Read(/{top}/**)')
+            continue
+        current = top
+        for part in workspace.relative_to(top).parts:
+            try:
+                entries = sorted(current.iterdir())
+            except OSError:
+                entries = []
+            for entry in entries:
+                if entry.name != part:
+                    whole = entry.is_dir() and not entry.is_symlink()
+                    rules.append(f'Read(/{entry}/**)' if whole else f'Read(/{entry})')
+            current = current / part
+    return list(dict.fromkeys(rules))
+
+
+def settings_for(workspace, state):
+    # The runner's own records hold every earlier run's answer, so they are always denied.
+    deny = list(dict.fromkeys([str(PACK), str(HOME / '.claude' / 'projects'), str(state)]
+                              + folders('CT_RUNNER_DENY_READ')))
     return {
         'permissions': {
             # Without an allow rule for Bash, compound commands (a variable, &&, a background start)
             # ask for approval; with nobody to answer they are denied and the agent stops trying to
             # run the product. Bash stays inside the OS sandbox below, so the denied folders stay
-            # unreadable to it.
+            # unreadable to it; the sandbox's allowRead reopens the workspace for Bash.
             'allow': ['Bash', 'Read', 'Edit', 'Write', 'Glob', 'Grep'],
-            'deny': [f'Read(/{d}/**)' for d in rules] + ['WebSearch'],
+            'deny': read_rules(deny, workspace) + ['WebSearch'],
         },
         'sandbox': {
             'enabled': True,
@@ -211,9 +244,9 @@ def alive_group(pgid):
         return False
 
 
-def stop_group(pgid):
+def stop_group(pgid, term_wait, kill_wait):
     """SIGTERM the session's process group, then SIGKILL whatever is still there."""
-    for sig, wait in ((signal.SIGTERM, 5.0), (signal.SIGKILL, 2.0)):
+    for sig, wait in ((signal.SIGTERM, term_wait), (signal.SIGKILL, kill_wait)):
         try:
             os.killpg(pgid, sig)
         except OSError:
@@ -223,8 +256,9 @@ def stop_group(pgid):
             time.sleep(0.1)
 
 
-def started_from(workspace):
-    """Processes whose command line names the workspace or whose current folder is in it."""
+def started_from(workspace, marker):
+    """Processes whose command line names the workspace, whose current folder is in it, or whose environment
+    holds the session's marker (a daemon that left the workspace and its session still carries it)."""
     own = {os.getpid(), os.getppid()}
     pids = set()
     listing = subprocess.run(['ps', '-A', '-o', 'pid=,args='], capture_output=True, text=True,
@@ -240,10 +274,23 @@ def started_from(workspace):
                 try:
                     cwd = Path(os.readlink(entry / 'cwd'))
                 except OSError:
-                    continue
-                if cwd == workspace or workspace in cwd.parents:
+                    cwd = None
+                if cwd is not None and (cwd == workspace or workspace in cwd.parents):
                     pids.add(int(entry.name))
-    elif shutil.which('lsof'):
+                try:
+                    if marker.encode() in (entry / 'environ').read_bytes().split(b'\0'):
+                        pids.add(int(entry.name))
+                except OSError:
+                    pass
+        return sorted(pids - own)
+    # ps -E adds each process's environment (the user's own processes) after its command line.
+    listing = subprocess.run(['ps', '-A', '-E', '-ww', '-o', 'pid=,command='], capture_output=True, text=True,
+                             encoding='utf-8', errors='replace').stdout
+    for line in listing.splitlines():
+        pid, _, command = line.strip().partition(' ')
+        if pid.isdigit() and marker in command.split(' '):
+            pids.add(int(pid))
+    if shutil.which('lsof'):
         out = subprocess.run(['lsof', '-a', '-d', 'cwd', '-Fpn'], capture_output=True, text=True,
                              encoding='utf-8', errors='replace').stdout
         current = None
@@ -256,8 +303,8 @@ def started_from(workspace):
     return sorted(pids - own)
 
 
-def stop_leftovers(workspace):
-    pids = started_from(workspace)
+def stop_leftovers(workspace, marker, pause):
+    pids = started_from(workspace, marker)
     for sig in (signal.SIGTERM, signal.SIGKILL):
         for pid in pids:
             try:
@@ -265,7 +312,7 @@ def stop_leftovers(workspace):
             except OSError:
                 pass
         if sig == signal.SIGTERM and pids:
-            time.sleep(1)
+            time.sleep(pause)
     return pids
 
 
@@ -273,23 +320,32 @@ def run(request, workspace):
     check = key_check(workspace)
     if check['found']:
         raise Refused(f"answer-key material inside the workspace: {check['found']}")
-    state = Path(os.environ.get('CT_RUNNER_STATE') or tempfile.mkdtemp(prefix='ct-runner-')).resolve()
+    # One folder for every call, so a later session is denied all earlier answers, not only its own folder.
+    state = Path(os.environ.get('CT_RUNNER_STATE') or Path(tempfile.gettempdir()) / 'ct-runner-state').resolve()
     if state == workspace or workspace in state.parents:
         raise Refused('CT_RUNNER_STATE is inside the workspace; the agent would see its settings')
-    state.mkdir(parents=True, exist_ok=True)
+    state.mkdir(mode=0o700, parents=True, exist_ok=True)
     session_id = str(uuid.uuid4())
     settings = state / f'{session_id}.settings.json'
-    settings.write_text(json.dumps(settings_for(workspace), indent=2) + '\n', encoding='utf-8')
+    settings.write_text(json.dumps(settings_for(workspace, state), indent=2) + '\n', encoding='utf-8')
     model = os.environ['CT_MODEL'].strip()
+    cap = repr(float(request['max_cost_usd']))  # every digit: a rounded cap could be above the one asked for
     command = ['claude', '-p', request['prompt'], '--output-format', 'json',
-               '--max-budget-usd', f"{request['max_cost_usd']:g}", '--model', model,
+               '--max-budget-usd', cap[:-2] if cap.endswith('.0') else cap, '--model', model,
                '--permission-mode', 'acceptEdits', '--permission-prompts', 'none',
                '--settings', str(settings), '--strict-mcp-config', '--no-chrome', '--session-id', session_id]
     timeout = float(request['timeout_seconds'])
-    limit = timeout - min(60.0, timeout / 10)
+    # Stopping takes up to a quarter of the margin for SIGTERM, an eighth for SIGKILL and an eighth for the
+    # leftovers, and the wait for the next check never passes the deadline, so the runner ends before
+    # run-cohort.py's timeout kills it and leaves the session running with nobody to stop it.
+    margin = min(60.0, timeout / 5)
+    limit = timeout - margin
+    term_wait, kill_wait = min(5.0, margin / 4), min(2.0, margin / 8)
     idle_limit = float(os.environ.get('CT_RUNNER_IDLE_SECONDS') or 300)
     env = agent_env()
     env['CT_BUDGET'] = os.environ['CT_BUDGET'].strip()
+    marker = f'CT_RUNNER_SESSION={session_id}'
+    env['CT_RUNNER_SESSION'] = session_id  # inherited by whatever the session starts
     meta = {'session_id': session_id, 'command': command[:2] + ['<prompt>'] + command[3:],
             'workspace': str(workspace), 'condition': request.get('condition'), 'key_check': check,
             'started': time.time()}
@@ -314,15 +370,16 @@ def run(request, workspace):
                 # the background shells would wake the agent for another turn, so stop the session; the
                 # answer and the cost are read from the log afterwards (the cost line is written on stop).
                 meta['stopped_after_final_turn'] = round(now - still_since)
-                stop_group(process.pid)
+                stop_group(process.pid, term_wait, kill_wait)
                 from_log = final_from_log(log)
                 break
-            time.sleep(min(5.0, max(0.2, idle_limit / 5)))
-        stop_group(process.pid)
+            time.sleep(max(0.05, min(5.0, max(0.2, idle_limit / 5), deadline - time.monotonic())))
+        stop_group(process.pid, term_wait, kill_wait)
         process.wait()
     log = log_path(session_id)
     meta.update({'ended': time.time(), 'returncode': process.returncode, 'timed_out': timed_out,
-                 'leftovers_stopped': stop_leftovers(workspace), 'session_log': str(log) if log else None})
+                 'leftovers_stopped': stop_leftovers(workspace, marker, min(1.0, margin / 8)),
+                 'session_log': str(log) if log else None})
     (state / f'{session_id}.meta.json').write_text(json.dumps(meta, indent=2) + '\n', encoding='utf-8')
     if timed_out:
         raise RuntimeError(f'session {session_id} did not finish within {limit:g} s and was stopped; '

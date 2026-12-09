@@ -19,9 +19,14 @@ pack, and the pack cost more.
   prompt ends in ` auto`.
 - **Harness.** Headless Claude Code 2.1.337 (`claude -p`), model
   `claude-sonnet-5-5`. Each run was a fresh session started by
-  `experiment/run-cohort.py`. The runner was a copy of what is now
-  `experiment/claude-runner-example.py`:
+  `experiment/run-cohort.py`. The runner was the pilot's own version of what
+  is now `experiment/claude-runner-example.py`:
   - OS sandbox, no permission prompts;
+  - the whole scratch folder (workspaces, records, results) denied to the
+    sandbox, with only the run's own workspace and a tool venv reopened. Its
+    Read-tool rules left out the folder that held the workspace, as the
+    example did before it was fixed. The session logs show no Read, Glob or
+    Grep call outside each run's own workspace;
   - `CT_BUDGET=medium`;
   - cap of 7.5 USD per run, 30 USD for the cohort, 75-minute timeout.
 
