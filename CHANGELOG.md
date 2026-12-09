@@ -78,6 +78,10 @@ write needs a 400-599 status or an exact `redirect_to`.
 `ct-github.py` posts the verdict as a commit status, a check run (GitHub App
 token) or one updatable pull-request comment from any machine. It is a dry run
 unless `--send` is given and refuses to post a pass for a different tree.
+`ct-github-app.py` runs it with a short-lived, one-repository token from your
+own GitHub App and revokes the token afterwards; Clickthrough ships no App.
+`experiment/score-run.py` scores runs on your own project against a known-issues
+list; those rows say the ground truth is self-reported.
 `ct-prune.py` keeps runs that review records, the history ledger or the run
 marker depend on; `--include-reviewed` and `--no-history` lift two of those.
 Skills and the guide now name the tools, and a test checks every script, doc

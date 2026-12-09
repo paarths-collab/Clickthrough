@@ -109,6 +109,12 @@ built, and marks a record **tampered** when it no longer matches its hash
 finding) or is malformed; a malformed record's findings are not shown, and
 `resolve` / `accept` refuse to touch a tampered record.
 
+A review finding confirmed as a real bug is kept the way every bug is: an entry
+in the bug register with a flow and a test that reproduces it, and that test
+stays as a regression test (`ct-repro`, `ct-fix`; see the regression-test rules
+in [approved rules](approved-rules.md)). Findings are not turned into lint
+rules.
+
 **The seal is keyless.** It catches an edit made without ct-review, by
 accident or by an agent that does not bother to hide it. Anyone who can
 rewrite the files can also recompute the hashes, so it is not proof against
