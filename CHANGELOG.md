@@ -152,6 +152,14 @@ an error instead of being named as both. The documentation no longer says the
 gate gives READY for every weakened test that was rerun: a changed test of a
 flow with a failure on record needs a person's approval.
 
+`ct.py run` ends `output.txt` with the command's exit code, and the gate and
+`ct-history.py` compare each executed receipt with the `assertions.json` and
+`output.txt` hashed next to it. A `result.json` whose status, count, outcome or
+pass of an assertion, or exit code, differs from what its run recorded is
+invalid evidence, never a pass, and a failing receipt edited that way still
+counts as a failure. A bug's `fixed_in.run` can no longer be the run named in
+its `found_in.run`.
+
 ### Migration
 
 Reinstall, convert P0 case cards to structured YAML, fill coverage.yaml, regenerate

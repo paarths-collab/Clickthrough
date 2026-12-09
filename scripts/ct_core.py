@@ -967,6 +967,88 @@ def not_checked_reasons(receipt):
     return [str(a.get('observed')) for a in failed]
 
 
+# What ct.py run writes next to result.json, and the assertions it adds itself (docs/runner.md).
+ASSERTIONS_FILE = 'assertions.json'
+NO_ASSERTIONS = 'test records its observed assertions'
+EXIT_ASSERTION = 'test command completes successfully'
+EXIT_LINE = re.compile(r'^Clickthrough: the command exited with code (-?\d+)$', re.M)
+
+
+def _listed(receipt, relative):
+    artifacts = receipt.get('artifacts') if isinstance(receipt.get('artifacts'), list) else []
+    return any(isinstance(a, dict) and isinstance(a.get('path'), str) and os.path.normpath(a['path']) == relative
+               for a in artifacts)
+
+
+def recorded_assertions_problem(root, receipt, result_path):
+    """Why an executed receipt disagrees with what its own run wrote next to it, or None.
+
+    ct.py run keeps the test's assertions.json (hashed among the artifacts) and copies it into result.json: it
+    may drop an outcome "not_checked" the quick check did not report, replaces an unusable file with one failed
+    assertion, and appends only assertions with source "runner" and the failed exit-code assertion. Any other
+    difference in count, expectation, observation, outcome or pass, or an exit code other than the one output.txt
+    records, means result.json was changed after the run: the receipt is invalid, never a pass. A receipt folder
+    with no assertions.json (agent-reported walks, receipts written by other tools) is not compared."""
+    if not isinstance(receipt, dict) or receipt.get('evidence_source', EXECUTED) != EXECUTED \
+            or not isinstance(result_path, str) or not result_path:
+        return None
+    folder = os.path.dirname(os.path.normpath(result_path))
+    relative = os.path.join(folder, ASSERTIONS_FILE)
+    path = Path(root) / relative
+    listed = _listed(receipt, relative)
+    if not os.path.lexists(path):
+        return f'{ASSERTIONS_FILE} is listed among the artifacts but is gone' if listed else None
+    if not listed:
+        return f'{relative} is in the receipt folder but not among its hashed artifacts'
+    result = receipt.get('assertions')
+    if not isinstance(result, list) or any(not isinstance(a, dict) for a in result):
+        return None  # reported by the shape checks
+    try:
+        written = json.loads(local_file(root, relative, nonempty=False).read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        written = None
+    if assertion_problem(written) or any(a.get('source') == 'runner' for a in written):
+        # The runner recorded one failed assertion in place of an unusable file.
+        if not result or result[0].get('passed') is not False or result[0].get('expected') != NO_ASSERTIONS:
+            return f'the test wrote no usable {ASSERTIONS_FILE}, but result.json does not record that as a failure'
+        extra = result[1:]
+    else:
+        if len(result) < len(written):
+            return f'result.json lists {len(result)} assertion(s), the test wrote {len(written)} in {ASSERTIONS_FILE}'
+        for number, (mine, kept) in enumerate(zip(written, result), 1):
+            if any(kept.get(k) != mine.get(k) for k in ('expected', 'observed', 'passed')):
+                return f'assertion {number} in result.json is not the one the test wrote in {ASSERTIONS_FILE}'
+            if kept.get('outcome') != mine.get('outcome') and not (mine.get('outcome') == NOT_CHECKED
+                                                                   and 'outcome' not in kept):
+                return f'assertion {number} in result.json has another outcome than in {ASSERTIONS_FILE}'
+        extra = result[len(written):]
+    if any(a.get('source') != 'runner' and not (a.get('expected') == EXIT_ASSERTION and a.get('passed') is False)
+           for a in extra):
+        return f'result.json lists assertions that neither the test ({ASSERTIONS_FILE}) nor the runner wrote'
+    output = os.path.join(folder, 'output.txt')
+    if _listed(receipt, output):
+        try:
+            found = EXIT_LINE.findall(local_file(root, output, nonempty=False).read_text(encoding='utf-8',
+                                                                                         errors='replace'))
+        except (OSError, ValueError):
+            found = []
+        if found and receipt.get('exit_code') != int(found[-1]):
+            return f'result.json records exit code {receipt.get("exit_code")!r}, output.txt records {found[-1]}'
+    return None
+
+
+def failed_in_assertions_file(root, result_path):
+    """Whether the assertions.json next to a receipt records a failed assertion (the test's own word)."""
+    if not isinstance(result_path, str) or not result_path:
+        return False
+    try:
+        written = json.loads(local_file(root, os.path.join(os.path.dirname(os.path.normpath(result_path)),
+                                                           ASSERTIONS_FILE), nonempty=False).read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return False
+    return isinstance(written, list) and any(isinstance(a, dict) and a.get('passed') is False for a in written)
+
+
 def read_receipt(root, flow):
     """The receipt a flow's last_run names, or None when it cannot be read as a JSON object."""
     try:
@@ -1307,17 +1389,19 @@ def receipt_source(root, flow):
     return receipt.get('evidence_source', EXECUTED) if isinstance(receipt, dict) else None
 
 
-def _reads_as_executed_failure(receipt):
+def _reads_as_executed_failure(receipt, root=None, path=None):
     """Whether a receipt that fails validation still reads as an executed failure: it is not labelled
     agent-reported (or it claims a command anyway), and it says fail, has a nonzero exit code or a failed
-    assertion. Tampering must not turn a failure into nothing."""
+    assertion, in result.json or in the assertions.json the test wrote next to it. Tampering must not turn a
+    failure into nothing."""
     if not isinstance(receipt, dict):
         return False
     executed = receipt.get('evidence_source', EXECUTED) == EXECUTED or 'command' in receipt or 'exit_code' in receipt
     assertions = receipt.get('assertions')
     failed = (receipt.get('status') == 'fail'
               or (type(receipt.get('exit_code')) is int and receipt['exit_code'] != 0)
-              or (isinstance(assertions, list) and any(isinstance(a, dict) and a.get('passed') is False for a in assertions)))
+              or (isinstance(assertions, list) and any(isinstance(a, dict) and a.get('passed') is False for a in assertions))
+              or (root is not None and failed_in_assertions_file(root, path)))
     return executed and failed
 
 
@@ -1372,7 +1456,7 @@ def executed_failures(root):
             receipt = json.loads(local_file(root, bad['path']).read_text(encoding='utf-8'))
         except (OSError, ValueError):
             receipt = None
-        if _reads_as_executed_failure(receipt):
+        if _reads_as_executed_failure(receipt, root, bad['path']):
             add(bad['path'], receipt.get('flow_id'), receipt.get('product_sha256'), receipt.get('test_sha256'), bad['problems'],
                 support_sha256=receipt.get(support_field))
     problems_by_key = {bad['path']: bad['problems'] for bad in invalid}
@@ -1475,6 +1559,10 @@ def evidence_errors(root, flow, current, registry=None, support=None):
             errors.append(f'{fid}: passing result contains failed assertions or command')
         if flow['status'] == 'fail' and all(a['passed'] for a in assertions):
             errors.append(f'{fid}: failed result needs a failed assertion')
+        changed = recorded_assertions_problem(root, receipt, last.get('result'))
+        if changed:
+            errors.append(f'{fid}: result.json does not match what its run recorded ({changed}); a receipt edited after '
+                          'the run is invalid evidence, rerun the flow')
         artifacts = receipt.get('artifacts')
         if not isinstance(artifacts, list) or not artifacts:
             raise ValueError('result needs hashed artifacts')

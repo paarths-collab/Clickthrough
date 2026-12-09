@@ -25,8 +25,8 @@ import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from ct_core import (AGENT_REPORTED, ARTIFACT_TYPES, EXECUTED, assertion_problem, capture_problem,  # noqa: E402
-                     content_digest, content_digests, digest, identity, local_file, not_checked_reasons, support_digest_at,
-                     support_digests, support_files)
+                     content_digest, content_digests, digest, identity, local_file, not_checked_reasons,
+                     recorded_assertions_problem, support_digest_at, support_digests, support_files)
 
 LEDGER = '.clickthrough/history.jsonl'
 STABLE_MIN = 3  # consecutive executed receipts of one outcome before a flow reads as stable
@@ -114,9 +114,10 @@ def receipt_paths(root):
     return found
 
 
-def receipt_problems(root, receipt, run_id):
+def receipt_problems(root, receipt, run_id, result_path=None):
     """Why a receipt cannot be trusted as history, or []. Unlike the readiness gate this does not compare
-    against the current product: an old receipt is expected to describe an older product."""
+    against the current product: an old receipt is expected to describe an older product. result_path (project
+    relative) lets its result.json be compared with the assertions.json its run wrote next to it."""
     problems = []
     source = receipt.get('evidence_source', EXECUTED)
     if source not in (EXECUTED, AGENT_REPORTED):
@@ -182,6 +183,9 @@ def receipt_problems(root, receipt, run_id):
             problems.append('receipt does not match its run.json')
     except (OSError, ValueError):
         problems.append('run.json missing or unreadable')
+    changed = recorded_assertions_problem(root, receipt, result_path)
+    if changed:
+        problems.append(f'result.json does not match what its run recorded: {changed}')
     return problems
 
 
@@ -198,7 +202,7 @@ def make_fact(root, path):
         return None, {'path': rel, 'flow_id': None, 'problems': [f'unreadable: {exc}']}
     if isinstance(receipt.get('flow_id'), str):
         flow_id = receipt['flow_id']
-    problems = receipt_problems(root, receipt, run_id)
+    problems = receipt_problems(root, receipt, run_id, rel)
     if problems:
         return None, {'path': rel, 'flow_id': flow_id, 'problems': problems}
     executed = receipt.get('evidence_source', EXECUTED) == EXECUTED

@@ -170,6 +170,43 @@ class RealReceiptTest(unittest.TestCase):
         code, data = self.gate()
         self.assertEqual(list(data['not_checked']), ['F1'], data)
 
+    def relabel_as_pass(self, drop_runner_assertions=False):
+        """Edit only result.json of the latest receipt so it reads as a pass, and the registry to match."""
+        path = self.root / self.flow()['last_run']['result']
+        receipt = json.loads(path.read_text())
+        kept = [a for a in receipt['assertions'] if not drop_runner_assertions
+                or a.get('expected') != 'test command completes successfully']
+        receipt.update(status='pass', exit_code=0, assertions=[dict(a, passed=True) for a in kept])
+        path.write_text(json.dumps(receipt))
+        self.edit_registry(lambda d: d['flows'][0].update(status='pass'))
+
+    def test_a_result_edited_after_the_run_is_invalid_evidence_not_a_pass(self):
+        # The test now expects another value, so it fails on the same product (no product change to stale it).
+        test = self.root / 'clickthrough-tests/F1.py'
+        test.write_text(test.read_text().replace("value=='correct'", "value=='other'"))
+        self.assertEqual(self.run_flow().returncode, 1)
+        self.relabel_as_pass()
+        code, data = self.gate()
+        self.assertEqual(code, 1, data)
+        self.assertTrue(any(e.startswith('F1: result.json does not match what its run recorded (assertion 1 in '
+                                         'result.json is not the one the test wrote in assertions.json)')
+                            for e in data['errors']), data['errors'])
+        # The history reads it as invalid, and still as a failure: the test's own assertions.json says so.
+        out = self.call(self.root, sys.executable, str(self.ct / 'bin/ct-history.py'), 'flows', '--json')
+        self.assertIn('result.json does not match what its run recorded', out.stdout)
+
+    def test_an_exit_code_edited_after_the_run_is_invalid_evidence(self):
+        # The test's assertions pass but it exits 1: the runner adds a failed exit-code assertion. Removing it
+        # and setting exit_code 0 in result.json leaves output.txt saying exit 1.
+        test = self.root / 'clickthrough-tests/F1.py'
+        test.write_text(test.read_text() + 'sys.exit(1)\n')
+        self.assertEqual(self.run_flow().returncode, 1)
+        self.relabel_as_pass(drop_runner_assertions=True)
+        code, data = self.gate()
+        self.assertEqual(code, 1, data)
+        self.assertTrue(any('result.json records exit code 0, output.txt records 1' in e for e in data['errors']),
+                        data['errors'])
+
     def test_stubs_recorded_by_a_real_run_are_compared(self):
         self.edit_registry(lambda d: d['run'].update(stubs=[{'name': 'payments', 'port': 4010}]))
         out = self.run_flow()

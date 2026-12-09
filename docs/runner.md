@@ -294,6 +294,20 @@ matches. Git-ignored runtime data is not part of the product fingerprint;
 describe the dataset, services and stubs in the environment. A run that times
 out, crashes or writes no valid assertions is recorded as a failure, and with
 `--update` it replaces any earlier pass.
+The assertions the test wrote stay next to the receipt in `assertions.json`,
+hashed among its artifacts, and `output.txt` ends with the command's exit
+code. The gate and `ct-history.py` compare `result.json` with both: the runner
+only copies the test's assertions (dropping a `not_checked` outcome the quick
+check did not report), replaces an unusable file with one failed assertion, and
+appends assertions with `source: "runner"` and the failed exit-code assertion.
+Any other difference in count, expectation, observation, outcome or pass, or
+an exit code other than the one `output.txt` records, makes the receipt
+invalid evidence: an error for the flow's current receipt, and never a pass in
+the history. A failing receipt edited this way still counts as a failure,
+because its `assertions.json` says so. A receipt folder with no
+`assertions.json` (agent-reported walks) is not compared; deleting that file
+together with its artifact entry is a consistent forgery, which only the
+ledger and the guard catch.
 Ctrl-C, SIGTERM or a closed terminal (SIGHUP) stops the test's whole process
 group, exits 130 and records no result. Once the receipt is being written,
 all three are held until the registry is updated and the result printed, so

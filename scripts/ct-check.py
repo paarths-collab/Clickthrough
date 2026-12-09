@@ -345,7 +345,8 @@ NOT_ON_RECORD = ("is not a run on record (no .clickthrough/runs/<run>/run.json a
 FIX_ACCEPTED = ("fix_verified", "no_failing_run_before_fix", "fix_agent_reported_only")
 
 
-def fix_proof_problem(root, bug_flows, run_id, accept_agent_reported=False, excused=None, fixed_again=False):
+def fix_proof_problem(root, bug_flows, run_id, accept_agent_reported=False, excused=None, fixed_again=False,
+                      found_in_run=None):
     """(why fixed_in.run does not prove a serious bug's fix or None, a warning or None).
 
     The run must hold, for one of the bug's flows, a receipt that ct-history.py accepts (live and valid, or in
@@ -355,9 +356,13 @@ def fix_proof_problem(root, bug_flows, run_id, accept_agent_reported=False, excu
     counts only with accept_agent_reported, and then with a warning. A run.json alone is not proof.
     The history is ct-history.py observed_facts: a run whose steps could not run is no failure, and a ledger
     record of a spoiled receipt still counts. Failures a person excused under `flaky` (excused: {flow: keys})
-    do not count, and a regression is accepted for a bug that came back and was fixed again (fixed_again)."""
+    do not count, and a regression is accepted for a bug that came back and was fixed again (fixed_again).
+    The run that found the bug (found_in_run) never proves its fix."""
     if not isinstance(run_id, str) or not run_id or "/" in run_id or "\\" in run_id or run_id in (".", ".."):
         return NOT_ON_RECORD, None
+    if run_id == found_in_run:
+        return ("is the run that found the bug (found_in.run), which cannot prove its fix; run a flow that shows the "
+                "fix and name that run"), None
     import importlib.util
     spec = importlib.util.spec_from_file_location("ct_history", os.path.join(os.path.dirname(os.path.abspath(__file__)), "ct-history.py"))
     history = importlib.util.module_from_spec(spec)
@@ -1201,9 +1206,10 @@ def main():
                             err(f"bug {b.get('id')}: a {b.get('severity')} bug marked fixed lists no flow; add the "
                                 "flow that proves the fix to flows.yaml and to the bug's `flows`, run it, and "
                                 "name that run in fixed_in.run")
+                        found = b.get("found_in") if isinstance(b.get("found_in"), dict) else {}
                         problem, note = fix_proof_problem(root, b.get("flows") or [], fixed.get("run"),
                                                           args.accept_agent_reported, excused,
-                                                          b.get("id") in fixed_again)
+                                                          b.get("id") in fixed_again, found.get("run"))
                         if note:
                             warn(f"bug {b.get('id')}: {note}")
                         if problem and b.get("id") not in came_back:

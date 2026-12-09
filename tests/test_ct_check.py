@@ -1891,6 +1891,14 @@ class FixedBugBackGateTest(unittest.TestCase):
                       "history or the assertions its test wrote record it as a failure; rerun the flow", out)
         self.assertEqual(code, 1, out)
 
+    def test_the_run_that_found_a_bug_does_not_prove_its_fix(self):
+        bug = fixed_bug(found_in={"run": "r1", "commit": "x"})
+        code, out = self.run_check(proven_registry(), bugs=[bug], files=("README.md", TEST), mutate=failed_before_fix,
+                                   extra_args=("--require-ready",))
+        self.assertIn("ERROR bug B001: fixed_in.run 'r1' is the run that found the bug (found_in.run), which cannot "
+                      "prove its fix", out)
+        self.assertEqual(code, 1, out)
+
     def test_a_product_back_in_a_state_that_failed_before_the_fix_stays_flaky_and_is_warned_about(self):
         def reverted(root):
             # r0 failed on the product as it is now; r1 passed on another (the fixed) product; r2 passes on this

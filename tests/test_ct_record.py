@@ -573,7 +573,10 @@ class RecordTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             code, result = self.tampered_failure_then_walk(Path(tmp), rewrite, snapshot=True)
             self.assertEqual(code, 2, result)
-            self.assertTrue(any('no longer matches its ct-history ledger record' in w for w in result['warnings']),
+            # The rewrite disagrees with the assertions the test recorded next to it, so the receipt is invalid
+            # and still counts as the failure the ledger and its assertions.json record.
+            self.assertTrue(any('no longer validates (result.json does not match what its run recorded' in w
+                                and 'it still counts as a failure on this product' in w for w in result['warnings']),
                             result['warnings'])
 
     def test_changing_the_flow_definition_after_an_executed_failure_does_not_free_a_walked_pass(self):

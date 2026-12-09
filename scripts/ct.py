@@ -486,6 +486,8 @@ def main():
                 raise
             else:
                 raise
+        # The exit code in the hashed transcript too, so an edit of result.json alone shows.
+        stream.write(f'\nClickthrough: the command exited with code {code}\n')
     after = ct_probe.run_phase(root, probes, 'after') if probes else {}
     if identity(root)['product_sha256'] != source['product_sha256'] or content_digest(test) != test_hash:
         raise ValueError('product or test changed during execution; evidence retained, result not accepted')
