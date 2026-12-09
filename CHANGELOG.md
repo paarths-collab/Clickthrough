@@ -145,6 +145,13 @@ The exit code of `ct-check.py --require-ready` always agrees with its verdict
 line: a NOT READY verdict exits 2, also when the data has errors as well (a
 fixed bug that came back with its flow not yet triaged used to exit 1).
 
+The flaky check compares a pass with failures on the product that pass ran on,
+so a pass left stale by a product change is no longer called flaky, and a
+receipt that reads as a pass while the run history records it as a failure is
+an error instead of being named as both. The documentation no longer says the
+gate gives READY for every weakened test that was rerun: a changed test of a
+flow with a failure on record needs a person's approval.
+
 ### Migration
 
 Reinstall, convert P0 case cards to structured YAML, fill coverage.yaml, regenerate

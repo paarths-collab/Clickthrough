@@ -477,9 +477,10 @@ def fixed_bugs_back(root, bug_list, approvals=None):
 
 
 def reverted_notes(root, flaky, bug_list):
-    """Warnings for flaky flows whose failures on this product all predate the fix of a bug they prove: the
-    product may be back in a state that failed before (a fix undone). The flow stays flaky: bugs.yaml is not
-    pinned, so an entry there must never clear a flaky finding."""
+    """Warnings for passing flows whose executed failures on the current product (same test) all predate the fix
+    of a bug they prove: the product may be back in a state that failed before (a fix undone). `flaky` lists
+    {flow, failed_in}. Only a warning: a flaky finding on the same product is decided on its own, and bugs.yaml
+    is not pinned, so an entry there must never clear one."""
     bugs = [b for b in fixed_bugs(bug_list) if any(i["flow"] in b["flows"] for i in flaky)]
     if not bugs:
         return []
@@ -906,6 +907,7 @@ def main():
     command_unbound = {}  # flow id -> the command of its executed pass, which does not name the flow's test file
     suite_commands = []  # executed passes run with --suite-command: the command names no test file, by declaration
     walk_captures = {}  # sha256 of a capture -> agent-reported passes that list it (one picture, two walks: warned)
+    revert_items = []  # executed flows whose current product matches executed failures of the same test (reverted_notes)
     ledger_cache = []
     support_now = support_digests(root, data) if stage >= 3 else ()
 
@@ -1079,10 +1081,23 @@ def main():
                 failures = []
             for f in passing:
                 fid = f.get("id")
+                own = canonical_key(root, (f.get("last_run") or {}).get("result"))
+                if sources[fid] == EXECUTED and any(x["flow_id"] == fid and canonical_key(root, x["key"]) == own
+                                                    for x in failures):
+                    # One receipt cannot be both outcomes: the history (or its own assertions.json) says it failed.
+                    err(f"{fid}: its receipt {own} reads as a pass, but the run history or the assertions its test "
+                        "wrote record it as a failure; rerun the flow")
+                    continue
                 matched = [x for x in failures if x["flow_id"] == fid and x["product_sha256"] == current["product_sha256"]]
+                if sources[fid] == EXECUTED:
+                    # The product this flow is back on failed before: said once a fixed bug's flow is involved
+                    # (reverted_notes), whether or not the pass on record is still current.
+                    passing_receipt = read_receipt(root, f) or {}
+                    back_on = [x["key"] for x in matched if not x["unchecked"] and same_test(passing_receipt, x)]
+                    if back_on:
+                        revert_items.append({"flow": fid, "failed_in": back_on})
                 if not matched:
                     continue
-                same = [x["key"] for x in matched]
                 for x in matched:
                     # A failing receipt that stopped validating still counts: say so, since it was changed.
                     if x["problems"]:
@@ -1104,6 +1119,9 @@ def main():
                 # hash is unknown is treated as the same test. Once the ledger holds the failure, its record
                 # decides whether steps could not run, so editing the receipt afterwards does not remove it.
                 passing = read_receipt(root, f) or {}
+                # Flaky means two outcomes on one product: the product the pass ran on, never a pass on another one.
+                if passing.get("product_sha256") != current["product_sha256"]:
+                    continue
                 failed_in, observed = [], []
                 for x in matched:
                     # executed_failures decides "observed nothing" by ct-history.py unchecked, the rule every
@@ -1300,7 +1318,7 @@ def main():
     tests_changed, gone, damaged = [], [], []
     if stage >= 3:
         for line in ([came_back[k] for k in sorted(came_back)] + [way_out[k] for k in sorted(way_out)]
-                     + reverted_notes(root, flaky, bug_list)):
+                     + reverted_notes(root, revert_items, bug_list)):
             warn(line)
         gone = missing_attempts(root, load_history())
         damaged = ledger_damage(root)

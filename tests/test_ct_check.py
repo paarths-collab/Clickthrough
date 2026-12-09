@@ -1859,6 +1859,38 @@ class FixedBugBackGateTest(unittest.TestCase):
                                    mutate=both(failed_before_fix, failed_again))
         self.assertEqual(code, 1, out)  # without --require-ready, invalid data is exit 1
 
+    def test_a_pass_on_another_product_is_not_called_flaky(self):
+        # r0 failed on the product as it is now; r1, the pass on record, ran on another (the fixed) product and
+        # nothing was rerun. The flow is stale, not flaky, and r1 is not named as a pass on this product.
+        def reverted(root):
+            earlier_failure()(root)
+            ct = root / ".clickthrough/runs"
+            for path in (ct / "r1/run.json", ct / "r1/evidence/F1/result.json"):
+                atomic_json(path, dict(json.loads(path.read_text()), product_sha256="1" * 64))
+        code, out = self.run_check(proven_registry(), bugs=[fixed_bug()], files=("README.md", TEST), mutate=reverted,
+                                   extra_args=("--require-ready",))
+        self.assertNotIn("flaky", out)
+        self.assertIn("ERROR F1: stale result; product content changed", out)
+        self.assertIn("WARN  F1: this product matches one on which the flow failed before bug B001 was fixed "
+                      f"({FAILED_IN}), so the fix may have been undone", out)
+
+    def test_one_receipt_is_never_named_as_both_the_failure_and_the_pass(self):
+        # The ledger recorded r1's receipt as a failure; it now reads as a pass. That is an error, not flaky.
+        def relabelled(root):
+            earlier_failure(run_id="r1", attempt="F1")(root)
+            subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "ct-history.py"), "--project", str(root),
+                            "snapshot"], check=True, capture_output=True)
+            path = root / ".clickthrough/runs/r1/evidence/F1/result.json"
+            receipt = json.loads(path.read_text())
+            receipt.update(status="pass", exit_code=0, assertions=[dict(a, passed=True) for a in receipt["assertions"]])
+            atomic_json(path, receipt)
+        code, out = self.run_check(proven_registry(), files=("README.md", TEST), mutate=relabelled,
+                                   extra_args=("--require-ready",))
+        self.assertNotIn("flaky", out)
+        self.assertIn("ERROR F1: its receipt .clickthrough/runs/r1/evidence/F1/result.json reads as a pass, but the run "
+                      "history or the assertions its test wrote record it as a failure; rerun the flow", out)
+        self.assertEqual(code, 1, out)
+
     def test_a_product_back_in_a_state_that_failed_before_the_fix_stays_flaky_and_is_warned_about(self):
         def reverted(root):
             # r0 failed on the product as it is now; r1 passed on another (the fixed) product; r2 passes on this
