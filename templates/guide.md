@@ -180,7 +180,9 @@ Other platforms: pick the row whose allowance matches, or ask.
 
 A person can set a cap in tokens or minutes with `ct-budget.py set`; in Claude
 Code its optional hook stops new work at the cap and leaves room to write
-`next.md` (`docs/budgets.md`). Counts are tokens from the session log, not plan
+`next.md` (`docs/budgets.md`). The budget is a cooperative cap, not a security
+control: it stops an honest agent that keeps going by accident, not one that
+decides to remove it. Counts are tokens from the session log, not plan
 usage or money. Runtime is bounded by each runner's `--timeout`; nothing retries
 automatically (`ct-repeat.py` repeats on purpose).
 

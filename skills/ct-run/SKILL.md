@@ -94,7 +94,11 @@ Read `.clickthrough/guide.md` now. Its rules apply to everything below.
      (or `--minutes M`) `--by "<their words, where>"`. If they give only money,
      say the pack cannot turn money into tokens and ask for tokens or minutes,
      or suggest Claude Code's own `--max-budget-usd` for a headless run. On
-     other sizes a cap is optional. Stop at it (docs/budgets.md).
+     other sizes a cap is optional. Stop at it (docs/budgets.md). The
+     budget is a cooperative cap, not a security control: it stops an
+     honest agent that keeps going by accident, not one that decides to
+     remove it. Never remove, raise or work around it; reaching it is
+     stopped work, never a pass.
    - `medium` and `large`: carry on.
    The scope never shrinks: every flow is still tested, over as many
    sessions as it takes.

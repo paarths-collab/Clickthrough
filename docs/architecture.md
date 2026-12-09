@@ -227,7 +227,7 @@ data validated, not that the product is ready.
 - **Doubles prove call shape only.** `ct-double.py` shows the product calls a
   service correctly, not that the real service behaves the same.
 - **Redaction is best effort** (`docs/runner.md`). Review exports before sharing.
-- **Budget counts are plain token counts from the harness log.** They are not plan usage or money, and the budget hook is a stop for a cooperating agent, not a security boundary (`docs/budgets.md`).
+- **Budget counts are plain token counts from the harness log.** They are not plan usage or money, and the budget is a cooperative cap, not a security control: it stops an honest agent that keeps going by accident, not one that decides to remove it (`docs/budgets.md`).
 - **Risk rules are path patterns.** A match is a reason for more review; no match is not a judgment of safety. `ct-risk.py gate` raises the bar only where it is called, and the review it requires is self-reported as independent (`docs/risk.md`).
 
 ## Deliberately not built

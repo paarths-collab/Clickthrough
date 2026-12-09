@@ -19,6 +19,14 @@ flow from a stable one, and a flaky flow is recorded as a failure
 
 ## A token or time cap: `ct-budget.py`
 
+> **The budget is a cooperative cap, not a security control.** It stops an
+> honest agent that keeps going by accident. It does not stop an agent or a
+> person who decides to remove it: anyone with a shell can delete the budget
+> file, take the hook out of the settings or change the installed scripts.
+> Removing it leaves a trace only where one is recorded: `ct-budget.py clear`
+> adds an entry to the budget file's history; deleting the file or switching
+> the hook off records nothing.
+
 The person decides the cap. The agent may record the first cap in the
 person's own words (`--by`, as the `ct-run` skill asks it to); after that only
 the person raises or clears it, from their own terminal:
@@ -82,53 +90,32 @@ hand; the installer does not add it.
   `python3 .clickthrough/bin/ct-risk.py` with `--json` or `--base REF`;
   `python3 .clickthrough/bin/ct-risk.py gate` with `--base REF`. So the final
   verdict can still go through the risk gate (docs/risk.md).
-- While a cap is set, the hook denies the Write and Edit tools on the budget
-  files, on everything in `.clickthrough/bin/` (the hook imports some of those
-  scripts and allows others at the cap) and on Claude Code's settings files. It
-  ignores letter case (on macOS `BUDGET.json` is the same file) and also
-  denies another path to an existing budget file (a symlink or hard link) or
-  into the `bin/` folder through a symlinked folder. It also denies shell
-  commands that name those files, in any letter case, run `ct-budget.py`
-  other than `status`, run `git clean` or `git stash -a`/`-u` (with any git
-  options before the subcommand, such as `git -C . clean` or
-  `git --work-tree . clean`, and any prefix git accepts for `--all` or
-  `--include-untracked`), name `.clickthrough/bin/` in a command segment
-  other than by running a script there with python
-  (`python3 .clickthrough/bin/ct.py ...`) or in a read-only command (`cat`,
-  `ls`, `head`, `tail`, `wc`, `stat`, `file`, `grep`, `rg`, `diff`, `cmp`,
-  `test`, `echo`, `printf`, checksums) with no redirect into that folder, or
-  plainly remove, move or chmod `.clickthrough`, `.clickthrough/runs`,
-  `.clickthrough/bin` or `.claude` (`rm`, `rmdir`, `mv`, `rsync`, `chmod`,
-  `trash`, `tar --remove-files`, `git rm`, `find ... -delete`). Quotes and
-  backslashes are removed from every word first (`"rm"`, `\rm`,
-  `.click""through`), and a segment is also split at backticks, parentheses
-  and `>`. The verb counts anywhere in a command segment, so `/bin/rm`,
-  `env rm`, `sudo -u x rm`, `(rm ...)`, `` `rm ...` `` and `then rm` count
-  too. Each word is compared after squeezing `//`, `/./` and `..` and
-  expanding simple braces (also the value after `=`, as in `--output=PATH`); a
-  glob that matches one of these folders (`.click*`, `.cl*/runs`,
-  `.clickthrough/b?n`) or sits directly in one (`.clickthrough/runs/*.json`)
-  counts as naming it.
-  That shell check reads the command text only. Before the cap, a command that
-  hides the names (variables, string building, `cd` into the folder first,
-  `xargs`, another language) or reaches them through a wider path (`rm -rf .`,
-  `rm -rf ..`) can still change or delete them, and deleting the budget file
-  removes the cap: the hook then sees no cap and denies nothing.
-  At the cap every shell command outside the short read-only list is denied.
-  Raising the cap is the person's action, from their own terminal.
+- While a cap is set, the hook also denies a Bash command, or a Write or Edit
+  path, whose text names `budget.json`, `budget-state.json` or
+  `ct-budget.py set`/`clear` (a plain substring check, any letter case). This
+  guards against accidents only: a command that spells those names another
+  way (a variable, a glob, another language, a moved or deleted folder) gets
+  past it. Raising or clearing the cap is the person's action, from their own
+  terminal.
+- The hook finds the project by `.clickthrough/flows.yaml` or by
+  `.clickthrough/runs/budget.json`, so moving `flows.yaml` does not switch the
+  cap off. A missing budget file means no cap: the hook then counts nothing
+  and denies nothing.
 - If the Stop hook asks for flows to be rerun after the cap, those runs are
   denied; the note tells the agent to write `next.md` and end the session.
-- Stopping changes no flow status. Flows not run stay unrun, so the gate says
-  CANNOT TELL and `next.md` lists what is left. The scope never shrinks.
+- Reaching the cap is stopped work, never a pass. Stopping changes no flow
+  status and no verdict: `ct-check.py` and `ct-risk.py` do not read the budget
+  files. Flows not run stay unrun, so the gate says CANNOT TELL and `next.md`
+  lists what is left. The scope never shrinks.
 - When the log cannot be measured, the agent is told once that the token cap is
   not enforced in this session (CANNOT TELL). A minute cap still is.
 
 ## What it does not do
 
-- It is a stop at tool boundaries for a cooperating agent in Claude Code. It is
-  not a security boundary: the person can switch the hook off, and anything that
-  runs outside the hook is neither counted nor stopped. The model's own thinking
-  between tool calls is not capped.
+- It is a cooperative stop at tool boundaries in Claude Code, not a security
+  control (see the note under "A token or time cap"). Anything that runs outside
+  the hook is neither counted nor stopped. The model's own thinking between
+  tool calls is not capped.
 - Subagent usage counts once the subagent's log is on disk next to the session
   log (`<session>/subagents/`). In the live check below the log was there while
   the subagent ran; that was one session, so a subagent that is still running

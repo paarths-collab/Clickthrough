@@ -27,26 +27,29 @@ start more work (shell commands, subagents, web and MCP tools) and allows
 reading, writing .clickthrough/next.md and the current run's report.md and
 decisions.md, and a few read-only commands (`ct-check.py`, `ct-budget.py
 status`, `ct-dashboard.py`, `ct.py status`, `ct-risk.py` and `ct-risk.py
-gate`, each with `--base REF` at most). While a cap is set it also denies
-Write and Edit tools on the budget files, everything in .clickthrough/bin/ and
-the Claude Code settings (in any letter case, or by another name for the same
-file), and shell commands that plainly name them, run
-`ct-budget.py` other than `status`, run `git clean` or `git stash -a/-u`, name
-.clickthrough/bin/ other than in a read-only command or by running a script
-there with python, or remove, move or chmod .clickthrough,
-.clickthrough/runs, .clickthrough/bin or .claude (or a glob that matches them
-or is directly in them). The shell check reads the command text only: before
-the cap, a command that hides the names (variables, string building, `cd`
-first, `xargs`, another language) or reaches them through a wider path (`rm -rf
-.` or `..`) can still change or delete them, and deleting the budget file
-removes the cap. The agent may record the first cap in the person's
-words; only the person raises or clears it, from their own terminal.
+gate`, each with `--base REF` at most). The hook finds the project by
+.clickthrough/flows.yaml or .clickthrough/runs/budget.json; with no budget
+file there is no cap.
 
-This is a stop at tool boundaries for a cooperating agent in Claude Code. It is
-not a security boundary: a person can switch the hook off, and anything that
-runs outside the hook is not counted or stopped. The counts are plain tokens
-from the harness log, not plan usage or money. Codex and Cursor logs are not
-read: there `status` says CANNOT TELL unless given a Claude Code transcript.
+The budget is a cooperative cap, not a security control. It stops an honest
+agent that keeps going by accident. It does not stop an agent or a person who
+decides to remove it: anyone with a shell can delete the budget file, take the
+hook out of the settings or change the installed scripts. Removing it leaves a
+trace only where one is recorded: `ct-budget.py clear` adds an entry to the
+budget file's history; deleting the file or switching the hook off records
+nothing.
+
+While a cap is set, the hook also denies a Bash command, or a Write or Edit
+path, whose text names budget.json, budget-state.json or `ct-budget.py
+set`/`clear` (a plain substring check, any letter case). This guards against
+accidents only: a command that spells those names another way (a variable, a
+glob, another language, a moved or deleted folder) gets past it.
+
+Reaching the cap is stopped work, never a pass: it changes no flow status and
+no verdict, and flows not run stay unrun. The counts are plain tokens from the
+harness log, not plan usage or money. Anything that runs outside the hook is
+not counted or stopped. Codex and Cursor logs are not read: there `status`
+says CANNOT TELL unless given a Claude Code transcript.
 
 Exit codes: 0 within or no cap, 1 usage error or refused, 2 CANNOT TELL,
 3 reached. `hook` always exits 0 and answers in JSON.
@@ -55,12 +58,10 @@ import argparse
 import contextlib
 from datetime import datetime, timezone
 import fcntl
-import fnmatch
 import importlib.util
 import json
 import os
 from pathlib import Path
-import posixpath
 import re
 import sys
 import time
@@ -77,6 +78,8 @@ GAP_SECONDS = 300
 NOT_PLAN = 'plain tokens counted from the session logs, not plan usage or money'
 RAISE = ('Only the person can raise or clear the cap, from their own terminal: '
          'python3 .clickthrough/bin/ct-budget.py set ... --by "<who>"')
+COOPERATIVE = ('This is a cooperative cap, not a security control: it stops an honest agent that keeps going by '
+               'accident, not an agent or person who decides to remove it (docs/budgets.md).')
 SUBAGENTS = ('Subagent usage counts once its log is on disk next to the session log; a subagent that is still '
              'running may not be counted yet.')
 READ_ONLY_TOOLS = {'Read', 'Glob', 'Grep', 'LS', 'TodoWrite'}
@@ -253,7 +256,7 @@ def cmd_set(root, args):
         print_safe('Token count: %s. These are %s.' % (ct_usage.COUNTS[args.count], NOT_PLAN))
     if args.minutes is not None:
         print_safe('Minutes: wall-clock minutes since %s.' % iso(data['counted_from']))
-    print_safe('Enforced only in Claude Code with the budget hook installed (docs/budgets.md).')
+    print_safe('Enforced only in Claude Code with the budget hook installed. ' + COOPERATIVE)
     return EXIT_OK
 
 
@@ -301,7 +304,8 @@ def cmd_status(root, args):
               'tokens': {kind: totals.get(kind) if totals else None for kind in ct_usage.KINDS + ('total', 'uncached')},
               'log_wall_minutes': totals.get('wall_minutes') if totals else None,
               'log_active_minutes': totals.get('active_minutes') if totals else None,
-              'definition': ct_usage.DEFINITION, 'note': NOT_PLAN, 'budget': budget}
+              'definition': ct_usage.DEFINITION, 'note': NOT_PLAN, 'limit': COOPERATIVE,
+              'budget': budget}
     if budget:
         used = measure(budget, totals, now())
         report['minutes_since_cap'] = used['minutes']
@@ -347,6 +351,9 @@ def cmd_status(root, args):
         lines.append('Cap: %s (set by %s at %s)' % (cap_text(budget), budget.get('set_by'), budget.get('set_at')))
         lines.append('Used: %s' % used_text(budget, used))
     lines.append('State: %s%s' % (state, ' (%s)' % report['reason'] if report.get('reason') else ''))
+    if state == 'reached':
+        lines.append('Reaching the cap stops work; it is not a pass. Flows not run stay unrun.')
+    lines.append(COOPERATIVE)
     print_safe('\n'.join(lines))
     return code
 
@@ -385,16 +392,21 @@ def save_run(root, run_id, paths):
 # ---------------------------------------------------------------- hook
 
 def hook_root(cwd):
+    """The project: the registry root ct-hook.py finds (.clickthrough/flows.yaml), or a nearer folder upward that
+    holds .clickthrough/runs/budget.json, so a moved or missing flows.yaml does not switch the cap off."""
+    base = Path(cwd or os.getcwd()).resolve()
+    by_budget = next((f for f in (base, *base.parents) if (runs_dir(f) / BUDGET).is_file()), None)
     try:
         spec = importlib.util.spec_from_file_location('ct_hook_for_budget', HERE / 'ct-hook.py')
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
-        return module.find_root(cwd)
+        by_registry = module.find_root(cwd)
     except Exception:  # noqa: BLE001 - no ct-hook.py: look for the registry upward
-        for folder in (Path(cwd or os.getcwd()).resolve(), *Path(cwd or os.getcwd()).resolve().parents):
-            if (folder / '.clickthrough/flows.yaml').is_file():
-                return folder
-    return None
+        by_registry = next((f for f in (base, *base.parents) if (f / '.clickthrough/flows.yaml').is_file()), None)
+    by_registry = Path(by_registry).resolve() if by_registry else None
+    if by_budget and (by_registry is None or by_budget.is_relative_to(by_registry)):
+        return by_budget
+    return by_registry
 
 
 def inside(root, raw, cwd):
@@ -412,149 +424,19 @@ def inside(root, raw, cwd):
         return None
 
 
-def protected(rel):
-    """The budget files, every installed script (the hook imports some and allows others at the cap) and the
-    Claude Code settings. Letter case is ignored: on a case-insensitive file system (the macOS default)
-    `.Clickthrough/BIN/x` is the same file."""
-    rel = rel.casefold()
-    return (rel.startswith('.clickthrough/bin/') or rel.startswith('.clickthrough/runs/budget')
-            or rel in ('.claude/settings.json', '.claude/settings.local.json'))
+# The one guard the hook keeps while a cap is set: a plain, case-insensitive substring check on the text of a
+# Bash command or on the path a Write or Edit tool names. It is a guard against accidents only; a command that
+# spells the names another way (a variable, a glob, another language, a moved or deleted folder) gets past it.
+GUARDED_NAMES = (BUDGET, STATE)
+GUARDED_COMMAND = re.compile(r'ct-budget\.py\s+(?:set|clear)\b')
 
 
-def same_as_protected(root, raw, cwd):
-    """True when `raw` is, by file identity, a budget file or a file in .clickthrough/bin/: catches another
-    spelling, a symlink or a hard link to them. Only for files and folders that exist."""
-    if not isinstance(raw, str) or not raw or '\0' in raw:
+def names_budget(text):
+    """True when the text literally names the budget file, the budget state file or `ct-budget.py set|clear`."""
+    if not isinstance(text, str):
         return False
-    path = Path(raw) if os.path.isabs(raw) else Path(cwd or root) / raw
-    ct = Path(root) / '.clickthrough'
-    try:
-        if path.exists() and any(other.exists() and os.path.samefile(path, other)
-                                 for other in (ct / 'runs' / BUDGET, ct / 'runs' / STATE)):
-            return True
-        parent = path.parent
-        return parent.exists() and (ct / 'bin').is_dir() and os.path.samefile(parent, ct / 'bin')
-    except OSError:
-        return False
-
-
-BUDGET_WORDS = ('runs/budget', BUDGET, 'budget-state', 'ct_usage.py', 'ct_core.py', 'ct-hook.py', '.claude/settings')
-# A verb anywhere in a segment (read after quotes and backslashes are removed and the segment is split at
-# backticks, parentheses and redirects), after a space, `{` or `/` (an absolute path): so `/bin/rm`, `(rm`,
-# `env rm`, `sudo -u x rm`, `then rm`, `\rm`, `"rm"` and `` `rm`` count too.
-VERB = r'(?:^|[\s/{])(?:%s)\b'
-REMOVE_VERB = re.compile(VERB % r'rm|rmdir|mv|unlink|rsync|chmod|chown|trash|tar\b.*\s--remove-files|'
-                         r'find\b.*\s-(?:delete|exec\w*|ok\w*)')
-# `git clean` (and `git stash -a/-u`) remove or move ignored or untracked files, runs/ among them; options such as
-# `-C DIR`, `-c KEY=VALUE` or `--work-tree DIR` may come between git and the subcommand. Git accepts any
-# unique prefix of a long option, so `--al` is `--all` and `--inc` is `--include-untracked`.
-GIT_CLEAN = re.compile(r'\bgit\b(?:\s+(?:-[Cc]\s+\S+|--(?:git-dir|work-tree|namespace|exec-path|config-env|'
-                       r'super-prefix)\s+\S+|-\S+))*\s+(?:clean\b|stash\b.*\s(?:-[a-z]*[au][a-z]*|--a(?:l|ll)?|'
-                       r'--i(?:n(?:c[\w-]*)?)?)(?=\s|$))')
-# Folders that hold the budget, the hook's scripts or the settings: removing or moving one removes the cap.
-GUARDED_FOLDERS = ('.clickthrough', '.clickthrough/runs', '.clickthrough/bin', '.claude')
-# The only commands that may name .clickthrough/bin/ while a cap is set, besides running a script there with
-# python (`python3 .clickthrough/bin/<script> ...`): they read and do not write. A redirect into bin/ is denied.
-BIN_READERS = frozenset(('cat', 'ls', 'head', 'tail', 'wc', 'stat', 'file', 'grep', 'rg', 'diff', 'cmp', 'test',
-                         '[', 'echo', 'printf', 'shasum', 'sha256sum', 'md5sum', 'md5'))
-
-
-def squeeze(text):
-    """`a//b` and `a/./b` are `a/b`: other spellings of the same path."""
-    return re.sub(r'/(?:\./)+', '/', re.sub(r'/+', '/', text))
-
-
-def braces(word):
-    """The words a simple brace expansion such as `.clickthrough/{runs,x}` makes."""
-    match = re.match(r'(.*?)\{([^{}]*)\}(.*)', word)
-    if not match:
-        return [word]
-    return [w for alt in match.group(2).split(',') for w in braces(match.group(1) + alt + match.group(3))]
-
-
-def words(part):
-    """The words of one command segment: quotes and backslashes removed anywhere in a word (`.click""through`
-    is `.clickthrough`), split at white space, backticks, parentheses and `<`; each `>` is a word of its own."""
-    return re.findall(r'>|[^\s<>`()]+', re.sub(r'[\'"\\]', '', part))
-
-
-def paths(word):
-    """The paths a word may name: after brace expansion, with `.`, `..` and doubled slashes resolved, and also
-    the value after `=` (`--output=PATH`)."""
-    out = []
-    for w in braces(word):
-        for value in (w, w.split('=', 1)[1] if '=' in w else ''):
-            if value:
-                out.append(posixpath.normpath(value))
-    return out
-
-
-def same_parts(folder, parts):
-    """True when the path parts match the folder's parts, each part as a shell glob (a glob part matches a
-    leading dot only when it starts with one, as in the shell)."""
-    return len(parts) == len(folder) and all(
-        fnmatch.fnmatchcase(f, p) and (p[:1] == '.' or f[:1] != '.') for f, p in zip(folder, parts))
-
-
-def names_guarded_folder(normalised):
-    """True when one of the normalised paths is one of GUARDED_FOLDERS or a path ending in one, or a glob that
-    matches one (`.click*`, `.cl*/runs`), or a glob directly in one (`.clickthrough/runs/*.json`)."""
-    for path in normalised:
-        parts = path.split('/')
-        for folder in (f.split('/') for f in GUARDED_FOLDERS):
-            if same_parts(folder, parts[-len(folder):]):
-                return True
-            if (len(parts) > len(folder) and any(c in parts[-1] for c in '*?[')
-                    and same_parts(folder, parts[-len(folder) - 1:-1])):
-                return True
-    return False
-
-
-def names_bin(word):
-    """True when the word names .clickthrough/bin or a path in it, also through `..` or a glob (`b?n`)."""
-    for path in paths(word):
-        parts = path.split('/')
-        if any(same_parts(('.clickthrough', 'bin'), parts[i:i + 2]) for i in range(len(parts) - 1)):
-            return True
-    return False
-
-
-def touches_budget(command):
-    """True for a shell command that names the budget files, the hook's own scripts or the settings, runs
-    ct-budget.py other than `status`, runs `git clean` or `git stash -a/-u`, names .clickthrough/bin/ other
-    than in a read-only command or by running a script there with python, or plainly removes, moves or chmods
-    .clickthrough, .clickthrough/runs, .clickthrough/bin or .claude (or a glob that matches them or is
-    directly in them). A heuristic on the text: a command that hides the names (variables, string building,
-    `cd` first, `xargs`, another language) or reaches them through a wider path (`rm -rf .` or `..`) is not
-    caught."""
-    text = squeeze(command.casefold()) if isinstance(command, str) else ''  # case-insensitive file systems
-    if any(word in text for word in BUDGET_WORDS):
-        return True
-    if any(not re.match(r'\s+status\b', text[m.end():]) for m in re.finditer(r'ct-budget\.py', text)):
-        return True
-    for part in re.split(r'[|;&\n]', text):
-        toks = words(part)
-        if not toks:
-            continue
-        flat = ' '.join(toks)
-        normalised = [p for t in toks for p in paths(t)]
-        if any(word in path for path in normalised for word in BUDGET_WORDS):
-            return True
-        if GIT_CLEAN.search(flat):
-            return True
-        if REMOVE_VERB.search(flat) and names_guarded_folder(normalised):
-            return True
-        bins = [i for i, t in enumerate(toks) if names_bin(t)]
-        if not bins:
-            continue
-        if any(i and toks[i - 1] == '>' for i in bins):
-            return True
-        if re.fullmatch(r'python[\d.]*', toks[0]):
-            if bins[0] != 1:
-                return True
-        elif toks[0] not in BIN_READERS:
-            return True
-    return False
+    text = text.casefold()
+    return any(name in text for name in GUARDED_NAMES) or bool(GUARDED_COMMAND.search(text))
 
 
 def bin_script(root, raw, cwd):
@@ -625,19 +507,11 @@ def decide(root, event, reached, budget, used):
     tool = event.get('tool_name')
     data = event.get('tool_input') if isinstance(event.get('tool_input'), dict) else {}
     cwd = event.get('cwd') or str(root)
-    target = file_arg(data) if tool in WRITE_TOOLS else None
-    settings = r'(^|/)\.claude/settings(\.local)?\.json$'
-    if isinstance(target, str) and re.search(settings, os.path.normpath(target), re.I):  # `./`, `//`, `..`
-        return 'Clickthrough budget: the agent may not edit Claude Code settings while a cap is set. ' + RAISE
+    text = data.get('command') if tool == 'Bash' else file_arg(data) if tool in WRITE_TOOLS else None
+    if names_budget(text):
+        return ('Clickthrough budget: this %s call names the budget file, its state file or ct-budget.py set/clear, '
+                'and a cap is set. %s %s' % (tool, RAISE, COOPERATIVE))
     if not reached:
-        if tool in WRITE_TOOLS:
-            rel = inside(root, target, cwd)
-            if (rel is not None and protected(rel)) or same_as_protected(root, target, cwd):
-                return ('Clickthrough budget: %s is part of the budget the person set. The agent may not change it; '
-                        % (rel or target)) + RAISE
-        if tool == 'Bash' and touches_budget(data.get('command')):
-            return ('Clickthrough budget: the agent may not set, clear or edit the budget, the installed scripts or '
-                    'the hook settings while a cap is set. ' + RAISE)
         return None
     if tool in READ_ONLY_TOOLS:
         return None

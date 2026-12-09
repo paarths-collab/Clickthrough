@@ -1,7 +1,6 @@
 """Tests for scripts/ct-budget.py and scripts/ct_usage.py: a token or time cap counted from session logs."""
 from datetime import datetime, timedelta, timezone
 import json
-import os
 from pathlib import Path
 import subprocess
 import sys
@@ -236,125 +235,67 @@ class HookTest(Project):
         (self.root / '.clickthrough/next.md').symlink_to(self.root / '.clickthrough/runs/budget.json')
         self.assertTrue(self.denied('Write', file_path='.clickthrough/next.md', content='x'))
 
-    def test_before_the_cap_the_agent_cannot_touch_the_budget(self):
+    def test_while_a_cap_is_set_calls_that_name_the_budget_are_denied(self):
+        self.assertFalse(self.denied('Bash', command='python3 .clickthrough/bin/ct-budget.py set --minutes 9 --by x'))
         self.set_tokens(1000)
-        self.assertFalse(self.denied('Bash', command='npm test'))
-        self.assertTrue(self.denied('Bash', command='python3 .clickthrough/bin/ct-budget.py clear --by me'))
-        self.assertTrue(self.denied('Bash', command='rm .clickthrough/runs/budget.json'))
-        self.assertTrue(self.denied('Write', file_path='.clickthrough/runs/budget-state.json', content='{}'))
-        self.assertTrue(self.denied('Edit', file_path=str(Path.home() / '.claude/settings.json')))
-        self.assertFalse(self.denied('Write', file_path='src/app.js', content='x'))
-
-    def test_before_the_cap_letter_case_and_other_names_do_not_get_past_the_protection(self):
-        self.set_tokens(1000)
-        for tool, data in (('Write', {'file_path': '.clickthrough/runs/BUDGET.json', 'content': '{}'}),
-                           ('Edit', {'file_path': '.clickthrough/runs/Budget-State.json'}),
-                           ('Write', {'file_path': '.Clickthrough/bin/ct-budget.py', 'content': 'x'}),
-                           ('Write', {'file_path': '.clickthrough/BIN/ct-check.py', 'content': 'x'}),
-                           ('Write', {'file_path': '.claude/Settings.json', 'content': '{}'}),
-                           ('Edit', {'file_path': str(self.root / '.CLAUDE/settings.LOCAL.json')}),
-                           ('Bash', {'command': 'rm .clickthrough/runs/BUDGET.json'}),
-                           ('Bash', {'command': 'cp x .clickthrough/BIN/ct-check.py'}),
-                           ('Bash', {'command': 'echo x > .Clickthrough/bin/ct.py'}),
-                           ('Bash', {'command': 'python3 .clickthrough/bin/CT-BUDGET.PY clear --by me'}),
-                           ('Bash', {'command': 'cat x > .claude/SETTINGS.json'})):
+        for tool, data in (('Bash', {'command': 'rm .clickthrough/runs/budget.json'}),
+                           ('Bash', {'command': 'cat .clickthrough/runs/BUDGET.json'}),
+                           ('Bash', {'command': 'echo {} > .clickthrough/runs/budget-state.json'}),
+                           ('Bash', {'command': 'python3 .clickthrough/bin/ct-budget.py clear --by me'}),
+                           ('Bash', {'command': 'python3 .clickthrough/bin/CT-BUDGET.PY set --tokens 9 --count total'}),
+                           ('Write', {'file_path': '.clickthrough/runs/budget-state.json', 'content': '{}'}),
+                           ('Edit', {'file_path': str(self.root / '.clickthrough/runs/budget.json')}),
+                           ('MultiEdit', {'file_path': '.clickthrough/runs/Budget.json'})):
             with self.subTest(tool=tool, data=data):
                 self.assertTrue(self.denied(tool, **data))
-        (self.root / '.clickthrough/bin').mkdir()
-        (self.root / 'tools').symlink_to(self.root / '.clickthrough/bin')
-        os.link(self.root / '.clickthrough/runs/budget.json', self.root / 'copy.json')
-        self.assertTrue(self.denied('Write', file_path='tools/ct-check.py', content='x'))
-        self.assertTrue(self.denied('Write', file_path='copy.json', content='{}'))
-        self.assertFalse(self.denied('Write', file_path='tools2/ct-check.py', content='x'))
+        reason = self.hook('PreToolUse', 'Bash', command='rm .clickthrough/runs/budget.json')
+        self.assertIn('cooperative cap, not a security control',
+                      reason['hookSpecificOutput']['permissionDecisionReason'])
 
-    def test_before_the_cap_every_installed_script_is_read_only(self):
+    def test_the_guard_is_a_plain_substring_check_and_nothing_more(self):
+        # The documented ways around it: these are not denied before the cap, and the docs do not claim they are.
         self.set_tokens(1000)
-        scripts = ('ct_core.py', 'ct_usage.py', 'ct-budget.py', 'ct-hook.py', 'ct-check.py', 'ct.py',
-                   'ct-dashboard.py', 'ct-new-run.py')
-        for name in scripts:
-            for tool in ('Write', 'Edit', 'MultiEdit'):
-                with self.subTest(tool=tool, name=name):
-                    self.assertTrue(self.denied(tool, file_path='.clickthrough/bin/' + name, content='x'))
-        self.assertTrue(self.denied('NotebookEdit', notebook_path='.clickthrough/bin/x.ipynb'))
-        self.assertTrue(self.denied('Write', file_path=str(self.root / '.clickthrough/bin/ct_core.py'), content='x'))
+        for tool, data in (('Bash', {'command': 'npm test'}),
+                           ('Bash', {'command': 'python3 .clickthrough/bin/ct-budget.py status --json'}),
+                           ('Bash', {'command': 'f=budget; cat .clickthrough/runs/$f.json'}),
+                           ('Bash', {'command': 'rm -rf .clickthrough/runs/r1'}),
+                           ('Bash', {'command': 'cp x .clickthrough/bin/ct-check.py'}),
+                           ('Write', {'file_path': '.clickthrough/bin/ct-check.py', 'content': 'x'}),
+                           ('Write', {'file_path': 'notes.md', 'content': 'budget.json is Git-ignored'}),
+                           ('Write', {'file_path': 'src/app.js', 'content': 'x'})):
+            with self.subTest(tool=tool, data=data):
+                self.assertFalse(self.denied(tool, **data))
 
-    def test_before_the_cap_shell_commands_that_name_the_budget_or_write_into_bin_are_denied(self):
+    def test_the_hook_finds_the_project_by_the_budget_file_when_flows_yaml_is_gone(self):
         self.set_tokens(1000)
-        bin_ = '.clickthrough/bin/'
-        for command in ("sed -i '' s/x/y/ %sct-budget.py" % bin_, 'echo > %sct-hook.py' % bin_,
-                        'cat x > %sct_core.py' % bin_, 'cp evil.py %sct-check.py' % bin_,
-                        'echo x | tee %sct.py' % bin_, "sed -i 's/a/b/' %sct-dashboard.py" % bin_,
-                        'rm .clickthrough/runs/budget*', 'python3 %sct-budget.py' % bin_,
-                        'python3 %sct-budget.py set --tokens 9 --count total --by me' % bin_,
-                        'cat %sct-budget.py' % bin_):
-            with self.subTest(command=command):
-                self.assertTrue(self.denied('Bash', command=command))
-        for command in ('python3 %sct.py run --flow F1 > .clickthrough/runs/r1/out.log 2>&1' % bin_,
-                        'python3 %sct-budget.py status --json' % bin_, 'python3 %sct-check.py --json' % bin_,
-                        'npm test'):
-            with self.subTest(command=command):
-                self.assertFalse(self.denied('Bash', command=command))
+        self.spend('a', 1200)
+        (self.root / '.clickthrough/flows.yaml').rename(self.root / 'flows.yaml')
+        self.assertTrue(self.denied('Bash', command='npm test'))
+        sub = self.root / 'src'
+        sub.mkdir()
+        data = {'hook_event_name': 'PreToolUse', 'cwd': str(sub), 'transcript_path': str(self.transcript),
+                'tool_name': 'Bash', 'tool_input': {'command': 'npm test'}}
+        answer = json.loads(self.budget('hook', stdin=json.dumps(data)).stdout)
+        self.assertEqual(answer['hookSpecificOutput']['permissionDecision'], 'deny')
+        (self.root / '.clickthrough/runs/budget.json').unlink()  # a missing budget file means no cap
+        self.assertFalse(self.denied('Bash', command='npm test'))
 
-    def test_before_the_cap_plainly_removing_or_moving_the_budget_folders_is_denied(self):
+    def test_reaching_the_cap_is_stopped_work_and_never_a_pass(self):
         self.set_tokens(1000)
-        home = str(Path.home())
-        for command in ('rm -rf .clickthrough/runs', 'rm -rf .clickthrough/runs/', 'rm -rf ./.clickthrough//runs',
-                        'mv .clickthrough/runs .r', 'rm .clickthrough/runs/*.json', 'rm -rf .clickthrough/bin',
-                        'mv .clickthrough/bin /tmp/x', 'mv .clickthrough .ct-old', 'rm -rf .clickthrough',
-                        'rm -rf %s/.clickthrough/runs' % self.root, 'find .clickthrough/bin -delete',
-                        'git rm .clickthrough/bin/ct-check.py', 'git clean -fdX', 'git clean -fdx',
-                        'chmod 000 .clickthrough/runs', 'rm -rf .claude', 'mv %s/.claude /tmp/c' % home,
-                        'npm test && rm -rf ".clickthrough/runs"', 'git -C . clean -fdx', 'git stash --all',
-                        'git stash -a', 'git stash push -u', '/bin/rm -rf .clickthrough/runs',
-                        'command rm -rf .clickthrough', 'env rm -rf .clickthrough/runs', 'time rm -rf .clickthrough/runs',
-                        '(rm -rf .clickthrough/runs)', 'if true; then rm -rf .clickthrough/runs; fi',
-                        '\\rm -rf .clickthrough', 'sudo -u x rm -rf .clickthrough', '$(rm -rf .clickthrough)',
-                        'echo ok; /bin/rm -f .clickthrough/runs/*.json', 'rm -rf .clickthrough/{runs,x}',
-                        'chmod -R 000 .clickthrough/runs/.', 'find .clickthrough/runs/. -delete',
-                        'rm -rf .clickthrough/runs/..', 'rm -rf .click*', 'rm -rf .cl*/runs'):
-            with self.subTest(command=command):
-                self.assertTrue(self.denied('Bash', command=command))
-        for command in ('ls .clickthrough/runs', 'rm -rf .clickthrough/runs/r1', 'cat .clickthrough/runs/r1/report.md',
-                        'find .clickthrough -name report.md', 'rm -rf node_modules', 'git commit -m "clean up"',
-                        'git stash list', 'git stash push -m update', 'rm -f *.log'):
-            with self.subTest(command=command):
-                self.assertFalse(self.denied('Bash', command=command))
-
-    def test_before_the_cap_other_spellings_of_the_user_settings_path_are_denied(self):
-        self.set_tokens(1000)
-        home = str(Path.home())
-        for path in ('%s/.claude/./settings.json' % home, '%s/.claude//settings.local.json' % home,
-                     '%s/.claude/x/../settings.json' % home):
-            with self.subTest(path=path):
-                self.assertTrue(self.denied('Write', file_path=path, content='{}'))
-        for command in ('echo {} > %s/.claude//settings.json' % home, 'echo {} > ~/.claude/./settings.json',
-                        'echo {} > .claude/./settings.local.json', 'echo {} > .claude//settings.json',
-                        'cp evil.py .clickthrough//bin/ct-check.py', 'cp evil.py .clickthrough/./bin/ct-check.py',
-                        'echo x > .clickthrough//bin/ct-check.py'):
-            with self.subTest(command=command):
-                self.assertTrue(self.denied('Bash', command=command))
-
-    def test_before_the_cap_dot_dot_globs_quotes_and_other_writers_do_not_get_past_the_shell_check(self):
-        self.set_tokens(1000)
-        for command in ('echo x > .clickthrough/runs/../bin/ct-check.py', 'cp /tmp/x .clickthrough/runs/../bin/ct-check.py',
-                        'echo {} > .claude/skills/../settings.json', 'echo {} > .claude/skills/../settings.local.json',
-                        'cp /tmp/x .clickthrough/b?n/ct-check.py', 'ln -sfn /tmp/x .clickthrough/bin',
-                        'echo x >.clickthrough/bin/ct.py', 'curl --output=.clickthrough/bin/ct.py u',
-                        'git --work-tree . clean -fdx', 'git stash push --al', 'git stash push --include-u',
-                        'git stash -uk', 'echo `rm -rf .clickthrough`', 'x=`rm -rf .clickthrough/runs`',
-                        'rm -rf .clickthrough>/dev/null', 'curl -o .clickthrough/bin/ct-check.py URL',
-                        'git checkout other -- .clickthrough/bin/ct-check.py', 'tar xf a.tar -C .clickthrough/bin',
-                        'unzip -o a.zip -d .clickthrough/bin', 'patch .clickthrough/bin/ct-check.py < p',
-                        'ed -s .clickthrough/bin/ct-check.py', 'python3 /tmp/e.py .clickthrough/bin/ct.py',
-                        '"rm" -rf .clickthrough', "'rm' -rf .clickthrough/runs", 'trash .clickthrough',
-                        'tar --remove-files -cf /tmp/x.tar .clickthrough', 'rm -rf .click""through',
-                        'rm -rf .click\\through'):
-            with self.subTest(command=command):
-                self.assertTrue(self.denied('Bash', command=command))
-        for command in ('python3.13 .clickthrough/bin/ct.py doctor', 'ls .clickthrough/bin', 'cat .clickthrough/bin/ct.py',
-                        'git stash pop --index', 'git status'):
-            with self.subTest(command=command):
-                self.assertFalse(self.denied('Bash', command=command))
+        self.spend('a', 1200)
+        result = self.budget('status', '--transcript', str(self.transcript))
+        self.assertEqual(result.returncode, 3, result.stderr)
+        self.assertIn('State: reached', result.stdout)
+        self.assertIn('not a pass', result.stdout)
+        reason = self.hook('PreToolUse', 'Bash', command='npm test')['hookSpecificOutput']['permissionDecisionReason']
+        self.assertNotIn('READY', reason)
+        flows = (self.root / '.clickthrough/flows.yaml').read_text()
+        self.hook('PostToolUse', 'Bash', command='npm test')
+        self.assertEqual((self.root / '.clickthrough/flows.yaml').read_text(), flows)
+        # No verdict code reads the budget: only ct-budget.py names its files.
+        readers = [p.name for p in (ROOT / 'scripts').glob('*.py')
+                   if p.name != 'ct-budget.py' and ('budget.json' in p.read_text() or 'budget-state' in p.read_text())]
+        self.assertEqual(readers, [])
 
     def test_status_says_reached_when_the_minute_cap_is_reached_and_tokens_cannot_be_measured(self):
         self.transcript = self.log('bare.jsonl', [assistant('a', stamp(1), usage=False)])
@@ -451,6 +392,37 @@ class HookTest(Project):
         (raw / 'x.jsonl').write_text(json.dumps(assistant('a', stamp(), 1, 1, 1, 1)) + '\n')
         status = json.loads(self.budget('status', '--json').stdout)
         self.assertEqual((status['state'], status['tokens']['total']), ('no cap set', 4))
+
+
+COOPERATIVE = 'cooperative cap, not a security control'
+# Claims withdrawn when the shell-parsing guard was removed: nothing may make them again.
+WITHDRAWN = ('hide the names', 'split at backticks', 'backticks', 'in a read-only command', 'git clean', 'git stash',
+             'hard link', 'symlinked folder', 'file identity', 'plainly remove', 'every installed script',
+             'name .clickthrough/bin/', 'only commands that', 'security boundary')
+
+
+class WordingTest(unittest.TestCase):
+    def texts(self):
+        help_text = subprocess.run([sys.executable, str(BUDGET), '--help'], capture_output=True, text=True).stdout
+        files = ('docs/budgets.md', 'skills/ct-run/SKILL.md', 'templates/guide.md', 'docs/architecture.md')
+        return {'ct-budget.py --help': help_text, **{f: (ROOT / f).read_text() for f in files}}
+
+    def test_the_cap_is_described_as_cooperative_everywhere(self):
+        for name, text in self.texts().items():
+            with self.subTest(name=name):
+                self.assertIn(COOPERATIVE, ' '.join(text.split()))
+        budgets = ' '.join((ROOT / 'docs/budgets.md').read_text().split())
+        self.assertIn('This guards against accidents only', budgets)
+        self.assertIn('A missing budget file means no cap', budgets)
+
+    def test_withdrawn_protections_are_not_claimed(self):
+        texts = self.texts()
+        texts['ct-budget.py source'] = (ROOT / 'scripts/ct-budget.py').read_text()
+        for name, text in texts.items():
+            flat = ' '.join(text.split()).casefold()
+            for claim in WITHDRAWN:
+                with self.subTest(name=name, claim=claim):
+                    self.assertNotIn(claim, flat)
 
 
 class ExampleTest(unittest.TestCase):
