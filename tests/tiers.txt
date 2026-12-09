@@ -89,3 +89,7 @@ fast test_ct_changes
 slow test_ct_parallel_supersede
 slow test_ct_watch
 slow test_ct_github_app
+slow test_ct_isolate
+slow test_ct_isolate_real
+fast test_ct_quick_oom
+slow test_ct_quick_docker_real

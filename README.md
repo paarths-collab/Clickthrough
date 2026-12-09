@@ -184,6 +184,7 @@ Each is a separate script installed into `.clickthrough/bin/`.
 | Remove old run folders that nothing references | `ct-prune.py` | [retention](docs/retention.md) |
 | Record stated requirements as checked quotes and map each to a flow | `ct-requirements.py` | [requirements import](docs/requirements-import.md) |
 | Turn a user complaint into a reproduction (`ct-repro` skill) and check its outcome against the receipts | `ct-complaint.py` | [complaints](docs/complaints.md) |
+| Give a flow's test only the variables you list; on macOS only, also hide your home folder and limit writes and network (not a sandbox on Linux) | `isolation:` on a target, `ct_isolate.py doctor` | [isolation](docs/isolation.md) |
 
 The `ct-env` and `ct-review` skills drive the matching tools. Contributors: see the
 [architecture note](docs/architecture.md).

@@ -27,6 +27,10 @@ save it, and reuse it. Commit only when the user authorized it.
   (step 2), not started or reset by this tool.
 - **Respect the project's rules.** If containers are not allowed, use
   native packages (system package manager, nix, language toolchains).
+- **The test gets the whole shell by default.** `run.env` is for the stack, not
+  the test. If the shell holds production or cloud credentials, propose an
+  `isolation:` block on the target (`docs/isolation.md`) to the human. Never
+  remove or widen it without their approval.
 
 ## What to build, in `clickthrough-tests/stack/`, and save in `run:`
 

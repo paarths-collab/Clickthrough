@@ -118,6 +118,13 @@ must be `localhost`, `127.0.0.1` or `::1`. Security/attack variants are
 local-only. `run` and `record` refuse all of these before anything runs, and
 so does a direct caller of `ct_record.record`.
 
+By default the test gets the whole shell environment, your files and the
+network. An `isolation:` block on the target gives it only the variables you
+list (any OS) and, on macOS with `sandbox-exec`, hides your home folder, limits
+writes and the network, and is checked before each test. It is declared in
+flows.yaml, so it is as strong as the review of that file. See
+[isolation](isolation.md).
+
 The test is told where it runs: `ct.py run` sets `CT_TARGET` to `--target`
 and `CT_BASE_URL` to the target's `url` (else `run.base_url` for `local`),
 with `$NAME` expanded from the environment, replacing any inherited values;

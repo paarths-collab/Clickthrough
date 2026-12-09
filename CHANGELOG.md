@@ -179,6 +179,18 @@ copies the gate verdict. It is not an OS service and starts only when someone
 runs it. `ct-parallel.py --stop-on-change` stops a batch when the product or a
 flow's test inputs change while it runs; it never records or removes a receipt.
 `ct-new-run.py --keep-current` creates a run without moving `runs/CURRENT`.
+A target can declare `isolation:` in flows.yaml. With `env` (required, any OS)
+the test command `ct.py run` starts gets only the listed variables, the base
+names and the runner's `CT_*` variables; files and network are not isolated.
+With `mechanism: sandbox-exec` (macOS only) it also runs under a generated
+profile that hides HOME, limits writes and the network, and denies the
+keychain, clipboard and app-launch services (`open` included); a check under
+the same profile must show each of these before every test, or nothing runs.
+With `network: unrestricted`, Unix sockets such as SSH agents stay reachable. The receipt records
+what was applied, by name and hash. The gate is unchanged. Linux, Docker and
+CPU or memory limits for `ct.py run` are not built; see docs/isolation.md.
+`ct.py check --mode docker` now reports an out-of-memory kill as a failure
+naming the 2g limit.
 
 ### Migration
 

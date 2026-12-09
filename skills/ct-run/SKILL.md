@@ -205,6 +205,11 @@ excluded surface and area with its reason. When they agree, run
   stale the approval.
 - Never run `ct-approve.py` without the human's agreement in this
   conversation, and never in `auto` mode.
+- If the shell holds production or cloud credentials, propose an `isolation:`
+  block on the target to the human (`docs/isolation.md`). Never remove or widen
+  a target's `isolation:` without the human's approval. When a test needs
+  another variable, tell the human its name and why; add it to `env` only
+  after they approve.
 - A flow's test that changed after a failure on record (or a fixed bug's
   regression test that changed) keeps READY away until a person reads the
   change and approves it: `ct-approve.py test FLOW... --by "<who, where>"`, or
