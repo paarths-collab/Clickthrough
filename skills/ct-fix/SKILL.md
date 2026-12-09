@@ -43,6 +43,9 @@ updated registry. Read `.clickthrough/guide.md` first.
    (on `CANNOT NARROW` it refuses: use `ct-parallel.py --needs-run` instead).
    Its `change_check` is a change check, not a release verdict. A test
    that passes only sometimes is not a fix: `ct-repeat.py` (see `ct-parallel`).
+   If `python3 .clickthrough/bin/ct-risk.py` calls the change consequential, the
+   finding is fixed only after `ct-risk.py gate` passes, which needs a current
+   independent review.
 5. **Keep the test.** The flow test stays in `clickthrough-tests/` so the bug
    cannot come back silently. Add a unit test too if the project has the
    pattern.

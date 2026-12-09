@@ -214,6 +214,10 @@ request cannot change:
   snapshot too; drop that line if the guard's append-only check is enough.
 - Branch protection or a ruleset on the target branch that requires review from
   code owners. Without that setting CODEOWNERS only requests a review.
+- The same job's "Flag consequential changes" step lists files that match a
+  `ct-risk.py` rule (billing, migrations, P0 flows and others, [consequential
+  changes](risk.md)). It approves nothing: add CODEOWNERS lines for the paths it
+  keeps naming, such as `/src/billing/  @your-org/payments-owners`.
 
 Every protected path ends one of three ways: compared with the base, absent
 from both the base tree and the checkout, or "could not verify" (the job fails).

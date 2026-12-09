@@ -146,6 +146,13 @@ excluded surface and area with its reason. When they agree, run
 READY needs a current plan approval whenever anything is not applicable or
 excluded (docs/approved-rules.md).
 
+Before sign-off, `python3 .clickthrough/bin/ct-applicable.py` proposes which
+check categories apply. When the audit tests a change, run
+`python3 .clickthrough/bin/ct-risk.py` (docs/risk.md). For a consequential
+change: if flows or case cards changed, hand over a `ct-review.py packet --kind plan`
+before testing, even in auto mode; matched sign-in or billing files add
+`ct-security` to the batch; `p0-surface` matches get `ct-cases` for their flows.
+
 Do not test before the list is complete, and do not stop testing because
 the P0 flows are done: P0 decides the order, not the scope. If the session
 cannot finish, follow `ct-parallel` section 5 (save a checkpoint, `next.md`, tell the
@@ -177,6 +184,8 @@ during testing.
    If your harness will not let you write `report.md` (some subagents
    cannot), put the whole report in your final message and say plainly that
    the file was not written.
+   For the verdict on a change, gate with `python3 .clickthrough/bin/ct-risk.py gate`:
+   for a consequential change it requires a current independent review.
 3. Do not fix anything. If the human asks for fixes, that is a builder's
    job, done in another session, followed by `ct-run recheck`.
 4. Old runs hold screenshots, video and logs, and nothing expires them. Only

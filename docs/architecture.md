@@ -71,6 +71,7 @@ Verify decides whether stored evidence still supports a verdict.
 | `scripts/ct-evals.py`, `scripts/ct-benchmark.py` | Run skill behaviour evals through separate adapters, and summarise repeated cohorts. `install.sh` does not copy them. |
 | `skills/ct-evaluate/SKILL.md` | Writes the per-flow report and verdict after the flows have run. |
 | `skills/ct-ready-check/SKILL.md` | Quick check by the session that built a change, before it says "done". |
+| `scripts/ct-risk.py` | Marks a change consequential by path rules (built-in and `.clickthrough/risk.yaml`); `gate` runs `ct-check.py --require-ready` and adds `--require-review` for such a change. Only raises the bar, and only where it is called. |
 
 ## Protect
 
@@ -217,6 +218,7 @@ data validated, not that the product is ready.
 - **Doubles prove call shape only.** `ct-double.py` shows the product calls a
   service correctly, not that the real service behaves the same.
 - **Redaction is best effort** (`docs/runner.md`). Review exports before sharing.
+- **Risk rules are path patterns.** A match is a reason for more review; no match is not a judgment of safety. `ct-risk.py gate` raises the bar only where it is called, and the review it requires is self-reported as independent (`docs/risk.md`).
 
 ## Deliberately not built
 

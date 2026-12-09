@@ -117,6 +117,7 @@ whole list. The guides are in the Clickthrough repository's `docs/` folder; only
 | `ct-guard.py` | flag edits to reviewed test paths against a trusted base | `docs/quickstart.md` |
 | `ct-hook.py`, `ct-mcp.py` | opt-in Claude Code Stop hook; read-only MCP server | `docs/hooks.md`, `docs/mcp.md` |
 | `ct-agent-hook.py` | opt-in finish check for Cursor and Codex (the Stop hook's check in their hook formats) | `docs/integrations.md` |
+| `ct-risk.py`, `ct-risk.py gate` | which changed files are consequential; the gate that then requires a current independent review | `docs/risk.md` |
 
 A tool reports; it does not decide. Say "not verified" for anything a tool
 could not check, and name the tool's stated limit.
@@ -175,6 +176,16 @@ screen.
 | `metered` | API key, Enterprise usage-based | API key, Enterprise/Edu flexible credits | third-party models billed at API prices |
 
 Other platforms: pick the row whose allowance matches, or ask.
+
+## Consequential changes
+
+`python3 .clickthrough/bin/ct-risk.py` lists changed files that match a risk
+rule (lockfiles, migrations, sign-in and billing paths, API contracts, CI, the
+audit's own files, P0 flows, and the project's own `.clickthrough/risk.yaml`).
+For such a change, gate with `ct-risk.py gate`: it adds `--require-review`, so
+READY needs a current independent evidence review. It only raises the bar, and
+only where it is called; no match is not a judgment of safety
+(`docs/risk.md`).
 
 ## Every finding is an evidence record
 
