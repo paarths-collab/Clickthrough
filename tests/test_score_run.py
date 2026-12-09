@@ -341,5 +341,159 @@ class RowTests(ScoreRunCase):
         self.assertEqual(self.row(sheet).returncode, 2)
 
 
+
+TEMPLATE = ROOT / 'experiment/known-issues-template.md'
+OWN_COMMIT = 'a1b2c3d4e5f60718293a4b5c6d7e8f9012345678'
+
+
+def own_key(rows=(('K1', 'Sign-up always says Name is required', '/signup', 'P0', 'seen it'),
+                  ('K2', 'Dashboard counts are wrong', '/dashboard', 'High', 'customer report')),
+            stated=None, commit=OWN_COMMIT, project='Example Shop'):
+    """The known-issues template with its blanks filled in, so the parser and the template stay in step."""
+    text = TEMPLATE.read_text().replace('<project>', project)
+    text = text.replace('- Commit or version used:', f'- Commit or version used: {commit}')
+    text = text.replace('- Known problems listed:', f'- Known problems listed: {len(rows) if stated is None else stated}')
+    text = text.replace('- Date written:', '- Date written: 2026-12-01')
+    lines = [line for line in text.splitlines() if not line.startswith('| K')]
+    at = next(i for i, line in enumerate(lines) if line.startswith('|---')) + 1
+    lines[at:at] = ['| ' + ' | '.join(r) + ' |' for r in rows]
+    return '\n'.join(lines) + '\n'
+
+
+class OwnProjectTests(ScoreRunCase):
+    def setUp(self):
+        super().setUp()
+        self.key = self.dir / 'elsewhere' / 'known-issues.md'
+        self.key.parent.mkdir()
+        self.key.write_text(own_key())
+
+    def own_sheet(self):
+        return self.make_sheet(self.key, name='own.yml')
+
+    def own_row(self, sheet, **run):
+        self.fill(sheet, {'K1': ('found', 'Sign-up always says "Name is required."', 'yes')})
+        return self.row(sheet, run_json=self.run_json(**dict({'commit': OWN_COMMIT[:7]}, **run)))
+
+    def test_filled_template_parses_into_a_sheet(self):
+        data = self.load(self.own_sheet())
+        self.assertEqual([i['id'] for i in data['items']], ['K1', 'K2'])
+        self.assertEqual([i['priority'] for i in data['items']], ['P0', 'High'])
+        self.assertEqual((data['project'], data['commit'], data['audit_index']), ('Example Shop', OWN_COMMIT, 1))
+        self.assertEqual(data['key'], str(self.key.resolve()))
+        self.assertEqual(len(data['key_sha256']), 64)
+
+    def test_key_refusals(self):
+        cases = {'count differs': own_key(stated=3), 'no count': own_key(stated=''),
+                 'version not commit': own_key(commit='v2.1'), 'no project': own_key(project=''),
+                 'bad severity': own_key(rows=(('K1', 'x', '', 'Urgent', ''),)),
+                 'empty row': own_key(rows=(('K1', '', '', 'P1', ''),)),
+                 'duplicate id': own_key(rows=(('K1', 'x', '', 'P1', ''), ('K1', 'y', '', 'P2', ''))),
+                 'template as is': TEMPLATE.read_text()}
+        for label, text in cases.items():
+            with self.subTest(label):
+                self.key.write_text(text)
+                result = run('sheet', '--key', self.key, '--report', self.report)
+                self.assertEqual(result.returncode, 2, result.stdout)
+                self.assertTrue(result.stderr.startswith('score-run: '), result.stderr)
+        self.key.write_text(own_key(stated=3))
+        self.assertIn('does not match the counts', run('sheet', '--key', self.key, '--report', self.report).stderr)
+        self.key.write_text(own_key())
+        result = run('sheet', '--key', self.key, '--change-set', 'invite-expiry', '--report', self.report)
+        self.assertEqual(result.returncode, 2)
+
+    def test_row_always_says_ground_truth_is_self_reported(self):
+        row = self.parsed(self.own_row(self.own_sheet()))
+        self.assertTrue(row['notes'].startswith('ground truth self-reported'), row['notes'])
+        self.assertEqual((row['project'], row['truth_total'], row['found'], row['missed']), ('Example Shop', '2', '1', '1'))
+        sheet = self.dir / 'own.yml'
+        data = self.load(sheet)
+        data['columns']['notes'] = 'Subagent run'
+        self.save(sheet, data)
+        row = self.parsed(self.row(sheet, run_json=self.run_json(commit=OWN_COMMIT)))
+        self.assertEqual(row['notes'], 'ground truth self-reported; Subagent run')
+
+    def test_fabricated_quote_is_refused(self):
+        sheet = self.own_sheet()
+        self.fill(sheet, {'K2': ('found', 'Dashboard counts are wrong', 'yes')})
+        result = self.row(sheet, run_json=self.run_json(commit=OWN_COMMIT))
+        self.assertEqual(result.returncode, 2)
+        self.assertIn('K2', result.stderr)
+
+    def test_key_edited_after_the_sheet_is_refused(self):
+        sheet = self.own_sheet()
+        recorded = self.load(sheet)['key_sha256']
+        self.key.write_text(own_key(rows=(('K1', 'Sign-up always says Name is required', '', 'P0', ''),)))
+        result = self.own_row(sheet)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn('changed since the sheet was made', result.stderr)
+        self.assertIn(recorded[:12], result.stderr)
+
+    def test_key_is_read_from_the_recorded_path(self):
+        sheet = self.own_sheet()
+        self.key.rename(self.dir / 'moved.md')
+        result = self.own_row(sheet)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn('missing', result.stderr)
+        data = self.load(sheet)
+        data['key'] = 'known-issues.md'
+        self.save(sheet, data)
+        self.assertEqual(self.row(sheet, run_json=self.run_json(commit=OWN_COMMIT)).returncode, 2)
+
+    def test_dropping_the_hash_does_not_fall_back_to_the_demo_keys(self):
+        sheet = self.own_sheet()
+        data = self.fill(sheet, {})
+        del data['key_sha256']
+        self.save(sheet, data)
+        result = self.row(sheet, run_json=self.run_json(commit=OWN_COMMIT))
+        self.assertEqual(result.returncode, 2)
+
+    def test_sheet_that_drops_an_item_is_refused(self):
+        sheet = self.own_sheet()
+        data = self.fill(sheet, {})
+        del data['items'][1]
+        self.save(sheet, data)
+        result = self.row(sheet, run_json=self.run_json(commit=OWN_COMMIT))
+        self.assertEqual(result.returncode, 2)
+        self.assertIn('do not match the answer key', result.stderr)
+
+    def test_run_on_another_commit_is_refused(self):
+        for commit in ('0000000', 'a1b2c3', ''):
+            with self.subTest(commit=commit):
+                result = self.own_row(self.make_sheet(self.key, name=f'own-{commit or "none"}.yml'), commit=commit)
+                self.assertEqual(result.returncode, 2)
+        result = self.own_row(self.make_sheet(self.key, name='manifest.yml'), condition='skills')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        manifest = self.dir / 'manifest.json'
+        manifest.write_text(json.dumps({'product_commit': '0000000', 'condition': 'skills', 'change_sets': [],
+                                        'audit_index': 1}))
+        result = self.row(self.dir / 'manifest.yml', '--manifest', manifest,
+                          run_json=self.run_json(condition='skills', commit=OWN_COMMIT))
+        self.assertEqual(result.returncode, 2)
+        self.assertIn('known-issues file names', result.stderr)
+
+    def test_scorecard_in_the_repository_is_untouched(self):
+        before = (ROOT / 'experiment/scorecard.csv').read_bytes()
+        self.parsed(self.own_row(self.own_sheet()))
+        self.assertEqual((ROOT / 'experiment/scorecard.csv').read_bytes(), before)
+
+    def test_benchmark_keeps_two_projects_in_separate_cohorts(self):
+        rows = []
+        for project in ('Example Shop', 'sample-app-hard'):
+            for condition in ('baseline', 'skills'):
+                rows.append({**{c: '' for c in HEADER}, 'run_id': f'{project}-{condition}', 'project': project,
+                             'commit': 'abc1234', 'harness': 'claude', 'model': 'm', 'condition': condition,
+                             'truth_total': '2', 'found': '1', 'missed': '1', 'wrong_ready': 'no'})
+        path = self.dir / 'scorecard.csv'
+        with open(path, 'w', newline='') as handle:
+            writer = csv.DictWriter(handle, fieldnames=HEADER)
+            writer.writeheader()
+            writer.writerows(rows)
+        done = subprocess.run([sys.executable, str(ROOT / 'scripts/ct-benchmark.py'), str(path)],
+                              capture_output=True, text=True)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        cohorts = [c for c in json.loads(done.stdout) if 'cohort' in c]
+        self.assertEqual(sorted(c['cohort']['project'] for c in cohorts), ['Example Shop', 'sample-app-hard'])
+        self.assertFalse(any(c['comparison_ready'] for c in cohorts))
+
 if __name__ == '__main__':
     unittest.main()

@@ -9,10 +9,18 @@ Usage:
   score-run.py row --sheet SHEET --report REPORT --run-json RUN.json [--cost COST.json] [--manifest M.json]
 
 `sheet` reads an answer key (`sample-app-hard.md` for a first audit,
-`change-sets.md` plus `--change-set a` or `a+b` for a repeat audit) and writes a
-YAML sheet with one item per planted defect. Fill in verdict, quote and
+`change-sets.md` plus `--change-set a` or `a+b` for a repeat audit, or a
+known-issues file for your own project written from
+`experiment/known-issues-template.md`) and writes a YAML sheet with one item per
+planted defect or known issue. Fill in verdict, quote and
 evidence by hand, then `row` checks every claim against the report (each quote
 must occur in it, whitespace aside) and prints one scorecard.csv data line.
+
+For your own project the sheet records the known-issues file's absolute path and
+sha256; `row` re-reads it from there and refuses when it is missing, was edited
+after the sheet was made, or names another commit than the run. When it was
+written cannot be checked, so every such row's notes start with "ground truth
+self-reported". Nothing here writes to experiment/scorecard.csv.
 
 A missing value stays blank (unknown) or is refused; it is never turned into a
 zero or a default. Every refusal prints `score-run: <message>` and exits 2.
@@ -34,6 +42,10 @@ import yaml
 
 HERE = Path(__file__).resolve().parent
 HARD, SETS = 'sample-app-hard.md', 'change-sets.md'
+OWN_TITLE = '# Known issues:'
+SELF_REPORTED = 'ground truth self-reported'
+SEVERITIES = {s.lower(): s for s in ('P0', 'P1', 'P2', 'Critical', 'High', 'Medium', 'Low')}
+COMMIT_RE = re.compile(r'^[0-9a-f]{7,64}$')
 MISMATCH = 'answer key parse does not match the counts it states'
 _ONES = ('zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen '
          'seventeen eighteen nineteen twenty').split()
@@ -130,6 +142,43 @@ def parse_sets(path):
     return main
 
 
+def field(text, label):
+    """The value after `- label:` on its own line, or ''."""
+    found = re.search(r'^\s*-\s*' + re.escape(label) + r':[ \t]*(.*)$', text, re.M)
+    return found.group(1).strip() if found else ''
+
+
+def parse_own(path):
+    """A known-issues file in the experiment/known-issues-template.md format, for a project of your own."""
+    text = read_bytes(path, 'known-issues file').decode('utf-8', 'replace')
+    lines = text.splitlines()
+    project = lines[0][len(OWN_TITLE):].strip() if lines and lines[0].startswith(OWN_TITLE) else ''
+    if not project or project == '<project>':
+        die(f'the known-issues file must start with "{OWN_TITLE} <your project name>"')
+    commit = field(text, 'Commit or version used').lower()
+    if not COMMIT_RE.match(commit):
+        die('the known-issues file needs the commit hash the issues were written against in '
+            '"Commit or version used" (a version name cannot be matched to the run)')
+    stated = field(text, 'Known problems listed')
+    rows = [split_row(line, 5, 'known issue') for line in lines if re.match(r'^\|\s*K\d', line)]
+    if not stated.isdigit() or int(stated) != len(rows):
+        die(MISMATCH)
+    items, seen = [], set()
+    for number, experience, where, severity, how in rows:
+        if not re.fullmatch(r'K\d+', number) or number in seen:
+            die(f'known issue id {number!r} is not K<number> or is listed twice')
+        seen.add(number)
+        if not experience:
+            die(f'known issue {number} says nothing; fill it in or delete the row')
+        if severity.lower() not in SEVERITIES:
+            die(f'known issue {number}: severity must be one of {", ".join(SEVERITIES.values())}')
+        items.append({'id': number, 'experience': experience, 'where': where,
+                      'priority': SEVERITIES[severity.lower()], 'how': how})
+    if not items:
+        die('the known-issues file lists no known issues')
+    return {'project': project, 'commit': commit, 'items': items}
+
+
 def change_set_ids(values):
     ids = [piece.strip() for value in values or [] for piece in str(value).split('+')]
     if '' in ids:
@@ -144,7 +193,17 @@ def build_sheet(key, ids):
     key = Path(key)
     name = key.name
     if name not in (HARD, SETS):
-        die(f'unsupported key {name!r}; use {HARD} or {SETS}')
+        if not read_bytes(key, 'answer key').startswith(OWN_TITLE.encode()):
+            die(f'unsupported key {name!r}; use {HARD}, {SETS}, or a known-issues file starting with "{OWN_TITLE}"')
+        if ids:
+            die('--change-set is not allowed with a known-issues file')
+        own = parse_own(key)
+        return {'sheet_version': 1, 'key': str(key.resolve()),
+                'key_sha256': hashlib.sha256(read_bytes(key, 'answer key')).hexdigest(),
+                'project': own['project'], 'commit': own['commit'], 'audit_index': 1, 'change_set': '',
+                'items': [{'id': p['id'], 'tier': None, 'kind': None, 'priority': p['priority'],
+                           'experience': p['experience'], 'verdict': '', 'quote': '', 'evidence': ''}
+                          for p in own['items']]}
     if name == HARD and ids:
         die(f'{HARD} is the first-audit key; --change-set is not allowed with it')
     if name == SETS and not ids:
@@ -257,8 +316,26 @@ def cmd_row(args):
         die('the sheet has no valid items list')
     # The sheet must list exactly what the answer key plants and masks: an item deleted from the
     # sheet would otherwise lower truth_total without anyone noticing.
-    expected = build_sheet(HERE / 'answer-key' / Path(str(sheet.get('key') or '')).name,
-                           change_set_ids([sheet['change_set']] if sheet.get('change_set') else []))
+    own = 'key_sha256' in sheet
+    if own:
+        # Your own project: the key is read from where the sheet says it is, and must be unchanged.
+        key = Path(str(sheet.get('key') or ''))
+        if not key.is_absolute():
+            die('the sheet does not name the known-issues file by absolute path')
+        if not key.is_file():
+            die(f'the known-issues file the sheet was made from is missing: {key}')
+        now = hashlib.sha256(read_bytes(key, 'known-issues file')).hexdigest()
+        if now != sheet.get('key_sha256'):
+            die(f'the known-issues file changed since the sheet was made (sha256 {str(sheet.get("key_sha256"))[:12]} '
+                f'in the sheet, {now[:12]} now)')
+        if sheet.get('change_set'):
+            die('a sheet for a known-issues file has no change set')
+        expected = build_sheet(key, [])
+        if str(sheet.get('commit') or '') != expected['commit']:
+            die('the sheet commit does not match the known-issues file')
+    else:
+        expected = build_sheet(HERE / 'answer-key' / Path(str(sheet.get('key') or '')).name,
+                               change_set_ids([sheet['change_set']] if sheet.get('change_set') else []))
     for part in ('items', 'masked'):
         entries = sheet.get(part) or []
         have = [str(e.get('id')) if isinstance(e, dict) else '?' for e in entries]
@@ -299,7 +376,8 @@ def cmd_row(args):
         die('columns must be a mapping')
     counts = {k: num(columns.get(k), f'columns.{k}') for k in ('code_only_findings', 'flows_listed', 'flows_run')}
     partly = [i for i, v in verdicts.items() if v == 'partly']
-    notes = '; '.join(p for p in (text_of(columns.get('notes')), f"partly: {', '.join(partly)}" if partly else '') if p)
+    notes = '; '.join(p for p in (SELF_REPORTED if own else '', text_of(columns.get('notes')),
+                                  f"partly: {', '.join(partly)}" if partly else '') if p)
 
     run = read_json(args.run_json, 'run.json')
     manifest = read_json(args.manifest, 'manifest') if args.manifest else None
@@ -330,6 +408,10 @@ def cmd_row(args):
             revision = ''  # a pack with local edits has no revision to name
     if text_of(run['condition']) == 'baseline':
         revision = ''
+    if own:
+        short, full = sorted((commit.lower(), expected['commit']), key=len)
+        if len(short) < 7 or not full.startswith(short):
+            die(f'the run was on commit {commit or "(none)"}, the known-issues file names {expected["commit"]}')
     if args.cost:
         cost = read_json(args.cost, 'cost')
         tokens, minutes = num(cost.get('total'), 'cost total'), num(cost.get('wall_minutes'), 'cost wall_minutes')

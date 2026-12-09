@@ -109,6 +109,18 @@ still present counts as a false alarm, and unknown cost stays blank. Pass
 so `commit` is the product commit, and `--cost` with the output of
 `run-cost.py` when the session log was collected.
 
+For your own project, write the ground truth first from
+`experiment/known-issues-template.md`, keep it outside the audited repository,
+and give it to `score-run.py sheet --key <that file>`. The sheet records the
+file's absolute path and sha256; `row` re-reads it from there and refuses when
+it is missing, was edited after the sheet was made, or names a commit other
+than the run's (`commit` in `run.json`, or the manifest's product commit). It
+cannot check when the list was written, so every such row's `notes` start with
+"ground truth self-reported". Rows for a private project go into a scorecard
+outside this repository (`ct-score` accepts a scorecard file you name); nothing
+in this tool writes to `experiment/scorecard.csv`, and only a public project's
+list and rows belong in this repository.
+
 | Column | How to count |
 |---|---|
 | `truth_total` | Number of real issues in the ground truth. |
