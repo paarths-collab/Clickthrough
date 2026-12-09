@@ -208,9 +208,11 @@ class HookTest(Project):
         for tool, data in denied:
             with self.subTest(tool=tool, data=data):
                 self.assertTrue(self.denied(tool, **data))
+        self.assertIn(COOPERATIVE, final)
         reason = self.hook('PreToolUse', 'Bash', command='npm test')['hookSpecificOutput']['permissionDecisionReason']
         self.assertIn('1,200 of 1,000 total tokens', reason)
         self.assertIn('own terminal', reason)
+        self.assertIn(COOPERATIVE, reason)
         allowed = [('Read', {'file_path': 'src/app.js'}), ('Grep', {'pattern': 'x'}),
                    ('Write', {'file_path': '.clickthrough/next.md', 'content': 'left: F2'}),
                    ('Write', {'file_path': str(self.root / '.clickthrough/runs/r1/report.md'), 'content': 'x'}),
@@ -242,6 +244,8 @@ class HookTest(Project):
                            ('Bash', {'command': 'cat .clickthrough/runs/BUDGET.json'}),
                            ('Bash', {'command': 'echo {} > .clickthrough/runs/budget-state.json'}),
                            ('Bash', {'command': 'python3 .clickthrough/bin/ct-budget.py clear --by me'}),
+                           ('Bash', {'command': 'python3 .clickthrough/bin/ct-budget.py --project . clear --by me'}),
+                           ('Bash', {'command': 'cd x && python3 ct-budget.py --project=. set --minutes 9; ls'}),
                            ('Bash', {'command': 'python3 .clickthrough/bin/CT-BUDGET.PY set --tokens 9 --count total'}),
                            ('Write', {'file_path': '.clickthrough/runs/budget-state.json', 'content': '{}'}),
                            ('Edit', {'file_path': str(self.root / '.clickthrough/runs/budget.json')}),
@@ -257,6 +261,9 @@ class HookTest(Project):
         self.set_tokens(1000)
         for tool, data in (('Bash', {'command': 'npm test'}),
                            ('Bash', {'command': 'python3 .clickthrough/bin/ct-budget.py status --json'}),
+                           ('Bash', {'command': 'python3 .clickthrough/bin/ct-budget.py status --transcript set.jsonl'}),
+                           ('Bash', {'command': 'npm test -- budget.json'}),
+                           ('Write', {'file_path': 'src/config/budget.json', 'content': '{}'}),
                            ('Bash', {'command': 'f=budget; cat .clickthrough/runs/$f.json'}),
                            ('Bash', {'command': 'rm -rf .clickthrough/runs/r1'}),
                            ('Bash', {'command': 'cp x .clickthrough/bin/ct-check.py'}),
@@ -331,6 +338,38 @@ class HookTest(Project):
         path.write_text(json.dumps(data))
         self.assertTrue(self.denied('Bash', command='npm test'))
         self.assertEqual(self.budget('status').returncode, 3)
+        reason = self.hook('PreToolUse', 'Bash', command='npm test')['hookSpecificOutput']['permissionDecisionReason']
+        self.assertIn('wall-clock minutes since the cap was set', reason)
+        self.assertNotIn('plain tokens', reason)
+
+    def test_an_unusable_budget_file_is_reported_not_treated_as_no_cap(self):
+        path = self.root / '.clickthrough/runs/budget.json'
+        good = {'version': 1, 'tokens_cap': 10, 'count': 'total', 'minutes_cap': None, 'counted_from': 1.0}
+        target = self.root / 'elsewhere.json'
+        target.write_text(json.dumps(good))
+        cases = {'not JSON': '{bad', 'counted_from null': dict(good, counted_from=None),
+                 'tokens_cap as text': dict(good, tokens_cap='10'), 'symlink': target}
+        for label, content in cases.items():
+            with self.subTest(case=label):
+                if path.is_symlink() or path.exists():
+                    path.unlink()
+                (self.root / '.clickthrough/runs/budget-state.json').unlink(missing_ok=True)
+                if isinstance(content, Path):
+                    path.symlink_to(content)
+                else:
+                    path.write_text(content if isinstance(content, str) else json.dumps(content))
+                status = self.budget('status')
+                self.assertEqual(status.returncode, 2, status.stdout + status.stderr)
+                self.assertIn('State: CANNOT TELL (the budget file', status.stdout)
+                self.assertEqual(json.loads(self.budget('status', '--json').stdout)['state'], 'CANNOT TELL')
+                first = self.hook('PreToolUse', 'Bash', command='rm -rf x')
+                self.assertIn('the cap was not checked', first['systemMessage'])
+                self.assertIsNone(self.hook('PreToolUse', 'Bash', command='rm -rf x'))  # once per session
+                for args in (['clear', '--by', 'Sam'], ['set', '--minutes', '5', '--by', 'Sam']):
+                    result = self.budget(*args)
+                    self.assertEqual(result.returncode, 1, result.stdout)
+                    self.assertIn('exists but', result.stderr)
+                    self.assertNotIn('No budget is set', result.stdout)
 
     def test_two_sessions_add_up(self):
         self.set_tokens(1000)
@@ -398,7 +437,8 @@ COOPERATIVE = 'cooperative cap, not a security control'
 # Claims withdrawn when the shell-parsing guard was removed: nothing may make them again.
 WITHDRAWN = ('hide the names', 'split at backticks', 'backticks', 'in a read-only command', 'git clean', 'git stash',
              'hard link', 'symlinked folder', 'file identity', 'plainly remove', 'every installed script',
-             'name .clickthrough/bin/', 'only commands that', 'security boundary')
+             'name .clickthrough/bin/', 'only commands that', 'security boundary', 'only the person can',
+             'only the person raises')
 
 
 class WordingTest(unittest.TestCase):
@@ -414,6 +454,18 @@ class WordingTest(unittest.TestCase):
         budgets = ' '.join((ROOT / 'docs/budgets.md').read_text().split())
         self.assertIn('This guards against accidents only', budgets)
         self.assertIn('A missing budget file means no cap', budgets)
+        self.assertIn('is not treated as no cap', budgets)
+
+    def test_set_and_status_output_say_the_cap_is_cooperative(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / '.clickthrough').mkdir()
+
+            def run(*args):
+                return subprocess.run([sys.executable, str(BUDGET), '--project', tmp, *args], capture_output=True,
+                                      text=True)
+            for result in (run('set', '--minutes', '30', '--by', 'Sam'), run('status')):
+                self.assertIn(COOPERATIVE, ' '.join(result.stdout.split()))
+            self.assertIn(COOPERATIVE, json.loads(run('status', '--json').stdout)['limit'])
 
     def test_withdrawn_protections_are_not_claimed(self):
         texts = self.texts()

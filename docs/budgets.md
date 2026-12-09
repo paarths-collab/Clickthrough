@@ -28,8 +28,8 @@ flow from a stable one, and a flaky flow is recorded as a failure
 > the hook off records nothing.
 
 The person decides the cap. The agent may record the first cap in the
-person's own words (`--by`, as the `ct-run` skill asks it to); after that only
-the person raises or clears it, from their own terminal:
+person's own words (`--by`, as the `ct-run` skill asks it to); after that,
+raising or clearing it is the person's decision, made from their own terminal:
 
 ```bash
 python3 .clickthrough/bin/ct-budget.py set --tokens 3000000 --count uncached --by "Sam, in chat"
@@ -58,8 +58,8 @@ python3 .clickthrough/bin/ct-budget.py clear --by "Sam"
   Code's own `--max-budget-usd`.
 
 `status` exits 0 (within, or no cap set), 3 (reached) or 2 (CANNOT TELL: no
-log found, the logs do not report the kinds the cap counts, or they are not in
-Claude Code's format). When a measured cap (minutes) is reached, `status` exits 3
+log found, the logs do not report the kinds the cap counts, they are not in
+Claude Code's format, or the budget file exists but cannot be used). When a measured cap (minutes) is reached, `status` exits 3
 even if the token cap cannot be measured, and the reason says the token cap is
 CANNOT TELL. It reads, in order: `--transcript PATH`; the session
 logs the hook recorded; the current run's `raw/` folder (what `collect-run.sh`
@@ -72,7 +72,7 @@ sessions included. It changes nothing when either is unknown.
 ### The hook (Claude Code only)
 
 Without the hook a cap is only a number the agent is asked to respect. With it,
-the cap is checked at every tool call. Merge
+the cap is checked at every tool call while the budget file can be read. Merge
 `hooks/claude-code-budget-hook.example.json` (a `PreToolUse` and a
 `PostToolUse` entry, matcher `*`) into the project's `.claude/settings.json` by
 hand; the installer does not add it.
@@ -91,16 +91,22 @@ hand; the installer does not add it.
   `python3 .clickthrough/bin/ct-risk.py gate` with `--base REF`. So the final
   verdict can still go through the risk gate (docs/risk.md).
 - While a cap is set, the hook also denies a Bash command, or a Write or Edit
-  path, whose text names `budget.json`, `budget-state.json` or
-  `ct-budget.py set`/`clear` (a plain substring check, any letter case). This
-  guards against accidents only: a command that spells those names another
-  way (a variable, a glob, another language, a moved or deleted folder) gets
-  past it. Raising or clearing the cap is the person's action, from their own
-  terminal.
+  path, whose text names `runs/budget.json`, `runs/budget-state.json` or
+  `ct-budget.py` followed by `set` or `clear` (a plain text check, any letter
+  case). This guards against accidents only: a command that spells those
+  names another way (a variable, a glob, a path relative to `runs/`, another
+  language, a moved or deleted folder) gets past it. Because it is plain text,
+  while a cap is set it also denies the product's own files whose path
+  contains `runs/budget.json`. Raising or clearing the cap is the
+  person's decision, made from their own terminal.
 - The hook finds the project by `.clickthrough/flows.yaml` or by
   `.clickthrough/runs/budget.json`, so moving `flows.yaml` does not switch the
   cap off. A missing budget file means no cap: the hook then counts nothing
-  and denies nothing.
+  and denies nothing. A budget file that exists but is a symlink, cannot be
+  read or is malformed is not treated as no cap: `status` says CANNOT TELL
+  (exit 2), the hook tells the agent once per session that the cap was not
+  checked, and `set` and `clear` refuse until a person fixes or deletes the
+  file.
 - If the Stop hook asks for flows to be rerun after the cap, those runs are
   denied; the note tells the agent to write `next.md` and end the session.
 - Reaching the cap is stopped work, never a pass. Stopping changes no flow

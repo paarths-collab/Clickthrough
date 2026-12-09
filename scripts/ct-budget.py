@@ -16,7 +16,8 @@ cap was set.
 
 `status` prints the counts and one state: within (exit 0), no cap set (exit 0),
 reached (exit 3), CANNOT TELL (exit 2: no log, a token kind the cap needs is
-not in the logs, or the logs are not in Claude Code's format). `--save` writes
+not in the logs, the logs are not in Claude Code's format, or the budget file
+exists but cannot be used). `--save` writes
 tokens, minutes and tokens_breakdown into the run's run.json, counting only log
 entries from the run's started_at on, and records what they cover
 (tokens_covers). It refuses (exit 2, nothing changed) when either is unknown.
@@ -29,7 +30,9 @@ decisions.md, and a few read-only commands (`ct-check.py`, `ct-budget.py
 status`, `ct-dashboard.py`, `ct.py status`, `ct-risk.py` and `ct-risk.py
 gate`, each with `--base REF` at most). The hook finds the project by
 .clickthrough/flows.yaml or .clickthrough/runs/budget.json; with no budget
-file there is no cap.
+file there is no cap. A budget file that exists but is a symlink, unreadable
+or malformed is not "no cap": `status` says CANNOT TELL, the hook says once
+per session that the cap was not checked, and `set` and `clear` refuse.
 
 The budget is a cooperative cap, not a security control. It stops an honest
 agent that keeps going by accident. It does not stop an agent or a person who
@@ -40,10 +43,12 @@ budget file's history; deleting the file or switching the hook off records
 nothing.
 
 While a cap is set, the hook also denies a Bash command, or a Write or Edit
-path, whose text names budget.json, budget-state.json or `ct-budget.py
-set`/`clear` (a plain substring check, any letter case). This guards against
-accidents only: a command that spells those names another way (a variable, a
-glob, another language, a moved or deleted folder) gets past it.
+path, whose text names runs/budget.json, runs/budget-state.json or
+`ct-budget.py` followed by `set` or `clear` (a plain text check, any letter
+case). This guards against accidents only: a command that spells those names
+another way (a variable, a glob, a path relative to runs/, another language,
+a moved or deleted folder) gets past it. Raising or clearing the cap is the
+person's decision, made from their own terminal.
 
 Reaching the cap is stopped work, never a pass: it changes no flow status and
 no verdict, and flows not run stay unrun. The counts are plain tokens from the
@@ -76,8 +81,9 @@ BUDGET, STATE, LOCK = 'budget.json', 'budget-state.json', 'budget-state.lock'
 THRESHOLDS = (50, 80, 100)
 GAP_SECONDS = 300
 NOT_PLAN = 'plain tokens counted from the session logs, not plan usage or money'
-RAISE = ('Only the person can raise or clear the cap, from their own terminal: '
+RAISE = ('Raising or clearing the cap is the person\'s decision, made from their own terminal: '
          'python3 .clickthrough/bin/ct-budget.py set ... --by "<who>"')
+MINUTES_BASIS = 'minutes are wall-clock minutes since the cap was set'
 COOPERATIVE = ('This is a cooperative cap, not a security control: it stops an honest agent that keeps going by '
                'accident, not an agent or person who decides to remove it (docs/budgets.md).')
 SUBAGENTS = ('Subagent usage counts once its log is on disk next to the session log; a subagent that is still '
@@ -133,11 +139,42 @@ def read_json(path):
     return data if isinstance(data, dict) else None
 
 
-def load_budget(root):
-    data = read_json(runs_dir(root) / BUDGET)
-    if not data or not (data.get('tokens_cap') or data.get('minutes_cap')):
-        return None
-    return data
+def is_number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and value == value \
+        and value not in (float('inf'), float('-inf'))
+
+
+def read_budget(root):
+    """(budget, problem). No budget file, or a cleared cap: (None, None), which means no cap. A file that exists but
+    is a symlink, unreadable or malformed: (None, why), so callers can say the cap was not checked."""
+    path = runs_dir(root) / BUDGET
+    if not os.path.lexists(path):
+        return None, None
+    if path.is_symlink():
+        return None, 'is a symlink'
+    try:
+        data = json.loads(path.read_text(encoding='utf-8'))
+    except (OSError, ValueError, UnicodeDecodeError) as exc:
+        return None, 'cannot be read as JSON (%s)' % type(exc).__name__
+    if not isinstance(data, dict):
+        return None, 'is not a JSON object'
+    tokens, minutes = data.get('tokens_cap'), data.get('minutes_cap')
+    if tokens is None and minutes is None:
+        return None, None
+    if tokens is not None and not (isinstance(tokens, int) and not isinstance(tokens, bool) and tokens > 0):
+        return None, 'has a tokens_cap that is not a positive whole number'
+    if tokens is not None and data.get('count') not in ct_usage.COUNTS:
+        return None, 'has a token cap whose count is not total or uncached'
+    if minutes is not None and not (is_number(minutes) and minutes > 0):
+        return None, 'has a minutes_cap that is not a positive number'
+    if not (is_number(data.get('counted_from')) and data['counted_from'] > 0):
+        return None, 'has no usable counted_from time'
+    return data, None
+
+
+def unreadable_text(problem):
+    return ('Clickthrough budget: .clickthrough/runs/budget.json exists but %s, so the cap was not checked. Fix or '
+            'delete it by hand (`ct-budget.py set` and `clear` refuse until then).' % problem)
 
 
 @contextlib.contextmanager
@@ -231,8 +268,9 @@ def cmd_set(root, args):
         raise Refused('--by is required: who set the cap, and where they said so')
     with locked(root):
         path = runs_dir(root) / BUDGET
-        if path.is_symlink():
-            raise Refused('%s is a symlink; refusing to write through it' % path)
+        problem = read_budget(root)[1]
+        if problem:
+            raise Refused('the budget file %s exists but %s; fix or delete it by hand first' % (path, problem))
         old = read_json(path) or {}
         active = bool(old.get('tokens_cap') or old.get('minutes_cap'))
         at = now()
@@ -266,6 +304,9 @@ def cmd_clear(root, args):
         raise Refused('--by is required: who cleared the cap, and where they said so')
     with locked(root):
         path = runs_dir(root) / BUDGET
+        problem = read_budget(root)[1]
+        if problem:
+            raise Refused('the budget file %s exists but %s; fix or delete it by hand' % (path, problem))
         old = read_json(path)
         if not old:
             print_safe('No budget is set; nothing changed.')
@@ -296,7 +337,7 @@ def status_logs(root, transcript, run_id):
 
 
 def cmd_status(root, args):
-    budget = load_budget(root)
+    budget, problem = read_budget(root)
     since = budget['counted_from'] if budget else None
     paths, where = status_logs(root, args.transcript, args.run_id)
     totals = ct_usage.analyse(paths, GAP_SECONDS, since) if paths else None
@@ -322,6 +363,9 @@ def cmd_status(root, args):
         else:
             state, code = 'within', EXIT_OK
         report['fractions'] = used['fractions']
+    elif problem:  # a budget file that exists but cannot be used is not "no cap"
+        state, code = 'CANNOT TELL', EXIT_CANNOT_TELL
+        report['reason'] = 'the budget file .clickthrough/runs/budget.json exists but %s; the cap is not checked' % problem
     else:
         state, code = 'no cap set', EXIT_OK
     report['state'] = state
@@ -395,7 +439,7 @@ def hook_root(cwd):
     """The project: the registry root ct-hook.py finds (.clickthrough/flows.yaml), or a nearer folder upward that
     holds .clickthrough/runs/budget.json, so a moved or missing flows.yaml does not switch the cap off."""
     base = Path(cwd or os.getcwd()).resolve()
-    by_budget = next((f for f in (base, *base.parents) if (runs_dir(f) / BUDGET).is_file()), None)
+    by_budget = next((f for f in (base, *base.parents) if os.path.lexists(runs_dir(f) / BUDGET)), None)
     try:
         spec = importlib.util.spec_from_file_location('ct_hook_for_budget', HERE / 'ct-hook.py')
         module = importlib.util.module_from_spec(spec)
@@ -426,13 +470,14 @@ def inside(root, raw, cwd):
 
 # The one guard the hook keeps while a cap is set: a plain, case-insensitive substring check on the text of a
 # Bash command or on the path a Write or Edit tool names. It is a guard against accidents only; a command that
-# spells the names another way (a variable, a glob, another language, a moved or deleted folder) gets past it.
-GUARDED_NAMES = (BUDGET, STATE)
-GUARDED_COMMAND = re.compile(r'ct-budget\.py\s+(?:set|clear)\b')
+# spells the names another way (a variable, a glob, a path relative to runs/, another language, a moved or
+# deleted folder) gets past it.
+GUARDED_NAMES = ('runs/' + BUDGET, 'runs/' + STATE)
+GUARDED_COMMAND = re.compile(r'ct-budget\.py(?:\s+\S+)*?\s+(?:set|clear)(?![^\s;&|)])')
 
 
 def names_budget(text):
-    """True when the text literally names the budget file, the budget state file or `ct-budget.py set|clear`."""
+    """True when the text literally names runs/budget.json, runs/budget-state.json or `ct-budget.py ... set|clear`."""
     if not isinstance(text, str):
         return False
     text = text.casefold()
@@ -521,11 +566,13 @@ def decide(root, event, reached, budget, used):
             return None
     if tool == 'Bash' and allowed_command(root, data.get('command'), cwd):
         return None
-    return ('Clickthrough budget reached: %s (%s, counted since %s). Tool %s is blocked: no more test runs, '
+    basis = ([NOT_PLAN] if budget.get('tokens_cap') else []) + ([MINUTES_BASIS] if budget.get('minutes_cap') else [])
+    return ('Clickthrough budget reached: %s (%s; counted since %s). Tool %s is blocked: no more test runs, '
             'shell commands, subagents or web tools. Write .clickthrough/next.md (what is left) and the run\'s '
             'report.md, then stop. If the Stop hook asks you to rerun flows, those runs are blocked by the budget: '
-            'write next.md and end the session; do not retry. %s'
-            % (used_text(budget, used), NOT_PLAN, iso(budget['counted_from']), tool or '(unknown)', RAISE))
+            'write next.md and end the session; do not retry. Reaching the cap is stopped work, not a pass. %s %s'
+            % (used_text(budget, used), '; '.join(basis), iso(budget['counted_from']), tool or '(unknown)', RAISE,
+               COOPERATIVE))
 
 
 def notes(budget, used, state):
@@ -550,7 +597,8 @@ def notes(budget, used, state):
             out.append('Clickthrough budget: the cap is reached: %s. Further test runs, shell commands and subagents '
                        'are blocked by the budget hook. Write .clickthrough/next.md (what is left) and the run\'s '
                        'report.md, then stop. If the Stop hook asks you to rerun flows, those runs are blocked by '
-                       'the budget: write next.md and end the session; do not retry. %s %s' % (what, RAISE, SUBAGENTS))
+                       'the budget: write next.md and end the session; do not retry. %s %s %s'
+                       % (what, RAISE, COOPERATIVE, SUBAGENTS))
         else:
             out.append('Clickthrough budget: %s. Finish the current flow, then write .clickthrough/next.md. %s'
                        % (what, SUBAGENTS))
@@ -571,8 +619,21 @@ def run_hook(stream):
     root = hook_root(event.get('cwd'))
     if root is None:
         return None
-    budget = load_budget(root)
-    if budget is None or not budget.get('counted_from'):
+    budget, problem = read_budget(root)
+    if problem:  # the file is there but unusable: say so once per session instead of switching the cap off silently
+        with locked(root):
+            state_path = runs_dir(root) / STATE
+            state = read_json(state_path) or {}
+            session = str(event.get('session_id') or event.get('transcript_path') or '')
+            noted = [s for s in state.get('noted_unreadable') or [] if isinstance(s, str)]
+            if session in noted:
+                return None
+            state['noted_unreadable'] = noted + [session]
+            write_json(state_path, state)
+        if name == 'PostToolUse':
+            return {'hookSpecificOutput': {'hookEventName': 'PostToolUse', 'additionalContext': unreadable_text(problem)}}
+        return {'systemMessage': unreadable_text(problem)}
+    if budget is None:  # no budget file, or a cleared cap: no cap
         return None
     with locked(root):
         state_path = runs_dir(root) / STATE
