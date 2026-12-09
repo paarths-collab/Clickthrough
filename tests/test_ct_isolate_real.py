@@ -58,6 +58,16 @@ def connect(host, port):
         s.close()
 attempt('outside', lambda: connect('192.0.2.1', 9))
 attempt('loopback', lambda: connect('127.0.0.1', urlsplit(os.environ['CT_BASE_URL']).port))
+def connect_unix(path):
+    s = socket.socket(socket.AF_UNIX)
+    s.settimeout(3)
+    try:
+        s.connect(path)
+        return 'connected'
+    finally:
+        s.close()
+# An agent-style Unix socket made by the test harness, listening, in a read: folder.
+attempt('unix_socket', lambda: connect_unix(os.environ['CT_FIXTURE_SOCKET']))
 def write_project():
     Path('written-by-test.txt').write_text('x')
     return 'written'
@@ -76,6 +86,7 @@ checks = [('credential file under HOME unreadable', seen['home_credentials'] == 
           ('hidden project file unreadable', seen['hidden_project_file'] == 'EPERM'),
           ('outside connect denied', seen['outside'] == 'EPERM'),
           ('loopback ' + expected_loopback, seen['loopback'] == expected_loopback),
+          ('Unix socket connect denied', seen['unix_socket'] == 'EPERM'),
           ('project not writable', seen['project_write'] == 'EPERM'),
           ('LaunchServices refused, so open cannot start apps or URLs', seen['launch_services'] == 'not found'),
           ('no secret seen', not seen['secret_seen'])]
@@ -109,6 +120,12 @@ class RealSandboxTest(unittest.TestCase):
         self.addCleanup(server.close)
         self.port = server.getsockname()[1]
         threading.Thread(target=self.accept, args=(server,), daemon=True).start()
+        self.socket_path = str(self.keys / 'agent.sock')
+        agent = socket.socket(socket.AF_UNIX)
+        agent.bind(self.socket_path)
+        agent.listen(8)
+        self.addCleanup(agent.close)
+        threading.Thread(target=self.accept, args=(agent,), daemon=True).start()
 
     @staticmethod
     def accept(server):
@@ -145,7 +162,7 @@ class RealSandboxTest(unittest.TestCase):
         return path
 
     def run_flow(self, network, keychain=None):
-        isolation = {'env': ['CT_FIXTURE_LOOPBACK', 'CT_FIXTURE_KEYCHAIN'], 'mechanism': 'sandbox-exec',
+        isolation = {'env': ['CT_FIXTURE_LOOPBACK', 'CT_FIXTURE_KEYCHAIN', 'CT_FIXTURE_SOCKET'], 'mechanism': 'sandbox-exec',
                      'network': network, 'hide': ['.env'], 'read': [str(self.keys)]}
         registry = {'version': 2, 'targets': [{'name': 'local', 'url': f'http://127.0.0.1:{self.port}',
                                                'data': 'writable-test', 'confirmed_by': 'fixture', 'isolation': isolation}],
@@ -154,7 +171,7 @@ class RealSandboxTest(unittest.TestCase):
         out = call(self.root, sys.executable, str(ROOT / 'scripts/ct-new-run.py'), '--project', str(self.root))
         run_id = Path(out.stdout.strip()).name
         env = {'HOME': str(self.home), 'CT_FIXTURE_LOOPBACK': 'connected' if network == 'loopback' else 'EPERM',
-               'CT_FIXTURE_KEYCHAIN': keychain or '', 'FAKE_SECRET': SENTINEL,
+               'CT_FIXTURE_KEYCHAIN': keychain or '', 'CT_FIXTURE_SOCKET': self.socket_path, 'FAKE_SECRET': SENTINEL,
                # TMPDIR outside /private/var/folders, as in many CI and agent shells: macOS still names the folder.
                'TMPDIR': str(self.keys.parent / 'alt-tmp') + '/'}
         (self.keys.parent / 'alt-tmp').mkdir(exist_ok=True)
@@ -172,6 +189,7 @@ class RealSandboxTest(unittest.TestCase):
         seen = json.loads((attempt / 'seen.json').read_text())
         self.assertEqual(receipt['status'], 'pass', json.dumps(seen) + out.stderr)
         self.assertEqual(seen['loopback'], 'connected')
+        self.assertEqual(seen['unix_socket'], 'EPERM')
         record = receipt['isolation']
         self.assertEqual((record['mechanism'], record['network']), ('sandbox-exec', 'loopback'))
         verified = record['verified']
@@ -201,7 +219,25 @@ class RealSandboxTest(unittest.TestCase):
         seen = json.loads((attempt / 'seen.json').read_text())
         self.assertEqual(receipt['status'], 'pass', json.dumps(seen) + out.stderr)
         self.assertEqual(seen['loopback'], 'EPERM')
+        self.assertEqual(seen['unix_socket'], 'EPERM')
         self.assertEqual(receipt['isolation']['verified']['loopback_connect'], 'denied (EPERM)')
+
+    def test_a_profile_file_changed_after_the_check_does_not_change_what_the_test_runs_under(self):
+        # A host step between the check and the test (a before probe, the app) can rewrite isolation.sb.
+        from unittest import mock
+        block = {'env': [], 'mechanism': 'sandbox-exec', 'network': 'none'}
+        pol = ct_isolate.policy({'targets': [{'name': 'local', 'isolation': block}]}, 'local')
+        attempt = self.root / 'attempt'
+        attempt.mkdir()
+        with mock.patch.dict(os.environ, {'HOME': str(self.home)}):
+            isolation = ct_isolate.Isolation(ct_isolate.resolve(pol, self.root, None))
+            argv, env = isolation.start(attempt, dict(os.environ), [sys.executable, '-I', '-S', '-c',
+                                        'import sys; open(sys.argv[1]).read()', str(self.home / '.aws/credentials')])
+        self.addCleanup(isolation.close)
+        (attempt / 'isolation.sb').write_text('(version 1)\n(allow default)\n')
+        out = subprocess.run(argv, env=env, cwd=self.root, capture_output=True, text=True, timeout=scaled(60))
+        self.assertNotEqual(out.returncode, 0, out.stdout)
+        self.assertIn('PermissionError', out.stderr)
 
     def test_doctor_reports_the_check_passing_here(self):
         self.run_flow('loopback')

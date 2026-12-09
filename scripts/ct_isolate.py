@@ -267,7 +267,10 @@ def _path(value, label, home, must_exist=True):
         raise ValueError(f'{label}: {value!r} is not an absolute path (after ~ is expanded)')
     if must_exist and not os.path.exists(expanded):
         raise ValueError(f'{label}: {value!r} does not exist')
-    return os.path.realpath(expanded)
+    real = os.path.realpath(expanded)
+    if UNSAFE_PATH.search(real):  # a link can point at a name the value itself does not show
+        raise ValueError(f'{label}: {value!r} resolves to a path with a quote, backslash or control character')
+    return real
 
 
 def resolve(pol, root, base_url, platform=None):
@@ -322,7 +325,7 @@ def resolve(pol, root, base_url, platform=None):
         if os.path.isabs(os.path.expanduser(value)):
             raise ValueError(f'isolation hide: {value!r} must be a path relative to the project')
         path = os.path.realpath(os.path.join(root_real, value))
-        if UNSAFE_PATH.search(value) or not _inside(path, root_real) or path == root_real:
+        if UNSAFE_PATH.search(value) or UNSAFE_PATH.search(path) or not _inside(path, root_real) or path == root_real:
             raise ValueError(f'isolation hide: {value!r} must name a path inside the project')
         plan['hide'].append(path)
     # The check runs this interpreter: when it lives under HOME it must be readable, and the record says so.
@@ -343,6 +346,10 @@ def resolve(pol, root, base_url, platform=None):
 
 
 def _quote(path):
+    # Every path reaches the profile through here, so none can close the string and add a rule.
+    if UNSAFE_PATH.search(path):
+        raise ValueError('a path for the sandbox profile contains a quote, backslash or control character, so the '
+                         'test was not run')
     return '"' + path + '"'
 
 
@@ -593,18 +600,23 @@ class Isolation:
         evidence = os.path.realpath(attempt)
         self.tmpdir = os.path.realpath(tempfile.mkdtemp(prefix='ct-isolated-'))
         child['TMPDIR'] = self.tmpdir + '/'
-        text = profile(plan, evidence, self.tmpdir)
         path = Path(evidence) / 'isolation.sb'
         try:
+            text = profile(plan, evidence, self.tmpdir)
+            # A copy for the record. The check and the test are given `text` itself (sandbox-exec -p), so
+            # nothing that changes this file between the check and the test changes what the test runs under.
             path.write_text(text, encoding='utf-8')
             params = check_params(plan, child, evidence, self.tmpdir)
-            observed = run_check(path, child, plan['root'], params)
+            observed = run_check(text, child, plan['root'], params)
             problems, verified = judge(plan, params, observed)
             if problems:
                 raise ValueError('isolation could not be shown, so the test was not run: ' + '; '.join(problems))
         except BaseException:
             path.unlink(missing_ok=True)
             self.close()
+            for stray in Path(evidence).glob('.ct-isolation-check-*'):  # left by a check that was stopped
+                with contextlib.suppress(OSError):
+                    stray.unlink()
             with contextlib.suppress(OSError):
                 os.rmdir(evidence)  # ct.py made it just before; nothing else is in it yet
             raise
@@ -629,7 +641,7 @@ class Isolation:
                        'not_isolated': [*(['network', UNIX_SOCKETS_OPEN] if network == 'not isolated' else []),
                                         *(['services on this machine reachable over loopback'] if network == 'loopback' else []),
                                         outside_files, *NOT_ISOLATED_SANDBOX, *NOT_ISOLATED_ALWAYS]}
-        return [SANDBOX_EXEC, '-f', str(path), '--', *command], child
+        return [SANDBOX_EXEC, '-p', text, '--', *command], child
 
     def close(self):
         if self.tmpdir:
@@ -637,9 +649,9 @@ class Isolation:
             self.tmpdir = None
 
 
-def run_check(profile_path, env, cwd, params):
+def run_check(text, env, cwd, params):
     payload = json.dumps({k: params[k] for k in ('paths', 'connect', 'mach', 'commands', 'writes')})
-    argv = [SANDBOX_EXEC, '-f', str(profile_path), '--', sys.executable, '-I', '-S', '-c', CHECK, payload]
+    argv = [SANDBOX_EXEC, '-p', text, '--', sys.executable, '-I', '-S', '-c', CHECK, payload]
     try:
         result = subprocess.run(argv, env=env, cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True, text=True,
                                 timeout=CHECK_TIMEOUT)
@@ -684,7 +696,8 @@ def doctor(root, target_name=None):
                     with tempfile.TemporaryDirectory() as folder:
                         try:
                             isolation.start(folder, dict(os.environ), ['true'])
-                            entry['check'] = 'passed'
+                            entry['check'] = ('passed' if isolation.plan['mechanism'] != 'env-only' else
+                                              'none: env-only runs no check (files and network not isolated)')
                             entry['record'] = isolation.record
                         finally:
                             isolation.close()

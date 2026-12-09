@@ -67,7 +67,9 @@ CT_BASE_URL`. macOS and Python may add `__CF_USER_TEXT_ENCODING` and
 `LC_CTYPE` inside the process.
 
 Under `sandbox-exec` the test also runs under a profile written for this
-attempt (`isolation.sb` in its evidence folder). The profile holds this
+attempt. A copy is kept as `isolation.sb` in its evidence folder; the check and
+the test are given the profile text itself (`sandbox-exec -p`), not that file,
+so a later change to the file does not change what they run under. The profile holds this
 machine's absolute paths, such as your home folder; `.clickthrough/runs/` is
 git-ignored, so check it before you share an evidence folder.
 
@@ -75,7 +77,7 @@ git-ignored, so check it before you share an evidence folder.
 |---|---|
 | Files | HOME (both `$HOME` and your account's home folder) and this user's temporary folders under `/private/var/folders` cannot be read, except `read:` paths. The folder is the one macOS names (`getconf DARWIN_USER_TEMP_DIR`), not `TMPDIR`. If macOS does not name it, it is not hidden, and the record says so under `not_isolated`. The project can be read, **including untracked files such as `.env`**, except `hide:` paths. Other places such as `/etc`, `/opt` and `/tmp` can still be read. |
 | Writes | Only the attempt's evidence folder (`CT_EVIDENCE_DIR`), a private `TMPDIR` made for this attempt and removed after it, `write:` paths, and `/dev/null`, `/dev/zero`, ttys and `/dev/fd`. The project cannot be written. |
-| Network | `loopback`: connections only to this machine. `none`: no outbound connections, this machine included. `unrestricted`: not isolated, **including Unix sockets**: a test can reach SSH, GPG and password-manager agents and Docker's socket even though variables such as `SSH_AUTH_SOCK` are withheld. Under `loopback` and `none` Unix sockets are blocked. |
+| Network | `loopback`: connections only to this machine. `none`: no outbound connections, this machine included. `unrestricted`: not isolated, **including Unix sockets**: a test can reach SSH, GPG and password-manager agents and Docker's socket even though variables such as `SSH_AUTH_SOCK` are withheld. Under `loopback` and `none` connecting to a Unix socket is denied (`EPERM`); this is shown by the test suite on macOS, not by the check before each test. |
 | macOS services | Lookups of `com.apple.SecurityServer` and `com.apple.securityd` (keychain), `com.apple.pasteboard.1` (clipboard), `com.apple.coreservices.launchservicesd` and every `com.apple.lsd.*` name (opening apps and URLs, which is what `open` uses) and `com.apple.coreservices.appleevents` are denied. |
 
 Use `loopback` for a local target. `loopback` with a target URL on another
@@ -87,7 +89,7 @@ not, so SSH, GPG and password-manager agents on this machine can be reached.
 
 Before each test, after the attempt folder and its profile are written, the
 runner runs a small Python check (`python3 -I -S`, the interpreter running
-`ct.py`) under **the same profile file and the same environment**. The run is
+`ct.py`) under **the same profile text and the same environment**. The run is
 refused, the profile and the empty attempt folder are removed, and nothing
 else runs unless the check shows all of these:
 
@@ -110,8 +112,9 @@ else runs unless the check shows all of these:
    privileged). Any other failure, such as 1102 (unknown service), shows
    nothing. A name this macOS does not have is listed under
    `service_names_not_present`, not as denied. No listed name may be reachable
-   inside. `security list-keychains` and `pbpaste` must exit nonzero (their
-   output is discarded). Asking LaunchServices which app opens `https` links
+   inside. `security list-keychains` and `pbpaste` must not succeed (exit 0);
+   a missing command or one that cannot start also counts, and the record
+   lists each answer under `commands_failed` (their output is discarded). Asking LaunchServices which app opens `https` links
    (a read-only question; nothing is opened) must be answered outside and
    refused inside, which shows `open` cannot start apps or URLs from the test.
 5. A write into the project fails; writes into the evidence folder and the
@@ -122,7 +125,10 @@ record lists that under `read_added_for_check`.
 
 What this shows: **this sandbox profile was checked before the test**, by a
 Python check run under it. The test itself is not checked; it runs under the
-profile that was checked, whose SHA-256 is in the receipt.
+profile text that was checked, whose SHA-256 is in the receipt. Paths that
+would put a quote, backslash or control character into the profile, including
+a `read:`, `write:` or `hide:` link that resolves to such a name, are refused
+before anything runs.
 
 ## The receipt record
 
@@ -246,6 +252,7 @@ python3 .clickthrough/bin/ct_isolate.py doctor --target local
 ```
 
 prints JSON: which mechanisms this machine has, the target's block, and
-whether the check passes here (run under a temporary evidence folder). It runs
+whether the check passes here (run under a temporary evidence folder). For an
+`env-only` target no check runs, and `check` says so instead of `passed`. It runs
 nothing from the product. Exit 0 when the block is valid and the check passed,
 1 otherwise.

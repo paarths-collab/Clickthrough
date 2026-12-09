@@ -287,6 +287,59 @@ class ResolveTest(unittest.TestCase):
         self.assertIsNone(isolation.tmpdir)
         self.assertEqual(list(self.root.glob('.ct-isolation-check-*')), [])
 
+    def test_a_link_whose_target_holds_a_quote_cannot_add_profile_rules(self):
+        # The value in flows.yaml looks innocent; the folder it resolves to closes the string and adds a rule.
+        bad = self.tmp / 'a")) (allow file-write* (regex #"victim$")) (allow file-write* (subpath "b'
+        bad.mkdir()
+        (self.tmp / 'innocent').symlink_to(bad)
+        self.refused('resolves to a path with a quote', write=[str(self.tmp / 'innocent')])
+        self.refused('resolves to a path with a quote', read=[str(self.tmp / 'innocent')])
+        (self.root / 'link').symlink_to(self.root / 'x"y')
+        self.refused('must name a path inside the project', hide=['link'])
+        # And every path that reaches the profile is checked there too, whatever its source.
+        with self.assertRaises(ValueError):
+            ct_isolate.profile(self.plan(), '/ev', '/tmp/a"b')
+
+    def test_the_check_and_the_test_run_the_profile_text_not_the_file(self):
+        # A host step between the check and the test (a before probe, the app) may rewrite isolation.sb;
+        # the test must still run under the text that was checked and hashed.
+        from unittest import mock
+        attempt = self.tmp / 'attempt'
+        attempt.mkdir()
+        seen = []
+        isolation = ct_isolate.Isolation(self.plan())
+        with mock.patch.object(ct_isolate, 'run_check', lambda text, *a: seen.append(text) or {}), \
+                mock.patch.object(ct_isolate, 'judge', lambda *a: ([], {})):
+            argv, _ = isolation.start(attempt, dict(os.environ), ['true'])
+        self.addCleanup(isolation.close)
+        (attempt / 'isolation.sb').write_text('(version 1)(allow default)')
+        self.assertEqual(argv[:2], [ct_isolate.SANDBOX_EXEC, '-p'])
+        self.assertEqual(argv[2], seen[0])
+        self.assertEqual(ct_isolate._sha256(argv[2]), isolation.record['profile_sha256'])
+        self.assertNotIn(str(attempt / 'isolation.sb'), argv)
+
+    def test_a_stopped_check_leaves_no_attempt_folder(self):
+        from unittest import mock
+        attempt = self.tmp / 'attempt'
+        attempt.mkdir()
+
+        def stopped(text, env, cwd, params):
+            # Killed between writing its probe file and removing it.
+            Path(params['writes'][1][1]).write_text('x')
+            raise ValueError('the check did not finish (TimeoutExpired)')
+        isolation = ct_isolate.Isolation(self.plan())
+        with mock.patch.object(ct_isolate, 'run_check', stopped), self.assertRaises(ValueError):
+            isolation.start(attempt, dict(os.environ), ['true'])
+        self.assertFalse(attempt.exists())
+
+    def test_doctor_claims_no_check_for_env_only(self):
+        (self.root / '.clickthrough').mkdir()
+        (self.root / '.clickthrough/flows.yaml').write_text(yaml.safe_dump(registry_with({'env': []})))
+        out = call(self.root, sys.executable, str(ROOT / 'scripts/ct_isolate.py'), 'doctor', '--project', str(self.root),
+                   '--target', 'local')
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertTrue(json.loads(out.stdout)['targets']['local']['check'].startswith('none: env-only runs no check'))
+
 
 def observed_ok(params):
     return {'env': params['expected_env'] + ['__CF_USER_TEXT_ENCODING'],
