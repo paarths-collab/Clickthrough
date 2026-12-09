@@ -572,6 +572,16 @@ class IgnoredTestValuesTest(unittest.TestCase):
             self.assertEqual(self.lines(root).count(self.LINE), 1)
             self.assertIn('already has ' + self.LINE, out.stdout)
 
+    def test_a_crlf_ignore_file_that_already_has_the_lines_gets_no_copies(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / '.gitignore').write_bytes(f'{self.LINE}\r\n.clickthrough/runs/\r\n'.encode())
+            out = install(root, 'claude')
+            self.assertEqual(out.returncode, 0, out.stderr)
+            self.assertIn('already has ' + self.LINE, out.stdout)
+            self.assertEqual(self.lines(root).count(self.LINE), 1)
+            self.assertEqual(self.lines(root).count('.clickthrough/runs/'), 1)
+
     def test_git_ignores_env_test_but_not_the_committed_example(self):
         if shutil.which('git') is None:
             self.skipTest('git is not installed')
