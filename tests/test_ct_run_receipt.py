@@ -216,6 +216,15 @@ class RealReceiptTest(unittest.TestCase):
             with self.subTest(name):
                 out = self.run_flow(env={name: value})
                 self.assertIn(name, self.receipt().get('binding_problem', ''), out.stderr)
+        # The command names the test file, so the next step is to unset the variable, not to change the command
+        # or to pass --suite-command.
+        out = self.run_flow(env={'PYTHONWARNINGS': 'ignore::urllib3.exceptions.InsecureRequestWarning'})
+        self.assertIn('Unset PYTHONWARNINGS and run again', out.stderr)
+        self.assertNotIn('--suite-command', out.stderr)
+        code, data = self.gate()
+        self.assertEqual(code, 2, data)
+        self.assertEqual(data['verdict'], 'CANNOT TELL (passes run in an environment that sets PYTHONWARNINGS, which can '
+                                          'load other code before the test: F1; rerun them with that variable unset)')
         out = self.run_flow(env={'PYTHONWARNINGS': 'ignore::DeprecationWarning'})
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertNotIn('binding_problem', self.receipt())
@@ -396,12 +405,12 @@ class RealReceiptTest(unittest.TestCase):
     def always_failing(self):
         (self.root / 'clickthrough-tests/F1.py').write_text("raise AssertionError('the real test ran and failed')\n")
 
-    def assert_unbound_pass(self, out, word):
+    def assert_unbound_pass(self, out, word, inherited=False):
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
         self.assertNotIn('the real test ran', (self.root / self.flow()['last_run']['result']).parent.joinpath(
             'output.txt').read_text())
         self.assertIs(self.receipt()['test_file_in_command'], False)
-        self.assertIn("does not name flow F1's test_file", out.stderr)
+        self.assertIn(f'Unset {word} and run again' if inherited else "does not name flow F1's test_file", out.stderr)
         self.assertIn(word, out.stderr)
         self.assertIn('docs/runner.md', out.stderr)
         code, data = self.gate()
@@ -484,7 +493,7 @@ class RealReceiptTest(unittest.TestCase):
         out = self.call(self.root, sys.executable, self.runner, 'run', '--flow', 'F1', '--run-id', self.run_id, '--target',
                         'local', '--environment', 'local fixture v1', '--update', '--', sys.executable,
                         'clickthrough-tests/F1.py', env={'PYTHONPATH': str(helper)})
-        self.assert_unbound_pass(out, 'PYTHONPATH')
+        self.assert_unbound_pass(out, 'PYTHONPATH', inherited=True)
 
     def test_a_runner_given_with_a_path_is_not_bound(self):
         # A file named python3 is whatever that file does: here it never runs the test. Only the interpreter
@@ -516,7 +525,7 @@ class RealReceiptTest(unittest.TestCase):
                                 '--target', 'local', '--environment', 'local fixture v1', '--update', '--',
                                 sys.executable, 'clickthrough-tests/F1.py', env={name: value})
                 if name == 'PYTHONOPTIMIZE':
-                    self.assert_unbound_pass(out, name)
+                    self.assert_unbound_pass(out, name, inherited=True)
                 else:
                     self.assertIn(name, out.stderr)
                     self.assertIs(self.receipt()['test_file_in_command'], False)

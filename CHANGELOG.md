@@ -173,6 +173,8 @@ a `__pycache__` folder, which no receipt hashes, can no longer change what ran;
 `PYTHONEXECUTABLE`, `_JAVA_OPTIONS`, `JDK_JAVA_OPTIONS`, `LD_AUDIT`,
 `DYLD_FRAMEWORK_PATH`, or a `PYTHONWARNINGS` filter naming a dotted category is
 not bound, like the other variables that load code before the test.
+A run left unbound by such a variable gets a runner warning and a verdict
+that say to unset it, not to change the command or pass `--suite-command`.
 `python3 -E` and `python3 -I` no longer bind: they make Python ignore that
 fresh cache folder and read an in-tree `__pycache__` again.
 

@@ -697,6 +697,8 @@ QUICK_CHECK_OPTIONS = ('--config', '--mode', '--image', '--output', '--compare',
 # run is still recorded and a failure still counts, but a pass does not (ct.py run --suite-command states
 # a command that runs every flow's test without naming it).
 BINDING_DOC = 'docs/runner.md ("Commands that count for a flow\'s test file")'
+# How a receipt's binding_problem starts when the command is bound but ct.py run inherited a variable that loads code.
+ENV_UNBOUND = 'the environment ct.py run was started in sets '
 PYTHON_NAME = re.compile(r'(python|pypy)(\d+(\.\d+)*)?(\.exe)?')
 # A leading `env NAME=VALUE ...` may only set these: none of them changes which code runs.
 BINDING_ENV = {'CI', 'FORCE_COLOR', 'NO_COLOR', 'TZ', 'LANG'}

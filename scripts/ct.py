@@ -27,7 +27,7 @@ try:
     from ct_core import (atomic_json, digest, identity, flow_digest, local_file, redact, SECRET_TEXT, ARTIFACT_TYPES,
                          EXECUTED, evidence_errors, read_registry, run_guard, assertion_problem, hash_artifacts, run_inputs, result_fields,
                          registry_lock, interrupts_held, unblock_interrupts, save_result_in_place, support_digest, NOT_CHECKED,
-                         command_binding, interpreter_word, content_digest, code_loading_env, test_imports, registry_shape_problem, BINDING_DOC, target_url, TRACE_RULES, trace_rules_problem, run_trace_rules)
+                         command_binding, interpreter_word, content_digest, code_loading_env, test_imports, registry_shape_problem, BINDING_DOC, ENV_UNBOUND, target_url, TRACE_RULES, trace_rules_problem, run_trace_rules)
     CORE_ERROR = None
 except (ImportError, SyntaxError) as exc:  # a damaged install: doctor reports it instead of a traceback
     CORE_ERROR = exc
@@ -423,10 +423,12 @@ def main():
     inherited = code_loading_env(os.environ)
     if binding_problem is None and inherited:
         # Set in the runner's own environment, these load other code before or instead of the test.
-        binding_problem = (f'the environment ct.py run was started in sets {", ".join(inherited)}, which can load '
-                           'other code before the test')
+        binding_problem = (f'{ENV_UNBOUND}{", ".join(inherited)}, which can load other code before the test')
     names_test = binding_problem is None
-    if not names_test and not args.suite_command:
+    if inherited and binding_problem.startswith(ENV_UNBOUND):
+        print(f'Clickthrough: warning: {binding_problem}, so a pass will not count toward READY. Unset '
+              f'{", ".join(inherited)} and run again ({BINDING_DOC})', file=sys.stderr)
+    elif not names_test and not args.suite_command:
         print(f'Clickthrough: warning: the command does not name flow {args.flow}\'s test_file {flow.get("test_file")} '
               f'in a form the gate binds ({binding_problem}), so a pass will not count toward READY (it does not show '
               f'that test ran). The accepted command shapes are in {BINDING_DOC}; if one suite command runs every '

@@ -21,7 +21,7 @@ and log a tool gap.
 import argparse
 import builtins
 from ct_core import (AGENT_REPORTED, BROWSER_CLOCK_ONLY, visual_flag_options, CAPTURE_TYPES, CATEGORIES, TRACE_RULES, trace_rules_outcome,
-                     trace_rules_problem, EXECUTED, command_binding, BINDING_DOC, content_digests, digest, redact, identity, evidence_errors,
+                     trace_rules_problem, EXECUTED, command_binding, BINDING_DOC, ENV_UNBOUND, content_digests, digest, redact, identity, evidence_errors,
                      executed_failures, item_pattern, load_review, local_file, match_pattern, unchecked_reasons,
                      observation, product_files, read_receipt, receipt_source, support_digests, surface_patterns)
 import hashlib
@@ -963,6 +963,7 @@ def main():
     unbound = []  # flows whose executed receipt does not record the test helpers it ran with (an error, from evidence_errors)
     flaky = []  # executed passes of a flow that also failed on the same product and test (docs/flaky.md)
     command_unbound = {}  # flow id -> the command of its executed pass, which does not name the flow's test file
+    env_unbound = {}  # flow id -> why: its pass ran in an environment that can load other code before the test
     suite_commands = []  # executed passes run with --suite-command: the command names no test file, by declaration
     failed_on_record = set()  # flows with an executed failure on record that observed something (any product)
     walk_captures = {}  # sha256 of a capture -> agent-reported passes that list it (one picture, two walks: warned)
@@ -1075,9 +1076,15 @@ def main():
                         suite_commands.append(fid)
                     else:
                         command_unbound[fid] = redact(receipt.get("command"))
-                        warn(f"{fid}: pass ran {command_unbound[fid]!r}, which does not name the flow's test file "
-                             f"{receipt.get('test_file')} in a form the gate binds ({redact(binding)}); it does not "
-                             f"show that test passed. The accepted command shapes are in {BINDING_DOC}")
+                        if str(binding).startswith(ENV_UNBOUND):
+                            # The command is fine; what ct.py run inherited is not.
+                            env_unbound[fid] = redact(binding)
+                            warn(f"{fid}: pass is not bound to its test: {redact(binding)}; it does not show that test "
+                                 f"passed. Rerun it with those variables unset ({BINDING_DOC})")
+                        else:
+                            warn(f"{fid}: pass ran {command_unbound[fid]!r}, which does not name the flow's test file "
+                                 f"{receipt.get('test_file')} in a form the gate binds ({redact(binding)}); it does not "
+                                 f"show that test passed. The accepted command shapes are in {BINDING_DOC}")
             if status == "pass" and sources.get(fid) == AGENT_REPORTED and receipt:
                 if receipt.get("walk_binding") is None:
                     warn(f"{fid}: walk not bound to the flow's steps: it was recorded before ct.py record asked for "
@@ -1948,10 +1955,20 @@ def main():
                            + "; rerun them with --target local, or accept them with --accept-deployed-target)")
         if ready and command_unbound:
             ready = False
-            listing = sorted(str(k) for k in command_unbound)
-            verdict = ("CANNOT TELL (passes from a command that does not run the flow's test file: "
-                       + ", ".join(listing[:10]) + (" ..." if len(listing) > 10 else "")
-                       + "; rerun them with the test file in the command)")
+            listing = sorted(str(k) for k in command_unbound if k not in env_unbound)
+            parts = []
+            if listing:
+                parts.append("passes from a command that does not run the flow's test file: "
+                             + ", ".join(listing[:10]) + (" ..." if len(listing) > 10 else "")
+                             + "; rerun them with the test file in the command")
+            if env_unbound:
+                names = sorted({v for why in env_unbound.values() for v in re.findall(r"\b[A-Z_][A-Z0-9_]+\b", why.split(
+                    " sets ", 1)[-1].split(", which", 1)[0])})
+                ids = sorted(env_unbound)
+                parts.append("passes run in an environment that sets " + ", ".join(names) + ", which can load other code "
+                             "before the test: " + ", ".join(ids[:10]) + (" ..." if len(ids) > 10 else "")
+                             + "; rerun them with " + ("that variable" if len(names) == 1 else "those variables") + " unset")
+            verdict = "CANNOT TELL (" + "; ".join(parts) + ")"
         elif ready and suite_commands:
             # A suite command does not show that the flow's own test ran. It counts only when a person accepts
             # that, and never for a flow that failed before (or proves a fixed bug): that is where a test that

@@ -225,8 +225,10 @@ imports that module at start), `PYTEST_ADDOPTS`, `PYTEST_PLUGINS`, `RUBYOPT`,
 `RUBYLIB`, `PERL5OPT`, `PERL5LIB`, `PERLLIB`, `JAVA_TOOL_OPTIONS`,
 `_JAVA_OPTIONS`, `JDK_JAVA_OPTIONS`, `GOFLAGS`, `LD_PRELOAD`, `LD_AUDIT`,
 `DYLD_INSERT_LIBRARIES`, `DYLD_LIBRARY_PATH` or `DYLD_FRAMEWORK_PATH`. The
-receipt records why as `binding_problem`. The test is started with no standard
-input. Left out on purpose: `LD_LIBRARY_PATH`, which many CI images and conda
+receipt records why as `binding_problem`, the runner warns to unset the
+variable, and the gate answers `CANNOT TELL (passes run in an environment that
+sets PYTHONWARNINGS, which can load other code before the test: F1; rerun them
+with that variable unset)`. The test is started with no standard input. Left out on purpose: `LD_LIBRARY_PATH`, which many CI images and conda
 environments set, and `PYTHONIOENCODING` and `PYTHONBREAKPOINT`, which load no
 test code on their own; refusing them would unbind ordinary setups.
 
