@@ -187,6 +187,18 @@ class CohortTest(unittest.TestCase):
                 self.assertFalse((self.dir / label).exists())
         self.assertEqual(self.requests(), [])
 
+    def test_budget_refusal_shows_the_arithmetic_and_the_numbers_that_fit(self):
+        code, err = self.cohort(cap='8', budget='30', out='round-caps')
+        self.assertEqual(code, 2)
+        self.assertIn('4 runs x 8 = 32 is more than 30', err)
+        self.assertIn('--max-run-usd 7.5 or less', err)
+        self.assertIn('--budget-usd 32 or more', err)
+        # A cap that does not divide evenly is rounded down to the cent, so it fits.
+        code, err = self.cohort(cap='7', budget='20', out='uneven')
+        self.assertEqual(code, 2)
+        self.assertIn('--max-run-usd 5 or less', err)
+        self.assertEqual(self.requests(), [])
+
     def test_dirty_pack_is_refused_or_recorded_as_unknown(self):
         with mock.patch.object(COHORT.BUILDER, 'revision_of', return_value=('a' * 40, True)):
             code, err = self.cohort(runs=1)

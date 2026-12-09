@@ -262,3 +262,6 @@ waiting for one. The Stop hook checks again when a shared test helper changes.
 `experiment/run-cost.py` no longer stops with a KeyError when the first thing
 the agent does is a Skill call; the time before that call is reported under
 "(before first skill)" with no messages and zero tokens.
+
+`experiment/run-cohort.py` says the arithmetic when the budget cannot cover
+every run at the cap, and names the largest cap and smallest budget that fit.

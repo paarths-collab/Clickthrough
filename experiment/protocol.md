@@ -246,7 +246,9 @@ harness, model, tokens, cost_usd, session_log}` (`session_log` optional;
 account is a default. The rules, the same as `scripts/ct-evals.py`:
 
 - It refuses to start (exit 2, nothing built or spent) when the budget
-  cannot cover every run at `--max-run-usd`, when a repeat audit lacks the
+  cannot cover every run at `--max-run-usd` (the message shows the sum and
+  the largest cap and smallest budget that fit; `--runs 2 --max-run-usd 8
+  --budget-usd 30` is refused because 4 x 8 = 32), when a repeat audit lacks the
   prior report or carried workspace, when the carried workspace has no
   manifest (its pack revision would be unknown), or when the pack has
   uncommitted changes (`--allow-dirty-pack` runs anyway and records the

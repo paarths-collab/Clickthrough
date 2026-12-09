@@ -86,8 +86,12 @@ def check_plan(args):
     needed = 2 * args.runs * args.max_run_usd
     if needed > args.budget_usd + 1e-9:
         # Refuse a cohort the budget cannot finish at the cap: a stop half way leaves unequal conditions.
-        raise Refused(f'--budget-usd {args.budget_usd:g} cannot cover {2 * args.runs} runs at '
-                      f'--max-run-usd {args.max_run_usd:g} ({needed:g} needed)')
+        # Say the arithmetic and the numbers that would fit; the cap is rounded down to the cent so it fits.
+        runs = 2 * args.runs
+        fits = math.floor(args.budget_usd / runs * 100 + 1e-6) / 100
+        raise Refused(f'--budget-usd {args.budget_usd:g} cannot cover {runs} runs at --max-run-usd '
+                      f'{args.max_run_usd:g}: {runs} runs x {args.max_run_usd:g} = {needed:g} is more than '
+                      f'{args.budget_usd:g}. Give --max-run-usd {fits:g} or less, or --budget-usd {needed:g} or more')
     if not shlex.split(args.runner):
         raise Refused('--runner is empty')
     if os.path.lexists(args.out):
