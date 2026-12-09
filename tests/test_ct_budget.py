@@ -38,7 +38,8 @@ class Project(unittest.TestCase):
         (self.root / '.clickthrough/runs/r1').mkdir(parents=True)
         (self.root / '.clickthrough/flows.yaml').write_text('version: 2\nflows: []\n')
         (self.root / '.clickthrough/runs/CURRENT').write_text('r1\n')
-        (self.root / '.clickthrough/runs/r1/run.json').write_text('{"run_id": "r1", "tokens": null}\n')
+        (self.root / '.clickthrough/runs/r1/run.json').write_text(json.dumps(
+            {'run_id': 'r1', 'started_at': stamp(-60), 'tokens': None}) + '\n')
         self.logs = self.root / 'logs'
         self.logs.mkdir()
 
@@ -234,6 +235,34 @@ class HookTest(Project):
         self.assertTrue(self.denied('Edit', file_path=str(Path.home() / '.claude/settings.json')))
         self.assertFalse(self.denied('Write', file_path='src/app.js', content='x'))
 
+    def test_before_the_cap_every_installed_script_is_read_only(self):
+        self.set_tokens(1000)
+        scripts = ('ct_core.py', 'ct_usage.py', 'ct-budget.py', 'ct-hook.py', 'ct-check.py', 'ct.py',
+                   'ct-dashboard.py', 'ct-new-run.py')
+        for name in scripts:
+            for tool in ('Write', 'Edit', 'MultiEdit'):
+                with self.subTest(tool=tool, name=name):
+                    self.assertTrue(self.denied(tool, file_path='.clickthrough/bin/' + name, content='x'))
+        self.assertTrue(self.denied('NotebookEdit', notebook_path='.clickthrough/bin/x.ipynb'))
+        self.assertTrue(self.denied('Write', file_path=str(self.root / '.clickthrough/bin/ct_core.py'), content='x'))
+
+    def test_before_the_cap_shell_commands_that_name_the_budget_or_write_into_bin_are_denied(self):
+        self.set_tokens(1000)
+        bin_ = '.clickthrough/bin/'
+        for command in ("sed -i '' s/x/y/ %sct-budget.py" % bin_, 'echo > %sct-hook.py' % bin_,
+                        'cat x > %sct_core.py' % bin_, 'cp evil.py %sct-check.py' % bin_,
+                        'echo x | tee %sct.py' % bin_, "sed -i 's/a/b/' %sct-dashboard.py" % bin_,
+                        'rm .clickthrough/runs/budget*', 'python3 %sct-budget.py' % bin_,
+                        'python3 %sct-budget.py set --tokens 9 --count total --by me' % bin_,
+                        'cat %sct-budget.py' % bin_):
+            with self.subTest(command=command):
+                self.assertTrue(self.denied('Bash', command=command))
+        for command in ('python3 %sct.py run --flow F1 > .clickthrough/runs/r1/out.log 2>&1' % bin_,
+                        'python3 %sct-budget.py status --json' % bin_, 'python3 %sct-check.py --json' % bin_,
+                        'npm test'):
+            with self.subTest(command=command):
+                self.assertFalse(self.denied('Bash', command=command))
+
     def test_a_log_without_usage_is_cannot_tell_and_never_denies(self):
         self.transcript = self.log('bare.jsonl', [assistant('a', stamp(1), usage=False)])
         self.set_tokens(10)
@@ -280,6 +309,35 @@ class HookTest(Project):
         saved = json.loads(run_json.read_text())
         self.assertEqual((saved['tokens'], saved['tokens_breakdown']['cache_read']), (14, 5))
         self.assertEqual(saved['minutes'], 1.0)
+        self.assertEqual(saved['tokens_covers']['from'], saved['started_at'])
+        self.assertEqual(saved['tokens_covers']['logs'], [str(self.logs / 'full.jsonl')])
+
+    def test_save_counts_only_what_came_after_the_run_started(self):
+        self.set_tokens(100000)
+        earlier = self.log('earlier.jsonl', [assistant('e', stamp(-7200), 500, 0, 0, 0),
+                                             assistant('f', stamp(-3700), 500, 0, 0, 0)])
+        self.hook('PostToolUse', 'Bash', transcript=earlier, command='x')  # a session from before this run
+        self.spend('a', 7)
+        self.hook('PostToolUse', 'Bash', command='x')
+        budget = json.loads((self.root / '.clickthrough/runs/budget.json').read_text())
+        budget['counted_from'] -= 3 * 3600  # the cap was set hours before this run
+        (self.root / '.clickthrough/runs/budget.json').write_text(json.dumps(budget))
+        status = json.loads(self.budget('status', '--json').stdout)
+        self.assertEqual(status['tokens']['total'], 6007)  # every session since the cap
+        result = self.budget('status', '--save')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        saved = json.loads((self.root / '.clickthrough/runs/r1/run.json').read_text())
+        self.assertEqual(saved['tokens'], 7)  # only this run
+        self.assertLess(saved['minutes'], 5)
+
+    def test_save_refuses_a_run_without_a_start_time(self):
+        run_json = self.root / '.clickthrough/runs/r1/run.json'
+        run_json.write_text('{"run_id": "r1"}\n')
+        full = self.log('full.jsonl', [assistant('a', stamp(1), 1, 2, 3, 4)])
+        result = self.budget('status', '--transcript', str(full), '--save')
+        self.assertEqual(result.returncode, 2)
+        self.assertIn('started_at', result.stderr)
+        self.assertEqual(run_json.read_text(), '{"run_id": "r1"}\n')
 
     def test_status_reads_the_run_raw_folder_when_nothing_else_is_known(self):
         raw = self.root / '.clickthrough/runs/r1/raw'

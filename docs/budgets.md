@@ -19,7 +19,9 @@ flow from a stable one, and a flaky flow is recorded as a failure
 
 ## A token or time cap: `ct-budget.py`
 
-The person sets the cap; the agent does not:
+The person decides the cap. The agent may record the first cap in the
+person's own words (`--by`, as the `ct-run` skill asks it to); after that only
+the person raises or clears it, from their own terminal:
 
 ```bash
 python3 .clickthrough/bin/ct-budget.py set --tokens 3000000 --count uncached --by "Sam, in chat"
@@ -52,7 +54,10 @@ log found, the logs do not report the kinds the cap counts, or they are not in
 Claude Code's format). It reads, in order: `--transcript PATH`; the session
 logs the hook recorded; the current run's `raw/` folder (what `collect-run.sh`
 copied). `status --save` writes `tokens`, `minutes` and `tokens_breakdown` into
-the run's `run.json`, and changes nothing when either is unknown.
+the run's `run.json`, counting only log entries from the run's `started_at` on,
+and records in `tokens_covers` which logs and which start it used. Minutes are
+wall-clock minutes between the first and last of those entries, gaps between
+sessions included. It changes nothing when either is unknown.
 
 ### The hook (Claude Code only)
 
@@ -72,9 +77,15 @@ hand; the installer does not add it.
   `--require-review` or `--stage NAME`; `python3 .clickthrough/bin/ct-budget.py status`
   with `--json` or `--save`; `python3 .clickthrough/bin/ct-dashboard.py`;
   `python3 .clickthrough/bin/ct.py status` with `--json`.
-- While a cap is set, the agent may not run `ct-budget.py set` or `clear`, or
-  edit the budget files, this script or Claude Code's settings files. Raising
-  the cap is the person's action, from their own terminal.
+- While a cap is set, the hook denies the Write and Edit tools on the budget
+  files, on everything in `.clickthrough/bin/` (the hook imports some of those
+  scripts and allows others at the cap) and on Claude Code's settings files. It
+  also denies shell commands that name those files, run `ct-budget.py` other
+  than `status`, or plainly write into `.clickthrough/bin/` (`>`, `cp`, `mv`,
+  `rm`, `tee`, `sed -i` and the like). That shell check reads the command text
+  only: before the cap, a command that hides the names (string building,
+  another language) can still change or remove them. Raising the cap is the
+  person's action, from their own terminal.
 - If the Stop hook asks for flows to be rerun after the cap, those runs are
   denied; the note tells the agent to write `next.md` and end the session.
 - Stopping changes no flow status. Flows not run stay unrun, so the gate says

@@ -17,8 +17,9 @@ cap was set.
 `status` prints the counts and one state: within (exit 0), no cap set (exit 0),
 reached (exit 3), CANNOT TELL (exit 2: no log, a token kind the cap needs is
 not in the logs, or the logs are not in Claude Code's format). `--save` writes
-tokens, minutes and tokens_breakdown into the run's run.json and refuses
-(exit 2, nothing changed) when either is unknown.
+tokens, minutes and tokens_breakdown into the run's run.json, counting only log
+entries from the run's started_at on, and records what they cover
+(tokens_covers). It refuses (exit 2, nothing changed) when either is unknown.
 
 `hook` counts the session's log at each tool call. At 50%, 80% and 100% of a
 cap it tells the agent once. Once a cap is reached it denies tool calls that
@@ -26,9 +27,12 @@ start more work (shell commands, subagents, web and MCP tools) and allows
 reading, writing .clickthrough/next.md and the current run's report.md and
 decisions.md, and a few read-only commands (`ct-check.py`, `ct-budget.py
 status`, `ct-dashboard.py`, `ct.py status`). While a cap is set it also denies
-the agent's own attempts to set or clear the cap or to edit the budget files,
-the hook settings or this script: only the person raises a cap, from their own
-terminal.
+Write and Edit tools on the budget files, everything in .clickthrough/bin/ and
+the Claude Code settings, and shell commands that plainly name them, run
+`ct-budget.py` other than `status`, or write into .clickthrough/bin/. The shell
+check reads the command text only: a command that hides the names can still
+change them before the cap. The agent may record the first cap in the person's
+words; only the person raises or clears it, from their own terminal.
 
 This is a stop at tool boundaries for a cooperating agent in Claude Code. It is
 not a security boundary: a person can switch the hook off, and anything that
@@ -303,7 +307,7 @@ def cmd_status(root, args):
         state, code = 'no cap set', EXIT_OK
     report['state'] = state
     if args.save:
-        saved = save_run(root, args.run_id, totals)
+        saved = save_run(root, args.run_id, paths)
         if saved:
             print_safe('ct-budget: %s; run.json was not changed' % saved, sys.stderr)
             code = EXIT_CANNOT_TELL
@@ -332,21 +336,30 @@ def cmd_status(root, args):
     return code
 
 
-def save_run(root, run_id, totals):
-    """Write the counts into run.json; a reason string when refused."""
+def save_run(root, run_id, paths):
+    """Write the run's own counts into run.json (log entries at or after its started_at); a reason when refused."""
     run_id = run_id or current_run(root)
     if not run_id:
         return 'no current run (runs/CURRENT) and no --run-id'
     path = runs_dir(root) / run_id / 'run.json'
-    if not totals or totals.get('total') is None or totals.get('wall_minutes') is None:
-        return 'tokens or minutes are unknown in these logs'
     data = read_json(path)
     if data is None:
         return 'cannot read %s' % path
+    started = ct_usage.parse_time(data.get('started_at')) if isinstance(data.get('started_at'), str) else None
+    if started is None:
+        return 'run.json has no readable started_at, so the run\'s share of the logs is unknown'
+    totals = ct_usage.analyse(paths, GAP_SECONDS, started) if paths else None
+    if not totals or totals.get('total') is None or totals.get('wall_minutes') is None:
+        return 'tokens or minutes since the run started are unknown in these logs'
     data['tokens'] = totals['total']
     data['minutes'] = totals['wall_minutes']
     data['tokens_breakdown'] = {kind: totals[kind] for kind in ct_usage.KINDS}
     data['tokens_breakdown']['definition'] = 'total = input + output + cache_creation + cache_read'
+    data['tokens_covers'] = {
+        'from': data['started_at'], 'logs': [str(p) for p in paths],
+        'note': ('assistant messages in these logs at or after the run started; minutes are wall-clock minutes '
+                 'between the first and last log entry since then, gaps between sessions included. A session of '
+                 'other work in the same logs after the run started is counted too.')}
     try:
         write_json(path, data)
     except (OSError, Refused) as exc:
@@ -385,16 +398,32 @@ def inside(root, raw, cwd):
 
 
 def protected(rel):
-    return rel in ('.clickthrough/runs/' + BUDGET, '.clickthrough/runs/' + STATE, '.clickthrough/runs/' + LOCK,
-                   '.clickthrough/bin/ct-budget.py', '.clickthrough/bin/ct_usage.py', '.clickthrough/bin/ct-hook.py',
-                   '.claude/settings.json', '.claude/settings.local.json')
+    """The budget files, every installed script (the hook imports some and allows others at the cap) and the
+    Claude Code settings."""
+    return (rel.startswith('.clickthrough/bin/') or rel.startswith('.clickthrough/runs/budget')
+            or rel in ('.claude/settings.json', '.claude/settings.local.json'))
+
+
+BUDGET_WORDS = ('runs/budget', BUDGET, 'budget-state', 'ct_usage.py', 'ct_core.py', 'ct-hook.py', '.claude/settings')
+WRITE_START = re.compile(r'\s*(?:sudo\s+)?(?:cp|mv|rm|ln|tee|chmod|chown|truncate|install|rsync|dd|touch|unlink)\b')
 
 
 def touches_budget(command):
+    """True for a shell command that names the budget files, the hook's own scripts or the settings, runs
+    ct-budget.py other than `status`, or plainly writes into .clickthrough/bin/. A heuristic on the text: a
+    command that hides the names (variables, string building, another language) is not caught."""
     text = command if isinstance(command, str) else ''
-    if re.search(r'ct-budget\.py\b.*\b(set|clear)\b', text, re.S):
+    if any(word in text for word in BUDGET_WORDS):
         return True
-    return any(word in text for word in (BUDGET, 'budget-state', 'ct_usage.py', '.claude/settings'))
+    if any(not re.match(r'\s+status\b', text[m.end():]) for m in re.finditer(r'ct-budget\.py', text)):
+        return True
+    for part in re.split(r'[|;&\n]', text):
+        if '.clickthrough/bin/' not in part:
+            continue
+        if (WRITE_START.match(part) or re.search(r'>\s*[\'"]?[^\s\'"]*\.clickthrough/bin/', part)
+                or re.search(r'\b(?:sed|perl)\s+(?:-\S+\s+)*-[A-Za-z]*i', part)):
+            return True
+    return False
 
 
 def bin_script(root, raw, cwd):
@@ -464,7 +493,8 @@ def decide(root, event, reached, budget, used):
                 return ('Clickthrough budget: %s is part of the budget the person set. The agent may not change it; '
                         % rel) + RAISE
         if tool == 'Bash' and touches_budget(data.get('command')):
-            return 'Clickthrough budget: the agent may not set, clear or edit the budget. ' + RAISE
+            return ('Clickthrough budget: the agent may not set, clear or edit the budget, the installed scripts or '
+                    'the hook settings while a cap is set. ' + RAISE)
         return None
     if tool in READ_ONLY_TOOLS:
         return None
