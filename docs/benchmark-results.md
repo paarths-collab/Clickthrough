@@ -60,8 +60,12 @@ How the columns were counted:
   by price. They match the `usage` that the CLI reported.
   - Almost all tokens are cache reads, which is why runs that read about
     1.5 to 1.9 million tokens took only 2 to 3 minutes.
-  - The extra tokens in the skills runs are mostly reads of the pack's
-    instructions.
+  - The skills runs took more turns: 23 and 20 assistant messages, against
+    9 and 8 for baseline. Every turn reads the whole conversation again
+    from the cache, so most of the extra tokens come from the extra turns.
+    The pack's own text was a small part of the conversation: the skill's
+    instructions (about 13 KB) and the start of `.clickthrough/guide.md` in
+    one command's output.
 - **Wall minutes** is the time of the runner call, as the protocol defines it.
   The session logs span a little less (2.12, 2.67, 1.29 and 2.85 minutes),
   because they leave out starting and stopping the session.
