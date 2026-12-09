@@ -69,8 +69,7 @@ By hand: merge the contents of `hooks/claude-code-stop-hook.example.json` into
         "hooks": [
           {
             "type": "command",
-            "command": "python3",
-            "args": ["${CLAUDE_PROJECT_DIR}/.clickthrough/bin/ct-hook.py"],
+            "command": "python3 \"$CLAUDE_PROJECT_DIR/.clickthrough/bin/ct-hook.py\" || echo '{\"systemMessage\": \"Clickthrough Stop hook: .clickthrough/bin/ct-hook.py did not run, so changes are unverified (cannot tell). Not blocked.\"}'",
             "timeout": 60
           }
         ]
@@ -80,8 +79,22 @@ By hand: merge the contents of `hooks/claude-code-stop-hook.example.json` into
 }
 ```
 
-`args` makes this the documented "exec form" (no shell, no quoting problems
-with the project path). `timeout` is in seconds.
+The command runs through a shell so that it can fail open. Claude Code treats
+exit code 2 from a `Stop` hook as a block and feeds standard error to the
+agent (hooks reference, exit code 2 behavior), and `python3` itself exits 2
+when it cannot open a script. So without the guard, a missing or deleted
+`ct-hook.py` (a clone where the pack is not installed, a removed
+`.clickthrough/bin/`) would send the agent back with python's "can't open
+file" error. With `|| echo ...`, any failure to run the script answers with a
+`systemMessage` that says the changes are unverified (cannot tell) and does not
+block. The hook itself always exits 0, so a real block still reaches the agent.
+The Cursor and Codex examples use the same guard
+([integrations.md](integrations.md)). The project path is quoted for the shell.
+`timeout` is in seconds.
+
+An entry that an earlier version of the installer wrote (`"command": "python3"`
+with `"args"`) is left as it is: the installer adds nothing when a `Stop` hook
+already names `ct-hook.py`. Replace it with the entry above by hand.
 
 ## Which project it checks
 

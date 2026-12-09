@@ -5,8 +5,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3",
-            "args": ["${CLAUDE_PROJECT_DIR}/.clickthrough/bin/ct-hook.py"],
+            "command": "python3 \"$CLAUDE_PROJECT_DIR/.clickthrough/bin/ct-hook.py\" || echo '{\"systemMessage\": \"Clickthrough Stop hook: .clickthrough/bin/ct-hook.py did not run, so changes are unverified (cannot tell). Not blocked.\"}'",
             "timeout": 60
           }
         ]

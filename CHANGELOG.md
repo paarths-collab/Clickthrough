@@ -269,3 +269,10 @@ A new run's `decisions.md` now starts as `templates/decisions.md` (the header
 and the fixed entry format the guide asks for) instead of the header line alone.
 `ct-new-run.py` uses the project's `.clickthrough/templates/decisions.md` and
 falls back to the pack's copy.
+
+The Claude Code Stop hook example (and so `install.sh --with-hook`) now runs
+`ct-hook.py` through a shell with `|| echo` a "cannot tell, not blocked"
+message, as the Cursor and Codex examples do. Before, a missing script made
+`python3` exit 2, which Claude Code treats as a block, so the agent was sent
+back with python's error. An entry written by an earlier install is not
+replaced.
