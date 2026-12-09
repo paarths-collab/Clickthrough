@@ -1,5 +1,6 @@
 """Tests for `ct-env.py clock` and `ct-env.py job` (scripts/ct_env_clock.py)."""
 from datetime import datetime, timezone
+import fcntl
 import json
 from pathlib import Path
 import sys
@@ -125,6 +126,56 @@ class ClockTest(unittest.TestCase):
         wide = self.recipe.ct('clock', 'advance', '5d')
         self.assertEqual(wide.returncode, 1, wide.stdout)
         self.assertIn('seam_reports_target: false', wide.stdout)
+
+    def test_a_slow_set_that_does_nothing_cannot_tell(self):
+        """A slow run.clock.set widens the allowed error; a clock that did not move must not pass as on target."""
+        self.recipe.run['clock']['set'] = self.recipe.script('slow_noop_set.py', 'import time\ntime.sleep(3)\n')
+        self.recipe.run['clock']['tolerance'] = '1s'
+        self.recipe.save()
+        self.ok('up')
+        result = self.recipe.ct('clock', 'advance', '3s')
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn('seam_reports_target: false', result.stdout)
+        self.assertIn('cannot tell', result.stdout)
+        record = self.recipe.record('local-clock.json')
+        self.assertIs(record['seam_reports_target'], False)
+        self.assertAlmostEqual(self.offset(), 0, delta=2)
+
+    def test_a_slow_real_that_does_nothing_cannot_tell(self):
+        self.recipe.run['clock']['tolerance'] = '1s'
+        self.recipe.save()
+        self.ok('up')
+        self.ok('clock', 'advance', '3s')
+        self.recipe.script('clickthrough-tests/stack/set_time.py', (
+            'import os, sys, time\nif os.environ["CT_CLOCK_TO"] == "real":\n    time.sleep(3)\n    sys.exit(0)\n'
+            + (self.recipe.root / 'clickthrough-tests/stack/set_time.py').read_text()))
+        result = self.recipe.ct('clock', 'real')
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn('cannot tell', result.stdout)
+        self.assertEqual(self.recipe.record('local-clock.json')['moved'], 'cannot tell')
+        self.assertIn('may still be moved', self.ok('down').stdout)
+
+    def test_real_on_a_clock_already_at_real_time_is_not_cannot_tell(self):
+        self.ok('up')
+        self.ok('clock', 'real')
+        self.assertIs(self.recipe.record('local-clock.json')['moved'], False)
+
+    def test_clock_now_and_status_do_not_run_the_now_command_while_the_lock_is_held(self):
+        self.recipe.run['clock']['now'] = self.recipe.script('now_marker.py', 'open("now-ran", "w")\n')
+        self.recipe.save()
+        self.ok('up')
+        lock = self.recipe.root / '.clickthrough/runs/env/local.lock'
+        with open(lock, 'a') as handle:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            result = self.recipe.ct('clock', 'now')
+            status = json.loads(self.recipe.ct('status').stdout)['clock']
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn('holds this target', json.loads(result.stdout)['detail'])
+        self.assertEqual(status['live_offset_s'], 'cannot tell')
+        self.assertIn('holds this target', status['detail'])
+        self.assertFalse((self.recipe.root / 'now-ran').exists())
+        self.recipe.ct('clock', 'now')
+        self.assertTrue((self.recipe.root / 'now-ran').exists())
 
     def test_clock_now_runs_an_argument_array_only_after_the_host_check(self):
         self.recipe.run['clock']['now'] = self.recipe.script('now_marker.py', 'open("now-ran", "w")\n')

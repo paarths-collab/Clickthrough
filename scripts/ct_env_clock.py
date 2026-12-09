@@ -9,8 +9,12 @@ and run a declared scheduled job on demand.
 
 `seam_reports_target: true` means the time the product reports through run.clock.now moved to the requested
 time. It does not show that every part of the product uses that clock; only a flow's outcome shows that.
-A move must be more than twice run.clock.tolerance, or an unmoved clock would also read as on target.
+A move must be more than twice run.clock.tolerance, or an unmoved clock would also read as on target. After
+the move, a read-back that is also within reach of where an unmoved clock would be now (for example because
+run.clock.set took a long time) is `cannot tell`, reported as seam_reports_target: false.
 After `real`, `moved` stays true (or `cannot tell`) until the read-back shows real time.
+`clock now` and `status` run an argument-array run.clock.now only when no other ct-env command holds the
+target's lock; otherwise they report `cannot tell`.
 Every move and job run is appended to .clickthrough/runs/env/<target>-clock.jsonl.
 """
 import contextlib
@@ -163,13 +167,54 @@ def read_now(env, stack, cfg):
     return parse_reported(log.read_text(errors='replace'))
 
 
+def reading(env, stack, cfg):
+    """(server time, host time just after it was read), as a baseline for move(). Raises CannotTell."""
+    server = read_now(env, stack, cfg)
+    return server, datetime.now(timezone.utc)
+
+
+def unlocked_read(env, stack, cfg):
+    """read_now for commands that run without the target's lock (`clock now`, `status`). An argument-array
+    run.clock.now runs a project command and writes its log, so it runs only when no other ct-env command holds
+    the lock. Raises CannotTell."""
+    if isinstance(cfg['now'], str):
+        return read_now(env, stack, cfg)
+    try:
+        handle = stack.lock()
+    except env.EnvError:
+        raise CannotTell('cannot tell the server time: another ct-env command holds this target\'s lock, so '
+                         'run.clock.now was not run')
+    try:
+        return read_now(env, stack, cfg)
+    finally:
+        handle.close()
+
+
+def recorded_baseline(stack):
+    """(server time, host time) from the last recorded move, or None."""
+    record = read_json(paths(stack)[0])
+    offset = record.get('offset_from_host_s') if isinstance(record, dict) else None
+    if not isinstance(offset, (int, float)) or isinstance(offset, bool):
+        return None
+    host = datetime.now(timezone.utc)
+    return host + timedelta(seconds=offset), host
+
+
 def paths(stack):
     return stack.dir / f'{stack.name}-clock.json', stack.dir / f'{stack.name}-clock.jsonl'
 
 
-def move(env, stack, cfg, target, requested):
+def move(env, stack, cfg, target, requested, baseline=None):
     """Run run.clock.set toward `target` (None: real time) and read the clock back. Returns the record.
+    `baseline` is (server time, host time) read just before, from reading(); for `real` without one, the clock
+    is read here first, or the last recorded offset is used. The read-back counts as on target only when it is
+    within reach of the target and cannot also be explained by a clock that did not move.
     Assumes the caller holds the target's lock."""
+    if baseline is None and target is None:
+        try:
+            baseline = reading(env, stack, cfg)
+        except CannotTell:
+            baseline = recorded_baseline(stack)
     started = time.monotonic()
     code, log = run_command(env, stack, 'clock-set', cfg['set'], {'CT_CLOCK_TO': iso(target) if target else 'real'},
                             SET_TIMEOUT)
@@ -189,11 +234,23 @@ def move(env, stack, cfg, target, requested):
             host = datetime.now(timezone.utc)
             slack = cfg['tolerance_s'] + (time.monotonic() - started)
             goal = target or host
+            on_target = abs((after - goal).total_seconds()) <= slack
+            unmoved = None
+            if baseline is not None:
+                server_before, host_before = baseline
+                already = abs((server_before - host_before).total_seconds()) <= cfg['tolerance_s']
+                if not (target is None and already):  # a clock already at real time needs no move to read real
+                    unmoved = server_before + (host - host_before)
+            ambiguous = on_target and unmoved is not None and abs((after - unmoved).total_seconds()) <= slack
             record.update(server_after=iso(after), offset_from_host_s=round((after - host).total_seconds(), 1),
-                          seam_reports_target=abs((after - goal).total_seconds()) <= slack)
+                          seam_reports_target=on_target and not ambiguous)
             if target is None:
-                record['moved'] = not record['seam_reports_target']
-            if not record['seam_reports_target']:
+                record['moved'] = 'cannot tell' if ambiguous else not on_target
+            if ambiguous:
+                record['reason'] = (f'cannot tell: run.clock.set and the read-back took {slack - cfg["tolerance_s"]:.1f}s, '
+                                    f'so a clock that did not move would also read within {slack:.1f}s of the '
+                                    'requested time')
+            elif not on_target:
                 record['reason'] = 'run.clock.now does not report the requested time after run.clock.set'
     last, history = paths(stack)
     write_json(last, record)
@@ -221,7 +278,7 @@ def cmd_clock(env, stack, args):
     if args.verb == 'now':
         host = datetime.now(timezone.utc)
         try:
-            server = read_now(env, stack, cfg)
+            server = unlocked_read(env, stack, cfg)
         except CannotTell as exc:
             env.say(json.dumps({'host_time': iso(host), 'server_time': 'cannot tell', 'detail': str(exc)}, indent=2))
             return 1
@@ -246,14 +303,14 @@ def cmd_clock(env, stack, args):
         except ValueError as exc:
             raise Refusal(f'clock {args.verb}: {exc}')
         try:
-            before = read_now(env, stack, cfg)
+            before, host_before = reading(env, stack, cfg)
         except CannotTell as exc:
             raise Refusal(f'{exc}; nothing was moved')
         if target is None:
             target = before + timedelta(milliseconds=ms)
         if not distinguishable(cfg, target - before):
             raise Refusal(too_loose(cfg, target - before) + '; nothing was moved')
-        record = move(env, stack, cfg, target, f'{args.verb} {args.value}')
+        record = move(env, stack, cfg, target, f'{args.verb} {args.value}', (before, host_before))
     report(env, record)
     return 0 if record['seam_reports_target'] else 1
 
@@ -275,7 +332,7 @@ def live_status(env, stack):
         out['live_offset_s'] = 'not read: ct-env has not started the stack'
     else:
         try:
-            out['live_offset_s'] = round((read_now(env, stack, cfg) - datetime.now(timezone.utc)).total_seconds(), 1)
+            out['live_offset_s'] = round((unlocked_read(env, stack, cfg) - datetime.now(timezone.utc)).total_seconds(), 1)
         except CannotTell as exc:
             out['live_offset_s'] = 'cannot tell'
             out['detail'] = str(exc)

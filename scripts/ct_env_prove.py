@@ -152,7 +152,7 @@ def prove(env, stack, args):
                 raise Stop()
         if clock:
             try:
-                before = ct_env_clock.read_now(env, stack, clock)
+                before, host_before = ct_env_clock.reading(env, stack, clock)
             except ct_env_clock.CannotTell as exc:
                 notes.append(f'clock: {exc}')
                 raise Stop()
@@ -161,7 +161,8 @@ def prove(env, stack, args):
                 notes.append('clock: ' + ct_env_clock.too_loose(clock, distance) + '; the clock was not moved')
                 raise Stop()
             moved = True
-            forward = ct_env_clock.move(env, stack, clock, before + distance, 'advance 1d (prove)')
+            forward = ct_env_clock.move(env, stack, clock, before + distance, 'advance 1d (prove)',
+                                       (before, host_before))
             back = ct_env_clock.move(env, stack, clock, None, 'real (prove)')
             moved = not back['seam_reports_target']
             props['clock_seam_reports_target'] = 'yes' if forward['seam_reports_target'] and back['seam_reports_target'] else 'no'
