@@ -374,7 +374,8 @@ def summarize(rows, split_of=None, exclusions=None):
     output = [{k: v for k, v in c.items() if k != '_rows'} for c in summaries]
     output.extend(pooled_repeats(summaries))
     if exclusions is not None:
-        output.insert(0, {'audit': 'exclusions', 'comparison_ready': False,
+        # Every run the audit excluded, scored or not: excluded runs are published, never dropped.
+        output.insert(0, {'audit': 'exclusions',
                           'excluded': [dict(v, run_id=k) for k, v in sorted(excluded_ids.items())]})
     return output
 

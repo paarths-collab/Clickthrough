@@ -7,7 +7,10 @@
 #       minute. slow: everything else, mostly modules that start many
 #       processes, servers or installs.
 # With no option, scripts/verify runs both tiers. Re-time before moving a module.
+fast test_audit_run
 fast test_benchmark_workflow
+fast test_blind_score
+fast test_claude_runner
 fast test_collect_run
 fast test_ct_approve
 fast test_ct_approve_list
@@ -34,6 +37,8 @@ fast test_ct_trace_rules
 fast test_ct_visual
 fast test_demo_docs
 fast test_doc_references
+fast test_egress_proxy
+fast test_estimate_budget
 fast test_exit_codes
 fast test_install_python
 fast test_pack_workflow
@@ -47,8 +52,10 @@ fast test_support
 fast test_verify
 fast test_verify_installer
 fast test_workflow_pins
+slow test_benchmark_pipeline
 slow test_ci_guard_template
 slow test_ci_template
+slow test_clickthrough_bench
 slow test_ct_adopt
 slow test_ct_affected
 slow test_ct_affected_gate
