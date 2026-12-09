@@ -16,9 +16,13 @@ Configuration comes from the environment only, never from an argument:
 Without --send it is a dry run: no token is made and nothing is sent. With --send it signs
 a JWT with the `openssl` command, asks GitHub for an installation token limited to one
 repository and to checks and commit statuses, hands that token to ct-github.py through its
-environment (every token variable it reads; any other token is removed), and revokes the
-token when ct-github.py exits, also after a failure or Ctrl-C. What is posted, and the rule
-that a pass is never posted for another tree, stay in ct-github.py.
+environment (every token variable it reads, so it never asks `gh auth token`; any other token
+is removed), and revokes the token when ct-github.py exits, also after a failure, Ctrl-C or
+SIGTERM. In a dry run every token variable holds a placeholder ct-github.py refuses, so it
+cannot fall back to `gh auth token` or any token of yours either. Arguments that ct-github.py
+would read as --send, --repo, --host or --project (including abbreviations such as --sen)
+are refused. What is posted, and the rule that a pass is never posted for another tree,
+stay in ct-github.py.
 
 A status or check from this App is enforced only when branch protection pins this App as
 the expected source. That pin stops people who do not have the key. It does not stop
@@ -26,7 +30,7 @@ anything that runs as the key's owner, including a coding agent on the same mach
 the key under another OS user, or on a machine the agent does not run on.
 
 Exit status: setup and inspect 0, or 1 when refused; post: ct-github.py's exit status,
-1 when refused before ct-github.py started, 130 when interrupted.
+1 when refused before ct-github.py started, 130 when interrupted, 143 after SIGTERM.
 """
 import argparse
 import base64
@@ -35,10 +39,11 @@ import json
 import os
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import sys
-import tempfile
+import threading
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -194,15 +199,55 @@ def revoke(base, token):
     return code == 204
 
 
-def child_env(token, host, config_dir):
-    """The environment for ct-github.py: every token name it reads holds the App token and no other token
-    is left, and `gh` points at an empty configuration so `gh auth token` has nothing to give."""
+# Has a space, so ct-github.py's clean_token() refuses it: user_token() stops there and never runs
+# `gh auth token`, which can return the person's token from the OS keyring whatever GH_CONFIG_DIR says.
+DRY_RUN_PLACEHOLDER = "refused: ct-github-app dry run"
+# The ct-github.py options this tool sets itself; an argument that ct-github.py's parser would read as
+# one of them (it accepts abbreviations, --sen for --send) is refused.
+OWN_OPTIONS = ("--send", "--repo", "--host", "--project")
+
+
+def child_env(token, host):
+    """The environment for ct-github.py. With a token, every token name it reads holds it; without one (a dry
+    run), every user token name holds a placeholder it refuses and the App token name is unset. Either way no
+    other token is left, and user_token() returns or refuses before it would ask `gh auth token`."""
     env = {k: v for k, v in os.environ.items() if k not in TOKEN_NAMES}
     for name in TOKEN_NAMES:
-        env[name] = token
-    env["GH_CONFIG_DIR"] = config_dir
+        if token:
+            env[name] = token
+        elif name != GH.APP_TOKEN_ENV:
+            env[name] = DRY_RUN_PLACEHOLDER
     env["GH_HOST"] = host
     return env
+
+
+def checked_child_argv(args, rest, project, repo):
+    """The arguments for ct-github.py, after checking that its own parser reads them as this tool means."""
+    for arg in rest:
+        name = arg.split("=", 1)[0]
+        if len(name) > 2 and name.startswith("--") and any(o.startswith(name) for o in OWN_OPTIONS):
+            raise Refusal("%s would be read by ct-github.py as %s, which ct-github-app sets itself; use "
+                          "ct-github-app's own option instead." % (GH.CS.clean(name, 40), " or ".join(
+                              o for o in OWN_OPTIONS if o.startswith(name))))
+    argv = [args.action] + rest + ["--project", project, "--repo", repo, "--host", args.host]
+    if args.send:
+        argv.append("--send")
+    try:
+        parsed = GH.parse(argv)
+    except SystemExit:
+        raise Refusal("ct-github.py would refuse these arguments (see above); nothing was started.")
+    if (parsed.send, parsed.repo, parsed.host, os.path.abspath(parsed.project)) != \
+            (args.send, repo, args.host, project):
+        raise Refusal("ct-github.py would not read these arguments as meant; nothing was started.")
+    return argv
+
+
+class Terminated(KeyboardInterrupt):
+    """Raised by the SIGTERM handler, so the token is revoked as after Ctrl-C."""
+
+
+def _terminated(signum, frame):
+    raise Terminated()
 
 
 # ---- commands --------------------------------------------------------------------------------
@@ -298,45 +343,55 @@ def cmd_post(args, rest, base, now, child_script):
     key_file = key_file_from_env(project)
     openssl_path()
     repo = GH.valid_repo(args.repo) if args.repo else GH.repo_from_remote(project, args.host)
-    argv = [args.action] + rest + ["--project", project, "--repo", repo, "--host", args.host]
+    argv = checked_child_argv(args, rest, project, repo)
     if not args.send:
         sys.stdout.write("DRY RUN (ct-github-app): no token was made and nothing was sent. With --send, a token for "
                          "App %s limited to %s and to checks and statuses would be made, given to ct-github.py, and "
                          "revoked when it exits; ct-github.py's own note about %s below does not apply then.\n\n"
                          % (app_id, repo, GH.APP_TOKEN_ENV))
         sys.stdout.flush()
-        with tempfile.TemporaryDirectory() as empty:
-            env = {k: v for k, v in os.environ.items() if k not in TOKEN_NAMES}
-            env["GH_CONFIG_DIR"] = empty
-            return subprocess.run([sys.executable, child_script] + argv, env=env).returncode
+        return subprocess.run([sys.executable, child_script] + argv, env=child_env(None, args.host)).returncode
 
-    token = jwt(app_id, key_file, now)
-    installation = installation_for(repo, base, token)
-    minted = mint(installation["id"], repo.split("/", 1)[1], base, token)
-    del token
+    main_thread = threading.current_thread() is threading.main_thread()
+    old_term = signal.signal(signal.SIGTERM, _terminated) if main_thread else None
+    minted = None
     code = 1
     try:
+        token = jwt(app_id, key_file, now)
+        installation = installation_for(repo, base, token)
+        minted = mint(installation["id"], repo.split("/", 1)[1], base, token)
+        del token
         sys.stderr.write("ct-github-app: made a token for installation %d, limited to %s and to checks and "
                          "statuses write.\n" % (installation["id"], repo))
-        with tempfile.TemporaryDirectory() as empty:
-            child = subprocess.Popen([sys.executable, child_script] + argv + ["--send"],
-                                     env=child_env(minted, args.host, empty))
+        child = subprocess.Popen([sys.executable, child_script] + argv, env=child_env(minted, args.host))
+        try:
+            code = child.wait()
+        except KeyboardInterrupt as exc:
+            code = 143 if isinstance(exc, Terminated) else 130
+            child.terminate()
             try:
-                code = child.wait()
-            except KeyboardInterrupt:
-                code = 130
-                child.terminate()
-                try:
-                    child.wait(timeout=10)
-                except subprocess.TimeoutExpired:
-                    child.kill()
-                    child.wait()
-                sys.stderr.write("ct-github-app: interrupted.\n")
+                child.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait()
+            sys.stderr.write("ct-github-app: interrupted.\n")
     finally:
-        if revoke(base, minted):
-            sys.stderr.write("ct-github-app: the token was revoked.\n")
-        else:
-            sys.stderr.write("ct-github-app: the token could NOT be revoked; it expires by itself within an hour.\n")
+        if minted:
+            # A second Ctrl-C or SIGTERM must not cut the revocation short.
+            old_int = signal.signal(signal.SIGINT, signal.SIG_IGN) if main_thread else None
+            if main_thread:
+                signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            try:
+                if revoke(base, minted):
+                    sys.stderr.write("ct-github-app: the token was revoked.\n")
+                else:
+                    sys.stderr.write("ct-github-app: the token could NOT be revoked; it expires by itself within "
+                                     "an hour.\n")
+            finally:
+                if main_thread:
+                    signal.signal(signal.SIGINT, old_int)
+        if main_thread:
+            signal.signal(signal.SIGTERM, old_term)
     return code
 
 
@@ -391,6 +446,9 @@ def main(argv=None, _api_base=None, _now=None, _child=None):
     except Refusal as exc:
         sys.stderr.write("ct-github-app: %s\n" % exc)
         return 1
+    except KeyboardInterrupt as exc:
+        sys.stderr.write("ct-github-app: interrupted before ct-github.py started.\n")
+        return 143 if isinstance(exc, Terminated) else 130
 
 
 if __name__ == "__main__":

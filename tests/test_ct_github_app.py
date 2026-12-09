@@ -29,6 +29,7 @@ OPENSSL = shutil.which("openssl")
 NO_OPENSSL = "the openssl command is not installed; signing cannot be tested"
 MINTED = "ghs_" + "m" * 36
 PERSONAL = "ghp_" + "p" * 36
+KEYRING = "gho_" + "k" * 36  # what a fake `gh auth token` prints, as a keyring-backed gh does when "signed out"
 INSTALLATION = {"id": 77, "repository_selection": "selected",
                 "permissions": {"checks": "write", "statuses": "write", "metadata": "read"}}
 TOKEN_ENV = APP.TOKEN_NAMES + ("GH_HOST", "GH_CONFIG_DIR", APP.APP_ID_ENV, APP.KEY_FILE_ENV)
@@ -40,9 +41,7 @@ spec = importlib.util.spec_from_file_location("ct_github", os.environ["CT_TEST_G
 gh = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(gh)
 seen = {"argv": sys.argv[1:], "env": {k: os.environ.get(k) for k in %r}}
-config = os.environ.get("GH_CONFIG_DIR")
-seen["config_listing"] = sorted(os.listdir(config)) if config and os.path.isdir(config) else None
-for host in ("github.com", os.environ.get("GH_HOST") or "github.com"):
+for host in ("github.com", "ghe.example.com"):
     try:
         seen.setdefault("user_token", {})[host] = gh.user_token(host)[0]
     except gh.Refusal:
@@ -53,9 +52,9 @@ except gh.Refusal:
     seen["app_token"] = None
 with open(os.environ["CT_TEST_OUT"], "w") as handle:
     json.dump(seen, handle)
-if mode == "sigint":
+if mode in ("sigint", "sigterm"):
     time.sleep(0.3)
-    os.kill(os.getppid(), signal.SIGINT)
+    os.kill(os.getppid(), signal.SIGINT if mode == "sigint" else signal.SIGTERM)
     time.sleep(30)
 sys.exit(int(os.environ.get("CT_TEST_EXIT", "0")))
 ''' % (APP.TOKEN_NAMES + ("GH_HOST", "GH_CONFIG_DIR"),)
@@ -149,13 +148,20 @@ class Fixture(unittest.TestCase):
         with open(self.stand_in, "w") as handle:
             handle.write(STAND_IN)
         self.out = os.path.join(self.tmp.name, "seen.json")
+        # A `gh` that always hands out a personal token, first on PATH: the child must never reach it.
+        fake_bin = os.path.join(self.tmp.name, "fake-gh-bin")
+        os.makedirs(fake_bin)
+        with open(os.path.join(fake_bin, "gh"), "w") as handle:
+            handle.write("#!/bin/sh\necho %s\n" % KEYRING)
+        os.chmod(os.path.join(fake_bin, "gh"), 0o755)
         env = mock.patch.dict(os.environ, {})
         env.start()
         self.addCleanup(env.stop)
         for name in TOKEN_ENV:
             os.environ.pop(name, None)
         os.environ.update({APP.APP_ID_ENV: "123456", APP.KEY_FILE_ENV: self.key, "CT_TEST_OUT": self.out,
-                           "CT_TEST_GITHUB": os.path.join(ROOT, "scripts", "ct-github.py")})
+                           "CT_TEST_GITHUB": os.path.join(ROOT, "scripts", "ct-github.py"),
+                           "PATH": fake_bin + os.pathsep + os.environ.get("PATH", "")})
         self.api = FakeAPI()
         self.addCleanup(self.api.close)
         self.api.routes[("GET", "/repos/example-org/example-app/installation")] = (200, INSTALLATION, {})
@@ -172,6 +178,7 @@ class Fixture(unittest.TestCase):
         self.assertNotIn(MINTED, out.getvalue() + err.getvalue())
         self.assertNotIn("-----BEGIN", out.getvalue() + err.getvalue())
         self.assertNotIn("eyJ", out.getvalue() + err.getvalue())  # the start of any JWT
+        self.assertNotIn(KEYRING, out.getvalue() + err.getvalue())
         return code, out.getvalue(), err.getvalue()
 
     def post(self, *extra):
@@ -239,10 +246,17 @@ class PostTests(Fixture):
         self.assertNotIn(MINTED, seen["argv"])
         for name in APP.TOKEN_NAMES:
             self.assertEqual(seen["env"][name], MINTED, name)
-        self.assertEqual(seen["user_token"]["github.com"], MINTED)
+        self.assertEqual(seen["user_token"], {"github.com": MINTED, "ghe.example.com": MINTED})
         self.assertEqual(seen["app_token"], MINTED)
-        self.assertEqual(seen["config_listing"], [])
+        self.assertNotIn(KEYRING, json.dumps(seen))
         self.assertIn("revoked", err)
+
+    def test_the_fake_gh_would_hand_out_a_personal_token(self):
+        """The fixture works: without the wrapper's environment, ct-github.py falls back to `gh auth token`."""
+        if os.name != "posix":
+            self.skipTest("the fake gh is a shell script")
+        self.assertEqual(GH.user_token("github.com"), (KEYRING, "gh auth token"))
+        self.assertEqual(GH.user_token("ghe.example.com"), (KEYRING, "gh auth token"))
 
     def test_enterprise_host_child_holds_only_the_minted_token(self):
         os.environ.update({"GH_ENTERPRISE_TOKEN": PERSONAL, "GITHUB_ENTERPRISE_TOKEN": PERSONAL,
@@ -253,7 +267,7 @@ class PostTests(Fixture):
         self.assertEqual(seen["env"]["GH_HOST"], "ghe.example.com")
         self.assertEqual(seen["user_token"], {"github.com": MINTED, "ghe.example.com": MINTED})
         self.assertNotIn(PERSONAL, json.dumps(seen))
-        self.assertEqual(seen["config_listing"], [])  # `gh auth token` has no account to give
+        self.assertNotIn(KEYRING, json.dumps(seen))
         self.assertEqual(self.api.calls()[-1], ("DELETE", "/installation/token"))
 
     def test_revoked_after_a_failing_child(self):
@@ -270,6 +284,14 @@ class PostTests(Fixture):
         self.assertEqual(self.api.calls()[-1], ("DELETE", "/installation/token"))
         self.assertIn("interrupted", err)
 
+    @unittest.skipUnless(os.name == "posix", "SIGTERM handling is POSIX")
+    def test_revoked_after_sigterm(self):
+        os.environ["CT_TEST_MODE"] = "sigterm"
+        code, _, err = self.post("--send")
+        self.assertEqual(code, 143)
+        self.assertEqual(self.api.calls()[-1], ("DELETE", "/installation/token"))
+        self.assertIn("the token was revoked", err)
+
     def test_failed_revocation_is_reported(self):
         del self.api.routes[("DELETE", "/installation/token")]
         code, _, err = self.post("--send")
@@ -284,8 +306,42 @@ class PostTests(Fixture):
         self.assertIn("no token was made", out)
         seen = self.seen()
         self.assertNotIn("--send", seen["argv"])
-        self.assertTrue(all(seen["env"][name] is None for name in APP.TOKEN_NAMES))
-        self.assertEqual(seen["config_listing"], [])
+        for name in APP.TOKEN_NAMES:
+            self.assertEqual(seen["env"][name], None if name == GH.APP_TOKEN_ENV else APP.DRY_RUN_PLACEHOLDER, name)
+        # Neither the person's env token nor `gh auth token` is reachable, on either host kind.
+        self.assertEqual(seen["user_token"], {"github.com": None, "ghe.example.com": None})
+        self.assertIsNone(seen["app_token"])
+        self.assertNotIn(PERSONAL, json.dumps(seen))
+        self.assertNotIn(KEYRING, json.dumps(seen))
+
+    def test_dry_run_on_an_enterprise_host_reaches_no_token(self):
+        os.environ.update({"GH_ENTERPRISE_TOKEN": PERSONAL, "GH_TOKEN": PERSONAL})
+        code, _, _ = self.post("--repo", "example-org/example-app", "--host", "ghe.example.com")
+        self.assertEqual(code, 0)
+        self.assertEqual(self.api.requests, [])
+        self.assertEqual(self.seen()["user_token"], {"github.com": None, "ghe.example.com": None})
+
+    def test_abbreviated_own_options_are_refused(self):
+        """ct-github.py's parser reads --sen as --send; passed through, a dry run would post as the person."""
+        for extra in (("--sen",), ("--se",), ("--s",), ("--sen=1",), ("--rep", "other/repo"),
+                      ("--hos", "ghe.example.com"), ("--proj", self.tmp.name), ("--bogus",)):
+            for send in ((), ("--send",)):
+                with self.subTest(extra=extra, send=send):
+                    code, out, err = self.post(*(extra + send))
+                    self.assertEqual(code, 1, out + err)
+                    self.assertFalse(os.path.exists(self.out), "ct-github.py was started")
+                    self.assertNotIn("DRY RUN", out)
+        self.assertEqual(self.api.requests, [])
+
+    def test_dry_run_with_an_abbreviated_send_and_the_real_ct_github(self):
+        # The .invalid host never resolves, so even if this regressed no request could leave the machine.
+        done = subprocess.run([sys.executable, SCRIPT, "post", "status", "--project", self.project,
+                               "--repo", "example-org/example-app", "--host", "ghe.example.invalid", "--sen"],
+                              capture_output=True, text=True, env=dict(os.environ, GH_TOKEN=PERSONAL), timeout=120)
+        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+        self.assertIn("--sen would be read by ct-github.py as --send", done.stderr)
+        self.assertNotIn("no token was made", done.stdout)
+        self.assertNotIn("Sent", done.stdout)
 
     def test_dry_run_with_the_real_ct_github(self):
         sha = git(self.project, "rev-parse", "HEAD")

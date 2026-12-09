@@ -139,11 +139,18 @@ python3 .clickthrough/bin/ct-github-app.py post check --send   # or: post status
   more. It runs only `ct-github.py status` or `check` from the same folder, with
   your other arguments, and gives it the token in its environment under every
   token name it reads; your own `GH_TOKEN`, `GITHUB_TOKEN` and Enterprise tokens
-  are removed, and `gh` is pointed at an empty configuration, so nothing can be
-  posted with your personal token by mistake. The token is revoked when
-  `ct-github.py` exits, also after a failure or Ctrl-C; if revocation fails it
-  says so, and the token expires by itself within an hour. The token and the JWT
-  are never printed or written to disk.
+  are removed. Because a token is always found there, `ct-github.py` never asks
+  `gh auth token` (which can return your own token from the system keyring even
+  when `gh` looks signed out). In a dry run those names hold a placeholder that
+  `ct-github.py` refuses, so a dry run cannot fall back to your token either.
+  Arguments that `ct-github.py` would read as `--send`, `--repo`, `--host` or
+  `--project`, abbreviations such as `--sen` included, are refused before
+  anything runs. The token is revoked when `ct-github.py` exits, also after a
+  failure, Ctrl-C or SIGTERM; if revocation fails it says so, and the token
+  expires by itself within an hour. Not covered: a kill that cannot be caught
+  (SIGKILL), or an interrupt while GitHub is still answering the request that
+  makes the token; then it also just expires. The token and the JWT are never
+  printed or written to disk.
 - **What is posted** is decided by `ct-github.py` as before: the same verdict
   mapping, the same refusal to post a pass for another tree.
 
