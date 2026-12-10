@@ -86,6 +86,16 @@ def server(state, other=None):
             if self.path == '/slow':
                 time.sleep(3)
                 return self.reply(200, {})
+            if self.path in ('/big', '/short'):  # an unwanted row past the 1 MB cut, or never sent at all
+                data = b'row\n' * 300000 + b'DUPLICATE ROW\n' if self.path == '/big' else b'['
+                self.send_response(200)
+                self.send_header('Content-Length', str(len(data) if self.path == '/big' else 100))
+                self.end_headers()
+                try:
+                    self.wfile.write(data)
+                except OSError:
+                    pass  # the probe stops reading at its cap
+                return
             if self.path == '/boom':
                 return self.reply(500, {'error': 'internal'})
             if self.path == '/drip':  # each byte well inside a 1 s socket timeout, the whole body far past it
@@ -268,6 +278,16 @@ class ProbeRunTest(unittest.TestCase):
         self.project(probes)
         self.assertEqual(self.run_ct().returncode, 0)
         self.assertEqual(self.verdicts(), {'body': 'pass'})
+
+    def test_excluded_text_past_the_cut_does_not_pass_the_flow(self):
+        self.project([{'id': 'rows', 'kind': 'command', 'before': False, 'backs': 'item saved',
+                       'stdout_excludes': 'DUPLICATE',
+                       'run': [sys.executable, '-c', 'print("row\\n" * 300000 + "DUPLICATE ROW")']}])
+        out = self.run_ct()
+        self.assertEqual(out.returncode, 1, out.stderr)
+        self.assertEqual(self.verdicts(), {'rows': 'error'})
+        self.assertIn('stdout was cut at the 1 MB limit', json.dumps(self.receipt()['assertions']))
+        self.assertTrue(self.receipt()['outcome_checks']['probes'][0]['after']['truncated'])
 
     def test_unbacked_claims_are_listed_as_claimed_by_the_test_only(self):
         self.project(self.probes()[:1])
@@ -582,6 +602,44 @@ class ProbeEvaluationTest(unittest.TestCase):
         assertions, record = ct_probe.conclude(plan_, results, results)
         self.assertEqual(record['probes'][0]['verdict'], 'error')
         self.assertFalse(assertions[0]['passed'])
+
+    def run_one(self, probe, env=None):
+        plan_ = {'probes': [{'id': 'p', 'backs': 'x', 'before': True, 'timeout': 20.0, **probe}], 'skipped': None,
+                 'env': env, 'claims': ['x'], 'probes_sha256': 'x'}
+        before = ct_probe.run_phase(self.root, plan_, 'before')
+        after = ct_probe.run_phase(self.root, plan_, 'after')
+        _, record = ct_probe.conclude(plan_, before, after)
+        return after['p'], record['probes'][0]['verdict']
+
+    def test_a_cut_command_output_proves_presence_but_not_absence(self):
+        (self.root / 'rows.txt').write_text('first row\n' + 'row\n' * 300000 + 'DUPLICATE ROW\n')
+        run = {'kind': 'command', 'run': [sys.executable, '-c', 'import sys; sys.stdout.write(open("rows.txt").read())'],
+               'exit_code': 0}
+        env = {k: os.environ[k] for k in ('PATH', 'HOME', 'SYSTEMROOT') if k in os.environ}
+        for extra, held, verdict in (({'stdout_excludes': 'DUPLICATE'}, None, 'error'),
+                                     ({'stdout_contains': 'DUPLICATE'}, None, 'error'),  # stale data not ruled out
+                                     ({'stdout_contains': 'first row'}, True, 'proved_nothing'),
+                                     ({'stdout_excludes': 'first row'}, False, 'fail'),
+                                     ({'stdout_excludes': 'DUPLICATE', 'exit_code': 3}, False, 'fail')):
+            with self.subTest(extra=extra):
+                after, got = self.run_one({**run, **extra}, env)
+                self.assertEqual((after['held'], got), (held, verdict), after['observed'])
+
+    def test_a_cut_or_short_response_does_not_prove_absence(self):
+        httpd, base = server({'items': set(), 'hits': 0})
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        for path, why in (('/big', 'cut at the 1 MB limit'), ('/short', 'ended before its Content-Length')):
+            probe = {'kind': 'http', 'path': path, 'url': base + path, 'origin': ct_probe._origin(base)}
+            for extra in ({'body_excludes': 'DUPLICATE'}, {'body_contains': 'DUPLICATE'}, {'json': {'/0': 'a'}}):
+                with self.subTest(path=path, extra=extra):
+                    after, verdict = self.run_one({**probe, **extra})
+                    self.assertEqual((after['held'], verdict), (None, 'error'), after['observed'])
+                    self.assertIn(why, after['error'])
+                    self.assertTrue(after['detail']['truncated'])
+            with self.subTest(path=path, wrong_status=True):  # what was seen still fails on its own
+                after, verdict = self.run_one({**probe, 'status': 404, 'body_excludes': 'DUPLICATE'})
+                self.assertEqual((after['held'], verdict), (False, 'fail'), after['observed'])
 
     def test_folder_walk_stops_at_the_file_cap(self):
         outbox = self.root / 'outbox'

@@ -17,8 +17,8 @@ each probe twice:
 | absent | present | `pass` | can pass |
 | present | present | `proved_nothing` | **fails**: stale data would pass this probe |
 | any | absent | `fail` | **fails** |
-| could not run | any | `error` | **fails**: stale data is not ruled out |
-| any | could not run | `error` | **fails** |
+| could not run or decide | any | `error` | **fails**: stale data is not ruled out |
+| any | could not run or decide | `error` | **fails** |
 | not run here | not run here | `skipped` | test result stands, but **not verified** for READY |
 
 A failing, erroring or proved-nothing probe fails the flow even when the test
@@ -161,6 +161,11 @@ would refuse is an error there too.
 - Output is redacted with the same helper as `ct.py export` and capped: 1 MB read
   per response, command output or file; 2,000 characters kept in the evidence;
   300 in an assertion.
+- A cut output never proves absence. When a response or stdout is longer than
+  1 MB, or a response ends before its `Content-Length`, text found in the part
+  read still counts, but text not found there is undecided: the probe is an
+  `error`, before or after the test, for `*_excludes` and `*_contains` alike.
+  Narrow the probe (a filtering query, a script that prints only the matches).
 
 Runtime data a probe reads (a mail outbox folder, an upload folder, a SQLite
 file) must be ignored by Git. Otherwise it is product content, the product

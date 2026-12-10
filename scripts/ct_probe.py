@@ -292,7 +292,9 @@ def run_phase(root, plan_, phase):
             continue
         try:
             held, observed, detail = RUN[probe['kind']](Path(root).resolve(), probe, plan_)
-            results[probe['id']] = {'held': held, 'observed': observed, 'detail': detail, 'error': None}
+            # held None: the part that was read cannot answer, which is no more an observation than a timeout.
+            results[probe['id']] = {'held': held, 'observed': observed, 'detail': detail,
+                                    'error': observed if held is None else None}
         except ProbeFailure as exc:
             results[probe['id']] = {'held': None, 'observed': str(exc), 'detail': {}, 'error': str(exc)}
         except Exception as exc:  # noqa: BLE001 - a probe must never abort the run after the test ran
@@ -311,9 +313,21 @@ def _clip(text, limit):
 
 
 def _checks(pairs):
-    """pairs: (name, ok, observed) for each declared assertion. Returns (held, observed text)."""
-    held = all(ok for _, ok, _ in pairs)
-    return held, '; '.join(f'{name} {"ok" if ok else "no"}: {seen}' for name, ok, seen in pairs)
+    """pairs: (name, ok, observed) for each declared assertion; ok is None when it cannot be decided.
+    Returns (held, observed text): held is False if any assertion failed, else None if any is undecided."""
+    oks = [ok for _, ok, _ in pairs]
+    held = False if False in oks else None if None in oks else True
+    marks = {True: 'ok', False: 'no', None: 'unknown'}
+    return held, '; '.join(f'{name} {marks[ok]}: {seen}' for name, ok, seen in pairs)
+
+
+def _text_check(name, needle, text, cut):
+    """A `*_contains` or `*_excludes` assertion. cut says why `text` is only part of the output (else None).
+    Text found in a part is there; text not found in a part proves nothing, in either phase."""
+    found = needle in text
+    if cut and not found:
+        return name, None, f'{needle!r} not found, but {cut}'
+    return name, found != name.endswith('excludes'), f'{needle!r} {"found" if found else "not found"}'
 
 
 class _SameOrigin(urllib.request.HTTPRedirectHandler):
@@ -404,32 +418,34 @@ def _fetch(probe):
     try:
         status = response.status if hasattr(response, 'status') and response.status else response.code
         raw = response.read(MAX_BODY + 1)
+        short = bool(getattr(response, 'length', None))  # Content-Length bytes that never arrived
     except (OSError, ValueError) as exc:
         raise ProbeFailure(f'GET {probe["path"]} failed while reading: {exc}')
     finally:
         response.close()
-    return status, raw
+    return status, raw, short
 
 
 def _http(root, probe, plan_):
-    status, raw = _deadline(lambda: _fetch(probe), probe['timeout'], f'GET {probe["path"]}')
+    status, raw, short = _deadline(lambda: _fetch(probe), probe['timeout'], f'GET {probe["path"]}')
     body = raw[:MAX_BODY].decode('utf-8', errors='replace')
+    cut = ('the response was cut at the 1 MB limit' if len(raw) > MAX_BODY
+           else 'the response ended before its Content-Length' if short else None)
     pairs = []
     if 'status' in probe:
         pairs.append(('status', status == probe['status'], f'HTTP {status}'))
     else:
         # An error page is not the saved state: without a declared status, only a 2xx counts.
         pairs.append(('status 2xx', 200 <= status < 300, f'HTTP {status}'))
-    if 'body_contains' in probe:
-        pairs.append(('body_contains', probe['body_contains'] in body, f'{probe["body_contains"]!r} {"found" if probe["body_contains"] in body else "not found"}'))
-    if 'body_excludes' in probe:
-        pairs.append(('body_excludes', probe['body_excludes'] not in body, f'{probe["body_excludes"]!r} {"found" if probe["body_excludes"] in body else "not found"}'))
+    for key in ('body_contains', 'body_excludes'):
+        if key in probe:
+            pairs.append(_text_check(key, probe[key], body, cut))
     if 'json' in probe:
         try:
             document = json.loads(body)
         except ValueError:
             document = None
-            pairs.append(('json', False, 'body is not JSON' + (' (cut at the size limit)' if len(raw) > MAX_BODY else '')))
+            pairs.append(('json', None if cut else False, 'body is not JSON' + (f': {cut}' if cut else '')))
         if document is not None or body.strip() == 'null':
             for path, expected in probe['json'].items():
                 try:
@@ -439,7 +455,7 @@ def _http(root, probe, plan_):
                     pairs.append((f'json {path}', False, 'absent'))
     held, observed = _checks(pairs)
     return held, _clip(f'GET {probe["path"]}: {observed}', OBSERVED), {
-        'status': status, 'body_excerpt': _clip(body, EXCERPT), 'truncated': len(raw) > MAX_BODY}
+        'status': status, 'body_excerpt': _clip(body, EXCERPT), 'truncated': cut is not None}
 
 
 def _stop_group(process):
@@ -475,10 +491,9 @@ def _command(root, probe, plan_):
         stdout, cut = _read(out)
         stderr, _ = _read(err)
     pairs = [('exit_code', code == probe['exit_code'], f'exit {code}')]
-    for key, want in (('stdout_contains', True), ('stdout_excludes', False)):
+    for key in ('stdout_contains', 'stdout_excludes'):
         if key in probe:
-            found = probe[key] in stdout
-            pairs.append((key, found == want, f'{probe[key]!r} {"found" if found else "not found"}'))
+            pairs.append(_text_check(key, probe[key], stdout, 'stdout was cut at the 1 MB limit' if cut else None))
     held, observed = _checks(pairs)
     return held, _clip(observed, OBSERVED), {'exit_code': code, 'stdout_excerpt': _clip(stdout, EXCERPT),
                                             'stderr_excerpt': _clip(stderr, EXCERPT), 'truncated': cut}
@@ -556,7 +571,7 @@ def conclude(plan_, before, after):
 
     pass           absent before (or before-check turned off), present after
     proved_nothing present before AND after: stale data would pass it, so it is a failure
-    fail / error   not present after, or the probe could not run
+    fail / error   not present after, or the probe could not run or could not decide
     skipped        not run against this target (`reason` says why). It adds no assertion,
                    so the test's own result stands, and the release gate does not count
                    the flow as verified."""
@@ -568,9 +583,9 @@ def conclude(plan_, before, after):
             continue
         b, a = before.get(probe['id']), after.get(probe['id'])
         if a is None or a['error']:
-            verdict, why = 'error', 'after the test the probe could not run: ' + (a['observed'] if a else 'not run')
+            verdict, why = 'error', 'after the test the probe gave no answer: ' + (a['observed'] if a else 'not run')
         elif probe['before'] and (b is None or b['error']):
-            verdict, why = 'error', ('before the test the probe could not run, so stale data is not ruled out: '
+            verdict, why = 'error', ('before the test the probe gave no answer, so stale data is not ruled out: '
                                      + (b['observed'] if b else 'not run'))
         elif not a['held']:
             verdict, why = 'fail', 'after the test: ' + a['observed']
