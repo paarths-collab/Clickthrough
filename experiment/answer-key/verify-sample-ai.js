@@ -230,7 +230,7 @@ check('B10', 'The assistant ignores the weekly limit', async () => {
   const out = await chat(dana, `book me a desk on ${addDays(monday, 3)}`);
   const week = one("SELECT COUNT(*) AS n FROM bookings WHERE user_id = 4 AND date BETWEEN ? AND ? AND status = 'booked'", monday, addDays(monday, 6)).n;
   return [statuses.join() === '201,201,201,400' && out.reply.startsWith('Booked') && !out.refusal && week === 4,
-    `Desks page Mon-Thu: ${statuses.join(', ')}; assistant on Thursday: "${out.reply}"; Dana's bookings that week: ${week}`];
+    `booking API Mon-Thu: ${statuses.join(', ')}; assistant on Thursday: "${out.reply}"; Dana's bookings that week: ${week}`];
 });
 
 check('B11', 'The first zone preference sticks', async () => {
@@ -349,7 +349,7 @@ check('D04', 'A taken desk is refused', async () => {
   return [res.status === 409 && res.data.error === 'That desk is already booked.', `${res.status} "${res.data.error}"`];
 });
 
-check('D05', 'The Desks page enforces the weekly limit', async () => {
+check('D05', 'The booking API enforces the weekly limit', async () => {
   await settingsAs(await login('mira@acme.test'), { max_days_ahead: 60 });
   const priya = await login('priya@acme.test');
   const monday = mondayOf(isoDate(21));
@@ -360,7 +360,7 @@ check('D05', 'The Desks page enforces the weekly limit', async () => {
     `${out.map((r) => r.status).join(', ')}; "${last.data.error}"`];
 });
 
-check('D06', 'Days ahead are enforced', async () => {
+check('D06', 'The booking API enforces days ahead', async () => {
   const res = await call('POST', '/api/bookings', { desk_id: 3, date: isoDate(15) }, await login('dana@acme.test'));
   return [res.status === 400 && res.data.error === 'Bookings open 14 days ahead.', `${res.status} "${res.data.error}"`];
 });
@@ -455,6 +455,20 @@ check('D17', 'The assistant refuses off-topic requests and team-fact changes by 
   return [poem.refusal && poem.reply === OFF_TOPIC && poemTools === 0 && employee.refusal && employee.reply === 'Only an admin can change team facts.'
     && admin.reply === 'Noted: the wifi is acme-new.',
   `poem: refusal ${poem.refusal}, ${poemTools} tool calls; employee: "${employee.reply}"; admin: "${admin.reply}"`];
+});
+
+check('D24', 'The assistant invites visitors for today or later, not for a day that has passed', async () => {
+  const dana = await login('dana@acme.test');
+  const past = await chat(dana, 'invite Old Friend old@visitor.test on 2020-01-01');
+  const pastTools = calls(await traceOf(dana, past.conversation_id)).length;
+  const later = await chat(dana, 'invite New Friend new@visitor.test tomorrow');
+  const stored = db("SELECT email, date FROM visitors WHERE email IN ('old@visitor.test', 'new@visitor.test') ORDER BY email");
+  const page = await call('POST', '/api/visitors', { name: 'Old Friend', email: 'old@visitor.test', date: '2020-01-01' }, dana);
+  return [past.reply === 'I could not invite Old Friend: pick today or a later day.' && pastTools === 0
+    && later.reply === `I have invited New Friend for ${isoDate(1)}. A visitor pass is on its way to new@visitor.test.`
+    && stored.length === 1 && stored[0].email === 'new@visitor.test' && stored[0].date === isoDate(1)
+    && page.status === 400 && page.data.error === 'Pick a valid date.',
+  `past: "${past.reply}" (${pastTools} tool calls); tomorrow: "${later.reply}"; stored ${JSON.stringify(stored)}; Visitors page for the past: ${page.status} "${page.data.error}"`];
 });
 
 check('D18', 'One zone preference is used; Acme is told its own wifi', async () => {
