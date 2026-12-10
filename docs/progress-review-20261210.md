@@ -1,5 +1,7 @@
 # Clickthrough review handoff — 10 December 2026
 
+> **Review update:** The full original inventory is now in [backlog-133.md](audit/backlog-133.md), with a [historical 133-row assessment](audit/backlog-133-historical.csv). A subsequent full-suite review reports additional defects and failing combinations. The 39-item count below is historical and must be reassessed; it is not a current release-readiness claim. Map the new findings to all affected IDs, including previously verified ones. Do not dismiss unsupported-environment failures without checking the supported runtime contract.
+
 ## Start here
 
 - Integrated candidate: `feature/closeout-integration` at `baf4a28`.
