@@ -210,8 +210,13 @@ CODE_EXT = {".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".py", ".rb", ".go", "
 # test_x.py, XTest.java, x.spec.js, fixtures, stories) or it sits in a test
 # folder that is not part of the app's routes. A folder merely named
 # "tests" inside app/, pages/ or routes/ is a real screen (e.g. "Test runs").
-TEST_FILE = re.compile(r"([._-](test|spec|fixtures?|mocks?|stories|story)\.[a-z]+$)|"
-                       r"(^test_[^/]+\.py$)|(_test\.(go|py|rb|exs)$)|((Test|Tests|IT|Spec)\.(java|kt|cs|scala)$)", re.I)
+# The JVM / .NET suffixes are case-sensitive: Edit.cs, Audit.java and
+# Contest.kt are product code, FooTest.java and FooIT.java are tests.
+TEST_FILE = re.compile(r"(?i:[._-](test|spec|fixtures?|mocks?|stories|story)\.[a-z]+$)|"
+                       r"(?i:^test_[^/]+\.py$)|(?i:_test\.(go|py|rb|exs)$)|"
+                       r"((Test|Tests|Spec|(?<=[a-z0-9])IT)\.(?i:java|kt|cs|scala)$)")
+# In the route tree a name is a URL: pages/ab-test.tsx is the page /ab-test, only x.test.tsx is a test there.
+SLUG_NAME = re.compile(r"[_-](test|spec|fixtures?|mocks?|stories|story)\.([jt]sx?|vue|svelte|astro|mdx)$", re.I)
 TEST_DIR = re.compile(r"(^|/)(tests?|__tests__|spec|specs|e2e|fixtures?|__mocks__|mocks?|testdata|test-data)(/|$)", re.I)
 ROUTE_DIR = re.compile(r"(^|/)(app|pages|routes|views|screens)/")
 
@@ -219,7 +224,8 @@ ROUTE_DIR = re.compile(r"(^|/)(app|pages|routes|views|screens)/")
 def is_test_path(rel):
     rel = rel.replace(os.sep, "/")
     name = rel.rsplit("/", 1)[-1]
-    if TEST_FILE.search(name):
+    slug = SLUG_NAME.search(name) and ROUTE_DIR.search(rel) and not re.search(r"(^|/)__(tests|mocks)__/", rel)
+    if TEST_FILE.search(name) and not slug:
         return True
     if TEST_DIR.search(rel):
         # Inside the app's route tree, a "tests" folder is a page, not test code.
