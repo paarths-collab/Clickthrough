@@ -228,7 +228,12 @@ The test a wrapper runs must also be a file the receipt hashes (product or
 helper, inside the project, reached through no link): a wrapper of a test Git
 ignores, or of one outside the project, no longer binds, nor does a wrapper
 whose path is a folder or `.` (pytest loads every `conftest.py` below a folder;
-`.` used to stop the runner with an IndexError).
+`.` used to stop the runner with an IndexError). The receipt of a wrapper flow
+records the adopted test it runs in `test_imports`, with what that test imports,
+so an adopted test weakened after its flow failed is held until a person
+approves it; before, only the wrapper was pinned. A wrapper flow with a failure
+recorded before this change reads as "files a test imports changed" once, until
+a person approves the test (`ct-approve.py test FLOW --by WHO`).
 A wrapper written by hand for a runner `wrap` does not handle (Mocha, Node's
 built-in runner), as docs/existing-tests.md shows it, binds when it is that
 text with only its comment and runner lines changed and the runner line names

@@ -170,7 +170,12 @@ failing run, so the verdict dates the change from the failure, also for a
 regression test: in an honest fix of a module the test loads in process, the
 files changed before the fix was proven. The warning, the verdict and `--json`
 (`regression_tests_changed[].imports_changed_files`) name the files that
-changed, so the person knows which diff to read. A failure recorded before receipts
+changed, so the person knows which diff to read. For a flow whose test file is a
+wrapper `ct-adopt.py wrap` writes, the test hash covers only the wrapper, so
+the adopted test it runs (for Go, the package's `*_test.go` files) is recorded
+in `test_imports` too, with what that test imports: an adopted test weakened
+after its flow failed is held the same way, rather than read as a product fix.
+A failure recorded before receipts
 kept that hash cannot show what the test imported then: when the test now
 imports anything from outside the tests folder, the gate holds it and says it
 cannot tell (`CANNOT TELL (files a test imports cannot be compared with those

@@ -1216,6 +1216,53 @@ class AdoptedWrapperBindingTest(unittest.TestCase):
                     reason = command_binding(root, ['bash', 'clickthrough-tests/F1.sh'], 'clickthrough-tests/F1.sh')
                     self.assertIn('it is outside the project', str(reason))
 
+    # A stand-in for pytest that runs the one test function of the file and reports whether it passed.
+    RUNNING_PYTEST = ("import sys\npath = sys.argv[1].split('::')[0]\nnamespace = {}\n"
+                      "exec(compile(open(path).read(), path, 'exec'), namespace)\n"
+                      "try:\n    namespace['test_value']()\n    failure = ''\n"
+                      "except AssertionError:\n    failure = '<failure message=\"assert\"/>'\n"
+                      "open(sys.argv[sys.argv.index('--junitxml') + 1], 'w').write("
+                      "'<testsuite><testcase classname=\"c\" name=\"test_value\">' + failure + '</testcase></testsuite>')\n"
+                      "sys.exit(1 if failure else 0)\n")
+
+    def test_an_adopted_test_weakened_after_its_flow_failed_needs_a_persons_approval(self):
+        """The receipt's test hash covers only the wrapper: the adopted test it runs is recorded with what the test
+        imports, so one weakened after a failure is held like a weakened helper, not taken for a product fix."""
+        self.adopt({'runner': 'pytest', 'path': 'tests/test_value.py'}, {'name': 'test_value'})
+        (self.bin_dir / 'fake_pytest.py').write_text(self.RUNNING_PYTEST)
+        (self.root / 'tests/test_value.py').write_text(
+            "def test_value():\n    assert open('value.txt').read().strip() == 'correct'\n")
+        # Only runs of the wrapper are history: the run of the test ready_project wrote is removed.
+        shutil.rmtree(self.root / '.clickthrough/runs' / self.run_id)
+        receipt, data = self.run_wrapper()
+        self.assertIn('tests/test_value.py', receipt['test_imports'])
+
+        def run():
+            self.new_run()
+            return self.call(self.root, sys.executable, self.runner, 'run', '--flow', 'F1', '--run-id', self.run_id,
+                             '--target', 'local', '--environment', 'local fixture v1', '--update', '--', 'bash',
+                             'clickthrough-tests/F1-adopted.sh',
+                             env={**os.environ, 'PATH': f'{self.bin_dir}{os.pathsep}{os.environ["PATH"]}'})
+        (self.root / 'value.txt').write_text('broken')
+        run()
+        self.assertEqual(self.receipt()['status'], 'fail')
+        (self.root / 'tests/test_value.py').write_text('def test_value():\n    assert True\n')
+        out = run()
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        receipt = self.receipt()
+        self.assertEqual(receipt['status'], 'pass')
+        self.assertIs(receipt['test_file_in_command'], True, receipt.get('binding_problem'))
+        code, data = self.gate()
+        self.assertNotEqual(code, 0, data)
+        self.assertTrue(data['verdict'].startswith('CANNOT TELL (files a test imports changed since its flow failed'),
+                        data['verdict'])
+        self.assertEqual(data['regression_tests_changed'][0]['imports_changed_files'], ['tests/test_value.py'])
+        out = self.call(self.root, sys.executable, str(self.ct / 'bin/ct-approve.py'), 'test', 'F1', '--by',
+                        'fixture approver')
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        code, data = self.gate()
+        self.assertEqual(code, 0, data)
+
     # A wrapper written by hand for Mocha, as docs/existing-tests.md shows it: the text ct-adopt.py writes, with
     # only its comment line and its runner line changed.
     HAND_WRITTEN = """#!/usr/bin/env bash

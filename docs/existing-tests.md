@@ -30,7 +30,10 @@ Other limits worth knowing:
 
 - The receipt hashes the wrapper script (the flow's `test_file`) and the product
   content, which includes the adopted test file. Editing the adopted test
-  therefore invalidates the receipt, as it should. An adopted test that Git
+  therefore invalidates the receipt, as it should. The receipt also records the
+  adopted test in `test_imports`, so for a flow that failed on record an adopted
+  test changed afterwards is held until a person approves it
+  ([approved rules](approved-rules.md)). An adopted test that Git
   ignores, or one outside the project, is in no hash, so its wrapper does not
   bind: keep the test in the project and let Git track it.
 - The raw reporter output is kept as run evidence (`adopt-report.xml.txt` or

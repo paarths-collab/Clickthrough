@@ -293,6 +293,42 @@ def _own_files(root):
 
 
 def test_imports(root, test_file, names=None):
+    """What a flow's test imports (_test_imports). For a wrapper ct-adopt.py writes (adopted_wrapper), the test it
+    runs is recorded too, with what that test imports: the receipt's test hash covers only the wrapper, so the
+    adopted test is pinned here like a helper, and one weakened after its flow failed is held until a person approves
+    it (ct-history regression_changes). It is left out when the helper hash covers it (a file under the tests
+    folders that Git does not ignore). For `go test` on a package folder, the folder's *_test.go files are recorded."""
+    root = Path(root)
+    found = _test_imports(root, test_file, names)
+    wrapped = adopted_wrapper(root / test_file)
+    if not wrapped:
+        return found
+    argv, wrapped_file = wrapped
+    name = os.path.normpath(wrapped_file)
+    if os.path.isabs(name) or name == '..' or name.startswith('..' + os.sep):
+        return found  # outside the project: the wrapper does not bind (_wrapped_file_problem)
+    files, unresolved = dict(found['files']), list(found['unresolved'])
+    support = set(support_files(root))
+    if argv[:2] == ['go', 'test']:
+        folder = os.path.dirname(name)
+        try:
+            tests = sorted(Path(folder, n).as_posix() for n in os.listdir(root / folder) if n.endswith('_test.go'))
+        except OSError:
+            tests = []
+    else:
+        tests = [Path(name).as_posix()]
+        if (root / name).is_file():
+            inner = _test_imports(root, name, names)
+            files.update(inner['files'])
+            unresolved += [u for u in inner['unresolved'] if u not in unresolved]
+    for test in tests:
+        if test not in support and (root / test).is_file():
+            files[test] = content_digest(root / test)
+    total = hashlib.sha256(json.dumps(files, sort_keys=True).encode()).hexdigest()
+    return {'files': files, 'sha256': total, 'unresolved': sorted(unresolved, key=lambda u: (u['path'], u['reason']))}
+
+
+def _test_imports(root, test_file, names=None):
     """What a flow's test imports from the project outside the tests folders (SUPPORT_DIRS, bound by the support
     hash), the audit's other folders included, directly or through other files, read statically with
     ct-affected.py's import reading (nothing is executed):
