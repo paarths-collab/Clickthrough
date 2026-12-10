@@ -241,6 +241,9 @@ no Python, and it runs one of a closed list of runners that are not Python
 programs (`npx`, `node`, `mocha`, `jest` ...). `pytest` and `py.test` count as
 Python words in any shell test, so a hand-written runner line that runs pytest
 no longer binds while a Git-ignored `conftest.py` decides the result.
+`-c PATH` is accepted for pytest, Jest and Playwright like `--config PATH`
+(a file the receipt hashes), so a wrapper `wrap` writes for a test whose
+configuration is in a subfolder (`-c web/jest.config.js`) binds again.
 A compiled file `ct.py run` leaves in a
 `__pycache__` folder Git tracks files in, which Python run with `-E` loads, is
 recorded in `test_imports` for each module the test imports, so for a flow

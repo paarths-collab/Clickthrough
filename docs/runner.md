@@ -166,11 +166,11 @@ bound.
 | --- | --- | --- |
 | The test file itself | `FILE [args]` | anything after the file goes to the test; the `#!` first line must name Python (`/usr/bin/env python3`, a Python in `/usr/bin` or `/bin`, or the interpreter running `ct.py`) and may give only the options the Python row accepts, no script before the test file; `env` there may take only `-S`, set only what a leading `env` may, and the line may hold no `$` or `\` |
 | Python | `python3 FILE [args]` (any `python`/`pypy` name) | `-B -u -q -b -bb` before the file (not `-O` or `-OO`, which strip `assert` statements, and not `-E` or `-I`, which make Python ignore the run's own bytecode cache folder) |
-| pytest | `pytest FILE`, `python3 -m pytest FILE` | `-q -v -x -l` (also clustered, `-qx`), `--quiet --verbose --exitfirst --showlocals --no-header --strict-markers`, `--tb STYLE`, `--color yes/no/auto`, `--durations N`, `--timeout N`, `-n N`, `--numprocesses N`, `--maxfail N`, `--junitxml PATH`, and exactly `-p no:cacheprovider` |
+| pytest | `pytest FILE`, `python3 -m pytest FILE` | `-q -v -x -l` (also clustered, `-qx`), `--quiet --verbose --exitfirst --showlocals --no-header --strict-markers`, `--tb STYLE`, `--color yes/no/auto`, `--durations N`, `--timeout N`, `-n N`, `--numprocesses N`, `--maxfail N`, `--junitxml PATH`, `-c PATH` (its configuration file), and exactly `-p no:cacheprovider` |
 | unittest | `python3 -m unittest FILE` or its dotted module name (not when another file would be imported for it, or an ignored `__init__` file first: see below) | `-v -q -f -b --locals` and their long forms |
 | node | `node FILE [args]`, `node --test FILE` | `--no-warnings --enable-source-maps --trace-uncaught --trace-warnings`; with `--test`: `--test-reporter` (built-in), `--test-reporter-destination PATH`, `--test-timeout N`, `--test-concurrency N` |
-| Playwright | `playwright test FILE` | `--headed --quiet -x`, `--browser NAME`, `--project NAME`, `--workers N`/`-j N`, `--reporter` (built-in), `--timeout N`, `--max-failures N`, `--trace MODE`, `--output DIR`, `--config PATH` |
-| Jest | `jest FILE` | `--ci --verbose --silent --colors --runInBand -i --detectOpenHandles --forceExit --no-cache --json`, `--maxWorkers N`/`-w N`, `--testTimeout N`, `--reporters` (built-in), `--outputFile PATH`, `--config PATH` |
+| Playwright | `playwright test FILE` | `--headed --quiet -x`, `--browser NAME`, `--project NAME`, `--workers N`/`-j N`, `--reporter` (built-in), `--timeout N`, `--max-failures N`, `--trace MODE`, `--output DIR`, `--config PATH`/`-c PATH` |
+| Jest | `jest FILE` | `--ci --verbose --silent --colors --runInBand -i --detectOpenHandles --forceExit --no-cache --json`, `--maxWorkers N`/`-w N`, `--testTimeout N`, `--reporters` (built-in), `--outputFile PATH`, `--config PATH`/`-c PATH` |
 | Vitest | `vitest run FILE` | `--silent`, `--reporter` (built-in), `--testTimeout N`, `--maxWorkers N`, `--outputFile PATH`, `--config PATH` |
 | Mocha | `mocha FILE` | `--exit --colors --no-colors --bail -b --full-trace`, `--reporter`/`-R` (built-in), `--timeout N`, `--config PATH` |
 | Cypress | `cypress run --spec FILE` | `--headed --headless --quiet`, `--browser NAME`, `--reporter` (built-in), `--config-file PATH` |
@@ -239,7 +239,9 @@ only `CI`, `FORCE_COLOR`, `NO_COLOR`, `TZ`, `LANG` and `LC_*`. It may not set
 the `CT_*` variables: they would override what the runner tells the test, such
 as its target, its URL or where its assertions go.
 
-A runner's `--config PATH` (Cypress: `--config-file`) must be a file of the
+A runner's `--config PATH` (Cypress: `--config-file`; pytest, Jest and
+Playwright: also `-c PATH`, which `ct-adopt.py wrap` writes for a configuration
+outside the root) must be a file of the
 project whose content a receipt binds: product content (in the product
 fingerprint) or a shared test helper under `clickthrough-tests/` (in
 `test_support_sha256`). A configuration outside the project, or ignored by

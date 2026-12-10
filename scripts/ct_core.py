@@ -450,7 +450,8 @@ def binding_change(reason):
     the gate and its verdict say it: "the test file's first line" when the reason says to change that line,
     "the command or the test file's first line" when it says either, "the Python running Clickthrough" when that
     Python cannot parse a test file that may be valid newer source, "the test file" when the file itself is not
-    something the gate can check (not Python source; a shell test that names Python), "the files it names" when a
+    something the gate can check (not Python source; a shell test that names Python; a wrapper ct-adopt.py writes that
+    does not bind as the command it wraps, for another reason than a file it names), "the files it names" when a
     file the test loads as Python is to be saved as UTF-8 with LF or CRLF line endings, or a file a runner imports
     in place of the test or runs before it is to be renamed, removed or tracked (_module_import_problem), or the test
     a wrapper runs is to be kept in the project and tracked (_wrapped_file_problem), else "the command" (a first
@@ -463,6 +464,9 @@ def binding_change(reason):
     if SAVE_PLAIN_TEXT in text or CODING_LINE_FIX in text or IMPORTED_IN_PLACE in text or RUNS_FIRST in text \
             or WRAPPED_UNHASHED in text:
         return 'the files it names'
+    if WRAPPER_BINDS_AS in text:
+        # The command is `bash WRAPPER`, and the wrapper is the text ct-adopt.py writes: what changes is the test file.
+        return 'the test file'
     if FIRST_LINE_FIX in text:
         return "the command or the test file's first line" if FIRST_LINE_OR_RUNNER in text else \
             "the test file's first line"
@@ -1142,7 +1146,7 @@ RUNNER_SPECS = {
                      '--strict-markers'), 'qvxl',
                     {'--tb': {'auto', 'long', 'short', 'line', 'native', 'no'}, '--color': {'yes', 'no', 'auto'},
                      '--durations': NUMBER, '--timeout': NUMBER, '-n': NUMBER, '--numprocesses': NUMBER,
-                     '--maxfail': NUMBER, '--junitxml': 'output', '--junit-xml': 'output'},
+                     '--maxfail': NUMBER, '--junitxml': 'output', '--junit-xml': 'output', '-c': 'config'},
                     (('-p', 'no:cacheprovider'),)),
     'unittest': _spec(('-v', '--verbose', '-q', '--quiet', '-f', '--failfast', '-b', '--buffer', '--locals'), 'vqfb'),
     # Not -O or -OO: they strip assert statements, so a test that checks with assert cannot fail. Not -E or -I:
@@ -1160,7 +1164,7 @@ RUNNER_SPECS = {
     'jest': _spec(('--ci', '--verbose', '--silent', '--colors', '--runInBand', '-i', '--detectOpenHandles',
                    '--forceExit', '--no-cache', '--json'), 'i',
                   {'--maxWorkers': NUMBER, '-w': NUMBER, '--testTimeout': NUMBER, '--reporters': JEST_REPORTERS,
-                   '--outputFile': 'output', '--config': 'config'}),
+                   '--outputFile': 'output', '--config': 'config', '-c': 'config'}),
     'vitest run': _spec(('--silent',), '',
                         {'--reporter': VITEST_REPORTERS, '--testTimeout': NUMBER, '--maxWorkers': NUMBER,
                          '--outputFile': 'output', '--config': 'config'}),
@@ -1169,7 +1173,7 @@ RUNNER_SPECS = {
     'playwright test': _spec(('--headed', '--quiet', '-x'), 'x',
                              {'--browser': {'chromium', 'firefox', 'webkit', 'all'}, '--project': 'name',
                               '--workers': NUMBER, '-j': NUMBER, '--reporter': PLAYWRIGHT_REPORTERS,
-                              '--timeout': NUMBER, '--max-failures': NUMBER, '--config': 'config',
+                              '--timeout': NUMBER, '--max-failures': NUMBER, '--config': 'config', '-c': 'config',
                               '--trace': {'on', 'off', 'retain-on-failure', 'on-first-retry', 'on-all-retries'},
                               '--output': 'output'}),
     'cypress run': _spec(('--headed', '--headless', '--quiet'), '',
@@ -1520,8 +1524,8 @@ def command_binding(root, command, test_file, interpreters=(), kind=None):
                 inner = command_binding(root, argv, wrapped_file, interpreters) or \
                     _wrapped_file_problem(root, argv, wrapped_file) or \
                     imports_text_problem(test_imports(root, wrapped_file))
-                return inner and (f'{test_file} is a wrapper ct-adopt.py wrap writes, which binds only as the command '
-                                  f'it wraps (`{shlex.join(argv)}`) would, on a test the receipt hashes: {inner}')
+                return inner and (f'{test_file} is a wrapper ct-adopt.py wrap writes, {WRAPPER_BINDS_AS} '
+                                  f'(`{shlex.join(argv)}`) would, on a test the receipt hashes: {inner}')
             started = _shell_starts_python(root / test_file, test_file)
             if started:
                 # A shell test that may start Python (on itself, a polyglot in newer syntax, or on a helper) may give
@@ -1540,6 +1544,8 @@ def command_binding(root, command, test_file, interpreters=(), kind=None):
 # Parts of _module_import_problem's reasons (binding_change: the files they name are what to change).
 IMPORTED_IN_PLACE = 'imports in place of the'
 RUNS_FIRST = 'which no hash covers (Git ignores it), runs before the test'
+# Part of the reason a wrapper ct-adopt.py writes does not bind (binding_change: the test file, which is the wrapper).
+WRAPPER_BINDS_AS = 'which binds only as the command it wraps'
 # Part of the reason a wrapper's test is in no hash (_wrapped_file_problem; binding_change: the files it names).
 WRAPPED_UNHASHED = 'which the wrapper runs, is in no hash'
 

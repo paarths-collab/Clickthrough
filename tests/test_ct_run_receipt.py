@@ -1071,7 +1071,7 @@ class AdoptedWrapperBindingTest(unittest.TestCase):
     FAKE_PYTEST = ("import sys\nopen(sys.argv[sys.argv.index('--junitxml') + 1], 'w').write({report!r})\n")
     FAKE_NPX = '#!/bin/sh\nprintf %s {report} > "$PLAYWRIGHT_JUNIT_OUTPUT_FILE"\n'
 
-    def adopt(self, entry, case, git=False, bound=True, folder=False):
+    def adopt(self, entry, case, git=False, bound=True, folder=False, files=None):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
@@ -1097,6 +1097,9 @@ class AdoptedWrapperBindingTest(unittest.TestCase):
                 self.FAKE_PYTEST.format(report=self.REPORT.format(name=case['name'])))
         test = self.root / 'clickthrough-tests/F1-adopted.sh'
         test.write_text(script)
+        for name, text in (files or {}).items():
+            (self.root / name).parent.mkdir(parents=True, exist_ok=True)
+            (self.root / name).write_text(text)
         if folder:
             (self.root / entry['path']).mkdir(parents=True, exist_ok=True)
         else:
@@ -1343,6 +1346,47 @@ exit "$CONVERT"
         self.assertIn("holds 'pytest' on line 11", str(reason))
         receipt, data = self.run_wrapper(ready=False)
         self.assertIn("holds 'pytest' on line 11", receipt['binding_problem'])
+
+    def test_a_wrapper_with_its_config_in_a_subfolder_binds_when_the_config_is_hashed(self):
+        """wrap writes `-c CFG` for pytest, Jest and Playwright when the config is not in the root: the wrapper binds
+        as `RUNNER -c CFG FILE` does, so when CFG is a tracked file of the project, and not when Git ignores it."""
+        jest_report = json.dumps({'testResults': [{'assertionResults': [
+            {'fullName': 'adds an item', 'title': 'adds an item', 'status': 'passed'}]}]})
+        stand_ins = {'pytest': None,
+                     'jest': '#!/bin/sh\nwhile [ "$1" != --outputFile ]; do shift; done\n'
+                             f'printf %s {shlex.quote(jest_report)} > "$2"\n',
+                     'playwright': self.FAKE_NPX.format(report=shlex.quote(self.REPORT.format(name='adds an item')))}
+        for runner, config, path in (('pytest', 'backend/pytest.ini', 'backend/tests/test_cart.py'),
+                                     ('jest', 'web/jest.config.js', 'web/src/cart.test.js'),
+                                     ('playwright', 'e2e/playwright.config.ts', 'e2e/tests/cart.spec.ts')):
+            with self.subTest(runner=runner):
+                case = {'name': 'adds an item'}
+                script = self.adopt({'runner': runner, 'path': path, 'config': config}, case, git=True,
+                                    files={config: '# the runner configuration\n'})
+                self.assertIn(f' -c {config} ', script)
+                if stand_ins[runner]:
+                    self.runner_stand_in('npx', stand_ins[runner])
+                self.run_wrapper()
+                (self.root / '.gitignore').write_text(f'.clickthrough/runs/\n{config}\n')
+                reason = command_binding(self.root, ['bash', 'clickthrough-tests/F1-adopted.sh'],
+                                         'clickthrough-tests/F1-adopted.sh')
+                self.assertIn(f"-c {config}: neither product content nor a shared test helper", str(reason))
+                self.assertEqual(binding_change(reason), 'the test file')
+                self.run_wrapper(ready=False)
+        import importlib.util
+        spec = importlib.util.spec_from_file_location('ct_adopt_for_config', ROOT / 'scripts/ct-adopt.py')
+        adopt = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(adopt)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'project'
+            (root / 'clickthrough-tests').mkdir(parents=True)
+            (root / 'tests').mkdir()
+            (root / 'tests/test_a.py').write_text('def test_a():\n    assert True\n')
+            (Path(tmp) / 'outside.ini').write_text('[pytest]\n')
+            (root / 'clickthrough-tests/F1.sh').write_text(adopt.wrapper_script(
+                {'runner': 'pytest', 'path': 'tests/test_a.py', 'config': '../outside.ini'}, None, 'F1', ['S1-C1'], []))
+            reason = command_binding(root, ['bash', 'clickthrough-tests/F1.sh'], 'clickthrough-tests/F1.sh')
+            self.assertIn('-c ../outside.ini: not a file inside the project', str(reason))
 
     def test_a_wrapper_whose_test_path_is_an_option_does_not_bind(self):
         import importlib.util
@@ -1665,7 +1709,7 @@ class CommandNamesTestFileTest(unittest.TestCase):
                 (['pytest', T, O, '-k', 'trivial'], T, "'-k'"), (['pytest', T, O, '-o', 'python_functions=x'], T, "'-o'"),
                 (['pytest', '-qk', 'forged', T], T, "'-qk'"), (['pytest', '--collectonly', T], T, "'--collectonly'"),
                 (['pytest', '@args.txt', T], T, "'@args.txt'"), (['pytest', '-p', 'evilplug', T], T, "'-p'"),
-                (['pytest', '-s', T], T, "'-s'"), (['pytest', '--lf', T], T, "'--lf'"), (['pytest', '-c', 'x.ini', T], T, "'-c'"),
+                (['pytest', '-s', T], T, "'-s'"), (['pytest', '--lf', T], T, "'--lf'"), (['pytest', '-c', 'x.ini', T], T, '-c x.ini: not a file inside the project'),
                 (['python3', '-m', 'unittest', O, T, '-k', 'Trivial'], T, "'-k'"),
                 (['jest', T, '-t', 'nomatch'], T, "'-t'"), (['mocha', T, '--grep', 'x', '--invert'], T, "'--grep'"),
                 (['npx', 'playwright', 'test', T, '--grep', 'x'], T, "'--grep'"),
