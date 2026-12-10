@@ -66,13 +66,21 @@ tx(() => {
     db.prepare('INSERT INTO api_keys (shop_id, label, scope, key_hash, key_prefix, created_at) VALUES (?, ?, ?, ?, ?, ?)')
       .run(shop, label, scope, sha256(key), key.slice(0, 12), base);
   }
+  // Stock sold by the paid orders below, so each product's movements add up to on_hand.
+  const sold = new Map();
+  for (const [, , status, , lines] of orders) {
+    if (status !== 'paid') continue;
+    for (const [productId, quantity] of lines) sold.set(productId, (sold.get(productId) || 0) + quantity);
+  }
+  const opened = base - Math.max(...orders.map((order) => order[3])) - DAY;
   for (const [shop, sku, name, price, onHand, reserved, threshold, active] of products) {
     const id = db.prepare(`INSERT INTO products (shop_id, sku, name, price_cents, on_hand, reserved, low_stock_threshold, active, created_at, updated_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
       .run(shop, sku, name, price, onHand, reserved, threshold, active, base, base).lastInsertRowid;
-    if (onHand > 0) {
+    const initial = onHand + (sold.get(Number(id)) || 0);
+    if (initial > 0) {
       db.prepare("INSERT INTO stock_moves (product_id, delta, reason, order_id, created_at) VALUES (?, ?, 'initial', NULL, ?)")
-        .run(id, onHand, base);
+        .run(id, initial, opened);
     }
   }
   for (const [shop, email, status, age, lines, subtotal, tax, total] of orders) {
