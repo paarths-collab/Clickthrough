@@ -179,30 +179,42 @@ that say to unset it, not to change the command or pass `--suite-command`.
 fresh cache folder and read an in-tree `__pycache__` again. A program the test
 starts with an environment of its own does not get the folder either, so
 before the test `ct.py run` also deletes the compiled files in the project's
-`__pycache__` folders that no hash covers, including one Git ignores beside
-a tracked file (skipping only `.git`,
-`node_modules`, `.venv`, `venv` and `site-packages`, by name, and reading a
-submodule's or nested repository's own Git, so nothing it tracks is deleted
-and the product does not change during the run); a file it cannot delete
-refuses the run. A test
-file run as its own program whose first line gives Python `-E`, `-I` or another
-option the `python3 FILE` shape does not accept no longer binds either, and the
-reason for an unbound `-E`, `-I` or `-O` says what to change. Nor does one
-whose first line runs `env` with an option other than `-S`, such as `-u` or
-`-i`, or sets a variable a leading `env` on the command line may not set, such
-as `PYTHONPYCACHEPREFIX`; whose first line does not name Python (`#!/bin/sh`,
-which may start Python again with `-E`), and a Python test file run by a
-shell (a `.py` file, or one of any name that reads as a Python program); a
-compiled file Git tracks in a `__pycache__` folder of the tests folder is
-part of the shared-helper hash;
-whose first line names a script before the test file (`python3 .cache/run.py`),
-so the test file is only its argument; whose interpreter (or `env`) is given
-outside `/usr/bin` and `/bin`, or with no path, other than the interpreter
-running `ct.py`; or whose `env -S` line has `$` or `\`, which `env` expands into
-other words. A compiled file `ct.py run` leaves in a
+`__pycache__` folders that Git ignores or does not track, except, in a product
+folder, an untracked one Git does not ignore beside a tracked file (the
+product fingerprint covers it). Folder and file names are matched in any case
+(`__PYCACHE__`, `.PYC`), which a filesystem that ignores case opens for one
+another, and a `__pycache__` that is a link is removed (the link only); one Git
+tracks refuses the run. Only `.git`, `node_modules`, `.venv`, `venv` and
+`site-packages` are skipped, by name, and a submodule's or nested repository's
+own Git is read, so nothing it tracks is deleted and the product does not
+change during the run; a file it cannot delete refuses the run. The imports
+are read after that, so a receipt does not record a file the run deleted.
+A compiled file Git tracks in a `__pycache__` folder of the tests folder is
+part of the shared-helper hash.
+
+A test file run as its own program whose first line gives Python `-E`, `-I` or
+another option the `python3 FILE` shape does not accept no longer binds either,
+and the reason for an unbound `-E`, `-I` or `-O` says what to change. Nor does
+one whose first line runs `env` with an option other than `-S`, such as `-u`
+or `-i`, or sets a variable a leading `env` on the command line may not set,
+such as `PYTHONPYCACHEPREFIX`; whose first line does not name Python
+(`#!/bin/sh`, which may start Python again with `-E`); whose first line names a
+script before the test file (`python3 .cache/run.py`), so the test file is only
+its argument; whose interpreter (or `env`) is given outside `/usr/bin` and
+`/bin`, or with no path, other than the interpreter running `ct.py`; or whose
+`env -S` line has `$` or `\`, which `env` expands into other words. When the
+first line is the reason, the runner, the gate and the Stop hook say to change
+that line, and a first line naming a shell or Node is told to run the file with
+that runner. A Python test file run by a shell does not bind either: a `.py`
+file, one of any name that reads as a Python program to the Python running
+`ct.py` (not one of bare words only), or one with a line that starts Python on
+the file itself (`python3 -E "$0"`), which finds a polyglot in newer syntax.
+A compiled file `ct.py run` leaves in a
 `__pycache__` folder Git tracks files in, which Python run with `-E` loads, is
 recorded in `test_imports` for each module the test imports, so for a flow
 with a failure on record a new or changed one is held like a changed helper.
+A test file Python may run is read for its imports as Python whatever its
+name, so one without an extension (`clickthrough-tests/F002`) is covered too.
 A command that
 names the flow's test file in a form the gate does not bind gets a runner
 warning and a verdict that give that reason and say to change the command, not
