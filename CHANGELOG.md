@@ -219,7 +219,11 @@ makes it read code no hash covers, and reading shell lines for that kept missing
 shapes (`python3.13t`, `printf -v`, a redefined `echo`, a block piped to a
 shell). The one exception is a wrapper `ct-adopt.py wrap` writes, kept exactly
 as it writes it: the gate writes it again from its runner and report lines and
-compares the text.
+compares the text. Such a wrapper binds only as the command it wraps would bind
+run on its own (`python3 -m pytest FILE`, `npx jest FILE` ...), so a pytest
+wrapper no longer reaches READY while a Git-ignored `conftest.py`, a root
+`pytest.py`, an option given as the path or a test file that is not UTF-8 text
+decides the result; before, every `bash FILE` wrapper bound without that check.
 A compiled file `ct.py run` leaves in a
 `__pycache__` folder Git tracks files in, which Python run with `-E` loads, is
 recorded in `test_imports` for each module the test imports, so for a flow
