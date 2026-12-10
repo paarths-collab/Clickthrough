@@ -109,29 +109,16 @@ def digest(path):
     return h.hexdigest()
 
 
-def text_bytes(data):
-    """Content with CRLF line endings read as LF, for a text file (no NUL byte); a binary file unchanged. A
-    checkout that converts line endings (core.autocrlf) then hashes the same as one that does not."""
-    return data if b'\0' in data else data.replace(b'\r\n', b'\n')
-
-
 def content_digest(path):
-    """sha256 of a file's content with line endings normalised (text_bytes): what a receipt records for the
-    test file, the shared helpers and the product. Artifacts and captures are hashed byte for byte (digest)."""
-    with open(path, 'rb') as stream:
-        head = stream.read(8192)
-        if b'\0' in head:
-            h = hashlib.sha256(head)
-            for chunk in iter(lambda: stream.read(1024 * 1024), b''):
-                h.update(chunk)
-            return h.hexdigest()
-        return hashlib.sha256(text_bytes(head + stream.read())).hexdigest()
+    """sha256 of a file's bytes, line endings included: what a receipt records for the test file, the shared
+    helpers and the product. A change that only converts line endings (CRLF for LF, as `core.autocrlf` does in a
+    checkout) is a change: a shell reads a CR as part of a word, so the same text can run differently."""
+    return digest(path)
 
 
 def content_digests(path):
-    """The hashes a recorded test hash may have for this file: line endings normalised (written since) and
-    byte for byte (written before, read for compatibility)."""
-    return {content_digest(path), digest(path)}
+    """The hashes a recorded test hash may have for this file: its bytes as they are (content_digest)."""
+    return {content_digest(path)}
 
 
 def directory_value(path, name, git):
@@ -696,7 +683,7 @@ def _runs_code_text(path):
     return None
 
 
-def link_value(path, raw=False):
+def link_value(path):
     """What a symlink among the test support files hashes as: its target text and the content it points at (a
     file's content, or every file under a folder), so a helper reached through a link is bound by its content.
     A link that points nowhere is its target text only."""
@@ -705,9 +692,8 @@ def link_value(path, raw=False):
         real = Path(path).resolve(strict=True)
     except (OSError, RuntimeError):
         return value
-    hashed = digest if raw else content_digest
     if real.is_file():
-        return value + ':' + hashed(real)
+        return value + ':' + content_digest(real)
     if not real.is_dir():
         return value
     entries = {}
@@ -716,7 +702,7 @@ def link_value(path, raw=False):
         for f in files:
             file = Path(directory) / f
             entries[file.relative_to(real).as_posix()] = (('symlink:' + os.readlink(file)) if file.is_symlink()
-                                                         else hashed(file) if file.is_file() else 'other')
+                                                         else content_digest(file) if file.is_file() else 'other')
     return value + ':dir:' + _entries_hash(entries)
 
 
@@ -727,29 +713,26 @@ def _entries_hash(entries):
     return h.hexdigest()
 
 
-def support_digest(root, registry, raw=False):
-    """Hash of the test support files (support_files), line endings normalised (raw: byte for byte, as
-    receipts written before recorded it). A receipt records it as `test_support_sha256`, so a changed shared
-    helper stales every receipt it could have affected. A flow's own test file is bound separately
-    (`test_sha256`), so editing one flow's test does not stale the others."""
+def support_digest(root, registry):
+    """Hash of the test support files (support_files), byte for byte (line endings included). A receipt records it
+    as `test_support_sha256`, so a changed shared helper stales every receipt it could have affected. A flow's own
+    test file is bound separately (`test_sha256`), so editing one flow's test does not stale the others."""
     root = Path(root).resolve()
     h = hashlib.sha256()
     for name in support_files(root, registry):
         path = root / name
-        value = link_value(path, raw) if path.is_symlink() else \
-            ((digest if raw else content_digest)(path) if path.is_file() else 'deleted')
+        value = link_value(path) if path.is_symlink() else (content_digest(path) if path.is_file() else 'deleted')
         h.update(name.encode() + b'\0' + value.encode() + b'\0')
     return h.hexdigest()
 
 
 def support_digests(root, registry):
-    """The values a recorded `test_support_sha256` may have for the helpers on disk: normalised, and byte for
-    byte for receipts and pins written before line endings were normalised."""
-    return (support_digest(root, registry), support_digest(root, registry, raw=True))
+    """The values a recorded `test_support_sha256` may have for the helpers on disk: support_digest only."""
+    return (support_digest(root, registry),)
 
 
 def support_digest_at(root, registry, commit):
-    """support_digest of the shared helpers Git holds at `commit` (normalised), or None when Git cannot show
+    """support_digest of the shared helpers Git holds at `commit` (their bytes as Git holds them), or None when Git cannot show
     them (no repository, an unknown commit). Used for history recorded before receipts kept the helper hash."""
     root = Path(root).resolve()
     if not isinstance(commit, str) or not re.fullmatch(r'[0-9a-f]{7,64}', commit):
@@ -786,7 +769,7 @@ def support_digest_at(root, registry, commit):
         data = blob_text(sha)
         if data is None:
             return None
-        return 'symlink:' + os.fsdecode(data) if mode == '120000' else hashlib.sha256(text_bytes(data)).hexdigest()
+        return 'symlink:' + os.fsdecode(data) if mode == '120000' else hashlib.sha256(data).hexdigest()
 
     h = hashlib.sha256()
     for name in sorted(entries):

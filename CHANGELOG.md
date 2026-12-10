@@ -362,6 +362,16 @@ and names the files the test imports now. A person reviews them and approves
 the test (`ct-approve.py test FLOW --by WHO`). A test that imports nothing from outside the tests folder (one that
 drives the product through a subprocess, HTTP or a browser) is not affected.
 
+Test files, shared helpers and the product are now hashed byte for byte, line
+endings included; before, text files were hashed with CRLF read as LF, so a
+change that only converted line endings (a shell test or product whose `\r`
+changes what runs) left a run current. The receipt fields keep their names, but
+for a file with CRLF line endings the hash differs from what earlier versions
+recorded: such receipts, approval pins and history read as stale or changed
+once. Rerun the flows, regenerate the inventory, and have a person approve a
+pinned test again where the gate asks. A checkout whose line endings differ
+from the one that ran (`core.autocrlf`) needs a rerun too.
+
 A pipeline whose flows pass through `--suite-command` now gets CANNOT TELL: name
 each test file in the command (`ct-run-all.py --runner` does), or add
 `--accept-suite-command` to the gate step.

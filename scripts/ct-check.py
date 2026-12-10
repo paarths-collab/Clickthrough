@@ -1024,7 +1024,7 @@ def main():
     def same_test(receipt, failure):
         """Whether a failure on record ran the same test as a receipt: the same test file and the same shared
         helpers. A hash that is unknown on either side counts as the same, and so do two hashes of the content
-        on disk (line endings normalised, and byte for byte as receipts recorded it before)."""
+        on disk (byte for byte, line endings included)."""
         receipt = receipt if isinstance(receipt, dict) else {}
         test_hash, support = receipt.get("test_sha256"), receipt.get("test_support_sha256")
         try:
@@ -1047,7 +1047,7 @@ def main():
 
     if stage >= 3:
         current = identity(root)
-        support = support_digests(root, data)  # normalised, then byte for byte (older receipts)
+        support = support_digests(root, data)  # byte for byte, line endings included
         for f in flows:
             fid, status = f.get("id"), f.get("status")
             receipt = read_receipt(root, f) if status in ("pass", "fail") else None

@@ -646,7 +646,7 @@ def regression_test(root, registry_test_file, proving):
         result['status'] = 'missing'
         return result
     old_file, old_hash = result['proving_test_file'], result['proving_test_sha256']
-    # Line endings normalised; a hash recorded byte for byte (before that) still matches.
+    # Byte for byte, line endings included (content_digests).
     result['current_test_sha256'] = old_hash if old_hash and old_hash in content_digests(path) else content_digest(path)
     if not old_hash:
         return result  # nothing recorded the proving test's hash: agent-reported, or no passing run to compare
@@ -914,8 +914,8 @@ def regression_changes(root, facts, flows, approvals, support, bugs=()):
     changed after the failure is 'imports_changed' until a person approves the test.
     The flows of a bug marked fixed are covered too, failure on record or not.
 
-    support is support_digests() (or one hash). Test and helper hashes are line endings normalised; one recorded
-    byte for byte (before that) still matches. A fact recorded before receipts kept the helper hash is compared
+    support is support_digests() (or one hash). Test and helper hashes are byte for byte, line endings included,
+    so a change that only converts line endings counts as a change. A fact recorded before receipts kept the helper hash is compared
     with the helpers Git holds at its commit; when Git cannot show them, the helpers count as changed if there
     are any, so a person approves them once (ct-approve.py test)."""
     pins = approvals.get('tests') if isinstance(approvals.get('tests'), dict) else {}

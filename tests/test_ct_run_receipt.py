@@ -1969,9 +1969,83 @@ class LinkedOrRenamedBytecodeRunTest(unittest.TestCase):
         self.in_another_case(rename)  # the product compiled the real source again
 
 
+class LineEndingChangeTest(unittest.TestCase):
+    """A change that only converts line endings changes what a shell runs, so it changes the hashes: a shell test
+    weakened that way after a failure, or a shell product broken that way, does not keep a run current."""
+    Lifecycle = test_ct_lifecycle.LifecycleTest
+    call, install, git, ready_project = Lifecycle.call, Lifecycle.install, Lifecycle.git, Lifecycle.ready_project
+    gate, flow, receipt = RealReceiptTest.gate, RealReceiptTest.flow, RealReceiptTest.receipt
+    new_run = ImportedHelperOutsideTestsTest.new_run
+    rerun_after = ImportedHelperOutsideTestsTest.rerun_after
+    # Every line but one ends in a comment, so a CR there changes nothing; `unset ok` followed by a CR unsets
+    # `ok\r`, so with CRLF endings the test passes whatever value.txt holds.
+    TEST = ('#!/usr/bin/env bash #\n'
+            'ok=true #\n'
+            '[ "$(VALUE)" = correct ] || unset ok\n'
+            'printf \'[{"expected":"saved value is correct","observed":"%s","passed":%s,"case_ids":["S1-C1","G1-C1"]}]\' '
+            '"$(VALUE)" "${ok:-false}" > "$CT_ASSERTIONS_FILE" #\n')
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.ct, self.runner, self.run_id = self.ready_project(self.root)
+
+    def run_flow(self, env=None):
+        return self.call(self.root, sys.executable, self.runner, 'run', '--flow', 'F1', '--run-id', self.run_id,
+                         '--target', 'local', '--environment', 'local fixture v1', '--update', '--', 'bash',
+                         'clickthrough-tests/F1.sh', env=env)
+
+    def use_shell_test(self, value):
+        test = self.root / 'clickthrough-tests/F1.sh'
+        test.write_text(self.TEST.replace('$(VALUE)', value))
+        (self.root / 'clickthrough-tests/F1.py').unlink()
+        registry = yaml.safe_load((self.ct / 'flows.yaml').read_text())
+        registry['flows'][0]['test_file'] = 'clickthrough-tests/F1.sh'
+        (self.ct / 'flows.yaml').write_text(yaml.safe_dump(registry))
+        shutil.rmtree(self.root / '.clickthrough/runs' / self.run_id)
+        self.new_run()
+        out = self.run_flow()
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        receipt = self.receipt()
+        self.assertEqual(receipt['status'], 'pass')
+        self.assertIs(receipt['test_file_in_command'], True, receipt.get('binding_problem'))
+        self.assertEqual(self.gate()[0], 0)
+        return test
+
+    def test_a_shell_test_weakened_by_crlf_line_endings_after_a_failure_is_not_ready(self):
+        test = self.use_shell_test('$(cat value.txt)')
+        self.rerun_after(lambda: (self.root / 'value.txt').write_text('wrong'))
+        self.assertEqual(self.receipt()['status'], 'fail')
+        failed = self.receipt()['test_sha256']
+
+        def weaken():
+            test.write_bytes(test.read_bytes().replace(b'\n', b'\r\n'))
+            (self.root / 'README.md').write_text('Reads a saved value.\n')
+        out = self.rerun_after(weaken)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        receipt = self.receipt()
+        self.assertEqual((receipt['status'], receipt['assertions'][0]['observed']), ('pass', 'wrong'))
+        self.assertNotEqual(receipt['test_sha256'], failed)
+        code, data = self.gate()
+        self.assertEqual(code, 2, data)
+        self.assertTrue(data['verdict'].startswith('CANNOT TELL (test changed since its flow failed'), data['verdict'])
+
+    def test_a_shell_product_broken_by_crlf_line_endings_stales_the_pass(self):
+        (self.root / 'read-value.sh').write_text('#!/usr/bin/env bash\nset -e\ncat value.txt\n')
+        self.use_shell_test('$(bash read-value.sh)')
+        product = self.root / 'read-value.sh'
+        product.write_bytes(product.read_bytes().replace(b'\n', b'\r\n'))
+        self.assertNotEqual(self.call(self.root, 'bash', 'read-value.sh').returncode, 0)  # the product is broken
+        code, data = self.gate()
+        self.assertNotEqual(code, 0, data)
+        self.assertNotEqual(data['verdict'], 'READY', data)
+        self.assertTrue(any('stale result; product content changed' in e for e in data['errors']), data['errors'])
+
+
 class CheckoutAndUpgradeTest(unittest.TestCase):
-    """The same commit reads the same in a CRLF and an LF checkout, and history recorded before receipts kept
-    the helper hash is compared with the helpers Git holds at its commit."""
+    """A checkout with other line endings reads as changed, and history recorded before receipts kept the helper
+    hash is compared with the helpers Git holds at its commit."""
     Lifecycle = test_ct_lifecycle.LifecycleTest
     call, install, git, ready_project = Lifecycle.call, Lifecycle.install, Lifecycle.git, Lifecycle.ready_project
     flow, receipt, run_flow, gate = RealReceiptTest.flow, RealReceiptTest.receipt, RealReceiptTest.run_flow, RealReceiptTest.gate
@@ -1990,23 +2064,23 @@ class CheckoutAndUpgradeTest(unittest.TestCase):
         self.assertEqual(self.run_flow().returncode, 0)
         return failed
 
-    def test_a_crlf_checkout_of_the_same_content_is_unchanged(self):
-        failed = self.fail_then_pass()
+    def test_a_checkout_with_other_line_endings_is_a_change_that_needs_a_rerun(self):
+        # Hashes are byte for byte: the same text with CRLF line endings is another test, helper and product, so a
+        # receipt from an LF checkout does not count for a CRLF one (a shell reads the CR as part of a word).
+        self.fail_then_pass()
         self.assertEqual(self.gate()[0], 2)  # a failure on record, then a pass on the same product: flaky
         excused = self.call(self.root, sys.executable, str(self.ct / 'bin/ct-approve.py'), 'test', 'F1', '--by', 'x')
         self.assertEqual(excused.returncode, 0, excused.stdout + excused.stderr)
-        before = self.gate()[1]
-        for name in ('clickthrough-tests/F1.py', 'clickthrough-tests/helpers.py', 'CLAUDE.md', '.clickthrough/approvals.yaml'):
+        for name in ('clickthrough-tests/F1.py', 'clickthrough-tests/helpers.py', 'CLAUDE.md'):
             path = self.root / name
             if path.exists():
                 path.write_bytes(path.read_bytes().replace(b'\r\n', b'\n').replace(b'\n', b'\r\n'))
-        # A receipt main's runner wrote in a CRLF checkout recorded the test byte for byte: it still matches.
-        from ct_core import atomic_json, digest
-        receipt = json.loads((self.root / failed).read_text())
-        atomic_json(self.root / failed, dict(receipt, test_sha256=digest(self.root / 'clickthrough-tests/F1.py')))
-        after = self.gate()[1]
-        self.assertEqual((after['verdict'], after['errors']), (before['verdict'], before['errors']), after)
-        self.assertEqual(after['regression_tests_changed'], before['regression_tests_changed'])
+        code, after = self.gate()
+        self.assertNotEqual(code, 0, after)
+        self.assertNotEqual(after['verdict'], 'READY', after)
+        self.assertTrue(any('stale result; product content changed' in e for e in after['errors']), after['errors'])
+        self.assertTrue(any('test changed since execution' in e for e in after['errors']), after['errors'])
+        self.assertTrue(any('test helpers changed since execution' in e for e in after['errors']), after['errors'])
 
     def recorded_before_the_helper_hash(self):
         """History as main's runner recorded it: no test_support_sha256 on the receipts, then one rerun."""

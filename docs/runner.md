@@ -474,11 +474,12 @@ unless Git tracks them: `.pytest_cache`, `__pycache__` (in any case, such as
 and `playwright-report/` at the project root only (a folder of that name deeper
 in the product counts). Once Git tracks a file in such a folder, the folder is
 product, and a new untracked file in it counts too. Without Git they are
-skipped the same way. Text files are hashed with CRLF line endings read as LF
-(test files, shared helpers and the product alike; a file with a NUL byte is
-binary and hashed as it is), so a checkout with `core.autocrlf` reads the same
-as one without; a test or helper hash recorded byte for byte before this still
-matches. Git-ignored runtime data is not part of the product fingerprint;
+skipped the same way. Every file is hashed byte for byte, line endings
+included (test files, shared helpers and the product alike): a change that
+only converts line endings is a change, since it can change what runs (a shell
+reads a CR as part of a word, so `unset ok` followed by CRLF unsets nothing).
+A checkout whose line endings differ from the one that ran (`core.autocrlf`
+on another machine) reads as changed since the run: rerun it. Git-ignored runtime data is not part of the product fingerprint;
 describe the dataset, services and stubs in the environment. A run that times
 out, crashes or writes no valid assertions is recorded as a failure, and with
 `--update` it replaces any earlier pass.
@@ -829,5 +830,8 @@ on record, its older runs are then compared with the helpers Git holds at the
 commit each one names: when the helpers on disk differ from that commit, or
 Git cannot show them (no repository, a run made before the first commit), a
 person approves the current test and helpers once (`ct-approve.py test`).
-In a CRLF checkout, the product fingerprint of older receipts and of the
-inventory may differ once: rerun the flows and regenerate the inventory.
+Receipts, approvals and history written by an earlier version hashed text files
+with CRLF read as LF. Where a test file, helper or product file has CRLF line
+endings, those hashes no longer match: the gate reads the receipts as stale or
+changed, so rerun the flows, regenerate the inventory, and have a person
+approve a pinned test again where the gate asks.
