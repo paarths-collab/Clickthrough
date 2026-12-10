@@ -51,7 +51,9 @@ Both hook examples run `.clickthrough/bin/ct-agent-hook.py`, with
 the event `ct-hook.py` reads, runs `ct-hook.py`, and writes the answer in the
 harness's format. The checking, the "at most once per product state" memory and
 the state file are the Claude Code hook's own ([hooks](hooks.md), "What it
-checks"); the adapter adds no check.
+checks"); the adapter adds no check. In a multi-root Cursor workspace it checks
+the project whose copy of the script is running, when that is one of the roots,
+and otherwise the first root with a registry.
 
 | Situation | Cursor answer | Codex answer |
 | :- | :- | :- |

@@ -398,6 +398,15 @@ class FinishCheckTest(Fixture):
         self.assertEqual(answer, {})  # same state as the block above: not repeated
         self.assertEqual(len(self.checker_runs()), 0)
 
+    def test_a_multi_root_workspace_checks_the_project_whose_hook_is_running(self):
+        self.verdict('NOT READY', [{'id': 'F1', 'status': 'fail'}])
+        other = self.root.parent / 'other'
+        (other / '.clickthrough').mkdir(parents=True)
+        (other / '.clickthrough/flows.yaml').write_text('version: 2\nflows: []\n')
+        event = self.event('cursor', workspace_roots=[str(other), str(self.root)])
+        self.assert_block('cursor', self.run_hook('cursor', event)[0], 'F1')
+        self.assertFalse((other / '.clickthrough/runs').exists())
+
     def test_no_registry_allows_and_writes_nothing(self):
         (self.root / '.clickthrough/flows.yaml').unlink()
         for harness in self.each():
