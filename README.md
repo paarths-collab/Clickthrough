@@ -108,7 +108,9 @@ install `clickthrough`.
 | A throwaway test copy of your app | `ct-env` |
 
 More in [`skills/`](skills/). Try it on the bundled demo apps with planted bugs:
-[`sample-app/`](sample-app/) (10 bugs) and [`sample-app-hard/`](sample-app-hard/) (25 bugs).
+[`sample-app/`](sample-app/) (10 bugs), [`sample-app-hard/`](sample-app-hard/) (25 bugs),
+[`sample-api/`](sample-api/) (a JSON API, 19 bugs), [`sample-cli/`](sample-cli/) (a command-line
+tool, 19 bugs) and [`sample-ai/`](sample-ai/) (an app with an assistant, 19 bugs).
 
 ## Requirements
 

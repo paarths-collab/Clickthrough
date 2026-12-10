@@ -5,14 +5,21 @@ broken for users than the same agent without it?
 
 ## What you need
 
-- **A project with known breakages.** Two are in this repo, each with an
-  answer key in `experiment/answer-key/`:
+- **A project with known breakages.** Five are in this repo, each with an
+  answer key in `experiment/answer-key/` and registered in
+  `experiment/projects/`:
   - `sample-app/` (Tasklet): ten planted bugs (B01 to B10), one process.
     Easy. Use it to check the pack runs at all.
   - `sample-app-hard/` (Helpline): 25 planted bugs in four tiers, with
     three roles, a background worker, email and an MCP server. Use it for
     the before/after comparison; the easy app is too small to separate a
     good run from a lucky one. Score recall per tier.
+  - `sample-api/` (Stockroom, a JSON API), `sample-cli/` (Tally, a
+    command-line ledger) and `sample-ai/` (Deskmate, desk booking with an
+    assistant whose model is a deterministic stand-in): 19 planted bugs
+    each in four tiers, for the other kinds of product in
+    `docs/clickthrough-bench.md`. Build their workspaces with
+    `make-workspace.py --project <id>` rather than by copying the folder.
 
   Then repeat on one of your own projects, which is the test that counts.
 - **Ground truth, written first.** For your own project: use the product
@@ -358,7 +365,8 @@ benchmark; this section is how to run its parts that exist.
   is nothing to carry and the pack condition is `skills`; `pack` is refused
   there. B must install the same pack revision C carries: check out the
   revision the first audit's manifest names before running.
-- **The ladder.** Build rung k with every rung's change set up to k, in
+- **The ladder.** Each project's ladder is the `ladder` list in its
+  registry file, V2 first. Build rung k with every rung's change set up to k, in
   order, carrying from the skills workspace of rung k-1 and giving every
   condition that run's report. The builder refuses a carried workspace whose
   manifest names other change sets than this build's minus the last.
@@ -372,7 +380,8 @@ benchmark; this section is how to run its parts that exist.
 - **Contamination.** A run whose report or session log contains an answer
   key's canary line is marked contaminated in `run.json` and its notes, and
   `score-run.py` refuses to score it. The full check is `audit-run.py`, run
-  on the finished cohort before scoring (`docs/benchmark-integrity.md`). Run measured cohorts without network
+  on the finished cohort before scoring (`docs/benchmark-integrity.md`); its
+  defaults cover every registered project. Run measured cohorts without network
   access; if a run had it, say so with the result.
 
 ## Later: cheap models

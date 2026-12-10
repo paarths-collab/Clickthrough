@@ -269,3 +269,20 @@ The scorecard gains `known_change_set`, `integrity_total`, `integrity_failures`,
 `unnecessary_tests` and `review_minutes`, each reported on its own. None of it
 has been run against the real Claude Code or in a container, and no cohort has
 been run.
+
+Clickthrough-Bench now has all five projects built: Stockroom (`sample-api`, an
+inventory and orders JSON API), Tally (`sample-cli`, a command-line bank ledger)
+and Deskmate (`sample-ai`, desk booking with an assistant whose model is a
+deterministic stand-in) join Tasklet and Helpline. Each has a first-audit key, a
+six-rung revision ladder (fix, feature, behaviour change, reintroduced, unrelated,
+weakened test) plus a dev set, listed in its registry file's new `ladder` field,
+and two verify scripts that prove both keys against the running product; the
+benchmark workflow runs all ten. Helpline's ladder is complete and `verify-change-sets.js` builds it rung
+by rung. The verify scripts refuse a port already in use, wait until the app and
+its worker are ready, start a process again only when SQLite reported "database
+is locked" while it opened the database, and always stop what they started.
+`audit-run.py` takes every registered project's answer keys, verify scripts,
+change-set folder and id as forbidden material by default, and treats the commit
+messages of the run's own project as text the agent was given. Still no cohort
+has been run, no real Claude Code session has been audited, and the run container
+has never been built.

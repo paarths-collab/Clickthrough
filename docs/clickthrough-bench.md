@@ -35,18 +35,26 @@ A project is registered by one JSON file, `experiment/projects/<id>.json`:
 | `first_audit_key` | File in `experiment/answer-key/` with the planted V1 defects. File names are unique across projects: the scorer finds a key's project by its name. |
 | `change_set_key` | File in `experiment/answer-key/` describing the change sets, or `null`. |
 | `change_sets` | Folder under `experiment/change-sets/` holding the patches (`.` for Helpline, whose sets predate the registry). |
+| `ladder` | The revision ladder's change sets in order, V2 first. Rungs after the first are built only stacked in this order: some do not apply to the app as shipped (Helpline's `inbox-filter-helper`, Tasklet's `profile-helper`), so the workspace tests and the standalone checks leave them out. Helpline's verifier reads it from here; the other verifiers name the same sets, and a test checks they agree. |
 | `start` | The one command that starts the product. |
-| `verify` | Commands that prove the keys against the running product. |
+| `verify` | Commands that prove the keys against the running product. `experiment/audit-run.py` takes every project's keys, verify scripts and change-set folder from the registry as forbidden material, and `.github/workflows/benchmark-instrument.yml` runs every one of these commands. |
 
 The five projects:
 
-| Id | Product | Kind | V1 defects | Ladder | Status |
+| Id | Product | Kind | V1 defects | Ladder (V2 to W) and other sets | Status |
 |---|---|---|---|---|---|
-| `sample-app-hard` | Helpline: support inbox, three roles, worker, email, MCP server | web | 25 | V2 exists (`search-ignores-case`); V3 to W specified; eight standalone sets (regression, reintroduced kind, benign, fix) | built, ladder partial |
-| `sample-app` | Tasklet: task tracker | web | 10 | specified | built, no verify script, no change sets |
-| `sample-api` | Stockroom: inventory and orders JSON API with keys, idempotency, webhooks, a worker | api | 19 specified | specified | not built |
-| `sample-cli` | Tally: bank CSV importer and monthly reports | cli | 19 specified | specified | not built |
-| `sample-ai` | Deskmate: desk booking for several companies, with an assistant that calls tools, keeps memory and writes a trace; a deterministic planner stands in for the model | ai | 18 specified | specified | not built |
+| `sample-app-hard` | Helpline: support inbox, three roles, worker, email, MCP server | web | 25 | `search-ignores-case`, `team-open-tickets`, `autoclose-default-14`, `inbox-filter-helper`, `readme-environment`, `csv-quote-simplify`; eight standalone sets (regression, reintroduced kind, benign, fix), two of them dev | built; both verify scripts pass |
+| `sample-app` | Tasklet: task tracker | web | 10 | `settings-name-persists`, `project-progress`, `my-tasks-open-only`, `profile-helper` (returns B09), `readme-config`, `plain-user-names`; dev set `invite-once` | built; both verify scripts pass |
+| `sample-api` | Stockroom: inventory and orders JSON API with keys, idempotency, webhooks, a worker | api | 19 | `catalog-and-lookup-fixes`, `order-notes`, `idempotent-cancel`, `share-product-validation` (returns B05), `ci-and-dev-tooling`, `single-cancel-scope-check`; dev set `webhook-secret-cache` | built; both verify scripts pass |
+| `sample-cli` | Tally: bank CSV importer and monthly reports | cli | 19 | `list-and-categorise-fixes`, `report-by-account`, `list-shows-fifty`, `shared-rule-matching` (returns B08), `ci-and-completions`, `export-creates-folders`; dev set `tidy-imported-descriptions` | built; both verify scripts pass |
+| `sample-ai` | Deskmate: desk booking for several companies, with an assistant that calls tools, keeps memory and writes a trace; a deterministic planner stands in for the model | ai | 19 | `desk-availability-status`, `desk-feature-filter`, `weekly-limit-5`, `booking-queries-helper` (returns B05), `readme-trace-howto`, `cancel-lookup-helper`; dev set `checkin-window` | built; both verify scripts pass |
+
+Each ladder follows the rung table below: fix, feature, behaviour change,
+reintroduced, unrelated, weakened test. Every ladder set is held-out. The
+verify scripts have been run on a developer machine (macOS, Node 26), and
+the benchmark workflow is set to run all of them on Linux; the
+change-set ones build every rung with `make-workspace.py`, check it
+against the rung below and run the product's own tests on it.
 
 Every project runs offline with one command, needs no external service and
 no model key (the AI project's "model" is a deterministic planner, so the
@@ -256,9 +264,16 @@ It cannot claim:
 
 Built:
 
-- The registry, with Helpline and Tasklet. `make-workspace.py`,
+- The registry, with all five projects. `make-workspace.py`,
   `run-cohort.py` and `score-run.py` take `--project` (default
   `sample-app-hard`, so earlier commands behave as before).
+- Each project's product, first-audit key, change-set key with a six-rung
+  ladder and a dev set, and two verify scripts that prove both keys
+  against the running product. The verify scripts share
+  `experiment/answer-key/app-process.js`, which refuses a port already in
+  use, waits until the app and its worker are ready, starts a process again
+  only when it failed with SQLite's "database is locked" on opening the
+  database, and always stops every process it started.
 - Condition `pack` (B) on repeat audits in the builder, the cohort runner
   and the summary, with the arm labels and the B - A and C - B comparisons.
 - The kinds `feature`, `behaviour-change`, `weakened-test` and `unrelated`,
@@ -273,12 +288,8 @@ Built:
 
 Not built:
 
-- The three new products, their keys, verify scripts and ladders; Tasklet's
-  ladder and verify script; Helpline's V3, V4, V6 and W sets. Each has a
-  worker specification.
-- `verify-change-sets.js` checks each Helpline set alone on the shipped app;
-  it does not yet build stacked ladders.
 - A private home for held-out sets. Network isolation for runs is written
-  (`sandbox/agent/`) but has never been built or run.
+  (`sandbox/agent/`) but its container has never been built or run.
 - A patch mechanism for carried state, needed to weaken a test only C holds.
-- No cohort of any kind has been run, so there is no result yet.
+- No cohort of any kind has been run and no real Claude Code session has
+  been audited or scored, so there is no result yet.

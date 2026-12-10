@@ -316,8 +316,9 @@ before it is fixed must say so next to its numbers.
   agent to `git clone` the pack's public repository, and `ct.py` suggests
   the same fix; that repository holds the answer keys. A benchmark
   workspace has no installer beside the installed skills.
-- Only sample-app-hard has answer keys; the app is public, so an agent can
-  recognise it.
+- Every project's apps, answer keys, patches and verify scripts are in
+  this public repository, so an agent can recognise a product and, with
+  network access, fetch its key.
 - On the host, the agent can list the folder that holds every workspace of
   the cohort (`ls /tmp`) and read anything the operator can; the audit
   detects it afterwards, only the container prevents it. The container has

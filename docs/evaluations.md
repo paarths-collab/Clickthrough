@@ -79,14 +79,22 @@ audits after a change") has the procedure. The instrument:
 
 - `experiment/change-sets/*.patch`: realistic commits on the hard demo, with
   regressions, reintroduced kinds of bug, benign refactors and a fix. Hidden
-  key: `experiment/answer-key/change-sets.md`.
+  key: `experiment/answer-key/change-sets.md`. Each of the five registered
+  projects (`experiment/projects/`; Tasklet, Helpline, Stockroom, Tally and
+  Deskmate) also has a six-rung revision ladder and a dev set, with patches
+  in `experiment/change-sets/<id>/` (Helpline's in the folder itself) and a
+  change-set key beside its first-audit key; `docs/clickthrough-bench.md`
+  lists them.
 - `experiment/make-workspace.py`: builds a clean workspace with chosen change
   sets applied (fails if a patch does not apply), carries the first audit's
   state for the skills condition only, adds the same prior report for both
   conditions, and prints the product commit and the prompt.
 - `node experiment/answer-key/verify-change-sets.js`: boots the unchanged app
   and each changed build and shows that each planted defect is present and the
-  benign sets change nothing the probes can observe.
+  benign sets change nothing the probes can observe, then builds Helpline's
+  ladder rung by rung. Every other project has a `verify-<id>.js` for its
+  first-audit key and a `verify-<id>-change-sets.js` for its ladder; the
+  benchmark workflow runs all ten.
 - `experiment/run-cohort.py`: runs one cohort headless through a runner command
   you supply (no default runner, model or account). It has the same cost rules
   as `ct-evals.py`; see `experiment/protocol.md`, "Running a cohort headless".
