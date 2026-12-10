@@ -96,6 +96,9 @@ def server(state, other=None):
                 except OSError:
                     pass  # the probe stops reading at its cap
                 return
+            if self.path == '/account':
+                return self.reply(200, {'user': {'password': 'fixture-pw-123', 'api_key': 'fixture-key-456',
+                                                 'keys': [{'token': 'fixture-tok-789'}]}})
             if self.path == '/boom':
                 return self.reply(500, {'error': 'internal'})
             if self.path == '/drip':  # each byte well inside a 1 s socket timeout, the whole body far past it
@@ -552,6 +555,19 @@ class ProbeRunTest(unittest.TestCase):
         text = json.dumps(self.receipt())
         self.assertNotIn('abcdefghijklmnop', text)
         self.assertIn('<redacted>', text)
+
+
+    def test_secrets_read_through_a_json_pointer_are_redacted(self):
+        probes = [{'id': 'r', 'kind': 'http', 'path': '/account', 'before': False, 'backs': 'item saved',
+                   'json': {'/user/password': 'fixture-pw-123', '/user/api_key': 'other', '/user/keys/0': {},
+                            '/user/keys': []}}]
+        self.project(probes)
+        self.assertEqual(self.run_ct().returncode, 1)
+        observed = json.dumps([self.receipt()['assertions'], self.receipt()['outcome_checks']['probes'][0]['after']])
+        for secret in ('fixture-key-456', 'fixture-tok-789'):
+            self.assertNotIn(secret, observed)
+        self.assertIn('json /user/password ok: <redacted>', observed)
+        self.assertIn('json /user/api_key no: <redacted>', observed)
 
 
 class PointerTest(unittest.TestCase):

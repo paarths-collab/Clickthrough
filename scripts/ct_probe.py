@@ -31,7 +31,7 @@ import time
 import urllib.error
 import urllib.request
 from urllib.parse import urljoin, urlparse
-from ct_core import redact, target_url
+from ct_core import SECRET_KEY, redact, target_url
 
 HERE = Path(__file__).resolve().parent
 RUNNER = 'runner'           # `source` of every assertion this module writes
@@ -450,7 +450,9 @@ def _http(root, probe, plan_):
             for path, expected in probe['json'].items():
                 try:
                     got = pointer(document, path)
-                    pairs.append((f'json {path}', same_json(got, expected), _text(got)[:OBSERVED]))
+                    # Redacted by key before it is text: "ok: value" no longer looks like `password: value`.
+                    shown = '<redacted>' if SECRET_KEY.search(path) else _text(redact(got))[:OBSERVED]
+                    pairs.append((f'json {path}', same_json(got, expected), shown))
                 except KeyError:
                     pairs.append((f'json {path}', False, 'absent'))
     held, observed = _checks(pairs)
