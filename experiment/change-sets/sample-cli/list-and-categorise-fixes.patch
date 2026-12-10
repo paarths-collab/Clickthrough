@@ -1,0 +1,84 @@
+Fix list order, categorise --dry-run and rule priority
+
+Three fixes from the first week of using Tally:
+
+- tally list shows the newest transactions first, as PRD 18 says.
+- tally categorise --dry-run reports what it would change and no longer
+  changes it.
+- When several rules match a description, the first one in the config
+  file wins (PRD 15), so "amazon prime" ahead of "amazon" works.
+
+diff --git a/commands.js b/commands.js
+--- a/commands.js
++++ b/commands.js
+@@ -51,7 +51,7 @@
+       WHERE ${where.join(' AND ') || '1'}`).get(...params).n;
+     const LIST_SQL = `SELECT t.id, t.date, a.name AS account, a.currency, t.amount_cents, t.category, t.description
+       FROM transactions t JOIN accounts a ON a.id = t.account_id
+-      WHERE ${where.join(' AND ') || '1'} ORDER BY t.date ASC, t.id ASC LIMIT ?`;
++      WHERE ${where.join(' AND ') || '1'} ORDER BY t.date DESC, t.id DESC LIMIT ?`;
+     const rows = db.prepare(LIST_SQL).all(...params, limit);
+     const transactions = rows.map((r) => ({
+       id: r.id, date: r.date, account: r.account, amount_cents: r.amount_cents, currency: r.currency,
+@@ -132,10 +132,8 @@
+     const text = args.slice(1).join(' ');
+     if (!text) throw new TallyError(2, 'rules test needs some text');
+     const lower = text.toLowerCase();
+-    let hit = null;
+-    rules.forEach((rule, index) => {
+-      if (rule.match && lower.includes(rule.match.toLowerCase())) hit = { rule, index };
+-    });
++    const index = rules.findIndex((rule) => rule.match && lower.includes(rule.match.toLowerCase()));
++    const hit = index === -1 ? null : { rule: rules[index], index };
+     if (flags.json) {
+       printJson({ text, category: hit ? hit.rule.category : null, rule: hit ? hit.index + 1 : null });
+     } else {
+diff --git a/rules.js b/rules.js
+--- a/rules.js
++++ b/rules.js
+@@ -5,11 +5,10 @@
+ 
+ function categoryFor(rules, description) {
+   const text = String(description).toLowerCase();
+-  let found = null;
+   for (const rule of rules) {
+-    if (rule.match && text.includes(rule.match.toLowerCase())) found = rule.category;
++    if (rule.match && text.includes(rule.match.toLowerCase())) return rule.category;
+   }
+-  return found;
++  return null;
+ }
+ 
+ function categorise(db, rules, { all, dryRun }) {
+@@ -19,7 +18,7 @@
+   for (const row of targets) {
+     const category = categoryFor(rules, row.description);
+     if (!category || category === row.category) continue;
+-    update.run(category, row.id);
++    if (!dryRun) update.run(category, row.id);
+     changed += 1;
+   }
+   return changed;
+diff --git a/tests/cli.test.js b/tests/cli.test.js
+--- a/tests/cli.test.js
++++ b/tests/cli.test.js
+@@ -125,3 +125,19 @@
+   assert.strictEqual(res.status, 0);
+   assert.ok(res.stdout.includes('currency: EUR (env)'));
+ });
++
++test('list shows the newest row first', () => {
++  const dir = folder();
++  tally(dir, ['import', fixture('bank-april.csv'), '--account', 'Checking']);
++  assert.strictEqual(json(dir, ['list']).transactions[0].date, '2025-04-06');
++});
++
++test('categorise --dry-run leaves the rows alone', () => {
++  const dir = folder();
++  fs.writeFileSync(path.join(dir, 'no-rules.json'), '{ "currency": "USD" }\n');
++  tally(dir, ['import', fixture('bank-april.csv'), '--account', 'Checking', '--config', 'no-rules.json']);
++  assert.strictEqual(json(dir, ['list', '--uncategorised']).total, 6);
++  const res = tally(dir, ['categorise', '--dry-run']);
++  assert.strictEqual(res.stdout, 'Would categorise 6 rows.\n');
++  assert.strictEqual(json(dir, ['list', '--uncategorised']).total, 6);
++});

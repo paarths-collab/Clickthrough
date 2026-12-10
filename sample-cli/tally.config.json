@@ -1,0 +1,27 @@
+{
+  "ledger": "./tally.db",
+  "currency": "USD",
+  "locale": "en-US",
+  "date_format": "mdy",
+  "rules": [
+    { "match": "amazon prime", "category": "Subscriptions" },
+    { "match": "netflix", "category": "Subscriptions" },
+    { "match": "spotify", "category": "Subscriptions" },
+    { "match": "amazon", "category": "Shopping" },
+    { "match": "whole foods", "category": "Groceries" },
+    { "match": "trader joe", "category": "Groceries" },
+    { "match": "shell", "category": "Transport" },
+    { "match": "uber", "category": "Transport" },
+    { "match": "city transit", "category": "Transport" },
+    { "match": "blue bottle", "category": "Eating out" },
+    { "match": "chipotle", "category": "Eating out" },
+    { "match": "coffee house", "category": "Eating out" },
+    { "match": "landlord", "category": "Rent" },
+    { "match": "payroll", "category": "Income" },
+    { "match": "freelance", "category": "Income" },
+    { "match": "transfer to savings", "category": "Transfers" },
+    { "match": "card payment", "category": "Transfers" },
+    { "match": "city power", "category": "Utilities" },
+    { "match": "fiber net", "category": "Utilities" }
+  ]
+}

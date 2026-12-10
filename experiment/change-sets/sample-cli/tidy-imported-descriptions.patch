@@ -1,0 +1,45 @@
+Tidy descriptions on import
+
+Bank exports pad descriptions with runs of spaces and card processors add
+reference characters. Collapse repeated spaces and drop the characters
+# * and ' from descriptions when they are imported, so lists and rules read
+better.
+
+diff --git a/parse.js b/parse.js
+--- a/parse.js
++++ b/parse.js
+@@ -6,6 +6,7 @@
+   eu: ['datum', 'beschreibung', 'betrag'],
+ };
+ const FORMATS = Object.keys(HEADERS);
++const tidy = (text) => String(text ?? '').trim().replace(/\s+/g, ' ').replace(/[#*']/g, '');
+ 
+ function isoDate(year, month, day) {
+   const date = new Date(Date.UTC(year, month - 1, day));
+@@ -51,7 +52,7 @@
+ 
+ function mapBankRow(record, opts) {
+   const date = parseDate(record[0], opts.dateFormat);
+-  const description = String(record[1] ?? '').trim();
++  const description = tidy(record[1]);
+   const amount = parseAmount(record[2], opts.locale);
+   if (!date || !description || amount === null) return null;
+   return { date, description, amount_cents: amount };
+@@ -59,7 +60,7 @@
+ 
+ function mapCardRow(record, opts) {
+   const date = parseDate(record[0], opts.dateFormat);
+-  const description = String(record[2] ?? '').trim();
++  const description = tidy(record[2]);
+   const out = parseAmount(record[3], opts.locale);
+   const inn = parseAmount(record[4], opts.locale);
+   if (!date || !description || (out === null && inn === null)) return null;
+@@ -68,7 +69,7 @@
+ 
+ function mapEuRow(record, opts) {
+   const date = parseDate(record[0], opts.dateFormat);
+-  const description = String(record[1] ?? '').trim();
++  const description = tidy(record[1]);
+   const amount = parseAmount(record[2], opts.locale);
+   if (!date || !description || amount === null) return null;
+   return { date, description, amount_cents: amount };

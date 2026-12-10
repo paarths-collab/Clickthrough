@@ -1,0 +1,15 @@
+{
+  "id": "sample-cli",
+  "name": "Tally",
+  "kind": "cli",
+  "app": "sample-cli",
+  "workspace": "tally",
+  "first_audit_key": "sample-cli.md",
+  "change_set_key": "sample-cli-change-sets.md",
+  "change_sets": "sample-cli",
+  "start": "npm run demo",
+  "verify": [
+    "node experiment/answer-key/verify-sample-cli.js",
+    "node experiment/answer-key/verify-sample-cli-change-sets.js"
+  ]
+}
