@@ -175,6 +175,17 @@ class MarkdownFlatteningTest(Base):
         self.assert_adds("## Billing must never double charge\n", "Billing must never double charge")
 
 
+    def test_heading_closing_marks_are_dropped(self):
+        self.assert_adds("## Billing must never double charge ##\n", "## Billing must never double charge ##")
+
+    def test_a_heading_with_a_long_run_of_spaces_does_not_hang(self):
+        # run_tool times out after 60 seconds; the backtracking pattern took far longer than that on this line.
+        self.write("docs/md.md", "# Billing" + " " * 20000 + "must never double charge\n\nIt must stop.\n")
+        report = self.json("scan", "--source", "docs/md.md")
+        self.assertEqual([c["text"] for c in report["candidates"]], ["It must stop."])
+        self.add("Billing must never double charge", "docs/md.md")
+
+
 class AddTest(Base):
     def test_add_accepts_a_quote_with_other_spacing_and_case(self):
         self.add("owners MUST be able   to archive\na project they created")
