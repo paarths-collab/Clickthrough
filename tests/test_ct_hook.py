@@ -163,8 +163,10 @@ class HookTest(unittest.TestCase):
             self.assertEqual(result.get('decision'), 'block', result)
             self.assertIn('suite command: F1', result['reason'])
             self.assertIn('not bound to the flow\'s test file: F2', result['reason'])
-            # The reason may be the test file's first line rather than the command.
-            self.assertIn("change the command, or the test file's first line, as it says", result['reason'])
+            # The reason may be the test file's first line, the test file or the Python running Clickthrough
+            # rather than the command: the hook points to what the gate says and names every one of them.
+            self.assertIn("change what it says to change (the command, the test file's first line, the test file, "
+                          "or the Python running Clickthrough) and rerun them", result['reason'])
             self.assertIn('--accept-suite-command', result['reason'])
             self.assertEqual(self.hook(root), {})  # once per state
             # A pass left unbound by an inherited variable: the command is fine, the variable is to be unset.

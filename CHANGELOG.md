@@ -287,6 +287,9 @@ bound to the flow's test file or from a suite command, which the gate does not
 count toward READY by default. For a pass left unbound only by an inherited
 variable that loads code, which `--json` lists in `environment_unbound`, it
 says to rerun the same command with the variable unset, as the gate does.
+For other unbound passes it says to change what the gate says to change (the
+command, the test file's first line, the test file, or the Python running
+Clickthrough), and the verdict names every one its flows' reasons say.
 
 `ct.py run` records in the receipt the project files outside the tests folder
 that the test imports (read statically, with their hashes, and the files whose

@@ -389,8 +389,9 @@ class RealReceiptTest(unittest.TestCase):
         self.assertNotIn('Change the command', out.stderr)
         code, data = self.gate()
         self.assertEqual(code, 2, data)
-        self.assertTrue(data['verdict'].endswith("; change the command or the test file's first line as that says and "
-                                                 "rerun them)"), data['verdict'])
+        # The verdict says what the one reason says to change: the first line, not the command.
+        self.assertTrue(data['verdict'].endswith("; change the test file's first line as that says and rerun them)"),
+                        data['verdict'])
         self.assertTrue(any("Change the test file's first line as that says" in w for w in data['warnings']),
                         data['warnings'])
 
@@ -1463,6 +1464,24 @@ class CommandNamesTestFileTest(unittest.TestCase):
                     reason = command_binding(root, ['python3', path], path)
                     self.assertIn(f'which is {kind}, not Python source', reason or '')
                     self.assertEqual(binding_change(reason), 'the test file')
+
+    def test_the_verdict_names_every_change_its_reasons_say_none_dropped(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location('ct_check_for_change', ROOT / 'scripts/ct-check.py')
+        check = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(check)
+        first = 'x; change the first line of clickthrough-tests/F1.py to `#!/usr/bin/env python3`, or run it as ...'
+        either = first + '; otherwise run it with its runner (`bash F1` ...)'
+        source = 'Python runs F2.pyc, which is compiled bytecode, not Python source, so the imports it runs are not read'
+        newer = 'Python runs F3.py, which ... cannot parse (...), so the imports it runs are not read; run ct.py and ' \
+                "ct-check.py with a Python that reads the test file's syntax (the one the test runs with)"
+        command = "'-I' is not an accepted option of python3 before the script"
+        for reasons, said in (([first], "the test file's first line"), ([either], "the command or the test file's first line"),
+                              ([first, source], "the test file's first line or the test file"),
+                              ([command, source, newer], 'the command, the test file or the Python running Clickthrough'),
+                              ([newer, newer], 'the Python running Clickthrough'), ([command], 'the command')):
+            with self.subTest(reasons=reasons):
+                self.assertEqual(check.refused_change(reasons), said)
 
     def test_env_on_a_test_files_first_line_may_not_change_what_runs(self):
         # env on the first line runs the interpreter with the environment it is given: a variable there replaces

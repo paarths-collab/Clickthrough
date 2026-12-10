@@ -61,13 +61,19 @@ RUN_TARGETS = ("local", "staging", "production")
 APPROVALS = ".clickthrough/approvals.yaml"
 
 
+# What binding_change may name, in the order the verdict lists them.
+CHANGE_ORDER = ("the command", "the test file's first line", "the test file", "the Python running Clickthrough")
+
+
 def refused_change(reasons):
-    """What the verdict tells a person to change for passes left unbound for these reasons (binding_change of
-    each): the one thing when they agree, else both."""
-    kinds = {binding_change(reason) for reason in reasons}
-    if any("first line" in kind for kind in kinds):
-        return "the command or the test file's first line"
-    return kinds.pop() if len(kinds) == 1 else "the command or the test file"
+    """What the verdict tells a person to change for passes left unbound for these reasons: every distinct thing
+    binding_change names for them ("the command or the test file's first line" counts as both), none dropped."""
+    kinds = set()
+    for reason in reasons:
+        kind = binding_change(reason)
+        kinds.update(kind.split(" or ") if kind == "the command or the test file's first line" else [kind])
+    named = [kind for kind in CHANGE_ORDER if kind in kinds] + sorted(kinds - set(CHANGE_ORDER))
+    return named[0] if len(named) == 1 else ", ".join(named[:-1]) + " or " + named[-1]
 
 
 def fingerprint(value):

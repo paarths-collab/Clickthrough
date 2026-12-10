@@ -338,10 +338,12 @@ the gate say what to change as the reason does: the test file's first line when
 the reason says to change that line (to `#!/usr/bin/env python3`, or to run the
 file as `python3 FILE`), the command when a first line naming bash, node or
 another runner says to run the file with it, either when the first line names
-no runner the gate knows, and the test file when it is not something the gate can
-check (not Python source, or a shell test that starts Python as above). The
-Stop hook says to change the command, or the test file's first line, as the
-gate says.
+no runner the gate knows, the test file when it is not something the gate can
+check (not Python source, or a shell test that starts Python as above), and the
+Python running Clickthrough when that Python cannot parse the test file. The
+verdict names every one its flows' reasons say, none dropped. The Stop hook
+says to change what the gate says to change (the command, the test file's
+first line, the test file, or the Python running Clickthrough).
 The kernel runs the program that line names with its words and then the test
 file, so a word there that is not an option (`#!/usr/bin/env -S python3
 .cache/run.py`) is the script Python runs, and the test file only its
