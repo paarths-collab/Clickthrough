@@ -1,0 +1,347 @@
+import { useRef, useState } from "react";
+import { SiteLink, useShelf } from "./navigation";
+
+const frames = ["Studio pair", "Acoustic filter", "Silicone tip"];
+const finishes = ["Ultramarine", "Tangerine", "Jade"];
+
+export function Formlight() {
+  const [frame, setFrame] = useState(0);
+  const [finish, setFinish] = useState(finishes[0]);
+  const [quantity, setQuantity] = useState(1);
+  const [bag, setBag] = useShelf("bag", {});
+  const count = Object.values(bag).reduce((n, q) => n + q, 0);
+  const line = "Form 01 / " + finish;
+  return (
+    <>
+      <section className="product-stage" id="product" data-finish={finish} data-view={frame}>
+        <img
+          className="earplug-photo"
+          src="/studio/earplugs.webp"
+          alt={finish + " earplugs, " + frames[frame]}
+        />
+        <div className="product-crumb">
+          <SiteLink to="shop">Shop</SiteLink> / Form 01
+        </div>
+        <div className="product-viewer">
+          <div className="photo-count">
+            <b>0{frame + 1} / 03</b> <span data-check="photo">{frames[frame]}</span>
+          </div>
+          <div className="photo-switch">
+            <button
+              data-action="previous"
+              aria-label="Previous product view"
+              onClick={() => setFrame((frame + 2) % 3)}
+            >
+              ←
+            </button>
+            <button
+              data-action="next"
+              aria-label="Next product view"
+              onClick={() => setFrame((frame + 1) % 3)}
+            >
+              →
+            </button>
+          </div>
+        </div>
+        <article className="buy-card">
+          <h1>Form 01</h1>
+          <div className="price">
+            <b>$32</b>
+            <span>One pair / reusable earplugs</span>
+          </div>
+          <p>A low-profile acoustic filter for busy spaces. Three tip sizes for a softer, closer fit.</p>
+          <div className="finish-line">
+            <strong>Core color</strong> <span data-check="finish">{finish}</span>
+          </div>
+          <div className="color-dots">
+            {finishes.map((name, i) => (
+              <button
+                key={name}
+                data-action={"finish-" + i}
+                aria-label={name}
+                aria-pressed={name === finish}
+                style={{ "--dot": ["#344bbb", "#ff8043", "#82b89b"][i] }}
+                onClick={() => setFinish(name)}
+              />
+            ))}
+          </div>
+          <div className="buy-line">
+            <div className="quantity">
+              <button
+                data-action="fewer"
+                aria-label="Decrease quantity"
+                disabled={quantity === 1}
+                onClick={() => setQuantity(quantity - 1)}
+              >
+                −
+              </button>
+              <output data-check="quantity">{quantity}</output>
+              <button
+                data-action="more"
+                aria-label="Increase quantity"
+                onClick={() => setQuantity(quantity + 1)}
+              >
+                +
+              </button>
+            </div>
+            <button
+              data-action="add"
+              className="black-buy"
+              onClick={() => setBag({ ...bag, [line]: (bag[line] || 0) + quantity })}
+            >
+              Add to bag / <span data-check="total">${quantity * 32}</span>
+            </button>
+          </div>
+          {count > 0 && (
+            <small className="bag-feedback" role="status" data-check="bag">
+              <SiteLink to="bag">{count} in your bag</SiteLink>
+            </small>
+          )}
+        </article>
+      </section>
+      <section className="product-extra" id="in-the-box">
+        <b>In the box</b>
+        <span>Two acoustic filters</span>
+        <span>Six silicone ear tips</span>
+        <span>Pocket case</span>
+      </section>
+    </>
+  );
+}
+
+export const releases = [
+  { name: "Soft Signal", artist: "Noa Vale", type: "Album", date: "08.11", art: "signal" },
+  { name: "Coast Lines", artist: "Low Shore", type: "EP", date: "24.10", art: "shore" },
+  { name: "Relay / Reverse", artist: "Orris", type: "EP", date: "17.10", art: "reverse" },
+  { name: "Open Interval", artist: "Tess North", type: "Album", date: "03.10", art: "interval" },
+];
+export const slug = (name) =>
+  name
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/-$/, "");
+const features = [
+  ["Noa Vale", "Soft Signal", "artist", "A new suite for cello and tape."],
+  ["Low Shore", "Coast Lines", "coast", "Field recordings from the outer islands."],
+];
+export const tracks = [
+  ["Silt", "2:42"],
+  ["Tide Table", "3:18"],
+  ["Afterimage", "4:06"],
+];
+
+export function SideA() {
+  const [feature, setFeature] = useState(0),
+    [filter, setFilter] = useState("All"),
+    [track, setTrack] = useState(0);
+
+  const audio = useRef(null);
+  const [artist, title, photo, sub] = features[feature];
+  return (
+    <>
+      <section className="music-feature" id="feature">
+        <img
+          src={"/studio/" + photo + ".webp"}
+          alt={feature ? "North Atlantic coastline" : "Cellist Noa Vale with her instrument"}
+        />
+        <div className="feature-copy">
+          <h1 data-check="feature">{title}</h1>
+          <p>
+            {artist} <i>—</i> {sub}
+          </p>
+          <SiteLink className="inline-story" to={feature ? "news/coast-lines" : "news/soft-signal"}>
+            Read the story
+          </SiteLink>
+        </div>
+        <div className="feature-controls">
+          <span>0{feature + 1} / 02</span>
+          <button
+            data-action="prev-news"
+            aria-label="Previous feature"
+            onClick={() => setFeature(1 - feature)}
+          >
+            ←
+          </button>
+          <button
+            data-action="next-news"
+            aria-label="Next feature"
+            onClick={() => setFeature(1 - feature)}
+          >
+            →
+          </button>
+        </div>
+      </section>
+      <section className="releases" id="releases">
+        <header>
+          <h2>Latest releases</h2>
+          <div className="tabs">
+            {["All", "Album", "EP"].map((type) => (
+              <button
+                key={type}
+                data-action={"filter-" + type}
+                aria-pressed={filter === type}
+                onClick={() => setFilter(type)}
+              >
+                {type}
+              </button>
+            ))}
+          </div>
+        </header>
+        <div className="record-grid" data-check="catalog">
+          {releases
+            .filter((r) => filter === "All" || r.type === filter)
+            .map((r) => (
+              <SiteLink key={r.name} className="record-card" to={"releases/" + slug(r.name)}>
+                <span className={"cover " + r.art}>
+                  <i />
+                  <strong>{r.name}</strong>
+                  <small>{r.artist}</small>
+                </span>
+                <span>
+                  {r.name}{" "}
+                  <small>
+                    {r.date} / {r.type}
+                  </small>
+                </span>
+              </SiteLink>
+            ))}
+        </div>
+      </section>
+      <section className="track-bar" id="tracklist">
+        <span className="track-caption">
+          Listening room <b>Soft Signal / track index</b>
+        </span>
+        <div className="track-paging">
+          <button
+            data-action="prev-track"
+            aria-label="Previous track"
+            onClick={() => setTrack((track + 2) % 3)}
+          >
+            ←
+          </button>
+          <b data-check="track">{tracks[track].join(" / ")}</b>
+          <button
+            data-action="next-track"
+            aria-label="Next track"
+            onClick={() => setTrack((track + 1) % 3)}
+          >
+            →
+          </button>
+        </div>
+        <button
+          onClick={() => {
+            if (audio.current.paused) void audio.current.play().catch(() => {});
+            else audio.current.pause();
+          }}
+        >
+          Play / pause sampler
+        </button>
+        <audio ref={audio} src={"/studio/preview-soft-signal-" + track + ".wav"} preload="metadata" />
+      </section>
+      <SiteLink className="all-releases" to="releases">
+        Browse the release archive
+      </SiteLink>
+    </>
+  );
+}
+
+export function Stillroom() {
+  const [zoom, setZoom] = useState(1),
+    [dimensions, setDimensions] = useState(false),
+    [tab, setTab] = useState("Object");
+  return (
+    <>
+      <div className="museum-layout">
+        <section className="museum-image" id="painting">
+          <div className="painting-viewport">
+            <img
+              data-check="art"
+              src="/studio/painting.webp"
+              alt="Poppies and daisies in a blue-striped jug"
+              style={{ transform: "scale(" + zoom + ")" }}
+            />
+          </div>
+          {dimensions && (
+            <div className="measure-overlay" data-check="dimension">
+              <span>61 cm</span>
+              <b>76 cm</b>
+            </div>
+          )}
+          <div className="museum-tools">
+            <button
+              data-action="size"
+              aria-pressed={dimensions}
+              onClick={() => setDimensions(!dimensions)}
+            >
+              ↔ Dimensions
+            </button>
+            <div>
+              <button
+                data-action="zoom-out"
+                aria-label="Zoom out"
+                disabled={zoom <= 1}
+                onClick={() => setZoom(Math.max(1, zoom - 0.5))}
+              >
+                −
+              </button>
+              <output data-check="zoom">{Math.round(zoom * 100)}%</output>
+              <button
+                data-action="zoom-in"
+                aria-label="Zoom in"
+                disabled={zoom >= 2}
+                onClick={() => setZoom(Math.min(2, zoom + 0.5))}
+              >
+                +
+              </button>
+            </div>
+          </div>
+        </section>
+        <article className="object-info" id="catalogue">
+          <small>Collection / Paintings</small>
+          <h1>Poppies in a striped jug</h1>
+          <p className="byline">
+            Adèle Martel
+            <br />
+            Saint-Rémy, summer 1894
+          </p>
+          <div className="object-tabs">
+            {["Object", "Provenance", "Technique"].map((name) => (
+              <button
+                key={name}
+                data-action={name}
+                aria-pressed={tab === name}
+                onClick={() => setTab(name)}
+              >
+                {name}
+              </button>
+            ))}
+          </div>
+          <div data-check="object">
+            {tab === "Object" ? (
+              <>
+                <h2>About this work</h2>
+                <p>
+                  A tight cluster of poppies and daisies spills over a striped earthenware jug. Scraped
+                  ochre paint peeks through the upright stems.
+                </p>
+              </>
+            ) : tab === "Provenance" ? (
+              <>
+                <h2>Provenance</h2>
+                <p>Gift of the Maris family, 1962. Collection number SM 62.014.</p>
+              </>
+            ) : (
+              <>
+                <h2>Technique</h2>
+                <p>Oil on linen. Short strokes of vermilion sit over a thin ground of yellow ochre.</p>
+              </>
+            )}
+          </div>
+          <footer>
+            Stillroom Museum Collection <span>SM 62.014</span>
+          </footer>
+        </article>
+      </div>
+    </>
+  );
+}

@@ -1,0 +1,71 @@
+#open-live {
+  gap: 9px;
+  background: #fff;
+  color: #101010;
+}
+#open-live i {
+  display: inline-block;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: currentColor;
+}
+#open-live:disabled {
+  cursor: default;
+}
+#preview-motion {
+  position: fixed;
+  z-index: 5;
+  left: 50%;
+  bottom: max(18px, env(safe-area-inset-bottom));
+  transform: translateX(-50%);
+  padding: 10px 16px;
+  border-radius: 22px;
+  background: #f3f4eb;
+  color: #121212;
+  font-size: 14px;
+  white-space: nowrap;
+}
+.wall-source {
+  position: fixed;
+  inset: 0 auto auto 0;
+  width: 2px;
+  height: 2px;
+  pointer-events: none;
+  z-index: 0;
+}
+#wall {
+  z-index: 1;
+  visibility: hidden;
+}
+#wall[data-painted] {
+  visibility: visible;
+}
+
+.wall-intro {
+  margin: 0 0 0 auto;
+  max-width: 35ch;
+  font: 550 11px/1.17 ui-monospace, "SFMono-Regular", Consolas, monospace;
+  text-transform: uppercase;
+  text-wrap: balance;
+  text-shadow: 0 1px 5px #000;
+}
+.mast {
+  align-items: flex-start;
+  gap: clamp(16px, 6vw, 100px);
+}
+#wall-status {
+  font: 550 10px/1.2 ui-monospace, "SFMono-Regular", Consolas, monospace;
+  text-transform: uppercase;
+}
+#open-live[data-running] i {
+  background: #4d8e2f;
+}
+@media (max-width: 720px) {
+  .mast { gap: 12px; }
+  .wall-intro { max-width: 28ch; font-size: 9px; }
+}
+@media (max-width: 460px) {
+  .wall-intro { max-width: 21ch; font-size: 8px; }
+  #open-live { padding-inline: 12px; }
+}
