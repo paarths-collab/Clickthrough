@@ -469,6 +469,15 @@ class LoosenedAndUnwritableTests(Project):
         self.assertNotIn("is the same", step["reason"])
         self.assertIn("nothing in the 64x48 area both cover was compared", step["reason"])
 
+    def test_a_baseline_spelled_in_another_letter_case_is_still_refused(self):
+        self.approve(1, self.write("shots/base.png", encode(64, 48, page(64, 48))))
+        other = Path(self.root, ".clickthrough/Baselines/checkout/1-1280x800.png")
+        if not other.is_file():
+            self.skipTest("this filesystem is case-sensitive: that spelling names no file")
+        code, report, err = self.compare("--image", f"1={other}")
+        self.assertEqual((code, report), (1, None), err)
+        self.assertIn("approved baseline", json.loads(err)["error"])
+
     @unittest.skipIf(hasattr(os, "geteuid") and os.geteuid() == 0, "root can write anywhere")
     def test_an_unwritable_run_folder_still_records_the_failure(self):
         self.approve(1, self.write("shots/base.png", encode(64, 48, page(64, 48))))
@@ -690,6 +699,30 @@ class BaselineTests(Project):
         self.write(".clickthrough/baselines/index.yaml", b"version: 1\nbaselines: [1]\n")
         self.shot(1, page(64, 48))
         self.assertEqual(self.compare()[0], 1)
+
+    def test_a_hand_damaged_index_is_invalid_input_with_a_failing_assertion(self):
+        self.approve(1, self.write("shots/base.png", encode(64, 48, page(64, 48))))
+        self.shot(1, page(64, 48))
+        index = Path(self.root, ".clickthrough/baselines/index.yaml")
+        good = yaml.safe_load(index.read_text())["baselines"][0]
+        today = good["approved_on"]
+        cases = {"entry is a number": "version: 1\nbaselines: [5]\n",
+                 "impossible date": index.read_text().replace(f"'{today}'", "2026-13-45"),
+                 "width is a date": index.read_text().replace("width: 64", "width: 2026-01-01"),
+                 "height is a string": index.read_text().replace("height: 48", "height: '48'")}
+        target = Path(self.root, "assertions.json")
+        for name, text in cases.items():
+            with self.subTest(name):
+                self.assertNotEqual(text, index.read_text())
+                index.with_suffix(".good").write_bytes(index.read_bytes())
+                index.write_text(text)
+                target.unlink(missing_ok=True)
+                code, report, err = self.compare(env={"CT_ASSERTIONS_FILE": str(target)})
+                index.write_bytes(index.with_suffix(".good").read_bytes())
+                self.assertEqual((code, report), (1, None), err)
+                self.assertIn("baseline index", json.loads(err)["error"])
+                recorded = json.loads(target.read_text())
+                self.assertEqual((recorded[0]["passed"], recorded[0]["outcome"]), (False, "invalid_input"))
 
     def test_undecodable_image_cannot_be_approved(self):
         bad = self.write("shots/bad.png", encode(3, 3, [bytes(9)] * 3, color=2, interlace=1))
