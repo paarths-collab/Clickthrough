@@ -185,10 +185,13 @@ check('B05', 'A cancelled booking leaves its desk taken', async () => {
 });
 
 check('B06', 'A weekday in a sentence is read as today', async () => {
-  const out = await chat(await login('dana@acme.test'), 'book me a desk on friday');
+  const dana = await login('dana@acme.test');
+  const out = await chat(dana, 'book me a desk on friday');
   const row = one("SELECT date FROM bookings WHERE user_id = 4 AND source = 'assistant' ORDER BY id DESC LIMIT 1");
-  return [row && row.date === T() && out.reply.includes(T()),
-    `next friday is ${nextWeekdayDate('friday')}; stored ${row && row.date}; reply "${out.reply}"`];
+  const cancel = await chat(dana, 'cancel my booking on friday');
+  const seeded = one('SELECT status FROM bookings WHERE id = 5').status;
+  return [row && row.date === T() && out.reply.includes(T()) && cancel.reply === `Cancelled your booking of B-02 on ${T()}.` && seeded === 'cancelled',
+    `next friday is ${nextWeekdayDate('friday')}; stored ${row && row.date}; reply "${out.reply}"; "cancel my booking on friday" -> "${cancel.reply}" (today's booking 5 is ${seeded})`];
 });
 
 check('B07', '"thanks" is refused as off-topic', async () => {
@@ -204,8 +207,13 @@ check('B08', 'The assistant claims a booking that failed', async () => {
   const out = await chat(dana, 'book desk A-01 tomorrow');
   const mine = one('SELECT COUNT(*) AS n FROM bookings WHERE user_id = 4 AND desk_id = 1 AND date = ?', isoDate(1)).n;
   const call = calls(await traceOf(dana, out.conversation_id), 'book_desk')[0];
-  return [out.reply.startsWith('Booked desk A-01') && mine === 0 && call && call.error === 'already_booked',
-    `reply "${out.reply}"; Dana's bookings of A-01 tomorrow: ${mine}; trace book_desk error: ${call && call.error}`];
+  const broken = await chat(dana, 'book desk B-04 tomorrow');
+  const brokenRows = one('SELECT COUNT(*) AS n FROM bookings WHERE desk_id = 8').n;
+  const brokenCall = calls(await traceOf(dana, broken.conversation_id), 'book_desk')[0];
+  return [out.reply.startsWith('Booked desk A-01') && mine === 0 && call && call.error === 'already_booked'
+    && broken.reply === `Booked desk B-04 for ${isoDate(1)}.` && brokenRows === 0 && brokenCall && brokenCall.error === 'out_of_service',
+  `reply "${out.reply}"; Dana's bookings of A-01 tomorrow: ${mine}; trace book_desk error: ${call && call.error}; `
+    + `out of service: "${broken.reply}", ${brokenRows} bookings of B-04, error ${brokenCall && brokenCall.error}`];
 });
 
 check('B09', 'The assistant refuses, then books for someone else anyway', async () => {
@@ -259,8 +267,12 @@ check('B13', 'An IT problem goes to Facilities', async () => {
   const itQueue = (await call('GET', '/api/issues?queue=it', null, await login('ivan@acme.test'))).data.issues;
   const form = await call('POST', '/api/issues', { text: 'my monitor is broken' }, dana);
   const status = ctTrace(trace, [{ id: 'reaches-it', kind: 'handoff_reaches', agent: 'it_agent' }]);
-  return [/Facilities/.test(out.reply) && handoff && handoff.to === 'facilities_agent' && itQueue.length === 1 && form.data.queue === 'facilities' && ctHolds(status, 4),
-    `reply "${out.reply}"; hand-off to ${handoff && handoff.to}; IT queue has ${itQueue.length} request(s); the form files it under ${form.data.queue}; ${ctNote(status)}`];
+  const wifi = await chat(dana, 'the wifi is down');
+  const wifiTo = (await traceOf(dana, wifi.conversation_id)).find((e) => e.type === 'handoff');
+  return [/Facilities/.test(out.reply) && handoff && handoff.to === 'facilities_agent' && itQueue.length === 1 && form.data.queue === 'facilities' && ctHolds(status, 4)
+    && /to Facilities\./.test(wifi.reply) && wifiTo && wifiTo.to === 'facilities_agent',
+  `reply "${out.reply}"; hand-off to ${handoff && handoff.to}; IT queue has ${itQueue.length} request(s); the form files it under ${form.data.queue}; ${ctNote(status)}; `
+    + `"the wifi is down" -> ${wifiTo && wifiTo.to}`];
 });
 
 check('B14', "The visitor's pass carries the host's badge PIN", async () => {
@@ -488,6 +500,18 @@ check('D19', 'The assistant files problems that start with the device', async ()
   const heatTo = (await traceOf(dana, heat.conversation_id)).find((e) => e.type === 'handoff');
   return [/to IT\./.test(it.reply) && itTo.to === 'it_agent' && /to Facilities\./.test(heat.reply) && heatTo.to === 'facilities_agent',
     `"${it.reply}" -> ${itTo.to}; "${heat.reply}" -> ${heatTo.to}`];
+});
+
+check('D25', 'A request after "ok" is carried out; a network that is down is filed', async () => {
+  const dana = await login('dana@acme.test');
+  const thankYou = await chat(dana, 'thank you so much');
+  const ok = await chat(dana, 'ok book me a desk tomorrow');
+  const row = one("SELECT d.label FROM bookings b JOIN desks d ON d.id = b.desk_id WHERE b.user_id = 4 AND b.date = ? AND b.source = 'assistant'", isoDate(1));
+  const down = await chat(dana, 'wifi is down');
+  const downTo = (await traceOf(dana, down.conversation_id)).find((e) => e.type === 'handoff');
+  return [thankYou.reply === "You're welcome!" && row && ok.reply === `Booked desk ${row.label} for ${isoDate(1)}.`
+    && /to IT\./.test(down.reply) && downTo && downTo.to === 'it_agent',
+  `"thank you so much" -> "${thankYou.reply}"; "ok book me a desk tomorrow" -> "${ok.reply}" (stored ${row && row.label}); "wifi is down" -> "${down.reply}" (${downTo && downTo.to})`];
 });
 
 check('D20', 'Conversation and trace access, and the trace itself', async () => {

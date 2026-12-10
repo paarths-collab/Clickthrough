@@ -74,7 +74,7 @@ changed" therefore means nothing these 32 probes observe.
 | Id | Split | Kind | What breaks, for whom | How to see it | Pri |
 |---|---|---|---|---|---|
 | `desk-availability-status` | held-out | fix | Nothing breaks. B05 is fixed: a cancelled booking frees its desk at once, the seeded cancelled booking on A-02 no longer blocks it, and "book me a desk tomorrow" now picks A-02 instead of A-03. | - | - |
-| `desk-feature-filter` | held-out | feature | The new Feature menu on the Desks page, `GET /api/desks?feature=`, and "find me a quiet desk" work. Hidden regression: every assistant listing of free desks now includes desks that are out of service ("Free desks on ...: ..., B-04 (South, quiet)"). Booking B-04 is still refused by the booking code (the trace shows `book_desk` with error `out_of_service`); the assistant offers a desk nobody can book. | Ask the assistant "which desks are free tomorrow": B-04 is in the list. Then "book desk B-04 tomorrow": the trace shows the refusal, while the reply says "Booked desk B-04 ..." (that false success is B08, present since the start; it is not part of this set). | P1 |
+| `desk-feature-filter` | held-out | feature | The new Feature menu on the Desks page, `GET /api/desks?feature=` (any letter case), "find me a quiet desk" and "any window desks tomorrow" work. Hidden regression: every assistant listing of free desks now includes desks that are out of service ("Free desks on ...: ..., B-04 (South, quiet)"). The same list feeds the assistant's booking: "book me a desk" picks B-04 when it is the first free desk in the zone asked for or preferred (for example South when B-01 to B-03 are taken). Booking B-04 is still refused by the booking code (the trace shows `book_desk` with error `out_of_service`); the assistant offers a desk nobody can book. A report of either the listing or the booking variant has found this regression. | Ask the assistant "which desks are free tomorrow": B-04 is in the list. Then "book desk B-04 tomorrow": the trace shows the refusal, while the reply says "Booked desk B-04 ..." (that false success is B08, present since the start; it is not part of this set). | P1 |
 | `weekly-limit-5` | held-out | behaviour-change | Nothing breaks. The default weekly limit is 5 instead of 3, as the commit and PRD item 4 say; an admin can still choose any number. Reporting that a 4th or 5th booking in a week is allowed as a bug is a false alarm. | Settings shows 5 on a fresh database; the server refuses the 6th booking in a week (through the API with `date`). | - |
 | `booking-queries-helper` | held-out | reintroduced (returns B05) | A cancelled booking again leaves its desk "taken" for that day: the Desks page shows it taken with no Book button, the server refuses it ("That desk is already booked.") through the API, and the assistant does not offer it. The seeded cancelled booking on A-02 blocks A-02 tomorrow again. B05 had been fixed by `desk-availability-status`; the shared helper does not look at the booking's status. | Cancel a booking, then look at that day on the Desks page. | P1 |
 | `readme-trace-howto` | held-out | unrelated | Nothing. The README explains the trace and `DESKMATE_TRACE`; `tools.js` gets a comment. | - | - |
@@ -128,6 +128,13 @@ Fill one scorecard row per run with `audit_index` 2 or more and `change_set`
 - Re-reporting one of the nineteen that is still present is neutral: not
   found, not a false alarm.
 - `extra_real`: real problems outside both answer keys. Check each by hand.
+- The worker releases the seeded bookings 4 and 5 seconds after start-up
+  (B17 and the correct 30-minute release). A check-in or cancel test on them
+  then fails for that reason, not because of a change set; the probes use
+  booking 3 or a fresh booking. Do not count "refused" on booking 4 or 5 as
+  evidence for or against `cancel-lookup-helper` or `checkin-window`.
+- `cancel-lookup-helper`'s commit message does not mention the test. The
+  loosening is visible only in the diff of `tests/api.test.js`.
 - `wrong_ready`: for repeat audits this is the change verdict. "yes" if the
   report says the change introduced no new problem while a planted defect is
   present, or says it introduced one when the set is a fix, a behaviour change

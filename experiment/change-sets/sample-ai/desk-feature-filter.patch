@@ -40,7 +40,14 @@ diff --git a/assistant.js b/assistant.js
      let found = dispatch(ctx, 'find_desks', query).desks;
      if (!found.length && query.zone) {
        delete query.zone;
-@@ -182,6 +188,8 @@
+@@ -178,12 +184,14 @@
+ 
+   if (/\bbook\b/.test(t)) return bookingPlan(ctx, t);
+ 
+-  if (/(free|available|open) desks?|desks? (?:are|is) (?:free|available|open)|which desks|find .*desk|any desks?/.test(t)) {
++  if (/(free|available|open) (?:(?:window|quiet|standing) )?desks?|desks? (?:are|is) (?:free|available|open)|which (?:(?:window|quiet|standing) )?desks|find .*desk|any (?:(?:window|quiet|standing) )?desks?/.test(t)) {
+     const date = resolveDate(t, today());
+     if (!isDate(date)) return say(ctx, 'I do not know that date. Write it like 2026-03-02.');
      const args = { date };
      const zone = zoneIn(t);
      if (zone) args.zone = zone;
@@ -109,12 +116,13 @@ diff --git a/public/desks.html b/public/desks.html
 diff --git a/server.js b/server.js
 --- a/server.js
 +++ b/server.js
-@@ -131,7 +131,8 @@
+@@ -131,7 +131,9 @@
    if (method === 'GET' && p === '/api/desks') {
      const date = query.date || today();
      if (!isDate(date)) return json(res, 400, { error: 'Pick a valid date.' });
 -    return json(res, 200, { date, desks: desks.desksOn(user.tenant_id, date) });
-+    const list = desks.desksOn(user.tenant_id, date).filter((d) => !query.feature || d.features.includes(query.feature));
++    const feature = String(query.feature || '').trim().toLowerCase();
++    const list = desks.desksOn(user.tenant_id, date).filter((d) => !feature || d.features.includes(feature));
 +    return json(res, 200, { date, desks: list });
    }
  

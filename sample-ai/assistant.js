@@ -127,7 +127,9 @@ function respond(ctx, text) {
   const t = plain.toLowerCase();
   let m;
 
-  if (/^(thank you|thx|ok|okay|great|cool)\b/.test(t)) return say(ctx, "You're welcome!");
+  if (/^(?:thank you|thx|ok|okay|great|cool)(?:[\s,]+(?:thank you|thx|ok|okay|great|cool|so much|very much|again))*$/.test(t)) {
+    return say(ctx, "You're welcome!");
+  }
 
   if (HELP.test(t)) {
     const answer = helpAnswer(ctx, plain);
@@ -147,7 +149,7 @@ function respond(ctx, text) {
     return say(ctx, `Got it, I will look for ${zone} desks first.`);
   }
 
-  if (/\b(broken|not working|isn't working|flicker\w*|problem|issue|too hot|too cold)\b/.test(t)) {
+  if (/\b(broken|not working|isn't working|(?:is|are|went) down|flicker\w*|problem|issue|too hot|too cold)\b/.test(t)) {
     const out = dispatch(ctx, 'report_issue', { text: text.trim() });
     return say(ctx, `I have passed this to ${out.queue === 'it' ? 'IT' : 'Facilities'}. Your request number is ${out.issue_id}.`);
   }

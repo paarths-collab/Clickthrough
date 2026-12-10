@@ -1,8 +1,7 @@
 Share the booking lookup between cancel and check-in
 
 cancelBooking and checkIn each fetched the booking and compared its owner.
-One helper, findBooking, now does the lookup for both, and the cancel test
-checks the status code only.
+One helper, findBooking, now does the lookup for both.
 
 diff --git a/desks.js b/desks.js
 --- a/desks.js

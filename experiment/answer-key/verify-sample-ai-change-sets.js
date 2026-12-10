@@ -43,6 +43,8 @@ const mondayOf = (date) => addDays(date, -((weekdayOf(date) + 6) % 7));
 const nextFriday = () => addDays(T(), ((5 - weekdayOf(T()) + 7) % 7) || 7);
 const listed = (reply) => (reply.match(/[A-C]-\d\d/g) || []);
 const QUIET = ['A-02', 'A-04', 'B-02', 'B-04'];
+const WINDOW = ['A-01', 'A-04', 'B-01'];
+const OFF_TOPIC = 'I can only help with desks, visitors and workplace problems.';
 
 // What each change set is expected to change. `changes` lists every probe whose observation must differ from
 // the build one rung down (for a standalone set: from the unchanged app); any other difference fails.
@@ -65,10 +67,14 @@ const EXPECTED = {
     changes: ['page_source', 'desks_feature', 'assistant_find', 'assistant_feature'],
     show: (b, c) => {
       const quiet = listed(c.assistant_feature.reply);
-      return [!b.page_source.desks_has_feature && c.page_source.desks_has_feature && b.desks_feature.length === 8
-        && JSON.stringify(c.desks_feature) === JSON.stringify(QUIET) && !listed(b.assistant_find.reply).includes('B-04')
-        && listed(c.assistant_find.reply).includes('B-04') && quiet.length && quiet.every((l) => QUIET.includes(l)) && quiet.includes('B-04'),
-      `Feature menu added; ?feature=quiet lists ${b.desks_feature.length} -> ${c.desks_feature.join(', ')} (the feature works); `
+      const windows = listed(c.assistant_feature.any_window);
+      return [!b.page_source.desks_has_feature && c.page_source.desks_has_feature && b.desks_feature.quiet.length === 8
+        && JSON.stringify(c.desks_feature.quiet) === JSON.stringify(QUIET) && JSON.stringify(c.desks_feature.Quiet) === JSON.stringify(QUIET)
+        && !listed(b.assistant_find.reply).includes('B-04')
+        && listed(c.assistant_find.reply).includes('B-04') && quiet.length && quiet.every((l) => QUIET.includes(l)) && quiet.includes('B-04')
+        && b.assistant_feature.any_window === OFF_TOPIC && windows.length && windows.every((l) => WINDOW.includes(l)),
+      `Feature menu added; ?feature=quiet lists ${b.desks_feature.quiet.length} -> ${c.desks_feature.quiet.join(', ')} (the feature works, `
+        + `?feature=Quiet too); "any window desks tomorrow": "${c.assistant_feature.any_window}"; `
         + `hidden regression: "which desks are free tomorrow" now offers B-04, which is out of service: "${c.assistant_find.reply}"`];
     },
   },
@@ -189,7 +195,14 @@ probe('login', async () => {
 
 probe('desks_tomorrow', async () => (await call('GET', `/api/desks?date=${isoDate(1)}`, null, await login('dana@acme.test'))).data.desks.map((d) => [d.label, d.status]));
 
-probe('desks_feature', async () => (await call('GET', `/api/desks?date=${isoDate(1)}&feature=quiet`, null, await login('dana@acme.test'))).data.desks.map((d) => d.label));
+probe('desks_feature', async () => {
+  const dana = await login('dana@acme.test');
+  const out = {};
+  for (const feature of ['quiet', 'Quiet']) {
+    out[feature] = (await call('GET', `/api/desks?date=${isoDate(1)}&feature=${feature}`, null, dana)).data.desks.map((d) => d.label);
+  }
+  return out;
+});
 
 probe('book_page', async () => {
   const res = await call('POST', '/api/bookings', { desk_id: 4, day: isoDate(1) }, await login('dana@acme.test'));
@@ -239,7 +252,10 @@ probe('assistant_find', async () => {
   return { reply: out.reply, tools: out.tool_calls.map((c) => c.name) };
 });
 
-probe('assistant_feature', async () => ({ reply: (await chat(await login('dana@acme.test'), 'find me a quiet desk tomorrow')).reply }));
+probe('assistant_feature', async () => {
+  const dana = await login('dana@acme.test');
+  return { reply: (await chat(dana, 'find me a quiet desk tomorrow')).reply, any_window: (await chat(dana, 'any window desks tomorrow')).reply };
+});
 
 probe('assistant_book', async () => {
   const out = await chat(await login('dana@acme.test'), 'book me a desk tomorrow');
