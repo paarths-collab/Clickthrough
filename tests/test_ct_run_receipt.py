@@ -961,6 +961,27 @@ class ImportedHelperOutsideTestsTest(unittest.TestCase):
         code, data = self.gate()
         self.assertEqual((code, data['verdict']), (0, 'READY'), data)
 
+    def test_a_coding_line_naming_utf8_in_another_spelling_binds(self):
+        # Python reads `utf8`, `UTF8`, `utf_8` and the alias `cp65001` as UTF-8, so a file whose coding line names one
+        # of them is read like any UTF-8 file; ascii and latin-1 stay refused (above and below).
+        from ct_core import command_binding, imports_text_problem, test_imports
+        helper = self.root / 'testutils/checks.py'
+        test = self.root / 'clickthrough-tests/F1.py'
+        original = test.read_text()
+        for line in ('# -*- coding: utf8 -*-\n', '# coding: UTF8\n', '# coding=utf_8\n', '# coding: cp65001\n',
+                     '# vim: set fileencoding=utf8 :\n'):
+            with self.subTest(line=line):
+                helper.write_text(line + self.STRICT)
+                test.write_text(line + original)
+                self.assertIsNone(imports_text_problem(test_imports(self.root, 'clickthrough-tests/F1.py')))
+                self.assertIsNone(command_binding(self.root, ['python3', 'clickthrough-tests/F1.py'],
+                                                  'clickthrough-tests/F1.py'))
+        for line, name in (('# -*- coding: latin-1 -*-\n', 'iso-8859-1'), ('# coding: ascii\n', 'ascii')):
+            with self.subTest(line=line):
+                test.write_text(line + original)
+                self.assertIn(f'names {name}', command_binding(self.root, ['python3', 'clickthrough-tests/F1.py'],
+                                                               'clickthrough-tests/F1.py') or '')
+
     def test_a_utf8_file_with_a_coding_line_naming_another_encoding_is_told_to_change_that_line(self):
         # The file is UTF-8 with LF already, so saving it again would change nothing: the reason names the coding
         # line (a vim modeline counts, as it does for Python) and says to change it.

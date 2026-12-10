@@ -757,9 +757,11 @@ def python_text_problem(data):
     followed by LF (Python ends a line there, so a coding line could be the first line to one reading and the third
     to the other) or bytes that are not UTF-8 give PY_NOT_PLAIN_TEXT. A coding line that Python takes for one
     (tokenize.detect_encoding, Python's own reading of PEP 263: a comment in the first line, or in the second after
-    a blank or comment first line) and that names another encoding than UTF-8, or one Python does not know, gives
+    a blank or comment first line) and that names another encoding than UTF-8 (by codecs.lookup, so `utf8` and
+    `cp65001` are UTF-8), or one Python does not know, gives
     py_coding_problem: `# coding: utf-7`, where `+AAo-` is a line break, and `# vim: fileencoding=ascii` alike. The
     words `coding:` anywhere else (a docstring, code) are not a coding line and change nothing."""
+    import codecs
     import io
     import tokenize
     if re.search(rb"\r(?!\n)", data):
@@ -772,7 +774,13 @@ def python_text_problem(data):
         encoding, _ = tokenize.detect_encoding(io.BytesIO(data).readline)
     except SyntaxError:  # an encoding Python does not know, or one that disagrees with the byte order mark
         return None, py_coding_problem(None)
-    if encoding not in ("utf-8", "utf-8-sig"):
+    # detect_encoding normalises only some spellings of UTF-8: `utf8`, `UTF8` and the alias `cp65001` come back as
+    # written, and Python reads them as UTF-8 all the same.
+    try:
+        known = codecs.lookup(encoding).name
+    except LookupError:
+        known = None
+    if known not in ("utf-8", "utf-8-sig"):
         return None, py_coding_problem(encoding)
     return text, None
 
