@@ -1762,6 +1762,32 @@ class UndeletableBytecodeRunTest(unittest.TestCase):
             self.assertEqual(self.flow()['last_run']['result'], before)
 
 
+    def test_a_file_stuck_in_an_environment_installed_in_the_project_is_told_to_move_that_environment(self):
+        # A conda prefix environment (`conda create -p ./env`) holds the interpreter's own compiled files: deleting
+        # them with root's rights is the wrong advice. PDM's __pypackages__ is not entered at all.
+        if hasattr(os, 'geteuid') and os.geteuid() == 0:
+            self.skipTest('root deletes files in a folder it cannot write')
+        with tempfile.TemporaryDirectory() as tmp:
+            self.root = Path(tmp)
+            self.ct, self.runner, self.run_id = self.ready_project(self.root, git=True, files={
+                '.gitignore': 'env/\n__pypackages__/\n', 'env/conda-meta/history': '',
+                '__pypackages__/3.11/lib/requests/__pycache__/api.cpython-311.pyc': 'installed'})
+            cache = self.root / 'env/lib/python3.11/__pycache__'
+            cache.mkdir(parents=True)
+            (cache / 'os.cpython-311.pyc').write_bytes(b'not really bytecode')
+            cache.chmod(0o555)
+            try:
+                out = self.run_flow()
+            finally:
+                cache.chmod(0o755)
+            self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
+            self.assertIn('env/lib/python3.11/__pycache__/os.cpython-311.pyc (could not be deleted', out.stderr)
+            self.assertIn('the files in env/ belong to a Python environment installed inside the project', out.stderr)
+            self.assertIn('move that environment out of the project', out.stderr)
+            self.assertNotIn('sudo rm', out.stderr)
+            self.assertTrue((self.root / '__pypackages__/3.11/lib/requests/__pycache__/api.cpython-311.pyc').is_file())
+
+
 class LinkedOrRenamedBytecodeRunTest(unittest.TestCase):
     """ct.py run, end to end: a product the test starts with an environment of its own never runs compiled files
     reached through a linked __pycache__ folder, or named in another case, that no hash covers."""

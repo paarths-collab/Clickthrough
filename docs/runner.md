@@ -281,9 +281,13 @@ file it cannot delete refuses the run, and the message names its folder: delete
 the files or the `__pycache__` folder (Python writes it again), with the rights
 of the user who owns it when that is another one, such as a folder a container
 wrote through a bind mount (`sudo rm -r app/__pycache__`), or make them
-writable by you, then run again. Only `.git`, `node_modules`, `.venv`,
-`venv` and `site-packages` folders are skipped, by name: a `pyvenv.cfg` file
-does not keep a folder out. A submodule or nested repository counts with its
+writable by you, then run again. When the file is in a Python environment
+installed inside the project (a folder holding `conda-meta/` or `pyvenv.cfg`,
+such as `conda create -p ./env`), the message says to move that environment
+out of the project, or make its `__pycache__` folders writable, instead. Only
+`.git`, `node_modules`, `.venv`, `venv`, `site-packages` and `__pypackages__`
+(PDM) folders are skipped, by name: a `pyvenv.cfg` file does not keep a folder
+out. A submodule or nested repository counts with its
 own Git, so nothing it tracks is deleted. A compiled file that is left (one
 Git tracks, or one the product fingerprint covers) is read before the test, and
 Python run with `-E` or `-I` (or a program the test starts) loads it in place

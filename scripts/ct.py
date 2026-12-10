@@ -57,6 +57,17 @@ in the tool table of .clickthrough/guide.md. Start with: ct.py doctor
 """
 
 
+def environment_of(root, folder):
+    """The project-relative folder of the installed Python environment (one holding conda-meta/ or pyvenv.cfg) that
+    holds the project-relative `folder`, or None."""
+    parts = Path(folder).parts
+    for depth in range(1, len(parts)):
+        here = Path(root, *parts[:depth])
+        if (here / 'conda-meta').is_dir() or (here / 'pyvenv.cfg').is_file():
+            return '/'.join(parts[:depth])
+    return None
+
+
 def check(root):
     result = subprocess.run([sys.executable, str(HERE / 'ct-check.py'), '--file',
                              str(root / '.clickthrough/flows.yaml'), '--json'], capture_output=True, text=True)
@@ -464,10 +475,18 @@ def main():
         # A file that could not be deleted is often in a folder another user owns (one a container wrote through a
         # bind mount): say what to do, with the folders to remove.
         stuck = sorted({os.path.dirname(item.split(' (', 1)[0]) for item in left if '(could not be deleted' in item})
+        # One in a Python environment installed inside the project (a conda prefix environment, a virtual
+        # environment under another name than .venv or venv) is the interpreter's own: move the environment out.
+        environments = sorted({env for env in (environment_of(root, folder) for folder in stuck) if env})
+        stuck = [folder for folder in stuck if not environment_of(root, folder)]
         todo = ('delete those files or their __pycache__ folders, which Python writes again (one another user owns, '
                 'such as one a container wrote, needs that user\'s rights: `sudo rm -r '
                 + ' '.join(shlex.quote(folder) for folder in stuck[:5]) + '`), or make them writable by you; '
                 if stuck else '')
+        if environments:
+            todo += ('the files in ' + ', '.join(f'{env}/' for env in environments[:5]) + ' belong to a Python '
+                     'environment installed inside the project (it holds conda-meta or pyvenv.cfg): move that '
+                     'environment out of the project, or make its __pycache__ folders writable by you; ')
         raise ValueError('could not clear files in __pycache__ folders, which a program the test starts could run '
                          'instead of the hashed source: ' + '; '.join(left[:5]) + '. Nothing was run; ' + todo
                          + ('make a linked one a plain folder or file; '

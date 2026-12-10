@@ -518,7 +518,9 @@ def clear_bytecode_caches(root):
     folders or Clickthrough's own folders. A __pycache__ folder, or a compiled file in one, that is a link (to
     anywhere) is removed, the link only; one Git tracks or the fingerprint covers is reported, since what it leads
     to is in no hash. Folders that hold installed packages are not entered, by name only (.git, node_modules,
-    .venv, venv, site-packages): a pyvenv.cfg file is one line anyone can write beside product code. Returns the
+    .venv, venv, site-packages, __pypackages__): a pyvenv.cfg file is one line anyone can write beside product
+    code. An environment installed in the project under another name (`conda create -p ./env`) is entered; ct.py
+    run says to move it out when a compiled file there cannot be deleted. Returns the
     paths that could not be cleared, each with the reason."""
     root = Path(root).resolve()
 
@@ -574,7 +576,7 @@ def clear_bytecode_caches(root):
             if (pycache_name(name) or in_cache and name.lower().endswith('.pyc')) and path.is_symlink():
                 remove(path, 'a link Git tracks or the product fingerprint covers; what it leads to is in no hash, '
                        'so make it a plain folder or file')
-        dirs[:] = [d for d in dirs if d not in ('.git', 'node_modules', '.venv', 'venv', 'site-packages')
+        dirs[:] = [d for d in dirs if d not in ('.git', 'node_modules', '.venv', 'venv', 'site-packages', '__pypackages__')
                    and not (here / d).is_symlink()]
         if not in_cache:
             continue

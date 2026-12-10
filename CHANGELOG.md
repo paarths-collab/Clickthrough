@@ -186,10 +186,12 @@ product fingerprint covers it). Folder and file names are matched in any case
 another: an untracked `__PYCACHE__` folder Git does not ignore is tool output,
 not product, and is cleared like `__pycache__`; a file Git tracks is kept when its folder on disk is named in
 another case than Git's index holds. A `__pycache__` that is a link is removed
-(the link only); one Git tracks or the product fingerprint covers refuses the run. Only `.git`, `node_modules`, `.venv`, `venv` and
-`site-packages` are skipped, by name, and a submodule's or nested repository's
+(the link only); one Git tracks or the product fingerprint covers refuses the run. Only `.git`, `node_modules`, `.venv`, `venv`,
+`site-packages` and `__pypackages__` are skipped, by name, and a submodule's or nested repository's
 own Git is read, so nothing it tracks is deleted and the product does not
-change during the run; a file it cannot delete refuses the run. The imports
+change during the run; a file it cannot delete refuses the run (for one in a
+Python environment installed inside the project, the message says to move that
+environment out). The imports
 are read after that, so a receipt does not record a file the run deleted.
 A compiled file Git tracks in a `__pycache__` folder of the tests folder is
 part of the shared-helper hash.
