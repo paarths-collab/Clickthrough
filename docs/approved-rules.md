@@ -328,7 +328,8 @@ it: one named `.py`, one without an extension (`python3 clickthrough-tests/F002`
 one whose first line names Python, or one that reads as Python (a name for
 JavaScript or a style sheet is read as that). A run in which Python runs the
 test file (`python3 FILE`, `uv run python FILE`, or a Python first line) binds
-only when that file is Python source the Python running `ct.py` parses and its
+only when that file is Python source the Python running `ct.py` (and, when
+the gate checks it again, the Python running `ct-check.py`) parses and its
 name is not one for JavaScript or a style sheet: compiled bytecode
 (`F002.pyc`), an archive, newer syntax, a test file larger than 4 MB or a Python
 test named `F002.js` leaves the run unbound (docs/runner.md), since what it imports would be in no hash. Any

@@ -407,10 +407,13 @@ REWRITE_SHELL_TEST = ('change the lines of the test file that start Python to th
 def binding_change(reason):
     """What a person changes to bind a run that command_binding left unbound for `reason`, as the runner's warning,
     the gate and its verdict say it: "the test file's first line" when the reason says to change that line,
-    "the command or the test file's first line" when it says either, "the test file" when the file itself is not
+    "the command or the test file's first line" when it says either, "the Python running Clickthrough" when that
+    Python cannot parse a test file that may be valid newer source, "the test file" when the file itself is not
     something the gate can check (not Python source; a shell test that starts Python), else "the command" (a first
     line naming bash or node included: the reason then says to run the file with that runner)."""
     text = str(reason or '')
+    if NEWER_PYTHON in text:
+        return 'the Python running Clickthrough'
     if NOT_PYTHON_SOURCE in text or REWRITE_SHELL_TEST in text:
         return 'the test file'
     if FIRST_LINE_FIX in text:
@@ -419,12 +422,40 @@ def binding_change(reason):
     return 'the command'
 
 
+# Part of the reason command_binding gives when the Python running it cannot parse a test file that Python runs:
+# the file may be valid source in newer syntax, which a newer Python reads.
+NEWER_PYTHON = 'run ct.py and ct-check.py with a Python that reads the test file\'s syntax (the one the test runs with)'
+
+
+def _not_source(data):
+    """What a test file's bytes are when they are not Python source text, or None: compiled bytecode (a magic
+    number then \\r\\n), an archive (a zip file, also behind a first line), binary data (a null byte), or text
+    Python would not decode in its coding."""
+    import io
+    import zipfile
+    if len(data) >= 16 and data[2:4] == b'\r\n':
+        return 'compiled bytecode'
+    try:
+        if zipfile.is_zipfile(io.BytesIO(data)):
+            return 'an archive'
+    except (OSError, ValueError):
+        return 'an archive'
+    if b'\0' in data:
+        return 'binary data'
+    if _affected().python_text(data) is None:
+        return 'not text in the coding Python decodes it in'
+    return None
+
+
 def python_source_problem(root, test_file):
     """None when Python running the test file (`python3 FILE`, or a Python first line) runs source the receipt's
     import reading reads as Python, else why not. A file named for JavaScript or a style sheet is read as that;
-    compiled bytecode (`.pyc`), an archive, source in syntax the Python running this cannot parse, or a file larger
-    than the import reading reads (MAX_SOURCE) is not read at all, so what such a test imports is in no hash and a changed helper would not be noticed."""
+    compiled bytecode (`.pyc`), an archive, binary data or a file larger than the import reading reads (MAX_SOURCE)
+    is not read at all, so what such a test imports is in no hash and a changed helper would not be noticed. Source
+    the Python running this cannot parse (newer syntax, or a syntax error) is not read either: the reason names
+    that Python's version and says to run Clickthrough with a Python that reads it (NEWER_PYTHON)."""
     import ast
+    import sys
     affected = _affected()
     name = os.path.normpath(test_file)
     if name.endswith(affected.JS_HOSTS + affected.STYLES):
@@ -435,15 +466,21 @@ def python_source_problem(root, test_file):
             if os.fstat(handle.fileno()).st_size > affected.MAX_SOURCE:
                 return (f'Python runs {test_file}, which is larger than {affected.MAX_SOURCE // 1_000_000} MB, the '
                         f'most the import reading reads, {NOT_PYTHON_SOURCE}; split the test file')
-            ast.parse(handle.read(), name)
+            data = handle.read()
     except FileNotFoundError:
         return None  # nothing ran it here; the receipt's test file hash no longer matches
     except OSError as exc:
         return f'{test_file} cannot be read ({exc.strerror or exc}), {NOT_PYTHON_SOURCE}'
+    kind = _not_source(data)
+    if kind:
+        return (f'Python runs {test_file}, which is {kind}, not Python source, {NOT_PYTHON_SOURCE}; run a Python '
+                f'source test file')
+    try:
+        ast.parse(data, name)
     except (SyntaxError, ValueError, RecursionError, MemoryError):
-        return (f'Python runs {test_file}, which the Python running ct.py cannot parse as Python source (compiled '
-                f'bytecode, an archive, or newer syntax), {NOT_PYTHON_SOURCE}; run a Python source test file, and run '
-                f'ct.py with a Python that reads its syntax')
+        version = '.'.join(str(part) for part in sys.version_info[:2])
+        return (f'Python runs {test_file}, which the Python running this check ({version}) cannot parse (syntax newer '
+                f'than it reads, or a syntax error), {NOT_PYTHON_SOURCE}; {NEWER_PYTHON}')
     return None
 
 

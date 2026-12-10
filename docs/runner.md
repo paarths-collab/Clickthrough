@@ -207,8 +207,13 @@ from that source. Compiled bytecode (`F002.pyc`, also without an extension),
 an archive (`.pyz`), syntax newer than the Python running `ct.py`, a test file
 larger than 4 MB (the most the import reading reads), or a Python test named
 `F002.js` leaves the run unbound, since what it imports would be in no
-hash. Give a Python test a `.py` name and its source, and run `ct.py` with a
-Python that reads its syntax.
+hash. Give a Python test a `.py` name and its source. The gate checks the
+command again with the Python running `ct-check.py`, so a test in syntax newer
+than that Python (a 3.12 f-string under a 3.11 gate, while CI runs 3.12) is
+CANNOT TELL there although `ct.py` bound it: the reason names that Python's
+version, and the runner, the gate and its verdict say to change the Python
+running Clickthrough, not the test. Run `ct.py` and `ct-check.py` with the
+Python the tests use.
 
 Wrappers: `npx`, `pnpm`, `pnpm exec`, `yarn` and `bunx` in front of
 Playwright, Jest, Vitest, Mocha or Cypress; `uv run`, `poetry run` and

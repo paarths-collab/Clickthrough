@@ -226,6 +226,10 @@ line) binds only when that file is Python source the Python running `ct.py`
 parses, under a name not taken for JavaScript or a style sheet: a test run from
 compiled bytecode (`F002.pyc`), an archive, newer syntax, a file larger than
 the 4 MB the import reading reads, or a `.js` name is not bound, since what it imports would be in no hash.
+Source in syntax the checking Python cannot parse (the gate checks with the
+Python running `ct-check.py`) is told apart from a file that is not source: the
+reason names that Python's version and says to run Clickthrough with a Python
+that reads the test's syntax, not to change the test.
 `python3 -m unittest FILE` no longer binds when a Git-ignored package folder
 of the test's name runs in its place, or an ignored `__init__.py` in the
 tests folder runs first: like the dotted form, it does not bind when Python

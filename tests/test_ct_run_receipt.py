@@ -1434,6 +1434,36 @@ class CommandNamesTestFileTest(unittest.TestCase):
             self.assertEqual(binding_change(command_binding(root, ['python3', '-I', 'clickthrough-tests/F1'],
                                                             'clickthrough-tests/F1')), 'the command')
 
+    def test_source_this_python_cannot_parse_is_told_apart_from_a_file_that_is_not_source(self):
+        # Source in syntax newer than the Python running the check may be a valid test: the advice is to run
+        # Clickthrough with a Python that reads it, and names this one's version, not to change the test file.
+        import py_compile
+        import zipfile
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tests = root / 'clickthrough-tests'
+            tests.mkdir()
+            # A `match` with a missing colon stands for any grammar newer than this Python.
+            (tests / 'F1.py').write_text('match x\n    case 1: pass\n')
+            reason = command_binding(root, ['python3', 'clickthrough-tests/F1.py'], 'clickthrough-tests/F1.py')
+            version = f'({sys.version_info[0]}.{sys.version_info[1]})'
+            self.assertIn(f'which the Python running this check {version} cannot parse', reason or '')
+            self.assertIn('run ct.py and ct-check.py with a Python that reads the test file\'s syntax', reason)
+            self.assertEqual(binding_change(reason), 'the Python running Clickthrough')
+            (tests / 'F2.py').write_text('print(1)\n')
+            py_compile.compile(str(tests / 'F2.py'), str(tests / 'F2.pyc'), doraise=True)
+            with zipfile.ZipFile(tests / 'F3.pyz', 'w') as archive:
+                archive.writestr('__main__.py', 'print(1)\n')
+            (tests / 'F4.py').write_bytes(b'print(1)\0\n')
+            (tests / 'F5.py').write_bytes(b'print("\xff")\n')
+            for name, kind in (('F2.pyc', 'compiled bytecode'), ('F3.pyz', 'an archive'), ('F4.py', 'binary data'),
+                               ('F5.py', 'not text in the coding Python decodes it in')):
+                with self.subTest(name=name):
+                    path = f'clickthrough-tests/{name}'
+                    reason = command_binding(root, ['python3', path], path)
+                    self.assertIn(f'which is {kind}, not Python source', reason or '')
+                    self.assertEqual(binding_change(reason), 'the test file')
+
     def test_env_on_a_test_files_first_line_may_not_change_what_runs(self):
         # env on the first line runs the interpreter with the environment it is given: a variable there replaces
         # the run's own empty bytecode cache folder (or loads other code), and -u or -i drops it. Only what a
