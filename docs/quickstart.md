@@ -430,13 +430,14 @@ pass in the corrected variant.
 opened by URL must be a real denial (status and absent content, not a missing
 element), a change becomes visible to a teammate after reload, two simultaneous
 saves must not both win, a session-expiry warning appears when the browser
-clock is moved forward, and signing out must end the session on the server:
+clock is moved forward, signing out must end the session on the server, and
+access an admin removes mid-journey must be refused on the user's next request:
 
 ```bash
 .venv/bin/python examples/multi-user/verify_demo.py
 ```
 
-Expected result: four seeded defects fail and the control passes, then all five
+Expected result: five seeded defects fail and the control passes, then all six
 pass in the corrected variant. Clock steps move the browser clock only; an
 assertion that follows a request made after the clock moved is flagged "browser
 clock only". See [multi-user.md](multi-user.md) for every field and limit.

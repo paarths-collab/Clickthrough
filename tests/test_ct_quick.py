@@ -642,7 +642,7 @@ class MultiUserConfigTests(unittest.TestCase):
     def test_example_journeys_are_valid_and_existing_journeys_are_unchanged(self):
         for variant in ('broken', 'fixed'):
             flows = quick.read_config(ROOT / f'examples/multi-user/{variant}.json')['flows']
-            self.assertEqual([f['id'] for f in flows], ['F001', 'F002', 'F003', 'F004', 'F005'])
+            self.assertEqual([f['id'] for f in flows], ['F001', 'F002', 'F003', 'F004', 'F005', 'F006'])
         flow = quick.read_config(ROOT / 'examples/quickstart/broken.json')['flows'][0]
         self.assertEqual(quick.flow_actors(flow), [quick.DEFAULT_ACTOR])
         self.assertEqual(quick.step_actors(flow, flow['steps'][0]), [quick.DEFAULT_ACTOR])

@@ -378,6 +378,82 @@
           "redirect_to": "/login"
         }
       ]
+    },
+    {
+      "id": "F006",
+      "title": "An admin removes Erin's access while she is signed in; her next request is refused",
+      "actors": [
+        "erin",
+        "dana"
+      ],
+      "steps": [
+        {
+          "actor": "erin",
+          "action": "goto",
+          "path": "/login?as=erin"
+        },
+        {
+          "actor": "erin",
+          "action": "goto",
+          "path": "/notes/4"
+        },
+        {
+          "actor": "erin",
+          "action": "text",
+          "selector": "#body",
+          "value": "Q3 budget: draft"
+        },
+        {
+          "actor": "dana",
+          "action": "goto",
+          "path": "/login?as=dana"
+        },
+        {
+          "actor": "dana",
+          "action": "goto",
+          "path": "/admin"
+        },
+        {
+          "actor": "dana",
+          "action": "click",
+          "selector": "#revoke-erin"
+        },
+        {
+          "actor": "dana",
+          "action": "text",
+          "selector": "#status",
+          "value": "Removed erin's access"
+        },
+        {
+          "actor": "erin",
+          "action": "denied",
+          "path": "/notes/4",
+          "status": 403,
+          "absent_text": "Q3 budget"
+        },
+        {
+          "actor": "erin",
+          "action": "denied",
+          "method": "PUT",
+          "path": "/api/notes/4",
+          "body": {
+            "text": "Changed by erin after removal",
+            "version": 1
+          },
+          "status": 403
+        },
+        {
+          "actor": "dana",
+          "action": "goto",
+          "path": "/notes/4"
+        },
+        {
+          "actor": "dana",
+          "action": "text",
+          "selector": "#body",
+          "value": "Q3 budget: draft"
+        }
+      ]
     }
   ]
 }

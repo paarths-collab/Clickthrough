@@ -36,6 +36,7 @@ fast test_demo_docs
 fast test_doc_references
 fast test_exit_codes
 fast test_install_python
+fast test_multi_user_demo
 fast test_pack_workflow
 fast test_plugin_manifest
 fast test_quickstart_recipes

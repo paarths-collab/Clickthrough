@@ -88,6 +88,31 @@ other direction: the browser loses its session while the server keeps it, to
 test a submit after the session was lost. Neither step changes anything on the
 server, and `back` and `forward` are available to every actor.
 
+### Access removed while the user is signed in
+
+A server that copies the role into the session at sign-in keeps serving a user
+whose access was removed until that session ends. Put the removal in the same
+journey: one actor is signed in and working, an admin actor removes their
+access, and the first actor's next request must be a real denial:
+
+```json
+{"actor": "erin", "action": "goto", "path": "/login?as=erin"},
+{"actor": "erin", "action": "goto", "path": "/notes/4"},
+{"actor": "erin", "action": "text", "selector": "#body", "value": "Q3 budget: draft"},
+{"actor": "dana", "action": "goto", "path": "/login?as=dana"},
+{"actor": "dana", "action": "goto", "path": "/admin"},
+{"actor": "dana", "action": "click", "selector": "#revoke-erin"},
+{"actor": "dana", "action": "text", "selector": "#status", "value": "Removed erin's access"},
+{"actor": "erin", "action": "denied", "path": "/notes/4", "status": 403, "absent_text": "Q3 budget"}
+```
+
+Confirm the removal on the admin's side first, so a failure of the last step
+means the open session was still served, not that the removal never happened.
+There is no dedicated step for changing a role: the admin's change goes through
+the app's own pages like any other actor step. A downgrade (admin to member) is
+the same journey with a `denied` request to something only the higher role may
+open. `examples/multi-user/` F006 is this journey.
+
 ## `denied`: a real denial, not a missing element
 
 `count` of 0 only shows that an element is missing; a broken page, a slow load or
@@ -276,17 +301,18 @@ Sources: <https://playwright.dev/python/docs/clock>,
 
 ## Example
 
-`examples/multi-user/` is a stdlib-only synthetic app with four seeded defects
+`examples/multi-user/` is a stdlib-only synthetic app with five seeded defects
 (another team's note can be opened and changed by URL, two simultaneous saves
 both succeed, no warning before the session expires, signing out leaves the
-session valid on the server) and a control flow:
+session valid on the server, access removed by an admin does not end a session
+that is already open) and a control flow:
 
 ```bash
 .venv/bin/python examples/multi-user/verify_demo.py
 ```
 
-Expected: F001, F003, F004 and F005 fail in the broken variant, F002 passes; all
-five pass in the corrected variant, and F004's last assertion is flagged browser clock
+Expected: F001, F003, F004, F005 and F006 fail in the broken variant, F002 passes; all
+six pass in the corrected variant, and F004's last assertion is flagged browser clock
 only because it follows a request made after the browser clock moved. F002 and
 F003 start with alice and carol already signed in, from two `sessions` that are
 signed in once per run; the others sign in inside the journey. carol's session

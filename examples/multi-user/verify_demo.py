@@ -33,8 +33,8 @@ def files_containing(folder, text):
 
 
 # F002 is a control: it passes in both variants.
-expected = {'broken': {'F001': 'fail', 'F002': 'pass', 'F003': 'fail', 'F004': 'fail', 'F005': 'fail'},
-            'fixed': {'F001': 'pass', 'F002': 'pass', 'F003': 'pass', 'F004': 'pass', 'F005': 'pass'}}
+expected = {'broken': {'F001': 'fail', 'F002': 'pass', 'F003': 'fail', 'F004': 'fail', 'F005': 'fail', 'F006': 'fail'},
+            'fixed': {'F001': 'pass', 'F002': 'pass', 'F003': 'pass', 'F004': 'pass', 'F005': 'pass', 'F006': 'pass'}}
 for variant, statuses in expected.items():
     command = [sys.executable, str(root / 'scripts/ct.py'), 'check', '--mode', mode,
                '--config', f'examples/multi-user/{variant}.json', '--output', str(output / variant)]
@@ -63,11 +63,16 @@ for variant, statuses in expected.items():
         assert 'Save your work' in flows['F004']['error'], flows['F004']['error']
         # Signed out, then the saved cookie is put back: the server still serves the note.
         assert 'Step 12' in flows['F005']['error'] and 'expected a redirect to /login' in flows['F005']['error'], flows['F005']['error']
+        # dana removed erin's access (step 7 passed); erin's still-open session is served the note anyway.
+        assert [s['status'] for s in flows['F006']['step_log'][:8]] == ['done'] * 7 + ['failed'], flows['F006']['step_log']
+        assert 'Step 8' in flows['F006']['error'] and '[erin]' in flows['F006']['error'], flows['F006']['error']
+        assert 'answered 200' in flows['F006']['error'], flows['F006']['error']
     else:
         # The last assertion of F004 follows a request made after the browser clock moved; the server's clock never did.
         assert any('browser clock only' in w for w in flows['F004'].get('warnings', [])), flows['F004']
         assert flows['F003']['together'][0]['order'] == ['alice', 'carol'], flows['F003']['together']
-print('Verified: 4/4 seeded multi-user and time defects detected; the control flow passes; all 5 pass after corrections;')
+print('Verified: 5/5 seeded multi-user, permission and time defects detected; the control flow passes; all 6 pass after')
+print('corrections, including access removed mid-journey being refused on the next request;')
 print('the session-expiry journey is flagged "browser clock only"; the passphrase read from the environment is in no')
 print('file of the run folder, traces included.')
 print('Reports: ' + str(output))

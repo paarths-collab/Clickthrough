@@ -16,12 +16,12 @@ service.
 
 | | `examples/quickstart/` | `examples/bad-day/` | `examples/multi-user/` |
 |---|---|---|---|
-| Plants | F001 a saved note vanishes on reload; F002 another user sees a private note; F003 a mobile overlay covers Save | F001 a save whose response is lost and then retried creates a duplicate; F002 an unlabelled field and an unnamed close button in a dialog; F003 a slow save shows no progress message; F005 a double-clicked Save creates two records | F001 another team's note opens by URL and can be changed by URL (the second part is not reached in the broken run, see Limits); F003 two simultaneous saves both win and the second overwrites the first; F004 no warning before the session expires; F005 signing out leaves the session valid on the server |
+| Plants | F001 a saved note vanishes on reload; F002 another user sees a private note; F003 a mobile overlay covers Save | F001 a save whose response is lost and then retried creates a duplicate; F002 an unlabelled field and an unnamed close button in a dialog; F003 a slow save shows no progress message; F005 a double-clicked Save creates two records | F001 another team's note opens by URL and can be changed by URL (the second part is not reached in the broken run, see Limits); F003 two simultaneous saves both win and the second overwrites the first; F004 no warning before the session expires; F005 signing out leaves the session valid on the server; F006 an admin removes a member's access, but the member's open session is still served (the server trusts the role copied in at sign-in) |
 | Control flows | none | F004: offline save, reconnect, retry; F006: the settings dialog opened, closed and refocused from the keyboard alone; F007: a save answered 503 once, then retried; F008: a double-clicked order refused once with an expected 409, one named cookie removed, a page with an iframe checked (all pass in both variants) | F002: a colleague's saved change shows after reload (passes in both variants) |
-| Demonstrates | persistence, user isolation, mobile layout | `drop_response`, `delay_request`, `offline`/`online`, `clear_faults`, `accessibility` (axe-core 4.10.3), `submit_twice` (with and without `expect_status`), `press`/`focused`, `error_response` with `times`, `clear_cookies` with `name`, `accessibility` on a page with an iframe (counted as not checked) | several actors with their own browser contexts, `denied`, `together`, `clock_install`/`clock_advance`, the "browser clock only" flag, `sessions` signed in once and reused with `signed_in`, a passphrase from `value_env` kept out of every file, `back`/`forward`, `save_cookies`/`restore_cookies` |
+| Demonstrates | persistence, user isolation, mobile layout | `drop_response`, `delay_request`, `offline`/`online`, `clear_faults`, `accessibility` (axe-core 4.10.3), `submit_twice` (with and without `expect_status`), `press`/`focused`, `error_response` with `times`, `clear_cookies` with `name`, `accessibility` on a page with an iframe (counted as not checked) | several actors with their own browser contexts, `denied`, `together`, `clock_install`/`clock_advance`, the "browser clock only" flag, `sessions` signed in once and reused with `signed_in`, a passphrase from `value_env` kept out of every file, `back`/`forward`, `save_cookies`/`restore_cookies`, access removed by an admin actor in the middle of another actor's journey |
 | Port | 4318 | 4319 | 4320 |
-| Broken run | 3 flows fail | F001, F002, F003, F005 fail; F004, F006, F007, F008 pass | F001, F003, F004, F005 fail; F002 passes |
-| Fixed run | 3 flows pass | 8 flows pass | 5 flows pass; F004 carries a "browser clock only" warning |
+| Broken run | 3 flows fail | F001, F002, F003, F005 fail; F004, F006, F007, F008 pass | F001, F003, F004, F005, F006 fail; F002 passes |
+| Fixed run | 3 flows pass | 8 flows pass | 6 flows pass; F004 carries a "browser clock only" warning |
 | Reference | [quickstart](quickstart.md) | [quickstart](quickstart.md#bad-day-checks-faults-and-accessibility) | [multi-user](multi-user.md) |
 
 ## Run locally
@@ -117,6 +117,7 @@ with a throwaway journey, not part of the demos).
 | multi-user | F003 lost update | step 11 `[alice]`, `#revisions li` was 3, not 2 (both saves accepted) |
 | multi-user | F004 no expiry warning | step 5 `[alice]`, warning text never appeared |
 | multi-user | F005 sign-out not ended on the server | step 12 `[alice]`, `denied`: with the saved cookie put back, the note was served instead of a redirect to /login |
+| multi-user | F006 access removed mid-journey still served | step 8 `[erin]`, `denied`: after dana removed erin's access (step 7 passed), GET /notes/4 answered 200, expected 403 |
 
 Limits worth knowing:
 

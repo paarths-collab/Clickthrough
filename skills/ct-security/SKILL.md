@@ -46,7 +46,9 @@ findings.
    through the UI, then have the owner reload and see it unchanged.
 2. **Act above your role.** Every admin page and endpoint, called as each
    lower role and as logged out. Code: the check is on the server, not just
-   a hidden menu item.
+   a hidden menu item. Also remove or downgrade a role while that user is
+   signed in and check their next request is refused, not only their next
+   sign-in (`docs/multi-user.md#access-removed-while-the-user-is-signed-in`).
 3. **Mass assignment.** Send extra fields (`role`, `owner_id`, `workspace_id`,
    `price`) in create/update requests. Code: allow-list of writable fields.
 
