@@ -152,7 +152,7 @@ would refuse is an error there too.
   are resolved, and not inside `.clickthrough/`, `clickthrough-tests/` or `.git/`.
   A folder is listed in name order and the listing stops at 500 files; links to
   folders are not followed. A `contains` that finds nothing in a capped folder
-  says so.
+  is an `error` that says so.
 - **timeout** is an overall deadline for each kind: the whole HTTP request and
   body, the whole folder listing and file reads, the whole command. Past it the
   probe is an `error`.
@@ -166,6 +166,8 @@ would refuse is an error there too.
   read still counts, but text not found there is undecided: the probe is an
   `error`, before or after the test, for `*_excludes` and `*_contains` alike.
   Narrow the probe (a filtering query, a script that prints only the matches).
+  A `file` probe's `contains` is undecided in the same way when the text is not
+  found and a file was longer than 1 MB or the folder held more than 500 files.
 
 Runtime data a probe reads (a mail outbox folder, an upload folder, a SQLite
 file) must be ignored by Git. Otherwise it is product content, the product

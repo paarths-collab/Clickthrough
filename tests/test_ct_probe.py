@@ -649,7 +649,21 @@ class ProbeEvaluationTest(unittest.TestCase):
         held, observed, detail = ct_probe._file(self.root, self.file_probe(contains='nowhere'), {})
         self.assertEqual((detail['files_seen'], detail['capped']), (ct_probe.MAX_FILES, True))
         self.assertIn(f'only the first {ct_probe.MAX_FILES} files were read', observed)
-        self.assertFalse(held)
+        self.assertIsNone(held)  # the text may be in a file past the cap: neither found nor absent
+
+    def test_a_file_read_only_in_part_does_not_prove_text_was_absent_before(self):
+        (self.root / 'outbox').mkdir()
+        log = self.root / 'outbox/app.log'
+        log.write_text('row\n' * 300000 + 'Welcome from an earlier run\n')
+        plan_ = {'probes': [self.file_probe(contains='Welcome')], 'skipped': None, 'env': None, 'claims': ['mail'],
+                 'probes_sha256': 'x'}
+        before = ct_probe.run_phase(self.root, plan_, 'before')
+        self.assertIsNone(before['f']['held'])
+        log.write_text('Welcome from an earlier run\n')  # the test trims the log: only stale text, now in reach
+        after = ct_probe.run_phase(self.root, plan_, 'after')
+        self.assertTrue(after['f']['held'])
+        _, record = ct_probe.conclude(plan_, before, after)
+        self.assertEqual(record['probes'][0]['verdict'], 'error')
 
     def test_file_probe_keeps_its_timeout(self):
         outbox = self.root / 'outbox'

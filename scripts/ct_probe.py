@@ -546,17 +546,22 @@ def _file(root, probe, plan_):
     exists = bool(files)
     pairs = [('exists', exists == probe['exists'], 'present' if exists else 'absent')]
     if 'contains' in probe:
-        hit = None
+        hit, cut = None, False
         for f in files:
             if time.monotonic() > deadline:
                 raise ProbeFailure(f'{probe["path"]}: exceeded its timeout while reading files')
             with open(f, 'rb') as stream:
-                if probe['contains'] in stream.read(MAX_BODY).decode('utf-8', errors='replace'):
-                    hit = f
-                    break
-        pairs.append(('contains', hit is not None,
+                raw = stream.read(MAX_BODY + 1)
+            cut = cut or len(raw) > MAX_BODY
+            if probe['contains'] in raw[:MAX_BODY].decode('utf-8', errors='replace'):
+                hit = f
+                break
+        # Not found in only part of the files, or of a file, is undecided: it may be in the rest.
+        unread = [why for why, partial in ((f'only the first {MAX_FILES} files were read', capped),
+                                           ('a file was cut at the 1 MB limit', cut)) if partial and not hit]
+        pairs.append(('contains', True if hit else None if unread else False,
                       f'{probe["contains"]!r} ' + (f'found in {hit.relative_to(root)}' if hit else 'not found')
-                      + (f' (only the first {MAX_FILES} files were read)' if capped and not hit else '')))
+                      + (f' ({", ".join(unread)})' if unread else '')))
     held, observed = _checks(pairs)
     return held, _clip(f'{probe["path"]}: {observed}', OBSERVED), {'files_seen': len(files), 'capped': capped}
 
