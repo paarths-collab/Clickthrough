@@ -1071,7 +1071,7 @@ class AdoptedWrapperBindingTest(unittest.TestCase):
     FAKE_PYTEST = ("import sys\nopen(sys.argv[sys.argv.index('--junitxml') + 1], 'w').write({report!r})\n")
     FAKE_NPX = '#!/bin/sh\nprintf %s {report} > "$PLAYWRIGHT_JUNIT_OUTPUT_FILE"\n'
 
-    def adopt(self, entry, case, git=False):
+    def adopt(self, entry, case, git=False, bound=True):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
@@ -1102,8 +1102,9 @@ class AdoptedWrapperBindingTest(unittest.TestCase):
         registry = yaml.safe_load((self.ct / 'flows.yaml').read_text())
         registry['flows'][0]['test_file'] = 'clickthrough-tests/F1-adopted.sh'
         (self.ct / 'flows.yaml').write_text(yaml.safe_dump(registry))
-        self.assertIsNone(command_binding(self.root, ['bash', 'clickthrough-tests/F1-adopted.sh'],
-                                          'clickthrough-tests/F1-adopted.sh'), script)
+        if bound:
+            self.assertIsNone(command_binding(self.root, ['bash', 'clickthrough-tests/F1-adopted.sh'],
+                                              'clickthrough-tests/F1-adopted.sh'), script)
         return script
 
     def run_wrapper(self, ready=True):
@@ -1153,6 +1154,48 @@ class AdoptedWrapperBindingTest(unittest.TestCase):
                 self.assertIn(why, str(reason))
                 receipt, data = self.run_wrapper(ready=False)
                 self.assertIn(why, receipt['binding_problem'])
+
+    def test_a_wrapper_of_a_test_no_hash_covers_is_not_ready(self):
+        """The receipt's test hash covers only the wrapper: a wrapped test that Git ignores, or one outside the
+        project, could be weakened and put back without a trace, so the run is not bound."""
+        with self.subTest('ignored test'):
+            self.adopt({'runner': 'pytest', 'path': 'tests/test_value.py'}, {'name': 'test_value'}, git=True)
+            (self.root / '.gitignore').write_text('.clickthrough/runs/\ntests/test_value.py\n')
+            reason = command_binding(self.root, ['bash', 'clickthrough-tests/F1-adopted.sh'],
+                                     'clickthrough-tests/F1-adopted.sh')
+            self.assertIn('tests/test_value.py, which the wrapper runs, is in no hash (Git ignores it)', str(reason))
+            self.assertEqual(binding_change(reason), 'the files it names')
+            receipt, data = self.run_wrapper(ready=False)
+            self.assertIn('is in no hash', receipt['binding_problem'])
+        outside = tempfile.TemporaryDirectory()
+        self.addCleanup(outside.cleanup)
+        for runner, name in (('pytest', 'test_v.py'), ('jest', 'v.test.js')):
+            with self.subTest('test outside the project', runner=runner):
+                path = str(Path(outside.name).resolve() / name)
+                self.adopt({'runner': runner, 'path': path}, {'name': 'test_value'} if runner == 'pytest' else None,
+                           bound=False)
+                reason = command_binding(self.root, ['bash', 'clickthrough-tests/F1-adopted.sh'],
+                                         'clickthrough-tests/F1-adopted.sh')
+                self.assertIn('which the wrapper runs, is in no hash: it is outside the project', str(reason))
+                if runner == 'pytest':
+                    receipt, data = self.run_wrapper(ready=False)
+                    self.assertIn('outside the project', receipt['binding_problem'])
+        with tempfile.TemporaryDirectory() as tmp:
+            # A relative path out of the project is refused the same way.
+            import importlib.util
+            spec = importlib.util.spec_from_file_location('ct_adopt_for_outside', ROOT / 'scripts/ct-adopt.py')
+            adopt = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(adopt)
+            root = Path(tmp) / 'project'
+            (root / 'clickthrough-tests').mkdir(parents=True)
+            (Path(tmp) / 'outside').mkdir()
+            (Path(tmp) / 'outside/test_v.py').write_text('def test_v():\n    assert True\n')
+            for runner in ('pytest', 'jest', 'playwright'):
+                with self.subTest('relative path out of the project', runner=runner):
+                    (root / 'clickthrough-tests/F1.sh').write_text(adopt.wrapper_script(
+                        {'runner': runner, 'path': '../outside/test_v.py'}, None, 'F1', ['S1-C1'], []))
+                    reason = command_binding(root, ['bash', 'clickthrough-tests/F1.sh'], 'clickthrough-tests/F1.sh')
+                    self.assertIn('it is outside the project', str(reason))
 
     # A wrapper written by hand for Mocha, as docs/existing-tests.md shows it: the text ct-adopt.py writes, with
     # only its comment line and its runner line changed.
@@ -1729,6 +1772,10 @@ class CommandNamesTestFileTest(unittest.TestCase):
             root = Path(tmp)
             F = 'clickthrough-tests/F1-adopted.sh'
             (root / 'clickthrough-tests').mkdir()
+            # The adopted tests exist in the project, as they do when wrap writes a wrapper for them.
+            for name in ('e2e/login.spec.ts', 'src/code.test.js', 'python/tests/test_login.py', 'pkg/a_test.go'):
+                (root / name).parent.mkdir(parents=True, exist_ok=True)
+                (root / name).write_text('// the existing test\n')
             for entry, case in (({'runner': 'playwright', 'path': 'e2e/login.spec.ts'}, {'name': 'signs in with python'}),
                                 ({'runner': 'jest', 'path': 'src/code.test.js'}, {'name': 'highlights Python code'}),
                                 ({'runner': 'pytest', 'path': 'python/tests/test_login.py'}, {'name': 'test_login[python]'}),

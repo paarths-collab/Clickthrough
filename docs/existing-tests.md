@@ -29,8 +29,10 @@ proposed match as a hypothesis about coverage, not as coverage.
 Other limits worth knowing:
 
 - The receipt hashes the wrapper script (the flow's `test_file`) and the product
-  content, which includes the adopted test file when it is tracked. Editing the
-  adopted test therefore invalidates the receipt, as it should.
+  content, which includes the adopted test file. Editing the adopted test
+  therefore invalidates the receipt, as it should. An adopted test that Git
+  ignores, or one outside the project, is in no hash, so its wrapper does not
+  bind: keep the test in the project and let Git track it.
 - The raw reporter output is kept as run evidence (`adopt-report.xml.txt` or
   `adopt-report.json`). It is not redacted: it stays in the private run folder.
 - A passing adopted test says nothing about the tests it shares a file with, unless

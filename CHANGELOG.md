@@ -224,6 +224,9 @@ run on its own (`python3 -m pytest FILE`, `npx jest FILE` ...), so a pytest
 wrapper no longer reaches READY while a Git-ignored `conftest.py`, a root
 `pytest.py`, an option given as the path or a test file that is not UTF-8 text
 decides the result; before, every `bash FILE` wrapper bound without that check.
+The test a wrapper runs must also be a file the receipt hashes (product or
+helper, inside the project, reached through no link): a wrapper of a test Git
+ignores, or of one outside the project, no longer binds.
 A wrapper written by hand for a runner `wrap` does not handle (Mocha, Node's
 built-in runner), as docs/existing-tests.md shows it, binds when it is that
 text with only its comment and runner lines changed and the runner line names

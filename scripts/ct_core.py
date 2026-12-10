@@ -416,14 +416,16 @@ def binding_change(reason):
     Python cannot parse a test file that may be valid newer source, "the test file" when the file itself is not
     something the gate can check (not Python source; a shell test that names Python), "the files it names" when a
     file the test loads as Python is to be saved as UTF-8 with LF or CRLF line endings, or a file a runner imports
-    in place of the test or runs before it is to be renamed, removed or tracked (_module_import_problem), else "the command" (a first
+    in place of the test or runs before it is to be renamed, removed or tracked (_module_import_problem), or the test
+    a wrapper runs is to be kept in the project and tracked (_wrapped_file_problem), else "the command" (a first
     line naming bash or node included: the reason then says to run the file with that runner)."""
     text = str(reason or '')
     if NEWER_PYTHON in text:
         return 'the Python running Clickthrough'
     if NOT_PYTHON_SOURCE in text or REWRITE_SHELL_TEST in text:
         return 'the test file'
-    if SAVE_PLAIN_TEXT in text or CODING_LINE_FIX in text or IMPORTED_IN_PLACE in text or RUNS_FIRST in text:
+    if SAVE_PLAIN_TEXT in text or CODING_LINE_FIX in text or IMPORTED_IN_PLACE in text or RUNS_FIRST in text \
+            or WRAPPED_UNHASHED in text:
         return 'the files it names'
     if FIRST_LINE_FIX in text:
         return "the command or the test file's first line" if FIRST_LINE_OR_RUNNER in text else \
@@ -1480,9 +1482,10 @@ def command_binding(root, command, test_file, interpreters=(), kind=None):
                 import shlex
                 argv, wrapped_file = wrapped
                 inner = command_binding(root, argv, wrapped_file, interpreters) or \
+                    _wrapped_file_problem(root, argv, wrapped_file) or \
                     imports_text_problem(test_imports(root, wrapped_file))
                 return inner and (f'{test_file} is a wrapper ct-adopt.py wrap writes, which binds only as the command '
-                                  f'it wraps (`{shlex.join(argv)}`) would: {inner}')
+                                  f'it wraps (`{shlex.join(argv)}`) would, on a test the receipt hashes: {inner}')
             started = _shell_starts_python(root / test_file, test_file)
             if started:
                 # A shell test that may start Python (on itself, a polyglot in newer syntax, or on a helper) may give
@@ -1501,6 +1504,44 @@ def command_binding(root, command, test_file, interpreters=(), kind=None):
 # Parts of _module_import_problem's reasons (binding_change: the files they name are what to change).
 IMPORTED_IN_PLACE = 'imports in place of the'
 RUNS_FIRST = 'which no hash covers (Git ignores it), runs before the test'
+# Part of the reason a wrapper's test is in no hash (_wrapped_file_problem; binding_change: the files it names).
+WRAPPED_UNHASHED = 'which the wrapper runs, is in no hash'
+
+
+def _hashed_in_project(root, name):
+    """Whether `name` (a path relative to root) is a file of the project the receipt binds: a shared helper (a file
+    under the tests folders that Git does not ignore) or a file the product fingerprint hashes."""
+    return name in support_files(root) or fingerprinted(root, name)
+
+
+def _wrapped_file_problem(root, argv, wrapped_file):
+    """Why the test a wrapper ct-adopt.py writes runs is not a file the receipt binds, or None. The receipt's test
+    hash covers only the wrapper: the test it runs must be a file inside the project, reached through no link, that
+    the product fingerprint or the helper hash covers, so a change to it stales the run. A file Git ignores, or one
+    outside the project, could be weakened and put back without a trace. For `go test` on a package folder, every Go
+    file directly in that folder must be such a file."""
+    root = Path(root).resolve()
+    name = os.path.normpath(wrapped_file)
+    fix = 'keep the test inside the project, let Git track it, and wrap it again'
+    if os.path.isabs(name) or name == '..' or name.startswith('..' + os.sep):
+        return f'{wrapped_file}, {WRAPPED_UNHASHED}: it is outside the project; {fix}'
+    if argv[:2] == ['go', 'test']:
+        folder = os.path.dirname(name)
+        path = root / folder if folder else root
+        if path.is_symlink() or path.resolve() != (root / folder if folder else root) or not path.is_dir():
+            return f'{folder or "."}, the package folder {WRAPPED_UNHASHED}: it is not a folder of the project; {fix}'
+        names = sorted(n for n in os.listdir(path) if n.endswith('.go'))
+        missing = next((n for n in names if not ((path / n).is_file() and not (path / n).is_symlink()
+                                                and _hashed_in_project(root, Path(folder, n).as_posix()))), None)
+        if missing:
+            return f'{Path(folder, missing).as_posix()}, {WRAPPED_UNHASHED} (Git ignores it, or it is a link); {fix}'
+        return None
+    path = root / name
+    if path.is_symlink() or path.resolve() != path:
+        return f'{wrapped_file}, {WRAPPED_UNHASHED}: it is reached through a link; {fix}'
+    if path.is_file() and not _hashed_in_project(root, Path(name).as_posix()):
+        return f'{wrapped_file}, {WRAPPED_UNHASHED} (Git ignores it); {fix}'
+    return None
 # What follows a module name in the file Python imports for it: a source, compiled or extension module.
 MODULE_FILE = re.compile(r'(?:\.[^./]+)*\.(?:py|pyw|pyc|pyo|so|pyd)', re.I)
 EXTENSION_FILE = re.compile(r'(?:\.[^./]+)*\.(?:so|pyd)', re.I)

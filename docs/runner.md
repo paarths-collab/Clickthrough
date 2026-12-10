@@ -354,7 +354,12 @@ So an adopted pytest wrapper does not bind when `python3 -m pytest FILE` would
 not: a `pytest.py` in the project root, a Git-ignored `conftest.py` or
 `__init__` file in the folders from the root to the test, a path that is an
 option (`-pevil`), or a test file that is not UTF-8 text each leave it
-unbound. An adopted Playwright or Jest test whose path or case name holds
+unbound. The receipt's test hash covers only the wrapper, so the test it runs
+must also be a file the receipt hashes: a file inside the project, reached
+through no link, that the product fingerprint or the helper hash covers (for
+Go, every Go file in the package folder). A wrapped test that Git ignores, or
+one outside the project, leaves the run unbound, since it could be weakened
+and put back without a trace. An adopted Playwright or Jest test whose path or case name holds
 "python" binds through its wrapper. For Jest, Vitest, Playwright, Cypress,
 RSpec and Go, neither the wrapper nor the plain command reads the files the
 runner loads on its own (its setup files, plugins and configuration beyond the
