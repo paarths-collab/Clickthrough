@@ -1,0 +1,273 @@
+/* Extra controls on the six tested pages. Each block follows its site's look. */
+
+/* Ultramarine is the photo's own color; an explicit zero tone gives the
+   filter a stable end value after a transition back from another color. */
+.product-stage {
+  --tone: 0deg;
+}
+
+/* Formlight: tip size, delivery and care under the product */
+.product-more {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 22px 4vw;
+  margin: 8px 1.6% 0;
+  padding: 26px 4%;
+  border-radius: 22px;
+  background: #f4f1ea;
+}
+.product-more h2 {
+  font-size: 20px;
+}
+.product-more .plain-options {
+  margin: 12px 0 10px;
+}
+.product-more .plain-options button {
+  border-radius: 0;
+  font-size: 14px;
+}
+.product-more .plain-options button:first-child {
+  border-radius: 18px 0 0 18px;
+}
+.product-more .plain-options button:last-child {
+  border-radius: 0 18px 18px 0;
+}
+.product-more p {
+  font-size: 14px;
+  color: #3d3d42;
+}
+.product-more .text-control {
+  margin-top: 10px;
+  font-weight: 650;
+}
+
+/* Side A: buy a format and join the mailing list */
+.sa-buy {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 24px 4vw;
+  margin: 18px 3% 0;
+  padding: 22px 0;
+  border-block: 1px solid #333;
+}
+.sa-buy h2 {
+  font-size: clamp(22px, 2.4vw, 34px);
+}
+.sa-buy .tabs {
+  margin: 14px 0 10px;
+}
+.sa-buy p {
+  font-size: 14px;
+  color: #cfcfcf;
+}
+.sa-list-field {
+  display: flex;
+  gap: 8px;
+  max-width: 420px;
+  margin: 14px 0 10px;
+}
+.sa-list-field input {
+  flex: 1;
+  min-width: 0;
+  padding: 9px 12px;
+  border: 1px solid #555;
+  border-radius: 18px;
+  background: #121312;
+  color: #f8f7f2;
+  font: inherit;
+}
+.sa-list-field button {
+  padding: 9px 18px;
+  border-radius: 18px;
+  background: #f8f7f2;
+  color: #0b0b0b;
+  font-weight: 650;
+}
+.sa-list p[data-check="joined"] {
+  margin-top: 14px;
+  font-weight: 650;
+  color: #f8f7f2;
+}
+
+/* Stillroom: units, look closer and the visit block */
+.unit-switch {
+  display: flex;
+  gap: 0 !important;
+  margin-left: auto;
+  margin-right: 12px;
+}
+.unit-switch button {
+  border: 1px solid #555;
+  font-size: 12px;
+}
+.unit-switch [aria-pressed="true"] {
+  background: #f2e7c4;
+  color: #111;
+}
+.look-closer {
+  margin-top: 18px;
+  /* Room for the detail figure, so opening it does not push the page down. */
+  min-height: 150px;
+}
+.look-closer h2 {
+  font:
+    600 20px Georgia,
+    serif;
+}
+.look-closer figure {
+  display: grid;
+  grid-template-columns: 96px 1fr;
+  gap: 12px;
+  align-items: center;
+  margin: 10px 0 0;
+}
+.detail-crop {
+  display: block;
+  width: 96px;
+  height: 72px;
+  overflow: hidden;
+}
+.detail-crop img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  transform: scale(2.6);
+}
+.look-closer figcaption {
+  font: 15px/1.35 Georgia, serif;
+}
+.object-visit {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 22px 4vw;
+  margin: 20px 4% 0;
+  padding: 22px 0;
+  border-top: 1px solid #1f2a2440;
+}
+.object-visit h2 {
+  font:
+    600 24px Georgia,
+    serif;
+  letter-spacing: -0.04em;
+}
+.object-visit p {
+  margin-top: 10px;
+  font: 16px/1.4 Georgia, serif;
+}
+.object-visit .museum-cta {
+  margin-top: 12px;
+}
+
+/* Tint Index: contrast check and likes under the palette */
+.palette-extras {
+  display: grid;
+  grid-template-columns: 1.3fr 1fr;
+  gap: 4vw;
+  margin-top: 28px;
+  padding-top: 22px;
+  border-top: 1px solid #e3e2e7;
+}
+.palette-extras h2 {
+  font-size: 22px;
+}
+.contrast-proof {
+  margin: 4px 0 10px;
+  padding: 18px 20px;
+  border-radius: 6px;
+  font-size: 30px;
+  font-weight: 750;
+  letter-spacing: -0.04em;
+}
+.palette-extras p[data-check] {
+  font-size: 14px;
+}
+.palette-extras .palette-like {
+  margin: 14px 0 10px;
+  padding: 7px 14px;
+  font-size: 14px;
+}
+
+/* Ridge Dispatch: forecast and turbine status */
+.ridge-live {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 22px 4vw;
+  margin: 0 4%;
+  padding: 22px 0;
+  border-top: 1px solid #151b1733;
+}
+.ridge-live h2 {
+  font:
+    800 24px Georgia,
+    serif;
+  letter-spacing: -0.04em;
+}
+.ridge-live .plain-options {
+  margin: 12px 0 8px;
+}
+.ridge-live p {
+  font: 16px/1.4 Georgia, serif;
+}
+
+/* Relay: clear space, type weights and signature files */
+.proof-controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.brand-proof {
+  flex-wrap: wrap;
+  position: relative;
+}
+.brand-proof[data-space="true"] .relay-word {
+  outline: 2px dashed #ff324c;
+  outline-offset: 0.6em;
+}
+.brand-proof small[data-check="clearspace"] {
+  width: 100%;
+  text-align: center;
+  font-size: 12px;
+}
+.brand-extras {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 22px 4vw;
+  width: 88%;
+  max-width: 1250px;
+  margin: 22px auto 0;
+}
+.brand-extras > div {
+  padding: 18px;
+  border-radius: 11px;
+  background: #efeff0;
+}
+.brand-extras h2 {
+  font-size: 21px;
+}
+.type-line {
+  margin: 4px 0 6px !important;
+  font-size: 32px;
+  line-height: 40px;
+  letter-spacing: -0.04em;
+}
+.brand-extras p[data-check] {
+  font-size: 13px;
+  color: #4b4c52;
+}
+
+@media (max-width: 620px) {
+  .product-more,
+  .sa-buy,
+  .object-visit,
+  .palette-extras,
+  .ridge-live,
+  .brand-extras {
+    grid-template-columns: 1fr;
+  }
+  .brand-extras {
+    width: 94%;
+  }
+  .type-line {
+    font-size: 26px;
+  }
+}

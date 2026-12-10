@@ -1,0 +1,465 @@
+.site-session,
+.session-stage {
+  position: fixed;
+  inset: 0;
+  overflow: hidden;
+}
+/* The run bar is docked below the website so it never covers page content. */
+.session-stage {
+  bottom: calc(var(--bar, 48px) + env(safe-area-inset-bottom));
+}
+.site-session {
+  background: #161619;
+  color: white;
+  font:
+    14px Arial,
+    Helvetica,
+    sans-serif;
+}
+.opening-site {
+  position: absolute;
+  inset: 48% 0 auto;
+  text-align: center;
+}
+.session-stage iframe {
+  display: block;
+  width: 100%;
+  height: 100%;
+  border: 0;
+  background: #fff;
+}
+.session-toolbar {
+  position: absolute;
+  z-index: 2;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  box-sizing: border-box;
+  height: calc(var(--bar, 48px) + env(safe-area-inset-bottom));
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  padding: 0 10px env(safe-area-inset-bottom);
+  white-space: nowrap;
+  border-top: 1px solid #333338;
+  background: #17171c;
+  color: #f8f8f8;
+  font:
+    12px/1.2 Arial,
+    sans-serif;
+}
+.session-back {
+  padding-right: 10px;
+  border-right: 1px solid #67676c;
+}
+.session-address {
+  font-weight: 650;
+}
+.session-back:hover,
+.session-address:hover,
+.session-toolbar button:hover,
+.session-checks button:hover {
+  text-decoration: underline;
+}
+.session-toolbar button,
+.session-checks header button {
+  border: 1px solid #626267;
+  border-radius: 2px;
+  padding: 5px 7px;
+  font-size: 12px;
+}
+.session-state {
+  font: 11px monospace;
+}
+.session-state[data-status="Failed"],
+.session-checks small[data-status="failed"] {
+  color: #ffb3b3;
+}
+/* Issues: a red status button in the run bar and a summary at the top of the
+   Checks panel with what was expected, what the page showed and pictures. */
+.session-issue {
+  border-color: #e5484d !important;
+  background: #3a1416;
+  color: #ffcdce !important;
+  font: 650 11px Arial, sans-serif;
+  cursor: pointer;
+}
+@media (max-width: 500px) {
+  .session-toolbar {
+    justify-content: flex-start;
+    overflow-x: auto;
+    scrollbar-width: none;
+    gap: 7px;
+    padding: 5px 7px;
+    font-size: 11px;
+  }
+  .session-back {
+    padding-right: 7px;
+  }
+  .session-address {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    min-width: 0;
+  }
+  .session-toolbar button {
+    padding: 4px 6px;
+  }
+}
+
+.session-toolbar [aria-pressed="true"] {
+  background: #f8f8f8;
+  color: #17171c;
+}
+
+/* Ship a bug: a menu above the run bar, a live timer and the caught card. */
+.ship-menu {
+  position: relative;
+}
+.ship-list {
+  position: absolute;
+  bottom: calc(100% + 12px);
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 4;
+  display: grid;
+  gap: 4px;
+  width: min(340px, calc(100vw - 24px));
+  padding: 12px;
+  border: 1px solid #4f4f55;
+  border-radius: 6px;
+  background: #19191e;
+  box-shadow: 0 8px 24px #0006;
+  white-space: normal;
+}
+.ship-list > p {
+  margin: 0 0 6px;
+  font-size: 12px;
+  color: #c7c7ce;
+}
+.session-toolbar .ship-list button {
+  display: grid;
+  gap: 3px;
+  padding: 9px 10px;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  text-align: left;
+}
+.session-toolbar .ship-list button:hover,
+.session-toolbar .ship-list button:focus-visible {
+  border-color: #626267;
+  background: #232329;
+  text-decoration: none;
+}
+.ship-list b {
+  font-size: 13px;
+}
+.ship-list span {
+  font-size: 12px;
+  line-height: 1.35;
+  color: #b9b9c0;
+}
+.ship-list [aria-checked="true"] {
+  border-color: #e5a84d !important;
+}
+.ship-rollback {
+  margin-top: 4px;
+  border-top: 1px solid #45454a !important;
+}
+.session-bug {
+  padding: 4px 9px;
+  border-radius: 3px;
+  font: 650 11px Arial, sans-serif;
+  font-variant-numeric: tabular-nums;
+}
+.session-bug[data-state="live"] {
+  background: #3d2c0e;
+  color: #ffd38a;
+}
+.session-bug[data-state="caught"] {
+  background: #173a22;
+  color: #a6f0bd;
+}
+.session-bug[data-state="missed"] {
+  background: #3a1416;
+  color: #ffcdce;
+}
+/* The phone run bar scrolls sideways, so the menu is pinned to the screen. */
+@media (max-width: 500px) {
+  .ship-list {
+    position: fixed;
+    left: 12px;
+    right: 12px;
+    bottom: calc(var(--bar, 48px) + env(safe-area-inset-bottom) + 10px);
+    width: auto;
+    transform: none;
+  }
+}
+
+/* Checks panel */
+.session-checks {
+  position: absolute;
+  z-index: 3;
+  bottom: calc(var(--bar, 48px) + 10px);
+  right: 12px;
+  width: min(460px, calc(100% - 24px));
+  max-height: calc(100% - var(--bar, 48px) - 20px);
+  overflow: auto;
+  padding: 18px 20px 22px;
+  box-sizing: border-box;
+  border: 1px solid #3c3c42;
+  border-radius: 10px;
+  background: #16161a;
+  color: #f4f4f6;
+  box-shadow: 0 12px 36px #0007;
+  scrollbar-width: thin;
+  scrollbar-color: #45454a transparent;
+}
+.session-checks header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.session-checks h2 {
+  margin: 0;
+  font-size: 17px;
+}
+.session-checks p {
+  margin: 0;
+}
+.round-tally {
+  margin-top: 4px !important;
+  font-size: 12px;
+  color: #a4a4ad;
+}
+.card-kicker {
+  font: 650 10px/1.2 ui-monospace, "SFMono-Regular", Menlo, monospace;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+.card-note {
+  margin-top: 6px !important;
+  font-size: 13px;
+  line-height: 1.4;
+  color: #b9b9c2;
+}
+
+/* Shipped bug and issue cards */
+.shipped-bug,
+.issue-summary {
+  margin-top: 16px;
+  padding: 14px;
+  border-radius: 8px;
+}
+.shipped-bug {
+  border: 1px solid #6b5426;
+  background: #211b10;
+}
+.shipped-bug .card-kicker {
+  color: #e9b75f;
+}
+.shipped-bug h3 {
+  margin: 4px 0 0;
+  font-size: 16px;
+  color: #fff;
+}
+.shipped-result {
+  display: inline-block;
+  margin-top: 10px !important;
+  padding: 4px 9px;
+  border-radius: 4px;
+  font-size: 12px;
+  font-weight: 650;
+}
+.shipped-result[data-state="caught"] {
+  background: #173a22;
+  color: #a6f0bd;
+}
+.shipped-result[data-state="live"] {
+  background: #3d2c0e;
+  color: #ffd38a;
+}
+.shipped-result[data-state="missed"] {
+  background: #3a1416;
+  color: #ffcdce;
+}
+.issue-summary {
+  border: 1px solid #5a2427;
+  background: #1f1213;
+}
+.issue-summary .card-kicker {
+  color: #ff9a9e;
+}
+.issue-card + .issue-card {
+  margin-top: 16px;
+  padding-top: 14px;
+  border-top: 1px solid #3a1d1f;
+}
+.issue-card:first-of-type {
+  margin-top: 8px;
+}
+.issue-who {
+  display: grid;
+  gap: 2px;
+  font-size: 14px;
+}
+.issue-who span {
+  color: #e9e9ee;
+}
+.issue-note {
+  margin-top: 4px !important;
+  font-size: 12px;
+  color: #ff9a9e;
+}
+.issue-diff {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 4px 14px;
+  margin: 12px 0 0;
+  padding: 10px 12px;
+  border-radius: 6px;
+  background: #0f0f12;
+  font-size: 13px;
+}
+.issue-diff dt {
+  color: #8f8f99;
+}
+.issue-diff dd {
+  margin: 0;
+  font-weight: 650;
+  overflow-wrap: anywhere;
+}
+.issue-diff dd:last-of-type {
+  color: #ff8f93;
+}
+
+/* Pictures: two equal 16:10 frames */
+.shot-pair {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+  margin-top: 12px;
+}
+.shot {
+  margin: 0;
+  min-width: 0;
+}
+.shot figcaption {
+  margin-bottom: 5px;
+  font: 600 10px/1.2 ui-monospace, "SFMono-Regular", Menlo, monospace;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: #8f8f99;
+}
+.shot-frame {
+  width: 100%;
+  aspect-ratio: 1.6;
+  border-radius: 6px;
+  background: #0f0f12;
+  box-shadow: inset 0 0 0 1px #ffffff1a;
+}
+
+/* Round list: one line per check */
+.round-title {
+  margin: 22px 0 0;
+  padding-top: 14px;
+  border-top: 1px solid #2c2c32;
+  font-size: 14px;
+}
+.agent-checks h4 {
+  margin: 14px 0 4px;
+  font-size: 13px;
+}
+.agent-checks ol,
+.round-history ol {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.session-checks .check-line {
+  display: grid;
+  grid-template-columns: 18px minmax(0, 1fr);
+  gap: 0 8px;
+  width: 100%;
+  padding: 7px 6px;
+  border: 0;
+  border-radius: 5px;
+  background: none;
+  color: inherit;
+  text-align: left;
+  font-size: 13px;
+}
+.session-checks .check-line:not(:disabled):hover {
+  background: #222228;
+  text-decoration: none;
+}
+.session-checks .check-line:disabled {
+  opacity: 1;
+  cursor: default;
+}
+.check-line i {
+  grid-row: span 2;
+  display: grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  font-style: normal;
+  font-size: 11px;
+  font-weight: 700;
+  background: #1d3a26;
+  color: #a6f0bd;
+}
+li[data-kind="issue"] .check-line i {
+  background: #4a1518;
+  color: #ffb3b5;
+}
+li[data-status="running"] .check-line i {
+  background: none;
+  box-shadow: inset 0 0 0 2px #45454a;
+}
+li[data-status="failed"]:not([data-kind="issue"]) .check-line i {
+  background: #4a1518;
+  color: #ffb3b5;
+}
+.check-line b {
+  font-weight: 600;
+}
+.check-line small {
+  margin-top: 2px;
+  font-size: 12px;
+  color: #a4a4ad;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+li[data-kind="issue"] .check-line small {
+  color: #ff8f93;
+}
+.agent-checks li[data-open="true"] {
+  padding-bottom: 8px;
+}
+.agent-checks .shot-pair {
+  margin: 4px 6px 0 32px;
+}
+.round-history {
+  margin-top: 22px;
+  padding-top: 14px;
+  border-top: 1px solid #2c2c32;
+}
+.round-history h3 {
+  margin: 0 0 6px;
+  font-size: 14px;
+}
+.round-history li {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 4px 0;
+  font-size: 12px;
+  color: #a4a4ad;
+}
+.round-history b {
+  color: #f4f4f6;
+  font-weight: 600;
+}
