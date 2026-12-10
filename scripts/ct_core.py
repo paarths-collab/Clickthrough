@@ -1291,9 +1291,12 @@ def command_binding(root, command, test_file, interpreters=(), kind=None):
     if program in ('bash', 'sh', 'zsh'):
         index, reason = script('shell', rest, program)
         if not reason and same(rest[index]) and (os.path.normpath(test_file).endswith('.py')
-                                                 or _parses_as_python(root / test_file)):
+                                                 or _parses_as_python(root / test_file)
+                                                 or _starts_python_on_itself(root / test_file, test_file)):
             # A Python test file a shell runs is a polyglot, which may start Python again with options or
-            # variables that change what code runs (`exec python3 -E "$0"`), whatever its name.
+            # variables that change what code runs (`exec python3 -E "$0"`), whatever its name. It is read with
+            # the grammar of the Python running this, so one in newer syntax is found by its line that starts
+            # Python on the file itself.
             return f'{program} runs the Python test file {test_file}; run it with python3'
         return reason or (None if same(rest[index]) else f'{rest[index]!r} is what {program} runs, not {test_file}')
     if program in ('ruby', 'perl', 'tsx', 'ts-node'):
@@ -1313,6 +1316,21 @@ def _parses_as_python(path):
         return False
     return any(not (isinstance(node, ast.Expr) and isinstance(node.value, (ast.Name, ast.Constant)))
                for node in tree.body)
+
+
+def _starts_python_on_itself(path, test_file):
+    """Whether a file has a line that starts Python (python3, pypy ..., with options) on the file itself: `$0`,
+    `${0}`, `${BASH_SOURCE[0]}` or the test file's own path or name as a whole word. A polyglot written in syntax
+    the Python running this cannot parse is found by it; one that hides it (a name built from variables) is not."""
+    try:
+        text = Path(path).read_text(encoding='utf-8', errors='replace')
+    except OSError:
+        return False
+    own = '|'.join(re.escape(n) for n in {test_file, os.path.normpath(test_file), os.path.basename(test_file),
+                                          './' + os.path.normpath(test_file)} if n)
+    itself = r'(?:\$0|\$\{0\}|\$\{BASH_SOURCE(?:\[0\])?\}|\$BASH_SOURCE|' + own + ')'
+    return re.search(r'(?<![\w./-])(?:\S*/)?(?:python|pypy)[\d.]*(?:\s+(?:-\S*|"-[^"]*"))*\s+(["\']?)' + itself
+                     + r'\1(?![\w./-])', text) is not None
 
 
 # The folders a test file's `#!` first line may name its interpreter (or env) in: system folders, not the project.

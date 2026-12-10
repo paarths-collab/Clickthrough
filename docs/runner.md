@@ -272,7 +272,11 @@ first line does not name Python (`#!/bin/sh`, or no `#!` line) does not bind,
 and neither does a Python test file run by a shell (`sh F1.py`, or a file of any
 name that reads as a Python program): such a file may start Python again with any option or variable
 (`exec python3 -E "$0"`), which the gate cannot check, so its pass counts as
-CANNOT TELL. Run a Python test with `python3 FILE` or give it a Python first line.
+CANNOT TELL. "Reads as a Python program" is judged with the grammar of the
+Python running `ct.py`, and a file of bare words only (`true`, `ls`) does not
+count; a file in newer syntax is found by a line that starts Python on the file
+itself (`python3 ... "$0"`, `"${BASH_SOURCE[0]}"` or the file's own path). Limit:
+a polyglot in newer syntax that builds that line from variables is not seen. Run a Python test with `python3 FILE` or give it a Python first line.
 The kernel runs the program that line names with its words and then the test
 file, so a word there that is not an option (`#!/usr/bin/env -S python3
 .cache/run.py`) is the script Python runs, and the test file only its
