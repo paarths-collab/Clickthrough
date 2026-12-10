@@ -1,0 +1,15 @@
+{
+  "name": "tally",
+  "version": "1.0.0",
+  "description": "A small command-line ledger for bank and card CSV exports",
+  "private": true,
+  "bin": { "tally": "tally.js" },
+  "engines": { "node": ">=22.13" },
+  "scripts": {
+    "seed": "node seed.js",
+    "demo": "node seed.js && node tally.js accounts && node tally.js report --month 2025-03",
+    "reset": "node seed.js --empty",
+    "start": "node tally.js help",
+    "test": "node --test tests/*.test.js"
+  }
+}
