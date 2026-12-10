@@ -205,6 +205,26 @@ class HelperOutOfSightTest(unittest.TestCase):
             self.assertNotIn('testutils/__pycache__/checks.cpython-311.pyc', self.receipt()['test_imports'])
             self.assertEqual(self.receipt()['test_imports_sha256'], before)
 
+    def test_an_untracked_compiled_file_git_does_not_ignore_in_the_tests_folder_is_no_helper(self):
+        # Only one Git tracks is a helper: ct.py run deletes an untracked one before the test, so hashing it would
+        # make every receipt read as "test helpers changed".
+        import subprocess
+        from ct_core import read_registry
+        self.start({'clickthrough-tests/checks.py': STRICT}, 'from checks import good\n', git=True)
+        compiled = self.root / 'clickthrough-tests/__pycache__/other.cpython-311.pyc'
+        before = support_digest(self.root, read_registry(self.root))
+        sourceless(compiled, WEAK)
+        ignored = subprocess.run(['git', 'check-ignore', '-q', str(compiled)], cwd=self.root)
+        self.assertEqual(ignored.returncode, 1)  # Git does not ignore it
+        self.assertEqual(support_digest(self.root, read_registry(self.root)), before)
+        self.new_run()
+        out = self.run_flow()
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertNotIn('test helpers changed', out.stderr)
+        self.assertFalse(compiled.exists())
+        self.assertEqual(self.receipt()['test_support_sha256'], support_digest(self.root, read_registry(self.root)))
+        self.assertEqual(self.gate()[0], 0)
+
     def test_a_helper_kept_in_an_audit_folder(self):
         for folder in ('.clickthrough/lib', '.claude/lib', '.agents/lib'):
             with self.subTest(folder=folder):
