@@ -159,5 +159,17 @@ class PlantedDocTests(unittest.TestCase):
         self.assertTrue(self.check("Run `scripts/ct-nothing.py`."))
 
 
+class ArchitectureClaimTests(unittest.TestCase):
+    def test_the_gate_step_says_the_helper_hash_is_recorded_and_required(self):
+        text = (ROOT / "docs/architecture.md").read_text(encoding="utf-8")
+        step = " ".join(text.split("5. **Gate.**")[1].split("- **READY**")[0].split())
+        runner = (ROOT / "scripts/ct.py").read_text(encoding="utf-8")
+        gate = (ROOT / "scripts/ct_core.py").read_text(encoding="utf-8")
+        self.assertIn("'test_support_sha256': support_hash", runner)
+        self.assertIn("errors.append(f'{fid}: result does not record the test helpers", gate)
+        self.assertIn("whose hash `ct.py run` records: an executed receipt without it is an error", step)
+        self.assertNotIn("warns", step)
+
+
 if __name__ == "__main__":
     unittest.main()
