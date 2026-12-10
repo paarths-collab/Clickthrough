@@ -50,7 +50,7 @@ Problems (exit 3):
 | `unknown_flow`, `unknown_bug` | The flow is not in `flows.yaml`; the bug is not in `bugs.yaml` (or there is no `bugs.yaml`). |
 | `bug_does_not_name_flow`, `bug_not_marked_ran` | The bug's `flows` lacks the complaint's flow; a reproduced complaint's bug is not `how_known: ran`. |
 | `possible_personal_data` | A field looks like it holds an email address, a phone number, a secret or a URL with a token. Reported by field path and pattern, never the value. |
-| `shape` | Version, id and file name, `received` date, outcome or attempt fields do not match the template. |
+| `shape` | Version, id and file name, `received` date, outcome or attempt fields do not match the template, or `attempts`, `final` or `links` sit under `complaint:` instead of at the top level (where nothing reads them). |
 
 Notes (not problems): a report that reads as intermittent with one attempt
 recorded (the skill repeats it with `ct-repeat.py`), a duplicate bug followed

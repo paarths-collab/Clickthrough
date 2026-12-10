@@ -31,20 +31,20 @@ complaint:
     seed_steps: []
 #    - "seed: team with two members, one with 40 invoices"
     device: ""                 # browser, width, locale, time zone, if they matter
-  attempts: []                 # one entry per run, in order; keep failed attempts too
-#    - id: A1
-#      state: "seed team-two-members, admin account"
-#      steps: ["sign in as admin", "open invoices", "save invoice with discount"]
-#      saw: "total shown as 0"
-#      outcome: reproduced    # reproduced | not_reproduced | error
-#      evidence: [".clickthrough/runs/<run-id>/evidence/A1/failure.png"]
-  final:
-    outcome: ""                # reproduced | not_reproduced | cannot_tell
-    reason: ""                 # one line; for cannot_tell, the exact missing item
-    evidence: []               # run artifacts; required when outcome is reproduced
-    run_id: ""                 # the run that produced the evidence
-  links:
-    flow: ""                   # flow id in .clickthrough/flows.yaml, e.g. F031
-    bug: ""                    # bug id in .clickthrough/bugs.yaml, e.g. B001
-    test_file: ""              # regression test in clickthrough-tests/
-    decisions: ""              # decisions.md entry, if any
+attempts: []                   # one entry per run, in order; keep failed attempts too
+#  - id: A1
+#    state: "seed team-two-members, admin account"
+#    steps: ["sign in as admin", "open invoices", "save invoice with discount"]
+#    saw: "total shown as 0"
+#    outcome: reproduced    # reproduced | not_reproduced | error
+#    evidence: [".clickthrough/runs/<run-id>/evidence/A1/failure.png"]
+final:
+  outcome: ""                  # reproduced | not_reproduced | cannot_tell
+  reason: ""                   # one line; for cannot_tell, the exact missing item
+  evidence: []                 # run artifacts; required when outcome is reproduced
+  run_id: ""                   # the run that produced the evidence
+links:
+  flow: ""                     # flow id in .clickthrough/flows.yaml, e.g. F031
+  bug: ""                      # bug id in .clickthrough/bugs.yaml, e.g. B001
+  test_file: ""                # regression test in clickthrough-tests/
+  decisions: ""                # decisions.md entry, if any

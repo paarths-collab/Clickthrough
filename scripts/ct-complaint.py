@@ -255,6 +255,12 @@ def shape_problems(doc, stem):
         found.append(problem("shape", "complaint.received must be a date, YYYY-MM-DD", "complaint.received"))
     elif received > date.today():
         found.append(problem("shape", "complaint.received is in the future", "complaint.received"))
+    # Records started from the template before it was corrected hold these under `complaint:`, where
+    # nothing reads them: a `reproduced` claim there would be checked against nothing.
+    for key in ("attempts", "final", "links"):
+        if key in complaint:
+            found.append(problem("shape", f"{key} must sit at the top level of the record, not under complaint",
+                                 f"complaint.{key}"))
     final = doc.get("final") if isinstance(doc.get("final"), dict) else {}
     if final.get("outcome", "") not in OUTCOMES:
         found.append(problem("shape", "final.outcome must be empty, reproduced, not_reproduced or cannot_tell",
@@ -564,7 +570,7 @@ def cmd_check(root, args):
         found += more
         link_found, link_notes, bug_info = link_problems(doc, registry, bugs, bug_report, bug_error)
         found += link_found
-        outcome = final.get("outcome") if final.get("outcome") in OUTCOMES else "invalid"
+        outcome = final.get("outcome", "") if final.get("outcome", "") in OUTCOMES else "invalid"
         results.append({"id": path.stem, "file": f"{FOLDER}/{path.name}",
                         "received": complaint.get("received") if parse_day(complaint.get("received")) else None,
                         "outcome": outcome or "open", "open": outcome in ("", "not_reproduced", "cannot_tell"),

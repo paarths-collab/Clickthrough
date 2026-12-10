@@ -149,6 +149,33 @@ class NewTest(Base):
         self.assertTrue((self.p.root / ".clickthrough/complaints/C007.yaml").is_file())
         self.assertEqual(self.p.run("new", "--id", "7").returncode, 1)
 
+    def test_a_record_filled_where_the_template_puts_the_fields_is_checked(self):
+        """The template's attempts, final and links are the ones check reads: a `reproduced` claim
+        written into a fresh record is held to its receipts, not skipped as an open complaint."""
+        self.git_project()
+        self.assertEqual(self.p.run("new").returncode, 0)
+        path = self.p.root / ".clickthrough/complaints/C001.yaml"
+        self.assertEqual(self.one(0)["outcome"], "open")
+        doc = yaml.safe_load(path.read_text())
+        self.assertEqual(set(doc) & {"attempts", "final", "links"}, {"attempts", "final", "links"})
+        doc["final"].update(outcome="reproduced", run_id="NO-SUCH-RUN")
+        doc["links"].update(flow="F404", bug="B404")
+        path.write_text(yaml.safe_dump(doc))
+        kinds = self.kinds(self.one(3))
+        for kind in ("reproduced_without_attempt", "reproduced_without_evidence", "unknown_flow", "unknown_bug"):
+            self.assertIn(kind, kinds)
+
+    def test_fields_nested_under_complaint_are_a_shape_problem(self):
+        """A record started from the earlier template keeps final under `complaint:`; it must not pass."""
+        doc = self.p.complaint()
+        nested = {key: doc.pop(key) for key in ("attempts", "final", "links")}
+        doc["complaint"].update(nested)
+        (self.p.root / ".clickthrough/complaints/C001.yaml").write_text(yaml.safe_dump(doc))
+        entry = self.one(3)
+        self.assertEqual(entry["outcome"], "open")
+        self.assertEqual(sorted(p["field"] for p in entry["problems"] if p["kind"] == "shape"),
+                         ["complaint.attempts", "complaint.final", "complaint.links"])
+
 
 class OutcomeTest(Base):
     def test_reproduced_without_a_run_id(self):
