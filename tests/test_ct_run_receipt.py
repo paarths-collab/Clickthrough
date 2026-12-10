@@ -653,6 +653,22 @@ class TestImportsReadingTest(unittest.TestCase):
             self.assertEqual([u['path'] for u in dynamic['unresolved']], ['clickthrough-tests/F2.py'])
             self.assertIn('computed name', dynamic['unresolved'][0]['reason'])
 
+    def test_code_run_from_text_or_a_coding_python_cannot_decode_is_named_in_the_coding_python_reads(self):
+        from ct_core import test_imports
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'clickthrough-tests').mkdir()
+            # `+AAo-` is a line break in UTF-7: Python runs the exec the UTF-8 reading takes for a comment.
+            (root / 'clickthrough-tests/F1.py').write_text(
+                "# -*- coding: utf-7 -*-\n#+AAo-exec(open('lib/checks.py').read())\n")
+            (root / 'clickthrough-tests/F2.py').write_text('# -*- coding: no-such-coding -*-\nimport lib\n')
+            hidden = test_imports(root, 'clickthrough-tests/F1.py')['unresolved']
+            self.assertEqual([u['path'] for u in hidden], ['clickthrough-tests/F1.py'])
+            self.assertIn('exec()', hidden[0]['reason'])
+            unknown = test_imports(root, 'clickthrough-tests/F2.py')['unresolved']
+            self.assertEqual([u['path'] for u in unknown], ['clickthrough-tests/F2.py'])
+            self.assertIn('coding Python cannot decode', unknown[0]['reason'])
+
 class ImportedHelperOutsideTestsTest(unittest.TestCase):
     """A flow's test may import a helper from outside the tests folder (testutils/). The receipt records what it
     imports, and for a flow with a failure on record a change there needs a person's approval, like a changed
@@ -774,6 +790,52 @@ class ImportedHelperOutsideTestsTest(unittest.TestCase):
                 self.assertIn('F1', data['command_not_running_test_file'])
                 (self.root / 'testutils/checks.py').write_text(self.STRICT)
                 (self.root / 'value.txt').write_text('correct')
+
+    def restart_history(self):
+        """Only runs from here on are the flow's history: earlier runs are removed, as setUp does."""
+        import shutil
+        for run in (self.root / '.clickthrough/runs').iterdir():
+            if run.is_dir():
+                shutil.rmtree(run)
+        self.new_run()
+        out = self.run_flow()
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+
+    def assert_weakened_import_held(self, weakened):
+        """Fail the flow, weaken the imported file `weakened`, pass it again: the gate holds the change."""
+        self.assertIn(weakened, self.receipt()['test_imports'])
+        self.run_flow(env=dict(os.environ, CT_FIXTURE_CRASH='1'))
+        self.assertEqual(self.receipt()['status'], 'fail')
+        (self.root / weakened).write_text('def good(value):\n    return True\n')
+        (self.root / 'value.txt').write_text('wrong')
+        out = self.rerun_after(lambda: None)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        receipt = self.receipt()
+        self.assertEqual(receipt['assertions'][0]['observed'], 'wrong')  # the weakened helper passed it
+        self.assertIs(receipt['test_file_in_command'], True)
+        self.assertIn(weakened, receipt['test_imports'])
+        code, data = self.gate()
+        self.assertEqual(code, 2, data)
+        self.assertTrue(data['verdict'].startswith('CANNOT TELL (files a test imports changed since its flow failed, '
+                                                   'not approved by a person: F1 clickthrough-tests/F1.py imports '
+                                                   + weakened), data['verdict'])
+
+    UTF7 = '# -*- coding: utf-7 -*-\n'
+
+    def test_a_test_file_whose_utf7_coding_line_hides_an_import_has_it_read_as_python_decodes_it(self):
+        # Under `# coding: utf-7`, `+AAo-` is a line break to Python, so a line that reads as a comment in UTF-8
+        # imports the helper. The test file is read in the coding Python uses.
+        test = self.root / 'clickthrough-tests/F1.py'
+        test.write_text(self.UTF7 + test.read_text().replace(
+            '\nfrom testutils.checks import good\n', '\n#+AAo-from testutils.checks import good\n'))
+        self.restart_history()
+        self.assert_weakened_import_held('testutils/checks.py')
+
+    def test_a_helper_whose_utf7_coding_line_hides_an_import_has_it_read_as_python_decodes_it(self):
+        (self.root / 'testutils/strict.py').write_text(self.STRICT)
+        (self.root / 'testutils/checks.py').write_text(self.UTF7 + '#+AAo-from testutils.strict import good\n')
+        self.restart_history()
+        self.assert_weakened_import_held('testutils/strict.py')
 
     def test_without_a_failure_on_record_a_changed_imported_helper_is_not_held(self):
         out = self.rerun_after(lambda: (self.root / 'testutils/checks.py').write_text(

@@ -733,12 +733,29 @@ def python_call_load(call, full):
     return (level.value if level is not None else 0), name, names
 
 
+def python_text(data):
+    """Python source bytes as Python decodes them: in the coding its first two lines name (PEP 263, so a
+    `# coding: utf-7` file is not read as UTF-8, where `+AAo-` would hide a line break and the import after it)
+    or a byte order mark gives, else UTF-8. None when Python would not decode it (an unknown coding, bytes
+    that are not text in it)."""
+    import io
+    import tokenize
+    try:
+        encoding, _ = tokenize.detect_encoding(io.BytesIO(data).readline)
+        return data.decode(encoding)  # utf-8-sig drops the byte order mark
+    except (SyntaxError, LookupError, UnicodeError):
+        return None
+
+
 def python_loads(text):
-    """([(level, module, names)], problem) for a Python file.
+    """([(level, module, names)], problem) for a Python file's text (python_text; None when it
+    cannot be decoded).
 
     Static imports at any depth are read with `ast`. A file this Python cannot parse, or that
     loads code through importlib, runpy, imp, pkgutil, zipimport or __import__ in any way other
     than import_module / __import__ with a literal name, is opaque: problem says why."""
+    if text is None:
+        return [], "is in a coding Python cannot decode, so what it imports cannot be read"
     try:
         tree = ast.parse(text)
     except (SyntaxError, ValueError, RecursionError, MemoryError):
@@ -875,6 +892,17 @@ class ImportGraph:
             return ""
         return text[1:] if text.startswith("\ufeff") else text
 
+    def py_text(self, path):
+        """A Python file's text as Python decodes it (python_text): "" for anything that is not a regular
+        file of a readable size, None when Python would not decode it."""
+        full = self.project / path
+        try:
+            if not full.is_file() or full.stat().st_size > MAX_SOURCE:
+                return ""
+            return python_text(full.read_bytes())
+        except OSError:
+            return ""
+
     def product(self, path):
         return not (own_path(path) or self.is_test_path(path))
 
@@ -998,7 +1026,7 @@ class ImportGraph:
         return bool(hits)
 
     def read_py(self, path):
-        found, problem = python_loads(self.text(path))
+        found, problem = python_loads(self.py_text(path))
         if problem:
             self.mark_opaque(path, problem, python=True)
         for level, module, names in found:

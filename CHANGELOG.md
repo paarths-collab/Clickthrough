@@ -304,6 +304,11 @@ is listed in the receipt's `test_imports_unresolved`, as
 docs/approved-rules.md already said; the file it loads that way is still not
 hashed.
 
+Python files are read for their imports in the coding Python decodes them in
+(a `# coding:` line or a byte order mark), not always as UTF-8: a
+`# coding: utf-7` test file or helper could hide an import Python runs behind
+what UTF-8 reads as a comment, so a helper weakened after a failure was not held.
+
 The receipt's `test_imports` also records compiled files Python may load
 instead of a hashed source or without one: a folder holding only
 `__init__.pyc`, an extension module, a sourceless `.pyc`, found for a module

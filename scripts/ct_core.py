@@ -613,7 +613,11 @@ def _runs_code_text(path):
     or None. Only names: `exec(open('testutils/checks.py').read())` and `builtins.exec(...)` alike."""
     import ast
     try:
-        tree = ast.parse(Path(path).read_text(encoding='utf-8', errors='replace'))
+        # In the coding Python decodes the file in (a `# coding:` line), as the import reading reads it.
+        text = _affected().python_text(Path(path).read_bytes())
+        if text is None:
+            return None  # the import reading lists it as a file it cannot decode
+        tree = ast.parse(text)
     except (OSError, SyntaxError, ValueError, RecursionError, MemoryError):
         return None
     for node in ast.walk(tree):
