@@ -36,6 +36,11 @@ Other limits worth knowing:
   ([approved rules](approved-rules.md)). An adopted test that Git
   ignores, or one outside the project, is in no hash, so its wrapper does not
   bind: keep the test in the project and let Git track it.
+- The wrapper binds only as the exact text `wrap` writes, LF line endings and
+  the line break at its end included. The installer writes
+  `clickthrough-tests/.gitattributes` (`*.sh text eol=lf`) so a checkout with
+  `core.autocrlf` keeps it at LF; a project that already keeps a
+  `.gitattributes` there adds that line itself.
 - The raw reporter output is kept as run evidence (`adopt-report.xml.txt` or
   `adopt-report.json`). It is not redacted: it stays in the private run folder.
 - A passing adopted test says nothing about the tests it shares a file with, unless

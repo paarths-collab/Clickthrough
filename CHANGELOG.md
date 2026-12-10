@@ -405,7 +405,12 @@ commit, then `git rm --cached -r -q . && git reset --hard`): the committed
 inventory can match only one of them, so regenerating it in each checkout does
 not help. The gate's "inventory is stale" error now gives these steps. The installer writes
 `.clickthrough/bin/.gitattributes` (`*.sh text eol=lf`), so `new-run.sh` and
-`collect-run.sh` still run in a checkout Git converts to CRLF, and `ct.py`
+`collect-run.sh` still run in a checkout Git converts to CRLF, and
+`clickthrough-tests/.gitattributes` with the same rule when that folder has
+none, so a wrapper `ct-adopt.py wrap` writes stays the exact text the gate
+recognises; a new file there changes the helper hash once, so rerun the flows
+after reinstalling. A shell test that is such a wrapper except for CRLF line
+endings or a missing last line break is told to fix its line endings. `ct.py`
 names `python3 .clickthrough/bin/ct-new-run.py` when a run is missing.
 
 A pipeline whose flows pass through `--suite-command` now gets CANNOT TELL: name
