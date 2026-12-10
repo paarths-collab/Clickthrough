@@ -1131,5 +1131,41 @@ class TestUnusualFiles(unittest.TestCase):
             inventory.add_python_routes({"app.py": (False, "x = 1\n")}, [], set(), diagnostics)
         self.assertEqual([d["path"] for d in diagnostics], ["app.py"])
 
+
+class TestDynamicEntryPoints(unittest.TestCase):
+    """Entry points registered in a loop are not listed, but they must not be missed silently."""
+
+    def test_route_table_walked_with_a_computed_method_is_a_scan_limit(self):
+        items, notes = scan_project({"web/routes.js": (
+            "const express = require('express');\n"
+            "const app = express();\n"
+            "const table = [{ method: 'get', path: '/widgets' }];\n"
+            "for (const r of table) {\n"
+            "  app[r.method](r.path, (req, res) => res.send('ok'));\n"
+            "}\n"
+            "app.get('/status', (req, res) => res.send('ok'));\n")})
+        self.assertIn(("route", "GET /status"), items)
+        self.assertTrue(any(n["path"] == "web/routes.js:5" and "route method is computed" in n["reason"]
+                            for n in notes), notes)
+
+    def test_subcommands_added_from_a_registry_are_a_scan_limit(self):
+        items, notes = scan_project({"cli.py": (
+            "import argparse\n"
+            "COMMANDS = {'sync': print, 'purge': print}\n"
+            "sub = argparse.ArgumentParser().add_subparsers()\n"
+            "for name in COMMANDS:\n"
+            "    sub.add_parser(name)\n"
+            "sub.add_parser(f'run-{name}')\n"
+            "sub.add_parser('show')\n"
+            "# sub.add_parser(name) in a comment is not one\n")})
+        self.assertIn(("cli", "show"), items)
+        flagged = sorted(n["path"] for n in notes if "command name is computed" in n["reason"])
+        self.assertEqual(flagged, ["cli.py:5", "cli.py:6"])
+
+    def test_computed_subcommand_in_a_test_file_is_not_a_scan_limit(self):
+        _, notes = scan_project({"tests/test_cli.py": "sub.add_parser(name)\n"})
+        self.assertEqual([n for n in notes if "command name is computed" in n["reason"]], [])
+
+
 if __name__ == "__main__":
     unittest.main()

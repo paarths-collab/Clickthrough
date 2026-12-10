@@ -101,6 +101,31 @@ class DoctorTest(unittest.TestCase):
             out = ct(tmp, 'status', setup=NO_YAML + f'\nsys.executable = {odd!r}')
             self.assertIn(quoted + ' -m pip install ', out.stderr)
 
+    def test_a_system_managed_python_gets_a_virtual_environment_not_a_failing_pip_install(self):
+        # Homebrew and distribution Pythons refuse `pip install` (PEP 668): the fix must make a virtual environment.
+        managed = ('import os, sysconfig, tempfile\n'
+                   'marker = tempfile.mkdtemp()\n'
+                   'open(os.path.join(marker, "EXTERNALLY-MANAGED"), "w").close()\n'
+                   'sys.base_prefix = sys.prefix\n'
+                   'sysconfig.get_path = lambda name, *a, **k: marker\n')
+        with tempfile.TemporaryDirectory() as tmp:
+            self.installed(tmp)
+            quoted = __import__('shlex').quote(sys.executable)
+            out = ct(tmp, 'doctor', setup=managed + NO_YAML)
+            found = checks(out)
+            self.assertTrue(found['pyyaml']['fix'].startswith(quoted + ' -m venv ~/.venvs/clickthrough && '
+                                                              '~/.venvs/clickthrough/bin/python -m pip install '),
+                            found['pyyaml'])
+            self.assertIn('PEP 668', found['pyyaml']['detail'])
+            self.assertIn('~/.venvs/clickthrough/bin/python .clickthrough/bin/ct.py doctor', json.loads(out.stdout)['next_action'])
+            playwright = found['playwright']
+            if not playwright['ok']:
+                self.assertIn('~/.venvs/clickthrough/bin/python -m playwright install chromium', playwright['fix'])
+            # In a virtual environment pip works: the plain command, as before.
+            out = ct(tmp, 'doctor', setup=NO_YAML)
+            if sys.prefix != sys.base_prefix:
+                self.assertTrue(checks(out)['pyyaml']['fix'].startswith(quoted + ' -m pip install '))
+
     def test_other_commands_without_pyyaml_exit_2_with_the_install_command(self):
         with tempfile.TemporaryDirectory() as tmp:
             self.installed(tmp)

@@ -44,8 +44,35 @@ HERE = Path(__file__).resolve().parent
 QUICK = ('init', 'check', 'verify')
 # Install commands name this interpreter: `python3` on PATH can be another one than the one running ct.py.
 PYTHON = shlex.quote(sys.executable or 'python3')
-PYYAML_FIX = PYTHON + " -m pip install 'PyYAML>=6,<7'"
-INSTALL_FIX = ('git clone --depth 1 https://github.com/paarths-collab/Clickthrough.git /tmp/clickthrough '
+
+
+def externally_managed():
+    """True when this Python refuses `pip install` (PEP 668: a Homebrew or Linux distribution Python) and is not a
+    virtual environment, so an install command must make one first."""
+    if sys.prefix != sys.base_prefix:
+        return False
+    try:
+        import sysconfig
+        return os.path.isfile(os.path.join(sysconfig.get_path('stdlib'), 'EXTERNALLY-MANAGED'))
+    except Exception:  # an unusual layout: assume pip works, as before
+        return False
+
+
+MANAGED = externally_managed()
+VENV_PYTHON = '~/.venvs/clickthrough/bin/python'
+MANAGED_NOTE = (' This Python is managed by the system and refuses pip install (PEP 668), so the fix makes a virtual '
+                'environment in ~/.venvs/clickthrough: use ' + VENV_PYTHON + ' wherever the guide writes python3.')
+
+
+def pip_fix(packages):
+    """The command that installs `packages` into a Python that runs Clickthrough."""
+    if MANAGED:
+        return f'{PYTHON} -m venv ~/.venvs/clickthrough && {VENV_PYTHON} -m pip install {packages}'
+    return f'{PYTHON} -m pip install {packages}'
+
+
+PYYAML_FIX = pip_fix("'PyYAML>=6,<7'") + (f' && {VENV_PYTHON} .clickthrough/bin/ct.py doctor' if MANAGED else '')
+INSTALL_FIX = ('git clone --depth 1 --branch main https://github.com/paarths-collab/Clickthrough.git /tmp/clickthrough '
                '&& bash /tmp/clickthrough/install.sh both .')
 # Every line install.sh adds to .gitignore: run logs, proof and complaints can hold private data, the
 # backups and lock are install state, .results/ holds saved sign-in state and stack/env.test holds local
@@ -129,7 +156,8 @@ def doctor(root):
     version = '.'.join(str(part) for part in tuple(sys.version_info)[:3])
     add('python', tuple(sys.version_info)[:2] >= (3, 11), f'Python {version} ({sys.executable})',
         'Clickthrough needs Python 3.11 or newer: install it, then run this command with that python3')
-    add('pyyaml', yaml is not None, f'PyYAML {yaml.__version__}' if yaml else 'PyYAML is not installed in this Python', PYYAML_FIX)
+    add('pyyaml', yaml is not None, f'PyYAML {yaml.__version__}' if yaml else 'PyYAML is not installed in this Python.' + (MANAGED_NOTE if MANAGED else ''),
+        PYYAML_FIX)
     ct = root / '.clickthrough'
     rules = [name for name in ('CLAUDE.md', 'AGENTS.md')
              if (root / name).is_file() and '<!-- clickthrough:start -->' in (root / name).read_text(errors='replace')]
@@ -167,7 +195,8 @@ def doctor(root):
         ('exists' if (ct / 'coverage.yaml').is_file() else 'is missing'),
         'Reinstall to restore the template, then fill it in: ' + INSTALL_FIX, required=False)
     # The browser quick check (ct.py check) is optional; the audit runs without it.
-    browser_fix = f'{PYTHON} -m pip install playwright=={BROWSER_PIN} && {PYTHON} -m playwright install chromium'
+    browser_fix = (f'{pip_fix("playwright==" + BROWSER_PIN)} && {VENV_PYTHON if MANAGED else PYTHON} -m playwright '
+                   'install chromium')
     try:
         from importlib import metadata
         found = metadata.version('playwright')

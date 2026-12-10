@@ -285,7 +285,14 @@ if ! found=$(python_ok python3); then
   if [ -n "$py" ]; then
     echo "            Found $py on PATH: use it wherever the guide and skills write python3" >&2
     echo "            (or put it first on PATH as python3). Next step: $py .clickthrough/bin/ct.py doctor" >&2
-    echo "            It needs PyYAML in that Python too: $py -m pip install 'PyYAML>=6,<7'" >&2
+    if "$py" -c 'import os, sys, sysconfig; sys.exit(0 if sys.prefix == sys.base_prefix and os.path.isfile(os.path.join(sysconfig.get_path("stdlib"), "EXTERNALLY-MANAGED")) else 1)' 2>/dev/null; then
+      # PEP 668: a Homebrew or distribution Python refuses pip install; a virtual environment is the way in.
+      echo "            It needs PyYAML, and $py refuses pip install (PEP 668), so make a virtual environment:" >&2
+      echo "              $py -m venv ~/.venvs/clickthrough && ~/.venvs/clickthrough/bin/python -m pip install 'PyYAML>=6,<7'" >&2
+      echo "            and use ~/.venvs/clickthrough/bin/python wherever the guide writes python3." >&2
+    else
+      echo "            It needs PyYAML in that Python too: $py -m pip install 'PyYAML>=6,<7'" >&2
+    fi
   else
     echo "            Found no Python 3.11 or newer on PATH (looked for python3.11 to python3.15)." >&2
     echo "            Install one (python.org, \`brew install python@3.13\` or \`uv python install 3.13\`)," >&2
