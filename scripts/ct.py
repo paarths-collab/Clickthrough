@@ -452,6 +452,17 @@ def main():
     test_hash = content_digest(test)
     # Shared helpers, fixtures and configuration next to the tests: the receipt goes stale when they change.
     support_hash = support_digest(root, registry)
+    # Python loads compiled bytecode from __pycache__ folders, which are not product content: a .pyc there can
+    # change what runs without changing any hash. A fresh, empty cache folder of the run's own (never an
+    # inherited PYTHONPYCACHEPREFIX) makes Python compile the source the receipt hashed. Removed afterwards.
+    # A program the test starts with an environment of its own (a product started with only PATH set) does not
+    # get that folder, so the in-tree __pycache__ folders are emptied too: it compiles the hashed source as well.
+    # Before the imports are read, so the receipt records the compiled files that are left.
+    left = clear_bytecode_caches(root)
+    if left:
+        raise ValueError('could not delete compiled files in __pycache__ folders, which a program the test starts '
+                         'could run instead of the hashed source: ' + ', '.join(left[:5])
+                         + '; delete them and run again')
     # Project files outside the tests folder that the test imports (docs/approved-rules.md): hashed before it runs.
     try:
         imports = test_imports(root, flow.get('test_file'))
@@ -469,16 +480,6 @@ def main():
     env.pop('CT_BASE_URL', None)
     if base_url:
         env['CT_BASE_URL'] = base_url
-    # Python loads compiled bytecode from __pycache__ folders, which are not product content: a .pyc there can
-    # change what runs without changing any hash. A fresh, empty cache folder of the run's own (never an
-    # inherited PYTHONPYCACHEPREFIX) makes Python compile the source the receipt hashed. Removed afterwards.
-    # A program the test starts with an environment of its own (a product started with only PATH set) does not
-    # get that folder, so the in-tree __pycache__ folders are emptied too: it compiles the hashed source as well.
-    left = clear_bytecode_caches(root)
-    if left:
-        raise ValueError('could not delete compiled files in __pycache__ folders, which a program the test starts '
-                         'could run instead of the hashed source: ' + ', '.join(left[:5])
-                         + '; delete them and run again')
     pycache = tempfile.mkdtemp(prefix='ct-pycache-')
     atexit.register(shutil.rmtree, pycache, True)
     env['PYTHONPYCACHEPREFIX'] = pycache

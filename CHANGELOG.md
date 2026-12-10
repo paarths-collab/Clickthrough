@@ -179,7 +179,8 @@ that say to unset it, not to change the command or pass `--suite-command`.
 fresh cache folder and read an in-tree `__pycache__` again. A program the test
 starts with an environment of its own does not get the folder either, so
 before the test `ct.py run` also deletes the compiled files in the project's
-`__pycache__` folders that Git tracks no file in (skipping only `.git`,
+`__pycache__` folders that no hash covers, including one Git ignores beside
+a tracked file (skipping only `.git`,
 `node_modules`, `.venv`, `venv` and `site-packages`, by name, and reading a
 submodule's or nested repository's own Git, so nothing it tracks is deleted
 and the product does not change during the run); a file it cannot delete

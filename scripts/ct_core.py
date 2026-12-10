@@ -352,36 +352,35 @@ COMPILED_SUFFIXES = ('.pyc', '.so', '.pyd')
 
 
 def clear_bytecode_caches(root):
-    """Delete the compiled files in the project's __pycache__ folders that Git tracks no file in, so no program the
-    test starts reads one: a product started with an environment of its own (without the run's empty
+    """Delete the compiled files in the project's __pycache__ folders that no hash covers, so no program the test
+    starts reads one: a product started with an environment of its own (without the run's empty
     PYTHONPYCACHEPREFIX) or a test run with -E or -I would. Python writes them again from the hashed source.
-    A file a submodule or nested repository tracks counts as tracked. Folders that hold installed packages are
-    not entered, by name only (.git, node_modules, .venv, venv, site-packages): a pyvenv.cfg file is one line
-    anyone can write beside product code. Returns the files that could not be deleted."""
+    Kept are the files Git tracks (a submodule or nested repository with its own Git) and those the product
+    fingerprint covers (product_files: an untracked one Git does not ignore, in a __pycache__ folder Git tracks
+    files in); deleting one would change the product, or a working tree, while the test runs. An ignored one is
+    deleted wherever it is. Folders that hold installed packages are not entered, by name only (.git,
+    node_modules, .venv, venv, site-packages): a pyvenv.cfg file is one line anyone can write beside product
+    code. Returns the files that could not be deleted."""
     root = Path(root).resolve()
 
-    def tracked_in(repo, prefix):
-        """The folders Git tracks files in, in the repository at repo."""
+    def kept_in(repo, prefix, project_root):
+        """The files in the repository at repo that Git tracks or the product fingerprint covers."""
         listed = subprocess.run(['git', '-C', str(repo), 'ls-files', '-z', '--cached'], capture_output=True)
-        return {os.path.dirname(prefix + n) for n in os.fsdecode(listed.stdout).split('\0') if n} \
-            if listed.returncode == 0 else set()
-    tracked = tracked_in(root, '')
+        tracked = set(os.fsdecode(listed.stdout).split('\0')) - {''} if listed.returncode == 0 else set()
+        return {prefix + n for n in tracked | set(product_files(repo, project_root))}
+    kept = kept_in(root, '', True)
     left = []
     for directory, dirs, files in os.walk(root):
         here = Path(directory)
         if here != root and (here / '.git').exists():
-            tracked |= tracked_in(here, here.relative_to(root).as_posix() + '/')
+            kept |= kept_in(here, here.relative_to(root).as_posix() + '/', False)
         dirs[:] = [d for d in dirs if d not in ('.git', 'node_modules', '.venv', 'venv', 'site-packages')
                    and not (here / d).is_symlink()]
         if here.name != '__pycache__':
             continue
-        if here.relative_to(root).as_posix() in tracked:
-            # Git tracks files here, so the product fingerprint covers every file in it (product_files): a deleted
-            # one would change the product while the test runs.
-            continue
         for name in files:
             path = here / name
-            if name.endswith('.pyc'):
+            if name.endswith('.pyc') and path.relative_to(root).as_posix() not in kept:
                 try:
                     path.unlink()
                 except FileNotFoundError:
@@ -421,7 +420,7 @@ def _compiled_modules(root, modules):
 
 def _kept_bytecode(root, modules):
     """Project-relative compiled files in a __pycache__ folder for the module paths `modules` (no extension) that
-    ct.py run leaves in place (clear_bytecode_caches): every one in a folder that Git tracks files in (in the
+    ct.py run may leave in place (clear_bytecode_caches): every one in a folder that Git tracks files in (in the
     project's repository, or in a submodule or nested repository holding that folder)."""
     folders = {}
     for base in modules:

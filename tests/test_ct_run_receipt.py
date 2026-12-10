@@ -1070,7 +1070,7 @@ class CommandNamesTestFileTest(unittest.TestCase):
 
 class BytecodeClearingTest(unittest.TestCase):
     """What ct.py run deletes before the test (clear_bytecode_caches): the compiled files in __pycache__ folders
-    that Git does not track, wherever they are, and nothing Git tracks."""
+    that no hash covers, wherever they are, and nothing Git tracks or the product fingerprint covers."""
     git = test_ct_lifecycle.LifecycleTest.git
 
     def pyc(self, path):
@@ -1106,6 +1106,39 @@ class BytecodeClearingTest(unittest.TestCase):
             self.assertEqual([p for p in untracked if p.exists()], [])
             status = subprocess.run(['git', 'status', '--porcelain'], cwd=root / 'vendor/lib', capture_output=True, text=True)
             self.assertEqual(status.stdout, '?? __pycache__/n.cpython-311.pyc\n')  # nothing it tracks was deleted
+            self.assertEqual(identity(root), before)
+
+    def test_an_ignored_compiled_file_beside_a_tracked_one_is_deleted(self):
+        # A __pycache__ folder Git tracks a file in is not kept whole: a compiled file Git ignores there is in no
+        # hash (the product fingerprint leaves ignored files out), and a product started with an environment of
+        # its own would load it in place of the hashed source.
+        from ct_core import clear_bytecode_caches
+        with tempfile.TemporaryDirectory() as tmp:
+            lib, root = Path(tmp) / 'lib', Path(tmp) / 'project'
+            lib.mkdir()
+            root.mkdir()
+            self.git(lib, 'init', '-q')
+            (lib / '.gitignore').write_text('*.pyc\n')
+            (lib / '__pycache__').mkdir()
+            (lib / '__pycache__/.keep').write_text('')
+            self.git(lib, 'add', '-A')
+            self.git(lib, 'commit', '-qm', 'lib')
+            self.git(root, 'init', '-q')
+            (root / '.gitignore').write_text('*.pyc\n')
+            for folder in ('app/__pycache__', 'clickthrough-tests/__pycache__'):
+                (root / folder).mkdir(parents=True)
+                (root / folder / '.keep').write_text('')
+            self.git(root, 'add', '-A')
+            self.git(root, 'commit', '-qm', 'a')
+            self.git(root, '-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', str(lib), 'vendor/lib')
+            self.git(root, 'commit', '-qm', 'sub')
+            ignored = [self.pyc(root / 'app/__pycache__/calc.cpython-311.pyc'),
+                       self.pyc(root / 'clickthrough-tests/__pycache__/checks.cpython-311.pyc'),
+                       self.pyc(root / 'vendor/lib/__pycache__/m.cpython-311.pyc')]
+            before = identity(root)
+            self.assertEqual(clear_bytecode_caches(root), [])
+            self.assertEqual([p for p in ignored if p.exists()], [])
+            self.assertTrue((root / 'app/__pycache__/.keep').is_file())
             self.assertEqual(identity(root), before)
 
     def test_a_folder_that_only_claims_to_be_a_virtual_environment_is_cleared(self):
