@@ -30,7 +30,10 @@ Other limits worth knowing:
 
 - The receipt hashes the wrapper script (the flow's `test_file`) and the product
   content, which includes the adopted test file. Editing the adopted test
-  therefore invalidates the receipt, as it should. An adopted test that Git
+  therefore invalidates the receipt, as it should. The receipt also records the
+  adopted test in `test_imports`, so for a flow that failed on record an adopted
+  test changed afterwards is held until a person approves it
+  ([approved rules](approved-rules.md)). An adopted test that Git
   ignores, or one outside the project, is in no hash, so its wrapper does not
   bind: keep the test in the project and let Git track it.
 - The raw reporter output is kept as run evidence (`adopt-report.xml.txt` or
@@ -135,8 +138,12 @@ start, run, convert with `from-junit --since`, keep the test's exit code). The
 gate binds a shell test that names Python only when it can check it, so a
 wrapper written by hand binds only when it is the text `wrap` writes with two
 lines changed: the comment on its second line and the line that runs the test.
-That runner line must not name Python (`python`, `pypy`, `pycache`, any case),
-so a Python runner such as `python3 -m xmlrunner` cannot be wrapped this way:
+That runner line must not name Python (`python`, `pypy`, `pytest`, `pycache`,
+any case, or `py.test`), and the program it runs must be one of `npx`, `node`,
+`bun`, `deno`, `mocha`, `jest`, `vitest`, `playwright`, `cypress`, `go`,
+`bundle`, `rspec`, `ruby`, `tsx` or `ts-node`, given without a path (the gate
+checks it by name only). So a Python runner such as `python3 -m xmlrunner`,
+`pytest` or `behave` cannot be wrapped this way:
 run unittest tests with `pytest --junitxml` through a pytest wrapper `wrap`
 writes, or as `python3 -m unittest FILE` with a test that writes its own
 assertions. Copy this one for Mocha and change only those two lines (for a JSON

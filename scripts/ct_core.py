@@ -293,6 +293,42 @@ def _own_files(root):
 
 
 def test_imports(root, test_file, names=None):
+    """What a flow's test imports (_test_imports). For a wrapper ct-adopt.py writes (adopted_wrapper), the test it
+    runs is recorded too, with what that test imports: the receipt's test hash covers only the wrapper, so the
+    adopted test is pinned here like a helper, and one weakened after its flow failed is held until a person approves
+    it (ct-history regression_changes). It is left out when the helper hash covers it (a file under the tests
+    folders that Git does not ignore). For `go test` on a package folder, the folder's *_test.go files are recorded."""
+    root = Path(root)
+    found = _test_imports(root, test_file, names)
+    wrapped = adopted_wrapper(root / test_file)
+    if not wrapped:
+        return found
+    argv, wrapped_file = wrapped
+    name = os.path.normpath(wrapped_file)
+    if os.path.isabs(name) or name == '..' or name.startswith('..' + os.sep):
+        return found  # outside the project: the wrapper does not bind (_wrapped_file_problem)
+    files, unresolved = dict(found['files']), list(found['unresolved'])
+    support = set(support_files(root))
+    if argv[:2] == ['go', 'test']:
+        folder = os.path.dirname(name)
+        try:
+            tests = sorted(Path(folder, n).as_posix() for n in os.listdir(root / folder) if n.endswith('_test.go'))
+        except OSError:
+            tests = []
+    else:
+        tests = [Path(name).as_posix()]
+        if (root / name).is_file():
+            inner = _test_imports(root, name, names)
+            files.update(inner['files'])
+            unresolved += [u for u in inner['unresolved'] if u not in unresolved]
+    for test in tests:
+        if test not in support and (root / test).is_file():
+            files[test] = content_digest(root / test)
+    total = hashlib.sha256(json.dumps(files, sort_keys=True).encode()).hexdigest()
+    return {'files': files, 'sha256': total, 'unresolved': sorted(unresolved, key=lambda u: (u['path'], u['reason']))}
+
+
+def _test_imports(root, test_file, names=None):
     """What a flow's test imports from the project outside the tests folders (SUPPORT_DIRS, bound by the support
     hash), the audit's other folders included, directly or through other files, read statically with
     ct-affected.py's import reading (nothing is executed):
@@ -405,8 +441,8 @@ FIRST_LINE_FIX = 'change the first line of '
 FIRST_LINE_OR_RUNNER = 'otherwise run it with its runner'
 REWRITE_SHELL_TEST = ('take those words out of the test file (a wrapper ct-adopt.py wrap writes binds as it writes '
                       'it, and one written by hand binds when it is that text with only its comment and runner lines '
-                      'changed and its runner line names no Python: docs/existing-tests.md), or, for a test written '
-                      'in Python, run it with python3')
+                      'changed and its runner line names no Python and runs a runner that is not a Python program: '
+                      'docs/existing-tests.md), or, for a test written in Python, run it with python3')
 
 
 def binding_change(reason):
@@ -1491,9 +1527,9 @@ def command_binding(root, command, test_file, interpreters=(), kind=None):
                 # A shell test that may start Python (on itself, a polyglot in newer syntax, or on a helper) may give
                 # it options or variables of its own: `-X pycache_prefix=DIR` or PYTHONPYCACHEPREFIX read
                 # compiled files from a folder no hash covers, -E or -I an in-tree __pycache__.
-                return (f'{test_file} {started}: a shell test that holds `python` or `pypy` anywhere (or `pycache`) '
-                        f'may start Python with options or variables that make it read code no hash covers, so it is '
-                        f'not checked; {REWRITE_SHELL_TEST}')
+                return (f'{test_file} {started}: a shell test that holds `python`, `pypy`, `pytest` or `py.test` '
+                        f'anywhere (or `pycache`) may start Python with options or variables that make it read code no '
+                        f'hash covers, so it is not checked; {REWRITE_SHELL_TEST}')
         return reason or (None if same(rest[index]) else f'{rest[index]!r} is what {program} runs, not {test_file}')
     if program in ('ruby', 'perl', 'tsx', 'ts-node'):
         index, reason = script('plain', rest, program)
@@ -1654,9 +1690,15 @@ def _parses_as_python(path):
                for node in tree.body)
 
 
-# What makes a shell test unchecked: `python` or `pypy` anywhere, in any case (python3, /usr/bin/pypy3, python3.13t,
-# python.exe, ipython, PYTHONPATH, a path or a case name alike), the `py` launcher as a word of its own, or pycache.
-SHELL_PYTHON = re.compile(rb'python|pypy|(?<![\w.-])pyw?(?![\w.-])|pycache', re.I)
+# What makes a shell test unchecked: `python`, `pypy` or `pytest` anywhere, in any case (python3, /usr/bin/pypy3,
+# python3.13t, python.exe, ipython, PYTHONPATH, a path or a case name alike), the `py` launcher or `py.test` as a word
+# of its own, or pycache.
+SHELL_PYTHON = re.compile(rb'python|pypy|pytest|(?<![\w.-])(?:pyw?|py\.test)(?![\w.-])|pycache', re.I)
+# The programs the runner line of a wrapper written by hand may run (its first word after NAME=VALUE words), by name:
+# runners that are not Python programs. Any other program (pytest, behave, a path) may be a Python program that runs
+# code no hash covers, such as a Git-ignored conftest.py, so the wrapper is not checked.
+HAND_WRITTEN_RUNNERS = ('npx', 'node', 'bun', 'deno', 'mocha', 'jest', 'vitest', 'playwright', 'cypress', 'go',
+                        'bundle', 'rspec', 'ruby', 'tsx', 'ts-node')
 
 
 def _adopt():
@@ -1698,16 +1740,31 @@ def _hand_written_runner_line(data):
 _ADOPT = []
 
 
+def _runner_program(line):
+    """The program a shell line runs: its first word after NAME=VALUE words, or '' when it cannot be read."""
+    import shlex
+    try:
+        words = shlex.split(line.decode('utf-8'))
+    except (UnicodeDecodeError, ValueError):
+        return ''
+    while words and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*=.*', words[0], re.S):
+        words = words[1:]
+    return words[0] if words else ''
+
+
 def _shell_starts_python(path, test_file):
-    """Why the gate cannot check a shell test file, or None. A shell test that holds `python` or `pypy` anywhere, in
-    any case, the `py` launcher as a word, or `pycache` (SHELL_PYTHON) may start Python with options or variables
+    """Why the gate cannot check a shell test file, or None. A shell test that holds `python`, `pypy` or `pytest`
+    anywhere, in any case, the `py` launcher or `py.test` as a word, or `pycache` (SHELL_PYTHON) may start Python
+    with options or variables
     of its own (`-E`, `-X pycache_prefix=DIR`, PYTHONPYCACHEPREFIX) that make it read code no hash covers, and no
     reading of shell lines tells soundly whether it does: the file is not checked, whatever the line (a comment, an
     echo, a path or a case name included). A wrapper ct-adopt.py wrap writes, exactly as it writes it, is checked
     before this as the command it wraps (adopted_wrapper). In a wrapper written by hand in that shape, only its
     comment and runner lines changed (docs/existing-tests.md), only the runner line is read: the rest is the text
-    ct-adopt.py writes, whose Python is its own converter. A Python started without such a word (`$PY`, `py""thon3`, `uv run x.py`, a program whose first line names Python)
-    is not seen: docs/runner.md lists that limit."""
+    ct-adopt.py writes, whose Python is its own converter. That line binds only when it names no such word and the
+    program it runs is one of HAND_WRITTEN_RUNNERS, by name. A Python started without such a word (`$PY`,
+    `py""thon3`, `uv run x.py`, a program whose first line names Python, a package script `npx` runs) is not seen:
+    docs/runner.md lists that limit."""
     try:
         data = Path(path).read_bytes()
     except OSError:
@@ -1718,9 +1775,14 @@ def _shell_starts_python(path, test_file):
     runner_line = _hand_written_runner_line(data)
     if runner_line is not None:
         # The rest of the file is the text ct-adopt.py writes, whose one Python is the converter it runs: only the
-        # line that runs the test is read for the word.
+        # line that runs the test is read for the word, and the program it runs must be one of HAND_WRITTEN_RUNNERS.
         if not SHELL_PYTHON.search(runner_line):
-            return None
+            program = _runner_program(runner_line)
+            if program in HAND_WRITTEN_RUNNERS:
+                return None
+            return (f'runs {program!r} on line 11, the runner line of a wrapper written by hand, which may only run '
+                    f'{", ".join(HAND_WRITTEN_RUNNERS)} (a program of another name may be a Python program such as '
+                    f'pytest), which the gate cannot check')
         found = SHELL_PYTHON.search(data, len(b'\n'.join(data.split(b'\n')[:10])) + 1)  # on the runner line
     line = data.count(b'\n', 0, found.start()) + 1
     start = data.rfind(b'\n', 0, found.start()) + 1

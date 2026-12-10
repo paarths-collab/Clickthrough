@@ -340,12 +340,12 @@ name that reads as a Python program): such a file may start Python again with an
 (`exec python3 -E "$0"`), which the gate cannot check, so its pass counts as
 CANNOT TELL. "Reads as a Python program" is judged with the grammar of the
 Python running `ct.py`, and a file of bare words only (`true`, `ls`) does not
-count. A shell test (`bash`/`sh`/`zsh FILE`) that holds `python` or `pypy`
-anywhere, in any case and in any word (`python3`, `/usr/bin/pypy3`,
+count. A shell test (`bash`/`sh`/`zsh FILE`) that holds `python`, `pypy` or
+`pytest` anywhere, in any case and in any word (`python3`, `/usr/bin/pypy3`,
 `python3.13t`, `python.exe`, `ipython`, a `PYTHON*` variable, a folder such as
 `python/tests/`, a test id such as `test_login[python]`, a case name, a
-comment or an `echo` alike), the `py` launcher as a word of its own, or
-`pycache`, does not bind: Python started from it may be given options or
+comment or an `echo` alike), the `py` launcher or `py.test` as a word of its
+own, or `pycache`, does not bind: Python started from it may be given options or
 variables (`-E`, `-I`, `-X pycache_prefix=DIR`, `PYTHONPYCACHEPREFIX`) that
 make it read code no hash covers, and no reading of shell lines tells soundly
 whether it is (text can become a command in many ways: `printf -v`, a function
@@ -358,9 +358,15 @@ text (the comment line naming the test may differ, since the shell never runs
 it). A comment that says the file was generated does not count by itself. A
 wrapper written by hand for a runner `wrap` does not handle (Mocha, Node's
 built-in runner) binds when it is that same text with only its comment line
-and its runner line changed and the runner line names no Python
-([existing tests](existing-tests.md)); any other edit makes it a shell test
-like any other. A wrapper `wrap` writes binds only as
+and its runner line changed, the runner line names no Python (none of the
+words above), and the program it runs (its first word after `NAME=VALUE`
+words) is one of `npx`, `node`, `bun`, `deno`, `mocha`, `jest`, `vitest`,
+`playwright`, `cypress`, `go`, `bundle`, `rspec`, `ruby`, `tsx` or `ts-node`
+by name, none of them a Python program ([existing tests](existing-tests.md)); a
+runner line that runs `pytest`, `behave` or a program given with a path does
+not bind, since a Python program loads code no hash covers (a Git-ignored
+`conftest.py`) that the gate does not check behind a hand-written line. Any
+other edit makes it a shell test like any other. A wrapper `wrap` writes binds only as
 the command it wraps would bind run on its own, with no case and no report
 (`python3 -m pytest FILE`, `npx playwright test FILE`, `npx jest FILE` ...),
 and what that command's test file loads as Python is read as for that command.
