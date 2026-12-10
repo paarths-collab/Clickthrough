@@ -40,6 +40,7 @@ Inspect from tests (JSON):
     DELETE /_uf/requests?to=<a>&path=<g> clear requests matching both, and the messages to <a>
                                          that came from a request on a matching path
     An empty to= or path= is refused (400), never read as "everything".
+to= compares addresses, ignoring case and a "Name <address>" display name.
 
 The /_uf/ endpoints answer no browser cross-origin request: a request that
 carries an Origin header gets 403 and no CORS headers, so a web page open in
@@ -117,6 +118,12 @@ def addresses_in(value):
     if isinstance(value, list):
         return {a for v in value for a in addresses_in(v)}
     return {a.lower() for a in ADDRESS.findall(value)} if isinstance(value, str) else set()
+
+
+def bare_address(recipient):
+    """What `to=` compares: the address inside "Name <address>", else the whole value, lower-cased."""
+    named = re.search(r"<([^<>]*@[^<>]*)>\s*$", recipient)
+    return (named.group(1) if named else recipient).strip().lower()
 
 
 def add_mail(provider, sender, to, subject, text, html):
@@ -340,7 +347,7 @@ class Handler(BaseHTTPRequestHandler):
                     INBOX.clear()
                     COUNTERS.clear()
                 else:
-                    needle = (to or "").strip().lower()
+                    needle = bare_address(to or "")
 
                     def path_ok(value):
                         return pattern is None or fnmatch.fnmatchcase(value or "", pattern)
@@ -348,7 +355,7 @@ class Handler(BaseHTTPRequestHandler):
                         path_ok(r["path"]) and (to is None or needle in addresses_in(r)))]
                     if to is not None:
                         INBOX[:] = [m for m in INBOX if not (
-                            path_ok(m.get("path")) and any(needle == t.lower() for t in m["to"]))]
+                            path_ok(m.get("path")) and any(needle == bare_address(t) for t in m["to"]))]
             return send(200, {"cleared": True, "scoped": not (to is None and pattern is None)})
         if path == "/_uf/requests":
             pattern = (query.get("path") or ["*"])[0]
@@ -358,7 +365,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/_uf/inbox":
             to = (query.get("to") or [None])[0]
             with LOCK:
-                items = [m for m in INBOX if not to or any(to.lower() == t.lower() for t in m["to"])]
+                items = [m for m in INBOX if not to or any(bare_address(to) == bare_address(t) for t in m["to"])]
             return send(200, items)
         if path == "/_uf/health":
             return send(200, {"ok": True, "presets": sorted(PRESETS), "routes": len(CONFIG["routes"])})

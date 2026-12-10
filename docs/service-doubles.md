@@ -65,7 +65,9 @@ what the double captured. The `--record` file is created with mode `0600`
 
 There is one inbox and one request log for the whole double. Give each flow its
 own recipient address (for example `reset-<flow>@inbox.test`) and read it with
-`GET /_uf/inbox?to=<address>`. To clean up after a flow, scope the delete:
+`GET /_uf/inbox?to=<address>`. `to=` compares addresses and ignores case and
+display names, so mail sent to `Reset <reset-a@inbox.test>` is found by
+`?to=reset-a@inbox.test`. To clean up after a flow, scope the delete:
 
 - `DELETE /_uf/requests?to=<address>` removes that recipient's messages and the
   recorded requests that contain exactly that address (`to=a@b.test` does not
