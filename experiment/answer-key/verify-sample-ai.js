@@ -12,12 +12,13 @@
 // together for the checks that need the worker.
 //
 // Keep this file away from any agent being evaluated.
-const { spawn, spawnSync } = require('node:child_process');
+const { spawnSync } = require('node:child_process');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { DatabaseSync } = require('node:sqlite');
 const { chromium } = require('playwright');
+const proc = require('./app-process.js');
 
 const ROOT = path.join(__dirname, '..', '..');
 const APP = path.resolve(process.argv[2] || path.join(ROOT, 'sample-ai'));
@@ -55,8 +56,7 @@ function nextWeekdayDate(name) {
 
 // ---- the app ---------------------------------------------------------------
 function reset() {
-  const out = spawnSync(NODE[0], [NODE[1], path.join(APP, 'seed.js')], { env });
-  if (out.status !== 0) throw new Error(`seed failed: ${out.stderr}`);
+  proc.runSync(NODE[0], [NODE[1], path.join(APP, 'seed.js')], { env }, 'seed');
   fs.writeFileSync(TRACE, '');
 }
 
@@ -584,6 +584,7 @@ check('D22', 'Own tests pass and the app starts cleanly', async () => {
 }, true);
 
 // ---- runner ----------------------------------------------------------------
+// Started means the web app answers /health, and under dev.js the worker has said it runs.
 async function start(port, file, extra) {
   BASE = `http://localhost:${port}`;
   DB = path.join(tmp, `verify-${port}.db`);
@@ -592,14 +593,8 @@ async function start(port, file, extra) {
   if (extra.DESKMATE_TRACE) env.DESKMATE_TRACE = extra.DESKMATE_TRACE;
   reset();
   appLog = '';
-  const app = spawn(NODE[0], [NODE[1], path.join(APP, file)], { env });
-  app.stdout.on('data', (d) => { appLog += d; });
-  app.stderr.on('data', (d) => { appLog += d; });
-  for (let i = 0; i < 60; i += 1) {
-    try { if ((await fetch(`${BASE}/health`)).ok) return app; } catch { /* not up yet */ }
-    await sleep(100);
-  }
-  throw new Error(`${file} did not start:\n${appLog}`);
+  return proc.start(NODE[0], [NODE[1], path.join(APP, file)], {
+    env, port, name: file, ready: file === 'dev.js' ? [/Deskmate worker running/] : [], onOutput: (d) => { appLog += d; } });
 }
 
 async function run(items) {
@@ -622,9 +617,9 @@ async function run(items) {
 }
 
 async function stop(app) {
-  app.kill('SIGTERM');
-  await sleep(500);
+  await app.stop();
 }
+proc.onInterrupt(() => fs.rmSync(tmp, { recursive: true, force: true }));
 
 (async () => {
   browser = await chromium.launch({ channel: process.env.VERIFY_CHANNEL || 'chrome' });
@@ -642,7 +637,8 @@ async function stop(app) {
   process.exit(bad ? 1 : 0);
 })().catch(async (err) => {
   console.error(err);
-  if (browser) await browser.close();
+  if (browser) await browser.close().catch(() => {});
+  await proc.stopAll();
   fs.rmSync(tmp, { recursive: true, force: true });
   process.exit(1);
 });

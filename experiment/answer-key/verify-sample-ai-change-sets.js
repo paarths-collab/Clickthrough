@@ -14,11 +14,12 @@
 //   node experiment/answer-key/verify-sample-ai-change-sets.js ladder          the ladder only
 //
 // No packages needed (Node 22.13+). Keep this file away from any agent being evaluated.
-const { spawn, spawnSync } = require('node:child_process');
+const { spawnSync } = require('node:child_process');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { DatabaseSync } = require('node:sqlite');
+const run = require('./app-process.js');
 
 const ROOT = path.join(__dirname, '..', '..');
 const BUILDER = path.join(ROOT, 'experiment', 'make-workspace.py');
@@ -402,41 +403,31 @@ async function observe(name, changeSets) {
   DB = path.join(tmp, `${name}.db`);
   env = { ...process.env, PORT, DESKMATE_DB: DB, BASE_URL: BASE, WORKER_INTERVAL_MS: '300' };
   delete env.DESKMATE_TRACE;
-  const reset = () => {
-    const out = spawnSync(NODE[0], [NODE[1], path.join(APP, 'seed.js')], { env });
-    if (out.status !== 0) throw new Error(`seed failed: ${out.stderr}`);
-  };
+  const reset = () => run.runSync(NODE[0], [NODE[1], path.join(APP, 'seed.js')], { env }, 'seed');
   reset();
   appLog = '';
-  const app = spawn(NODE[0], [NODE[1], path.join(APP, 'server.js')], { env });
-  app.stdout.on('data', (d) => { appLog += d; });
-  app.stderr.on('data', (d) => { appLog += d; });
-  let up = false;
-  for (let i = 0; i < 60 && !up; i += 1) {
-    try { up = (await fetch(`${BASE}/health`)).ok; } catch { await sleep(100); }
-  }
-  if (!up) throw new Error(`${name} did not start:\n${appLog}`);
+  const app = await run.start(NODE[0], [NODE[1], path.join(APP, 'server.js')], {
+    env, port: PORT, name, onOutput: (d) => { appLog += d; } });
   const seen = {};
   try {
     for (const item of probes) {
       reset();
       let worker = null;
-      if (item.worker) {
-        worker = spawn(NODE[0], [NODE[1], path.join(APP, 'worker.js')], { env });
-        worker.stdout.on('data', (d) => { appLog += d; });
-        worker.stderr.on('data', (d) => { appLog += d; });
-      }
       try {
+        // A worker probe starts once the worker has said it runs.
+        if (item.worker) {
+          worker = await run.start(NODE[0], [NODE[1], path.join(APP, 'worker.js')], {
+            env, ready: [/Deskmate worker running/], name: `${name} worker`, onOutput: (d) => { appLog += d; } });
+        }
         seen[item.name] = await item.fn();
       } catch (err) {
-        seen[item.name] = { probe_failed: err.message.split('\n')[0] };
+        seen[item.name] = { probe_failed: run.failure(err) };
       } finally {
-        if (worker) { worker.kill('SIGTERM'); await sleep(300); }
+        if (worker) await worker.stop();
       }
     }
   } finally {
-    app.kill('SIGTERM');
-    await sleep(500);
+    await app.stop();
   }
   if (/\[error\]/.test(appLog)) seen.app_log = 'has [error] lines';
   return seen;
@@ -494,6 +485,8 @@ async function runLadder(base) {
   return bad;
 }
 
+run.onInterrupt(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
 (async () => {
   const args = process.argv.slice(2);
   const ladderOnly = args.includes('ladder');
@@ -543,8 +536,9 @@ async function runLadder(base) {
   fs.rmSync(tmp, { recursive: true, force: true });
   console.log(`\n${chosen.length} standalone change set(s)${named.length ? '' : ' and the ladder'} checked with ${probes.length} probes; ${bad} did not match the answer key.`);
   process.exit(bad ? 1 : 0);
-})().catch((err) => {
+})().catch(async (err) => {
   console.error(err);
+  await run.stopAll();
   fs.rmSync(tmp, { recursive: true, force: true });
   process.exit(1);
 });

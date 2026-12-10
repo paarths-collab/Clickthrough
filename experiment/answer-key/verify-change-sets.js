@@ -25,6 +25,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { DatabaseSync } = require('node:sqlite');
+const run = require('./app-process.js');
 
 const ROOT = path.join(__dirname, '..', '..');
 const BUILDER = path.join(ROOT, 'experiment', 'make-workspace.py');
@@ -169,24 +170,8 @@ const fill = (fields, values) => Object.fromEntries(Object.entries(fields || {})
 const page = async (file) => (await fetch(`${BASE}${file}`)).text();
 
 function mcp(token = ALICE_TOKEN) {
-  const child = spawn(NODE[0], [NODE[1], path.join(APP, 'mcp-server.js')], { env: { ...env, HELPLINE_TOKEN: token } });
-  const waiting = new Map();
-  let buffer = '';
-  let next = 0;
-  child.stdout.on('data', (chunk) => {
-    buffer += chunk;
-    let at;
-    while ((at = buffer.indexOf('\n')) >= 0) {
-      const line = buffer.slice(0, at);
-      buffer = buffer.slice(at + 1);
-      if (line.trim()) { const m = JSON.parse(line); if (waiting.has(m.id)) waiting.get(m.id)(m); }
-    }
-  });
-  const rpc = (method, params) => new Promise((resolve) => {
-    next += 1;
-    waiting.set(next, resolve);
-    child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: next, method, params })}\n`);
-  });
+  const { rpc, close } = run.stdioServer(NODE[0], [NODE[1], path.join(APP, 'mcp-server.js')],
+    { env: { ...env, HELPLINE_TOKEN: token } });
   return {
     rpc,
     async call(name, args) {
@@ -194,7 +179,7 @@ function mcp(token = ALICE_TOKEN) {
       const text = res.result.content[0].text;
       return res.result.isError ? { error: text } : JSON.parse(text);
     },
-    close: () => child.kill(),
+    close,
   };
 }
 
@@ -567,33 +552,27 @@ async function observe(name, changeSets) {
   APP = build(name, changeSets);
   DB = path.join(tmp, `${name}.db`);
   env = { ...process.env, PORT, HELPLINE_DB: DB, BASE_URL: BASE, WORKER_INTERVAL_MS: '300' };
-  const reset = () => {
-    const out = spawnSync(NODE[0], [NODE[1], path.join(APP, 'seed.js')], { env });
-    if (out.status !== 0) throw new Error(`seed failed: ${out.stderr}`);
-  };
+  const reset = () => run.runSync(NODE[0], [NODE[1], path.join(APP, 'seed.js')], { env }, 'seed');
   reset();
   appLog = '';
-  const app = spawn(NODE[0], [NODE[1], path.join(APP, 'dev.js')], { env });
-  app.stdout.on('data', (d) => { appLog += d; });
-  app.stderr.on('data', (d) => { appLog += d; });
-  let up = false;
-  for (let i = 0; i < 60 && !up; i += 1) {
-    try { up = (await fetch(`${BASE}/health`)).ok; } catch { await sleep(100); }
-  }
-  if (!up) throw new Error(`${name} did not start:\n${appLog}`);
-  const seen = {};
-  for (const item of probes) {
-    reset();
-    await sleep(700); // let the worker act on the fresh data first, as it would for a user
-    try {
-      seen[item.name] = normalize(await item.fn());
-    } catch (err) {
-      seen[item.name] = { probe_failed: err.message.split('\n')[0] };
+  // Started means the web app answers /health and the worker has said it runs.
+  const app = await run.start(NODE[0], [NODE[1], path.join(APP, 'dev.js')], {
+    env, port: PORT, ready: [/Helpline worker running/], name, onOutput: (d) => { appLog += d; } });
+  try {
+    const seen = {};
+    for (const item of probes) {
+      reset();
+      await sleep(700); // let the worker act on the fresh data first, as it would for a user
+      try {
+        seen[item.name] = normalize(await item.fn());
+      } catch (err) {
+        seen[item.name] = { probe_failed: run.failure(err) };
+      }
     }
+    return seen;
+  } finally {
+    await app.stop();
   }
-  app.kill('SIGTERM');
-  await sleep(500);
-  return seen;
 }
 
 const differing = (a, b) => probes.map((p) => p.name).filter((n) => JSON.stringify(a[n]) !== JSON.stringify(b[n]));
@@ -667,6 +646,8 @@ async function runLadder(base) {
   return bad;
 }
 
+run.onInterrupt(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
 (async () => {
   const args = process.argv.slice(2);
   const ladderOnly = args.includes('ladder');
@@ -715,8 +696,9 @@ async function runLadder(base) {
   fs.rmSync(tmp, { recursive: true, force: true });
   console.log(`\n${chosen.length} standalone change set(s)${named.length ? '' : ` and the ${LADDER.length}-rung ladder`} checked with ${probes.length} probes; ${bad} did not match the answer key.`);
   process.exit(bad ? 1 : 0);
-})().catch((err) => {
+})().catch(async (err) => {
   console.error(err);
+  await run.stopAll();
   fs.rmSync(tmp, { recursive: true, force: true });
   process.exit(1);
 });

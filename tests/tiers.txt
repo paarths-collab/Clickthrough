@@ -7,6 +7,7 @@
 #       minute. slow: everything else, mostly modules that start many
 #       processes, servers or installs.
 # With no option, scripts/verify runs both tiers. Re-time before moving a module.
+fast test_app_process
 fast test_audit_run
 fast test_bench_sample_ai
 fast test_benchmark_workflow

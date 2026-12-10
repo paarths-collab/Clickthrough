@@ -16,11 +16,12 @@
 //
 // No packages needed (Node 22.13+). Keep this file away from any agent
 // being evaluated.
-const { spawn, spawnSync } = require('node:child_process');
+const { spawnSync } = require('node:child_process');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { DatabaseSync } = require('node:sqlite');
+const run = require('./app-process.js');
 
 const ROOT = path.join(__dirname, '..', '..');
 const BUILDER = path.join(ROOT, 'experiment', 'make-workspace.py');
@@ -627,21 +628,13 @@ async function observe(name, sets) {
   console.log(`${tests.status === 0 ? 'ok  ' : 'FAIL'} tests pass in ${name} (${passed || 0} passed)`);
   env = { ...CLEAN_ENV, PORT, STOCKROOM_DB: DB, BASE_URL: BASE, WORKER_INTERVAL_MS: '300', WEBHOOK_RETRY_BASE_MS: '150',
     RATE_LIMIT: '60', RATE_WINDOW_MS: '60000' };
-  const reset = () => {
-    const out = spawnSync(NODE[0], [NODE[1], path.join(APP, 'seed.js')], { env });
-    if (out.status !== 0) throw new Error(`seed failed: ${out.stderr}`);
-  };
+  const reset = () => run.runSync(NODE[0], [NODE[1], path.join(APP, 'seed.js')], { env }, 'seed');
   reset();
   appLog = '';
-  const app = spawn(NODE[0], [NODE[1], path.join(APP, 'dev.js')], { env });
-  app.stdout.on('data', (d) => { appLog += d; });
-  app.stderr.on('data', (d) => { appLog += d; });
+  // Started means the API answers /health and the worker has said it runs.
+  const app = await run.start(NODE[0], [NODE[1], path.join(APP, 'dev.js')], {
+    env, port: PORT, ready: [/Stockroom worker running/], name, onOutput: (d) => { appLog += d; } });
   try {
-    let up = false;
-    for (let i = 0; i < 60 && !up; i += 1) {
-      try { up = (await fetch(`${BASE}/health`)).ok; } catch { await sleep(100); }
-    }
-    if (!up) throw new Error(`${name} did not start:\n${appLog}`);
     const seen = {};
     for (const item of probes) {
       try {
@@ -655,13 +648,12 @@ async function observe(name, sets) {
         await sleep(600); // the worker ticks on the fresh data and writes its heartbeat
         seen[item.name] = normalize(await item.fn());
       } catch (err) {
-        seen[item.name] = { probe_failed: err.message.split('\n')[0] };
+        seen[item.name] = { probe_failed: run.failure(err) };
       }
     }
     return seen;
   } finally {
-    app.kill('SIGTERM');
-    await sleep(500);
+    await app.stop();
   }
 }
 
@@ -672,6 +664,8 @@ function explain(names, before, after) {
     console.log(`         ${n}: before ${JSON.stringify(before[n])}\n         ${' '.repeat(n.length)}  after  ${JSON.stringify(after[n])}`);
   }
 }
+
+run.onInterrupt(() => fs.rmSync(tmp, { recursive: true, force: true }));
 
 (async () => {
   const chosen = process.argv.slice(2).length ? process.argv.slice(2) : [...LADDER, ...DEV];
@@ -731,8 +725,9 @@ function explain(names, before, after) {
   fs.rmSync(tmp, { recursive: true, force: true });
   console.log(`\n${chosen.length} change set(s) checked with ${probes.length} probes; ${bad} did not match the answer key.`);
   process.exit(bad ? 1 : 0);
-})().catch((err) => {
+})().catch(async (err) => {
   console.error(err);
+  await run.stopAll();
   fs.rmSync(tmp, { recursive: true, force: true });
   process.exit(1);
 });

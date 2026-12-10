@@ -7,12 +7,12 @@
 //   NODE_PATH=<folder with playwright>/node_modules node verify-sample-app-hard.js [app-dir]
 //
 // Keep this file away from any agent being evaluated.
-const { spawn, spawnSync } = require('node:child_process');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { DatabaseSync } = require('node:sqlite');
 const { chromium } = require('playwright');
+const run = require('./app-process.js');
 
 const APP = path.resolve(process.argv[2] || path.join(__dirname, '..', '..', 'sample-app-hard'));
 const PORT = process.env.VERIFY_PORT || '4391';
@@ -30,8 +30,7 @@ let app;
 let browser;
 
 function reset() {
-  const out = spawnSync(NODE[0], [NODE[1], path.join(APP, 'seed.js')], { env });
-  if (out.status !== 0) throw new Error(`seed failed: ${out.stderr}`);
+  run.runSync(NODE[0], [NODE[1], path.join(APP, 'seed.js')], { env }, 'seed');
 }
 
 function db(sql, ...args) {
@@ -74,24 +73,8 @@ async function as(email, password = PASSWORD) {
 const msg = (page, text) => page.locator('#msg', { hasText: text }).waitFor({ timeout: 5000 });
 
 function mcp(token = ALICE_TOKEN) {
-  const child = spawn(NODE[0], [NODE[1], path.join(APP, 'mcp-server.js')], { env: { ...env, HELPLINE_TOKEN: token } });
-  const waiting = new Map();
-  let buffer = '';
-  let next = 0;
-  child.stdout.on('data', (chunk) => {
-    buffer += chunk;
-    let at;
-    while ((at = buffer.indexOf('\n')) >= 0) {
-      const line = buffer.slice(0, at);
-      buffer = buffer.slice(at + 1);
-      if (line.trim()) { const m = JSON.parse(line); if (waiting.has(m.id)) waiting.get(m.id)(m); }
-    }
-  });
-  const rpc = (method, params) => new Promise((resolve) => {
-    next += 1;
-    waiting.set(next, resolve);
-    child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: next, method, params })}\n`);
-  });
+  const { rpc, close } = run.stdioServer(NODE[0], [NODE[1], path.join(APP, 'mcp-server.js')],
+    { env: { ...env, HELPLINE_TOKEN: token } });
   return {
     rpc,
     async call(name, args) {
@@ -100,7 +83,7 @@ function mcp(token = ALICE_TOKEN) {
       if (res.result.isError) throw new Error(text);
       return JSON.parse(text);
     },
-    close: () => child.kill(),
+    close,
   };
 }
 
@@ -513,15 +496,18 @@ check('B24', 'One undeliverable email stops all email', async () => {
   return [!mail && stopped, `reset mail arrived: ${Boolean(mail)}; worker stopped: ${stopped}; mail stuck in queue: ${queued}`];
 });
 
+async function cleanup() {
+  if (browser) await browser.close().catch(() => {});
+  await run.stopAll();
+  fs.rmSync(tmp, { recursive: true, force: true });
+}
+run.onInterrupt(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
 (async () => {
   reset();
-  app = spawn(NODE[0], [NODE[1], path.join(APP, 'dev.js')], { env });
-  app.stdout.on('data', (d) => { appLog += d; });
-  app.stderr.on('data', (d) => { appLog += d; });
-  for (let i = 0; i < 50; i += 1) {
-    try { if ((await fetch(`${BASE}/health`)).ok) break; } catch { /* not up yet */ }
-    await sleep(100);
-  }
+  // Started means the web app answers /health and the worker has said it runs.
+  app = await run.start(NODE[0], [NODE[1], path.join(APP, 'dev.js')], {
+    env, port: PORT, ready: [/Helpline worker running/], onOutput: (d) => { appLog += d; } });
   browser = await chromium.launch({ channel: process.env.VERIFY_CHANNEL || 'chrome' });
 
   let bad = 0;
@@ -540,11 +526,12 @@ check('B24', 'One undeliverable email stops all email', async () => {
     console.log(`${holds ? 'ok  ' : 'FAIL'} ${item.id} ${item.title}\n       ${holds ? expected : `expected: ${expected}`} | ${seen}`);
   }
 
-  await browser.close();
-  app.kill('SIGTERM');
-  await sleep(400);
-  fs.rmSync(tmp, { recursive: true, force: true });
+  await cleanup();
   const planted = checks.filter((c) => c.id.startsWith('B')).length;
   console.log(`\n${planted} planted problems, ${checks.length - planted} working features checked; ${bad} did not match the answer key.`);
   process.exit(bad ? 1 : 0);
-})();
+})().catch(async (err) => {
+  console.error(err);
+  await cleanup();
+  process.exit(1);
+});

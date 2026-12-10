@@ -9,11 +9,11 @@
 //
 // No packages needed (Node 22.13+). Keep this file away from any agent
 // being evaluated.
-const { spawn, spawnSync } = require('node:child_process');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { DatabaseSync } = require('node:sqlite');
+const run = require('./app-process.js');
 
 const APP = path.resolve(process.argv[2] || path.join(__dirname, '..', '..', 'sample-api'));
 const PORT = process.env.VERIFY_PORT || '4313';
@@ -40,8 +40,7 @@ let appLog = '';
 let app;
 
 function reset() {
-  const out = spawnSync(NODE[0], [NODE[1], path.join(APP, 'seed.js')], { env });
-  if (out.status !== 0) throw new Error(`seed failed: ${out.stderr}`);
+  run.runSync(NODE[0], [NODE[1], path.join(APP, 'seed.js')], { env }, 'seed');
 }
 
 function db(sql, ...args) {
@@ -692,26 +691,19 @@ check('B19', 'Deleting a product held by a pending order kills the worker later'
 
 // ---- running --------------------------------------------------------------------------
 async function stop() {
-  if (app && app.exitCode === null) {
-    app.kill('SIGTERM');
-    await sleep(500);
-  }
+  await run.stopAll();
   fs.rmSync(tmp, { recursive: true, force: true });
 }
+run.onInterrupt(() => fs.rmSync(tmp, { recursive: true, force: true }));
 
 (async () => {
   // Seeded dates are exact calendar days; do not start right before midnight (UTC).
   const sinceMidnight = Date.now() % DAY;
   if (sinceMidnight > DAY - 90000) await sleep(DAY - sinceMidnight + 90000);
   reset();
-  app = spawn(NODE[0], [NODE[1], path.join(APP, 'dev.js')], { env });
-  app.stdout.on('data', (d) => { appLog += d; });
-  app.stderr.on('data', (d) => { appLog += d; });
-  let up = false;
-  for (let i = 0; i < 50 && !up; i += 1) {
-    try { up = (await fetch(`${BASE}/health`)).ok; } catch { await sleep(100); }
-  }
-  if (!up) throw new Error(`the app did not start:\n${appLog}`);
+  // Started means the API answers /health and the worker has said it runs.
+  app = await run.start(NODE[0], [NODE[1], path.join(APP, 'dev.js')], {
+    env, port: PORT, ready: [/Stockroom worker running/], onOutput: (d) => { appLog += d; } });
 
   let bad = 0;
   for (const item of checks) {
