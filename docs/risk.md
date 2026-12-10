@@ -118,11 +118,14 @@ flag you passed, never adds an `--accept-*` flag, and refuses `--stage`.
   the Stop hook (`ct-hook.py`) does not call `gate`. The `ct-run`, `ct-fix` and
   `ct-ready-check` skills tell the agent to use it; that is an instruction.
 - **It does not enforce human approval.** `--require-review` asks for a current
-  evidence review on record, and `ct-review.py` cannot prove the reviewer ran in
-  a separate session: independence is self-reported. In auto mode the same agent
-  can launch the reviewer. Locally the bar is "a separate session reviewed the
-  evidence"; a human code owner is required only where the team sets up
-  CODEOWNERS and branch protection on these paths.
+  evidence review on record: one `ct-review.py launch --reviewer` recorded and
+  that lists what it examined (one recorded by hand counts only with
+  `ct-risk.py gate -- --accept-self-reported-review`). Either way,
+  `ct-review.py` cannot prove the reviewer ran in a separate session:
+  independence is self-reported. In auto mode the same agent can launch the
+  reviewer. Locally the bar is "a separate session reviewed the evidence"; a
+  human code owner is required only where the team sets up CODEOWNERS and
+  branch protection on these paths.
 - **Paths only.** It never reads the content of a change, scores nothing and
   gives no risk percentage. A match is a reason for more review; no match is not
   a judgment of safety.

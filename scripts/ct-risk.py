@@ -95,7 +95,8 @@ LIMIT = ("Risk rules are path patterns. A match is a reason for more review; no 
          "enforced only where the team requires code owner review (CODEOWNERS) on these paths.")
 REQUIREMENTS = [
     "Before READY: a current independent evidence review (ct-review.py packet --kind evidence, reviewed in a "
-    "new session), then `ct-risk.py gate`.",
+    "new session by `ct-review.py launch --reviewer`; the gate counts one recorded by hand only with "
+    "--accept-self-reported-review), then `ct-risk.py gate`.",
     "If flows or case cards changed: a plan review packet (ct-review.py packet --kind plan) before testing.",
 ]
 
