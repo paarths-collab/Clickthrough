@@ -20,6 +20,33 @@ COLUMNS = ['run_id', 'project', 'commit', 'harness', 'model', 'condition', 'audi
            'tokens', 'human_help', 'pack_revision']
 
 
+def load_benchmark():
+    spec = importlib.util.spec_from_file_location('ct_benchmark_for_ledger', BENCHMARK)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+SUMMARY = load_benchmark()
+
+
+def write_ledger(folder, rows):
+    """A cohort folder whose runs are all read back from Langfuse with the rows' own values, as
+    experiment/langfuse-store.py records them: what ct-benchmark.py --langfuse needs to count a row."""
+    for number, data in enumerate(rows, 1):
+        run = Path(folder) / 'runs' / f'{number:02d}-{data["condition"]}'
+        run.mkdir(parents=True)
+        (run / 'run.json').write_text(json.dumps({'run_id': data['run_id']}))
+        text = {k: '' if v is None else str(v) for k, v in data.items()}
+        try:
+            values = {f'ct.{name}': value for name, (_, value) in SUMMARY.score_values(text).items()}
+        except SUMMARY.ScorecardError:
+            values = {}  # a row ct-benchmark.py refuses anyway
+        (run / 'langfuse.json').write_text(json.dumps({
+            'trace_id': f'{number:032x}', 'status': 'verified', 'audit': {'status': 'verified'},
+            'scores': {'status': 'verified', 'values': values}}))
+
+
 def load_builder():
     spec = importlib.util.spec_from_file_location('make_workspace', BUILDER)
     module = importlib.util.module_from_spec(spec)
@@ -42,10 +69,14 @@ LATER = ['cost_usd', 'reproduced_findings', 'seconds_to_first_finding', 'unneces
 
 
 class BenchmarkSummaryTest(unittest.TestCase):
-    def summarize(self, rows, expect_code=0, args=(), files=None):
+    def summarize(self, rows, expect_code=0, args=(), files=None, langfuse=True):
+        """ct-benchmark.py on these rows; with langfuse, every row is confirmed in a written ledger."""
         with tempfile.TemporaryDirectory() as tmp:
+            if langfuse:
+                write_ledger(Path(tmp) / 'ledger', rows)
+                args = list(args) + ['--langfuse', '{tmp}/ledger']
             path = Path(tmp) / 'scores.csv'
-            columns = COLUMNS + [c for c in LATER if any(c in r for r in rows)]
+            columns = COLUMNS + [c for c in LATER + ['mode'] if any(c in r for r in rows)]
             with path.open('w', newline='') as stream:
                 writer = csv.DictWriter(stream, fieldnames=columns)
                 writer.writeheader()
@@ -70,7 +101,8 @@ class BenchmarkSummaryTest(unittest.TestCase):
         self.assertEqual(sorted(first[0]['conditions']), ['baseline', 'skills'])
         self.assertIn('totals', repeat[0]['conditions']['skills'])
         self.assertNotIn('totals', first[0]['conditions']['skills'])
-        self.assertEqual(output.index(first[0]), 0)
+        self.assertEqual(output[0]['audit'], 'langfuse')  # what Langfuse confirmed comes first
+        self.assertLess(output.index(first[0]), output.index(repeat[0]))
 
     def test_two_runs_per_condition_give_no_comparison(self):
         # The analysis plan needs three trials per condition; two (the old minimum) is described, not compared.
@@ -195,9 +227,9 @@ class BenchmarkSummaryTest(unittest.TestCase):
         self.assertIn('audit-run.py found the cohort not comparable: runs are not interleaved', cohort['limitation'])
 
     def test_benign_change_set_has_no_recall_and_counts_false_alarms(self):
-        rows = [row(c, commit='c9', change_set='benign', truth=0, found=0, alarms=a, wrong=w)
-                for c, a, w in (('baseline', 0, 'no'), ('baseline', 2, 'yes'), ('baseline', 0, 'no'),
-                                ('skills', 0, 'no'), ('skills', 0, 'no'), ('skills', 0, 'no'))]
+        rows = [row(c, commit='c9', change_set='benign', truth=0, found=0, alarms=a, wrong=w, run_id=f'{c}-{n}')
+                for n, (c, a, w) in enumerate((('baseline', 0, 'no'), ('baseline', 2, 'yes'), ('baseline', 0, 'no'),
+                                               ('skills', 0, 'no'), ('skills', 0, 'no'), ('skills', 0, 'no')))]
         cohort = self.cohorts(self.summarize(rows), 'repeat')[0]
         self.assertTrue(cohort['comparison_ready'])
         self.assertNotIn('recall', cohort['conditions']['baseline']['median'])
@@ -285,7 +317,9 @@ class BenchmarkSummaryTest(unittest.TestCase):
                 writer = csv.DictWriter(stream, fieldnames=[c for c in COLUMNS if c != 'pack_revision'])
                 writer.writeheader()
                 writer.writerows(rows)
-            result = subprocess.run([sys.executable, str(BENCHMARK), str(path)], capture_output=True, text=True)
+            write_ledger(Path(tmp) / 'ledger', rows)
+            result = subprocess.run([sys.executable, str(BENCHMARK), str(path), '--langfuse', str(Path(tmp) / 'ledger')],
+                                    capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         cohort = self.cohorts(json.loads(result.stdout), 'repeat')[0]
         self.assertFalse(cohort['comparison_ready'])
@@ -361,17 +395,63 @@ class BenchmarkSummaryTest(unittest.TestCase):
         rows[0].update(missed='', found_with_evidence='')
         self.assertTrue(self.cohorts(self.summarize(rows), 'repeat')[0]['comparison_ready'])
 
-    def test_the_saved_scorecard_summarizes_and_every_row_is_unknown_revision(self):
+    def test_the_saved_scorecard_summarizes_and_no_row_counts_without_langfuse(self):
+        # The saved rows are manual runs from before runs were stored in Langfuse: none of them counts.
         result = subprocess.run([sys.executable, str(BENCHMARK), str(ROOT / 'experiment/scorecard.csv')],
                                 capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         output = json.loads(result.stdout)
-        self.assertGreaterEqual(len(output), 1)
-        for cohort in output:
+        self.assertEqual(output[0]['audit'], 'langfuse')
+        self.assertIs(output[0]['checked'], False)
+        self.assertEqual(output[0]['rows_counted'], 0)
+        excluded = [c for c in output if c['audit'] == 'exclusions'][0]['excluded']
+        self.assertEqual({e['verdict'] for e in excluded}, {'not-in-langfuse'})
+        cohorts = self.cohorts(output, 'first') + self.cohorts(output, 'repeat')
+        self.assertGreaterEqual(len(cohorts), 1)
+        for cohort in cohorts:
             self.assertFalse(cohort['comparison_ready'])
             self.assertEqual(cohort['cohort']['pack_revision'], 'unknown')
-            if 'skills' in cohort['conditions']:
-                self.assertIn('pack revision unknown', cohort['limitation'])
+            self.assertIn('no Langfuse confirmation given', cohort['limitation'])
+
+    def test_without_langfuse_no_row_counts_and_no_cohort_is_ready(self):
+        output = self.summarize(self.ready_rows(), langfuse=False)
+        self.assertEqual(output[0], {'audit': 'langfuse', 'checked': False, 'rows': 6, 'rows_counted': 0,
+                                     'limitation': 'no Langfuse confirmation given'})
+        cohort = self.cohorts(output, 'repeat')[0]
+        self.assertFalse(cohort['comparison_ready'])
+        self.assertIn('no Langfuse confirmation given', cohort['limitation'])
+
+    def test_a_row_langfuse_does_not_hold_as_scored_is_excluded(self):
+        rows = self.ready_rows()
+        with tempfile.TemporaryDirectory() as tmp:
+            write_ledger(Path(tmp) / 'ledger', rows)
+            ledger = Path(tmp) / 'ledger/runs/01-baseline/langfuse.json'
+            data = json.loads(ledger.read_text())
+            data['scores']['values']['ct.found'] = 0
+            ledger.write_text(json.dumps(data))
+            second = Path(tmp) / 'ledger/runs/02-baseline/langfuse.json'
+            second.write_text(json.dumps(dict(json.loads(second.read_text()), status='missing')))
+            path = Path(tmp) / 'scores.csv'
+            with path.open('w', newline='') as stream:
+                writer = csv.DictWriter(stream, fieldnames=COLUMNS)
+                writer.writeheader()
+                writer.writerows(rows)
+            result = subprocess.run([sys.executable, str(BENCHMARK), str(path), '--langfuse', str(Path(tmp) / 'ledger')],
+                                    capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        output = json.loads(result.stdout)
+        excluded = {e['run_id']: e for e in [c for c in output if c['audit'] == 'exclusions'][0]['excluded']}
+        self.assertEqual({e['verdict'] for e in excluded.values()}, {'not-in-langfuse'})
+        reasons = sorted(e['reason'] for e in excluded.values())
+        self.assertEqual(reasons, ['ct.found in Langfuse differs from the row', 'trace missing in Langfuse'])
+        self.assertFalse(self.cohorts(output, 'repeat')[0]['comparison_ready'])
+
+    def test_rehearsal_rows_never_count(self):
+        rows = [dict(r, mode='rehearsal') for r in self.ready_rows()]
+        output = self.summarize(rows)
+        excluded = [c for c in output if c['audit'] == 'exclusions'][0]['excluded']
+        self.assertEqual({e['verdict'] for e in excluded}, {'rehearsal'})
+        self.assertFalse(self.cohorts(output, 'repeat')[0]['comparison_ready'])
 
 
 class WorkspaceTest(unittest.TestCase):

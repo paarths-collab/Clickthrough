@@ -41,6 +41,18 @@ comparison-ready and whose scored change sets are held-out (per the project's
 change-set answer key, found through experiment/projects/) are totalled per
 project, harness, model and pack revision; dev sets are reported with
 measurement false and never pooled. Rows that contradict themselves exit 2.
+
+Langfuse (docs/benchmark-langfuse.md): a run counts only when Langfuse holds it
+as stored. --langfuse COHORT (repeatable) reads each run's langfuse.json, the
+ledger experiment/langfuse-store.py writes; a row counts only when its trace,
+its audit verdict and its scores were all read back from Langfuse (status
+verified) and every score Langfuse holds equals the row's value. Every other
+row is excluded with verdict not-in-langfuse and the reason, like an audit
+exclusion. Without --langfuse nothing is confirmed: the output starts with
+{"audit": "langfuse", "checked": false}, every row is excluded and no cohort
+is comparison-ready ("no Langfuse confirmation given"). Nothing turns this
+off. Rows of a rehearsal (mode rehearsal) are always excluded, verdict
+rehearsal: they are not benchmark runs.
 """
 import argparse
 import csv
@@ -65,6 +77,12 @@ TOTALS = ('truth_total', 'found', 'missed', 'extra_real', 'false_alarms', 'human
 # Totals that are unknown (null) when any run left them blank, rather than counting a blank as zero.
 KNOWN_TOTALS = ('cost_usd', 'reproduced_findings', 'unnecessary_tests', 'review_minutes')
 INTEGRITY = ('integrity_total', 'integrity_failures')
+# The scores langfuse-store.py sends, one per metric (never combined), named ct.<name> in Langfuse.
+SCORE_NUMBERS = ('found', 'truth_total', 'missed', 'extra_real', 'false_alarms', 'found_with_evidence',
+                 'reproduced_findings', 'seconds_to_first_finding', 'unnecessary_tests', 'review_minutes',
+                 'cost_usd', 'minutes')
+NO_LANGFUSE = 'no Langfuse confirmation given'
+UNCHECKED = object()  # summarize(langfuse=UNCHECKED): no ledger was given, so no row counts
 MIN_RUNS = 3
 SET_ROW = re.compile(r'^\|\s*`([^`]+)`\s*\|\s*(dev|held-out)\s*\|\s*([A-Za-z-]+)', re.M)
 
@@ -180,6 +198,78 @@ def run_metrics(row):
     return out
 
 
+def score_values(row):
+    """{name: (data type, value)} of every metric this row knows; a blank value is left out, never 0."""
+    out = {}
+    for column in SCORE_NUMBERS:
+        value = number(row, column)
+        if value is not None:
+            out[column] = ('NUMERIC', value)
+    tokens = number(row, 'tokens')
+    if tokens is not None:
+        out['tokens_total'] = ('NUMERIC', tokens)
+    metrics = run_metrics(row)
+    for name in ('recall', 'precision'):
+        if metrics[name] is not None:
+            out[name] = ('NUMERIC', metrics[name])
+    wrong = text(row, 'wrong_ready').lower()
+    if wrong in ('yes', 'no'):
+        out['wrong_ready'] = ('BOOLEAN', 1 if wrong == 'yes' else 0)
+    if text(row, 'verdict'):
+        out['verdict'] = ('CATEGORICAL', text(row, 'verdict'))
+    return out
+
+
+def same_value(a, b):
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)) and not isinstance(a, bool):
+        return abs(float(a) - float(b)) <= 1e-9 * max(1.0, abs(float(a)))
+    return a == b
+
+
+def load_ledgers(cohorts):
+    """{run_id: ledger} from runs/*/langfuse.json of each cohort folder written by run-cohort.py."""
+    ledgers = {}
+    for cohort in cohorts:
+        runs = Path(cohort) / 'runs'
+        if not runs.is_dir():
+            raise ScorecardError(f'{cohort} has no runs/ folder; give a cohort folder written by run-cohort.py')
+        for folder in sorted(p for p in runs.iterdir() if p.is_dir()):
+            try:
+                run = json.loads((folder / 'run.json').read_text(encoding='utf-8'))
+            except (OSError, ValueError):
+                continue
+            path = folder / 'langfuse.json'
+            try:
+                ledger = json.loads(path.read_text(encoding='utf-8'))
+            except OSError:
+                ledger = {}
+            except ValueError:
+                raise ScorecardError(f'{path} is not JSON')
+            if isinstance(run, dict) and run.get('run_id'):
+                ledgers[run['run_id']] = dict(ledger if isinstance(ledger, dict) else {}, _source=str(path))
+    return ledgers
+
+
+def langfuse_reason(row, ledger):
+    """Why a row does not count as stored in Langfuse; None when it does."""
+    if ledger is None or not ledger.get('trace_id'):
+        return 'no Langfuse ledger (langfuse.json) for this run'
+    for part, block in (('trace', ledger), ('audit', ledger.get('audit') or {}), ('scores', ledger.get('scores') or {})):
+        status = block.get('status') if isinstance(block, dict) else None
+        if status != 'verified':
+            return f'{part} {status or "not sent"} in Langfuse'
+    held = (ledger.get('scores') or {}).get('values') or {}
+    wanted = {f'ct.{name}': value for name, (_, value) in score_values(row).items()}
+    for name in sorted(set(held) | set(wanted)):
+        if name not in wanted:
+            return f'Langfuse holds {name} but the row leaves it blank'
+        if name not in held:
+            return f'Langfuse does not hold {name}'
+        if not same_value(held[name], wanted[name]):
+            return f'{name} in Langfuse differs from the row'
+    return None
+
+
 def summarize_condition(rows, repeat, condition):
     runs = [run_metrics(r) for r in rows]
     medians = {}
@@ -288,10 +378,28 @@ def scored_split(project, row, sets_of):
     return (found.pop() if len(found) == 1 else 'unknown'), kinds
 
 
-def summarize(rows, split_of=None, exclusions=None):
-    """The cohort summaries. exclusions is what load_exclusions returns, or None."""
+def summarize(rows, split_of=None, exclusions=None, langfuse=None):
+    """The cohort summaries. exclusions is what load_exclusions returns, or None. langfuse is what
+    load_ledgers returns, or UNCHECKED when no ledger was given (then no row counts); None leaves the
+    Langfuse rule out, for callers that only test the comparison rules. Rehearsal rows never count."""
     check_rows(rows)
     excluded_ids, audit_problems = exclusions or ({}, {})
+    excluded_ids = dict(excluded_ids)
+    for row in rows:
+        run_id = text(row, 'run_id')
+        if text(row, 'mode') == 'rehearsal':
+            excluded_ids[run_id] = {'verdict': 'rehearsal', 'reason': 'a rehearsal, not a benchmark run'}
+        elif langfuse is UNCHECKED:
+            excluded_ids.setdefault(run_id, {'verdict': 'not-in-langfuse', 'reason': NO_LANGFUSE})
+        elif langfuse is not None:
+            reason = langfuse_reason(row, langfuse.get(run_id))
+            if reason:
+                entry = {'verdict': 'not-in-langfuse', 'reason': reason,
+                         'source': (langfuse.get(run_id) or {}).get('_source', '')}
+                if run_id in excluded_ids:
+                    excluded_ids[run_id] = dict(excluded_ids[run_id], langfuse=reason)
+                else:
+                    excluded_ids[run_id] = entry
     if split_of is None:
         registry = project_sets()
 
@@ -343,6 +451,8 @@ def summarize(rows, split_of=None, exclusions=None):
             summary['change_set_kinds'] = kinds
             summary['measurement'] = split == 'held-out'
         problems = limitations(conditions, repeat, key[5], excluded=gone, audit_problems=audit_problems)
+        if langfuse is UNCHECKED:
+            problems.append(f'{NO_LANGFUSE}: no run counts until Langfuse holds it (--langfuse).')
         summary['comparison_ready'] = not problems
         if problems:
             summary['limitation'] = ' '.join(problems)
@@ -353,6 +463,8 @@ def summarize(rows, split_of=None, exclusions=None):
             for later, earlier, meaning in EXTRA_PAIRS:
                 found = limitations(conditions, repeat, key[5], pair=(earlier, later), excluded=gone,
                                     audit_problems=audit_problems)
+                if langfuse is UNCHECKED:
+                    found.append(f'{NO_LANGFUSE}.')
                 entry = {'arms': meaning, 'ready': not found}
                 if found:
                     entry['limitation'] = ' '.join(found)
@@ -363,10 +475,15 @@ def summarize(rows, split_of=None, exclusions=None):
         summaries.append(summary)
     output = [{k: v for k, v in c.items() if k != '_rows'} for c in summaries]
     output.extend(pooled_repeats(summaries))
-    if exclusions is not None:
+    if exclusions is not None or excluded_ids:
         # Every run the audit excluded, scored or not: excluded runs are published, never dropped.
         output.insert(0, {'audit': 'exclusions',
                           'excluded': [dict(v, run_id=k) for k, v in sorted(excluded_ids.items())]})
+    if langfuse is not None:
+        counted = sum(1 for r in rows if text(r, 'run_id') not in excluded_ids)
+        output.insert(0, {'audit': 'langfuse', 'checked': langfuse is not UNCHECKED, 'rows': len(rows),
+                          'rows_counted': counted,
+                          **({'limitation': NO_LANGFUSE} if langfuse is UNCHECKED else {})})
     return output
 
 
@@ -475,6 +592,9 @@ def main():
     parser.add_argument('--exclusions', action='append', default=[], metavar='AUDIT.json',
                         help='saved output of audit-run.py --json; runs it did not mark clean are excluded')
     parser.add_argument('--resolutions', help='resolutions of unknown runs: lines <run_id> clean|excluded <reason>')
+    parser.add_argument('--langfuse', action='append', default=[], metavar='COHORT',
+                        help='cohort folder whose runs/*/langfuse.json say what Langfuse holds; a row counts only '
+                        'when its run is verified there (repeat for several cohorts)')
     args = parser.parse_args()
     if args.resolutions and not args.exclusions:
         parser.error('--resolutions needs the --exclusions it resolves')
@@ -482,7 +602,8 @@ def main():
         rows = list(csv.DictReader(stream))
     try:
         exclusions = load_exclusions(args.exclusions, args.resolutions) if args.exclusions else None
-        output = summarize(rows, exclusions=exclusions)
+        ledgers = load_ledgers(args.langfuse) if args.langfuse else UNCHECKED
+        output = summarize(rows, exclusions=exclusions, langfuse=ledgers)
     except ScorecardError as error:
         print(f'ct-benchmark: {error}', file=sys.stderr)
         return 2
