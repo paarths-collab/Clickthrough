@@ -241,7 +241,9 @@ own (a product started with only `PATH` set) does not get that folder, so
 before the test `ct.py run` also deletes the compiled files in the project's
 `__pycache__` folders: every `.pyc` Git ignores or does not track, except, in a
 product folder, an untracked one Git does not ignore in a `__pycache__` folder
-Git tracks files in, which the product fingerprint covers. In the tests folder
+Git tracks files in (the folder name compared in any case), which the product
+fingerprint covers. An untracked `__PYCACHE__` folder Git does not ignore is
+tool output like `__pycache__`, not product, so it is cleared. In the tests folder
 and Clickthrough's own folders only the compiled files Git tracks are kept. Names
 are matched in any case (`__PYCACHE__`, `.PYC`), since a filesystem that ignores
 case (the macOS default) opens one for the other; a file Git tracks stays even
@@ -388,7 +390,8 @@ the project root: a folder of the same name deeper in the tree, such as
 (agent configuration written when an MCP server is registered for the project;
 one deeper in the tree, including at the root of a nested repository or
 submodule, counts). Tool caches a test run writes are not product either,
-unless Git tracks them: `.pytest_cache`, `__pycache__`, `.ruff_cache` and
+unless Git tracks them: `.pytest_cache`, `__pycache__` (in any case, such as
+`__PYCACHE__`, which a filesystem that ignores case opens for it), `.ruff_cache` and
 `.mypy_cache` anywhere, `node_modules/.cache`, and Playwright's `test-results/`
 and `playwright-report/` at the project root only (a folder of that name deeper
 in the product counts). Once Git tracks a file in such a folder, the folder is

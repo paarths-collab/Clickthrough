@@ -38,23 +38,26 @@ def own_path(name):
 
 
 def tool_output_folder(name):
-    """The tool output folder a path is in (see tool_output), or None."""
+    """The tool output folder a path is in (see tool_output), or None. A __pycache__ folder in another case is
+    given as __pycache__, so the same folder on a filesystem that ignores case is one key."""
     parts = Path(name).parts
     if parts[:1] and parts[0] in ROOT_TOOL_OUTPUT:
         return parts[0]
     for i, part in enumerate(parts):
-        if part in TOOL_CACHES:
-            return '/'.join(parts[:i + 1])
+        if part in TOOL_CACHES or pycache_name(part):
+            return '/'.join(parts[:i] + ('__pycache__' if pycache_name(part) else part,))
         if parts[i:i + 2] == ('node_modules', '.cache'):
             return '/'.join(parts[:i + 2])
     return None
 
 
 def tool_output(name):
-    """Whether a project-relative path is tool output a test run writes: a tool cache anywhere, a
-    node_modules/.cache folder, or Playwright's report folders at the project root."""
+    """Whether a project-relative path is tool output a test run writes: a tool cache anywhere (__pycache__ in any
+    case, which a filesystem that ignores case, the macOS default, opens for __pycache__), a node_modules/.cache
+    folder, or Playwright's report folders at the project root."""
     parts = Path(name).parts
-    return bool(set(parts) & TOOL_CACHES) or (parts[:1] and parts[0] in ROOT_TOOL_OUTPUT) \
+    return bool(set(parts) & TOOL_CACHES) or any(pycache_name(part) for part in parts) \
+        or (parts[:1] and parts[0] in ROOT_TOOL_OUTPUT) \
         or any(parts[i:i + 2] == ('node_modules', '.cache') for i in range(len(parts) - 1))
 ARTIFACT_TYPES = {'.png', '.jpg', '.jpeg', '.gif', '.webm', '.mp4', '.mov', '.zip',
                   '.txt', '.log', '.json', '.jsonl', '.har', '.cast'}

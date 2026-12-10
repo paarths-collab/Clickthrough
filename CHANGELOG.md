@@ -183,9 +183,10 @@ before the test `ct.py run` also deletes the compiled files in the project's
 folder, an untracked one Git does not ignore beside a tracked file (the
 product fingerprint covers it). Folder and file names are matched in any case
 (`__PYCACHE__`, `.PYC`), which a filesystem that ignores case opens for one
-another, and a file Git tracks is kept when its folder on disk is named in
+another: an untracked `__PYCACHE__` folder Git does not ignore is tool output,
+not product, and is cleared like `__pycache__`; a file Git tracks is kept when its folder on disk is named in
 another case than Git's index holds. A `__pycache__` that is a link is removed
-(the link only); one Git tracks refuses the run. Only `.git`, `node_modules`, `.venv`, `venv` and
+(the link only); one Git tracks or the product fingerprint covers refuses the run. Only `.git`, `node_modules`, `.venv`, `venv` and
 `site-packages` are skipped, by name, and a submodule's or nested repository's
 own Git is read, so nothing it tracks is deleted and the product does not
 change during the run; a file it cannot delete refuses the run. The imports

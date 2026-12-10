@@ -1255,12 +1255,28 @@ class BytecodeClearingTest(unittest.TestCase):
                         self.pyc(root / 'lib/__pycache__/calc.cpython-311.PYC')]
             kept = self.pyc(root / 'lib/__pycache__/notes.txt')
             self.assertEqual(clear_bytecode_caches(root), [])
-            insensitive = os.path.exists(root / 'APP')
-            if insensitive:
-                self.assertEqual([p for p in poisoned if os.path.lexists(p)], [])
-            else:  # Git does not ignore __PYCACHE__ here, so the product fingerprint covers it and it stays
-                self.assertEqual([p for p in poisoned if os.path.lexists(p)], poisoned[:1])
+            # On a filesystem that tells case apart Git does not ignore __PYCACHE__, yet it is tool output like
+            # __pycache__ (tool_output), not product, so it goes there too.
+            self.assertEqual([p for p in poisoned if os.path.lexists(p)], [])
             self.assertTrue(kept.is_file())
+
+    def test_an_untracked_pycache_folder_in_another_case_that_git_does_not_ignore_is_cleared(self):
+        # No ignore rule: Git lists app/__PYCACHE__/ as untracked. Python on a filesystem that ignores case loads
+        # it for app/m.py, and Git tracks nothing in that folder, so it is tool output, not product.
+        from ct_core import clear_bytecode_caches, product_files
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.git(root, 'init', '-q')
+            (root / 'app').mkdir()
+            (root / 'app/m.py').write_text('X = 1\n')
+            self.git(root, 'add', '-A')
+            self.git(root, 'commit', '-qm', 'a')
+            poisoned = self.pyc(root / 'app/__PYCACHE__/m.cpython-311.pyc')
+            self.assertEqual(product_files(root), ['app/m.py'])
+            before = identity(root)
+            self.assertEqual(clear_bytecode_caches(root), [])
+            self.assertFalse(poisoned.exists())
+            self.assertEqual(identity(root), before)
 
     def test_a_tracked_compiled_file_whose_folder_or_name_is_in_another_case_on_disk_is_left(self):
         # Git lists the file by its index name; on a filesystem that ignores case the folder on disk can keep
@@ -1341,6 +1357,21 @@ class LinkedOrRenamedBytecodeRunTest(unittest.TestCase):
 
     def test_a_pycache_folder_named_in_another_case(self):
         self.in_another_case(lambda: self.cache.rename(self.root / '__PYCACHE__'))
+
+    def test_an_untracked_pycache_folder_in_another_case_that_git_does_not_ignore(self):
+        # With no ignore rule, Git lists __PYCACHE__ as an untracked folder. It is tool output like __pycache__,
+        # not product, so it is deleted, not kept.
+        def rename():
+            (self.root / '.gitignore').unlink()
+            self.cache.rename(self.root / '__PYCACHE__')
+            status = subprocess.run(['git', 'status', '--porcelain'], cwd=self.root, capture_output=True, text=True)
+            self.assertIn('?? __PYCACHE__/', status.stdout)
+            # The ignore file is product: start a run for the product as it now is.
+            out = self.call(self.root, 'bash', str(self.ct / 'bin/new-run.sh'), '--project', str(self.root),
+                            '--mode', 'continue')
+            self.assertEqual(out.returncode, 0, out.stderr)
+            self.run_id = Path(out.stdout.strip()).name
+        self.in_another_case(rename)  # the product compiled the real source again
 
 
 class CheckoutAndUpgradeTest(unittest.TestCase):
