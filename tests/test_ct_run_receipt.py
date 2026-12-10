@@ -851,7 +851,7 @@ class CommandNamesTestFileTest(unittest.TestCase):
             T = 'tests/F1.py'
             yes = [['python3', T], ['python3.11', '-u', T, '--fast'], ['pytest', './tests/../tests/F1.py'],
                    ['pytest', '-x', T], ['python3', '-m', 'pytest', T], ['npx', 'playwright', 'test', T],
-                   ['env', 'CI=1', 'node', T], [T], ['uv', 'run', 'pytest', T]]
+                   ['env', 'CI=1', 'node', T], ['uv', 'run', 'pytest', T]]
             # Naming the file is not running it: a shell, an option that skips it, or another script. A name
             # filter, a test node (FILE::name) or a line (FILE:12) selects part of the file, so it is not
             # bound either, and a leading env may only set variables that do not change what code runs.
@@ -864,6 +864,8 @@ class CommandNamesTestFileTest(unittest.TestCase):
                   ['uv', 'run', '--directory', 'fake', 'pytest', T], ['make', '-C', 'sub', T],
                   ['pytest', 'tests/F1.py::test_save'], ['pytest', '-x', '-k', 'save', T],
                   ['npx', 'playwright', 'test', 'tests/F1.py:12'], ['env', 'A=1', 'node', T]]
+            # Run as its own program, a test file binds only with a Python first line, which this one lacks.
+            no.append([T])
             for command in yes:
                 self.assertTrue(command_runs_test_file(root, command, T), command)
             for command in no:
@@ -989,8 +991,19 @@ class CommandNamesTestFileTest(unittest.TestCase):
                     self.assertIsNotNone(reason, line)
                     self.assertIn(word, reason)
                     self.assertIn('first line', reason)
-            for line in ('#!/usr/bin/env python3', '#!/usr/bin/env -S python3 -B -u', '#!/usr/bin/python3', '#!/bin/sh',
-                         '#!/usr/bin/env node', 'print(1)', '#!/usr/bin/env -S TZ=UTC LC_ALL=C python3',
+            for line in ('#!/bin/sh', '#!/usr/bin/env node', 'print(1)', '#!/usr/bin/env -S TZ=UTC sh'):
+                with self.subTest(line=line):
+                    # A first line that does not name Python may start Python again with any option or variable
+                    # (`exec python3 -E "$0"` in a polyglot), so the run is left unbound.
+                    test.write_text(line + '\nprint(1)\n')
+                    reason = command_binding(root, ['clickthrough-tests/F1.py'], 'clickthrough-tests/F1.py')
+                    self.assertIn('does not name Python', reason or '')
+            for program in ('sh', 'bash', 'zsh'):
+                with self.subTest(program=program):
+                    self.assertIn('run it with python3', command_binding(
+                        root, [program, 'clickthrough-tests/F1.py'], 'clickthrough-tests/F1.py') or '')
+            for line in ('#!/usr/bin/env python3', '#!/usr/bin/env -S python3 -B -u', '#!/usr/bin/python3',
+                         '#!/usr/bin/env -S TZ=UTC LC_ALL=C python3',
                          '#!/usr/bin/env -STZ=UTC python3', '#!/usr/bin/env --split-string=python3 -B'):
                 with self.subTest(line=line):
                     test.write_text(line + '\nprint(1)\n')

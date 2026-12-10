@@ -164,7 +164,7 @@ bound.
 
 | Runner | Shape | Accepted options |
 | --- | --- | --- |
-| The test file itself | `FILE [args]` | anything after the file goes to the test; a `#!` first line naming Python may give only the options the Python row accepts, and `env` there may take only `-S` and set only what a leading `env` may |
+| The test file itself | `FILE [args]` | anything after the file goes to the test; the `#!` first line must name Python and may give only the options the Python row accepts, and `env` there may take only `-S` and set only what a leading `env` may |
 | Python | `python3 FILE [args]` (any `python`/`pypy` name) | `-B -u -q -b -bb` before the file (not `-O` or `-OO`, which strip `assert` statements, and not `-E` or `-I`, which make Python ignore the run's own bytecode cache folder) |
 | pytest | `pytest FILE`, `python3 -m pytest FILE` | `-q -v -x -l` (also clustered, `-qx`), `--quiet --verbose --exitfirst --showlocals --no-header --strict-markers`, `--tb STYLE`, `--color yes/no/auto`, `--durations N`, `--timeout N`, `-n N`, `--numprocesses N`, `--maxfail N`, `--junitxml PATH`, and exactly `-p no:cacheprovider` |
 | unittest | `python3 -m unittest FILE` or its dotted module name (not when a package folder of that name exists) | `-v -q -f -b --locals` and their long forms |
@@ -259,9 +259,11 @@ the option, or use `-B`, which only stops Python writing bytecode). An `env` on
 that first line may take only `-S` and set only the variables a leading `env`
 on the command line may: `#!/usr/bin/env -S PYTHONPYCACHEPREFIX=.cache/py
 python3` would replace the run's own folder, and `env -u` or `env -i` would drop
-it, so those do not bind either. A first line that does not name Python
-(`#!/bin/sh`) is not checked: like `sh FILE`, such a test may start any program
-with any option, and what it starts is written in the hashed test file.
+it, so those do not bind either. A test file run as its own program whose
+first line does not name Python (`#!/bin/sh`, or no `#!` line) does not bind,
+and neither does a `.py` test file run by a shell (`sh F1.py`): such a file may start Python again with any option or variable
+(`exec python3 -E "$0"`), which the gate cannot check, so its pass counts as
+CANNOT TELL. Run a Python test with `python3 FILE` or give it a Python first line.
 `ct-repeat.py`, `ct-parallel.py` and
 `ct-run-all.py` run through `ct.py run`; `ct-mutate.py` does the same in its
 copy. A compiled file outside `__pycache__` is still importable, and Python

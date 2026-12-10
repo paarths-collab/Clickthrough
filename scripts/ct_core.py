@@ -1086,10 +1086,14 @@ def command_binding(root, command, test_file, interpreters=(), kind=None):
             shebang, reason = _shebang_env(shebang[1:])
             if reason:
                 return f'{reason} (on the first line of {test_file})'
-        if shebang and PYTHON_NAME.fullmatch(Path(shebang[0]).name):
-            index, reason = script('python', shebang[1:] + [test_file], Path(shebang[0]).name)
-            if reason:
-                return f'{reason} (on the first line of {test_file})'
+        if not shebang or not PYTHON_NAME.fullmatch(Path(shebang[0]).name):
+            # Any other program there (`#!/bin/sh`) may start Python again with options or variables that change
+            # what code runs (`exec python3 -E "$0"`), which no check here can read.
+            return (f'the first line of {test_file} does not name Python, so it is not checked; give it a Python '
+                    'first line or run it with its runner (node FILE ...)')
+        index, reason = script('python', shebang[1:] + [test_file], Path(shebang[0]).name)
+        if reason:
+            return f'{reason} (on the first line of {test_file})'
         return None
     if program in QUICK_CHECK_SCRIPTS and allowed_programs is None:
         kind['quick_check'] = quick_check_binds(root, words[0], rest, same)
@@ -1178,6 +1182,10 @@ def command_binding(root, command, test_file, interpreters=(), kind=None):
         return reason or (None if same(rest[1:][index]) else f'{rest[1:][index]!r} is what deno runs, not {test_file}')
     if program in ('bash', 'sh', 'zsh'):
         index, reason = script('shell', rest, program)
+        if not reason and same(rest[index]) and os.path.normpath(test_file).endswith('.py'):
+            # A Python test file a shell runs is a polyglot, which may start Python again with options or
+            # variables that change what code runs (`exec python3 -E "$0"`).
+            return f'{program} runs the Python test file {test_file}; run it with python3'
         return reason or (None if same(rest[index]) else f'{rest[index]!r} is what {program} runs, not {test_file}')
     if program in ('ruby', 'perl', 'tsx', 'ts-node'):
         index, reason = script('plain', rest, program)
