@@ -352,7 +352,7 @@ another runner says to run the file with it, either when the first line names
 no runner the gate knows, the test file when it is not something the gate can
 check (not Python source, or a shell test that names Python as above), the
 files it names when a file the test loads as Python is to be saved as UTF-8
-with LF or CRLF line endings or when a file `python -m unittest` or pytest
+with LF or CRLF line endings or when a file `python3 -m unittest` or pytest
 would import in place of the test, or run before it, is to be renamed, removed
 or tracked, and the Python running Clickthrough when that
 Python cannot parse the test file. The
