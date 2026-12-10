@@ -1747,6 +1747,28 @@ class CommandNamesTestFileTest(unittest.TestCase):
                                   'pytest test t.py\npython3 -E t.py\n')
             self.assertIn('which the gate cannot check', command_binding(root, ['bash', F], F) or '')
 
+    def test_a_wrapper_for_a_case_name_holding_a_line_break_binds_as_ct_adopt_writes_it(self):
+        # shlex quotes such a name across lines, which moves the lines after it: the wrapper is still recognised.
+        import importlib.util
+        spec = importlib.util.spec_from_file_location('ct_adopt_for_line_break', ROOT / 'scripts/ct-adopt.py')
+        adopt = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(adopt)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            F = 'clickthrough-tests/F1.sh'
+            (root / 'clickthrough-tests').mkdir()
+            for entry, case, ids in (({'runner': 'jest', 'path': 'src/cart.test.js'}, 'shows the total\nand the tax', []),
+                                     ({'runner': 'playwright', 'path': 'e2e/a.spec.ts'}, 'a\nb\nc', ['S1\nC1']),
+                                     ({'runner': 'pytest', 'path': 'tests/test_a.py'}, 'test_x[a\nb]', [])):
+                with self.subTest(runner=entry['runner']):
+                    script = adopt.wrapper_script(entry, {'name': case}, 'F1', ['S1-C1', *ids], [])
+                    self.assertTrue(adopt.generated_wrapper(script))
+                    (root / F).write_text(script)
+                    self.assertIsNone(command_binding(root, ['bash', F], F))
+                    # Changed anywhere but its comment line, it is a shell test naming Python.
+                    (root / F).write_text(script.replace('CODE=$?', 'CODE=$?\npython3 -E x'))
+                    self.assertIn('which the gate cannot check', command_binding(root, ['bash', F], F) or '')
+
     def test_a_sourced_shell_helper_is_not_read_for_python_which_the_docs_list_as_a_limit(self):
         # Only the test file is read for the word: a helper it sources may start Python with options of its own.
         # That is a documented limit (docs/runner.md, docs/approved-rules.md), not a binding the gate checks.
