@@ -312,6 +312,41 @@ class BoundaryTest(Base):
         self.assertEqual(self.record(report, "RQ001")["quote_state"], "gone")
 
 
+class OneBlockTest(Base):
+    """A quote lies in one paragraph, item, cell or heading; words from two of them are not a statement."""
+
+    DOC = ("| Guests must never | delete other projects |\n\n- Admins must always\n- share passwords by chat\n\n"
+           "## Members must never\n\nexport the audit log.\n")
+
+    def test_a_quote_stitched_from_two_blocks_is_refused(self):
+        self.write("docs/s.md", self.DOC)
+        for quote in ("Guests must never delete other projects", "Admins must always share passwords by chat",
+                      "Members must never export the audit log"):
+            with self.subTest(quote=quote):
+                out = self.run_tool("add", "--source", "docs/s.md", "--quote", quote, expect=1)
+                self.assertIn("not in docs/s.md", out.stderr)
+
+    def test_a_record_split_into_two_items_is_gone(self):
+        self.write("docs/s.md", "Admins must never share passwords by chat.\n")
+        self.add("Admins must never share passwords by chat", "docs/s.md", "--link", "F1")
+        self.write("docs/s.md", "- Admins must never\n- share passwords by chat\n")
+        _, report = self.check(expect=3)
+        self.assertEqual(self.record(report, "RQ001")["quote_state"], "gone")
+
+    def test_a_ticket_title_and_body_are_not_one_statement(self):
+        self.write(".ct-intake/i.json", json.dumps([{"number": 1, "title": "Guests must never",
+                                                     "body": "delete other projects"}]))
+        self.run_tool("add", "--source", "ticket:.ct-intake/i.json#1", "--quote",
+                      "Guests must never delete other projects", expect=1)
+
+    def test_a_wrapped_line_that_starts_with_given_stays_in_its_sentence(self):
+        self.write("docs/s.md", "The form must show the\nGiven Name field first.\n")
+        report = self.json("scan", "--source", "docs/s.md")
+        self.assertEqual([(c["line"], c["text"]) for c in report["candidates"]],
+                         [(1, "The form must show the Given Name field first.")])
+        self.add("The form must show the Given Name field first", "docs/s.md")
+
+
 class CheckTest(Base):
     def test_mapped_to_a_flow_is_clean_and_says_what_it_does_not_show(self):
         self.add(ARCHIVE, "docs/prd.md", "--link", "F1")

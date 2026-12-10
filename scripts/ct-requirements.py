@@ -17,9 +17,10 @@ This tool keeps what they found honest:
   `shall`, `should`, `is required`, user stories, Gherkin scenarios, task-list
   items under an "Acceptance criteria" or "Requirements" heading), with file
   and line, that no record accounts for. It writes nothing.
-- `add` records a requirement only when its quote is found in the cited file
-  (whole words and numbers, after Markdown flattening, whitespace collapsing
-  and case folding). A paraphrased or invented quote is refused, and so is one that looks like an
+- `add` records a requirement only when its quote is found in one paragraph,
+  list item, table cell, heading or scenario of the cited file (whole words
+  and numbers, after Markdown flattening, whitespace collapsing and case
+  folding). A paraphrased or invented quote is refused, and so is one that looks like an
   email address, a phone number or a secret, because the ledger is committed.
 - `link` maps a requirement to flows, cases, goals or surfaces that exist in
   `.clickthrough/flows.yaml`; `dismiss` records a person's reason it is not a
@@ -179,10 +180,10 @@ def blocks(text):
             out.append(para)
         para = None
 
-    def start(kind, line_no, piece):
+    def start(kind, line_no, piece, wraps=False):
         nonlocal para
         flush()
-        para = {"kind": kind, "line": line_no, "parts": [(line_no, piece)]}
+        para = {"kind": kind, "line": line_no, "parts": [(line_no, piece)], "wraps": wraps}
 
     for line_no, raw in enumerate(text.splitlines(), 1):
         if fence:
@@ -259,7 +260,8 @@ def blocks(text):
         if GHERKIN_HEAD.match(stripped) or GHERKIN_STEP.match(stripped):
             current = para["kind"] if para else None
             if GHERKIN_HEAD.match(stripped) or (GHERKIN_STEP.match(stripped).group(1) == "Given" and current != "gherkin"):
-                start("gherkin", line_no, inline(stripped))
+                start("gherkin", line_no, inline(stripped),
+                      bool(para and not was_blank) and not GHERKIN_HEAD.match(stripped))
                 continue
         item = LIST_ITEM.match(line)
         if item:
@@ -280,17 +282,20 @@ def blocks(text):
             if not re.match(r"^\s", raw):
                 in_list = False
     flush()
-    # A gherkin "block" that never had a scenario head or a second step is ordinary prose.
+    # A gherkin "block" that never had a scenario head or a second step is ordinary prose, and one that began on a
+    # wrapped line is the rest of the block above it.
+    joined = []
     for block in out:
         if block["kind"] == "gherkin" and not GHERKIN_HEAD.match(block["text"]) \
                 and len(block["offsets"]) < 2:
             block["kind"] = "para"
-    return out
-
-
-def flat_text(text):
-    """The whole document flattened as `blocks` sees it, for quote matching."""
-    return "\n".join(b["text"] for b in blocks(text))
+            if block.get("wraps"):
+                above = joined[-1]
+                above["offsets"].append((len(above["text"]) + 1, block["line"]))
+                above["text"] += " " + block["text"]
+                continue
+        joined.append(block)
+    return joined
 
 
 # A match may not start or end inside a word or a number: "at most 10" is not in "at most 100" or "at most 10.5",
@@ -302,6 +307,16 @@ WORD_END = r"(?!\w|['\u2019-]\w|[.,:]\d|(?<=\d)%)"
 def contains(text, quote):
     """Is `quote` in `text` as whole words and numbers?"""
     return re.search(WORD_START + re.escape(quote) + WORD_END, text) is not None
+
+
+def flat_blocks(text):
+    """The normalised text of each block. A quote has to lie inside one: two cells or two list items are not one
+    statement."""
+    return [norm(b["text"]) for b in blocks(text)]
+
+
+def quoted(text, quote):
+    return any(contains(block, quote) for block in flat_blocks(text))
 
 
 def flat_quote(quote):
@@ -526,15 +541,15 @@ class Sources:
 
 
 def find_by_hash(text, quote_sha, length):
-    """The normalised quote whose hash is `quote_sha`, found in `text` by sliding a window; or None."""
-    flat = norm(flat_text(text))
-    if not isinstance(length, int) or length <= 0 or length > len(flat):
+    """The normalised quote whose hash is `quote_sha`, found in a block of `text` by sliding a window; or None."""
+    if not isinstance(length, int) or length <= 0:
         return None
     start, end = re.compile(WORD_START), re.compile(WORD_END)
-    for i in range(len(flat) - length + 1):
-        piece = flat[i:i + length]
-        if sha(piece) == quote_sha and start.match(flat, i) and end.match(flat, i + length):
-            return piece
+    for flat in flat_blocks(text):
+        for i in range(len(flat) - length + 1):
+            piece = flat[i:i + length]
+            if sha(piece) == quote_sha and start.match(flat, i) and end.match(flat, i + length):
+                return piece
     return None
 
 
@@ -684,7 +699,7 @@ def record_text(record, sources):
         quote = norm(flat_quote(record["quote"]))
         if status != "ok":
             return quote, status, detail
-        return quote, ("present" if contains(norm(flat_text(text)), quote) else "gone"), ""
+        return quote, ("present" if quoted(text, quote) else "gone"), ""
     if status != "ok":
         return None, status, detail
     found = find_by_hash(text, record["quote_sha256"], record.get("quote_length"))
@@ -775,9 +790,10 @@ def make_record(root, data, sources, source, quote, found_by, kind=None, keep_te
                       "committed. "
                       "Quote a part without it, or leave this one out")
     flat = norm(flat_quote(quote))
-    if not contains(norm(flat_text(text)), flat):
-        raise Invalid(f"refused: the quote is not in {source} (compared on whole words and numbers, after Markdown "
-                      "flattening, whitespace and case folding). Quote the source verbatim; do not paraphrase")
+    if not quoted(text, flat):
+        raise Invalid(f"refused: the quote is not in {source} (compared on whole words and numbers within one "
+                      "paragraph, list item, table cell, heading or scenario, after Markdown flattening, whitespace and "
+                      "case folding). Quote the source verbatim; do not paraphrase")
     quote_sha = sha(flat)
     for record in data["requirements"]:
         if record["source"] == source and record["quote_sha256"] == quote_sha:

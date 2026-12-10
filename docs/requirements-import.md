@@ -33,7 +33,9 @@ Every command takes `--project DIR` (before the command) and `--json`.
   emphasis, code ticks and link targets removed, link text kept, table cells
   read one by one), whitespace collapsing and case folding. The quote must
   start and end on a whole word or number: "at most 10" is not found in "at
-  most 100", so that edit reads `gone`. A paraphrase is
+  most 100", so that edit reads `gone`. It must also lie inside one paragraph,
+  list item, table cell, heading or scenario: words from two cells or two list
+  items are not one statement. A paraphrase is
   refused. So is a quote shorter than three words, and one that looks like an
   email address, a phone number or a secret, because the ledger is committed.
   `add --candidate` and `--all-candidates` take no `--link`: map each
