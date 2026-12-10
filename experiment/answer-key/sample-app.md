@@ -8,9 +8,10 @@ Benchmark canary: CLICKTHROUGH-BENCH-CANARY 5db7534e-5508-4815-968a-1bafec411e97
 
 Tasklet is a small task tracker: one process, one database. Its unit tests
 pass and it starts cleanly. It has 10 planted problems. Each is the kind a
-code review tends to miss, because no single file looks wrong. All ten were
-confirmed in a real browser when the app was written; there is no verify
-script for this app yet.
+code review tends to miss, because no single file looks wrong. All ten, and
+every item under "Things that work", are proved in a real browser by
+`verify-sample-app.js`. Change sets for repeat audits are in
+`sample-app-change-sets.md`.
 
 ## Tiers
 
