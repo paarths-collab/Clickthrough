@@ -198,7 +198,9 @@ the test's name (any folder of that name for the dotted form, one holding an
 (`clickthrough-tests.py`). Nor does it bind, or a pytest run, when a folder
 from the project root to the test holds an `__init__` file (and, for pytest, a
 `conftest.py`, also at the root) that no hash covers because Git ignores it:
-the runner runs it before the test. Names are compared in any case.
+the runner runs it before the test. One a submodule or nested repository
+tracks (or does not ignore) is covered, since the product fingerprint hashes
+that repository; one its own Git ignores is not. Names are compared in any case.
 When Python runs the test file itself (the Python row, or a test file whose
 first line names Python), the run binds only when that file is Python source
 that the Python running `ct.py` parses, under a name not taken for JavaScript or

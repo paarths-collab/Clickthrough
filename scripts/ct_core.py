@@ -1466,6 +1466,27 @@ MODULE_FILE = re.compile(r'(?:\.[^./]+)*\.(?:py|pyw|pyc|pyo|so|pyd)', re.I)
 EXTENSION_FILE = re.compile(r'(?:\.[^./]+)*\.(?:so|pyd)', re.I)
 
 
+def fingerprinted(root, name, project_root=True):
+    """Whether the product fingerprint (identity) hashes the file `name` (relative to root): product_files lists it,
+    or it is in a submodule or nested repository that product_files lists as a folder, whose own fingerprint
+    identity hashes, and that repository's product_files lists it (so not a file its Git ignores). A folder entry
+    that is not a checked-out repository counts as not hashing it."""
+    root = Path(root)
+    names = set(product_files(root, project_root))
+    if name in names:
+        return True
+    parts = name.split('/')
+    for depth in range(1, len(parts)):
+        folder = '/'.join(parts[:depth])
+        path = root / folder
+        if (folder in names or folder + '/' in names) and path.is_dir() and not path.is_symlink():  # untracked: 'a/'
+            top = subprocess.run(['git', '-C', str(path), 'rev-parse', '--show-toplevel'], capture_output=True)
+            if top.returncode == 0 and Path(os.fsdecode(top.stdout).strip()).resolve() == path.resolve():
+                return fingerprinted(path, '/'.join(parts[depth:]), False)
+            return False
+    return False
+
+
 def _module_import_problem(root, value, dotted=False, runner='unittest'):
     """Why a runner importing the test file as a module may run a file no hash covers in place of it or before it,
     or None. `python -m unittest` imports FILE (or, with dotted=True, the dotted name) by its dotted name from the
@@ -1490,8 +1511,8 @@ def _module_import_problem(root, value, dotted=False, runner='unittest'):
 
     def hashed(name):
         if not covered:
-            covered.append(set(support_files(root)) | set(product_files(root)))
-        return name in covered[0]
+            covered.append(set(support_files(root)))
+        return name in covered[0] or fingerprinted(root, name)
 
     def entries(folder):
         try:

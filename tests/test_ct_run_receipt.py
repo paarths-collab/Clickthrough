@@ -962,6 +962,48 @@ class ImportedHelperOutsideTestsTest(unittest.TestCase):
         self.assertEqual((code, data['verdict']), (0, 'READY'), data)
 
 
+class NestedRepositoryRunnerFilesTest(unittest.TestCase):
+    """A test in a nested repository whose own Git tracks the __init__.py and conftest.py on its way binds under
+    unittest, and reaches READY: the product fingerprint hashes that repository."""
+    Lifecycle = test_ct_lifecycle.LifecycleTest
+    call, install, git, ready_project = Lifecycle.call, Lifecycle.install, Lifecycle.git, Lifecycle.ready_project
+    gate, flow, receipt = RealReceiptTest.gate, RealReceiptTest.flow, RealReceiptTest.receipt
+    new_run = ImportedHelperOutsideTestsTest.new_run
+    TEST = 'services/api/tests/test_login.py'
+
+    def test_a_unittest_run_of_a_test_in_a_nested_repository_reaches_ready(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.ct, self.runner, self.run_id = self.ready_project(self.root, git=True)
+        api = self.root / 'services/api'
+        (api / 'tests').mkdir(parents=True)
+        (api / 'conftest.py').write_text('import os\n')
+        (api / 'tests/__init__.py').write_text('')
+        (api / 'tests/test_login.py').write_text(
+            "import json, os, unittest\nfrom pathlib import Path\n\n\nclass LoginTest(unittest.TestCase):\n"
+            "    def test_login(self):\n        value = Path('value.txt').read_text()\n"
+            "        Path(os.environ['CT_ASSERTIONS_FILE']).write_text(json.dumps([{'expected': 'saved value is correct', "
+            "'observed': value, 'passed': value == 'correct', 'case_ids': ['S1-C1', 'G1-C1']}]))\n"
+            "        self.assertEqual(value, 'correct')\n")
+        self.git(api, 'init', '-q')
+        self.git(api, 'add', '-A')
+        self.git(api, 'commit', '-q', '-m', 'api')
+        registry = yaml.safe_load((self.ct / 'flows.yaml').read_text())
+        registry['flows'][0]['test_file'] = self.TEST
+        (self.ct / 'flows.yaml').write_text(yaml.safe_dump(registry))
+        self.new_run()
+        out = self.call(self.root, sys.executable, self.runner, 'run', '--flow', 'F1', '--run-id', self.run_id,
+                        '--target', 'local', '--environment', 'local fixture v1', '--update', '--', sys.executable,
+                        '-m', 'unittest', self.TEST)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        receipt = self.receipt()
+        self.assertEqual(receipt['status'], 'pass')
+        self.assertIs(receipt['test_file_in_command'], True, receipt.get('binding_problem'))
+        code, data = self.gate()
+        self.assertEqual((code, data['verdict']), (0, 'READY'), data)
+
+
 class AdoptedWrapperBindingTest(unittest.TestCase):
     """A wrapper ct-adopt.py wrap writes for an existing test binds as a shell test, also when the test's path or
     case name holds the word Python: the whole file is the wrapper ct-adopt.py writes for it, character for

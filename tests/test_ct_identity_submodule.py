@@ -99,5 +99,59 @@ class SubmoduleIdentityTest(unittest.TestCase):
         self.assertNotEqual(identity(clone)['product_sha256'], first)
 
 
+class SubmoduleRunnerFilesTest(unittest.TestCase):
+    """A conftest.py or __init__.py that a submodule or nested repository tracks is in the product fingerprint
+    (identity hashes that repository), so a pytest or unittest run of a test in it binds; one its Git ignores does
+    not."""
+    TEST = 'services/api/tests/test_login.py'
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name).resolve()
+
+    def api_files(self):
+        return {'conftest.py': 'import os\n', '.gitignore': 'local/\n'}
+
+    def make_api(self, path):
+        make_repo(path, self.api_files())
+        (path / 'tests').mkdir()
+        (path / 'tests/__init__.py').write_text('')
+        (path / 'tests/test_login.py').write_text('def test_login():\n    assert True\n')
+        git(path, 'add', '-A')
+        git(path, 'commit', '-q', '-m', 'tests')
+
+    def project(self, kind):
+        app = self.tmp / 'app'
+        make_repo(app, {'README.md': 'app\n'})
+        if kind == 'submodule':
+            self.make_api(self.tmp / 'api')
+            git(app, 'submodule', 'add', '-q', str(self.tmp / 'api'), 'services/api', allow_file=True)
+            git(app, 'commit', '-q', '-m', 'add submodule')
+        else:
+            (app / 'services').mkdir()
+            self.make_api(app / 'services/api')
+        return app
+
+    def test_tracked_conftest_and_init_in_a_submodule_or_nested_repository_bind(self):
+        from ct_core import command_binding
+        for kind in ('submodule', 'nested repository'):
+            with self.subTest(kind=kind):
+                app = self.project(kind)
+                for command in (['python3', '-m', 'pytest', self.TEST], ['pytest', self.TEST],
+                                ['python3', '-m', 'unittest', self.TEST]):
+                    self.assertIsNone(command_binding(app, command, self.TEST), command)
+                # One the inner repository's Git ignores is in no hash, and is refused.
+                (app / 'services/api/local').mkdir()
+                (app / 'services/api/local/conftest.py').write_text('import os\n')
+                (app / 'services/api/local/test_x.py').write_text('def test_x():\n    assert True\n')
+                reason = command_binding(app, ['python3', '-m', 'pytest', 'services/api/local/test_x.py'],
+                                         'services/api/local/test_x.py')
+                self.assertIn('services/api/local/conftest.py, which no hash covers (Git ignores it)', reason or '')
+                import shutil
+                shutil.rmtree(self.tmp)
+                self.tmp.mkdir()
+
+
 if __name__ == '__main__':
     unittest.main()

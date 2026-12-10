@@ -241,7 +241,8 @@ tests folder runs first: like the dotted form, it does not bind when Python
 would import another file for the test (a package folder, an extension module,
 a module file named like a folder on the way), nor, like a pytest run, when a
 folder from the project root to the test holds an `__init__` file (for pytest,
-a `conftest.py`) Git ignores.
+a `conftest.py`) Git ignores. One that a submodule or nested repository tracks
+counts as hashed, so a pytest or unittest run of a test there binds.
 Wrappers `ct-adopt.py wrap` writes bind also when the adopted test's path or
 case name holds "python" (`signs in with python`, `highlights Python code`).
 A command that
