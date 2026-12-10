@@ -1463,6 +1463,38 @@ class BytecodeClearingTest(unittest.TestCase):
             self.assertEqual(identity(root), before)
 
 
+class UndeletableBytecodeRunTest(unittest.TestCase):
+    """A compiled file ct.py run cannot delete (a __pycache__ folder another user owns, such as one a container
+    wrote) refuses the run, and the message says what to do."""
+    Lifecycle = test_ct_lifecycle.LifecycleTest
+    call, install, git, ready_project = Lifecycle.call, Lifecycle.install, Lifecycle.git, Lifecycle.ready_project
+    flow, receipt, run_flow = RealReceiptTest.flow, RealReceiptTest.receipt, RealReceiptTest.run_flow
+
+    def test_the_refusal_names_the_folder_to_delete_and_how(self):
+        if hasattr(os, 'geteuid') and os.geteuid() == 0:
+            self.skipTest('root deletes files in a folder it cannot write')
+        with tempfile.TemporaryDirectory() as tmp:
+            self.root = Path(tmp)
+            self.ct, self.runner, self.run_id = self.ready_project(self.root, git=True,
+                                                                   files={'.gitignore': '__pycache__/\n'})
+            cache = self.root / 'app/__pycache__'
+            cache.mkdir(parents=True)
+            (cache / 'calc.cpython-311.pyc').write_bytes(b'not really bytecode')
+            cache.chmod(0o555)
+            before = self.flow()['last_run']['result']
+            try:
+                out = self.run_flow()
+            finally:
+                cache.chmod(0o755)
+            self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
+            self.assertIn('app/__pycache__/calc.cpython-311.pyc (could not be deleted', out.stderr)
+            self.assertIn('Nothing was run; delete those files or their __pycache__ folders', out.stderr)
+            self.assertIn('`sudo rm -r app/__pycache__`', out.stderr)
+            self.assertIn('or make them writable by you; then run again', out.stderr)
+            self.assertNotIn('fix that', out.stderr)
+            self.assertEqual(self.flow()['last_run']['result'], before)
+
+
 class LinkedOrRenamedBytecodeRunTest(unittest.TestCase):
     """ct.py run, end to end: a product the test starts with an environment of its own never runs compiled files
     reached through a linked __pycache__ folder, or named in another case, that no hash covers."""

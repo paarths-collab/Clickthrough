@@ -461,8 +461,18 @@ def main():
     # Before the imports are read, so the receipt records the compiled files that are left.
     left = clear_bytecode_caches(root)
     if left:
+        # A file that could not be deleted is often in a folder another user owns (one a container wrote through a
+        # bind mount): say what to do, with the folders to remove.
+        stuck = sorted({os.path.dirname(item.split(' (', 1)[0]) for item in left if '(could not be deleted' in item})
+        todo = ('delete those files or their __pycache__ folders, which Python writes again (one another user owns, '
+                'such as one a container wrote, needs that user\'s rights: `sudo rm -r '
+                + ' '.join(shlex.quote(folder) for folder in stuck[:5]) + '`), or make them writable by you; '
+                if stuck else '')
         raise ValueError('could not clear files in __pycache__ folders, which a program the test starts could run '
-                         'instead of the hashed source: ' + '; '.join(left[:5]) + '. Nothing was run; fix that and run again')
+                         'instead of the hashed source: ' + '; '.join(left[:5]) + '. Nothing was run; ' + todo
+                         + ('make a linked one a plain folder or file; '
+                            if any('(could not be deleted' not in item for item in left) else '')
+                         + 'then run again')
     # Project files outside the tests folder that the test imports (docs/approved-rules.md): hashed before it runs.
     try:
         imports = test_imports(root, flow.get('test_file'))

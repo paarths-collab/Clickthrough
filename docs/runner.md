@@ -261,7 +261,11 @@ or a linked compiled file in one, is removed (the link only, not what it points
 at), since the files behind it are in no hash; a link Git tracks or the product
 fingerprint covers refuses the run, so make it a plain folder. Python writes them
 again from the source. Either way Python compiles the source the receipt hashed. A
-file it cannot delete refuses the run. Only `.git`, `node_modules`, `.venv`,
+file it cannot delete refuses the run, and the message names its folder: delete
+the files or the `__pycache__` folder (Python writes it again), with the rights
+of the user who owns it when that is another one, such as a folder a container
+wrote through a bind mount (`sudo rm -r app/__pycache__`), or make them
+writable by you, then run again. Only `.git`, `node_modules`, `.venv`,
 `venv` and `site-packages` folders are skipped, by name: a `pyvenv.cfg` file
 does not keep a folder out. A submodule or nested repository counts with its
 own Git, so nothing it tracks is deleted. A compiled file that is left (one
