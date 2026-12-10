@@ -878,21 +878,23 @@ class ImportGraph:
     def product(self, path):
         return not (own_path(path) or self.is_test_path(path))
 
-    def read_file(self, path):
+    def read_file(self, path, python=False):
+        """Read what `path` loads, by its extension; with python=True as Python whatever its name (a test file
+        Python runs, such as one without an extension)."""
         self.read.add(path)
+        python = python or path.endswith(".py")
         try:
             large = (self.project / path).is_file() and (self.project / path).stat().st_size > MAX_SOURCE
         except OSError:
             large = False
-        if large and path.endswith(JS_HOSTS + STYLES + (".py",)):
-            self.mark_opaque(path, f"is larger than {MAX_SOURCE // 1_000_000} MB, so it is not read",
-                             python=path.endswith(".py"))
+        if large and (python or path.endswith(JS_HOSTS + STYLES)):
+            self.mark_opaque(path, f"is larger than {MAX_SOURCE // 1_000_000} MB, so it is not read", python=python)
+        elif python:
+            self.read_py(path)
         elif path.endswith(JS_HOSTS):
             self.read_js(path)
         elif path.endswith(STYLES):
             self.read_css(path)
-        elif path.endswith(".py"):
-            self.read_py(path)
 
     def mark_opaque(self, path, reason, python=False):
         self.opaque[path] = reason
@@ -1076,9 +1078,10 @@ class ImportGraph:
         return None
 
 
-def imported_files(project, test_file, names=None, modules=None):
+def imported_files(project, test_file, names=None, modules=None, python=False):
     """(sorted project files `test_file` imports, directly or through other files, {file: why what it loads
     cannot be followed}) by the same static reading ImportGraph does for `ct-affected.py`. Nothing is executed.
+    With python=True the test file is read as Python whatever its name (one without an extension).
 
     A name that may mean several files (a Python module name, a path without its extension) counts as all of
     them. What a file loads by a computed name, and imports in other languages, are not followed: the files
@@ -1090,7 +1093,7 @@ def imported_files(project, test_file, names=None, modules=None):
     graph.stdlib_roots = {"", posixpath.dirname(test_file)}
     if test_file not in graph.files:
         graph.files.add(test_file)
-    graph.read_file(test_file)
+    graph.read_file(test_file, python=python)
     reached = {test_file}
     while True:
         new = sorted(f for f in graph.files - reached if graph.importers(f, wild=False) & reached)

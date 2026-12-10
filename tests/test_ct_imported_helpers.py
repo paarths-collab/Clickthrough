@@ -156,6 +156,35 @@ class HelperOutOfSightTest(unittest.TestCase):
         self.assertEqual(data['regression_tests_changed'][0]['imports_changed_files'],
                          ['clickthrough-tests/__pycache__/checks.cpython-311.pyc'])
 
+    def test_a_python_test_file_without_an_extension(self):
+        # Run as `clickthrough-tests/F1` (a Python first line) or `python3 clickthrough-tests/F1`: both bind, so what
+        # it imports is read as Python though the name has no .py.
+        import yaml
+        for program in ((), (sys.executable,)):
+            with self.subTest(program=program):
+                self.__dict__.pop('run_flow', None)  # the shared run of F1.py, until the file is renamed
+                self.start({'testutils/__init__.py': '', 'testutils/checks.py': STRICT},
+                           "sys.path.insert(0, '.')\nfrom testutils.checks import good\n")
+                old = self.root / 'clickthrough-tests/F1.py'
+                test = self.root / 'clickthrough-tests/F1'
+                test.write_text('#!/usr/bin/env python3\n' + old.read_text())
+                test.chmod(0o755)
+                old.unlink()
+                registry = yaml.safe_load((self.ct / 'flows.yaml').read_text())
+                registry['flows'][0]['test_file'] = 'clickthrough-tests/F1'
+                (self.ct / 'flows.yaml').write_text(yaml.safe_dump(registry))
+                self.run_flow = lambda env=None, program=program: self.call(
+                    self.root, sys.executable, self.runner, 'run', '--flow', 'F1', '--run-id', self.run_id, '--target',
+                    'local', '--environment', 'local fixture v1', '--update', '--', *program, 'clickthrough-tests/F1',
+                    env=env)
+                self.new_run()
+                out = self.run_flow()
+                self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+                self.assertNotIn('binding_problem', self.receipt())
+                self.assertEqual(sorted(self.receipt()['test_imports']), ['testutils/__init__.py', 'testutils/checks.py'])
+                data = self.assert_held(lambda: (self.root / 'testutils/checks.py').write_text(WEAK))
+                self.assertEqual(data['regression_tests_changed'][0]['imports_changed_files'], ['testutils/checks.py'])
+
     def test_a_helper_kept_in_an_audit_folder(self):
         for folder in ('.clickthrough/lib', '.claude/lib', '.agents/lib'):
             with self.subTest(folder=folder):
@@ -221,6 +250,29 @@ class ImportReadingTest(unittest.TestCase):
         root = self.project({'clickthrough-tests/F1.py': 'import re, subprocess\nre.compile("x")\n'
                                                          'subprocess.run(["python3", "app/cli.py"])\n'})
         self.assertEqual(test_imports(root, 'clickthrough-tests/F1.py')['unresolved'], [])
+
+    def test_a_test_file_python_may_run_is_read_as_python_whatever_its_name(self):
+        helper = {'testutils/__init__.py': '', 'testutils/checks.py': 'def good(v): return v\n'}
+        imports = 'import sys\nfrom testutils.checks import good\n'
+        for name, text in (('clickthrough-tests/F002', imports), ('clickthrough-tests/F002', '#!/bin/sh\n' + imports),
+                           ('clickthrough-tests/F002.txt', '#!/usr/bin/env python3\n' + imports),
+                           ('clickthrough-tests/F002.sh', imports)):
+            with self.subTest(name=name, first=text.splitlines()[0]):
+                root = self.project({name: text, **helper})
+                found = test_imports(root, name)
+                self.assertEqual(sorted(found['files']), ['testutils/__init__.py', 'testutils/checks.py'])
+                self.assertEqual(found['unresolved'], [])
+        # A file with no extension that does not read as Python here (a shell script, or newer syntax) is listed.
+        root = self.project({'clickthrough-tests/F3': '#!/bin/sh\nif [ -n "$1" ]; then echo ok; fi\n', **helper})
+        found = test_imports(root, 'clickthrough-tests/F3')
+        self.assertEqual([u['path'] for u in found['unresolved']], ['clickthrough-tests/F3'], found)
+        self.assertIn('cannot be parsed by this Python', found['unresolved'][0]['reason'])
+        # One named for another language stays that language's.
+        root = self.project({'clickthrough-tests/F4.sh': '#!/bin/sh\necho "$1"\n',
+                             'clickthrough-tests/F5.js': "import { good } from '../testutils/checks.js'\n",
+                             'testutils/checks.js': 'export const good = 1\n', **helper})
+        self.assertEqual(test_imports(root, 'clickthrough-tests/F4.sh')['unresolved'], [])
+        self.assertEqual(list(test_imports(root, 'clickthrough-tests/F5.js')['files']), ['testutils/checks.js'])
 
 
 def git(root, *args):

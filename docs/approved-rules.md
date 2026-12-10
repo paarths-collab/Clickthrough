@@ -320,7 +320,12 @@ the reading cannot see, and imports in languages the reading does not know
 (JavaScript and style sheets outside the tests folder are read; others are
 not) are not followed. A Python file that imports by a computed name or runs
 code from text is listed in the receipt's `test_imports_unresolved` with the
-reason. A subprocess is not listed: it is how a test drives the product from
+reason. The test file is read as Python whatever its name when Python may run
+it: one named `.py`, one without an extension (`python3 clickthrough-tests/F002`),
+one whose first line names Python, or one that reads as Python (a name for
+JavaScript or a style sheet is read as that). A file Python reads that this
+Python cannot parse (a shell script without an extension, or newer syntax) is
+listed in `test_imports_unresolved` too. A subprocess is not listed: it is how a test drives the product from
 outside. Either way what such a file loads is not hashed, so a change there is
 not held. A module name that could
 mean several project files counts as all of them, except a standard-library

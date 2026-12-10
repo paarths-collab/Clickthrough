@@ -330,9 +330,12 @@ def test_imports(root, test_file, names=None):
             names.update(_files_below(root, folder))
         names.update(_own_files(root))
     names = set(names)
+    # A test file Python may run is read as Python whatever its name: `python3 clickthrough-tests/F002`, or one
+    # run as its own program with a Python first line, has no .py to go by.
+    python = runs_as_python(root / test_file, affected.JS_HOSTS + affected.STYLES)
     while True:
         modules = set()
-        files, opaque = affected.imported_files(root, test_file, names=names, modules=modules)
+        files, opaque = affected.imported_files(root, test_file, names=names, modules=modules, python=python)
         # A source file Git ignores is in no product hash, yet Python finds it like any other: a package folder
         # of a plain __init__.py is found before a module of the same name. Each one Python may load for a module
         # the test imports is read too, and what it imports followed.
@@ -366,7 +369,7 @@ def test_imports(root, test_file, names=None):
         found[name] = content_digest(path)  # through a link, the content it points at
     opaque = dict(opaque)
     for name in [test_file, *files]:
-        if name not in opaque and name.endswith('.py'):
+        if name not in opaque and (name.endswith('.py') or (name == test_file and python)):
             runs = _runs_code_text(root / name)
             if runs:
                 opaque[name] = f'calls {runs}(), which can run code from a file this cannot follow'
@@ -376,6 +379,28 @@ def test_imports(root, test_file, names=None):
 
 
 COMPILED_SUFFIXES = ('.pyc', '.so', '.pyd')
+
+
+def runs_as_python(path, other=()):
+    """Whether a test file is read as Python: named .py, or not named for another language the import reading
+    knows (`other`, JavaScript and style sheets) and either without an extension, with a first line that names
+    Python, or reading as Python. One without an extension that is not Python (a shell script) is then listed in
+    test_imports' unresolved files, as Python that cannot be parsed."""
+    import ast
+    name = os.path.normpath(str(path))
+    if name.endswith('.py'):
+        return True
+    if name.endswith(tuple(other)):
+        return False
+    if not os.path.splitext(os.path.basename(name))[1] \
+            or any(PYTHON_NAME.fullmatch(Path(word).name) for word in _shebang(path) or ()):
+        return True
+    try:
+        with open(path, 'rb') as handle:
+            ast.parse(handle.read(), name)
+    except (OSError, SyntaxError, ValueError, RecursionError, MemoryError):
+        return False
+    return True
 
 
 def clear_bytecode_caches(root):

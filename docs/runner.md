@@ -533,7 +533,8 @@ One policy applies to reports and CI:
   update `covers` or retire the surface. It does not make any receipt wrong.
 - `ct.py run` records the project files outside the tests folders that the
   test imports, read statically (`test_imports`, `test_imports_sha256`,
-  `test_imports_unresolved`). They do not make a receipt stale: the product
+  `test_imports_unresolved`); a test file Python may run is read as Python
+  whatever its name, one without an extension included. They do not make a receipt stale: the product
   fingerprint covers them. For a flow with a failure on record a change in
   them needs a person's approval ([approved rules](approved-rules.md)).
 - A receipt is stale when the shared test support changed: `ct.py run`
