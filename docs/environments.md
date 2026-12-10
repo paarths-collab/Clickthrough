@@ -132,7 +132,8 @@ the `run:` commands; the registry template has it as `env: []`.
   command is using this target". Run them again when the batch has finished.
 - **No unbounded waits.** Defaults: install 600 s, seed 120 s, reset 120 s,
   stop 30 s, health wait 60 s. A step that overruns, or is interrupted with
-  Ctrl-C, has its process group killed. Processes a step leaves running in its
+  Ctrl-C, SIGTERM or a closed terminal (SIGHUP, unless ignored as under
+  `nohup`), has its process group killed. Processes a step leaves running in its
   group after it exits are killed too, and the tool says so.
 - **No secrets on screen.** Step failures show the log tail through the pack's
   redaction. `personas` prints variable names and "set"/"empty"/"unset", never values.
