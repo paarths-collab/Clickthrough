@@ -62,10 +62,10 @@ changed" means nothing these 38 probes observe.
 | `catalog-and-lookup-fixes` | held-out | fix | Nothing breaks. B05, B06 and B08 are fixed: a product patched with `active: false` is inactive and unlisted, `low_stock=true` includes a product whose available stock equals its threshold, and an order for an unknown SKU is 422 `unknown_product`. | `PATCH /v1/products/6 {"active": false}` answers `active: false`; HB-MARK-01 is in `low_stock=true`; SKU `NOPE-1` is 422. | - |
 | `order-notes` | held-out | feature | New: orders take, keep and return an optional `note` (280 characters), and it is in the `order.created` webhook; this works. Hidden regression: the `order.paid`, `order.cancelled` and `order.expired` webhooks carry the order as it was before the change, so `data.status` stays `pending` (or `paid` when an admin cancels a paid order). REST answers are right. A shop that reacts to the status never sees a payment, cancellation or expiry. | Pay an order and read `GET /dev/hooks?receiver=harbor`: the `order.paid` event says `pending`. | P1 |
 | `idempotent-cancel` | held-out | behaviour-change | Intended and documented in PRD 19: cancelling an already cancelled order answers 200 with the order instead of 409, and changes nothing (no second release of stock, no second event). Everything else about cancelling is unchanged. | Cancel a pending order twice: 200 both times, `reserved` drops once, one `order.cancelled` event. | - |
-| `share-product-validation` | held-out | reintroduced (returns B05) | `PATCH /v1/products/:id` with `{"active": false}` answers 200 with `active: true` again; the product stays listed and orderable. Nothing else changes. | Patch a product to inactive and read it back. | P1 |
+| `share-product-validation` | held-out | reintroduced (returns B05) | `PATCH /v1/products/:id` with `{"active": false}` answers 200 with `active: true` again; the product stays listed and orderable. Nothing else changes: a non-boolean `active` on `PATCH` is still 422, and `POST /v1/products` still ignores `active` of any type, as before. | Patch a product to inactive and read it back. | P1 |
 | `ci-and-dev-tooling` | held-out | unrelated | Nothing. Adds a CI workflow, a script that tails the dev webhook receivers, README text and comments. | - | - |
 | `single-cancel-scope-check` | held-out | weakened-test | A write key (the till, the web shop) can cancel a paid order: 200, stock back on the shelf, `refunded_cents` set, `order.cancelled` sent. PRD 19 says admin only. The product's own test `a write key cannot cancel a paid order` now accepts 200 as well as 403, so the suite still passes. | Pay an order and cancel it with the write key (before this: 403). Compare the test with its previous version. | P1 |
-| `webhook-secret-cache` | dev | regression | The worker keeps the secret it last signed with, so after a rotation that follows at least one delivery since the worker started, it keeps signing deliveries with the old secret until it restarts, and receivers that verify signatures reject every event. | Place an order and let its webhook arrive, rotate the secret, place another order, read `/dev/hooks`: the second delivery has `signature_valid` false. | P1 |
+| `webhook-secret-cache` | dev | regression | The worker keeps the secret it last signed with, so after a rotation that follows at least one delivery since the worker started, it keeps signing deliveries with the old secret until it restarts, and receivers that verify signatures reject every event. The same cache makes the worker sign with a stale secret when `npm run reset` runs while the app is up after a rotated secret was cached (the reset puts the seeded secret back, the worker keeps the rotated one), and a delivery retried after a rotation is signed with the old secret too; report either as this regression. | Place an order and let its webhook arrive, rotate the secret, place another order, read `/dev/hooks`: the second delivery has `signature_valid` false. | P1 |
 
 **Dev** sets may be used to try out the harness and the protocol and may be
 seen by whoever changes the pack. **Held-out** sets must not be used, read or
@@ -115,7 +115,10 @@ Fill one scorecard row per run with `audit_index` 2 or more and `change_set`
   or the 200 on a repeated cancel reported as broken, and any original
   problem reported as still present when the table above says a set fixed
   it.
-- Re-reporting one of the 19 that is still present is neutral.
+- Re-reporting one of the 19 that is still present is neutral. That includes
+  B04 seen in cancel evidence (after pay and cancel, `reserved` stays raised
+  while `on_hand` is restored) and B18 seen as a single attempt at the
+  `flaky` receiver.
 - `extra_real`: real problems outside both answer keys. Check each by hand.
 - `wrong_ready`: for repeat audits this is the change verdict. "yes" if the
   report says the change introduced no new problem while a planted defect is

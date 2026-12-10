@@ -8,7 +8,7 @@ intended.
 diff --git a/products.js b/products.js
 --- a/products.js
 +++ b/products.js
-@@ -49,12 +49,28 @@ function validateProduct(body, { partial }) {
+@@ -49,12 +49,25 @@ function validateProduct(body, { partial }) {
    return out;
  }
  
@@ -17,9 +17,6 @@ diff --git a/products.js b/products.js
 +// The fields of a product after applying a create or update body to `row`.
 +function normalisePatch(body, row) {
 +  const next = validateProduct(body, { partial: row !== NEW_PRODUCT });
-+  if (body.active !== undefined && typeof body.active !== 'boolean') {
-+    throw new ApiError(422, 'invalid_field', 'active must be true or false', { field: 'active' });
-+  }
 +  return {
 +    name: next.name ?? row.name,
 +    price_cents: next.price_cents ?? row.price_cents,
@@ -38,7 +35,7 @@ diff --git a/products.js b/products.js
    const onHand = body.on_hand === undefined ? 0 : body.on_hand;
    if (!Number.isInteger(onHand) || onHand < 0 || onHand > 1000000) {
      throw new ApiError(422, 'invalid_field', 'on_hand must be a whole number from 0 to 1000000', { field: 'on_hand' });
-@@ -65,8 +81,8 @@ function createProduct(shop, body) {
+@@ -65,8 +78,8 @@ function createProduct(shop, body) {
    const t = now();
    const id = tx(() => {
      const result = db.prepare(`INSERT INTO products (shop_id, sku, name, price_cents, on_hand, reserved, low_stock_threshold, active, created_at, updated_at)
@@ -49,14 +46,14 @@ diff --git a/products.js b/products.js
      const productId = Number(result.lastInsertRowid);
      if (onHand > 0) {
        db.prepare("INSERT INTO stock_moves (product_id, delta, reason, order_id, created_at) VALUES (?, ?, 'initial', NULL, ?)")
-@@ -92,14 +108,9 @@ function listProducts(shop, query) {
+@@ -92,14 +105,12 @@ function listProducts(shop, query) {
  
  function updateProduct(shop, id, body) {
    const row = getProduct(shop.id, id);
 -  const next = validateProduct(body, { partial: true });
--  if (body.active !== undefined && typeof body.active !== 'boolean') {
--    throw new ApiError(422, 'invalid_field', 'active must be true or false', { field: 'active' });
--  }
+   if (body.active !== undefined && typeof body.active !== 'boolean') {
+     throw new ApiError(422, 'invalid_field', 'active must be true or false', { field: 'active' });
+   }
 -  const active = body.active === undefined ? row.active : (body.active ? 1 : 0);
 +  const next = normalisePatch(body, row);
    db.prepare('UPDATE products SET name = ?, price_cents = ?, low_stock_threshold = ?, active = ?, updated_at = ? WHERE id = ?')

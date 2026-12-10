@@ -206,7 +206,13 @@ probe('product_create', async () => {
     bad: [field(await post({ sku: 'TST-002', name: 'B', price_cents: -1 })), field(await post({ sku: 'TST-003', name: 'B', price_cents: '1500' })),
       field(await post({ sku: 'TST-004', price_cents: 100 }))],
     fractional: { status: frac.status, stored: (one("SELECT price_cents FROM products WHERE sku = 'FRAC-1'") || {}).price_cents ?? null },
-    fractional_controls: [field(await post({ sku: 'FRAC-2', name: 'F', price_cents: -5 })), field(await post({ sku: 'FRAC-3', name: 'F', price_cents: '1500' }))] };
+    fractional_controls: [field(await post({ sku: 'FRAC-2', name: 'F', price_cents: -5 })), field(await post({ sku: 'FRAC-3', name: 'F', price_cents: '1500' }))],
+    // `active` is not a create field: create ignores it, whatever its type.
+    active_on_create: [
+      await post({ sku: 'ACT-1', name: 'A', price_cents: 1, active: 'x' }),
+      await post({ sku: 'ACT-2', name: 'A', price_cents: 1, active: null }),
+      await post({ sku: 'ACT-3', name: 'A', price_cents: 1, active: false }),
+    ].map((res) => ({ ...field(res), active: res.data.active ?? null })) };
 });
 
 probe('product_list', async () => {

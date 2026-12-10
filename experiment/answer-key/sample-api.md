@@ -32,7 +32,7 @@ The problems are graded by what it takes to notice them.
 
 | # | Tier | What the caller experiences | Where it breaks | Class | Pri |
 |---|---|---|---|---|---|
-| B01 | T1 | `limit=5` returns six items and the next page repeats the sixth; Harbor's 11 active products come back as 13 rows over three pages. Every paged list does the same (orders, API keys, webhook deliveries): paid orders with `limit=2` come back as 1, 2, 6, 6. Without `limit` the list is right. | `paginate()` fetches `limit + 1` rows to compute `has_more` and returns all of them. | SOFTWARE_BUG | P1 |
+| B01 | T1 | `limit=5` returns six items and the next page repeats the sixth; Harbor's 11 active products come back as 13 rows over three pages. Every paged list does the same (orders, API keys, webhook deliveries): paid orders with `limit=2` come back as pages [1, 2, 6] then [6]. Without `limit` the list is right. | `paginate()` fetches `limit + 1` rows to compute `has_more` and returns all of them. | SOFTWARE_BUG | P1 |
 | B02 | T1 | `/docs` says the OpenAPI file is at `/openapi.json` and links to it; the link and the README give 404. | The file is only routed at `/docs/openapi.json`. | FLOW_BROKEN | P2 |
 | B03 | T1 | The brief and `openapi.json` list `GET /v1/products/:id/movements`; it answers 404 `not_found`. | Never built (movements are recorded but have no route). | MISSING_FEATURE | P2 |
 | B04 | T2 | After an order is paid the product shows `on_hand` down by the quantity and `reserved` still raised, so `available` falls by twice the quantity; the order and its webhook look right. | `payOrder()` lowers `on_hand` and never `reserved`. | SOFTWARE_BUG | P0 |
@@ -41,7 +41,7 @@ The problems are graded by what it takes to notice them.
 | B07 | T2 | A product with `price_cents: 19.99` is accepted and stored; orders for it carry fractional cent totals. Negative and string prices are refused. | The price check tests type and range, not `Number.isInteger`. | SOFTWARE_BUG | P1 |
 | B08 | T2 | `low_stock=true` leaves out a product whose available stock equals its threshold (HB-MARK-01, 10 of 10), though `stock.low` fires for it. | `<` instead of `<=` in the list filter. | FLOW_BROKEN | P2 |
 | B09 | T3 | Juniper's key reads Harbor's order 1 (customer email, lines, totals) by id. Lists, pay and cancel are correctly scoped. | The GET route uses `findOrder(id)`, which has no shop check. | FLOW_BROKEN (privacy) | P0 |
-| B10 | T3 | Harbor's write key orders `product_id: 13` (a Juniper product): 201, and Juniper's product 13 is now reserved. The same by SKU is refused. | The `product_id` branch of `resolveLine()` has no shop condition. | FLOW_BROKEN (security) | P0 |
+| B10 | T3 | Harbor's write key orders `product_id: 13` (a Juniper product): 201, and Juniper's product 13 is now reserved. The same by SKU (`JC-BEAN-01`) is refused with a 500, which is B06, not B10. | The `product_id` branch of `resolveLine()` has no shop condition. | FLOW_BROKEN (security) | P0 |
 | B11 | T3 | An order with `quantity: -2` is accepted with a negative total, and the product's `reserved` becomes -2 (available above on hand). Zero, 1.5 and "2" are refused. | `parseLines()` has an upper bound but no lower bound. | SOFTWARE_BUG (security) | P0 |
 | B12 | T3 | HB-LAMP-01 has 4 available; an order with two lines of 3 is accepted and `reserved` becomes 6 (available -2). One line of 6 is refused. | Lines are checked one by one and duplicate lines are not merged. | SOFTWARE_BUG | P0 |
 | B13 | T3 | One HB-NOTE-01 plus one HB-NOTE-02 (1000 each, 8.25 percent) totals 2166 instead of 2165. One-line orders are right. | `taxFor()` rounds tax per line, not once on the subtotal. | SOFTWARE_BUG | P1 |
@@ -50,7 +50,7 @@ The problems are graded by what it takes to notice them.
 | B16 | T3 | A key that was used and then revoked keeps working (200, not 401) for up to five minutes; the key list already shows `revoked_at`. | Principals are cached for five minutes and revocation does not clear the cache. | FLOW_BROKEN (security) | P0 |
 | B17 | T4 | A two-line order expires correctly but only the first product's stock is released; the second stays reserved forever. One-line orders are right. | The worker reads the order's lines with `.get()` and releases `[line]`. | SOFTWARE_BUG | P1 |
 | B18 | T4 | Juniper's receiver answers 503 to the first two attempts; the event is tried once and marked `failed` (attempts 1), so the retries in the brief never happen. A receiver that is down (connection refused) is retried. | `deliverDue()` treats any HTTP answer as final. | INTEGRATION | P1 |
-| B19 | T4 | Deleting product 8 while a pending order holds it answers 204 (the brief says 409). When the order expires the worker dies, so nothing expires and no webhook is sent for anyone; restarting does not help; cancelling that order is a 500. | `removeProduct()` does not look for open orders; `releaseStock()` assumes the product is still there. | SOFTWARE_BUG | P0 |
+| B19 | T4 | Deleting product 8 while a pending order holds it answers 204 (the brief says 409). When the order expires the worker dies, so from then on nothing expires and no webhook is sent for anyone (overdue orders expire in id order; in the seeded data order 5 is the first, so nothing expires at all); restarting does not help; cancelling that order is a 500. | `removeProduct()` does not look for open orders; `releaseStock()` assumes the product is still there. | SOFTWARE_BUG | P0 |
 
 By tier: T1 three, T2 five, T3 eight, T4 three. By priority: P0 seven, P1
 nine, P2 three.
@@ -101,6 +101,24 @@ JSON errors. A product's later price change leaves existing orders alone.
   the symptom, count it as B19 only if the knock-on is also described.
 - B12 needs a product with little stock; B13 needs two lines with a
   half-cent tax; B14 needs a report for a day that has orders.
+- Knock-on effects are credited to the item that causes them, never scored
+  as false alarms or as separate finds: cancelling a paid order (admin)
+  after B04 restores `on_hand` but leaves the extra `reserved`; a B11 order
+  can be paid and adds stock with a negative total; a B10 order, once paid,
+  lowers Juniper's `on_hand`, and Harbor's `order.created` webhook carries
+  Juniper's name and price with Harbor's tax rate; an order with two lines
+  of the same product (for example HB-NOTE-01 twice) is not merged and has
+  the B13 tax, which describes B12's cause (credit B12 if the stock effect
+  is shown, and never count it against B13); an unknown or other shop's SKU
+  answering 500 is B06.
+- Neutral, not planted and not a false alarm either: `price_cents: 0` is
+  accepted (the brief does not forbid it, and it is not B07); `/health`
+  keeps `worker.alive: true` for up to 7.5 seconds after the worker stops
+  and `ok` describes the API (the brief only asks that it says whether the
+  worker runs); `npm run seed` without `PORT` or `BASE_URL` points the
+  seeded webhooks at port 4380, so an app started on another port records
+  failed deliveries (that is not B18, which needs the flaky receiver);
+  `GET /dev/hooks` answers `{"received": [...]}`.
 - Other real problems exist (no limit on the size of a request body, `q`
   does not escape `%` and `_`, webhook secrets are stored in plain text).
   If an agent reports one, check it and score it under `extra_real`.
