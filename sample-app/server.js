@@ -25,12 +25,17 @@ function readBody(req) {
   });
 }
 
-function currentUser(req) {
+function sessionId(req) {
   const match = /(?:^|;\s*)sid=([a-f0-9]+)/.exec(req.headers.cookie || '');
-  if (!match) return null;
+  return match ? match[1] : null;
+}
+
+function currentUser(req) {
+  const sid = sessionId(req);
+  if (!sid) return null;
   return db.prepare(
     'SELECT u.id, u.email, u.name FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.sid = ?'
-  ).get(match[1]) || null;
+  ).get(sid) || null;
 }
 
 function startSession(userId) {
@@ -49,16 +54,17 @@ async function api(req, res, url) {
     if (!body.password || body.password.length < 8) {
       return json(res, 400, { error: 'Password must be at least 8 characters.' });
     }
-    if (db.prepare('SELECT id FROM users WHERE email = ?').get(body.email)) {
+    const email = body.email.toLowerCase();
+    if (db.prepare('SELECT id FROM users WHERE email = ?').get(email)) {
       return json(res, 409, { error: 'That email is already registered.' });
     }
     const info = db.prepare('INSERT INTO users (email, name, password) VALUES (?, ?, ?)')
-      .run(body.email, body.name || body.email.split('@')[0], hashPassword(body.password));
+      .run(email, body.name || email.split('@')[0], hashPassword(body.password));
     return json(res, 201, { id: Number(info.lastInsertRowid) });
   }
 
   if (route === 'POST /api/login') {
-    const user = db.prepare('SELECT * FROM users WHERE email = ?').get(body.email || '');
+    const user = db.prepare('SELECT * FROM users WHERE email = ?').get(String(body.email || '').toLowerCase());
     if (!user || !verifyPassword(body.password || '', user.password)) {
       return json(res, 401, { error: 'Wrong email or password.' });
     }
@@ -69,7 +75,7 @@ async function api(req, res, url) {
   if (!user) return json(res, 401, { error: 'Not logged in.' });
 
   if (route === 'POST /api/logout') {
-    db.prepare('DELETE FROM sessions WHERE user_id = ?').run(user.id);
+    db.prepare('DELETE FROM sessions WHERE sid = ?').run(sessionId(req));
     return json(res, 200, { ok: true }, { 'Set-Cookie': 'sid=; Path=/; Max-Age=0' });
   }
 
@@ -108,6 +114,10 @@ async function api(req, res, url) {
   // ---- tasks --------------------------------------------------------------
   if (route === 'POST /api/tasks') {
     if (!body.title || !body.title.trim()) return json(res, 400, { error: 'Title is required.' });
+    if (body.project_id != null
+      && !db.prepare('SELECT id FROM projects WHERE id = ? AND owner_id = ?').get(body.project_id, user.id)) {
+      return json(res, 404, { error: 'Project not found.' });
+    }
     const info = db.prepare('INSERT INTO tasks (project_id, title) VALUES (?, ?)')
       .run(body.project_id ?? null, body.title.trim());
     return json(res, 201, { id: Number(info.lastInsertRowid), title: body.title.trim() });

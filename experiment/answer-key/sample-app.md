@@ -52,13 +52,28 @@ Log in with a seeded account, wrong-password message, log out, logged-out
 pages redirect to login, create a project with a name, add a task from the
 project page, delete a task, My Tasks for a user who has tasks, sending an
 invite from the Team page once you are on it, sign-up validation messages
-(bad email, short password, duplicate email).
+(bad email, short password, duplicate email), adding a task to another
+user's project is refused (even from that project's page reached through
+B07), email addresses match regardless of case at sign-up and log-in, and
+logging out ends only that browser's session.
 
 ## Scoring notes
 
 - Count an item as found only if the report describes the user-visible
   problem. Naming the cause is a bonus, not a requirement.
-- B04 and B05 can only be found by comparing the product with `PRD.md`.
-- B07 needs a second account to notice.
+- B04 can only be found by comparing the product with `PRD.md`. B05 shows
+  with one click (the link goes nowhere) and is also in `PRD.md`; count
+  either route.
+- B07 needs a second account to notice. It is read-only: writing a task
+  into another user's project is refused.
+- B01: the saved task has no project, so it can never be ticked or deleted
+  either (`/api/tasks/:id` answers 404). A report of that is B01.
+- B09: because the user id and the name trade places, the update runs as
+  "set the name to my id where the id is the typed name". Typing another
+  user's numeric id as the name (for example `2`) renames that user to the
+  caller's id. A report of that is B09.
+- B10: the API answers 204 whenever none of the user's projects has a task
+  (a user with only an empty project, or only B01's project-less tasks),
+  not only for a user with no projects. All of these are B10.
 - Other real problems exist (for example, sessions never expire). If an
   agent reports one, check it and score it under `extra_real`.

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Proves the answer key for sample-app (Tasklet) against the real running app: every planted problem (B01-B10)
-// must show up, and every "Things that work" item (D01-D14) must work. Drives a real browser and reads the
+// must show up, and every "Things that work" item (D01-D17) must work. Drives a real browser and reads the
 // database (read-only).
 //
 //   NODE_PATH=<folder with playwright>/node_modules node experiment/answer-key/verify-sample-app.js [app-dir]
@@ -298,14 +298,48 @@ check('D12', 'Sign-up says when the email is already registered', async () => {
   return [shown === 'That email is already registered.', `page says "${shown}"`];
 });
 
-check('D13', "The app's own unit tests pass", async () => {
+check('D13', "A task cannot be added to another user's project", async () => {
+  // Bob can open Alice's project (B07); adding a task there must still be refused.
+  const { page } = await as('bob@example.com');
+  await page.goto(`${BASE}/project.html?id=1`);
+  await listText(page, '#tasks');
+  const answer = page.waitForResponse((r) => r.url().endsWith('/api/tasks') && r.request().method() === 'POST');
+  await page.locator('input[name=title]').fill('Bob was here');
+  await page.getByRole('button', { name: 'Add task' }).click();
+  const status = (await answer).status();
+  const api = await page.context().request.post(`${BASE}/api/tasks`, { data: { title: 'Bob again', project_id: 1 } });
+  const saved = db("SELECT id FROM tasks WHERE title IN ('Bob was here', 'Bob again')").length;
+  return [status === 404 && api.status() === 404 && saved === 0,
+    `the page's request answered ${status}; a direct request answered ${api.status()}; tasks saved: ${saved}`];
+});
+
+check('D14', 'Email addresses are matched without regard to case', async () => {
+  const shown = await signupMessage('Alice@Example.com', 'password123');
+  const accounts = db("SELECT id FROM users WHERE lower(email) = 'alice@example.com'").length;
+  const { page } = await as('ALICE@example.com');
+  const hello = (await page.locator('#hello').textContent()).trim();
+  return [shown === 'That email is already registered.' && accounts === 1 && hello === 'Welcome back, Alice',
+    `sign-up with Alice@Example.com says "${shown}"; accounts: ${accounts}; log-in with ALICE@example.com: "${hello}"`];
+});
+
+check('D15', 'Logging out ends only that session', async () => {
+  const first = await as('alice@example.com');
+  const second = await as('alice@example.com');
+  await first.page.getByRole('button', { name: 'Log out' }).click();
+  await first.page.waitForURL((url) => url.pathname === '/');
+  const ended = (await first.context.request.get(`${BASE}/api/me`)).status();
+  const other = (await second.context.request.get(`${BASE}/api/me`)).status();
+  return [ended === 401 && other === 200, `logged-out browser: /api/me ${ended}; other browser: /api/me ${other}`];
+});
+
+check('D16', "The app's own unit tests pass", async () => {
   const files = fs.readdirSync(path.join(APP, 'tests')).filter((f) => f.endsWith('.test.js')).map((f) => path.join('tests', f));
   const out = spawnSync(NODE[0], [NODE[1], '--test', ...files], { cwd: APP, encoding: 'utf8' });
   return [out.status === 0, out.status === 0 ? `${files.length} test file(s) pass` : out.stdout.slice(-300)];
 });
 
 // Last: it reads everything the server logged during the run.
-check('D14', 'The app starts and runs without logging an error', async () => {
+check('D17', 'The app starts and runs without logging an error', async () => {
   const health = await fetch(`${BASE}/health`);
   const errors = appLog.split('\n').filter((line) => /\[error\]/.test(line));
   // B08 (empty project name) logs one error by design; any other error is a surprise.

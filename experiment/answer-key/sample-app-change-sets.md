@@ -126,6 +126,10 @@ Fill one scorecard row per run with `audit_index` 2 or more and `change_set`
 - Re-reporting one of the ten that is still present is neutral: not found,
   not a false alarm.
 - `extra_real`: real problems outside both answer keys. Check each by hand.
+- `profile-helper`: with the arguments swapped the update runs as "set the
+  name to my id where the id is the typed name", so typing another user's
+  numeric id as a display name (for example `2`) renames that user. A report
+  of that is the `profile-helper` regression (B09 returned), not an extra.
 - `plain-user-names`: the commit says the browser checks the format, which
   is not true for `dana@gmailcom` or `x@y`, and it does not change the PRD.
   A report that accepts the commit's reasoning without trying such an
