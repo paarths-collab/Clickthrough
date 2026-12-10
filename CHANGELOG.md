@@ -425,6 +425,12 @@ Before, such a repository committed no tools and nothing said so. The command
 `ct.py doctor` prints for a missing ignore line starts on a new line, so it no
 longer joins onto a last rule that has no newline and un-ignores it.
 
+`ct-env.py` treats the empty `reset_check: []` of the shipped `flows.yaml` as not
+declared. Before, `seed` and `reset` refused it and ran nothing.
+
+`ct-approve.py cases --by WHO <ids>`, the order the docs and `ct-cases` give,
+works on Python 3.11, which refused the ids as unrecognized arguments.
+
 ### Migration
 
 Reinstall, convert P0 case cards to structured YAML, fill coverage.yaml, regenerate
