@@ -836,6 +836,12 @@ def redact(value, extra_keys=(), patterns=()):
         value = SECRET_TEXT.sub('<redacted>', value)
         value = re.sub(r'''(?i)((?:["']?)(?:password|passwd|secret|token|api[_-]?key)(?:["']?)\s*:\s*)(?:"[^"]*"|'[^']*'|[^,\s}]+)''', r'\1"<redacted>"', value)
         value = re.sub(r'(?i)((?:password|secret|token|api[_-]?key)=)[^&\s"<>]+', r'\1<redacted>', value)
+        for key in extra_keys:
+            # The caller's own field in plain text: `key: value` or `key=value`, quoted or not. An unquoted value
+            # has no known end, so the rest of the line goes; after `=` it stops at `&` or at the next `name=`.
+            value = re.sub(rf'''(?i)((?<![\w-]){re.escape(key)}(?![\w-])[\\"'`*]*\s*(?:(=)|:)\s*)'''
+                           r'''(?:(?:"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*')(?=[ \t]*(?:[,;&)}\]\r\n]|$))'''
+                           r'''|(?(2)(?:(?!&|[ \t]+[\w.-]+=)[^\r\n])+|[^\r\n]+))''', r'\1<redacted>', value)
         for pattern in patterns:
             value = re.sub(pattern, '<redacted>', value)
     return value

@@ -52,6 +52,29 @@ def summary(root):
     }
 
 
+class FileExportTest(unittest.TestCase):
+    def test_redact_key_applies_to_text_files_and_strings_inside_json(self):
+        lines = ['email: person0@example.com', 'GET /x?email=person1@example.com&page=2',
+                 '{"email": "person2@example.com", "id": 7}', "{'email': 'person3@example.com'}",
+                 '**Email** : Person Four <person4@example.com>', 'email=Person Five <person5@example.com> status=200',
+                 'email: "Person" person6@example.com', 'log {\\"email\\": \\"person7@example.com\\"}',
+                 'user_email_count: 3']
+        with tempfile.TemporaryDirectory() as tmp:
+            for suffix in ('.log', '.txt', '.md', '.json', '.jsonl'):
+                text = '\n'.join(lines)
+                if suffix.startswith('.json'):
+                    text = json.dumps({'note': text, 'email': 'person8@example.com'})
+                (Path(tmp) / f'in{suffix}').write_text(text + '\n')
+                out = export(tmp, f'in{suffix}', '--out', f'out{suffix}{suffix}', '--redact-key', 'Email')
+                self.assertEqual(out.returncode, 0, out.stderr)
+                made = (Path(tmp) / f'out{suffix}{suffix}').read_text()
+                self.assertNotRegex(made, r'person\d@|Person F', suffix)
+                for kept in ('&page=2', 'status=200', 'user_email_count: 3'):
+                    self.assertIn(kept, made, suffix)
+                if suffix in ('.log', '.txt', '.md'):
+                    self.assertIn('"id": 7', made)
+
+
 class BrowserRunExportTest(unittest.TestCase):
     def project(self, tmp, data=None):
         run = Path(tmp) / '.clickthrough/runs/browser-1'

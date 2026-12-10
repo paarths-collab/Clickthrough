@@ -832,7 +832,12 @@ python3 .clickthrough/bin/ct.py export .clickthrough/runs/RUN_ID/evidence/reques
 
 Comparisons include changed statuses, removed flows and the next action. Export
 redacts credential keys recursively and known credential patterns; add
-`--redact-key` or `--redact-pattern` for project-specific fields. It copies only
+`--redact-key` or `--redact-pattern` for project-specific fields. In text
+(`.txt`, `.log`, `.md` and strings inside JSON), `--redact-key email` replaces
+the value in `email: value` and `email=value`, with or without quotes: a quoted
+value alone, otherwise the rest of the line (after `=`, up to `&` or the next
+`name=`). It does not recognise other layouts, such as a table, XML or a value
+spread over several lines; use `--redact-pattern` for those. It copies only
 `.json`, `.jsonl`, `.txt`, `.log` and `.md` files: screenshots, recordings, traces
 and report pages stay private. It never overwrites an existing file.
 
