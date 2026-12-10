@@ -1162,6 +1162,8 @@ def command_binding(root, command, test_file, interpreters=(), kind=None):
         # The test file itself is the program; its arguments are its own. Its first line names the interpreter:
         # for Python, the options there must be ones the `python3 FILE` shape accepts.
         shebang = _shebang(root / test_file)
+        # What to change when the first line keeps the run from binding: the line, not the command.
+        fix = f'change the first line of {test_file} to `#!/usr/bin/env python3`, or run it as `python3 {test_file}`'
 
         def system_program(word):
             # The kernel runs the path the first line gives (a relative one from the working folder): like a
@@ -1172,36 +1174,41 @@ def command_binding(root, command, test_file, interpreters=(), kind=None):
         if via_env:
             if not system_program(shebang[0]):
                 return (f'{shebang[0]!r} on the first line of {test_file} is a program given with a path outside '
-                        f'{" and ".join(SHEBANG_FOLDERS)}, which is whatever that file does')
+                        f'{" and ".join(SHEBANG_FOLDERS)}, which is whatever that file does; {fix}')
             if any(c in _shebang_line(root / test_file) for c in '$\\'):
                 # env -S expands ${NAME} from the environment and reads \ escapes, which can add an option or a
                 # script that the words here do not show.
                 return (f'the first line of {test_file} has $ or \\, which env -S expands into words the gate '
-                        'cannot read')
+                        f'cannot read; {fix}')
             # env there runs the interpreter with the environment it is given: it may set only what a leading env
             # on the command line may, and take no option that drops variables (-u, -i), such as the run's own
             # PYTHONPYCACHEPREFIX.
-            shebang, reason = _shebang_env(shebang[1:])
+            words_after, reason = _shebang_env(shebang[1:])
             if reason:
-                return f'{reason} (on the first line of {test_file})'
+                return f'{reason} (on the first line of {test_file}); {fix}'
+            shebang = words_after
         if not shebang or not PYTHON_NAME.fullmatch(Path(shebang[0]).name):
             # Any other program there (`#!/bin/sh`) may start Python again with options or variables that change
             # what code runs (`exec python3 -E "$0"`), which no check here can read.
-            return (f'the first line of {test_file} does not name Python, so it is not checked; give it a Python '
-                    'first line or run it with its runner (node FILE ...)')
+            runner_name = Path(shebang[0]).name if shebang else None
+            if runner_name in FIRST_LINE_RUNNERS:
+                return (f'the first line of {test_file} names {runner_name}, not Python, so it is not checked; run it '
+                        f'as `{runner_name} {test_file}`')
+            return (f'the first line of {test_file} does not name Python, so it is not checked; if it is a Python '
+                    f'test, {fix}; otherwise run it with its runner (`bash {test_file}`, `node {test_file}` ...)')
         if not ((via_env and '/' not in shebang[0]) or system_program(shebang[0])):
             # env looks a name without a path up on PATH, as the command line does for `python3`.
+            where = ' (a name without a path there is a file in the working folder)' if '/' not in shebang[0] else ''
             return (f'{shebang[0]!r} on the first line of {test_file} is a program outside '
-                    f'{" and ".join(SHEBANG_FOLDERS)} (a name without a path there is a file in the working folder), '
-                    'which is whatever that file does; use `#!/usr/bin/env python3`')
+                    f'{" and ".join(SHEBANG_FOLDERS)}{where}, which is whatever that file does; {fix}')
         args = shebang[1:] + [test_file]
         index, reason = script('python', args, Path(shebang[0]).name)
         if reason:
-            return f'{reason} (on the first line of {test_file})'
+            return f'{reason} (on the first line of {test_file}); {fix}'
         if index != len(args) - 1:
             # Words after the interpreter come before the test file: the first that is not an option is the
             # script Python runs, and the test file is only its argument.
-            return f'{args[index]!r} on the first line of {test_file} is what Python runs, not {test_file}'
+            return f'{args[index]!r} on the first line of {test_file} is what Python runs, not {test_file}; {fix}'
         return None
     if program in QUICK_CHECK_SCRIPTS and allowed_programs is None:
         kind['quick_check'] = quick_check_binds(root, words[0], rest, same)
@@ -1331,6 +1338,10 @@ def _starts_python_on_itself(path, test_file):
     itself = r'(?:\$0|\$\{0\}|\$\{BASH_SOURCE(?:\[0\])?\}|\$BASH_SOURCE|' + own + ')'
     return re.search(r'(?<![\w./-])(?:\S*/)?(?:python|pypy)[\d.]*(?:\s+(?:-\S*|"-[^"]*"))*\s+(["\']?)' + itself
                      + r'\1(?![\w./-])', text) is not None
+
+
+# Programs a test file's first line may name that ct.py run binds as `PROGRAM FILE` (docs/runner.md).
+FIRST_LINE_RUNNERS = ('bash', 'sh', 'zsh', 'node', 'bun', 'ruby', 'perl', 'tsx', 'ts-node')
 
 
 # The folders a test file's `#!` first line may name its interpreter (or env) in: system folders, not the project.

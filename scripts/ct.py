@@ -429,8 +429,9 @@ def main():
         print(f'Clickthrough: warning: {binding_problem}, so a pass will not count toward READY. Unset '
               f'{", ".join(inherited)} and run again ({BINDING_DOC})', file=sys.stderr)
     elif not names_test and not args.suite_command and command_names_file(root, command, flow.get('test_file')):
+        what = 'the test file\'s first line' if 'first line of' in binding_problem else 'the command'
         print(f'Clickthrough: warning: the command runs flow {args.flow}\'s test_file {flow.get("test_file")} in a form '
-              f'the gate does not bind ({binding_problem}), so a pass will not count toward READY. Change the command '
+              f'the gate does not bind ({binding_problem}), so a pass will not count toward READY. Change {what} '
               f'as that says; the accepted command shapes are in {BINDING_DOC}', file=sys.stderr)
     elif not names_test and not args.suite_command:
         print(f'Clickthrough: warning: the command does not name flow {args.flow}\'s test_file {flow.get("test_file")} '

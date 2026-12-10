@@ -375,6 +375,23 @@ class RealReceiptTest(unittest.TestCase):
                         data['verdict'])
         self.assertFalse(any('does not name the flow' in w for w in data['warnings']), data['warnings'])
 
+    def test_a_test_file_whose_first_line_is_refused_is_told_to_change_that_line(self):
+        # The command (the test file run as its own program) is fine; its first line gives -I.
+        test = self.root / 'clickthrough-tests/F1.py'
+        test.write_text('#!/usr/bin/env -S python3 -I\n' + test.read_text())
+        test.chmod(0o755)
+        out = self.run_command('clickthrough-tests/F1.py')
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertIn("Change the test file's first line as that says", out.stderr)
+        self.assertIn('change the first line of clickthrough-tests/F1.py to `#!/usr/bin/env python3`', out.stderr)
+        self.assertNotIn('Change the command', out.stderr)
+        code, data = self.gate()
+        self.assertEqual(code, 2, data)
+        self.assertTrue(data['verdict'].endswith("; change the command or the test file's first line as that says and "
+                                                 "rerun them)"), data['verdict'])
+        self.assertTrue(any("Change the test file's first line as that says" in w for w in data['warnings']),
+                        data['warnings'])
+
     def test_a_pass_from_a_command_that_does_not_run_the_flows_test_file_is_not_ready(self):
         # The flow keeps test_file F1.py, but the command runs another, trivial file.
         out = self.run_command(sys.executable, self.TRIVIAL)
@@ -997,7 +1014,23 @@ class CommandNamesTestFileTest(unittest.TestCase):
                     # (`exec python3 -E "$0"` in a polyglot), so the run is left unbound.
                     test.write_text(line + '\nprint(1)\n')
                     reason = command_binding(root, ['clickthrough-tests/F1.py'], 'clickthrough-tests/F1.py')
-                    self.assertIn('does not name Python', reason or '')
+                    self.assertIn('not Python' if line.endswith(('sh', 'node')) else 'does not name Python', reason or '')
+                    # The hint names the runner the first line names, which binds as `RUNNER FILE`.
+                    runner = {'#!/bin/sh': 'sh', '#!/usr/bin/env node': 'node',
+                              '#!/usr/bin/env -S TZ=UTC sh': 'sh'}.get(line)
+                    if runner:
+                        self.assertTrue(reason.endswith(f'run it as `{runner} clickthrough-tests/F1.py`'), reason)
+                    else:
+                        self.assertIn('change the first line of clickthrough-tests/F1.py to `#!/usr/bin/env python3`',
+                                      reason)
+            for line, runner in (('#!/usr/bin/env bash', 'bash'), ('#!/bin/zsh -e', 'zsh')):
+                with self.subTest(line=line):
+                    shell = root / 'clickthrough-tests/F3.sh'
+                    shell.write_text(line + '\necho ok\n')
+                    reason = command_binding(root, ['clickthrough-tests/F3.sh'], 'clickthrough-tests/F3.sh')
+                    self.assertTrue(reason.endswith(f'run it as `{runner} clickthrough-tests/F3.sh`'), reason)
+                    self.assertNotIn('Python first line', reason)
+                    self.assertIsNone(command_binding(root, [runner, 'clickthrough-tests/F3.sh'], 'clickthrough-tests/F3.sh'))
             for program in ('sh', 'bash', 'zsh'):
                 with self.subTest(program=program):
                     self.assertIn('run it with python3', command_binding(
@@ -1077,6 +1110,12 @@ class CommandNamesTestFileTest(unittest.TestCase):
                     self.assertIsNotNone(reason, line)
                     self.assertIn(word, reason)
                     self.assertIn('first line', reason)
+                    # The line is what to change, and the reason says to what.
+                    self.assertTrue(reason.endswith('change the first line of clickthrough-tests/F1.py to '
+                                                    '`#!/usr/bin/env python3`, or run it as `python3 '
+                                                    'clickthrough-tests/F1.py`'), reason)
+                    # Only a name without a path is looked for in the working folder.
+                    self.assertEqual('a name without a path' in reason, line in ('#!python3',), reason)
             # The interpreter running ct.py binds by its path, as on the command line.
             test.write_text(f'#!{sys.executable}\nprint(1)\n')
             self.assertIsNone(command_binding(root, ['clickthrough-tests/F1.py'], 'clickthrough-tests/F1.py'))

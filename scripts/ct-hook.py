@@ -261,8 +261,8 @@ def evaluate(root, here):
         parts = []
         if unbound:
             parts.append('passes from a command that is not bound to the flow\'s test file: ' + short(unbound)
-                         + ' (run `' + tool(root, here, 'ct-check.py') + '` for the reason; change the command as it '
-                         'says and rerun them)')
+                         + ' (run `' + tool(root, here, 'ct-check.py') + '` for the reason; change the command, or the '
+                         'test file\'s first line, as it says and rerun them)')
         if env_unbound:
             parts.append('passes run in an environment that sets a variable that can load other code before the '
                          'test: ' + short(env_unbound) + ' (run `' + tool(root, here, 'ct-check.py') + '` for the '

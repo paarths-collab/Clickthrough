@@ -1104,7 +1104,9 @@ def main():
                             refused_form[fid] = redact(binding)
                             warn(f"{fid}: pass ran {command_unbound[fid]!r}, which names the flow's test file "
                                  f"{receipt.get('test_file')} in a form the gate does not bind ({redact(binding)}); it "
-                                 f"does not show that test passed. Change the command as that says ({BINDING_DOC})")
+                                 f"does not show that test passed. Change "
+                                 + ("the test file's first line" if "first line of" in str(binding) else "the command")
+                                 + f" as that says ({BINDING_DOC})")
                         else:
                             warn(f"{fid}: pass ran {command_unbound[fid]!r}, which does not name the flow's test file "
                                  f"{receipt.get('test_file')} in a form the gate binds ({redact(binding)}); it does not "
@@ -1989,7 +1991,10 @@ def main():
                 ids = sorted(refused_form)
                 parts.append("passes from a command that names the flow's test file in a form the gate does not bind: "
                              + "; ".join(f"{fid} ({refused_form[fid]})" for fid in ids[:5])
-                             + (" ..." if len(ids) > 5 else "") + "; change the command as that says and rerun them")
+                             + (" ..." if len(ids) > 5 else "") + "; change "
+                             + ("the command or the test file's first line" if any("first line of" in str(refused_form[i])
+                                                                                   for i in ids) else "the command")
+                             + " as that says and rerun them")
             if env_unbound:
                 names = sorted({v for why in env_unbound.values() for v in re.findall(r"\b[A-Z_][A-Z0-9_]+\b", why.split(
                     " sets ", 1)[-1].split(", which", 1)[0])})

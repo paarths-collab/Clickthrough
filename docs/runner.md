@@ -277,6 +277,11 @@ Python running `ct.py`, and a file of bare words only (`true`, `ls`) does not
 count; a file in newer syntax is found by a line that starts Python on the file
 itself (`python3 ... "$0"`, `"${BASH_SOURCE[0]}"` or the file's own path). Limit:
 a polyglot in newer syntax that builds that line from variables is not seen. Run a Python test with `python3 FILE` or give it a Python first line.
+A test in another language whose first line names its runner (`#!/usr/bin/env
+bash`) binds as `bash FILE`, which the warning names. When the first line keeps
+a run from binding, the runner's warning, the gate and the Stop hook say to
+change that line (to `#!/usr/bin/env python3`, or to run the file as `python3
+FILE`), not the command.
 The kernel runs the program that line names with its words and then the test
 file, so a word there that is not an option (`#!/usr/bin/env -S python3
 .cache/run.py`) is the script Python runs, and the test file only its
