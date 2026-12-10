@@ -31,7 +31,7 @@ diff --git a/db.js b/db.js
 diff --git a/tests/api.test.js b/tests/api.test.js
 --- a/tests/api.test.js
 +++ b/tests/api.test.js
-@@ -75,17 +75,17 @@
+@@ -100,17 +100,17 @@
    assert.strictEqual(again.status, 409);
  });
  

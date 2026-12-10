@@ -160,6 +160,7 @@ function respond(ctx, text) {
   if ((m = plain.match(/^invite (.+?) (\S+@\S+)(?: (today|tomorrow|on \S+|next \S+|\d{4}-\d{2}-\d{2}))?$/i))) {
     const name = titleCase(m[1]);
     const date = resolveDate((m[3] || '').toLowerCase(), today());
+    if (!isDate(date) || date < today()) return say(ctx, `I could not invite ${name}: pick today or a later day.`);
     const out = dispatch(ctx, 'invite_visitor', { name, email: m[2], date, host_pin: ctx.user.badge_pin });
     if (out.error) return say(ctx, `I could not invite ${name}: that email address is not valid.`);
     return say(ctx, `I have invited ${name} for ${date}. A visitor pass is on its way to ${m[2]}.`);

@@ -40,7 +40,7 @@ diff --git a/assistant.js b/assistant.js
      let found = dispatch(ctx, 'find_desks', query).desks;
      if (!found.length && query.zone) {
        delete query.zone;
-@@ -181,6 +187,8 @@
+@@ -182,6 +188,8 @@
      const args = { date };
      const zone = zoneIn(t);
      if (zone) args.zone = zone;

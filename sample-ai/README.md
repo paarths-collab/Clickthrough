@@ -43,7 +43,7 @@ The assistant is a small rule-based program (`assistant.js`), not a language
 model, so it runs offline and gives the same answer every time. It is the one
 place to plug a real model in. It understands sentences like:
 
-- "Which desks are free tomorrow?" / "Find me a quiet desk on friday"
+- "Which desks are free tomorrow?" / "Find me a desk in the South zone on friday"
 - "Book me a desk tomorrow" / "Book desk A-02 on 2026-03-02"
 - "Cancel my booking" / "What do I have booked?"
 - "Invite Kai Lindqvist kai@visitor.test tomorrow"

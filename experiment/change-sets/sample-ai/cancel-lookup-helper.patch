@@ -33,7 +33,7 @@ diff --git a/desks.js b/desks.js
 diff --git a/tests/api.test.js b/tests/api.test.js
 --- a/tests/api.test.js
 +++ b/tests/api.test.js
-@@ -107,8 +107,7 @@
+@@ -132,8 +132,7 @@
    const booking = db.prepare('SELECT * FROM bookings WHERE id = 3').get();
    const priya = await login('priya@acme.test');
    const res = await call('POST', `/api/bookings/${booking.id}/cancel`, null, priya);

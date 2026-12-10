@@ -3,6 +3,7 @@ const test = require('node:test');
 const assert = require('node:assert');
 const { spawn, spawnSync } = require('node:child_process');
 const fs = require('node:fs');
+const net = require('node:net');
 const os = require('node:os');
 const path = require('node:path');
 const { DatabaseSync } = require('node:sqlite');
@@ -10,10 +11,9 @@ const { today, addDays, isoWeek } = require('../lib');
 
 const root = path.join(__dirname, '..');
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'deskmate-test-'));
-const PORT = String(4360 + Math.floor(Math.random() * 10));
-const env = { ...process.env, PORT, DESKMATE_DB: path.join(dir, 'test.db') };
-const base = `http://localhost:${PORT}`;
+const env = { ...process.env, DESKMATE_DB: path.join(dir, 'test.db') };
 const node = [process.execPath, '--disable-warning=ExperimentalWarning'];
+let base;
 let server;
 let db;
 
@@ -34,14 +34,39 @@ async function login(email) {
   return res.cookie;
 }
 
+// A port nothing is listening on, chosen by the system.
+function sparePort() {
+  return new Promise((resolve, reject) => {
+    const probe = net.createServer().once('error', reject).listen(0, () => {
+      const { port } = probe.address();
+      probe.close(() => resolve(port));
+    });
+  });
+}
+
+// Starts the web app; false if it stopped before saying it listens (for example, the port was taken meanwhile).
+async function startServer() {
+  env.PORT = String(await sparePort());
+  base = `http://localhost:${env.PORT}`;
+  server = spawn(node[0], [node[1], path.join(root, 'server.js')], { env, stdio: ['ignore', 'pipe', 'ignore'] });
+  let output = '';
+  let exited = false;
+  server.stdout.on('data', (chunk) => { output += chunk; });
+  server.once('exit', () => { exited = true; });
+  for (let i = 0; i < 50 && !exited; i += 1) {
+    if (output.includes(base)) {
+      try { if ((await fetch(`${base}/health`)).ok) return true; } catch { /* not up yet */ }
+    }
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  server.kill();
+  return false;
+}
+
 test.before(async () => {
   spawnSync(node[0], [node[1], path.join(root, 'seed.js')], { env });
   db = new DatabaseSync(env.DESKMATE_DB, { readOnly: true });
-  server = spawn(node[0], [node[1], path.join(root, 'server.js')], { env, stdio: 'ignore' });
-  for (let i = 0; i < 50; i += 1) {
-    try { if ((await fetch(`${base}/health`)).ok) return; } catch { /* not up yet */ }
-    await new Promise((resolve) => setTimeout(resolve, 100));
-  }
+  for (let attempt = 0; attempt < 3; attempt += 1) if (await startServer()) return;
   throw new Error('server did not start');
 });
 
