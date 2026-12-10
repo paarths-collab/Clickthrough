@@ -345,7 +345,10 @@ test named `F002.js` leaves the run unbound (docs/runner.md), since what it impo
 other file Python reads that this Python cannot parse (a helper in newer
 syntax, or a shell script without an extension), or that is larger than 4 MB, is listed in
 `test_imports_unresolved`. A subprocess is not listed: it is how a test drives the product from
-outside. Either way what such a file loads is not hashed, so a change there is
+outside. A shell test is not read for imports: one that names Python does not
+bind (docs/runner.md), but only the test file itself is read for that word,
+not a script it runs with `.` or `source`, so a sourced helper that starts
+Python with options of its own is not seen. Either way what such a file loads is not hashed, so a change there is
 not held. A module name that could
 mean several project files counts as all of them, except a standard-library
 name (`json`, `logging`, `http`): a project file of that name counts only at

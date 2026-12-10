@@ -1747,6 +1747,20 @@ class CommandNamesTestFileTest(unittest.TestCase):
                                   'pytest test t.py\npython3 -E t.py\n')
             self.assertIn('which the gate cannot check', command_binding(root, ['bash', F], F) or '')
 
+    def test_a_sourced_shell_helper_is_not_read_for_python_which_the_docs_list_as_a_limit(self):
+        # Only the test file is read for the word: a helper it sources may start Python with options of its own.
+        # That is a documented limit (docs/runner.md, docs/approved-rules.md), not a binding the gate checks.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'clickthrough-tests').mkdir()
+            (root / 'clickthrough-tests/lib.sh').write_text(
+                'run_check() {\n  python3 -X pycache_prefix=.pyc-cache -c "import checks"\n}\n')
+            (root / 'clickthrough-tests/F4.sh').write_text('. clickthrough-tests/lib.sh\nrun_check\n')
+            self.assertIsNone(command_binding(root, ['bash', 'clickthrough-tests/F4.sh'], 'clickthrough-tests/F4.sh'))
+        for doc in ('docs/runner.md', 'docs/approved-rules.md'):
+            text = ' '.join((ROOT / doc).read_text().split())
+            self.assertIn('a script it runs with `.` or `source`', text, doc)
+
     def test_python_binds_only_to_python_source_the_import_reading_reads(self):
         # Python runs bytecode, an archive or a file of any name; the receipt reads the test's imports from Python
         # source only, so a test file it cannot read that way does not bind.

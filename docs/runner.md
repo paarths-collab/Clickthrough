@@ -361,7 +361,9 @@ runner loads on its own (its setup files, plugins and configuration beyond the
 one named); see "What binding does not prove". A
 polyglot in newer syntax holds its own `python` word and is refused the same
 way. Limit: a Python started without such a word in the file (`PY=pyth""on3;
-$PY ...`, `uv run x.py`, a helper whose first line names Python), and a test
+$PY ...`, `uv run x.py`, a helper whose first line names Python, a script the
+test runs with `.` or `source` that names Python, since only the test file
+itself is read), and a test
 in any language that starts Python with options of its own from code
 (`subprocess.run([sys.executable, '-X', ...])`), are not seen; see "What binding
 does not prove". Run a Python test with `python3 FILE` or give it a Python first line.
@@ -436,7 +438,10 @@ does not prove any of the following, and the gate accepts them as limits:
   variables a test sets for itself, or options it gives a program it starts
   (`-X pycache_prefix=DIR` makes a Python the test starts read compiled files
   from a folder no hash covers); a shell test that names Python anywhere does
-  not bind (above), nothing else is checked.
+  not bind (above), nothing else is checked. Only the shell test file itself is
+  read for that word: a script it runs with `.` or `source` (a shared
+  `clickthrough-tests/lib.sh` that runs `python3 -X pycache_prefix=DIR`) is
+  not, so a run through it binds. Keep Python out of sourced shell helpers.
 
 The enforcement for all of these is review: the CI guard (`ct-guard.py`
 against a trusted base, the `protected-paths` job of `templates/ci-github.yml`)
