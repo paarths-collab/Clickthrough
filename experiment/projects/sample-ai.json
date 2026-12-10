@@ -1,0 +1,15 @@
+{
+  "id": "sample-ai",
+  "name": "Deskmate",
+  "kind": "ai",
+  "app": "sample-ai",
+  "workspace": "deskmate",
+  "first_audit_key": "sample-ai.md",
+  "change_set_key": "sample-ai-change-sets.md",
+  "change_sets": "sample-ai",
+  "start": "npm run seed && npm start",
+  "verify": [
+    "NODE_PATH=<folder with playwright>/node_modules node experiment/answer-key/verify-sample-ai.js",
+    "node experiment/answer-key/verify-sample-ai-change-sets.js"
+  ]
+}
