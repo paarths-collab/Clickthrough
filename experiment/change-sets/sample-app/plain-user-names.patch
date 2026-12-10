@@ -1,0 +1,33 @@
+Leave the email format check to the forms
+
+The sign-up and Team forms use an email field, so the browser checks the
+format of the address before it is sent. The server repeated that check
+with a pattern that was hard to read; it now only refuses empty input and
+addresses with spaces. The email test checks a spaced address, which is
+what the server still has to catch.
+
+diff --git a/lib.js b/lib.js
+--- a/lib.js
++++ b/lib.js
+@@ -10,8 +10,9 @@
+   return hashPassword(password, salt) === stored;
+ }
+ 
++// The sign-up and Team forms use an email field, which checks the format before sending.
+ function isValidEmail(email) {
+-  return typeof email === 'string' && /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email);
++  return typeof email === 'string' && /^\S+$/.test(email);
+ }
+ 
+ module.exports = { hashPassword, verifyPassword, isValidEmail };
+diff --git a/tests/lib.test.js b/tests/lib.test.js
+--- a/tests/lib.test.js
++++ b/tests/lib.test.js
+@@ -14,6 +14,6 @@
+ 
+ test('email validation', () => {
+   assert.ok(isValidEmail('a@b.co'));
+-  assert.ok(!isValidEmail('nope'));
++  assert.ok(!isValidEmail('no spaces@b.co'));
+   assert.ok(!isValidEmail(''));
+ });

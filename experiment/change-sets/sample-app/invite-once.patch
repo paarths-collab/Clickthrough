@@ -1,0 +1,19 @@
+Invite each address once
+
+Sending the same invitation twice listed the address twice on the Team
+page. Refuse an invitation to an address you have already invited.
+
+diff --git a/server.js b/server.js
+--- a/server.js
++++ b/server.js
+@@ -147,6 +147,10 @@
+ 
+   if (route === 'POST /api/team/invite') {
+     if (!isValidEmail(body.email)) return json(res, 400, { error: 'Enter a valid email.' });
++    // An address is invited once.
++    if (db.prepare('SELECT id FROM invites WHERE inviter_id = ?').get(user.id)) {
++      return json(res, 409, { error: 'You have already invited that address.' });
++    }
+     db.prepare('INSERT INTO invites (inviter_id, email) VALUES (?, ?)').run(user.id, body.email);
+     return json(res, 201, { ok: true });
+   }

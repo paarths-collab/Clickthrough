@@ -1,0 +1,32 @@
+Document PORT and DB_FILE
+
+Running a second copy of Tasklet needed a look at the source to find out
+which variables it reads. List them in the README. Documentation only.
+
+diff --git a/README.md b/README.md
+--- a/README.md
++++ b/README.md
+@@ -10,4 +10,11 @@
+ `alice@example.com` (has projects and tasks), `bob@example.com` (one
+ project), `carol@example.com` (nothing yet).
+ 
+-Set `PORT` to change the port. The database is `tasklet.db` in this folder.
++Set `PORT` to change the port. The database is `tasklet.db` in this folder;
++set `DB_FILE` to use another file (for example when running two copies side
++by side).
++
++| Variable | Default | What |
++|---|---|---|
++| `PORT` | `4173` | Port of the web app |
++| `DB_FILE` | `tasklet.db` in this folder | The database file |
+diff --git a/server.js b/server.js
+--- a/server.js
++++ b/server.js
+@@ -5,6 +5,7 @@
+ const db = require('./db');
+ const { hashPassword, verifyPassword, isValidEmail } = require('./lib');
+ 
++// Settings come from the environment: PORT here, DB_FILE in db.js (see the README).
+ const PORT = Number(process.env.PORT || 4173);
+ const PUBLIC = path.join(__dirname, 'public');
+ const TYPES = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css' };

@@ -1,0 +1,30 @@
+Move the profile update into a helper
+
+The settings route wrote the new display name to the database inline.
+Put the update in saveProfile so sign-up and the invite flow can reuse it
+later. No behaviour change intended.
+
+diff --git a/server.js b/server.js
+--- a/server.js
++++ b/server.js
+@@ -39,6 +39,11 @@
+   return { 'Set-Cookie': `sid=${sid}; Path=/; HttpOnly; SameSite=Lax` };
+ }
+ 
++// Saves what a user may change about themselves.
++function saveProfile(name, userId) {
++  db.prepare('UPDATE users SET name = ? WHERE id = ?').run(name, userId);
++}
++
+ async function api(req, res, url) {
+   const route = `${req.method} ${url.pathname}`;
+   const body = ['POST', 'PUT', 'PATCH'].includes(req.method) ? await readBody(req) : {};
+@@ -77,7 +82,7 @@
+ 
+   if (route === 'PUT /api/settings') {
+     if (!body.name || !body.name.trim()) return json(res, 400, { error: 'Name is required.' });
+-    db.prepare('UPDATE users SET name = ? WHERE id = ?').run(body.name.trim(), user.id);
++    saveProfile(user.id, body.name.trim());
+     return json(res, 200, { ok: true, name: body.name.trim() });
+   }
+ 

@@ -5,8 +5,11 @@
   "app": "sample-app",
   "workspace": "tasklet",
   "first_audit_key": "sample-app.md",
-  "change_set_key": null,
+  "change_set_key": "sample-app-change-sets.md",
   "change_sets": "sample-app",
   "start": "npm run seed && npm start",
-  "verify": []
+  "verify": [
+    "node experiment/answer-key/verify-sample-app-change-sets.js",
+    "NODE_PATH=<folder with playwright>/node_modules node experiment/answer-key/verify-sample-app.js"
+  ]
 }
