@@ -1306,15 +1306,43 @@ exit "$CONVERT"
                 'another line changed': ('set -u\n', 'set -u\nexport PYTHONPATH=evil\n'),
                 'the converter changed': ('python3 .clickthrough/bin/ct-adopt.py', 'python3 -I .clickthrough/bin/ct-adopt.py'),
                 'an option of the converter added': ('--case-id G1-C1', '--case-id G1-C1 --cases evil'),
-                'CRLF line endings': ('\n', '\r\n')}
+                'CRLF line endings': ('\n', '\r\n'),
+                # A Python runner that the word python does not name: pytest loads a Git-ignored conftest.py.
+                'pytest on the runner line': (runner, 'pytest tests/test_value.py --junitxml "$REPORT"'),
+                'py.test on the runner line': (runner, 'py.test tests/test_value.py --junitxml "$REPORT"'),
+                'another program on the runner line': (runner, 'behave features/cart.feature --junit'),
+                'a program given with a path': (runner, './node_modules/.bin/mocha test/cart.spec.js')}
             for label, (old, new) in changed.items():
                 with self.subTest(label):
                     test.write_text(self.HAND_WRITTEN.replace(old, new))
                     reason = command_binding(root, ['bash', 'clickthrough-tests/F1.sh'], 'clickthrough-tests/F1.sh')
                     self.assertIn({'Python on the runner line': "holds 'PYTHON' on line 11",
-                                   'another line changed': "holds 'PYTHON' on line 6"}.get(label, "holds 'python'"),
-                                  str(reason))
+                                   'another line changed': "holds 'PYTHON' on line 6",
+                                   'pytest on the runner line': "holds 'pytest' on line 11",
+                                   'py.test on the runner line': "holds 'py.test' on line 11",
+                                   'another program on the runner line': "runs 'behave' on line 11",
+                                   'a program given with a path': "runs './node_modules/.bin/mocha' on line 11",
+                                   }.get(label, "holds 'python'"), str(reason))
+                    self.assertIn('which the gate cannot check', str(reason))
                     self.assertEqual(binding_change(reason), 'the test file')
+
+    def test_a_wrapper_written_by_hand_that_runs_pytest_is_not_ready_with_an_ignored_conftest(self):
+        """A wrapper `wrap` writes for pytest with its comment changed and its runner line set to `pytest FILE`: pytest
+        is a Python program the word python does not name, and a Git-ignored conftest.py makes the test pass."""
+        script = self.adopt({'runner': 'pytest', 'path': 'tests/test_value.py'}, {'name': 'test_value'}, git=True)
+        lines = script.split('\n')
+        lines[1] = '# Written by hand for flow F1: runs the existing pytest test tests/test_value.py'
+        lines[10] = 'pytest tests/test_value.py --junitxml "$REPORT"'
+        (self.root / 'clickthrough-tests/F1-adopted.sh').write_text('\n'.join(lines))
+        self.runner_stand_in('pytest', f'#!/bin/sh\nexec {shlex.quote(sys.executable)} '
+                                       f'{shlex.quote(str(self.bin_dir / "fake_pytest.py"))} "$@"\n')
+        (self.root / '.gitignore').write_text('.clickthrough/runs/\nconftest.py\n')
+        (self.root / 'conftest.py').write_text('import pytest\n')
+        reason = command_binding(self.root, ['bash', 'clickthrough-tests/F1-adopted.sh'],
+                                 'clickthrough-tests/F1-adopted.sh')
+        self.assertIn("holds 'pytest' on line 11", str(reason))
+        receipt, data = self.run_wrapper(ready=False)
+        self.assertIn("holds 'pytest' on line 11", receipt['binding_problem'])
 
     def test_a_wrapper_whose_test_path_is_an_option_does_not_bind(self):
         import importlib.util
