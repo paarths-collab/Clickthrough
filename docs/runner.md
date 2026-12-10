@@ -194,8 +194,9 @@ first line names Python), the run binds only when that file is Python source
 that the Python running `ct.py` parses, under a name not taken for JavaScript or
 a style sheet (`.js`, `.ts`, `.css` ...): the receipt reads the test's imports
 from that source. Compiled bytecode (`F002.pyc`, also without an extension),
-an archive (`.pyz`), syntax newer than the Python running `ct.py`, or a Python
-test named `F002.js` leaves the run unbound, since what it imports would be in no
+an archive (`.pyz`), syntax newer than the Python running `ct.py`, a test file
+larger than 4 MB (the most the import reading reads), or a Python test named
+`F002.js` leaves the run unbound, since what it imports would be in no
 hash. Give a Python test a `.py` name and its source, and run `ct.py` with a
 Python that reads its syntax.
 

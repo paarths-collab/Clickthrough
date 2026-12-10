@@ -330,10 +330,10 @@ JavaScript or a style sheet is read as that). A run in which Python runs the
 test file (`python3 FILE`, `uv run python FILE`, or a Python first line) binds
 only when that file is Python source the Python running `ct.py` parses and its
 name is not one for JavaScript or a style sheet: compiled bytecode
-(`F002.pyc`), an archive, newer syntax or a Python test named `F002.js` leaves
-the run unbound (docs/runner.md), since what it imports would be in no hash. Any
+(`F002.pyc`), an archive, newer syntax, a test file larger than 4 MB or a Python
+test named `F002.js` leaves the run unbound (docs/runner.md), since what it imports would be in no hash. Any
 other file Python reads that this Python cannot parse (a helper in newer
-syntax, or a shell script without an extension) is listed in
+syntax, or a shell script without an extension), or that is larger than 4 MB, is listed in
 `test_imports_unresolved`. A subprocess is not listed: it is how a test drives the product from
 outside. Either way what such a file loads is not hashed, so a change there is
 not held. A module name that could

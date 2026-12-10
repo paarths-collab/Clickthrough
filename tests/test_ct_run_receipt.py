@@ -791,6 +791,20 @@ class ImportedHelperOutsideTestsTest(unittest.TestCase):
                 (self.root / 'testutils/checks.py').write_text(self.STRICT)
                 (self.root / 'value.txt').write_text('correct')
 
+    def test_a_python_test_larger_than_the_import_reading_reads_is_not_bound(self):
+        # The import reading does not read a source file over 4 MB, so what this test imports is in no hash.
+        def pad(src, out):
+            out.write_text(src.read_text() + ('#' * 99 + '\n') * 41_000)
+        (code, data), receipt, out = self.run_as('clickthrough-tests/F1.py', pad)
+        self.assertGreater((self.root / 'clickthrough-tests/F1.py').stat().st_size, 4_000_000)
+        self.assertIs(receipt['test_file_in_command'], False)
+        self.assertIn('larger than 4 MB', receipt['binding_problem'])
+        self.assertIn('so the imports it runs are not read', out.stderr)
+        self.assertEqual(binding_change(receipt['binding_problem']), 'the test file')
+        self.assertNotEqual(code, 0, data)
+        self.assertTrue(data['verdict'].startswith('CANNOT TELL'), data['verdict'])
+        self.assertIn('F1', data['command_not_running_test_file'])
+
     def restart_history(self):
         """Only runs from here on are the flow's history: earlier runs are removed, as setUp does."""
         import shutil

@@ -421,8 +421,8 @@ def binding_change(reason):
 def python_source_problem(root, test_file):
     """None when Python running the test file (`python3 FILE`, or a Python first line) runs source the receipt's
     import reading reads as Python, else why not. A file named for JavaScript or a style sheet is read as that;
-    compiled bytecode (`.pyc`), an archive, or source in syntax the Python running this cannot parse is not read
-    at all, so what such a test imports is in no hash and a changed helper would not be noticed."""
+    compiled bytecode (`.pyc`), an archive, source in syntax the Python running this cannot parse, or a file larger
+    than the import reading reads (MAX_SOURCE) is not read at all, so what such a test imports is in no hash and a changed helper would not be noticed."""
     import ast
     affected = _affected()
     name = os.path.normpath(test_file)
@@ -431,6 +431,9 @@ def python_source_problem(root, test_file):
                 f'as Python; give the Python test a .py name')
     try:
         with open(Path(root) / test_file, 'rb') as handle:
+            if os.fstat(handle.fileno()).st_size > affected.MAX_SOURCE:
+                return (f'Python runs {test_file}, which is larger than {affected.MAX_SOURCE // 1_000_000} MB, the '
+                        f'most the import reading reads, {NOT_PYTHON_SOURCE}; split the test file')
             ast.parse(handle.read(), name)
     except FileNotFoundError:
         return None  # nothing ran it here; the receipt's test file hash no longer matches
