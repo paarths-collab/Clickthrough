@@ -385,7 +385,10 @@ from the one that ran (`core.autocrlf`) needs a rerun and a regenerated,
 reconciled inventory, even with a clean `git status`. A team mixing CRLF and LF
 checkouts must normalise them with a `.gitattributes` rule such as
 `* text=auto eol=lf`: the committed inventory can match only one of them. The
-gate's "inventory is stale" error now says this.
+gate's "inventory is stale" error now says this. The installer writes
+`.clickthrough/bin/.gitattributes` (`*.sh text eol=lf`), so `new-run.sh` and
+`collect-run.sh` still run in a checkout Git converts to CRLF, and `ct.py`
+names `python3 .clickthrough/bin/ct-new-run.py` when a run is missing.
 
 A pipeline whose flows pass through `--suite-command` now gets CANNOT TELL: name
 each test file in the command (`ct-run-all.py --runner` does), or add

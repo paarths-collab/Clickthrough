@@ -227,6 +227,8 @@ cp "$pack/scripts/ct.py" "$pack/scripts/ct_quick.py" "$pack/scripts/ct-guard.py"
 cp "$pack/scripts/ct_record.py" "$pack/scripts/ct_probe.py" "$pack/scripts/ct-approve.py" "$pack/scripts/ct-env.py" "$pack/scripts/ct-repeat.py" "$pack/scripts/ct-affected.py" "$pack/scripts/ct-prune.py" "$pack/scripts/ct-pairs.py" "$pack/scripts/ct-mutate.py" "$pack/scripts/ct-review.py" "$pack/scripts/ct-dashboard.py" "$pack/scripts/ct-mcp.py" "$pack/scripts/ct-hook.py" "$pack/scripts/ct-agent-hook.py" "$pack/scripts/ct-intent.py" "$pack/scripts/ct-history.py" "$pack/scripts/ct-trace.py" "$pack/scripts/ct-parallel.py" "$pack/scripts/ct-summary.py" "$pack/scripts/ct-github.py" "$pack/scripts/ct-applicable.py" "$pack/scripts/ct-adopt.py" "$pack/scripts/ct-visual.py" "$pack/scripts/ct-run-all.py" "$ct/bin/"
 mkdir -p "$ct/bin/vendor"
 cp "$pack"/scripts/vendor/* "$ct/bin/vendor/"
+# Bash reads a CR as part of a word, so a shell entry point checked out with CRLF (core.autocrlf) fails: keep LF.
+printf '# Clickthrough: its shell entry points keep LF line endings in every checkout (bash reads a CR as part of a word).\n*.sh text eol=lf\n' > "$ct/bin/.gitattributes"
 mkdir -p "$ct/sandbox"
 cp "$pack/sandbox/Dockerfile" "$ct/sandbox/Dockerfile"
 cp "$pack/templates/browser-requirements.txt" "$ct/browser-requirements.txt"

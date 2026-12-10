@@ -2422,6 +2422,21 @@ class CheckoutAndUpgradeTest(unittest.TestCase):
         code, data = self.gate()
         self.assertEqual((code, data['verdict']), (0, 'READY'), data)
 
+    def test_the_installed_shell_entry_points_keep_lf_line_endings_in_a_crlf_checkout(self):
+        # Bash reads `pipefail\r` as an option name: the installer keeps .clickthrough/bin/*.sh at LF in any checkout.
+        (self.root / '.gitignore').write_text('.clickthrough/runs/\n')
+        self.git(self.root, 'add', '-A')
+        self.git(self.root, 'commit', '-qm', 'audit')
+        self.git(self.root, 'config', 'core.autocrlf', 'true')
+        self.git(self.root, 'rm', '--cached', '-r', '-q', '.')
+        self.git(self.root, 'reset', '--hard', '-q')
+        self.assertIn(b'\r\n', (self.root / 'clickthrough-tests/F1.py').read_bytes())
+        for name in ('new-run.sh', 'collect-run.sh'):
+            self.assertNotIn(b'\r', (self.ct / 'bin' / name).read_bytes(), name)
+        out = self.call(self.root, 'bash', str(self.ct / 'bin/new-run.sh'), '--project', str(self.root), '--mode',
+                        'continue')
+        self.assertEqual(out.returncode, 0, out.stderr)
+
     def recorded_before_the_helper_hash(self):
         """History as main's runner recorded it: no test_support_sha256 on the receipts, then one rerun."""
         import shutil

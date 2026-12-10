@@ -250,7 +250,8 @@ def preflight(root, registry, args):
                          f'tested on {args.target}, change its target: there first')
     if not (root / '.clickthrough/runs' / args.run_id / 'run.json').is_file():
         raise ValueError(f'no run named {args.run_id} (.clickthrough/runs/{args.run_id}/run.json is missing): start one with '
-                         'bash .clickthrough/bin/new-run.sh --mode continue and pass the folder name it prints as --run-id')
+                         'python3 .clickthrough/bin/ct-new-run.py --mode continue and pass the folder name it prints as '
+                         '--run-id')
     return flow
 
 
