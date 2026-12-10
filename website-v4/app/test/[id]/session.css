@@ -1,0 +1,250 @@
+.site-session,
+.session-stage {
+  position: fixed;
+  inset: 0;
+  overflow: hidden;
+}
+/* The run bar is docked below the website so it never covers page content. */
+.session-stage {
+  bottom: calc(var(--bar, 48px) + env(safe-area-inset-bottom));
+}
+.site-session {
+  background: #161619;
+  color: white;
+  font:
+    14px Arial,
+    Helvetica,
+    sans-serif;
+}
+.opening-site {
+  position: absolute;
+  inset: 48% 0 auto;
+  text-align: center;
+}
+.session-stage iframe {
+  display: block;
+  width: 100%;
+  height: 100%;
+  border: 0;
+  background: #fff;
+}
+.session-toolbar {
+  position: absolute;
+  z-index: 2;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  box-sizing: border-box;
+  height: calc(var(--bar, 48px) + env(safe-area-inset-bottom));
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  padding: 0 10px env(safe-area-inset-bottom);
+  white-space: nowrap;
+  border-top: 1px solid #333338;
+  background: #17171c;
+  color: #f8f8f8;
+  font:
+    12px/1.2 Arial,
+    sans-serif;
+}
+.session-back {
+  padding-right: 10px;
+  border-right: 1px solid #67676c;
+}
+.session-address {
+  font-weight: 650;
+}
+.session-back:hover,
+.session-address:hover,
+.session-toolbar button:hover,
+.session-checks button:hover {
+  text-decoration: underline;
+}
+.session-toolbar button,
+.session-checks header button {
+  border: 1px solid #626267;
+  border-radius: 2px;
+  padding: 5px 7px;
+  font-size: 12px;
+}
+.session-state {
+  font: 11px monospace;
+}
+.session-state[data-status="Failed"],
+.session-checks [data-status="failed"] {
+  color: #ffb3b3;
+}
+.session-checks {
+  position: absolute;
+  z-index: 3;
+  bottom: calc(var(--bar, 48px) + 10px);
+  right: 12px;
+  width: min(440px, calc(100% - 24px));
+  max-height: calc(100% - var(--bar, 48px) - 20px);
+  overflow: auto;
+  padding: 16px 20px;
+  background: #19191e;
+  border: 1px solid #4f4f55;
+  color: #f8f8fa;
+}
+.session-checks header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  border-bottom: 1px solid #45454a;
+  padding-bottom: 10px;
+}
+.session-checks h2,
+.session-checks h3 {
+  margin: 0;
+  font-size: 16px;
+}
+.session-checks h3 {
+  margin-top: 20px;
+}
+.session-checks p {
+  font-size: 12px;
+  color: #c7c7ce;
+}
+.session-checks ol {
+  margin: 0;
+  padding-left: 18px;
+}
+.session-checks li {
+  padding: 6px 0;
+  font-size: 13px;
+}
+.session-checks li code,
+.session-checks li small {
+  display: block;
+  color: #c8c8ce;
+  margin-top: 4px;
+  overflow-wrap: anywhere;
+}
+.session-checks li code {
+  font-size: 10px;
+}
+.session-checks li small {
+  font-size: 12px;
+}
+/* Issues: a red status button in the run bar and a summary at the top of the
+   Checks panel with what was expected, what the page showed and pictures. */
+.session-issue {
+  border-color: #e5484d !important;
+  background: #3a1416;
+  color: #ffcdce !important;
+  font: 650 11px Arial, sans-serif;
+  cursor: pointer;
+}
+.issue-summary {
+  margin-top: 14px;
+  padding: 12px 14px 14px;
+  border: 1px solid #e5484d;
+  border-radius: 4px;
+  background: #2a1214;
+}
+.issue-summary h3 {
+  margin: 0 !important;
+  color: #ffb3b5;
+}
+.issue-summary article + article {
+  margin-top: 14px;
+}
+.issue-summary p {
+  margin: 8px 0;
+  color: #f2d7d8;
+}
+.issue-diff {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 4px 12px;
+  margin: 8px 0 10px;
+  font-size: 13px;
+}
+.issue-diff dt {
+  color: #c7c7ce;
+}
+.issue-diff dd {
+  margin: 0;
+  font-weight: 700;
+}
+.issue-diff dd:last-of-type {
+  color: #ff8f93;
+}
+.snap-pair {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+  margin-top: 8px;
+}
+.snap {
+  margin: 0;
+  min-width: 0;
+}
+.snap-host {
+  width: 100%;
+  min-height: 40px;
+  background: #0f0f12;
+  outline: 1px solid #45454a;
+}
+.snap figcaption {
+  margin-top: 4px;
+  font-size: 11px;
+  color: #a9a9b0;
+}
+.session-checks li[data-kind="issue"] small {
+  color: #ff8f93;
+  font-weight: 650;
+}
+@media (max-width: 500px) {
+  .session-toolbar {
+    justify-content: flex-start;
+    overflow-x: auto;
+    scrollbar-width: none;
+    gap: 7px;
+    padding: 5px 7px;
+    font-size: 11px;
+  }
+  .session-back {
+    padding-right: 7px;
+  }
+  .session-address {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    min-width: 0;
+  }
+  .session-toolbar button {
+    padding: 4px 6px;
+  }
+}
+
+/* Looping rounds */
+.round-tally {
+  margin: 12px 0 0;
+  font-size: 12px;
+  color: #c7c7ce;
+}
+.issue-rounds {
+  font-size: 12px !important;
+  color: #ffb3b5 !important;
+}
+.round-title {
+  margin-top: 22px !important;
+  padding-top: 12px;
+  border-top: 1px solid #45454a;
+  color: #f8f8fa;
+}
+.round-history {
+  margin-top: 22px;
+  padding-top: 12px;
+  border-top: 1px solid #45454a;
+}
+.round-history li {
+  font-size: 12px;
+}
+.session-toolbar [aria-pressed="true"] {
+  background: #f8f8f8;
+  color: #17171c;
+}

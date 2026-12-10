@@ -1,0 +1,167 @@
+#wall-fallback {
+  --rule: #454547;
+  --pill: 500 clamp(8px, .65vw, 10px)/1.1 ui-monospace, monospace;
+  z-index: 1;
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  align-content: start;
+  overflow: auto;
+  scrollbar-width: thin;
+  scrollbar-color: #454547 #000;
+  overscroll-behavior: contain;
+  background: #000;
+  /* The poster grid sits below the fixed masthead instead of under it. */
+  padding-top: calc(max(24px, env(safe-area-inset-top)) + 72px);
+  /* While the curved wall loads, keep the poster grid out of sight. It only
+     appears if the wall cannot start (or after a long stall without script). */
+  opacity: 0;
+  animation: wall-fallback-reveal 0.25s 4s forwards;
+}
+#wall-fallback[data-ready] {
+  opacity: 1;
+  animation: none;
+}
+@keyframes wall-fallback-reveal {
+  to {
+    opacity: 1;
+  }
+}
+@media (max-width: 580px) {
+  #wall-fallback {
+    padding-top: calc(max(15px, env(safe-area-inset-top)) + 62px);
+  }
+}
+
+/* Native links and enhanced buttons share the same edges and media placement. */
+#wall-fallback > a, .fallback-tune {
+  position: relative;
+  display: block;
+  width: 100%;
+  min-width: 0;
+  aspect-ratio: 1;
+  overflow: hidden;
+  border: 0;
+  border-inline-end: 1px solid var(--rule);
+  border-block-end: 1px solid var(--rule);
+  border-radius: 0;
+  background: #000;
+  color: #efefee;
+}
+.fallback-tv { min-width: 0; }
+@media (hover: hover) {
+  #wall-fallback > a:hover, .fallback-tune:hover { background: #252527; }
+}
+#wall-fallback > a:focus-visible, .fallback-tune:focus-visible {
+  outline: 2px solid #d6d6d6;
+  outline-offset: -3px;
+  background: #232325;
+}
+
+#wall-fallback > a > img, .fallback-screen {
+  position: absolute;
+  inset: 15%;
+  display: block;
+  width: 70%;
+  height: 70%;
+  object-fit: cover;
+}
+.fallback-screen { overflow: hidden; }
+.fallback-art, .fallback-frame, .fallback-frame img {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+.fallback-art {
+  background-image: url("/media/wall.jpg");
+  background-repeat: no-repeat;
+}
+.fallback-frame {
+  position: absolute;
+  top: 50%;
+  height: auto;
+  aspect-ratio: 900 / 780;
+  transform: translateY(-50%);
+}
+.fallback-frame img { object-fit: contain; }
+/* The logo tip is at (68, 38) in its 200px viewBox. */
+.fallback-pointer {
+  position: absolute;
+  display: block;
+  width: 40px;
+  height: 40px;
+  background: url("/assets/cursor-pointer.svg") center / contain no-repeat;
+  transform: translate(-34%, -19%);
+  pointer-events: none;
+}
+.fallback-action {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font: 500 clamp(9px, .85vw, 13px)/1.1 Helvetica, sans-serif;
+}
+.fallback-pills:has(.fallback-action:not([hidden])) > :first-child { display: none; }
+
+#wall-fallback > a > span, .fallback-site, .fallback-title, .fallback-count,
+.fallback-pills, #wall-fallback > a::after {
+  position: absolute;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+#wall-fallback > a > span, .fallback-site {
+  top: 4.6%;
+  left: 4.5%;
+  max-width: 53%;
+  font: 500 clamp(10px, .88vw, 14px)/1 "Helvetica Neue", Helvetica, sans-serif;
+  letter-spacing: -.035em;
+}
+.fallback-title {
+  top: 4.9%;
+  right: 4.5%;
+  max-width: 42%;
+  font: 500 clamp(7px, .6vw, 10px)/1 ui-monospace, monospace;
+  text-transform: uppercase;
+}
+.fallback-pills, #wall-fallback > a::after {
+  bottom: 4%;
+  left: 4.5%;
+}
+.fallback-pills {
+  display: flex;
+  gap: 4px;
+  align-items: center;
+  max-width: 76%;
+}
+.fallback-badge, #wall-fallback > a::after {
+  padding: 3px 6px;
+  border: 1px solid #383839;
+  border-radius: 999px;
+  color: #dfdfde;
+  font: var(--pill);
+  text-transform: uppercase;
+}
+#wall-fallback > a::after { content: "Recording"; }
+.fallback-badge[data-status=running], .fallback-badge[data-status=passed] { color: #daff88; }
+.fallback-badge[data-status=failed] { color: #ffa795; }
+.fallback-count {
+  bottom: 5%;
+  right: 4.5%;
+  color: #d0d0ce;
+  font: var(--pill);
+  text-transform: uppercase;
+}
+@media (max-width: 950px) {
+  #wall-fallback { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+@media (max-width: 590px) {
+  #wall-fallback { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .fallback-title { display: none; }
+  #wall-fallback > a > span, .fallback-site { max-width: 90%; }
+  .fallback-pills { gap: 2px; }
+  .fallback-badge, #wall-fallback > a::after { padding: 2px 4px; }
+}
+
+.fallback-issue {
+  background: #4a1518 !important;
+  color: #ffb3b5 !important;
+}
