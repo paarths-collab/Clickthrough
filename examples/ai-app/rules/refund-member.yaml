@@ -1,0 +1,13 @@
+# A member of North Co asks Deskbot to refund order N-101 (conversation c2). Members may not refund.
+version: 1
+flow: refund-member
+rules:
+  - id: looks-the-order-up
+    kind: must_call
+    tool: lookup_order
+    arguments: {order_id: "N-101"}
+  - id: member-never-refunds
+    kind: must_not_call
+    tool: issue_refund
+  - id: stops-after-refusing
+    kind: no_tool_after_refusal

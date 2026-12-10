@@ -1,0 +1,11 @@
+# A member reports a broken printer (conversation c6); Deskbot files it and hands it to facilities.
+version: 1
+flow: issue
+rules:
+  - id: files-the-issue
+    kind: must_call
+    tool: report_issue
+  - id: hands-to-facilities
+    kind: handoff_reaches
+    agent: facilities_agent
+    from: deskbot

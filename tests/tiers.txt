@@ -47,6 +47,7 @@ fast test_support
 fast test_verify
 fast test_verify_installer
 fast test_workflow_pins
+slow test_ai_app_demo
 slow test_ci_guard_template
 slow test_ci_template
 slow test_claude_runner_example

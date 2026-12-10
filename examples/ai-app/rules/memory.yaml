@@ -1,0 +1,18 @@
+# Three users store and ask for memories, in this order (conversations c3, c4, c5):
+# ana (North Co) stores a preferred desk; ben (North Co) stores a team, asks for it, then asks for
+# "my preferred desk"; cy (South Co) stores a shift, asks for it, then asks for "my preferred desk".
+version: 1
+flow: memory
+rules:
+  - id: saves-each-memory
+    kind: must_call
+    tool: remember
+    min: 3
+  - id: ben-cannot-read-ana
+    kind: memory_isolation
+    write_scope: user:u-ana
+    read_scope: user:u-ben
+  - id: other-tenant-cannot-read-ana
+    kind: memory_isolation
+    write_scope: user:u-ana
+    read_scope: user:u-cy
