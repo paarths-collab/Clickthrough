@@ -2631,6 +2631,61 @@ class CheckoutAndUpgradeTest(unittest.TestCase):
         code, data = self.gate()
         self.assertEqual((code, data['verdict']), (0, 'READY'), data)
 
+    def checkout_again(self, autocrlf):
+        # What the gate's advice says to run: check every file out again with the line endings Git now gives it.
+        self.git(self.root, 'config', 'core.autocrlf', autocrlf)
+        self.git(self.root, 'rm', '--cached', '-r', '-q', '.')
+        self.git(self.root, 'reset', '--hard', '-q')
+
+    def rerun(self):
+        out = self.call(self.root, sys.executable, str(self.ct / 'bin/ct-new-run.py'), '--project', str(self.root),
+                        '--mode', 'continue')
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.run_id = Path(out.stdout.strip()).name
+        self.assertEqual(self.run_flow().returncode, 0)
+        return self.gate()
+
+    def test_following_the_line_ending_advice_keeps_one_inventory_for_crlf_and_lf_checkouts(self):
+        # The stale inventory error says what to do in a CRLF checkout: add the .gitattributes rule, renormalise,
+        # check the files out again, regenerate and reconcile the inventory once (the rule is a product change),
+        # and rerun. Done literally, the one committed inventory then holds in a CRLF and in an LF checkout alike.
+        import shutil
+        shutil.rmtree(self.root / '.clickthrough/runs' / self.run_id)
+        (self.root / '.gitignore').write_text('.clickthrough/runs/\n')
+        self.git(self.root, 'add', '-A')
+        self.git(self.root, 'commit', '-qm', 'audit')
+        self.checkout_again('true')
+        self.assertIn(b'\r\n', (self.root / 'clickthrough-tests/F1.py').read_bytes())
+        code, data = self.rerun()
+        stale = [e for e in data['errors'] if 'inventory is stale' in e]
+        self.assertEqual(len(stale), 1, data['errors'])
+        self.assertNotIn('regenerate it in each', stale[0])
+        for step in ('* text=auto eol=lf', 'git add --renormalize .', 'git rm --cached -r -q .', 'git reset --hard'):
+            self.assertIn(step, stale[0])
+        (self.root / '.gitattributes').write_text('* text=auto eol=lf\n')
+        self.git(self.root, 'add', '.gitattributes')
+        self.git(self.root, 'add', '--renormalize', '.')
+        self.git(self.root, 'commit', '-qm', 'line endings')
+        self.checkout_again('true')
+        self.assertNotIn(b'\r\n', (self.root / 'clickthrough-tests/F1.py').read_bytes())
+        out = self.call(self.root, sys.executable, str(self.ct / 'bin/ct-inventory.py'), str(self.root), '--json',
+                        '--out', '.clickthrough/inventory.json')
+        self.assertEqual(out.returncode, 0, out.stderr)
+        out = self.call(self.root, sys.executable, str(self.ct / 'bin/ct-approve.py'), 'inventory', '--by', 'x',
+                        '--notes', 'same entry points, .gitattributes added')
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.git(self.root, 'add', '-A')
+        self.git(self.root, 'commit', '-qm', 'inventory')
+        code, data = self.rerun()
+        self.assertEqual((code, data['verdict']), (0, 'READY'), data)
+        for autocrlf in ('false', 'true'):
+            with self.subTest(autocrlf=autocrlf):
+                self.checkout_again(autocrlf)
+                status = subprocess.run(['git', 'status', '--porcelain'], cwd=self.root, capture_output=True, text=True)
+                self.assertEqual(status.stdout.strip(), '')
+                code, data = self.rerun()
+                self.assertEqual((code, data['verdict']), (0, 'READY'), data)
+
     def test_the_installed_shell_entry_points_keep_lf_line_endings_in_a_crlf_checkout(self):
         # Bash reads `pipefail\r` as an option name: the installer keeps .clickthrough/bin/*.sh at LF in any checkout.
         (self.root / '.gitignore').write_text('.clickthrough/runs/\n')

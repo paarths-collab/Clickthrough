@@ -1501,8 +1501,11 @@ def main():
                     # core.autocrlf) is another product: a rerun alone does not clear this.
                     err("inventory is stale or has no product fingerprint; regenerate it (a checkout whose line "
                         "endings differ from the one it was generated in, such as one Git converts with "
-                        "core.autocrlf, reads as a changed product too: keep every checkout's line endings the same "
-                        "with a .gitattributes rule such as `* text=auto eol=lf`, or regenerate it in each)")
+                        "core.autocrlf, reads as a changed product too, and one committed inventory matches only one "
+                        "kind of line endings: add a .gitattributes rule such as `* text=auto eol=lf`, run "
+                        "`git add --renormalize .` and commit, check every file out again with no uncommitted "
+                        "changes (`git rm --cached -r -q . && git reset --hard`), then regenerate and reconcile the "
+                        "inventory once and rerun the flows)")
                 # The review pins the entry points it reviewed (items_sha256 over the saved items, recomputed
                 # here), so an edit that adds or removes none keeps it current. A legacy review pins the product.
                 review = data.get("inventory_review") or {}

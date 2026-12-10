@@ -525,13 +525,24 @@ included (test files, shared helpers and the product alike): a change that
 only converts line endings is a change, since it can change what runs (a shell
 reads a CR as part of a word, so `unset ok` followed by CRLF unsets nothing).
 A checkout whose line endings differ from the one that ran (`core.autocrlf`
-on another machine) reads as changed since the run, even when `git status` is
-clean: rerun it, and regenerate and reconcile the inventory there too, since
-the committed `inventory.json` pins the product fingerprint (the gate's
-"inventory is stale" error says so). A team that mixes CRLF checkouts
-(Windows with `core.autocrlf`) and LF ones (Linux CI) must normalise line
-endings with a `.gitattributes` rule such as `* text=auto eol=lf`; otherwise
-the committed inventory, and the receipts, match only one of them. Git-ignored runtime data is not part of the product fingerprint;
+on another machine, which Git for Windows turns on by default) reads as
+changed since the run, even when `git status` is clean, and the committed
+`inventory.json` pins the product fingerprint, so one inventory matches only
+one kind of line endings: regenerating it in each checkout does not help once
+both kinds are in use (the gate's "inventory is stale" error says so). Keep
+every checkout's line endings the same:
+
+```bash
+printf '* text=auto eol=lf\n' >> .gitattributes
+git add .gitattributes && git add --renormalize . && git commit -m "Keep LF line endings"
+git rm --cached -r -q . && git reset --hard   # with no uncommitted changes: checks every file out again
+```
+
+The last line matters: adding the rule does not rewrite files already checked
+out with CRLF. The rule is itself a product change, so then regenerate and
+reconcile the inventory once, commit it, and rerun the flows; the same
+inventory and a rerun then hold in a checkout with `core.autocrlf` and one
+without. Git-ignored runtime data is not part of the product fingerprint;
 describe the dataset, services and stubs in the environment. A run that times
 out, crashes or writes no valid assertions is recorded as a failure, and with
 `--update` it replaces any earlier pass.
