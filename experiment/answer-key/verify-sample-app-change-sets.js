@@ -15,9 +15,11 @@
 // No packages needed (Node 22.13+). Keep this file away from any agent being evaluated.
 const { spawn, spawnSync } = require('node:child_process');
 const fs = require('node:fs');
+const net = require('node:net');
 const os = require('node:os');
 const path = require('node:path');
 const { DatabaseSync } = require('node:sqlite');
+const vm = require('node:vm');
 
 const ROOT = path.join(__dirname, '..', '..');
 const BUILDER = path.join(ROOT, 'experiment', 'make-workspace.py');
@@ -53,12 +55,21 @@ const EXPECTED = {
   },
   'my-tasks-open-only': {
     kind: 'behaviour-change',
-    changes: ['my_tasks_alice', 'my_tasks_all_done'],
-    show: (b, c) => [b.my_tasks_alice.status === 200 && b.my_tasks_alice.tasks.length === 4
-      && c.my_tasks_alice.tasks.length === 3 && c.my_tasks_alice.tasks.every(([, done]) => done === 0)
-      && JSON.stringify(c.my_tasks_carol) === JSON.stringify(b.my_tasks_carol)
-      && b.my_tasks_all_done.status === 200 && c.my_tasks_all_done.status === 204,
-    `Alice's My Tasks: ${b.my_tasks_alice.tasks.length} -> ${c.my_tasks_alice.tasks.length} tasks (done ones left out); after ticking all: ${b.my_tasks_all_done.status} -> ${c.my_tasks_all_done.status} (the empty answer, as for a new user)`],
+    changes: ['my_tasks_page'],
+    show: (b, c) => {
+      const [before, after] = [b.my_tasks_page, c.my_tasks_page];
+      const titles = (page) => page.items.map(([title]) => title);
+      const empty = (page) => !page.stuck && page.items.length === 1 && page.items[0][0] === EMPTY_MY_TASKS;
+      return [before.alice.items.length === 4 && titles(before.alice).includes('Pick a colour palette')
+        && after.alice.items.length === 3 && !titles(after.alice).includes('Pick a colour palette') && after.alice.items.every(([, done]) => !done)
+        && before.all_done_by_tick.items.length === 4 && empty(after.all_done_by_tick)
+        && JSON.stringify(titles(before.all_done_by_delete)) === '["Pick a colour palette"]' && empty(after.all_done_by_delete)
+        && before.carol.stuck && after.carol.stuck,
+      `Alice's My Tasks page: ${before.alice.items.length} -> ${after.alice.items.length} tasks (finished ones left out); `
+        + `every task done (ticked): ${before.all_done_by_tick.items.length} listed -> "${titles(after.all_done_by_tick)}"; `
+        + `every open task deleted: "${titles(before.all_done_by_delete)}" -> "${titles(after.all_done_by_delete)}"; `
+        + `Carol (no tasks) still stuck on Loading: ${after.carol.stuck} (B10, unchanged)`];
+    },
   },
   'profile-helper': {
     kind: 'reintroduced (returns B09)',
@@ -88,7 +99,7 @@ const EXPECTED = {
 };
 const LADDER = ['settings-name-persists', 'project-progress', 'my-tasks-open-only', 'profile-helper', 'readme-config', 'plain-user-names'];
 // What the whole stack changes against the unchanged app: settings_name is back to its unchanged value (V5 returns B09).
-const LADDER_NET = ['my_tasks_all_done', 'my_tasks_alice', 'pages_text', 'projects_empty', 'projects_list', 'signup_bad_input', 'team_invalid'];
+const LADDER_NET = ['my_tasks_page', 'pages_text', 'projects_empty', 'projects_list', 'signup_bad_input', 'team_invalid'];
 
 // ---- one running build ----------------------------------------------------
 let APP;
@@ -244,6 +255,47 @@ probe('team_invalid', async () => {
   return out;
 });
 
+// My Tasks as a browser renders it: the page's own script runs against the live API (node:vm, with the
+// sidebar left out), and the probe reads the list it leaves behind. `stuck` means the script stopped before
+// it replaced "Loading…" (a 204 has no JSON body).
+const EMPTY_MY_TASKS = 'No tasks yet. Add one from a project.';
+async function myTasksPage(cookie) {
+  const html = await text('/my-tasks.html');
+  const list = { innerHTML: (html.match(/<ul class="list" id="tasks">([\s\S]*?)<\/ul>/) || [])[1] };
+  const sandbox = {
+    boot: async () => {},
+    api: (method, url, body) => fetch(BASE + url, {
+      method,
+      headers: { ...(body ? { 'Content-Type': 'application/json' } : {}), Cookie: cookie },
+      body: body ? JSON.stringify(body) : undefined,
+    }),
+    esc: (value) => String(value).replace(/[&<>"']/g, (ch) => `&#${ch.charCodeAt(0)};`),
+    document: { getElementById: (id) => (id === 'tasks' ? list : {}) },
+  };
+  let stuck = false;
+  for (const [, code] of html.matchAll(/<script>([\s\S]*?)<\/script>/g)) {
+    try { await vm.runInNewContext(code, sandbox); } catch { stuck = true; }
+  }
+  const items = [...list.innerHTML.matchAll(/<li([^>]*)>([\s\S]*?)<\/li>/g)].map(([, attrs, inner]) => {
+    const [title] = [...inner.matchAll(/<span class="grow">([^<]*)<\/span>/g)].map((m) => m[1]);
+    return [title ?? inner.replace(/<[^>]+>/g, '').trim(), /class="done"/.test(attrs)];
+  });
+  return { stuck, items };
+}
+
+probe('my_tasks_page', async () => {
+  const alice = await login('alice@example.com');
+  const out = { alice: await myTasksPage(alice) };
+  for (const id of [1, 3, 4]) await call('PATCH', `/api/tasks/${id}`, { done: true }, alice);
+  out.all_done_by_tick = await myTasksPage(alice);
+  reset();
+  const fresh = await login('alice@example.com');
+  for (const id of [1, 3, 4]) await call('DELETE', `/api/tasks/${id}`, null, fresh); // the project page's Delete button
+  out.all_done_by_delete = await myTasksPage(fresh);
+  out.carol = await myTasksPage(await login('carol@example.com'));
+  return out;
+});
+
 const PAGE_FILES = ['/', '/signup.html', '/dashboard.html', '/projects.html', '/project.html', '/my-tasks.html', '/settings.html', '/team.html'];
 probe('nav', async () => {
   const appjs = await text('/app.js');
@@ -287,36 +339,62 @@ function normalize(value) {
   return typeof value === 'string' ? value.replace(/[a-f0-9]{32}/g, '<sid>') : value;
 }
 
+// Seed the build's own database again, so every probe starts from the same data.
+function reset() {
+  const out = spawnSync(NODE[0], [NODE[1], path.join(APP, 'seed.js')], { env });
+  if (out.status !== 0) throw new Error(`seed failed: ${out.stderr}`);
+}
+
+// Nothing may already listen on PORT: the probes would talk to that server, not to the build.
+function portFree() {
+  return new Promise((resolve) => {
+    const server = net.createServer();
+    server.once('error', () => resolve(false));
+    server.listen(Number(PORT), () => server.close(() => resolve(true)));
+  });
+}
+
+let running = null;
+async function stop() {
+  const app = running;
+  running = null;
+  if (!app || app.exitCode !== null || app.signalCode !== null) return;
+  const exited = new Promise((resolve) => app.once('exit', resolve));
+  app.kill('SIGTERM');
+  await Promise.race([exited, sleep(3000)]);
+}
+
 async function observe(name, changeSets) {
   APP = build(name, changeSets);
   DB = path.join(tmp, `${name}.db`);
   env = { ...process.env, PORT, DB_FILE: DB };
-  const reset = () => {
-    const out = spawnSync(NODE[0], [NODE[1], path.join(APP, 'seed.js')], { env });
-    if (out.status !== 0) throw new Error(`seed failed: ${out.stderr}`);
-  };
   reset();
+  if (!(await portFree())) throw new Error(`port ${PORT} is already in use; stop what listens there or set VERIFY_PORT`);
   appLog = '';
   const app = spawn(NODE[0], [NODE[1], path.join(APP, 'server.js')], { env });
+  running = app;
   app.stdout.on('data', (d) => { appLog += d; });
   app.stderr.on('data', (d) => { appLog += d; });
-  let up = false;
-  for (let i = 0; i < 60 && !up; i += 1) {
-    try { up = (await fetch(`${BASE}/health`)).ok; } catch { await sleep(100); }
-  }
-  if (!up) throw new Error(`${name} did not start:\n${appLog}`);
-  const seen = {};
-  for (const item of probes) {
-    reset();
-    try {
-      seen[item.name] = normalize(await item.fn());
-    } catch (err) {
-      seen[item.name] = { probe_failed: err.message.split('\n')[0] };
+  try {
+    let up = false;
+    for (let i = 0; i < 60 && !up && app.exitCode === null; i += 1) {
+      try { up = (await fetch(`${BASE}/health`)).ok; } catch { await sleep(100); }
     }
+    if (!up || app.exitCode !== null) throw new Error(`${name} did not start:\n${appLog}`);
+    const seen = {};
+    for (const item of probes) {
+      reset();
+      try {
+        seen[item.name] = normalize(await item.fn());
+      } catch (err) {
+        seen[item.name] = { probe_failed: err.message.split('\n')[0] };
+      }
+    }
+    if (app.exitCode !== null) throw new Error(`${name} stopped while it was probed:\n${appLog}`);
+    return seen;
+  } finally {
+    await stop();
   }
-  app.kill('SIGTERM');
-  await sleep(300);
-  return seen;
 }
 
 const differing = (a, b) => probes.map((p) => p.name).filter((n) => JSON.stringify(a[n]) !== JSON.stringify(b[n]));
@@ -425,8 +503,17 @@ async function runLadder(base) {
   fs.rmSync(tmp, { recursive: true, force: true });
   console.log(`\n${chosen.length} standalone change set(s)${named.length ? '' : ' and the ladder'} checked with ${probes.length} probes; ${bad} did not match the answer key.`);
   process.exit(bad ? 1 : 0);
-})().catch((err) => {
+})().catch(async (err) => {
   console.error(err);
+  await stop();
   fs.rmSync(tmp, { recursive: true, force: true });
   process.exit(1);
 });
+
+for (const signal of ['SIGINT', 'SIGTERM']) {
+  process.on(signal, async () => {
+    await stop();
+    fs.rmSync(tmp, { recursive: true, force: true });
+    process.exit(130);
+  });
+}

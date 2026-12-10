@@ -79,7 +79,9 @@ class RegistryAndKeysTest(unittest.TestCase):
         ladder = json.loads(re.search(r'const LADDER = (\[.*?\]);', text).group(1).replace("'", '"'))
         self.assertEqual(ladder, LADDER)
         probes = re.findall(r"^probe\('(\w+)'", text, re.M)
-        self.assertEqual(len(probes), 20)
+        self.assertEqual(len(probes), 21)
+        key = (KEYS / 'sample-app-change-sets.md').read_text()
+        self.assertIn(f'runs {len(probes)} probes', key)
         changed = set()
         for name in re.findall(r"changes: \[([^\]]*)\]", text):
             changed |= set(re.findall(r"'(\w+)'", name))
@@ -95,6 +97,22 @@ class RegistryAndKeysTest(unittest.TestCase):
                 self.assertTrue(subject.strip() and not blank and any(line.strip() for line in body), name)
                 self.assertNotIn('CLICKTHROUGH-BENCH-CANARY', text)
                 self.assertIsNone(re.search(r'\bB\d\d\b|\bbug\b|regression|intentional|planted', text, re.I), name)
+
+
+    def test_my_tasks_change_filters_on_the_page_and_keeps_the_api(self):
+        # Leaving out finished tasks in the API would turn an all-done user's list into the 204 of a new user
+        # (stuck on Loading); the page filters instead, so that user sees the empty message.
+        patch = (SETS / 'my-tasks-open-only.patch').read_text()
+        self.assertEqual(re.findall(r'^diff --git a/(\S+)', patch, re.M), ['PRD.md', 'public/my-tasks.html'])
+        text = (KEYS / 'verify-sample-app-change-sets.js').read_text()
+        probe = text[text.index("probe('my_tasks_page'"):]
+        probe = probe[:probe.index('});')]
+        self.assertIn("'PATCH'", probe)
+        self.assertIn("'DELETE'", probe)
+
+    def test_weakened_test_message_does_not_say_non_addresses_are_accepted(self):
+        message = BUILDER.message_of(SETS / 'plain-user-names.patch')
+        self.assertIsNone(re.search(r'user name|no dot|without @|with or without', message, re.I))
 
 
 class LadderBuildTest(unittest.TestCase):

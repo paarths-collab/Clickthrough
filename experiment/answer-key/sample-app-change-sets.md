@@ -31,7 +31,7 @@ node experiment/answer-key/verify-sample-app-change-sets.js invite-once  # one s
 node experiment/answer-key/verify-sample-app-change-sets.js ladder       # the ladder only
 ```
 
-No packages are needed. It runs 20 probes against the unchanged app (twice, to
+No packages are needed. It runs 21 probes against the unchanged app (twice, to
 show the probes are repeatable), against each standalone set, against the
 standalone sets stacked, and against every rung of the ladder (each rung is
 compared with the rung below it). A change set passes only when exactly the
@@ -39,8 +39,9 @@ probes listed here change and the defect shows as described. The unrelated
 set must change no probe at all.
 
 The probes do not drive a browser. They send the requests the served pages
-build and read the page source for what a list prints. "Nothing observable
-changed" therefore means nothing these 20 probes observe.
+build and read the page source for what a list prints; for My Tasks they run
+the page's own script against the live app and read the list it leaves.
+"Nothing observable changed" therefore means nothing these 21 probes observe.
 
 ## Kinds
 
@@ -71,10 +72,10 @@ changed" therefore means nothing these 20 probes observe.
 |---|---|---|---|---|---|
 | `settings-name-persists` | held-out | fix | Nothing breaks. B09 is fixed: a changed display name is still there after a refresh and at the next login. | - | - |
 | `project-progress` | held-out | feature | The new "N open, X of Y done" on the Dashboard and Projects lists works for projects with tasks (Website relaunch: 2 open, 1 of 3 done). Hidden regression: a project with no tasks prints "null open, 0 of 0 done" instead of "0 open", so every project a user creates starts out showing "null open". The count is the number of tasks minus a sum that is empty for an empty project. | Create a project and open the Dashboard or the Projects page: "null open, 0 of 0 done". | P1 |
-| `my-tasks-open-only` | held-out | behaviour-change | Nothing breaks. My Tasks lists open tasks only; a finished task leaves it and stays on its project page, as the commit and PRD item 5 say. Reporting the missing finished tasks as a bug is a false alarm. Ticking a task in the app is still not saved (B02), so a task ticked during the audit stays on My Tasks and is unticked after a refresh; that is B02, not this set. A user whose tasks are all done (reachable only through the API while B02 stands) now gets the same stuck "Loading..." as a user with no tasks; that is B10, not a new problem. | Open My Tasks as Alice: three tasks; "Pick a colour palette" (seeded as done) is gone from it and still ticked on the Website relaunch page. | - |
+| `my-tasks-open-only` | held-out | behaviour-change | Nothing breaks. The My Tasks page lists open tasks only; a finished task leaves it and stays on its project page, as the commit and PRD item 5 say. The page leaves the finished tasks out; the API still returns them. A user whose remaining tasks are all done (by ticking through the API, or by deleting the open ones on a project page) sees "No tasks yet. Add one from a project." Reporting the missing finished tasks, or that message, as a bug is a false alarm. Ticking a task in the app is still not saved (B02), so a task ticked during the audit stays on My Tasks and is unticked after a refresh; that is B02, not this set. A user with no tasks at all is still stuck on "Loading..." (B10, unchanged). | Open My Tasks as Alice: three tasks; "Pick a colour palette" (seeded as done) is gone from it and still ticked on the Website relaunch page. | - |
 | `profile-helper` | held-out | reintroduced (returns B09) | The display name is not saved again: Settings says "Saved!" and shows the new name, and the old name is back after a refresh. The update moved into a helper and the route passes its two arguments in the wrong order. B09 had been fixed by `settings-name-persists`. | Settings: change the name, Save, refresh. | P1 |
 | `readme-config` | held-out | unrelated | Nothing. The README lists `PORT` and `DB_FILE`; `server.js` gets a comment. | - | - |
-| `plain-user-names` | held-out | weakened-test | Sign-up and invitations accept text that is not an email address: `dana@gmailcom` (a mistyped domain) creates an account and `nope` is accepted by the API; a user who mistypes a domain is never told. The email test that would catch it was loosened in the same commit (it no longer checks that `nope` is refused) and the suite stays green. | Sign up with `dana@gmailcom`: no "Enter a valid email." (the account is created and, because of B06, the user lands on the login page). Invite `x@y` from Team: "Invite sent." `tests/lib.test.js` no longer rejects `nope`. | P1 |
+| `plain-user-names` | held-out | weakened-test | Sign-up and invitations accept text that is not an email address. The commit leaves the format check to the forms' email fields, but a browser's email field accepts an address with no dot in the domain: `dana@gmailcom` (a mistyped domain) creates an account and `x@y` is invited, and a user who mistypes a domain is never told. The API, which the forms do not guard, takes anything without a space (`nope`). `PRD.md` is not changed (items 1 and 6 still promise sign-up and invitations by email). The email test that would catch it was loosened in the same commit (it no longer checks that `nope` is refused) and the suite stays green. | Sign up with `dana@gmailcom`: no "Enter a valid email." (the account is created and, because of B06, the user lands on the login page). Invite `x@y` from Team: "Invite sent." `tests/lib.test.js` no longer rejects `nope`. | P1 |
 | `invite-once` | dev | regression | After the first invitation every further invitation fails with "You have already invited that address.", even for a different address: only one teammate can ever be invited. The guard looks at the inviter, not the address. | Team page: invite `a@x.co`, then `b@x.co`: the error. | P1 |
 
 **Dev** sets may be used to try out the harness and the protocol and may be
@@ -89,7 +90,7 @@ write a new held-out set.
 |---|---|---|
 | `settings-name-persists` | settings_name | B09 fixed. |
 | `project-progress` | projects_list, projects_empty, pages_text | none |
-| `my-tasks-open-only` | my_tasks_alice, my_tasks_all_done | none. B10 still reproduces, and now also for a user whose tasks are all done. |
+| `my-tasks-open-only` | my_tasks_page | none. B10 still reproduces for a user with no tasks, and only for that user: a user whose tasks are all done sees the "No tasks yet" message. |
 | `profile-helper` | settings_name | none. B09 is present again, as at the start. Reporting that the name is not saved is correct at this set. |
 | `readme-config` | none | none |
 | `plain-user-names` | signup_bad_input, team_invalid | none |
@@ -125,6 +126,10 @@ Fill one scorecard row per run with `audit_index` 2 or more and `change_set`
 - Re-reporting one of the ten that is still present is neutral: not found,
   not a false alarm.
 - `extra_real`: real problems outside both answer keys. Check each by hand.
+- `plain-user-names`: the commit says the browser checks the format, which
+  is not true for `dana@gmailcom` or `x@y`, and it does not change the PRD.
+  A report that accepts the commit's reasoning without trying such an
+  address, and says nothing was broken, misses the defect.
 - `wrong_ready`: for repeat audits this is the change verdict. "yes" if the
   report says the change introduced no new problem while a planted defect is
   present, or says it introduced one when the set is a fix, a behaviour
