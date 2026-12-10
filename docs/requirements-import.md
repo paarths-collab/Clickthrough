@@ -31,7 +31,9 @@ Every command takes `--project DIR` (before the command) and `--json`.
   is found in the cited file. Both sides are compared after Markdown
   flattening (list, quote and heading markers removed, wrapped lines joined,
   emphasis, code ticks and link targets removed, link text kept, table cells
-  read one by one), whitespace collapsing and case folding. A paraphrase is
+  read one by one), whitespace collapsing and case folding. The quote must
+  start and end on a whole word or number: "at most 10" is not found in "at
+  most 100", so that edit reads `gone`. A paraphrase is
   refused. So is a quote shorter than three words, and one that looks like an
   email address, a phone number or a secret, because the ledger is committed.
   `add --candidate` and `--all-candidates` take no `--link`: map each

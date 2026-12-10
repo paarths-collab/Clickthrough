@@ -18,8 +18,8 @@ This tool keeps what they found honest:
   items under an "Acceptance criteria" or "Requirements" heading), with file
   and line, that no record accounts for. It writes nothing.
 - `add` records a requirement only when its quote is found in the cited file
-  (after Markdown flattening, whitespace collapsing and case folding). A
-  paraphrased or invented quote is refused, and so is one that looks like an
+  (whole words and numbers, after Markdown flattening, whitespace collapsing
+  and case folding). A paraphrased or invented quote is refused, and so is one that looks like an
   email address, a phone number or a secret, because the ledger is committed.
 - `link` maps a requirement to flows, cases, goals or surfaces that exist in
   `.clickthrough/flows.yaml`; `dismiss` records a person's reason it is not a
@@ -89,7 +89,8 @@ LINK_NOTE = ("A link is a claim recorded as given; it does not show that the flo
 LIMITS = [
     CANDIDATE_NOTE,
     LINK_NOTE,
-    "Quotes are compared after Markdown flattening, whitespace collapsing and case folding; meaning is not read. "
+    "Quotes are compared on whole words and numbers, after Markdown flattening, whitespace collapsing and case "
+    "folding; meaning is not read. "
     "Two differently worded requirements that disagree are not detected.",
     "Requirements are not read from code. Ticket sources are local export files; no ticket system is contacted.",
     "The personal-data filter is best effort: it finds email addresses, phone numbers and secret patterns, "
@@ -290,6 +291,17 @@ def blocks(text):
 def flat_text(text):
     """The whole document flattened as `blocks` sees it, for quote matching."""
     return "\n".join(b["text"] for b in blocks(text))
+
+
+# A match may not start or end inside a word or a number: "at most 10" is not in "at most 100" or "at most 10.5",
+# and "who can" is not in "who can't".
+WORD_START = r"(?<!\w)(?<!\w['\u2019-])(?<!\d[.,:])"
+WORD_END = r"(?!\w|['\u2019-]\w|[.,:]\d|(?<=\d)%)"
+
+
+def contains(text, quote):
+    """Is `quote` in `text` as whole words and numbers?"""
+    return re.search(WORD_START + re.escape(quote) + WORD_END, text) is not None
 
 
 def flat_quote(quote):
@@ -518,9 +530,10 @@ def find_by_hash(text, quote_sha, length):
     flat = norm(flat_text(text))
     if not isinstance(length, int) or length <= 0 or length > len(flat):
         return None
+    start, end = re.compile(WORD_START), re.compile(WORD_END)
     for i in range(len(flat) - length + 1):
         piece = flat[i:i + length]
-        if sha(piece) == quote_sha:
+        if sha(piece) == quote_sha and start.match(flat, i) and end.match(flat, i + length):
             return piece
     return None
 
@@ -671,7 +684,7 @@ def record_text(record, sources):
         quote = norm(flat_quote(record["quote"]))
         if status != "ok":
             return quote, status, detail
-        return quote, ("present" if quote in norm(flat_text(text)) else "gone"), ""
+        return quote, ("present" if contains(norm(flat_text(text)), quote) else "gone"), ""
     if status != "ok":
         return None, status, detail
     found = find_by_hash(text, record["quote_sha256"], record.get("quote_length"))
@@ -735,7 +748,7 @@ def unaccounted(found, data, sources):
         text = norm(flat_quote(cand["text"]))
         quotes = by_source.get(cand["source"], [])
         # A short quote inside a long statement does not account for the whole statement.
-        if not any(text in q or (q in text and 2 * len(q) >= len(text)) for q in quotes):
+        if not any(contains(q, text) or (contains(text, q) and 2 * len(q) >= len(text)) for q in quotes):
             out.append(cand)
     return out
 
@@ -762,9 +775,9 @@ def make_record(root, data, sources, source, quote, found_by, kind=None, keep_te
                       "committed. "
                       "Quote a part without it, or leave this one out")
     flat = norm(flat_quote(quote))
-    if flat not in norm(flat_text(text)):
-        raise Invalid(f"refused: the quote is not in {source} (compared after Markdown flattening, whitespace "
-                      "and case folding). Quote the source verbatim; do not paraphrase")
+    if not contains(norm(flat_text(text)), flat):
+        raise Invalid(f"refused: the quote is not in {source} (compared on whole words and numbers, after Markdown "
+                      "flattening, whitespace and case folding). Quote the source verbatim; do not paraphrase")
     quote_sha = sha(flat)
     for record in data["requirements"]:
         if record["source"] == source and record["quote_sha256"] == quote_sha:

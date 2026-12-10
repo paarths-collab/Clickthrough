@@ -276,6 +276,42 @@ class AddTest(Base):
         self.add(ARCHIVE)
 
 
+class BoundaryTest(Base):
+    """A quote matches whole words and numbers only, so a changed value or word is not read as present."""
+
+    def test_a_longer_number_or_word_is_gone_and_the_new_sentence_is_a_candidate(self):
+        for old, new in (("The cart must hold at most 10.", "The cart must hold at most 100."),
+                         ("Reply must arrive within 1", "Reply must arrive within 14 days."),
+                         ("The fee must be 2.", "The fee must be 2.5."),
+                         ("Guests must see what they can", "Guests must see what they can't."),
+                         ("The export must be read", "The export must be read-only.")):
+            with self.subTest(new=new):
+                (self.root / ".clickthrough/requirements.yaml").unlink(missing_ok=True)
+                self.write("docs/prd.md", old + "\n")
+                self.add(old, "docs/prd.md", "--link", "F1")
+                self.check(expect=0)
+                self.write("docs/prd.md", new + "\n")
+                _, report = self.check(expect=3)
+                self.assertEqual(self.record(report, "RQ001")["quote_state"], "gone")
+                self.assertEqual([c["text"] for c in report["new_candidates"]], [new])
+
+    def test_add_refuses_a_quote_that_starts_or_ends_inside_a_word_or_number(self):
+        self.write("docs/prd.md", "Rewrites must take 10.5 seconds or less. Then they stop.\n")
+        for quote in ("writes must take 10.5 seconds", "Rewrites must take 10", "5 seconds or less"):
+            with self.subTest(quote=quote):
+                self.run_tool("add", "--source", "docs/prd.md", "--quote", quote, expect=1)
+        self.add("Rewrites must take 10.5 seconds or less")
+        self.check(expect=3)
+
+    def test_a_ticket_quote_kept_only_as_a_hash_does_not_match_a_longer_number(self):
+        ticket = {"number": 1, "title": "Cart limit", "body": "The cart must hold at most 10"}
+        self.write(".ct-intake/i.json", json.dumps([ticket]))
+        self.add("The cart must hold at most 10", "ticket:.ct-intake/i.json#1", "--link", "F1")
+        self.write(".ct-intake/i.json", json.dumps([dict(ticket, body="The cart must hold at most 100")]))
+        _, report = self.check(expect=3)
+        self.assertEqual(self.record(report, "RQ001")["quote_state"], "gone")
+
+
 class CheckTest(Base):
     def test_mapped_to_a_flow_is_clean_and_says_what_it_does_not_show(self):
         self.add(ARCHIVE, "docs/prd.md", "--link", "F1")
