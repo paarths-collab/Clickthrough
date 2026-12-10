@@ -1,0 +1,127 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      name="viewport"
+      content="width=device-width,initial-scale=1,viewport-fit=cover"
+    />
+    <meta name="robots" content="noindex,nofollow" />
+    <meta name="theme-color" content="#000000" />
+    <title>Clickthrough — Agent recordings</title>
+    <link rel="icon" href="./assets/cursor.svg" />
+    <link rel="stylesheet" href="./style.css" />
+    <link rel="stylesheet" href="./fallback.css" />
+    <link rel="stylesheet" href="./live.css" />
+    <link rel="stylesheet" href="./player-activity.css" />
+  </head>
+  <body>
+    <header class="mast">
+      <a class="mark" href="./" aria-label="Wall home">
+        <img src="./assets/cursor.svg" alt="" />
+      </a>
+      <p class="wall-intro">Run parallel agents to watch them test real websites live. Open a tile for the full run.</p>
+      <div class="wall-controls">
+        <p id="wall-status" role="status" aria-atomic="true"></p>
+        <button class="pill" id="open-live" type="button">
+          <i aria-hidden="true"></i><span>Run parallel agents</span>
+        </button>
+      </div>
+    </header>
+    <main>
+      <h1 class="sr-only">Clickthrough agent test wall</h1>
+      <canvas
+        id="wall"
+        tabindex="0"
+        aria-label="Agent test wall. Drag or use arrow keys to explore. Press Enter to watch a screen."
+      ></canvas>
+      <section id="wall-fallback" aria-label="Agent test screens">
+        <a href="./assets/runs/xxim.mp4" data-recording="xxim"><img src="./assets/runs/xxim.jpg" alt="" decoding="async" /><span>XXIM Records</span></a>
+        <a href="./assets/runs/loop.mp4" data-recording="loop"><img src="./assets/runs/loop.jpg" alt="" decoding="async" /><span>Loop Earplugs</span></a>
+        <a href="./assets/runs/ai-quests.mp4" data-recording="ai-quests"><img src="./assets/runs/ai-quests.jpg" alt="" decoding="async" /><span>Google AI Quests</span></a>
+        <a href="./assets/runs/monocle.mp4" data-recording="monocle"><img src="./assets/runs/monocle.jpg" alt="" decoding="async" /><span>Powering Purpose</span></a>
+        <a href="./assets/runs/rhythm.mp4" data-recording="rhythm"><img src="./assets/runs/rhythm.jpg" alt="" decoding="async" /><span>Chrome Music Lab</span></a>
+        <a href="./assets/runs/fluid.mp4" data-recording="fluid"><img src="./assets/runs/fluid.jpg" alt="" decoding="async" /><span>WebGL Fluid Simulation</span></a>
+        <a href="./assets/runs/youtube-brand.mp4" data-recording="youtube-brand"><img src="./assets/runs/youtube-brand.jpg" alt="" decoding="async" /><span>YouTube Brand Resources</span></a>
+        <a href="./assets/runs/hexgl.mp4" data-recording="hexgl"><img src="./assets/runs/hexgl.jpg" alt="" decoding="async" /><span>HexGL</span></a>
+        <a href="./assets/runs/color-hunt.mp4" data-recording="color-hunt"><img src="./assets/runs/color-hunt.jpg" alt="" decoding="async" /><span>Color Hunt</span></a>
+        <a href="./assets/runs/vangogh.mp4" data-recording="vangogh"><img src="./assets/runs/vangogh.jpg" alt="" decoding="async" /><span>Van Gogh Museum</span></a>
+        <a href="./assets/runs/silk.mp4" data-recording="silk"><img src="./assets/runs/silk.jpg" alt="" decoding="async" /><span>Silk</span></a>
+        <a href="./assets/runs/froggy.mp4" data-recording="froggy"><img src="./assets/runs/froggy.jpg" alt="" decoding="async" /><span>Flexbox Froggy</span></a>
+      </section>
+      <div class="vignette" aria-hidden="true"></div>
+      <nav id="wall-links" aria-label="Choose an agent test screen"></nav>
+      <button id="preview-motion" type="button" hidden>Play wall previews</button>
+    </main>
+    <dialog id="run-player" aria-labelledby="run-title">
+      <div class="player-shell">
+        <header class="player-head">
+          <div>
+            <p class="micro" id="run-byline"></p>
+            <h2 id="run-title"></h2>
+          </div>
+          <button class="pill" id="close-player" type="button">
+            Back to wall
+          </button>
+        </header>
+        <div class="player-body">
+          <div class="screen">
+            <video
+              id="recording"
+              controls
+              muted
+              playsinline
+              preload="metadata"
+              aria-label="Recorded browser run"
+            ></video>
+            <p id="video-error" role="alert" hidden>
+              Playback is unavailable. <a id="video-link">Open the recording</a>
+            </p>
+          </div>
+          <aside class="run-notes">
+            <p id="run-result" class="micro"></p>
+            <p id="run-finding"></p>
+            <h3>Steps</h3>
+            <ol id="run-steps"></ol>
+            <a id="run-source" rel="noreferrer" target="_blank"
+              >Visit the tested website</a
+            >
+          </aside>
+        </div>
+      </div>
+    </dialog>
+    <dialog id="live-tv" aria-labelledby="live-title">
+      <div class="player-shell">
+        <header class="player-head">
+          <div>
+            <p class="micro" id="live-byline"></p>
+            <h2 id="live-title"></h2>
+          </div>
+          <button class="pill" id="close-live-tv" type="button">Back to wall</button>
+        </header>
+        <div class="player-body">
+          <div class="screen">
+            <div class="activity-strip">
+              <div class="activity-copy">
+                <p class="activity-kicker micro"><i aria-hidden="true"></i><span id="live-mode"></span></p>
+                <p id="live-caption" aria-live="polite"></p>
+              </div>
+              <button class="pill" id="replay-tv" type="button" hidden>Replay run</button>
+            </div>
+            <div class="live-viewport">
+              <div id="live-picture" role="img" aria-label="Agent’s browser"></div>
+              <i id="live-cursor" class="recorded-cursor" aria-hidden="true" hidden></i>
+              <p id="live-wait">Waiting for browser…</p>
+            </div>
+          </div>
+          <aside class="run-notes">
+            <h3>Checks</h3>
+            <ol id="live-checks"></ol>
+            <p id="live-outcome" hidden></p>
+          </aside>
+        </div>
+      </div>
+    </dialog>
+    <script type="module">import { mountWall } from "./app.js"; mountWall();</script>
+  </body>
+</html>
