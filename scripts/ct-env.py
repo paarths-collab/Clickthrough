@@ -35,7 +35,7 @@ import urllib.request
 from urllib.parse import parse_qsl, unquote, urljoin, urlsplit, urlparse
 import ipaddress
 import yaml
-from ct_core import atomic_json, redact
+from ct_core import atomic_json, redact, write_or_drop
 import ct_env_accounts
 import ct_env_clock
 import ct_env_prove
@@ -59,7 +59,7 @@ class EnvError(ValueError):
 
 
 def say(text):
-    print(text, flush=True)
+    write_or_drop(sys.stdout, text + '\n')
 
 
 # ---- registry and safety gate -------------------------------------------------

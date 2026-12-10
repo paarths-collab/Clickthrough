@@ -2174,6 +2174,18 @@ def held_signals():
     return tuple(getattr(signal, name) for name in ('SIGINT', 'SIGTERM', 'SIGHUP') if hasattr(signal, name))
 
 
+def write_or_drop(stream, text):
+    """Write and flush. When the terminal or the pipe is gone (a hang-up), point the stream at the null
+    device instead, so a lost message cannot stop a cleanup or change the exit code."""
+    try:
+        stream.write(text)
+        stream.flush()
+    except OSError:
+        null = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(null, stream.fileno())
+        os.close(null)
+
+
 def unblock_interrupts():
     """For preexec_fn: a child started inside interrupts_held() must not inherit the held mask."""
     import signal

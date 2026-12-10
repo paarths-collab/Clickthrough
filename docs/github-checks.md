@@ -44,8 +44,8 @@ rest on a suite command (see [runner.md](runner.md)). The template's
 What it does, in order: `ct-env.py up`; `ct-env.py seed` when `run.seed` is
 declared; `ct-new-run.py --mode recheck`; for each flow with a `test_file` and
 `target: local` (the default), `ct-env.py reset` when `run.reset` is declared,
-then `ct.py run --update`; `ct-env.py down`, always, also after Ctrl-C or
-SIGTERM. A stack that was already up when the command started is used and left
+then `ct.py run --update`; `ct-env.py down`, always, also after Ctrl-C,
+SIGTERM or a closed terminal (SIGHUP, unless ignored as under `nohup`). A stack that was already up when the command started is used and left
 running. Flows for `staging` or `production` and flows without a `test_file`
 are listed as not run.
 
