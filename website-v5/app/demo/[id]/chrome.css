@@ -1,0 +1,351 @@
+/* Site mastheads and footers. Each website gets its own; nothing here is shared
+   between brands except the reset of list and heading margins. */
+.studio footer :is(h2, h3, p, dl, dd) {
+  margin: 0;
+}
+
+/* Formlight: retail header with a live bag count, lilac newsletter footer. */
+.fl-head .nav-bag {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+}
+.fl-count {
+  display: inline-grid;
+  place-items: center;
+  min-width: 22px;
+  height: 22px;
+  padding: 0 5px;
+  box-sizing: border-box;
+  border-radius: 11px;
+  background: #121212;
+  color: #fff;
+  font-size: 12px;
+  font-weight: 650;
+}
+.fl-foot {
+  display: grid;
+  grid-template-columns: minmax(0, 2fr) repeat(2, minmax(0, 1fr));
+  gap: 28px 4vw;
+  margin-top: 48px;
+  padding: 44px 4% 28px;
+  background: #c3a7df;
+  color: #231035;
+}
+.fl-news h2 {
+  font-size: clamp(28px, 3.4vw, 46px);
+}
+.fl-news p {
+  margin-top: 8px;
+}
+.fl-field {
+  display: flex;
+  max-width: 440px;
+  margin-top: 18px;
+  border-bottom: 2px solid #231035;
+}
+.fl-field input {
+  flex: 1;
+  min-width: 0;
+  padding: 10px 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+}
+.fl-field input::placeholder {
+  color: #231035b3;
+}
+.fl-field button {
+  padding: 10px 0 10px 16px;
+  font-weight: 650;
+}
+.fl-joined {
+  margin-top: 18px !important;
+  font-weight: 650;
+}
+.fl-foot nav {
+  display: grid;
+  align-content: start;
+  gap: 9px;
+  font-size: 15px;
+}
+.fl-foot h3 {
+  margin-bottom: 4px;
+  font-size: 12px;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+}
+.fl-foot nav a:hover {
+  text-decoration: underline;
+}
+.fl-legal {
+  grid-column: 1 / -1;
+  padding-top: 18px;
+  border-top: 1px solid #23103540;
+  font-size: 12px;
+}
+
+/* Side A: oversized wordmark footer, small mono links. */
+.sa-foot {
+  margin-top: 56px;
+  padding: 0 3% 28px;
+  border-top: 1px solid #525252;
+  color: #f4f4f4;
+}
+.sa-foot-word {
+  display: block;
+  padding-top: 18px;
+  font-size: clamp(54px, 13.6vw, 230px);
+  font-weight: 900;
+  letter-spacing: -0.075em;
+  line-height: 0.8;
+}
+.sa-foot > div {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 14px 30px;
+  margin-top: 22px;
+  font: 12px/1.4 ui-monospace, "SFMono-Regular", Menlo, monospace;
+  text-transform: uppercase;
+}
+.sa-foot p {
+  max-width: 46ch;
+  color: #bdbdbd;
+}
+.sa-foot nav {
+  gap: 22px;
+}
+.sa-foot a:hover {
+  text-decoration: underline;
+}
+
+/* Stillroom: opening hours utility bar, warm footer with address and hours. */
+.sr-util {
+  display: flex;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 7px 4%;
+  background: #1f2a24;
+  color: #f2e7c4;
+  font-size: 13px;
+}
+.sr-util a {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.sr-head .publication-word {
+  font-size: 30px;
+}
+.sr-foot {
+  display: grid;
+  grid-template-columns: 1.4fr 1fr 1fr;
+  gap: 28px 4vw;
+  margin-top: 48px;
+  padding: 40px 4%;
+  background: #1f2a24;
+  color: #f2e7c4;
+}
+.sr-foot h2 {
+  font:
+    600 30px/1 Georgia,
+    serif;
+  letter-spacing: -0.06em;
+}
+.sr-foot p {
+  margin-top: 12px !important;
+  max-width: 34ch;
+  font: 17px/1.4 Georgia, serif;
+}
+.sr-foot dl {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 8px 18px;
+  align-content: start;
+  font-size: 15px;
+}
+.sr-foot dt {
+  color: #f2e7c4b8;
+}
+.sr-foot nav {
+  display: grid;
+  gap: 9px;
+  align-content: start;
+  font-size: 15px;
+}
+.sr-foot nav a {
+  text-decoration: underline;
+  text-decoration-color: #f2e7c466;
+  text-underline-offset: 4px;
+}
+
+/* Tint Index: four-band mark and a saved count. */
+.ti-head .publication-word {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+}
+.ti-mark {
+  display: inline-grid;
+  grid-template-rows: repeat(4, 5px);
+  width: 22px;
+  overflow: hidden;
+  border-radius: 3px;
+}
+.ti-mark i:nth-child(1) {
+  background: #502d58;
+}
+.ti-mark i:nth-child(2) {
+  background: #875475;
+}
+.ti-mark i:nth-child(3) {
+  background: #f1a16b;
+}
+.ti-mark i:nth-child(4) {
+  background: #fad699;
+}
+.ti-head nav {
+  margin-left: auto;
+}
+.ti-saved {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 11px;
+  border: 1px solid #d9d8dd;
+  border-radius: 18px;
+  font-size: 14px;
+}
+.ti-saved span {
+  font-weight: 700;
+}
+.ti-foot p {
+  max-width: 52ch;
+  color: #5d5c63;
+}
+
+/* Ridge Dispatch: centred newspaper masthead with an issue line. */
+.rd-head {
+  display: grid;
+  justify-items: center;
+  gap: 10px;
+  padding: 12px 4% 0;
+  border-bottom: 3px double #151b17;
+}
+.rd-issue {
+  display: flex;
+  justify-content: space-between;
+  width: 100%;
+  padding-bottom: 8px;
+  border-bottom: 1px solid #151b1733;
+  font-size: 11px;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+}
+.rd-head .publication-word {
+  font-size: clamp(30px, 5.6vw, 76px);
+}
+.rd-head nav {
+  gap: clamp(16px, 4vw, 48px);
+  padding: 8px 0 10px;
+  font-size: 14px;
+}
+.rd-head nav a[aria-current="page"],
+.rd-head nav a:hover {
+  text-decoration: underline;
+  text-underline-offset: 5px;
+}
+.rd-foot {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 18px 40px;
+  margin-top: 48px;
+  padding: 36px 4%;
+  background: #25352f;
+  color: #eef2ec;
+}
+.rd-foot p {
+  max-width: 60ch;
+  font: 18px/1.45 Georgia, serif;
+}
+.rd-foot nav {
+  gap: 24px;
+  font-size: 14px;
+}
+
+/* Relay: brand portal header with a primary download action. */
+.rl-head nav {
+  margin-left: auto;
+}
+.rl-get {
+  padding: 8px 14px;
+  border-radius: 18px;
+  background: #202124;
+  color: #fff;
+  font-size: 13px;
+  font-weight: 650;
+}
+.rl-get:hover {
+  background: #ff324c;
+  color: #141416;
+}
+.rl-foot {
+  background: #f1f1f2;
+}
+.rl-foot span {
+  color: #5f6066;
+}
+
+/* The search pill overlaps the hero by 21px; leave room so it never covers
+   the subtitle. */
+.relay-manual .brand-hero {
+  padding-bottom: max(4%, 46px);
+}
+
+@media (max-width: 620px) {
+  .fl-head {
+    flex-wrap: wrap;
+    row-gap: 10px;
+  }
+  .fl-head .publication-word {
+    font-size: 32px;
+  }
+  .fl-head nav {
+    order: 3;
+    width: 100%;
+  }
+  .fl-foot,
+  .sr-foot {
+    grid-template-columns: 1fr 1fr;
+  }
+  .fl-news,
+  .sr-foot > div {
+    grid-column: 1 / -1;
+  }
+  .rd-issue span:nth-child(2) {
+    display: none;
+  }
+  .rd-head nav {
+    gap: 22px;
+  }
+  .ti-head,
+  .rl-head {
+    flex-wrap: wrap;
+  }
+  .ti-head nav,
+  .rl-head nav {
+    order: 3;
+    width: 100%;
+    margin-left: 0;
+  }
+  .sr-util span {
+    display: none;
+  }
+  .sr-util {
+    justify-content: flex-end;
+  }
+}
