@@ -66,7 +66,7 @@ not be worked out".
 | `api-contract` | `openapi*.yaml`, `openapi*.yml`, `openapi*.json`, `swagger*.*`, `*.proto`, `*.graphql` | yes |
 | `sensitive-name` | a path segment that is exactly auth, login, session, password, token, permission, role, acl, oauth, sso, payment, billing, invoice, refund, stripe, crypto, erase or gdpr, after splitting on `/ - _ .` (so `tokenizer` and `console` do not match) | yes |
 | `audit-policy` | `.clickthrough/` flows, bugs, coverage, approvals and risk files, case cards, `.clickthrough/bin/**`, `.clickthrough/baselines/**`, `clickthrough-tests/**`, `clickthrough.json` | no |
-| `p0-surface` | a file `ct-affected.py` attributes to a flow with `priority: P0` | no |
+| `p0-surface` | a file `ct-affected.py` attributes to a flow with `priority: P0`; and, also when `ct-affected.py` cannot narrow the change, a file that matches such a flow's surfaces or is its test file, or that such a file may load through any chain of imports (a computed path or a path alias counts as able to load it) | no |
 
 ## Your own rules
 

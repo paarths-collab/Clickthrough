@@ -81,6 +81,44 @@ class RiskTest(Fixture):
         self.assertEqual((code, report["verdict"]), (0, "NO RULE MATCHED"))
         self.assertEqual(report["unmatched_files"], ["src/reports/page.js"])
 
+    def assert_p0(self, *paths):
+        code, report = self.classify()
+        self.assertEqual([m["file"] for m in report["matches"] if m["rule"] == "p0-surface"], sorted(paths), report)
+        self.assertEqual(code, 1 if report["matches"] else 0)
+        return report
+
+    def test_p0_surface_holds_when_ct_affected_cannot_narrow_the_file(self):
+        # main.js has no surface, and format.js is covered by more surfaces than ct-affected narrows
+        self.write("src/main.js", "import './projects/page';\n")
+        self.commit_base()
+        self.write("src/projects/page.js", "// edited\n", "a")
+        self.write("src/core/format.js", "// edited\n", "a")
+        report = self.assert_p0("src/core/format.js", "src/projects/page.js")
+        self.assertIn("F001", report["matches"][0]["why"])
+
+    def test_p0_surface_follows_the_importers_of_a_file_ct_affected_cannot_narrow(self):
+        # util is behind the P0 page and is also imported by an entry point no surface covers
+        self.write("src/main.js", "import './lib/util';\nimport './lib/other';\n")
+        self.write("src/lib/other.js", "export const o = 1;\n")
+        self.write("src/projects/page.js", "import { u } from '../lib/util';\n")
+        self.commit_base()
+        self.write("src/lib/util.js", "// edited\n", "a")
+        self.write("src/lib/other.js", "// edited\n", "a")  # behind no P0 flow
+        report = self.assert_p0("src/lib/util.js")
+        self.assertIn("src/projects/page.js", report["matches"][0]["why"])
+
+    def test_p0_surface_follows_a_computed_load_only_when_the_p0_code_makes_it(self):
+        self.write("src/plugin.js", "export const load = (p) => require(p);\n")
+        self.commit_base()
+        self.write("src/lib/util.js", "// edited\n", "a")
+        self.write("README.md", "# Fixture\n")
+        self.assert_p0()
+        self.write("src/projects/page.js", "export const load = (p) => require(p);\n")
+        self.commit_base()
+        self.write("src/lib/util.js", "// again\n", "a")
+        self.write("README.md", "again\n", "a")
+        self.assert_p0("src/lib/util.js")
+
     def test_a_readme_change_that_ct_affected_cannot_narrow_is_not_cannot_tell(self):
         self.write("README.md", "# Fixture\n")
         code, report = self.classify()

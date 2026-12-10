@@ -9,7 +9,7 @@ Usage:
 Classifies each changed file by path rules: built-in ones (whole-product files
 that ct-affected.py already names, CI and deploy files, API contracts, the
 audit's own policy files, path segments such as `auth` or `billing`, files of
-P0 flows) and the project's own rules in .clickthrough/risk.yaml.
+P0 flows and what they may import) and the project's own rules in .clickthrough/risk.yaml.
 
 A match is a reason for more review. No match is not a judgment that a file is
 safe. The rules read paths only, never the content of a change.
@@ -86,7 +86,7 @@ BUILT_IN = {
     "sensitive-name": "a path segment named " + ", ".join(sorted(SENSITIVE_WORDS))
                       + " (split on / - _ and .; a heuristic)",
     "audit-policy": PATTERN_RULES[2][2],
-    "p0-surface": "a file ct-affected.py attributes to a flow with priority P0",
+    "p0-surface": "a file of a flow with priority P0 (its surfaces or test file), or one that code may load",
 }
 FIXED = {"audit-policy", "p0-surface", "whole-product"}  # cannot be disabled
 LIMIT = ("Risk rules are path patterns. A match is a reason for more review; no match is not a judgment of "
@@ -365,6 +365,70 @@ def changes(project, base):
     return report
 
 
+def p0_reach(project, affected, changed, wanted):
+    """{file: (P0 flow ids, the importer that links it or None)} for the files in `wanted`.
+
+    ct-affected.py selects no flow for a file it cannot narrow (an importer no surface covers, a file many
+    surfaces share, a computed load), so its selection alone would drop p0-surface exactly then. This follows
+    every file that may load a wanted one until one belongs to a surface or is the test file of a P0 flow."""
+    try:
+        data = affected.load_registry(project / REGISTRY_FILE)
+    except affected.Failure as exc:
+        raise CannotTell(str(exc))
+    flows = data.get("flows") or []
+    p0 = [f for f in flows if f.get("priority") == "P0"]
+    left_out = affected.left_out_of_product(project)
+    wanted = [p for p in wanted if not p.startswith("../") and not left_out(p)]
+    if not p0 or not wanted:
+        return {}
+    patterns = {s["id"]: affected.surface_patterns(s) for s in data.get("surfaces") or []}
+    inventory = affected.inventory_module()
+    fresh, saved, _ = affected.load_inventory_items(project, inventory)
+    items = {}
+    for item in fresh + saved:
+        items.setdefault(affected.where_file(item), []).append(item)
+    tests = [affected.norm(f["test_file"]) for f in flows if f.get("test_file")]
+    graph = affected.ImportGraph(project, set(changed), inventory.is_test_path, tests)
+
+    def flows_of(path):
+        found = []
+        for flow in p0:
+            claimed = [pat for sid in flow.get("surfaces") or [] for pat in patterns.get(sid, [])]
+            if (affected.norm(flow.get("test_file") or "") == path or affected.match_pattern(path, claimed)
+                    or any(affected.item_pattern(i, claimed) for i in items.get(path, []))):
+                found.append(flow["id"])
+        return found
+
+    def may_load(node):
+        python = node.endswith(".py")
+        code = python or node.endswith(affected.JS_IMPORTABLE)
+        found = graph.importers(node, wild=code)
+        if code:  # and the files that load by a name no reading can work out
+            found |= set(graph.dynamic_py if python else graph.dynamic_js)
+        if graph.alias_files and node.endswith(affected.JS_IMPORTABLE):
+            stem = PurePosixPath(affected.stem_of(node)).name
+            folder = PurePosixPath(node).parent.name
+            for importer, spec in graph.bare:
+                last = PurePosixPath(affected.stem_of(spec)).name
+                if not graph.known_package(spec) and ("/" not in spec.lstrip("@") or last == stem
+                                                      or (stem == "index" and last == folder)):
+                    found.add(importer)
+        return found
+
+    reach = {}
+    for start in wanted:
+        queue, seen = [start], {start}
+        for node in queue:  # grows while it is walked: nearest importers first
+            found = flows_of(node)
+            if found:
+                reach[start] = (found, None if node == start else node)
+                break
+            more = sorted(may_load(node) - seen)
+            seen.update(more)
+            queue += more
+    return reach
+
+
 def classify(project, base, from_base, since_receipts=False):
     project = Path(project).resolve()
     at_head = None
@@ -387,8 +451,10 @@ def classify(project, base, from_base, since_receipts=False):
         for because in flow.get("because") or []:
             if because.get("file"):
                 p0.setdefault(because["file"], []).append(flow["id"])
+    changed_files = report.get("changed_files") or []
+    reach = p0_reach(project, affected, changed_files, [p for p in changed_files if p not in p0])
     matches, unmatched = [], []
-    for raw in report.get("changed_files") or []:
+    for raw in changed_files:
         path = raw[3:] if raw.startswith("../") else raw
         if raw == REGISTRY_FILE and receipt_bookkeeping_only(project, bases, affected.RESULT_FIELDS):
             bookkeeping.append(raw)  # ct.py writes status, last_run and finding after each run: not a policy change
@@ -410,6 +476,10 @@ def classify(project, base, from_base, since_receipts=False):
             hit("sensitive-name", "path segment `%s`" % word)
         if raw in p0:
             hit("p0-surface", "flow %s (P0)" % ", ".join(sorted(set(p0[raw]))))
+        elif raw in reach:
+            ids, through = reach[raw]
+            hit("p0-surface", "flow %s (P0)%s" % (", ".join(sorted(ids)),
+                                                  ", which may load it through %s" % through if through else ""))
         for rule in rules:
             if any(glob_match(path, p) for p in rule["paths"]):
                 hit(rule["id"], rule["why"], rule["source"])
@@ -429,7 +499,7 @@ def classify(project, base, from_base, since_receipts=False):
         "compared_with": where,
         "rules_source": sources,
         "disabled": [{"rule": rid, **why} for rid, why in sorted(disables.items())],
-        "changed_files": report.get("changed_files") or [],
+        "changed_files": changed_files,
         "matches": matches,
         "unmatched_files": unmatched,
         "receipt_bookkeeping": bookkeeping,
