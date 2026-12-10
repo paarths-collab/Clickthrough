@@ -75,6 +75,22 @@ class ApproveTest(unittest.TestCase):
     def leftovers(self):
         return [p.name for p in (self.root / ".clickthrough").rglob("*") if p.name.endswith(".tmp")]
 
+    # ---- the documented argument order ---------------------------------------
+    def test_ids_may_follow_by_as_documented(self):
+        # skills/ct-cases and docs/approved-rules.md write `cases --by WHO <ids>`, which
+        # argparse's plain parse_args refuses on Python 3.11.
+        self.write_card(CARD)
+        argv = ["ct-approve.py", "cases", "--by", "product owner", "S1-C1", "S1-C2",
+                "--file", str(self.root / ".clickthrough" / "flows.yaml")]
+        out = io.StringIO()
+        with mock.patch.object(sys, "argv", argv), contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            try:
+                code = approve.main()
+            except SystemExit as exc:
+                code = exc.code
+        self.assertEqual(code, 0, out.getvalue())
+        self.assertEqual(set(yaml.safe_load(self.approvals.read_text())["cases"]), {"S1-C1", "S1-C2"})
+
     # ---- the card keeps its comments and layout ------------------------------
     def test_approval_adds_only_the_two_lines(self):
         self.write_card(CARD)

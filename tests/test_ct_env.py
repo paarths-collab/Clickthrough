@@ -310,6 +310,20 @@ class EnvTest(unittest.TestCase):
         self.assertEqual(json.loads(self.ct('status').stdout)['data']['verified'], True)
         self.assertEqual(self.data_record()['step'], 'seed')
 
+    def test_the_shipped_empty_reset_check_counts_as_not_declared(self):
+        # templates/flows.yaml ships `reset_check: []` and calls it optional: seed and reset must run with it.
+        registry = yaml.safe_load((ROOT / 'templates/flows.yaml').read_text())
+        registry['run'].update({'seed': [sys.executable, 'seed.py'], 'reset': [sys.executable, 'seed.py'],
+                                'base_url': self.url})
+        registry['targets'] = [{'name': 'local', 'url': self.url, 'data': 'writable-test', 'confirmed_by': 'Test Fixture'}]
+        (self.root / '.clickthrough').mkdir()
+        (self.root / '.clickthrough/flows.yaml').write_text(yaml.safe_dump(registry))
+        for step in ('seed', 'reset'):
+            with self.subTest(step=step):
+                result = self.ct(step)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn('data state not verified', result.stdout)
+
     def test_reset_check_must_be_an_argument_array(self):
         self.write(run={'reset_check': 'check the rows'})
         result = self.ct('reset')
