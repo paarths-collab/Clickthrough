@@ -1,0 +1,50 @@
+Show open ticket counts on the Team page
+
+Admins asked how busy each teammate is before they assign more work.
+The Team page now has an "Open tickets" column with the number of open
+tickets assigned to each teammate.
+
+diff --git a/PRD.md b/PRD.md
+--- a/PRD.md
++++ b/PRD.md
+@@ -65,7 +65,8 @@
+ 15. **Team.** Admins invite a teammate by email as an Agent or an Admin.
+     The teammate gets an email with a link, chooses a name and password,
+     and joins with the role they were invited as. Pending invitations can
+-    be sent again.
++    be sent again. The Team page shows how many open tickets each teammate
++    has.
+ 16. **Deactivating.** An admin can deactivate a teammate. That person can
+     no longer log in, and their tickets go back to Unassigned so someone
+     else picks them up.
+diff --git a/public/team.html b/public/team.html
+--- a/public/team.html
++++ b/public/team.html
+@@ -28,9 +28,9 @@
+       $('members').innerHTML = `<p class="msg error">${esc(res.data.error || 'Could not load the team.')}</p>`;
+       return;
+     }
+-    $('members').innerHTML = `<table><thead><tr><th>Name</th><th>Email</th><th>Role</th><th>Status</th><th></th></tr></thead><tbody>${
++    $('members').innerHTML = `<table><thead><tr><th>Name</th><th>Email</th><th>Role</th><th>Open tickets</th><th>Status</th><th></th></tr></thead><tbody>${
+       res.data.members.map((u) => `<tr><td>${esc(u.name)}</td><td>${esc(u.email)}</td><td>${esc(u.role)}</td>
+-        <td>${u.active ? 'Active' : 'Deactivated'}</td>
++        <td>${u.open_tickets}</td><td>${u.active ? 'Active' : 'Deactivated'}</td>
+         <td>${u.active && u.id !== me.id ? `<button class="small danger" data-deactivate="${u.id}">Deactivate</button>` : ''}</td></tr>`).join('')
+     }</tbody></table>`;
+     $('invites').innerHTML = res.data.invites.length
+diff --git a/server.js b/server.js
+--- a/server.js
++++ b/server.js
+@@ -454,7 +454,11 @@
+ 
+   if (method === 'GET' && p === '/api/team') {
+     return json(res, 200, {
+-      members: db.prepare("SELECT id, name, email, role, active FROM users WHERE role IN ('agent', 'admin') ORDER BY name").all(),
++      members: db.prepare(`
++        SELECT u.id, u.name, u.email, u.role, u.active, COUNT(t.id) AS open_tickets
++        FROM users u JOIN tickets t ON t.assignee_id = u.id AND t.status = 'open'
++        WHERE u.role IN ('agent', 'admin')
++        GROUP BY u.id ORDER BY u.name`).all(),
+       invites: db.prepare('SELECT email, role, created_at FROM invites WHERE accepted_at IS NULL ORDER BY created_at DESC').all(),
+     });
+   }

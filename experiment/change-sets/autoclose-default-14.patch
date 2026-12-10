@@ -1,0 +1,43 @@
+Close pending tickets after 14 days by default
+
+Customers often need more than a week to come back with the screenshot or
+the invoice we asked for, so a Pending ticket now waits 14 days before it
+is closed automatically (it was 7). An admin can still choose any number
+of days in Settings. PRD item 14 says so.
+
+diff --git a/PRD.md b/PRD.md
+--- a/PRD.md
++++ b/PRD.md
+@@ -57,7 +57,7 @@
+     closes them, or assigns them to themselves, in one go. Only the ticked
+     tickets change.
+ 14. **Pending tickets close themselves.** A ticket left Pending with no
+-    activity for the number of days in Settings (7 by default) is closed
++    activity for the number of days in Settings (14 by default) is closed
+     automatically and the customer is told by email.
+ 
+ ## Admins
+diff --git a/db.js b/db.js
+--- a/db.js
++++ b/db.js
+@@ -76,7 +76,7 @@
+ 
+ const DEFAULT_SETTINGS = {
+   company_name: 'Helpline',
+-  auto_close_days: '7',
++  auto_close_days: '14',
+   notify_customer_on_reply: '1',
+ };
+ 
+diff --git a/worker.js b/worker.js
+--- a/worker.js
++++ b/worker.js
+@@ -19,7 +19,7 @@
+ }
+ 
+ function closeStaleTickets() {
+-  const days = Number(getSetting('auto_close_days')) || 7;
++  const days = Number(getSetting('auto_close_days')) || 14;
+   const cutoff = now() - days * DAY;
+   const stale = db.prepare("SELECT * FROM tickets WHERE status = 'pending' AND created_at < ?").all(cutoff);
+   for (const ticket of stale) {
