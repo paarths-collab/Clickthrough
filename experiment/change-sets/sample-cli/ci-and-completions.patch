@@ -55,7 +55,7 @@ diff --git a/completions/tally.bash b/completions/tally.bash
 new file mode 100644
 --- /dev/null
 +++ b/completions/tally.bash
-@@ -0,0 +1,23 @@
+@@ -0,0 +1,24 @@
 +# Bash completion for tally. Load it with: source completions/tally.bash
 +_tally() {
 +  local cur prev commands options
@@ -63,11 +63,12 @@ new file mode 100644
 +  cur="${COMP_WORDS[COMP_CWORD]}"
 +  prev="${COMP_WORDS[COMP_CWORD-1]}"
 +  commands="import list accounts categorise rules report export batches forget config help"
-+  options="--config --ledger --currency --locale --date-format --account --format --month --category
++  options="--config --ledger --currency --locale --date-format --account --format --month --by --category
 +    --limit --out --json --dry-run --uncategorised --all --force --help --version"
 +  case "$prev" in
 +    --locale) COMPREPLY=( $(compgen -W "en-US de-DE" -- "$cur") ); return 0 ;;
 +    --date-format) COMPREPLY=( $(compgen -W "mdy dmy" -- "$cur") ); return 0 ;;
++    --by) COMPREPLY=( $(compgen -W "category account" -- "$cur") ); return 0 ;;
 +    --config|--ledger|--out) COMPREPLY=( $(compgen -f -- "$cur") ); return 0 ;;
 +  esac
 +  if [[ "$cur" == -* ]]; then
