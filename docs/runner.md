@@ -335,8 +335,19 @@ the gate reads the test, case and ids back from its runner and report lines,
 writes the wrapper again, and binds the file only when the two are the same
 text (the comment line naming the test may differ, since the shell never runs
 it). A comment that says the file was generated does not count by itself, and
-an edited wrapper is a shell test like any other. So an adopted Playwright or
-Jest test whose path or case name holds "python" binds through its wrapper. A
+an edited wrapper is a shell test like any other. Such a wrapper binds only as
+the command it wraps would bind run on its own, with no case and no report
+(`python3 -m pytest FILE`, `npx playwright test FILE`, `npx jest FILE` ...),
+and what that command's test file loads as Python is read as for that command.
+So an adopted pytest wrapper does not bind when `python3 -m pytest FILE` would
+not: a `pytest.py` in the project root, a Git-ignored `conftest.py` or
+`__init__` file in the folders from the root to the test, a path that is an
+option (`-pevil`), or a test file that is not UTF-8 text each leave it
+unbound. An adopted Playwright or Jest test whose path or case name holds
+"python" binds through its wrapper. For Jest, Vitest, Playwright, Cypress,
+RSpec and Go, neither the wrapper nor the plain command reads the files the
+runner loads on its own (its setup files, plugins and configuration beyond the
+one named); see "What binding does not prove". A
 polyglot in newer syntax holds its own `python` word and is refused the same
 way. Limit: a Python started without such a word in the file (`PY=pyth""on3;
 $PY ...`, `uv run x.py`, a helper whose first line names Python), and a test
@@ -400,9 +411,12 @@ does not prove any of the following, and the gate accepts them as limits:
   on `PATH`, in the project, in `node_modules/.bin` or in `.venv/bin` is
   trusted by name and is not hashed (`npx` may also download a runner);
 - files a runner loads on its own that Git ignores, such as a
-  `sitecustomize.py`, or a `conftest.py` pytest finds elsewhere than in the
+  `sitecustomize.py`, a `conftest.py` pytest finds elsewhere than in the
   folders from the project root to the test (an ignored one there, or an
-  ignored `__init__` file, leaves the run unbound, above): they are in no receipt hash, so they can change what
+  ignored `__init__` file, leaves the run unbound, above, also behind an
+  adopted pytest wrapper), or the setup files and plugins of Jest, Vitest,
+  Playwright, Cypress or RSpec, run directly or through an adopted wrapper:
+  they are in no receipt hash, so they can change what
   ran and change again afterwards. The same holds for what a program the
   test starts (the product itself) loads: a Git-ignored module or package, or
   a compiled file outside `__pycache__`, is recorded in `test_imports` only

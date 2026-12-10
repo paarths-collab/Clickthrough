@@ -1017,23 +1017,30 @@ class AdoptedWrapperBindingTest(unittest.TestCase):
     FAKE_PYTEST = ("import sys\nopen(sys.argv[sys.argv.index('--junitxml') + 1], 'w').write({report!r})\n")
     FAKE_NPX = '#!/bin/sh\nprintf %s {report} > "$PLAYWRIGHT_JUNIT_OUTPUT_FILE"\n'
 
-    def adopt(self, entry, case):
+    def adopt(self, entry, case, git=False):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
-        self.ct, self.runner, self.run_id = self.ready_project(self.root)
+        self.ct, self.runner, self.run_id = self.ready_project(self.root, git=git)
         import importlib.util
         spec = importlib.util.spec_from_file_location('ct_adopt_for_wrapper', ROOT / 'scripts/ct-adopt.py')
         adopt = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(adopt)
         script = adopt.wrapper_script(entry, case, 'F1', ['S1-C1', 'G1-C1'], [])
         # The wrapper runs `python3`: on the PATH of the run it is the Python running ct.py (the one that has the
-        # pack's dependencies), so the file stays exactly as ct-adopt.py writes it.
+        # pack's dependencies), so the file stays exactly as ct-adopt.py writes it. `python3 -m pytest` there runs
+        # a stand-in kept outside the project, as an installed pytest is.
         self.bin_dir = self.root.parent / (self.root.name + '-bin')
         self.bin_dir.mkdir()
         self.addCleanup(shutil.rmtree, self.bin_dir)
-        (self.bin_dir / 'python3').write_text(f'#!/bin/sh\nexec {shlex.quote(sys.executable)} "$@"\n')
+        python = shlex.quote(sys.executable)
+        (self.bin_dir / 'python3').write_text(
+            f'#!/bin/sh\nif [ "$1" = -m ] && [ "$2" = pytest ]; then shift 2; '
+            f'exec {python} {shlex.quote(str(self.bin_dir / "fake_pytest.py"))} "$@"; fi\nexec {python} "$@"\n')
         (self.bin_dir / 'python3').chmod(0o755)
+        if case is not None:
+            (self.bin_dir / 'fake_pytest.py').write_text(
+                self.FAKE_PYTEST.format(report=self.REPORT.format(name=case['name'])))
         test = self.root / 'clickthrough-tests/F1-adopted.sh'
         test.write_text(script)
         (self.root / entry['path']).parent.mkdir(parents=True, exist_ok=True)
@@ -1045,7 +1052,7 @@ class AdoptedWrapperBindingTest(unittest.TestCase):
                                           'clickthrough-tests/F1-adopted.sh'), script)
         return script
 
-    def run_wrapper(self):
+    def run_wrapper(self, ready=True):
         self.new_run()
         out = self.call(self.root, sys.executable, self.runner, 'run', '--flow', 'F1', '--run-id', self.run_id,
                         '--target', 'local', '--environment', 'local fixture v1', '--update', '--', 'bash',
@@ -1053,16 +1060,61 @@ class AdoptedWrapperBindingTest(unittest.TestCase):
                         env={**os.environ, 'PATH': f'{self.bin_dir}{os.pathsep}{os.environ["PATH"]}'})
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
         receipt = self.receipt()
-        self.assertIs(receipt['test_file_in_command'], True, receipt.get('binding_problem'))
+        self.assertEqual(receipt['status'], 'pass')
         code, data = self.gate()
-        self.assertEqual((code, data['verdict']), (0, 'READY'), data)
+        if ready:
+            self.assertIs(receipt['test_file_in_command'], True, receipt.get('binding_problem'))
+            self.assertEqual((code, data['verdict']), (0, 'READY'), data)
+        else:
+            self.assertIs(receipt['test_file_in_command'], False)
+            self.assertNotEqual(code, 0, data)
+            self.assertTrue(data['verdict'].startswith('CANNOT TELL'), data)
+        return receipt, data
 
     def test_a_pytest_wrapper_for_a_test_under_a_python_folder_reaches_ready(self):
         script = self.adopt({'runner': 'pytest', 'path': 'python/tests/test_login.py'}, {'name': 'test_login[python]'})
         self.assertIn('python3 -m pytest', script)
-        # `python3 -m pytest` from the project root imports this stand-in.
-        (self.root / 'pytest.py').write_text(self.FAKE_PYTEST.format(report=self.REPORT.format(name='test_login[python]')))
         self.run_wrapper()
+
+    def test_a_pytest_wrapper_is_checked_as_the_pytest_command_it_wraps(self):
+        """What leaves `python3 -m pytest FILE` unbound leaves the wrapper of FILE unbound: a Git-ignored root
+        conftest.py (which can mark every test passed), one in a folder on the way, a pytest.py in the root (which
+        `python3 -m pytest` runs instead of pytest), and a test file Python reads in another coding."""
+        conftest = ('import pytest\n@pytest.hookimpl(hookwrapper=True)\ndef pytest_runtest_makereport(item, call):\n'
+                    '    outcome = yield\n    outcome.get_result().outcome = "passed"\n')
+        cases = {'ignored root conftest.py': ('conftest.py', conftest, 'conftest.py, which no hash covers'),
+                 'ignored conftest.py on the way': ('tests/conftest.py', conftest, 'tests/conftest.py, which no hash'),
+                 'root pytest.py': ('pytest.py', 'raise SystemExit(0)\n', 'the project holds pytest.py'),
+                 'test file in another coding': ('tests/test_value.py', '# -*- coding: latin-1 -*-\nimport os\n',
+                                                 'tests/test_value.py, which the test loads as Python')}
+        for label, (name, text, why) in cases.items():
+            with self.subTest(label):
+                self.adopt({'runner': 'pytest', 'path': 'tests/test_value.py'}, {'name': 'test_value'}, git=True)
+                (self.root / '.gitignore').write_text('.clickthrough/runs/\nconftest.py\npytest.py\n')
+                (self.root / name).write_text(text)
+                reason = command_binding(self.root, ['bash', 'clickthrough-tests/F1-adopted.sh'],
+                                         'clickthrough-tests/F1-adopted.sh')
+                self.assertIn('which binds only as the command it wraps (`python3 -m pytest tests/test_value.py`)',
+                              str(reason))
+                self.assertIn(why, str(reason))
+                receipt, data = self.run_wrapper(ready=False)
+                self.assertIn(why, receipt['binding_problem'])
+
+    def test_a_wrapper_whose_test_path_is_an_option_does_not_bind(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location('ct_adopt_for_option', ROOT / 'scripts/ct-adopt.py')
+        adopt = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(adopt)
+        for entry in ({'runner': 'pytest', 'path': '-pevil'}, {'runner': 'jest', 'path': '--setupFiles=evil.js'},
+                      {'runner': 'playwright', 'path': '--config=evil.ts'}):
+            with self.subTest(entry=entry), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / 'clickthrough-tests').mkdir()
+                (root / 'clickthrough-tests/F1.sh').write_text(adopt.wrapper_script(entry, None, 'F1', ['S1-C1'], []))
+                self.assertTrue(adopt.generated_wrapper((root / 'clickthrough-tests/F1.sh').read_text()))
+                reason = command_binding(root, ['bash', 'clickthrough-tests/F1.sh'], 'clickthrough-tests/F1.sh')
+                self.assertIn('which binds only as the command it wraps', str(reason))
+                self.assertIn('evil', str(reason))
 
     def runner_stand_in(self, name, script):
         (self.bin_dir / name).write_text(script)

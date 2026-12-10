@@ -1458,6 +1458,18 @@ def command_binding(root, command, test_file, interpreters=(), kind=None):
             # variables that change what code runs (`exec python3 -E "$0"`), whatever its name.
             return f'{program} runs the Python test file {test_file}; run it with python3'
         if not reason and same(rest[index]):
+            wrapped = adopted_wrapper(root / test_file)
+            if wrapped:
+                # A wrapper ct-adopt.py writes binds as the command it wraps would bind run on its own, and what
+                # that command's test file loads as Python is read too (the gate reads the flow's test file, which
+                # is the wrapper): a pytest.py, an ignored conftest.py or __init__.py, an option given as the path,
+                # or a test file that is not UTF-8 text each leave it unbound, as they would `python3 -m pytest FILE`.
+                import shlex
+                argv, wrapped_file = wrapped
+                inner = command_binding(root, argv, wrapped_file, interpreters) or \
+                    imports_text_problem(test_imports(root, wrapped_file))
+                return inner and (f'{test_file} is a wrapper ct-adopt.py wrap writes, which binds only as the command '
+                                  f'it wraps (`{shlex.join(argv)}`) would: {inner}')
             started = _shell_starts_python(root / test_file, test_file)
             if started:
                 # A shell test that may start Python (on itself, a polyglot in newer syntax, or on a helper) may give
@@ -1585,9 +1597,14 @@ def _parses_as_python(path):
 SHELL_PYTHON = re.compile(rb'python|pypy|(?<![\w.-])pyw?(?![\w.-])|pycache', re.I)
 
 
-def _adopted_wrapper(text):
-    """Whether a shell test is, character for character, a wrapper ct-adopt.py wrap writes (its generated_wrapper),
-    or False when ct-adopt.py cannot be loaded."""
+def adopted_wrapper(path):
+    """(argv, test file) of the command a shell test runs when it is, character for character, a wrapper ct-adopt.py
+    wrap writes (its wrapped_test, then plain_command), or None: for any other file, or when ct-adopt.py cannot be
+    loaded."""
+    try:
+        text = Path(path).read_bytes().decode('utf-8')
+    except (OSError, UnicodeDecodeError):
+        return None
     try:
         if not _ADOPT:
             import importlib.util
@@ -1596,9 +1613,10 @@ def _adopted_wrapper(text):
             module = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(module)
             _ADOPT.append(module)
-        return _ADOPT[0].generated_wrapper(text) is True
+        found = _ADOPT[0].wrapped_test(text)
+        return _ADOPT[0].plain_command(found[0]) if found else None
     except Exception:  # a missing or broken ct-adopt.py: the wrapper is not recognised, so the run is not bound
-        return False
+        return None
 
 
 _ADOPT = []
@@ -1609,9 +1627,8 @@ def _shell_starts_python(path, test_file):
     any case, the `py` launcher as a word, or `pycache` (SHELL_PYTHON) may start Python with options or variables
     of its own (`-E`, `-X pycache_prefix=DIR`, PYTHONPYCACHEPREFIX) that make it read code no hash covers, and no
     reading of shell lines tells soundly whether it does: the file is not checked, whatever the line (a comment, an
-    echo, a path or a case name included). The one exception is a wrapper ct-adopt.py wrap writes, exactly as it
-    writes it (generated_wrapper: the wrapper is written again from what it names and must be the same text). A
-    Python started without such a word (`$PY`, `py""thon3`, `uv run x.py`, a program whose first line names Python)
+    echo, a path or a case name included). A wrapper ct-adopt.py wrap writes, exactly as it writes it, is checked
+    before this as the command it wraps (adopted_wrapper). A Python started without such a word (`$PY`, `py""thon3`, `uv run x.py`, a program whose first line names Python)
     is not seen: docs/runner.md lists that limit."""
     try:
         data = Path(path).read_bytes()
@@ -1619,8 +1636,6 @@ def _shell_starts_python(path, test_file):
         return None
     found = SHELL_PYTHON.search(data)
     if not found:
-        return None
-    if _adopted_wrapper(data.decode('utf-8', 'replace')):
         return None
     line = data.count(b'\n', 0, found.start()) + 1
     start = data.rfind(b'\n', 0, found.start()) + 1
