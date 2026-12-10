@@ -72,9 +72,9 @@ Other environment variables: `TALLY_CONFIG` (the config file) and
 | `fixtures/bank-march.csv` | Checking | US bank export, March 2025, `MM/DD/YYYY` dates. |
 | `fixtures/bank-april.csv` | Checking | Next export; its first two rows repeat the end of March. |
 | `fixtures/card-march.csv` | Visa | Card export with Debit and Credit columns, a byte-order mark and Windows line endings. |
-| `fixtures/joint-march.csv` | Joint | A joint account that shares two bills with the checking account. |
+| `fixtures/joint-march.csv` | Joint | Joint account export, March 2025, `MM/DD/YYYY` dates. |
 | `fixtures/eu-march.csv` | Girokonto | German export: semicolons, `DD.MM.YYYY`, `1.234,56`. Import with `--locale de-DE --currency EUR`. |
-| `fixtures/bad-row.csv` | - | A file with bad rows, for trying the error messages. |
+| `fixtures/bad-row.csv` | - | A short export with a few malformed lines. |
 
 ## Tests
 
