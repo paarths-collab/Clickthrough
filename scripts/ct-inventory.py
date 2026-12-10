@@ -259,9 +259,10 @@ PATTERNS = [
     ("mcp_tool", re.compile(r"@(?:mcp|server|app)\.tool\s*\("), lambda m: "<decorated tool>"),
     ("mcp_tool", re.compile(r"\bname:\s*['\"]([a-z][a-z0-9_]+)['\"]\s*,\s*description:"), lambda m: m.group(1)),
     # ---- jobs -----------------------------------------------------------
-    ("job", re.compile(r"\b(cron\.schedule|schedule\.every|@Scheduled|@periodic_task|@shared_task|"
-                       r"@celery\.task|@app\.task|BullMQ|new Worker\(|new Queue\(|setInterval\(|"
-                       r"add_job\(|sidekiq_options|perform_later|tokio::spawn|cron\s*:)", re.I), lambda m: m.group(1)),
+    # No \b before the decorators: there is none between a space (or the line start) and "@".
+    ("job", re.compile(r"(@Scheduled|@periodic_task|@shared_task|@celery\.task|@app\.task|"
+                       r"\b(?:cron\.schedule|schedule\.every|BullMQ|new Worker\(|new Queue\(|setInterval\(|"
+                       r"add_job\(|sidekiq_options|perform_later|tokio::spawn|cron\s*:))", re.I), lambda m: m.group(1)),
     # ---- webhooks -------------------------------------------------------
     ("webhook", re.compile(r"['\"`](/[\w/:\[\].{}$-]*webhook[\w/:\[\].{}$-]*)['\"`]", re.I), lambda m: m.group(1)[:80]),
     # ---- outbound -------------------------------------------------------

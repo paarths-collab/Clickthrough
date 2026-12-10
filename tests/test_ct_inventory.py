@@ -144,6 +144,18 @@ def package(*deps):
     return json.dumps({"dependencies": {d: "1.0.0" for d in deps}})
 
 
+class TestDecoratorJobs(unittest.TestCase):
+    def test_a_job_declared_by_a_decorator_is_listed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "tasks.py"), "w") as handle:
+                handle.write("@shared_task\ndef a():\n    pass\n\n@app.task(bind=True)\ndef b(self):\n    pass\n"
+                             "@celery.task\ndef c():\n    pass\n@periodic_task(run_every=60)\ndef d():\n    pass\n")
+            with open(os.path.join(tmp, "Jobs.java"), "w") as handle:
+                handle.write("class Jobs {\n  @Scheduled(fixedRate = 1)\n  public void purge() {}\n}\n")
+            jobs = [i["where"] for i in run(tmp) if i["kind"] == "job"]
+        self.assertEqual(sorted(jobs), ["Jobs.java:2", "tasks.py:1", "tasks.py:11", "tasks.py:5", "tasks.py:8"])
+
+
 class TestClientRouters(unittest.TestCase):
     def test_react_router_jsx_nested_routes(self):
         items, notes = scan_project({
