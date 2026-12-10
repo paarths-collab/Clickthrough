@@ -111,6 +111,12 @@ version-1 receipt bound to the product fingerprint, the flow's digest, the run,
 the environment and the hash of every artifact. A flow recorded this way needs
 no `test_file`. A flow whose receipt says `executed` still does.
 
+The gate and `ct-history.py` compare the receipt with that hashed copy: a
+`result.json` whose steps, assertions or status differ from the observations
+recorded next to it was edited after it was recorded and is invalid evidence,
+never a pass, also with `--accept-agent-reported`. This catches an edit of the
+receipt alone, not a writer who rewrites the copy and its hash as well.
+
 ## Getting a capture file
 
 `--artifact` takes a project-relative path to a file inside

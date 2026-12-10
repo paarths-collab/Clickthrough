@@ -1,5 +1,6 @@
 """Agent-reported receipts (`ct.py record`) and how the gate keeps them apart from executed ones."""
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -194,8 +195,16 @@ class RecordTest(unittest.TestCase):
             code, result = self.gate(root, '--accept-agent-reported')
             self.assertEqual(code, 1, result)
             self.assertTrue(any('walk not bound: passing assertion 1' in e for e in result['errors']), result)
-            # A receipt from before the binding (no walk_binding) validates as before, with a warning.
+            # A receipt from before the binding (no walk_binding) validates as before, with a warning. ct.py
+            # record wrote its observations.json from the same observations, so the copy matches it too.
             del changed['walk_binding']
+            kept = path.parent / 'observations.json'
+            observations = json.loads(kept.read_text())
+            observations['assertions'] = changed['assertions']
+            kept.write_text(json.dumps(observations))
+            for artifact in changed['artifacts']:
+                if artifact['path'].endswith('/observations.json'):
+                    artifact['sha256'] = digest(kept)
             path.write_text(json.dumps(changed))
             code, result = self.gate(root, '--accept-agent-reported')
             self.assertEqual(code, 0, result)
@@ -227,6 +236,36 @@ class RecordTest(unittest.TestCase):
             code, result = self.gate(root, '--require-ready', '--accept-agent-reported')
             self.assertEqual(code, 0, result)
             self.assertTrue(result['verdict'].startswith('READY (1 of 1 passes agent-reported'), result['verdict'])
+
+    def test_failing_walk_edited_into_a_pass_contradicts_its_observations(self):
+        """result.json and flows.yaml edited to a pass while the hashed observations.json still records the failure:
+        invalid evidence, never READY, even with --accept-agent-reported."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            run_id = self.project(root)
+            self.assertEqual(self.record(root, run_id, *self.walk(root, run_id, passed=False)).returncode, 1)
+            path = self.receipt_path(root)
+            receipt = json.loads(path.read_text())
+            kept = root / os.path.dirname(self.flow(root)['last_run']['result']) / 'observations.json'
+            self.assertIs(json.loads(kept.read_text())['assertions'][0]['passed'], False)
+            for edit in ('assertions', 'status'):
+                edited = json.loads(json.dumps(receipt))
+                edited['status'] = 'pass'
+                if edit == 'assertions':
+                    for a in edited['assertions']:
+                        a.update(passed=True, observed='correct')
+                path.write_text(json.dumps(edited))
+                registry = yaml.safe_load((root / '.clickthrough/flows.yaml').read_text())
+                registry['flows'][0]['status'] = 'pass' if edit == 'assertions' else 'fail'
+                (root / '.clickthrough/flows.yaml').write_text(yaml.safe_dump(registry))
+                code, result = self.gate(root, '--require-ready', '--accept-agent-reported')
+                self.assertNotEqual(code, 0, result)
+                self.assertNotEqual(result['verdict'], 'READY')
+                self.assertTrue(any('observations.json' in e for e in result['errors']), result['errors'])
+            # An unedited receipt is not reported.
+            path.write_text(json.dumps(receipt))
+            code, result = self.gate(root, '--require-ready', '--accept-agent-reported')
+            self.assertFalse(any('observations.json' in e for e in result['errors']), result['errors'])
 
     def test_recorded_failure_is_kept_as_a_failure(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -1944,7 +1944,11 @@ def recorded_assertions_problem(root, receipt, result_path):
     assertion, and appends only assertions with source "runner" and the failed exit-code assertion. Any other
     difference in count, expectation, observation, outcome or pass, or an exit code other than the one output.txt
     records, means result.json was changed after the run: the receipt is invalid, never a pass. A receipt folder
-    with no assertions.json (agent-reported walks, receipts written by other tools) is not compared."""
+    with no assertions.json (receipts written by other tools) is not compared. An agent-reported receipt is
+    compared with its observations.json instead (recorded_observations_problem)."""
+    if isinstance(receipt, dict) and receipt.get('evidence_source') == AGENT_REPORTED \
+            and isinstance(result_path, str) and result_path:
+        return recorded_observations_problem(root, receipt, result_path)
     if not isinstance(receipt, dict) or receipt.get('evidence_source', EXECUTED) != EXECUTED \
             or not isinstance(result_path, str) or not result_path:
         return None
@@ -1990,6 +1994,40 @@ def recorded_assertions_problem(root, receipt, result_path):
             found = []
         if found and receipt.get('exit_code') != int(found[-1]):
             return f'result.json records exit code {receipt.get("exit_code")!r}, output.txt records {found[-1]}'
+    return None
+
+
+OBSERVATIONS_FILE = 'observations.json'
+
+
+def recorded_observations_problem(root, receipt, result_path):
+    """Why an agent-reported receipt disagrees with the observations ct.py record kept next to it, or None.
+
+    ct.py record copies the (redacted) observations into observations.json, hashed among the artifacts, and writes
+    their steps and assertions into result.json unchanged, with status fail when an assertion did not pass. Any
+    other difference means result.json was changed after it was recorded: the receipt is invalid, never a pass. A
+    receipt folder with no observations.json (receipts written by other tools) is not compared."""
+    folder = os.path.dirname(os.path.normpath(result_path))
+    relative = os.path.join(folder, OBSERVATIONS_FILE)
+    path = Path(root) / relative
+    listed = _listed(receipt, relative)
+    if not os.path.lexists(path):
+        return f'{OBSERVATIONS_FILE} is listed among the artifacts but is gone' if listed else None
+    if not listed:
+        return f'{relative} is in the receipt folder but not among its hashed artifacts'
+    try:
+        kept = json.loads(local_file(root, relative, nonempty=False).read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        kept = None
+    if not isinstance(kept, dict) or not isinstance(kept.get('assertions'), list):
+        return f'{OBSERVATIONS_FILE} cannot be read as the observations the walk recorded'
+    if receipt.get('assertions') != kept['assertions']:
+        return f'its assertions are not the ones recorded in {OBSERVATIONS_FILE}'
+    if receipt.get('steps') != kept.get('steps'):
+        return f'its steps are not the ones recorded in {OBSERVATIONS_FILE}'
+    status = 'pass' if all(isinstance(a, dict) and a.get('passed') for a in kept['assertions']) else 'fail'
+    if receipt.get('status') != status:
+        return f'its status is {receipt.get("status")!r}, the assertions in {OBSERVATIONS_FILE} make it {status!r}'
     return None
 
 
