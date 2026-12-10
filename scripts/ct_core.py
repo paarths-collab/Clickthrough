@@ -397,11 +397,11 @@ def _affected():
 # Part of the reason command_binding gives when Python runs a test file that is not Python source it can read.
 NOT_PYTHON_SOURCE = 'so the imports it runs are not read'
 # Parts of command_binding's reasons that say what to change: a Python first line of the test file; the first line
-# or, for a test in another language, the command; the test itself (a shell test that starts Python).
+# or, for a test in another language, the command; the test itself (a shell test that names Python).
 FIRST_LINE_FIX = 'change the first line of '
 FIRST_LINE_OR_RUNNER = 'otherwise run it with its runner'
-REWRITE_SHELL_TEST = ('change the lines of the test file that start Python to that shape, or, for a test '
-                      'written in Python, run it with python3')
+REWRITE_SHELL_TEST = ('take those words out of the test file (a wrapper ct-adopt.py wrap writes binds as it writes '
+                      'it), or, for a test written in Python, run it with python3')
 
 
 def binding_change(reason):
@@ -409,7 +409,7 @@ def binding_change(reason):
     the gate and its verdict say it: "the test file's first line" when the reason says to change that line,
     "the command or the test file's first line" when it says either, "the Python running Clickthrough" when that
     Python cannot parse a test file that may be valid newer source, "the test file" when the file itself is not
-    something the gate can check (not Python source; a shell test that starts Python), "the files it names" when a
+    something the gate can check (not Python source; a shell test that names Python), "the files it names" when a
     file the test loads as Python is to be saved as UTF-8 with LF or CRLF line endings, else "the command" (a first
     line naming bash or node included: the reason then says to run the file with that runner)."""
     text = str(reason or '')
@@ -1448,13 +1448,12 @@ def command_binding(root, command, test_file, interpreters=(), kind=None):
         if not reason and same(rest[index]):
             started = _shell_starts_python(root / test_file, test_file)
             if started:
-                # A shell test that starts Python (on itself, a polyglot in newer syntax, or on a helper) may give
+                # A shell test that may start Python (on itself, a polyglot in newer syntax, or on a helper) may give
                 # it options or variables of its own: `-X pycache_prefix=DIR` or PYTHONPYCACHEPREFIX read
                 # compiled files from a folder no hash covers, -E or -I an in-tree __pycache__.
-                return (f'{test_file} {started}; a shell test may start Python only as `python3 [-B -u -q -b -bb] '
-                        f'SCRIPT` or `python3 -m MODULE` with the script named as plain words and no PYTHON* variable, '
-                        f'since other options and variables (`-X pycache_prefix=DIR`, `-E`) change what code runs; '
-                        f'{REWRITE_SHELL_TEST}')
+                return (f'{test_file} {started}: a shell test that holds `python` or `pypy` anywhere (or `pycache`) '
+                        f'may start Python with options or variables that make it read code no hash covers, so it is '
+                        f'not checked; {REWRITE_SHELL_TEST}')
         return reason or (None if same(rest[index]) else f'{rest[index]!r} is what {program} runs, not {test_file}')
     if program in ('ruby', 'perl', 'tsx', 'ts-node'):
         index, reason = script('plain', rest, program)
@@ -1545,97 +1544,53 @@ def _parses_as_python(path):
                for node in tree.body)
 
 
-# A word in a shell test that names a Python program (python3, /usr/bin/pypy3, "python3.12", pythonw3,
-# python3-intel64, python3-dbg), in any case.
-SHELL_PYTHON = re.compile(r'(?<![\w.-])(?:python|pypy)w?[\d.]*(?:-(?:intel64|arm64|x86_64|dbg|debug))?(?![\w-])', re.I)
-# Options a shell test may give a Python it starts: those of the Python row of docs/runner.md.
-SHELL_PYTHON_OPTION = re.compile(r'-[Buqb]+')
-# A character right before or after a Python name that makes it part of a longer word the shell never runs as that
-# program: a folder in a path (`python/tests/x.py`), a test id (`test_login[python]`), a name (`Python: login`).
-# Anything else (a space, a quote, `;`, `$`, a brace or a glob) may leave the name a program and is checked.
-SHELL_NOT_BEFORE = frozenset('[:@%^+~')
-SHELL_NOT_AFTER = frozenset('/:]@%^+~#=.')
-# Words after a Python name that make it print its version and exit, running no code.
-SHELL_PYTHON_VERSION = ('--version', '-V', '-VV')
+# What makes a shell test unchecked: `python` or `pypy` anywhere, in any case (python3, /usr/bin/pypy3, python3.13t,
+# python.exe, ipython, PYTHONPATH, a path or a case name alike), the `py` launcher as a word of its own, or pycache.
+SHELL_PYTHON = re.compile(rb'python|pypy|(?<![\w.-])pyw?(?![\w.-])|pycache', re.I)
+
+
+def _adopted_wrapper(text):
+    """Whether a shell test is, character for character, a wrapper ct-adopt.py wrap writes (its generated_wrapper),
+    or False when ct-adopt.py cannot be loaded."""
+    try:
+        if not _ADOPT:
+            import importlib.util
+            spec = importlib.util.spec_from_file_location('ct_adopt_wrappers',
+                                                          Path(__file__).resolve().with_name('ct-adopt.py'))
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            _ADOPT.append(module)
+        return _ADOPT[0].generated_wrapper(text) is True
+    except Exception:  # a missing or broken ct-adopt.py: the wrapper is not recognised, so the run is not bound
+        return False
+
+
+_ADOPT = []
 
 
 def _shell_starts_python(path, test_file):
-    """Why a shell test file starts Python in a way the gate cannot check, or None. Every word naming a Python
-    program must be followed, on its line, by options from the Python row (-B -u -q -b -bb) and then `-m MODULE`
-    or a script given as plain words (no `$`, quotes around a part, or other shell syntax that can expand into
-    options) that is not the test file itself; the file may name no PYTHON* variable and no pycache. Not counted:
-    a Python name inside a longer word (SHELL_NOT_BEFORE, SHELL_NOT_AFTER), on a comment line (one that starts
-    with `#`, when the file has no here-document, whose lines are text a program reads), on an `echo` or
-    `printf` line whose output goes nowhere but the terminal (no pipe, command substitution, `;`, `&` or
-    redirection other than to stderr or /dev/null, and no line of the file leaves a substitution open), after
-    `command -v`, `which`, `type` or `hash` on a line without command substitution, or followed by --version or -V
-    only. A Python started without a name the file holds (`$PY`, `py""thon3`, a program whose first line names
-    Python), or from text the test turns into commands (a comment it reads back and runs), is not seen:
-    docs/runner.md lists that limit."""
-    import bisect
+    """Why the gate cannot check a shell test file, or None. A shell test that holds `python` or `pypy` anywhere, in
+    any case, the `py` launcher as a word, or `pycache` (SHELL_PYTHON) may start Python with options or variables
+    of its own (`-E`, `-X pycache_prefix=DIR`, PYTHONPYCACHEPREFIX) that make it read code no hash covers, and no
+    reading of shell lines tells soundly whether it does: the file is not checked, whatever the line (a comment, an
+    echo, a path or a case name included). The one exception is a wrapper ct-adopt.py wrap writes, exactly as it
+    writes it (generated_wrapper: the wrapper is written again from what it names and must be the same text). A
+    Python started without such a word (`$PY`, `py""thon3`, `uv run x.py`, a program whose first line names Python)
+    is not seen: docs/runner.md lists that limit."""
     try:
-        text = Path(path).read_text(encoding='utf-8', errors='replace')
+        data = Path(path).read_bytes()
     except OSError:
         return None
-    variable = re.search(r'PYTHON[A-Z0-9_]*', text) or re.search(r'[\w-]*pycache[\w-]*', text, re.I)
-    if variable:
-        return f'names {variable.group(0)!r}, which can change where Python reads compiled files or what it runs'
-    own = {os.path.normpath(test_file), os.path.basename(test_file)}
-    lines = text.split('\n')
-    heredoc = '<<' in text
-    # A command substitution or backtick left open on a line takes in the lines after it.
-    open_substitution = any(line.count('$(') > line.count(')') or line.count('`') % 2 for line in lines)
-    starts, offset = [], 0
-    for line in lines:
-        starts.append(offset)
-        offset += len(line) + 1
-
-    def line_at(position):
-        index = bisect.bisect_right(starts, position) - 1
-        return index, lines[index]
-
-    def quiet(index, line):
-        """Whether a whole line is text the shell never runs: a comment, or an echo/printf to the terminal."""
-        if index and lines[index - 1].endswith('\\'):
-            return False
-        body = line.strip()
-        if body.startswith('#') and not heredoc:
-            return True
-        if not re.match(r'(?:echo|printf)(?:\s|$)', body) or open_substitution:
-            return False
-        body = re.sub(r'\s(?:[12]?>&2|2>&1|[12]?>\s*/dev/(?:null|stderr))(?=\s|$)', ' ', body)
-        return not line.endswith('\\') and not re.search(r'[|;&<>`]|\$\(', body)
-    for found in SHELL_PYTHON.finditer(text):
-        before = text[found.start() - 1] if found.start() else '\n'
-        after = text[found.end()] if found.end() < len(text) else '\n'
-        if before in SHELL_NOT_BEFORE or after in SHELL_NOT_AFTER:
-            continue
-        index, whole = line_at(found.start())
-        if quiet(index, whole):
-            continue
-        head = whole[:found.start() - starts[index]]
-        if '$(' not in whole and '`' not in whole and re.search(
-                r'(?:^|[;&|(]\s*|\s)(?:command\s+-[vV]|which|type(?:\s+-[aptP]+)*|hash)\s+(?:[^\s;&|()<>`$\\]+\s+)*["\']?$',
-                head):
-            continue  # a lookup: it names the program and runs nothing
-        line = text[found.end():].split('\n', 1)[0]
-        rest = line[1:] if line[:1] in ('"', "'") and text[found.start() - 1:found.start()] == line[:1] else line
-        words = rest.split() if rest[:1].isspace() else []
-        if words[:1] and words[0] in SHELL_PYTHON_VERSION and (len(words) == 1 or re.match(r'[12]?[>|&;]', words[1])):
-            continue
-        while words and SHELL_PYTHON_OPTION.fullmatch(words[0]):
-            words.pop(0)
-        start = (text[found.start():found.end()] + line).strip()
-        if words[:1] == ['-m'] and len(words) > 1 and re.fullmatch(r'[A-Za-z_][\w.]*', words[1]):
-            continue
-        script = words[0] if words else ''
-        if len(script) > 1 and script[0] == script[-1] and script[0] in '"\'':
-            script = script[1:-1]
-        if not re.fullmatch(r'[\w./+][\w./+-]*', script):
-            return f'starts Python as {start[:80]!r}, which the gate cannot check'
-        if os.path.normpath(script) in own or os.path.basename(script) in own:
-            return f'starts Python on the test file itself ({start[:80]!r}), a polyglot'
-    return None
+    found = SHELL_PYTHON.search(data)
+    if not found:
+        return None
+    if _adopted_wrapper(data.decode('utf-8', 'replace')):
+        return None
+    line = data.count(b'\n', 0, found.start()) + 1
+    start = data.rfind(b'\n', 0, found.start()) + 1
+    end = data.find(b'\n', found.start())
+    text = data[start:end if end >= 0 else len(data)].decode('utf-8', 'replace').strip()
+    return f'holds {found.group(0).decode("ascii", "replace")!r} on line {line} ({text[:80]!r}), which the gate cannot check'
 
 
 # Programs a test file's first line may name that ct.py run binds as `PROGRAM FILE` (docs/runner.md).

@@ -211,12 +211,15 @@ runner's warning and the gate say what to change as the reason does: the first
 line when the reason says to change it, and the command when a first line
 naming a shell or Node is told to run the file with that runner. A Python test file run by a shell does not bind either: a `.py`
 file, one of any name that reads as a Python program to the Python running
-`ct.py` (not one of bare words only). Nor does a shell test that starts Python
-other than as `python3 [-B -u -q -b -bb] SCRIPT` or `python3 -m MODULE` with the
-script as plain words: an option that takes a value (`-X pycache_prefix=DIR`,
-`-W`), `-E`, a script word with `$` or other shell syntax, the test file itself (a polyglot,
-also in newer syntax), or any `PYTHON*` variable or `pycache` named in the file
-leaves the run unbound.
+`ct.py` (not one of bare words only). Nor does a shell test that holds
+`python` or `pypy` anywhere, in any case (a program name, a `PYTHON*` variable,
+a path, a case name or a comment alike), the `py` launcher, or `pycache`: Python
+started from it may be given `-E`, `-X pycache_prefix=DIR` or a variable that
+makes it read code no hash covers, and reading shell lines for that kept missing
+shapes (`python3.13t`, `printf -v`, a redefined `echo`, a block piped to a
+shell). The one exception is a wrapper `ct-adopt.py wrap` writes, kept exactly
+as it writes it: the gate writes it again from its runner and report lines and
+compares the text.
 A compiled file `ct.py run` leaves in a
 `__pycache__` folder Git tracks files in, which Python run with `-E` loads, is
 recorded in `test_imports` for each module the test imports, so for a flow
@@ -239,12 +242,8 @@ would import another file for the test (a package folder, an extension module,
 a module file named like a folder on the way), nor, like a pytest run, when a
 folder from the project root to the test holds an `__init__` file (for pytest,
 a `conftest.py`) Git ignores.
-A shell test's check for lines that start Python no longer counts a Python name
-that starts nothing: part of a path or test name (`python/tests/test_login.py`,
-`test_login[python]`, `Python: login works`), a comment line, an `echo` to the
-terminal, `command -v python3` or `python3 --version`. Wrappers `ct-adopt.py
-wrap` writes for such tests bind again. `pythonw3`, `python3-intel64` and
-`python3-dbg` count as Python names.
+Wrappers `ct-adopt.py wrap` writes bind also when the adopted test's path or
+case name holds "python" (`signs in with python`, `highlights Python code`).
 A command that
 names the flow's test file in a form the gate does not bind gets a runner
 warning and a verdict that give that reason and say to change the command, not

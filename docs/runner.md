@@ -317,31 +317,29 @@ name that reads as a Python program): such a file may start Python again with an
 (`exec python3 -E "$0"`), which the gate cannot check, so its pass counts as
 CANNOT TELL. "Reads as a Python program" is judged with the grammar of the
 Python running `ct.py`, and a file of bare words only (`true`, `ls`) does not
-count. A shell test (`bash`/`sh`/`zsh FILE`) that starts Python itself binds
-only when every word in it naming a Python program (`python3`, `/usr/bin/pypy3`,
-`"python3.12"`, `pythonw3`, `python3-intel64`, `python3-dbg`, in any case) is
-followed on its line by options from the Python row (`-B -u -q -b -bb`) and
-then `python3 -m MODULE` or a script given as plain words that is not the test
-file itself, and the file names no `PYTHON*` variable and no `pycache`. A
-Python name that is part of a longer word starts nothing and is not counted: a
-folder in a path (`python/tests/test_login.py`), a test id
-(`test_login[python]`), a case name (`"Python: login works"`). Nor is one on a
-comment line (in a file without a here-document), in an `echo` or `printf` line
-that prints to the terminal only (no pipe, command substitution, `;`, `&` or
-redirection other than to stderr or `/dev/null`), in a lookup (`command -v
-python3`, `which`, `type`, `hash`, outside a command substitution), or
-followed only by `--version` or `-V`. A name anywhere else counts, quoted text
-included, since text may be shell code (`bash -c "python3 -E x"`): an option that takes a value
-(`-X pycache_prefix=DIR`, `-W`), `-E`, `-I`, a script word with `$` or other
-shell syntax (which can expand into options), or `PYTHONPYCACHEPREFIX` makes
-Python read compiled files no hash covers. A polyglot in newer syntax is found
-the same way, by its line that starts Python on the file itself
-(`exec python3 -E "$0"`). Limit: a Python started under a name the file does
-not hold (`PY=pyth""on3; $PY ...`, another program name such as
-`python3.12-custom`, or a program whose first line names Python), or from text
-the test turns into commands (a comment line it reads back with `sed` and runs),
-is not seen, and a test in any language can start Python with options of its own
-from code (`subprocess.run([sys.executable, '-X', ...])`); see "What binding
+count. A shell test (`bash`/`sh`/`zsh FILE`) that holds `python` or `pypy`
+anywhere, in any case and in any word (`python3`, `/usr/bin/pypy3`,
+`python3.13t`, `python.exe`, `ipython`, a `PYTHON*` variable, a folder such as
+`python/tests/`, a test id such as `test_login[python]`, a case name, a
+comment or an `echo` alike), the `py` launcher as a word of its own, or
+`pycache`, does not bind: Python started from it may be given options or
+variables (`-E`, `-I`, `-X pycache_prefix=DIR`, `PYTHONPYCACHEPREFIX`) that
+make it read code no hash covers, and no reading of shell lines tells soundly
+whether it is (text can become a command in many ways: `printf -v`, a function
+named `echo`, a block piped to `bash`). The reason says to take those words
+out of the test file, or to run a Python test with `python3`. The one
+exception is a wrapper `ct-adopt.py wrap` writes, kept exactly as it writes it:
+the gate reads the test, case and ids back from its runner and report lines,
+writes the wrapper again, and binds the file only when the two are the same
+text (the comment line naming the test may differ, since the shell never runs
+it). A comment that says the file was generated does not count by itself, and
+an edited wrapper is a shell test like any other. So an adopted Playwright or
+Jest test whose path or case name holds "python" binds through its wrapper. A
+polyglot in newer syntax holds its own `python` word and is refused the same
+way. Limit: a Python started without such a word in the file (`PY=pyth""on3;
+$PY ...`, `uv run x.py`, a helper whose first line names Python), and a test
+in any language that starts Python with options of its own from code
+(`subprocess.run([sys.executable, '-X', ...])`), are not seen; see "What binding
 does not prove". Run a Python test with `python3 FILE` or give it a Python first line.
 A test in another language whose first line names its runner (`#!/usr/bin/env
 bash`) binds as `bash FILE`, which the warning names. The runner's warning and
@@ -350,7 +348,7 @@ the reason says to change that line (to `#!/usr/bin/env python3`, or to run the
 file as `python3 FILE`), the command when a first line naming bash, node or
 another runner says to run the file with it, either when the first line names
 no runner the gate knows, the test file when it is not something the gate can
-check (not Python source, or a shell test that starts Python as above), the
+check (not Python source, or a shell test that names Python as above), the
 files it names when a file the test loads as Python is to be saved as UTF-8
 with LF or CRLF line endings, and the Python running Clickthrough when that
 Python cannot parse the test file. The
@@ -408,8 +406,8 @@ does not prove any of the following, and the gate accepts them as limits:
 - a runner configuration that is hashed but narrows which tests run, and
   variables a test sets for itself, or options it gives a program it starts
   (`-X pycache_prefix=DIR` makes a Python the test starts read compiled files
-  from a folder no hash covers); a shell test's own lines that start Python are
-  checked (above), nothing else is.
+  from a folder no hash covers); a shell test that names Python anywhere does
+  not bind (above), nothing else is checked.
 
 The enforcement for all of these is review: the CI guard (`ct-guard.py`
 against a trusted base, the `protected-paths` job of `templates/ci-github.yml`)
