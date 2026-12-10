@@ -32,7 +32,7 @@ The problems are graded by what it takes to notice them.
 
 | # | Tier | What the caller experiences | Where it breaks | Class | Pri |
 |---|---|---|---|---|---|
-| B01 | T1 | `limit=5` returns six items and the next page repeats the sixth; Harbor's 11 active products come back as 13 rows over three pages. Without `limit` the list is right. | `paginate()` fetches `limit + 1` rows to compute `has_more` and returns all of them. | SOFTWARE_BUG | P1 |
+| B01 | T1 | `limit=5` returns six items and the next page repeats the sixth; Harbor's 11 active products come back as 13 rows over three pages. Every paged list does the same (orders, API keys, webhook deliveries): paid orders with `limit=2` come back as 1, 2, 6, 6. Without `limit` the list is right. | `paginate()` fetches `limit + 1` rows to compute `has_more` and returns all of them. | SOFTWARE_BUG | P1 |
 | B02 | T1 | `/docs` says the OpenAPI file is at `/openapi.json` and links to it; the link and the README give 404. | The file is only routed at `/docs/openapi.json`. | FLOW_BROKEN | P2 |
 | B03 | T1 | The brief and `openapi.json` list `GET /v1/products/:id/movements`; it answers 404 `not_found`. | Never built (movements are recorded but have no route). | MISSING_FEATURE | P2 |
 | B04 | T2 | After an order is paid the product shows `on_hand` down by the quantity and `reserved` still raised, so `available` falls by twice the quantity; the order and its webhook look right. | `payOrder()` lowers `on_hand` and never `reserved`. | SOFTWARE_BUG | P0 |
@@ -46,7 +46,7 @@ The problems are graded by what it takes to notice them.
 | B12 | T3 | HB-LAMP-01 has 4 available; an order with two lines of 3 is accepted and `reserved` becomes 6 (available -2). One line of 6 is refused. | Lines are checked one by one and duplicate lines are not merged. | SOFTWARE_BUG | P0 |
 | B13 | T3 | One HB-NOTE-01 plus one HB-NOTE-02 (1000 each, 8.25 percent) totals 2166 instead of 2165. One-line orders are right. | `taxFor()` rounds tax per line, not once on the subtotal. | SOFTWARE_BUG | P1 |
 | B14 | T3 | The sales report for `from=D&to=D` on a day with paid orders shows 0 orders; the last day of every range is empty. The orders list `created_to` is correct. | `salesReport()` uses the start of `to` as the exclusive end. | FLOW_BROKEN | P1 |
-| B15 | T3 | After Harbor uses `Idempotency-Key: shared-key-1`, Juniper's first order with that key is refused 422 `idempotency_key_reused`. Same shop replay is right. | `findIdempotent()` ignores the shop. | FLOW_BROKEN | P1 |
+| B15 | T3 | After Harbor uses `Idempotency-Key: shared-key-1`, Juniper's first order with that key is refused 422 `idempotency_key_reused`; with the same body as Harbor's it instead gets Harbor's order back (200, `Idempotent-Replayed`, the customer's email included). Same shop replay is right. | `findIdempotent()` ignores the shop. | FLOW_BROKEN | P1 |
 | B16 | T3 | A key that was used and then revoked keeps working (200, not 401) for up to five minutes; the key list already shows `revoked_at`. | Principals are cached for five minutes and revocation does not clear the cache. | FLOW_BROKEN (security) | P0 |
 | B17 | T4 | A two-line order expires correctly but only the first product's stock is released; the second stays reserved forever. One-line orders are right. | The worker reads the order's lines with `.get()` and releases `[line]`. | SOFTWARE_BUG | P1 |
 | B18 | T4 | Juniper's receiver answers 503 to the first two attempts; the event is tried once and marked `failed` (attempts 1), so the retries in the brief never happen. A receiver that is down (connection refused) is retried. | `deliverDue()` treats any HTTP answer as final. | INTEGRATION | P1 |
@@ -71,7 +71,8 @@ nothing. Idempotent replay inside one shop, and the 422 for a different
 body. Paying and its refusals. Cancelling a pending order releases stock
 once; cancelling a paid order needs an admin key, refunds the total and
 puts the stock back. The other shop cannot pay or cancel this shop's
-orders. Order list filters and page consistency, paging validation. The
+orders. Order list filters, which stay in force on every page, and paging
+validation. The
 sales report for ranges whose last day has no orders and its date
 validation. API keys: create shows the key once, new keys work at once,
 bad scope, self-revoke, other shop's key. Shop settings and who sees the

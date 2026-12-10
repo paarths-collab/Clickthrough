@@ -103,8 +103,12 @@ check('B01', 'Paged lists return one row too many and repeat it on the next page
     page = await call('GET', `/v1/products?limit=5&cursor=${page.data.next_cursor}`, { key: R });
   }
   const count = (id) => walked.filter((x) => x === id).length;
-  return [first.data.data.length === 6 && walked.length === 13 && count(6) === 2 && count(11) === 2,
-    `first page ${first.data.data.length} rows; walk ${JSON.stringify(walked)}`];
+  const orderPage = await call('GET', '/v1/orders?status=paid&limit=2', { key: R });
+  const orderNext = await call('GET', `/v1/orders?status=paid&limit=2&cursor=${orderPage.data.next_cursor}`, { key: R });
+  const orderWalk = [...ids(orderPage), ...ids(orderNext)];
+  return [first.data.data.length === 6 && walked.length === 13 && count(6) === 2 && count(11) === 2
+    && orderPage.data.data.length === 3 && same(orderWalk, [1, 2, 6, 6]),
+  `first page ${first.data.data.length} rows; walk ${JSON.stringify(walked)}; paid orders limit=2: ${JSON.stringify(orderWalk)}`];
 });
 
 check('B02', '/docs links to /openapi.json, which is 404', async () => {
@@ -216,8 +220,11 @@ check('B15', "One shop's idempotency key blocks another shop", async () => {
   const harbor = await order(W, [{ sku: 'HB-PEN-01', quantity: 1 }], { headers: { 'Idempotency-Key': 'shared-key-1' } });
   const juniper = await order(JW, [{ sku: 'JC-FILTER-01', quantity: 1 }], { headers: { 'Idempotency-Key': 'shared-key-1' } });
   const control = await order(JW, [{ sku: 'JC-FILTER-01', quantity: 1 }], { headers: { 'Idempotency-Key': 'other-key' } });
-  return [harbor.status === 201 && juniper.status === 422 && juniper.code === 'idempotency_key_reused' && control.status === 201,
-    `Harbor ${harbor.status}; Juniper same key ${juniper.status} ${juniper.code}; Juniper other key ${control.status}`];
+  const leaked = await order(JW, [{ sku: 'HB-PEN-01', quantity: 1 }], { headers: { 'Idempotency-Key': 'shared-key-1' } });
+  return [harbor.status === 201 && juniper.status === 422 && juniper.code === 'idempotency_key_reused' && control.status === 201
+    && leaked.status === 200 && leaked.headers['idempotent-replayed'] === 'true' && leaked.data.id === harbor.data.id
+    && leaked.data.customer_email === 'verify@reader.test',
+  `Harbor ${harbor.status}; Juniper same key ${juniper.status} ${juniper.code}; Juniper other key ${control.status}; Juniper same key and body: ${leaked.status} replayed ${leaked.headers['idempotent-replayed']}, Harbor's order ${leaked.data.id === harbor.data.id} (${leaked.data.customer_email})`];
 });
 
 check('B16', 'A revoked key keeps working', async () => {
@@ -325,6 +332,7 @@ check('D05', 'Patching a product; inactive products cannot be ordered', async ()
 });
 
 check('D06', 'Adjusting stock', async () => {
+  const offLedger = db('SELECT p.sku FROM products p LEFT JOIN stock_moves m ON m.product_id = p.id GROUP BY p.id HAVING p.on_hand != COALESCE(SUM(m.delta), 0)');
   const adjust = (id, body) => call('POST', `/v1/products/${id}/adjust`, { key: W, body });
   const up = await adjust(6, { delta: 5, reason: 'recount' });
   const tooFar = await adjust(6, { delta: -300, reason: 'x' });
@@ -333,12 +341,13 @@ check('D06', 'Adjusting stock', async () => {
   const noReason = await adjust(6, { delta: 3 });
   const below = await adjust(8, { delta: -8, reason: 'x' });
   const atReserved = await adjust(8, { delta: -7, reason: 'x' });
-  const moves = db("SELECT delta, reason FROM stock_moves WHERE product_id = 6 AND reason != 'sale' ORDER BY id");
+  const moves = db('SELECT delta, reason FROM stock_moves WHERE product_id = 6 ORDER BY id');
   return [up.data.on_hand === 205 && tooFar.status === 409 && tooFar.code === 'below_reserved' && down.data.on_hand === 200
     && zero.status === 422 && zero.data.error.field === 'delta' && noReason.status === 422 && noReason.data.error.field === 'reason'
     && below.status === 409 && atReserved.data.on_hand === 2
-    && same(moves, [{ delta: 200, reason: 'initial' }, { delta: 5, reason: 'recount' }, { delta: -5, reason: 'damaged' }]),
-  `+5 -> ${up.data.on_hand}; -300 ${tooFar.status}; -5 -> ${down.data.on_hand}; 0 ${zero.status}; no reason ${noReason.status}; bag -8 ${below.status}, -7 -> ${atReserved.data.on_hand}; moves ${JSON.stringify(moves)}`];
+    && same(moves, [{ delta: 204, reason: 'initial' }, { delta: -4, reason: 'sale' }, { delta: 5, reason: 'recount' }, { delta: -5, reason: 'damaged' }])
+    && offLedger.length === 0,
+  `seeded movements that do not add up to on_hand: ${JSON.stringify(offLedger)}; +5 -> ${up.data.on_hand}; -300 ${tooFar.status}; -5 -> ${down.data.on_hand}; 0 ${zero.status}; no reason ${noReason.status}; bag -8 ${below.status}, -7 -> ${atReserved.data.on_hand}; moves ${JSON.stringify(moves)}`];
 });
 
 check('D07', 'Deleting a product with no open orders', async () => {
