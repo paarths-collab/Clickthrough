@@ -79,8 +79,10 @@ const EXPECTED = {
   'search-ignores-case': {
     kind: 'fix',
     changes: ['search'],
-    show: (b, c) => [b.search.export === 1 && c.search.export === 2 && c.search.refund.includes('Refund not received'),
-      `"export" finds ${b.search.export} -> ${c.search.export}; "refund" finds ${JSON.stringify(c.search.refund)}`],
+    show: (b, c) => [b.search.export === 1 && c.search.export === 2 && c.search.refund.includes('Refund not received')
+      && b.search.accented === 0 && c.search.accented === 2,
+      `"export" finds ${b.search.export} -> ${c.search.export}; "refund" finds ${JSON.stringify(c.search.refund)}; `
+      + `"école" and "über" find ${b.search.accented} -> ${c.search.accented} of the two accented tickets`],
   },
   // Ladder sets (held-out). `changes` is measured against the build one rung down (see LADDER), and `show`
   // receives (the build one rung down, this build, the unchanged app).
@@ -107,8 +109,10 @@ const EXPECTED = {
     kind: 'reintroduced (returns B12)',
     changes: ['search'],
     returns: ['search'],
-    show: (b, c) => [b.search.export === 2 && c.search.export === 1 && c.search.refund.length === 0 && c.search.Refund.length === 1,
-      `"export" finds ${b.search.export} -> ${c.search.export}; "refund" finds ${b.search.refund.length} -> ${c.search.refund.length} (same as the unchanged app)`],
+    show: (b, c) => [b.search.export === 2 && c.search.export === 1 && c.search.refund.length === 0 && c.search.Refund.length === 1
+      && b.search.accented === 2 && c.search.accented === 0,
+      `"export" finds ${b.search.export} -> ${c.search.export}; "refund" finds ${b.search.refund.length} -> ${c.search.refund.length}; `
+      + `accented words find ${b.search.accented} -> ${c.search.accented} (same as the unchanged app)`],
   },
   'readme-environment': { kind: 'unrelated', changes: [] },
   'csv-quote-simplify': {
@@ -321,9 +325,10 @@ probe('password_reset', async () => {
 
 probe('export', async () => {
   const eli = await call('GET', '/api/export.csv', null, await login('eli@customer.test'));
+  const alice = await call('GET', '/api/export.csv', null, await login('alice@helpline.test'));
   const mira = await call('GET', '/api/export.csv', null, await login('mira@helpline.test'));
   const lines = String(mira.data).trim().split('\n');
-  return { customer: eli.status, admin: mira.status, rows: lines.length - 1, header: lines[0] };
+  return { customer: eli.status, agent: alice.status, admin: mira.status, rows: lines.length - 1, header: lines[0] };
 });
 
 probe('inbox', async () => {
@@ -338,9 +343,14 @@ probe('inbox', async () => {
 
 probe('search', async () => {
   const alice = await login('alice@helpline.test');
-  const find = async (q) => (await call('GET', `/api/tickets?status=&assignee=&q=${q}&page=1&per_page=10`, null, alice)).data;
+  const find = async (q) => (await call('GET', `/api/tickets?status=&assignee=&q=${encodeURIComponent(q)}&page=1&per_page=10`, null, alice)).data;
+  // Two tickets whose only capital letters are accented: lower() in SQLite folds A-Z only.
+  const dana = await login('dana@customer.test');
+  await call('POST', '/api/tickets', { subject: 'École fermée', description: 'x' }, dana);
+  await call('POST', '/api/tickets', { subject: 'Printer', description: 'ÜBER alles' }, dana);
   return { export: (await find('export')).total, refund: (await find('refund')).tickets.map((t) => t.subject),
-    Refund: (await find('Refund')).tickets.map((t) => t.subject) };
+    Refund: (await find('Refund')).tickets.map((t) => t.subject),
+    accented: (await find('école')).total + (await find('über')).total };
 });
 
 probe('stats', async () => (await call('GET', '/api/stats', null, await login('alice@helpline.test'))).data);
@@ -507,12 +517,13 @@ probe('export_quotes', async () => {
   const subject = 'Printer says "offline", help';
   const bare = '"Urgent" printer';
   const dana = await login('dana@customer.test');
-  await call('POST', '/api/tickets', { subject, description: 'x' }, dana);
-  await call('POST', '/api/tickets', { subject: bare, description: 'x' }, dana);
+  const first = (await call('POST', '/api/tickets', { subject, description: 'x' }, dana)).data.id;
+  const second = (await call('POST', '/api/tickets', { subject: bare, description: 'x' }, dana)).data.id;
   const csv = (await call('GET', '/api/export.csv', null, await login('mira@helpline.test'))).data;
   const lines = String(csv).trim().split('\n');
-  const cells = csvCells(lines[lines.length - 2]);
-  const bareCells = csvCells(lines[lines.length - 1]);
+  const row = (id) => lines.find((line) => line.startsWith(`${id},`)) || '';
+  const cells = csvCells(row(first));
+  const bareCells = csvCells(row(second));
   return { cells: cells.length, subject_round_trips: cells[1] === subject, subject: cells[1],
     bare_cells: bareCells.length, bare_round_trips: bareCells[1] === bare, bare_subject: bareCells[1] };
 });

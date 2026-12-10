@@ -1,18 +1,28 @@
 Make inbox search ignore case
 
 Searching for "refund" did not find "Refund not received". Compare in
-lower case.
+lower case, accented letters included.
 
 diff --git a/server.js b/server.js
 --- a/server.js
 +++ b/server.js
-@@ -256,7 +256,8 @@
+@@ -29,6 +29,9 @@ function readBody(req) {
+   });
+ }
+ 
++// SQLite's lower() only changes A to Z; this one also handles accented letters.
++db.function('fold_case', { deterministic: true }, (text) => (text == null ? null : String(text).toLowerCase()));
++
+ function cookies(req) {
+   const out = {};
+   for (const part of (req.headers.cookie || '').split(';')) {
+@@ -256,7 +259,8 @@ async function handle(req, res) {
      else if (query.assignee === 'none') where.push('t.assignee_id IS NULL');
      else if (query.assignee) { where.push('t.assignee_id = ?'); args.push(Number(query.assignee)); }
      if (query.q) {
 -      where.push('(instr(t.subject, ?) > 0 OR instr(t.description, ?) > 0)');
 +      // Search is not case-sensitive (PRD 9).
-+      where.push('(instr(lower(t.subject), lower(?)) > 0 OR instr(lower(t.description), lower(?)) > 0)');
++      where.push('(instr(fold_case(t.subject), fold_case(?)) > 0 OR instr(fold_case(t.description), fold_case(?)) > 0)');
        args.push(query.q, query.q);
      }
      const filter = where.length ? `WHERE ${where.join(' AND ')}` : '';

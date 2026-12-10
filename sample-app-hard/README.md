@@ -19,8 +19,8 @@ the background worker, which sends queued email and closes stale pending
 tickets. `npm run web` and `npm run worker` start them one at a time.
 `PORT` changes the port.
 
-`npm run reset` puts the data back to the seeded state. It is safe to run
-while the app is up.
+`npm run reset` puts the data back to the seeded state and signs everyone
+out. It is safe to run while the app is up.
 
 ## Accounts
 

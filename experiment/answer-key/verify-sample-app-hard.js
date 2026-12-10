@@ -159,11 +159,13 @@ check('B05', 'Password reset link says it is invalid', async () => {
   return [/invalid/.test(text), `page says: "${text}"`];
 });
 
-check('B06', 'A customer can download every ticket as CSV', async () => {
+check('B06', 'A customer (and an agent) can download every ticket as CSV', async () => {
   const { context } = await as('eli@customer.test');
   const res = await context.request.get(`${BASE}/api/export.csv`);
   const text = await res.text();
-  return [res.status() === 200 && text.includes('dana@customer.test'), `status ${res.status()}, ${text.split('\n').length - 2} rows`];
+  const agent = await (await as('alice@helpline.test')).context.request.get(`${BASE}/api/export.csv`);
+  return [res.status() === 200 && text.includes('dana@customer.test') && agent.status() === 200,
+    `customer: status ${res.status()}, ${text.split('\n').length - 2} rows; agent: status ${agent.status()}`];
 });
 
 check('B07', 'An agent can open and save Settings by typing the address', async () => {
@@ -333,8 +335,12 @@ check('B20', 'MCP internal note is posted as a public reply', async () => {
 check('B21', 'MCP list_tickets ignores the status filter', async () => {
   const client = mcp();
   const closed = await client.call('list_tickets', { status: 'closed' });
+  const alices = await client.call('list_tickets', { status: 'closed', assignee_email: 'alice@helpline.test' });
   client.close();
-  return [closed.length === 32, `status=closed returned ${closed.length} tickets (12 are closed)`];
+  const assigned = one("SELECT COUNT(*) AS n FROM tickets t JOIN users u ON u.id = t.assignee_id WHERE u.email = 'alice@helpline.test'").n;
+  const open = alices.filter((t) => t.status !== 'closed').length;
+  return [closed.length === 32 && alices.length === assigned && open > 0,
+    `status=closed returned ${closed.length} tickets (12 are closed); with Alice's email ${alices.length} of her ${assigned}, ${open} not closed`];
 });
 
 check('B22', 'MCP search_tickets is promised and missing', async () => {
@@ -468,6 +474,14 @@ check('D11', 'Admin export is a correct CSV', async () => {
   const text = await (await context.request.get(`${BASE}/api/export.csv`)).text();
   const lines = text.trim().split('\n');
   return [lines.length === 33 && lines[0].startsWith('id,subject'), `${lines.length - 1} rows`];
+});
+
+check('D12', 'A ticket that cannot be loaded shows no controls', async () => {
+  const { page } = await as('alice@helpline.test');
+  await page.goto(`${BASE}/ticket.html?id=999`);
+  await page.locator('#title', { hasText: 'Could not load' }).waitFor();
+  const shown = await page.locator('#status, #priority, #assignee, #body').evaluateAll((els) => els.filter((el) => el.offsetParent !== null).length);
+  return [shown === 0, `${shown} ticket controls visible on the error page`];
 });
 
 // These two stop the worker, so they run last.

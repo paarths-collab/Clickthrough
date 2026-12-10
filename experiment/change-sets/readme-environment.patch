@@ -8,8 +8,8 @@ diff --git a/README.md b/README.md
 --- a/README.md
 +++ b/README.md
 @@ -22,6 +22,16 @@
- `npm run reset` puts the data back to the seeded state. It is safe to run
- while the app is up.
+ `npm run reset` puts the data back to the seeded state and signs everyone
+ out. It is safe to run while the app is up.
  
 +## Settings you can change with environment variables
 +

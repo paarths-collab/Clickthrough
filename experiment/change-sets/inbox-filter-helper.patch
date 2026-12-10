@@ -55,7 +55,7 @@ diff --git a/server.js b/server.js
 -    else if (query.assignee) { where.push('t.assignee_id = ?'); args.push(Number(query.assignee)); }
 -    if (query.q) {
 -      // Search is not case-sensitive (PRD 9).
--      where.push('(instr(lower(t.subject), lower(?)) > 0 OR instr(lower(t.description), lower(?)) > 0)');
+-      where.push('(instr(fold_case(t.subject), fold_case(?)) > 0 OR instr(fold_case(t.description), fold_case(?)) > 0)');
 -      args.push(query.q, query.q);
 -    }
 +    const { where, args } = inboxFilters(query, user);
