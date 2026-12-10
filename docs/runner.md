@@ -244,7 +244,8 @@ product folder, an untracked one Git does not ignore in a `__pycache__` folder
 Git tracks files in, which the product fingerprint covers. In the tests folder
 and Clickthrough's own folders only the compiled files Git tracks are kept. Names
 are matched in any case (`__PYCACHE__`, `.PYC`), since a filesystem that ignores
-case (the macOS default) opens one for the other. A `__pycache__` that is a link,
+case (the macOS default) opens one for the other; a file Git tracks stays even
+when its folder or name on disk is in another case than Git's index holds. A `__pycache__` that is a link,
 or a linked compiled file in one, is removed (the link only, not what it points
 at), since the files behind it are in no hash; a link Git tracks or the product
 fingerprint covers refuses the run, so make it a plain folder. Python writes them

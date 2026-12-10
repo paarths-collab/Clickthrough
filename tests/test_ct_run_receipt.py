@@ -1262,6 +1262,34 @@ class BytecodeClearingTest(unittest.TestCase):
                 self.assertEqual([p for p in poisoned if os.path.lexists(p)], poisoned[:1])
             self.assertTrue(kept.is_file())
 
+    def test_a_tracked_compiled_file_whose_folder_or_name_is_in_another_case_on_disk_is_left(self):
+        # Git lists the file by its index name; on a filesystem that ignores case the folder on disk can keep
+        # another case while `git status` stays clean. It is still the file Git tracks: deleting it would change
+        # the product while the test runs.
+        from ct_core import clear_bytecode_caches
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            if not os.path.exists(str(root).upper()) or not os.path.exists(str(root).lower()):
+                self.skipTest('the filesystem tells names apart by case')
+            self.git(root, 'init', '-q')
+            (root / 'app').mkdir()
+            (root / 'app/m.py').write_text('X = 1\n')
+            self.pyc(root / 'app/__pycache__/m.cpython-311.pyc')
+            self.pyc(root / 'lib/__pycache__/n.cpython-311.pyc')
+            self.git(root, 'add', '-f', '-A')
+            self.git(root, 'commit', '-qm', 'a')
+            (root / 'app/__pycache__').rename(root / 'app/tmp')
+            (root / 'app/tmp').rename(root / 'app/__PYCACHE__')
+            (root / 'lib/__pycache__/n.cpython-311.pyc').rename(root / 'lib/__pycache__/tmp')
+            (root / 'lib/__pycache__/tmp').rename(root / 'lib/__pycache__/n.cpython-311.PYC')
+            before = identity(root)
+            self.assertEqual(clear_bytecode_caches(root), [])
+            self.assertTrue((root / 'app/__PYCACHE__/m.cpython-311.pyc').is_file())
+            self.assertTrue((root / 'lib/__pycache__/n.cpython-311.PYC').is_file())
+            status = subprocess.run(['git', 'status', '--porcelain'], cwd=root, capture_output=True, text=True)
+            self.assertEqual(status.stdout, '')
+            self.assertEqual(identity(root), before)
+
 
 class LinkedOrRenamedBytecodeRunTest(unittest.TestCase):
     """ct.py run, end to end: a product the test starts with an environment of its own never runs compiled files

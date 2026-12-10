@@ -425,11 +425,31 @@ def clear_bytecode_caches(root):
         tracked = set(os.fsdecode(listed.stdout).split('\0')) - {''} if listed.returncode == 0 else set()
         return {prefix + n for n in tracked | set(product_files(repo, project_root))}
     kept = kept_in(root, '', True)
+    folded = {}  # kept by name in any case, built again when kept grows (a nested repository's files)
     left = []
+
+    def is_kept(path, relative):
+        """Whether the file at path is one in kept. Git lists a file by the name in its index; on a filesystem that
+        ignores case (the macOS default) the folder or file on disk may be named in another case (a clean `git
+        status`), so a kept name in any case that is the same file on disk counts too."""
+        if relative in kept:
+            return True
+        if folded.get(None) != len(kept):
+            folded.clear()
+            folded[None] = len(kept)
+            for name in kept:
+                folded.setdefault(name.casefold(), []).append(name)
+        for name in folded.get(relative.casefold(), ()):
+            try:
+                if os.path.samefile(root / name, path):
+                    return True
+            except OSError:
+                continue
+        return False
 
     def remove(path, what):
         relative = path.relative_to(root).as_posix()
-        if relative in kept:
+        if is_kept(path, relative):
             if what:
                 left.append(f'{relative} ({what})')
             return
