@@ -410,14 +410,15 @@ def binding_change(reason):
     "the command or the test file's first line" when it says either, "the Python running Clickthrough" when that
     Python cannot parse a test file that may be valid newer source, "the test file" when the file itself is not
     something the gate can check (not Python source; a shell test that names Python), "the files it names" when a
-    file the test loads as Python is to be saved as UTF-8 with LF or CRLF line endings, else "the command" (a first
+    file the test loads as Python is to be saved as UTF-8 with LF or CRLF line endings, or a file a runner imports
+    in place of the test or runs before it is to be renamed, removed or tracked (_module_import_problem), else "the command" (a first
     line naming bash or node included: the reason then says to run the file with that runner)."""
     text = str(reason or '')
     if NEWER_PYTHON in text:
         return 'the Python running Clickthrough'
     if NOT_PYTHON_SOURCE in text or REWRITE_SHELL_TEST in text:
         return 'the test file'
-    if SAVE_PLAIN_TEXT in text:
+    if SAVE_PLAIN_TEXT in text or IMPORTED_IN_PLACE in text or RUNS_FIRST in text:
         return 'the files it names'
     if FIRST_LINE_FIX in text:
         return "the command or the test file's first line" if FIRST_LINE_OR_RUNNER in text else \
@@ -435,13 +436,24 @@ NOT_PLAIN_TEXT = 'not UTF-8 text with LF or CRLF line endings'
 SAVE_PLAIN_TEXT = 'save it as UTF-8 with LF or CRLF line endings'
 
 
+def _bytecode_magic(head):
+    """Whether the first two bytes of a file can be a bytecode magic number rather than text: every CPython magic
+    number holds a control character (3.x: a second byte of 0x0b to 0x0e) or a byte that is not UTF-8, while a
+    source line of two characters (`# ` before CRLF) holds neither."""
+    try:
+        text = head.decode('utf-8')
+    except UnicodeDecodeError:
+        return True
+    return any(ord(c) < 0x20 and c not in '\t\x0c' for c in text)
+
+
 def _not_source(data):
     """What a test file's bytes are when they are not Python source text, or None: compiled bytecode (a magic
     number then \\r\\n), an archive (a zip file, also behind a first line), binary data (a null byte), or text
     that is not UTF-8 with LF or CRLF line endings (NOT_PLAIN_TEXT)."""
     import io
     import zipfile
-    if len(data) >= 16 and data[2:4] == b'\r\n':
+    if len(data) >= 16 and data[2:4] == b'\r\n' and _bytecode_magic(data[:2]):
         return 'compiled bytecode'
     try:
         if zipfile.is_zipfile(io.BytesIO(data)):
@@ -1461,6 +1473,9 @@ def command_binding(root, command, test_file, interpreters=(), kind=None):
     return f'{words[0]!r} is not one of the accepted test runners'
 
 
+# Parts of _module_import_problem's reasons (binding_change: the files they name are what to change).
+IMPORTED_IN_PLACE = 'imports in place of the'
+RUNS_FIRST = 'which no hash covers (Git ignores it), runs before the test'
 # What follows a module name in the file Python imports for it: a source, compiled or extension module.
 MODULE_FILE = re.compile(r'(?:\.[^./]+)*\.(?:py|pyw|pyc|pyo|so|pyd)', re.I)
 EXTENSION_FILE = re.compile(r'(?:\.[^./]+)*\.(?:so|pyd)', re.I)
@@ -1531,24 +1546,24 @@ def _module_import_problem(root, value, dotted=False, runner='unittest'):
             if runner == 'unittest' and last and entry.lower() == name.lower() and (root / path).is_dir():
                 init = next((e for e in entries(path) if named(e, '__init__')), None)
                 if init:
-                    return (f'{path}/{init} makes {path} a package, which python -m unittest imports in place of the '
+                    return (f'{path}/{init} makes {path} a package, which python -m unittest {IMPORTED_IN_PLACE} '
                             f'test file; rename the folder or the test file')
             if runner == 'unittest' and named(entry, name, EXTENSION_FILE if last else MODULE_FILE):
                 return (f'{path} is a module of the name {".".join(parts[:depth + 1])}, which python -m unittest '
-                        f'imports in place of the {"test file" if last else "folder holding it"}; rename or remove it')
+                        f'{IMPORTED_IN_PLACE} {"test file" if last else "folder holding it"}; rename or remove it')
         if last:
             break
         folder = here + name
         for entry in entries(folder):
             if (named(entry, '__init__') or runner == 'pytest' and entry.lower() == 'conftest.py') \
                     and not hashed(folder + '/' + entry):
-                return (f'{folder}/{entry}, which no hash covers (Git ignores it), runs before the test when '
+                return (f'{folder}/{entry}, {RUNS_FIRST} when '
                         f'{"python -m unittest" if runner == "unittest" else "pytest"} imports it; remove it, or let '
                         f'Git track it')
     if runner == 'pytest':
         entry = next((e for e in entries('') if e.lower() == 'conftest.py'), None)
         if entry and not hashed(entry):
-            return f'{entry}, which no hash covers (Git ignores it), runs before the test in pytest; remove it, or let Git track it'
+            return f'{entry}, {RUNS_FIRST} in pytest; remove it, or let Git track it'
     return None
 
 

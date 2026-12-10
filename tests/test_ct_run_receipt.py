@@ -1324,6 +1324,8 @@ class CommandNamesTestFileTest(unittest.TestCase):
                                 self.assertIsNone(reason, command)
                             else:
                                 self.assertIn(word, reason or '', command)
+                                # The reason says to rename, remove or track that file: the warnings say so too.
+                                self.assertEqual(binding_change(reason), 'the files it names')
                         finally:
                             made.unlink()
                             if made.parent.name == 'F1':
@@ -1673,6 +1675,9 @@ class CommandNamesTestFileTest(unittest.TestCase):
             # reason says to save it as UTF-8 with LF or CRLF line endings.
             (tests / 'F6.py').write_bytes(b'# -*- coding: latin-1 -*-\nprint(1)\n')
             (tests / 'F7.py').write_bytes(b'#!/usr/bin/env python3\rimport sys\r# coding: utf-7\nprint(1)\n')
+            # A CRLF source file whose first line has two characters is source, not bytecode with its magic number.
+            (tests / 'F8.py').write_bytes(b'# \r\nimport json\r\nprint(json.dumps(1))\r\n')
+            self.assertIsNone(command_binding(root, ['python3', 'clickthrough-tests/F8.py'], 'clickthrough-tests/F8.py'))
             for name in ('F5.py', 'F6.py', 'F7.py'):
                 with self.subTest(name=name):
                     path = f'clickthrough-tests/{name}'
