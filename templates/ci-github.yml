@@ -275,7 +275,7 @@ jobs:
             not_classified "Neither the base revision nor this checkout has .clickthrough/bin/ct-risk.py."
           fi
           status=0
-          python3 "$bin/ct-risk.py" --base "$BASE_SHA" --rules-from-base >"$RUNNER_TEMP/risk.out" 2>&1 || status=$?
+          python3 "$bin/ct-risk.py" --base "$BASE_SHA" --rules-from-base >"$RUNNER_TEMP/risk.out" 2>"$RUNNER_TEMP/risk.err" || status=$?
           # File names come from the pull request: print them so no line becomes a workflow
           # command (the same protection as the guard step above).
           stop_token="ct-$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
@@ -284,11 +284,12 @@ jobs:
             *) not_classified "Could not make a random token to print the output safely." ;;
           esac
           echo "::stop-commands::$stop_token"
-          sed -e 's/##\[/#\\#[/g' -e 's/^\([[:space:]]*\):/\1\\:/' -e 's/^/    /' "$RUNNER_TEMP/risk.out"
+          sed -e 's/##\[/#\\#[/g' -e 's/^\([[:space:]]*\):/\1\\:/' -e 's/^/    /' "$RUNNER_TEMP/risk.out" "$RUNNER_TEMP/risk.err"
           echo "::$stop_token::"
           if [ "$status" -eq 0 ]; then
             echo "No consequential-change rule matched. That is not a judgment that the change is safe." >>"$summary"
-          elif [ "$status" -eq 1 ]; then
+          elif [ "$status" -eq 1 ] && grep -q '^CONSEQUENTIAL CHANGE: ' "$RUNNER_TEMP/risk.out"; then
+            # A crash also exits 1, so a match needs the report's own first line.
             {
               echo "## Consequential changes"
               echo

@@ -175,6 +175,19 @@ class ExecutionTests(unittest.TestCase):
         self.assertEqual(code, 1, log)
         self.assertIn('could not classify', summary)
 
+    def test_a_crash_is_not_reported_as_a_rule_match(self):
+        # A base copy that dies exits 1, the same status as a match.
+        self.write('.clickthrough/bin/ct-risk.py', 'raise TypeError("broken")\n')
+        self.base = self.commit('base with a ct-risk that crashes')
+        self.write('package-lock.json', '{}\n')
+        self.commit()
+        code, log, summary = self.run_step()
+        self.assertEqual(code, 1, log)
+        self.assertIn('could not classify', summary)
+        self.assertNotIn('matched a risk rule', log + summary)
+        self.assertEqual([name for name, _ in runner_commands.processed(log)], ['stop-commands', 'resume', 'error'], log)
+        self.assertIn('TypeError: broken', log)
+
     def test_no_ct_risk_anywhere_fails(self):
         os.remove(self.root / '.clickthrough/bin/ct-risk.py')
         self.base = self.commit('base without ct-risk')

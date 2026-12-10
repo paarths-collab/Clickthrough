@@ -171,6 +171,24 @@ class RiskTest(Fixture):
         self.assertEqual((code, report["verdict"]), (2, "CANNOT TELL"))
         self.assertIn("not valid YAML", report["reason"])
 
+    def test_a_rules_file_that_would_crash_the_parser_is_cannot_tell_not_consequential(self):
+        # An uncaught exception exits 1, which means CONSEQUENTIAL.
+        self.write("package-lock.json", "{}\n")
+        for text in ("rules: 5", "rules: true", "rules: {}", "disable: 5",
+                     "disable: [{rule: [a], reason: x, by: y}]", "rules: 2001-13-45"):
+            with self.subTest(text=text):
+                self.write(".clickthrough/risk.yaml", "version: 1\n%s\n" % text)
+                result = risk(self.dir, "--base", "base")
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertIn("CANNOT TELL", result.stdout + result.stderr)
+
+    def test_without_pyyaml_the_exit_status_is_cannot_tell(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "yaml.py").write_text('raise ImportError("not installed")\n')
+            result = risk(self.dir, "--base", "base", env=dict(os.environ, PYTHONPATH=tmp))
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn("PyYAML", result.stderr)
+
     def test_bad_base_and_no_git_are_cannot_tell(self):
         code, report = self.classify(base="no-such-ref")
         self.assertEqual((code, report["verdict"]), (2, "CANNOT TELL"))
