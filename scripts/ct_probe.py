@@ -235,7 +235,10 @@ def plan(root, registry, flow, target_name):
         summary = f'{len(skipped)} of {len(out)} probes not run: ' + '; '.join(sorted({p["skip"] for p in skipped}))
     env = None
     if any(p['kind'] == 'command' and not p['skip'] for p in out):
-        env, _, _ = _ct_env().child_env(run, base or str(run.get('base_url') or ''))
+        # Only this machine's base URL, as the test gets it from ct.py: run.base_url is not borrowed.
+        env, _, _ = _ct_env().child_env(run, base or '')
+        if not base:
+            del env['CT_BASE_URL']
     return {'probes': out, 'claims': claims(flow), 'skipped': summary, 'env': env,
             'probes_sha256': probes_sha256(probes if probes is not None else [])}
 

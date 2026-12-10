@@ -146,7 +146,8 @@ would refuse is an error there too.
   target has `data: writable-test` and `confirmed_by`; on any other target it is
   `skipped`, not refused. The command gets the same minimal environment as
   `ct-env.py`: `PATH`, `HOME`, `USER`, `LANG`, `LC_ALL`, `TMPDIR`, `TERM`, the
-  names listed in `run.env`, and `CT_BASE_URL`. It runs in its own process
+  names listed in `run.env`, and `CT_BASE_URL` (the target's base URL on this
+  machine; unset when it has none). It runs in its own process
   group, which is killed at its timeout and after it exits.
 - **file**: a project-relative path that stays inside the project after links
   are resolved, and not inside `.clickthrough/`, `clickthrough-tests/` or `.git/`.

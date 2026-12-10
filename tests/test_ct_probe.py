@@ -385,6 +385,15 @@ class ProbeRunTest(unittest.TestCase):
         self.assertEqual(ct_probe.target_place(bare, {'base_url': self.base}), (None, None))
         self.assertEqual(ct_probe.target_place({'name': 'local'}, {'base_url': self.base})[1], None)
 
+    def test_a_command_probe_is_not_handed_a_base_url_its_target_does_not_have(self):
+        # A target with no url runs commands here, but run.base_url may be a remote app: never pass it on.
+        registry = {'run': {'base_url': 'https://prod.example.test'},
+                    'targets': [{'name': 'ci', 'data': 'writable-test', 'confirmed_by': 'fixture'}]}
+        flow = {'persisted': ['x'], 'probes': [{'kind': 'command', 'run': ['true'], 'backs': 'x'}]}
+        plan_ = ct_probe.plan(self.root, registry, flow, 'ci')
+        self.assertIsNone(plan_['probes'][0]['skip'])
+        self.assertNotIn('CT_BASE_URL', plan_['env'])
+
     def test_a_url_a_browser_reads_as_another_host_is_not_this_machine(self):
         for url in ('https://prod.example.com\\@127.0.0.1:8443/', 'http://prod.example.com\\@localhost',
                     '\x01https://prod.example.com', 'ht\ttps://prod.example.com', 'https\n://prod.example.com'):
