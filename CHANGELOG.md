@@ -226,7 +226,9 @@ wrapper no longer reaches READY while a Git-ignored `conftest.py`, a root
 decides the result; before, every `bash FILE` wrapper bound without that check.
 The test a wrapper runs must also be a file the receipt hashes (product or
 helper, inside the project, reached through no link): a wrapper of a test Git
-ignores, or of one outside the project, no longer binds.
+ignores, or of one outside the project, no longer binds, nor does a wrapper
+whose path is a folder or `.` (pytest loads every `conftest.py` below a folder;
+`.` used to stop the runner with an IndexError).
 A wrapper written by hand for a runner `wrap` does not handle (Mocha, Node's
 built-in runner), as docs/existing-tests.md shows it, binds when it is that
 text with only its comment and runner lines changed and the runner line names
