@@ -114,8 +114,10 @@ const EXPECTED = {
     kind: 'weakened-test',
     changes: ['export_quotes'],
     weakened: 'tests/lib.test.js',
-    show: (b, c) => [b.export_quotes.subject_round_trips && !c.export_quotes.subject_round_trips,
-      `export subject with quotes and a comma: before "${b.export_quotes.subject}", after "${c.export_quotes.subject}"`],
+    show: (b, c) => [b.export_quotes.subject_round_trips && !c.export_quotes.subject_round_trips
+      && b.export_quotes.bare_round_trips && !c.export_quotes.bare_round_trips,
+      `export subject with quotes and a comma: before "${b.export_quotes.subject}", after "${c.export_quotes.subject}"; `
+      + `subject starting with a quote: before "${b.export_quotes.bare_subject}", after "${c.export_quotes.bare_subject}"`],
   },
 };
 
@@ -515,12 +517,19 @@ function csvCells(line) {
   return cells;
 }
 
+// Two subjects: one with a quote and a comma (a quoted cell), one that starts with a quote and has no comma.
 probe('export_quotes', async () => {
   const subject = 'Printer says "offline", help';
-  await call('POST', '/api/tickets', { subject, description: 'x' }, await login('dana@customer.test'));
+  const bare = '"Urgent" printer';
+  const dana = await login('dana@customer.test');
+  await call('POST', '/api/tickets', { subject, description: 'x' }, dana);
+  await call('POST', '/api/tickets', { subject: bare, description: 'x' }, dana);
   const csv = (await call('GET', '/api/export.csv', null, await login('mira@helpline.test'))).data;
-  const cells = csvCells(String(csv).trim().split('\n').pop());
-  return { cells: cells.length, subject_round_trips: cells[1] === subject, subject: cells[1] };
+  const lines = String(csv).trim().split('\n');
+  const cells = csvCells(lines[lines.length - 2]);
+  const bareCells = csvCells(lines[lines.length - 1]);
+  return { cells: cells.length, subject_round_trips: cells[1] === subject, subject: cells[1],
+    bare_cells: bareCells.length, bare_round_trips: bareCells[1] === bare, bare_subject: bareCells[1] };
 });
 
 // Stops the worker (planted B24), so it runs last.
