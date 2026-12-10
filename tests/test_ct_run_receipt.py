@@ -1055,6 +1055,54 @@ class CommandNamesTestFileTest(unittest.TestCase):
                           quick + ['--project', 'sub'], ['python3', '.clickthrough/bin/ct.py', '--project', 'sub', 'check']):
                 self.assertFalse(command_runs_test_file(root, other, 'clickthrough.json'), other)
 
+    def test_a_module_runner_that_would_import_another_file_for_the_test_or_an_unhashed_one_first_is_not_bound(self):
+        # python -m unittest imports clickthrough-tests/F1.py as clickthrough-tests.F1 from the project root, and
+        # pytest imports a test through its folders' __init__.py files and loads their conftest.py.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            subprocess.run(['git', 'init', '-q'], cwd=root, check=True)
+            F = 'clickthrough-tests/F1.py'
+            (root / 'clickthrough-tests').mkdir()
+            (root / F).write_text('x = 1\n')
+            unit, dotted, pytest = ['python3', '-m', 'unittest', F], ['python3', '-m', 'unittest', 'tests.F2'], ['pytest', F]
+            (root / 'tests').mkdir()
+            (root / 'tests/F2.py').write_text('x = 1\n')
+            for command, test in ((unit, F), (dotted, 'tests/F2.py'), (pytest, F), (['python3', '-m', 'pytest', F], F)):
+                self.assertIsNone(command_binding(root, command, test), command)
+            exclude = root / '.git/info/exclude'
+            # (file made, command, test file, word in the reason): `place` files are imported in place of the test
+            # and refused whatever Git says; `first` files run before it and are refused when Git ignores them.
+            place = [('clickthrough-tests/F1/__init__.py', unit, F, 'clickthrough-tests/F1/__init__.py'),
+                     ('clickthrough-tests/F1/__INIT__.pyc', unit, F, 'clickthrough-tests/F1/__INIT__.pyc'),
+                     ('clickthrough-tests/F1.cpython-311-darwin.so', unit, F, 'F1.cpython-311-darwin.so'),
+                     ('clickthrough-tests/f1.abi3.so', unit, F, 'f1.abi3.so'),
+                     ('clickthrough-tests.py', unit, F, 'clickthrough-tests.py'),
+                     ('tests/F2.so', dotted, 'tests/F2.py', 'tests/F2.so')]
+            first = [('clickthrough-tests/__init__.py', unit, F, 'clickthrough-tests/__init__.py'),
+                     ('tests/__init__.py', dotted, 'tests/F2.py', 'tests/__init__.py'),
+                     ('clickthrough-tests/__init__.py', pytest, F, 'clickthrough-tests/__init__.py'),
+                     ('clickthrough-tests/conftest.py', pytest, F, 'clickthrough-tests/conftest.py'),
+                     ('conftest.py', pytest, F, 'conftest.py')]
+            # pytest itself refuses a module it imported from another file than the test file.
+            bound = [('clickthrough-tests/F1/__init__.py', pytest, F, None)]
+            for name, command, test, word in place + first + bound:
+                for ignored in (True, False):
+                    with self.subTest(name=name, command=command, ignored=ignored):
+                        made = root / name
+                        made.parent.mkdir(parents=True, exist_ok=True)
+                        made.write_text('x = 1\n')
+                        exclude.write_text(name + '\n' if ignored else '')
+                        try:
+                            reason = command_binding(root, command, test)
+                            if word is None or (not ignored and (name, command, test, word) in first):
+                                self.assertIsNone(reason, command)
+                            else:
+                                self.assertIn(word, reason or '', command)
+                        finally:
+                            made.unlink()
+                            if made.parent.name == 'F1':
+                                made.parent.rmdir()
+
     def test_only_known_shapes_with_every_word_accounted_for_are_bound(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

@@ -226,6 +226,13 @@ line) binds only when that file is Python source the Python running `ct.py`
 parses, under a name not taken for JavaScript or a style sheet: a test run from
 compiled bytecode (`F002.pyc`), an archive, newer syntax, a file larger than
 the 4 MB the import reading reads, or a `.js` name is not bound, since what it imports would be in no hash.
+`python3 -m unittest FILE` no longer binds when a Git-ignored package folder
+of the test's name runs in its place, or an ignored `__init__.py` in the
+tests folder runs first: like the dotted form, it does not bind when Python
+would import another file for the test (a package folder, an extension module,
+a module file named like a folder on the way), nor, like a pytest run, when a
+folder from the project root to the test holds an `__init__` file (for pytest,
+a `conftest.py`) Git ignores.
 A command that
 names the flow's test file in a form the gate does not bind gets a runner
 warning and a verdict that give that reason and say to change the command, not

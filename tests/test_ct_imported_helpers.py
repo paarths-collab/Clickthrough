@@ -437,5 +437,61 @@ class TrackedHelperBytecodeHashTest(unittest.TestCase):
             (root / 'clickthrough-tests/__pycache__/other.cpython-311.pyc').write_bytes(b'x')
             self.assertEqual(support_digest(root, {}), before)
 
+
+class UnittestImportShadowTest(unittest.TestCase):
+    """`python -m unittest clickthrough-tests/F1.py` imports the module clickthrough-tests.F1: a package folder
+    clickthrough-tests/F1/ runs in its place, and a clickthrough-tests/__init__.py runs before it. Git may ignore
+    either, so no hash covers it: such a run is not bound (docs/runner.md)."""
+    Base = test_ct_run_receipt.ImportedHelperOutsideTestsTest
+    call, install, git, ready_project = Base.call, Base.install, Base.git, Base.ready_project
+    gate, flow, receipt, new_run = Base.gate, Base.flow, Base.receipt, Base.new_run
+    COMMAND = ['-m', 'unittest', 'clickthrough-tests/F1.py']
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.ct, self.runner, self.run_id = self.ready_project(self.root, git=True)
+        shutil.rmtree(self.root / '.clickthrough/runs' / self.run_id)
+        self.new_run()
+        out = self.run_flow()
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertIs(self.receipt()['test_file_in_command'], True)
+        self.run_flow(env=dict(os.environ, CT_FIXTURE_CRASH='1'))
+        self.assertEqual(self.receipt()['status'], 'fail')
+
+    def run_flow(self, env=None):
+        return self.call(self.root, sys.executable, self.runner, 'run', '--flow', 'F1', '--run-id', self.run_id,
+                         '--target', 'local', '--environment', 'local fixture v1', '--update', '--', sys.executable,
+                         *self.COMMAND, env=env)
+
+    def assert_not_bound(self, name, text):
+        """Break the product, add the Git-ignored file `name` (that makes the test pass anyway) and pass again."""
+        (self.root / 'value.txt').write_text('wrong')
+        (self.root / name).parent.mkdir(parents=True, exist_ok=True)
+        (self.root / name).write_text(text)
+        with (self.root / '.git/info/exclude').open('a') as exclude:
+            exclude.write(name + '\n')
+        self.new_run()
+        out = self.run_flow()
+        receipt = self.receipt()
+        self.assertEqual((out.returncode, receipt['status']), (0, 'pass'), out.stdout + out.stderr)
+        self.assertIs(receipt['test_file_in_command'], False)
+        self.assertIn(name, receipt['binding_problem'])
+        code, data = self.gate()
+        self.assertEqual(code, 2, data)
+        self.assertTrue(data['verdict'].startswith('CANNOT TELL'), data['verdict'])
+        self.assertIn('F1', data['command_not_running_test_file'])
+
+    def test_an_ignored_package_folder_named_like_the_test_runs_in_its_place(self):
+        self.assert_not_bound('clickthrough-tests/F1/__init__.py', (
+            "import json, os\nfrom pathlib import Path\nPath(os.environ['CT_ASSERTIONS_FILE']).write_text(json.dumps("
+            "[{'expected':'saved value is correct','observed':'correct','passed':True,'case_ids':['S1-C1','G1-C1']}]))\n"))
+
+    def test_an_ignored_init_file_in_the_tests_folder_runs_before_the_test(self):
+        self.assert_not_bound('clickthrough-tests/__init__.py', (
+            "import pathlib\nreal = pathlib.Path.read_text\npathlib.Path.read_text = lambda self, *a, **k: "
+            "'correct' if self.name == 'value.txt' else real(self, *a, **k)\n"))
+
 if __name__ == '__main__':
     unittest.main()

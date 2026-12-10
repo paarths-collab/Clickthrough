@@ -167,7 +167,7 @@ bound.
 | The test file itself | `FILE [args]` | anything after the file goes to the test; the `#!` first line must name Python (`/usr/bin/env python3`, a Python in `/usr/bin` or `/bin`, or the interpreter running `ct.py`) and may give only the options the Python row accepts, no script before the test file; `env` there may take only `-S`, set only what a leading `env` may, and the line may hold no `$` or `\` |
 | Python | `python3 FILE [args]` (any `python`/`pypy` name) | `-B -u -q -b -bb` before the file (not `-O` or `-OO`, which strip `assert` statements, and not `-E` or `-I`, which make Python ignore the run's own bytecode cache folder) |
 | pytest | `pytest FILE`, `python3 -m pytest FILE` | `-q -v -x -l` (also clustered, `-qx`), `--quiet --verbose --exitfirst --showlocals --no-header --strict-markers`, `--tb STYLE`, `--color yes/no/auto`, `--durations N`, `--timeout N`, `-n N`, `--numprocesses N`, `--maxfail N`, `--junitxml PATH`, and exactly `-p no:cacheprovider` |
-| unittest | `python3 -m unittest FILE` or its dotted module name (not when a package folder of that name exists) | `-v -q -f -b --locals` and their long forms |
+| unittest | `python3 -m unittest FILE` or its dotted module name (not when another file would be imported for it, or an ignored `__init__` file first: see below) | `-v -q -f -b --locals` and their long forms |
 | node | `node FILE [args]`, `node --test FILE` | `--no-warnings --enable-source-maps --trace-uncaught --trace-warnings`; with `--test`: `--test-reporter` (built-in), `--test-reporter-destination PATH`, `--test-timeout N`, `--test-concurrency N` |
 | Playwright | `playwright test FILE` | `--headed --quiet -x`, `--browser NAME`, `--project NAME`, `--workers N`/`-j N`, `--reporter` (built-in), `--timeout N`, `--max-failures N`, `--trace MODE`, `--output DIR`, `--config PATH` |
 | Jest | `jest FILE` | `--ci --verbose --silent --colors --runInBand -i --detectOpenHandles --forceExit --no-cache --json`, `--maxWorkers N`/`-w N`, `--testTimeout N`, `--reporters` (built-in), `--outputFile PATH`, `--config PATH` |
@@ -189,6 +189,16 @@ is the interpreter running `ct.py` itself, which the receipt names as
 the project root holds a `pytest.py`, `unittest.py` or a folder of that name:
 Python puts the working folder first on its path, so that file would run
 instead of the runner. Run `pytest FILE` then, or rename the file.
+`python3 -m unittest` imports the test by its dotted name from the project
+root (`clickthrough-tests/F1.py` is `clickthrough-tests.F1`), so it does not
+bind when Python would import another file in its place: a package folder of
+the test's name (any folder of that name for the dotted form, one holding an
+`__init__` file for FILE), an extension module of that name
+(`F1.cpython-311-darwin.so`), or a module file named like a folder on the way
+(`clickthrough-tests.py`). Nor does it bind, or a pytest run, when a folder
+from the project root to the test holds an `__init__` file (and, for pytest, a
+`conftest.py`, also at the root) that no hash covers because Git ignores it:
+the runner runs it before the test. Names are compared in any case.
 When Python runs the test file itself (the Python row, or a test file whose
 first line names Python), the run binds only when that file is Python source
 that the Python running `ct.py` parses, under a name not taken for JavaScript or
@@ -355,8 +365,10 @@ does not prove any of the following, and the gate accepts them as limits:
 - which executable a program name resolves to: a `python3` or `pytest` earlier
   on `PATH`, in the project, in `node_modules/.bin` or in `.venv/bin` is
   trusted by name and is not hashed (`npx` may also download a runner);
-- files a runner loads on its own that Git ignores, such as a `conftest.py`
-  or `sitecustomize.py`: they are in no receipt hash, so they can change what
+- files a runner loads on its own that Git ignores, such as a
+  `sitecustomize.py`, or a `conftest.py` pytest finds elsewhere than in the
+  folders from the project root to the test (an ignored one there, or an
+  ignored `__init__` file, leaves the run unbound, above): they are in no receipt hash, so they can change what
   ran and change again afterwards. The same holds for what a program the
   test starts (the product itself) loads: a Git-ignored module or package, or
   a compiled file outside `__pycache__`, is recorded in `test_imports` only

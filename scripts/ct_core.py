@@ -1318,14 +1318,22 @@ def command_binding(root, command, test_file, interpreters=(), kind=None):
                 return (f'the project holds {shadow}, which python -m {module} would run instead of {module}; '
                         f'run `{module} FILE` or rename it')
             if module == 'pytest':
-                return runner('pytest', args, 'python -m pytest')
+                return runner('pytest', args, 'python -m pytest') or _module_import_problem(root, test_file,
+                                                                                        runner='pytest')
             if module == 'unittest':
+                shadowed = []
+
                 def module_match(value):
                     # A package folder of the same dotted name is imported instead of the module file.
-                    return same(value) or (re.fullmatch(r'[A-Za-z_][\w.]*', value) is not None
-                                           and same(value.replace('.', '/') + '.py')
-                                           and not (root / value.replace('.', '/')).is_dir())
-                return runner('unittest', args, 'python -m unittest', module_match)
+                    dotted = not same(value)
+                    if dotted and not (re.fullmatch(r'[A-Za-z_][\w.]*', value) is not None
+                                       and same(value.replace('.', '/') + '.py')
+                                       and not (root / value.replace('.', '/')).is_dir()):
+                        return False
+                    shadowed.append(_module_import_problem(root, value, dotted))
+                    return True
+                reason = runner('unittest', args, 'python -m unittest', module_match)
+                return reason or next(filter(None, shadowed), None)
             return f'python -m {module} is not an accepted test runner (pytest, unittest)'
         if Path(rest[index]).name in QUICK_CHECK_SCRIPTS:
             kind['quick_check'] = quick_check_binds(root, rest[index], rest[index + 1:], same)
@@ -1337,7 +1345,7 @@ def command_binding(root, command, test_file, interpreters=(), kind=None):
     if allowed_programs is not None and program not in allowed_programs and not PYTHON_NAME.fullmatch(program):
         return f'{program!r} cannot be wrapped'
     if program in ('pytest', 'py.test'):
-        return runner('pytest', rest)
+        return runner('pytest', rest) or _module_import_problem(root, test_file, runner='pytest')
     if program == 'jest':
         return runner('jest', rest)
     if program == 'mocha':
@@ -1406,6 +1414,76 @@ def command_binding(root, command, test_file, interpreters=(), kind=None):
         index, reason = script('plain', rest, program)
         return reason or (None if same(rest[index]) else f'{rest[index]!r} is what {program} runs, not {test_file}')
     return f'{words[0]!r} is not one of the accepted test runners'
+
+
+# What follows a module name in the file Python imports for it: a source, compiled or extension module.
+MODULE_FILE = re.compile(r'(?:\.[^./]+)*\.(?:py|pyw|pyc|pyo|so|pyd)', re.I)
+EXTENSION_FILE = re.compile(r'(?:\.[^./]+)*\.(?:so|pyd)', re.I)
+
+
+def _module_import_problem(root, value, dotted=False, runner='unittest'):
+    """Why a runner importing the test file as a module may run a file no hash covers in place of it or before it,
+    or None. `python -m unittest` imports FILE (or, with dotted=True, the dotted name) by its dotted name from the
+    project root (`clickthrough-tests/F1.py` is `clickthrough-tests.F1`): a package folder of the test's name (a
+    folder holding an `__init__` file) or an extension module of that name (`F1.cpython-311-darwin.so`) is imported
+    in its place, as is a module file named like a folder on the way (`clickthrough-tests.py`); an `__init__` file in
+    a folder on the way runs first. pytest (runner='pytest') imports the test through the `__init__.py` files of its
+    folders and loads every `conftest.py` there; it checks itself that the module it imported is the test file.
+    Names are compared in any case. Refused: any file that takes the test's place, and an `__init__` or `conftest.py`
+    file on the way that neither the helper hash nor the product fingerprint covers (one Git ignores)."""
+    root = Path(root)
+    if dotted:
+        parts = value.split('.')
+    else:
+        relative = os.path.relpath(os.path.join(root, value), root)
+        if relative.startswith('..'):
+            return None
+        parts = list(Path(relative).parts)
+        if parts[-1].lower().endswith('.py'):
+            parts[-1] = parts[-1][:-3]
+    covered = []
+
+    def hashed(name):
+        if not covered:
+            covered.append(set(support_files(root)) | set(product_files(root)))
+        return name in covered[0]
+
+    def entries(folder):
+        try:
+            return sorted(os.listdir(root / folder)) if folder else sorted(os.listdir(root))
+        except OSError:
+            return []
+
+    def named(entry, name, rest=MODULE_FILE):
+        return entry.lower().startswith(name.lower()) and rest.fullmatch(entry[len(name):]) is not None
+    for depth, name in enumerate(parts):
+        parent = '/'.join(parts[:depth])
+        here = (parent + '/' if parent else '')
+        last = depth == len(parts) - 1
+        for entry in entries(parent):
+            path = here + entry
+            if runner == 'unittest' and last and entry.lower() == name.lower() and (root / path).is_dir():
+                init = next((e for e in entries(path) if named(e, '__init__')), None)
+                if init:
+                    return (f'{path}/{init} makes {path} a package, which python -m unittest imports in place of the '
+                            f'test file; rename the folder or the test file')
+            if runner == 'unittest' and named(entry, name, EXTENSION_FILE if last else MODULE_FILE):
+                return (f'{path} is a module of the name {".".join(parts[:depth + 1])}, which python -m unittest '
+                        f'imports in place of the {"test file" if last else "folder holding it"}; rename or remove it')
+        if last:
+            break
+        folder = here + name
+        for entry in entries(folder):
+            if (named(entry, '__init__') or runner == 'pytest' and entry.lower() == 'conftest.py') \
+                    and not hashed(folder + '/' + entry):
+                return (f'{folder}/{entry}, which no hash covers (Git ignores it), runs before the test when '
+                        f'{"python -m unittest" if runner == "unittest" else "pytest"} imports it; remove it, or let '
+                        f'Git track it')
+    if runner == 'pytest':
+        entry = next((e for e in entries('') if e.lower() == 'conftest.py'), None)
+        if entry and not hashed(entry):
+            return f'{entry}, which no hash covers (Git ignores it), runs before the test in pytest; remove it, or let Git track it'
+    return None
 
 
 def _parses_as_python(path):
