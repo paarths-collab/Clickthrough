@@ -99,8 +99,9 @@ class ExampleConfigTest(unittest.TestCase):
         [group] = config['hooks']['Stop']
         [handler] = group['hooks']
         self.assertEqual(handler['type'], 'command')
-        self.assertEqual(handler['command'], 'python3 "$(git rev-parse --show-toplevel)/.clickthrough/bin/'
-                                             "ct-agent-hook.py\" --harness codex || echo '{}'")
+        # What the command does is run in ExampleCommandTest.
+        self.assertIn('git rev-parse --show-toplevel', handler['command'])
+        self.assertIn('python3 "$t/$p.clickthrough/bin/ct-agent-hook.py" --harness codex || echo', handler['command'])
         self.assertIsInstance(handler['timeout'], int)
 
     def test_hook_script_is_installed_but_no_hook_is_enabled(self):
@@ -417,6 +418,16 @@ class FinishCheckTest(Fixture):
 class ExampleCommandTest(Fixture):
     """The example hook commands run through a shell, as both harnesses document their examples."""
 
+    def monorepo(self):
+        """Move the product to mono/app: the Git root is above the folder Clickthrough is installed in."""
+        mono = self.root.parent / 'mono'
+        shutil.rmtree(self.root / '.git')
+        mono.mkdir()
+        subprocess.run(['git', 'init', '-q', str(mono)], check=True)
+        self.root = self.root.rename(mono / 'app')
+        self.bin = self.root / '.clickthrough/bin'
+        return mono
+
     def shell(self, command, cwd, event):
         env = {k: v for k, v in os.environ.items() if k not in ('CLAUDE_PROJECT_DIR', 'CURSOR_PROJECT_DIR')}
         out = subprocess.run(['sh', '-c', command], cwd=cwd, input=json.dumps(event), text=True,
@@ -434,6 +445,33 @@ class ExampleCommandTest(Fixture):
         answer = self.shell(hook_command(CODEX_HOOKS), sub, self.event('codex', cwd=str(sub)))
         self.assert_block('codex', answer, 'F1')
 
+    def assert_did_not_run(self, answer):
+        self.assertEqual(list(answer), ['systemMessage'])
+        self.assertIn('CANNOT TELL', answer['systemMessage'])
+        self.assertIn('did not run', answer['systemMessage'])
+
+    def test_codex_command_finds_an_install_in_a_subfolder_of_the_git_root(self):
+        self.verdict('NOT READY', [{'id': 'F1', 'status': 'fail'}])
+        mono = self.monorepo()
+        deep = self.root / 'src dir/inner'
+        deep.mkdir(parents=True)
+        for cwd in (self.root, deep):
+            with self.subTest(cwd=cwd.name):
+                (self.root / '.clickthrough/runs/hook-state.json').unlink(missing_ok=True)
+                answer = self.shell(hook_command(CODEX_HOOKS), cwd, self.event('codex', cwd=str(cwd)))
+                self.assert_block('codex', answer, 'F1')
+        # Above the install nothing says which project is meant: the user is told, not left with silence.
+        self.assert_did_not_run(self.shell(hook_command(CODEX_HOOKS), mono, self.event('codex', cwd=str(mono))))
+
+    def test_codex_command_runs_nothing_from_above_the_git_root(self):
+        marker = self.root.parent / 'ran'
+        outside = self.root.parent / '.clickthrough/bin'
+        outside.mkdir(parents=True)
+        (outside / 'ct-agent-hook.py').write_text(f'open({str(marker)!r}, "w").close()\nprint("{{}}")\n')
+        shutil.rmtree(self.bin)
+        self.assert_did_not_run(self.shell(hook_command(CODEX_HOOKS), self.root, self.event('codex')))
+        self.assertFalse(marker.exists())
+
     def test_commands_answer_json_and_exit_0_when_the_script_is_missing(self):
         # python3 exits 2 when it cannot open a script, and exit 2 means "continue" to both harnesses.
         shutil.rmtree(self.bin)
@@ -442,7 +480,11 @@ class ExampleCommandTest(Fixture):
         for path, harness in ((CURSOR_HOOKS, 'cursor'), (CODEX_HOOKS, 'codex')):
             for cwd in (self.root, outside):
                 with self.subTest(harness=harness, cwd=cwd.name):
-                    self.assertEqual(self.shell(hook_command(path), cwd, self.event(harness)), {})
+                    answer = self.shell(hook_command(path), cwd, self.event(harness))
+                    if harness == 'cursor':
+                        self.assertEqual(answer, {})  # Cursor's stop hook has no field for the user
+                    else:
+                        self.assert_did_not_run(answer)
 
 
 class OptInTest(unittest.TestCase):
