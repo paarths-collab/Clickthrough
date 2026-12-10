@@ -167,7 +167,8 @@ def run(args):
     if not checked:
         raise Unverified('none of the default protected paths exist, so nothing was checked')
     # --no-renames: a deletion stays a deletion, and no blob content is needed to list it.
-    changed = git(top, 'diff', '--no-renames', '--name-status', base, '--', *checked).stdout
+    # --ignore-submodules=none: the pull request's .gitmodules (or local config) must not hide a moved submodule.
+    changed = git(top, 'diff', '--no-renames', '--ignore-submodules=none', '--name-status', base, '--', *checked).stdout
     # git diff compares tracked files only. A new test or policy file that was never
     # `git add`ed is still in the tree the candidate runs, so it is reported too.
     untracked = git(top, 'ls-files', '--others', '--exclude-standard', '--', *checked).stdout
