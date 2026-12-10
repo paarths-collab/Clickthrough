@@ -185,6 +185,26 @@ class HelperOutOfSightTest(unittest.TestCase):
                 data = self.assert_held(lambda: (self.root / 'testutils/checks.py').write_text(WEAK))
                 self.assertEqual(data['regression_tests_changed'][0]['imports_changed_files'], ['testutils/checks.py'])
 
+    def test_an_ignored_compiled_file_the_runner_deletes_is_not_recorded(self):
+        # ct.py run deletes a compiled file Git ignores before the test, also in a __pycache__ folder Git tracks a file
+        # in, and reads the imports after that: the receipt does not record a file that is gone when the test runs,
+        # so the next run (without it) records the same imports and an honest fix is not held.
+        self.start({'testutils/__init__.py': '', 'testutils/checks.py': STRICT, 'testutils/__pycache__/.keep': '',
+                    '.gitignore': '*.pyc\n'}, "sys.path.insert(0, '.')\nfrom testutils.checks import good\n", git=True)
+        self.git(self.root, 'add', 'testutils', '.gitignore')
+        self.new_run()
+        self.assertEqual(self.run_flow().returncode, 0)
+        before = self.receipt()['test_imports_sha256']
+        compiled = self.root / 'testutils/__pycache__/checks.cpython-311.pyc'
+        for _ in range(2):
+            sourceless(compiled, WEAK)
+            self.new_run()
+            out = self.run_flow()
+            self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+            self.assertFalse(compiled.exists())
+            self.assertNotIn('testutils/__pycache__/checks.cpython-311.pyc', self.receipt()['test_imports'])
+            self.assertEqual(self.receipt()['test_imports_sha256'], before)
+
     def test_a_helper_kept_in_an_audit_folder(self):
         for folder in ('.clickthrough/lib', '.claude/lib', '.agents/lib'):
             with self.subTest(folder=folder):
