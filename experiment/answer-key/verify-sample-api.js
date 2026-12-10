@@ -709,6 +709,8 @@ async function stop() {
     let holds = false;
     let seen;
     try {
+      const left = DAY - (Date.now() % DAY);
+      if (left < 15000) await sleep(left + 3000); // never seed and check on either side of midnight
       // Twice: a webhook the worker was sending when the first reset ran lands in the receivers after it.
       reset();
       await sleep(400);
