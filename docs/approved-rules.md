@@ -322,12 +322,17 @@ not) are not followed. A Python file that imports by a computed name or runs
 code from text is listed in the receipt's `test_imports_unresolved` with the
 reason. A Python file is read only when it is UTF-8 text (a byte order mark
 is fine) with LF or CRLF line endings: one with a CR not followed by LF (Python
-ends a line there, which can move a coding line), a `# coding:` line in its
-first two lines naming another encoding (`# coding: utf-7`, where `+AAo-` is a
-line break), or bytes that are not UTF-8 is not read at all. It is listed in
-`test_imports_unresolved`, and the run does not bind: the runner warns, and
-the gate (which reads the files again) answers CANNOT TELL with a reason that
-says to save the file as UTF-8 with LF or CRLF line endings. The test file is read as Python whatever its name when Python may run
+ends a line there, which can move a coding line) or bytes that are not UTF-8
+is not read at all, nor is one with a coding line naming another encoding
+than UTF-8 or one Python does not know (`# coding: utf-7`, where `+AAo-` is a
+line break; `# vim: set fileencoding=ascii :` too). A coding line is what
+Python takes for one: a comment in the first line, or in the second after a
+blank or comment first line; `coding:` in a docstring or in code is not one.
+Such a file is listed in `test_imports_unresolved`, and the run does not
+bind: the runner warns, and the gate (which reads the files again) answers
+CANNOT TELL with a reason that says to save the file as UTF-8 with LF or CRLF
+line endings, or, for a coding line, to change that line to `utf-8` or
+remove it. The test file is read as Python whatever its name when Python may run
 it: one named `.py`, one without an extension (`python3 clickthrough-tests/F002`),
 one whose first line names Python, or one that reads as Python (a name for
 JavaScript or a style sheet is read as that). A run in which Python runs the

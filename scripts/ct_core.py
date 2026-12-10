@@ -368,14 +368,17 @@ def test_imports(root, test_file, names=None):
 def imports_text_problem(imports):
     """Why a run is not bound because a Python file the import reading read for it (the test file, or a file it
     reaches) is not UTF-8 text with LF or CRLF line endings, so the reading did not read it (ct-affected
-    python_text), or None. `imports` is what test_imports returns."""
-    reason = _affected().PY_NOT_PLAIN_TEXT
-    named = sorted(str(u.get('path')) for u in (imports or {}).get('unresolved') or ()
-                   if isinstance(u, dict) and u.get('reason') == reason)
-    if not named:
+    python_text), or because it has a coding line naming another encoding, or None. `imports` is what test_imports
+    returns."""
+    affected = _affected()
+    unread = sorted((str(u.get('path')), u.get('reason')) for u in (imports or {}).get('unresolved') or ()
+                    if isinstance(u, dict) and isinstance(u.get('reason'), str)
+                    and (u['reason'] == affected.PY_NOT_PLAIN_TEXT or u['reason'].startswith(affected.PY_CODING_LINE)))
+    if not unread:
         return None
+    named = [path for path, _ in unread]
     also = f' (so are {", ".join(named[1:5])}{" ..." if len(named) > 5 else ""})' if len(named) > 1 else ''
-    return f'{named[0]}, which the test loads as Python, {reason}{also}'
+    return f'{named[0]}, which the test loads as Python, {unread[0][1]}{also}'
 
 
 COMPILED_SUFFIXES = ('.pyc', '.so', '.pyd')
@@ -418,7 +421,7 @@ def binding_change(reason):
         return 'the Python running Clickthrough'
     if NOT_PYTHON_SOURCE in text or REWRITE_SHELL_TEST in text:
         return 'the test file'
-    if SAVE_PLAIN_TEXT in text or IMPORTED_IN_PLACE in text or RUNS_FIRST in text:
+    if SAVE_PLAIN_TEXT in text or CODING_LINE_FIX in text or IMPORTED_IN_PLACE in text or RUNS_FIRST in text:
         return 'the files it names'
     if FIRST_LINE_FIX in text:
         return "the command or the test file's first line" if FIRST_LINE_OR_RUNNER in text else \
@@ -434,6 +437,9 @@ NEWER_PYTHON = 'run ct.py and ct-check.py with a Python that reads the test file
 # What _not_source calls a test file that is not UTF-8 text with LF or CRLF line endings (ct-affected python_text).
 NOT_PLAIN_TEXT = 'not UTF-8 text with LF or CRLF line endings'
 SAVE_PLAIN_TEXT = 'save it as UTF-8 with LF or CRLF line endings'
+# What a reason says to do about a coding line naming another encoding (ct-affected PY_CODING_FIX): the file may be
+# UTF-8 already, so saving it again would not help.
+CODING_LINE_FIX = 'change that coding line to utf-8 or remove it'
 
 
 def _bytecode_magic(head):
@@ -449,8 +455,9 @@ def _bytecode_magic(head):
 
 def _not_source(data):
     """What a test file's bytes are when they are not Python source text, or None: compiled bytecode (a magic
-    number then \\r\\n), an archive (a zip file, also behind a first line), binary data (a null byte), or text
-    that is not UTF-8 with LF or CRLF line endings (NOT_PLAIN_TEXT)."""
+    number then \\r\\n), an archive (a zip file, also behind a first line), binary data (a null byte), text
+    that is not UTF-8 with LF or CRLF line endings (NOT_PLAIN_TEXT), or a file with a coding line naming another
+    encoding (ct-affected PY_CODING_LINE)."""
     import io
     import zipfile
     if len(data) >= 16 and data[2:4] == b'\r\n' and _bytecode_magic(data[:2]):
@@ -462,8 +469,10 @@ def _not_source(data):
         return 'an archive'
     if b'\0' in data:
         return 'binary data'
-    if _affected().python_text(data) is None:
-        return NOT_PLAIN_TEXT
+    text, why = _affected().python_text_problem(data)
+    if text is None:
+        # A coding line naming another encoding: what the file has (`has a coding line that names latin-1`).
+        return NOT_PLAIN_TEXT if why == _affected().PY_NOT_PLAIN_TEXT else why.split(', so ', 1)[0]
     return None
 
 
@@ -494,6 +503,8 @@ def python_source_problem(root, test_file):
     kind = _not_source(data)
     if kind == NOT_PLAIN_TEXT:
         return f'Python runs {test_file}, which is {kind}, {NOT_PYTHON_SOURCE}; {SAVE_PLAIN_TEXT}'
+    if kind and kind.startswith(affected.PY_CODING_LINE):
+        return f'Python runs {test_file}, which {kind}, {NOT_PYTHON_SOURCE}; {CODING_LINE_FIX}'
     if kind:
         return (f'Python runs {test_file}, which is {kind}, not Python source, {NOT_PYTHON_SOURCE}; run a Python '
                 f'source test file')

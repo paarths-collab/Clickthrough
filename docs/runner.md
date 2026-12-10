@@ -212,9 +212,16 @@ larger than 4 MB (the most the import reading reads), or a Python test named
 hash. Give a Python test a `.py` name and its source. Any Python file the
 import reading reads for the run (the test file, run by Python or by pytest or
 unittest, and every file it reaches) must be UTF-8 text (a byte order mark is
-fine) with LF or CRLF line endings: a CR not followed by LF, a coding line
-naming another encoding, or bytes that are not UTF-8 leaves the run unbound,
-and the reason says to save that file as UTF-8 with LF or CRLF line endings.
+fine) with LF or CRLF line endings, in the coding Python reads it in: a CR not
+followed by LF or bytes that are not UTF-8 leave the run unbound, and the
+reason says to save that file as UTF-8 with LF or CRLF line endings. So does a
+coding line naming another encoding than UTF-8 (`# -*- coding: latin-1 -*-`,
+`# vim: set fileencoding=ascii :`) or one Python does not know, whatever the
+file's bytes are, and the reason then says to change that coding line to
+`utf-8` or remove it. A coding line is what Python itself takes for one: a
+comment in the first line, or in the second after a blank or comment first
+line (`tokenize.detect_encoding`); `coding:` in a docstring or in code is
+text and changes nothing.
 The gate reads those files again, so this holds for a receipt an older runner
 wrote too. The gate checks the
 command again with the Python running `ct-check.py`, so a test in syntax newer

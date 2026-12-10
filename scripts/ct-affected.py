@@ -734,45 +734,63 @@ def python_call_load(call, full):
 
 
 # Why the imports of a Python file python_text refuses are not read, and what to do (python_loads, and the
-# binding problem ct_core.imports_text_problem gives for it).
+# binding problem ct_core.imports_text_problem gives for it): bytes that are not UTF-8, or a CR not followed by LF.
 PY_NOT_PLAIN_TEXT = ("is not UTF-8 text with LF or CRLF line endings, so what it imports is not read; save it as "
                      "UTF-8 with LF or CRLF line endings")
-# A coding declaration anywhere in a line (PEP 263 counts one only in a comment; any is taken here).
-PY_CODING = re.compile(rb"coding[:=][ \t]*([-_.a-zA-Z0-9]+)")
+# What to do about a coding line (PEP 263) naming another encoding than UTF-8, or one Python does not know: the
+# file itself may well be UTF-8 already, so the line is what to change (py_coding_problem).
+PY_CODING_FIX = "change that coding line to utf-8 or remove it"
+
+
+PY_CODING_LINE = "has a coding line that names "
+
+
+def py_coding_problem(name):
+    """Why a Python file whose coding line names `name` (None: an encoding Python does not know) is not read."""
+    name = name or "an encoding Python refuses there (one it does not know, or another after a UTF-8 byte order mark)"
+    return f"{PY_CODING_LINE}{name}, so what it imports is not read; {PY_CODING_FIX}"
+
+
+def python_text_problem(data):
+    """(text, None) for Python source bytes in the one shape Python is known to read the same way as this reading:
+    UTF-8 (a byte order mark is dropped) with LF or CRLF line endings; else (None, why it is not read). A CR not
+    followed by LF (Python ends a line there, so a coding line could be the first line to one reading and the third
+    to the other) or bytes that are not UTF-8 give PY_NOT_PLAIN_TEXT. A coding line that Python takes for one
+    (tokenize.detect_encoding, Python's own reading of PEP 263: a comment in the first line, or in the second after
+    a blank or comment first line) and that names another encoding than UTF-8, or one Python does not know, gives
+    py_coding_problem: `# coding: utf-7`, where `+AAo-` is a line break, and `# vim: fileencoding=ascii` alike. The
+    words `coding:` anywhere else (a docstring, code) are not a coding line and change nothing."""
+    import io
+    import tokenize
+    if re.search(rb"\r(?!\n)", data):
+        return None, PY_NOT_PLAIN_TEXT
+    try:
+        text = data.decode("utf-8-sig")  # drops the byte order mark
+    except UnicodeError:
+        return None, PY_NOT_PLAIN_TEXT
+    try:
+        encoding, _ = tokenize.detect_encoding(io.BytesIO(data).readline)
+    except SyntaxError:  # an encoding Python does not know, or one that disagrees with the byte order mark
+        return None, py_coding_problem(None)
+    if encoding not in ("utf-8", "utf-8-sig"):
+        return None, py_coding_problem(encoding)
+    return text, None
 
 
 def python_text(data):
-    """Python source bytes as text, only in the one shape Python is known to read the same way: UTF-8 (a byte
-    order mark is dropped) with LF or CRLF line endings. None for anything else, which is then not read at all
-    (PY_NOT_PLAIN_TEXT): a CR not followed by LF (Python ends a line there, so a coding line could be the first
-    line to one reading and the third to the other), a coding line in the first two lines that names another
-    encoding or one Python does not know (`# coding: utf-7`, where `+AAo-` is a line break), or bytes that are not
-    UTF-8. Python's own coding rules are not followed: a file outside that shape is refused instead."""
-    import codecs
-    if re.search(rb"\r(?!\n)", data):
-        return None
-    for line in data.split(b"\n", 2)[:2]:
-        for found in PY_CODING.finditer(line):
-            try:
-                if codecs.lookup(found.group(1).decode("ascii")).name not in ("utf-8", "utf-8-sig"):
-                    return None
-            except LookupError:
-                return None
-    try:
-        return data.decode("utf-8-sig")  # drops the byte order mark
-    except UnicodeError:
-        return None
+    """Python source bytes as text (python_text_problem), or None when they are not read."""
+    return python_text_problem(data)[0]
 
 
-def python_loads(text):
+def python_loads(text, unread=None):
     """([(level, module, names)], problem) for a Python file's text (python_text; None when it
-    cannot be decoded).
+    is not read, `unread` then saying why).
 
     Static imports at any depth are read with `ast`. A file this Python cannot parse, or that
     loads code through importlib, runpy, imp, pkgutil, zipimport or __import__ in any way other
     than import_module / __import__ with a literal name, is opaque: problem says why."""
     if text is None:
-        return [], PY_NOT_PLAIN_TEXT
+        return [], unread or PY_NOT_PLAIN_TEXT
     try:
         tree = ast.parse(text)
     except (SyntaxError, ValueError, RecursionError, MemoryError):
@@ -910,15 +928,16 @@ class ImportGraph:
         return text[1:] if text.startswith("\ufeff") else text
 
     def py_text(self, path):
-        """A Python file's text as Python decodes it (python_text): "" for anything that is not a regular
-        file of a readable size, None when Python would not decode it."""
+        """(text, why it is not read) for a Python file as Python decodes it (python_text_problem): "" for anything
+        that is not a regular file of a readable size, None with the reason when Python would not decode it the
+        way this reading does."""
         full = self.project / path
         try:
             if not full.is_file() or full.stat().st_size > MAX_SOURCE:
-                return ""
-            return python_text(full.read_bytes())
+                return "", None
+            return python_text_problem(full.read_bytes())
         except OSError:
-            return ""
+            return "", None
 
     def product(self, path):
         return not (own_path(path) or self.is_test_path(path))
@@ -1043,7 +1062,7 @@ class ImportGraph:
         return bool(hits)
 
     def read_py(self, path):
-        found, problem = python_loads(self.py_text(path))
+        found, problem = python_loads(*self.py_text(path))
         if problem:
             self.mark_opaque(path, problem, python=True)
         for level, module, names in found:
