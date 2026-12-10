@@ -30,6 +30,13 @@ class ResumeWordingTest(unittest.TestCase):
         for word in WORDS:
             self.assertIn(word, row)
 
+    def test_docs_say_ready_is_true_for_a_ready_with_a_note(self):
+        qualified = 'READY (1 lower-priority flow failing: F2)'
+        self.assertTrue(server().is_ready_verdict(qualified))
+        note = next(part for part in (ROOT / 'docs/mcp.md').read_text().split('\n- ') if part.startswith('`ready` is true'))
+        self.assertNotIn('exactly', note)
+        self.assertIn('parenthesised note', ' '.join(note.split()))
+
 
 if __name__ == '__main__':
     unittest.main()
