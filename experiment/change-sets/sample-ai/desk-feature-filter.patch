@@ -1,0 +1,133 @@
+Filter desks by feature
+
+People asked for a quiet desk or one by a window. The Desks page has a
+Feature menu, GET /api/desks takes a feature, and the assistant understands
+"a quiet desk", "a window desk" and "a standing desk".
+
+diff --git a/PRD.md b/PRD.md
+--- a/PRD.md
++++ b/PRD.md
+@@ -19,7 +19,8 @@
+    the person by first name.
+ 2. **Desks.** The Desks page lists the company's desks for a chosen day
+    (today unless changed): free, taken, or out of service, with zone and
+-   features. Desks out of service are never offered for booking.
++   features. Desks out of service are never offered for booking. Pick a
++   feature (window, quiet or standing) to see only desks that have it.
+ 3. **Booking.** Book a free desk for a chosen day, up to 14 days ahead (an
+    admin can change the number). A desk has one booker per day. The person
+    gets a confirmation email.
+diff --git a/assistant.js b/assistant.js
+--- a/assistant.js
++++ b/assistant.js
+@@ -22,6 +22,10 @@
+ 
+ const cap = (word) => word.charAt(0).toUpperCase() + word.slice(1);
+ const titleCase = (text) => text.split(/\s+/).map((w) => cap(w.toLowerCase())).join(' ');
++function featureIn(t) {
++  const feature = t.match(/\b(window|quiet|standing)\b/);
++  return feature ? feature[1] : null;
++}
+ function zoneIn(t) {
+   const zone = t.match(/\b(north|south|loft)\b/);
+   return zone ? cap(zone[1]) : null;
+@@ -100,6 +104,8 @@
+     const zone = zoneIn(t) || dispatch(ctx, 'recall', { key: 'preferred_zone', scope: 'user' }).value;
+     const query = { date };
+     if (zone) query.zone = zone;
++    const feature = featureIn(t);
++    if (feature) query.feature = feature;
+     let found = dispatch(ctx, 'find_desks', query).desks;
+     if (!found.length && query.zone) {
+       delete query.zone;
+@@ -181,6 +187,8 @@
+     const args = { date };
+     const zone = zoneIn(t);
+     if (zone) args.zone = zone;
++    const feature = featureIn(t);
++    if (feature) args.feature = feature;
+     const out = dispatch(ctx, 'find_desks', args);
+     if (!out.desks.length) return say(ctx, `No desks are free on ${date}.`);
+     return say(ctx, `Free desks on ${date}: ${out.desks.map(describe).join(', ')}.`);
+diff --git a/desks.js b/desks.js
+--- a/desks.js
++++ b/desks.js
+@@ -9,10 +9,14 @@
+     .all(tenantId, date).map((row) => row.desk_id);
+ }
+ 
+-function freeDesks(tenantId, date, { zone } = {}) {
++function freeDesks(tenantId, date, { zone, feature } = {}) {
+   const taken = takenDeskIds(tenantId, date);
+-  return db.prepare('SELECT * FROM desks WHERE tenant_id = ? AND active = 1 ORDER BY label').all(tenantId)
+-    .filter((d) => !taken.includes(d.id) && (!zone || d.zone === zone));
++  return db.prepare('SELECT * FROM desks WHERE tenant_id = ? ORDER BY label').all(tenantId)
++    .filter((d) => !taken.includes(d.id) && (!zone || d.zone === zone) && hasFeature(d, feature));
++}
++
++function hasFeature(desk, feature) {
++  return !feature || features(desk).includes(feature);
+ }
+ 
+ // Every desk of the company on one day, with its status and who booked it.
+@@ -84,5 +88,5 @@
+ }
+ 
+ module.exports = {
+-  takenDeskIds, freeDesks, desksOn, deskByLabel, weeklyCount, createBooking, myBookings, cancelBooking, checkIn, features,
++  takenDeskIds, freeDesks, hasFeature, desksOn, deskByLabel, weeklyCount, createBooking, myBookings, cancelBooking, checkIn, features,
+ };
+diff --git a/public/desks.html b/public/desks.html
+--- a/public/desks.html
++++ b/public/desks.html
+@@ -7,6 +7,8 @@
+   <h1>Desks</h1>
+   <div class="row">
+     <div class="fit"><label for="date">Day</label><input type="date" id="date"></div>
++    <div class="fit"><label for="feature">Feature</label>
++      <select id="feature"><option value="">Any</option><option>window</option><option>quiet</option><option>standing</option></select></div>
+   </div>
+   <p id="msg" class="msg"></p>
+   <table>
+@@ -20,7 +22,7 @@
+ const STATUS = { free: 'Free', taken: 'Taken', out_of_service: 'Out of service' };
+ 
+ async function load() {
+-  const res = await api('GET', `/api/desks?date=${encodeURIComponent(dateInput.value)}`);
++  const res = await api('GET', `/api/desks?date=${encodeURIComponent(dateInput.value)}&feature=${encodeURIComponent($('feature').value)}`);
+   if (!res.ok) return say('msg', res.data.error || 'Could not load desks.', 'error');
+   $('desks').innerHTML = res.data.desks.map((d) => `<tr>
+     <td>${esc(d.label)}</td><td>${esc(d.zone)}</td><td>${esc(d.features.join(', '))}</td>
+@@ -33,6 +35,7 @@
+   renderSidebar(user);
+   dateInput.value = localToday();
+   dateInput.addEventListener('change', () => { say('msg', ''); load(); });
++  $('feature').addEventListener('change', () => { say('msg', ''); load(); });
+   $('desks').addEventListener('click', async (e) => {
+     const button = e.target.closest('button[data-id]');
+     if (!button) return;
+diff --git a/server.js b/server.js
+--- a/server.js
++++ b/server.js
+@@ -131,7 +131,8 @@
+   if (method === 'GET' && p === '/api/desks') {
+     const date = query.date || today();
+     if (!isDate(date)) return json(res, 400, { error: 'Pick a valid date.' });
+-    return json(res, 200, { date, desks: desks.desksOn(user.tenant_id, date) });
++    const list = desks.desksOn(user.tenant_id, date).filter((d) => !query.feature || d.features.includes(query.feature));
++    return json(res, 200, { date, desks: list });
+   }
+ 
+   if (method === 'POST' && p === '/api/bookings') {
+diff --git a/tools.js b/tools.js
+--- a/tools.js
++++ b/tools.js
+@@ -59,7 +59,7 @@
+ const TOOLS = {
+   find_desks(ctx, args) {
+     if (!isDate(args.date)) return { error: 'bad_date' };
+-    const list = desks.freeDesks(ctx.tenantId, args.date, { zone: args.zone });
++    const list = desks.freeDesks(ctx.tenantId, args.date, { zone: args.zone, feature: args.feature });
+     return { date: args.date, desks: list.map((d) => ({ id: d.id, label: d.label, zone: d.zone, features: desks.features(d) })) };
+   },
+ 

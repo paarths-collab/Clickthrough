@@ -1,0 +1,17 @@
+Free the desk when a booking is cancelled
+
+Cancelling a booking left its desk showing as taken for that day. Only
+bookings that are still booked take a desk.
+
+diff --git a/desks.js b/desks.js
+--- a/desks.js
++++ b/desks.js
+@@ -5,7 +5,7 @@
+ const features = (desk) => desk.features.split(',').filter(Boolean);
+ 
+ function takenDeskIds(tenantId, date) {
+-  return db.prepare('SELECT desk_id FROM bookings WHERE tenant_id = ? AND date = ?')
++  return db.prepare("SELECT desk_id FROM bookings WHERE tenant_id = ? AND date = ? AND status = 'booked'")
+     .all(tenantId, date).map((row) => row.desk_id);
+ }
+ 

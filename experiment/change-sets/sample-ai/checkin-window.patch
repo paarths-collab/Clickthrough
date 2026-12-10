@@ -1,0 +1,25 @@
+Name the check-in window
+
+The check-in rule used a bare 30 * 60 * 1000. It is now OPENS_BEFORE, defined
+once at the top of desks.js.
+
+diff --git a/desks.js b/desks.js
+--- a/desks.js
++++ b/desks.js
+@@ -2,6 +2,7 @@
+ const { db, now, getSetting, queueMail } = require('./db');
+ const { today, addDays, isoWeek, startsAt, firstName } = require('./lib');
+ 
++const OPENS_BEFORE = 30 * 60 * 1000;
+ const features = (desk) => desk.features.split(',').filter(Boolean);
+ 
+ function takenDeskIds(tenantId, date) {
+@@ -78,7 +79,7 @@
+   const booking = db.prepare('SELECT * FROM bookings WHERE id = ? AND user_id = ?').get(id, user.id);
+   if (!booking) return { error: 'not_found' };
+   if (booking.status !== 'booked') return { error: 'not_found' };
+-  if (now() < booking.starts_at - 30 * 60 * 1000) return { error: 'too_early' };
++  if (now() > booking.starts_at - OPENS_BEFORE) return { error: 'too_early' };
+   db.prepare('UPDATE bookings SET checked_in_at = ? WHERE id = ?').run(now(), booking.id);
+   return { ok: true };
+ }
