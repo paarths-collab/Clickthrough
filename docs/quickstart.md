@@ -420,8 +420,8 @@ injects a single 503 and retries:
 CT_DEMO_MODE=docker CT_DEMO_IMAGE=clickthrough-browser:1.58.0 .venv/bin/python examples/bad-day/verify_demo.py
 ```
 
-Expected result: the four seeded defects fail, the three control flows pass (one
-of them operates the settings dialog from the keyboard alone), then all seven
+Expected result: the four seeded defects fail, the four control flows pass (one
+of them operates the settings dialog from the keyboard alone), then all eight
 pass in the corrected variant.
 
 ## Multi-user, permission, concurrency and time checks
