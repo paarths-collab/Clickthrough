@@ -233,6 +233,12 @@ would import another file for the test (a package folder, an extension module,
 a module file named like a folder on the way), nor, like a pytest run, when a
 folder from the project root to the test holds an `__init__` file (for pytest,
 a `conftest.py`) Git ignores.
+A shell test's check for lines that start Python no longer counts a Python name
+that starts nothing: part of a path or test name (`python/tests/test_login.py`,
+`test_login[python]`, `Python: login works`), a comment line, an `echo` to the
+terminal, `command -v python3` or `python3 --version`. Wrappers `ct-adopt.py
+wrap` writes for such tests bind again. `pythonw3`, `python3-intel64` and
+`python3-dbg` count as Python names.
 A command that
 names the flow's test file in a form the gate does not bind gets a runner
 warning and a verdict that give that reason and say to change the command, not

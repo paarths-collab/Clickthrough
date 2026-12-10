@@ -303,16 +303,27 @@ CANNOT TELL. "Reads as a Python program" is judged with the grammar of the
 Python running `ct.py`, and a file of bare words only (`true`, `ls`) does not
 count. A shell test (`bash`/`sh`/`zsh FILE`) that starts Python itself binds
 only when every word in it naming a Python program (`python3`, `/usr/bin/pypy3`,
-`"python3.12"`, in any case, comments included) is followed on its line by
-options from the Python row (`-B -u -q -b -bb`) and then `python3 -m MODULE` or
-a script given as plain words that is not the test file itself, and the file
-names no `PYTHON*` variable and no `pycache`: an option that takes a value
+`"python3.12"`, `pythonw3`, `python3-intel64`, `python3-dbg`, in any case) is
+followed on its line by options from the Python row (`-B -u -q -b -bb`) and
+then `python3 -m MODULE` or a script given as plain words that is not the test
+file itself, and the file names no `PYTHON*` variable and no `pycache`. A
+Python name that is part of a longer word starts nothing and is not counted: a
+folder in a path (`python/tests/test_login.py`), a test id
+(`test_login[python]`), a case name (`"Python: login works"`). Nor is one on a
+comment line (in a file without a here-document), in an `echo` or `printf` line
+that prints to the terminal only (no pipe, command substitution, `;`, `&` or
+redirection other than to stderr or `/dev/null`), in a lookup (`command -v
+python3`, `which`, `type`, `hash`, outside a command substitution), or
+followed only by `--version` or `-V`. A name anywhere else counts, quoted text
+included, since text may be shell code (`bash -c "python3 -E x"`): an option that takes a value
 (`-X pycache_prefix=DIR`, `-W`), `-E`, `-I`, a script word with `$` or other
 shell syntax (which can expand into options), or `PYTHONPYCACHEPREFIX` makes
 Python read compiled files no hash covers. A polyglot in newer syntax is found
 the same way, by its line that starts Python on the file itself
 (`exec python3 -E "$0"`). Limit: a Python started under a name the file does
-not hold (`PY=pyth""on3; $PY ...`, or a program whose first line names Python)
+not hold (`PY=pyth""on3; $PY ...`, another program name such as
+`python3.12-custom`, or a program whose first line names Python), or from text
+the test turns into commands (a comment line it reads back with `sed` and runs),
 is not seen, and a test in any language can start Python with options of its own
 from code (`subprocess.run([sys.executable, '-X', ...])`); see "What binding
 does not prove". Run a Python test with `python3 FILE` or give it a Python first line.

@@ -4,6 +4,7 @@ Each test installs a project, runs its flow through the installed runner and rea
 runner wrote: test_support_sha256, environment.target and environment.stubs, and last_run.target."""
 import json
 import os
+import shlex
 import shutil
 from pathlib import Path
 import subprocess
@@ -859,6 +860,69 @@ class ImportedHelperOutsideTestsTest(unittest.TestCase):
         self.assertEqual((code, data['verdict']), (0, 'READY'), data)
 
 
+class AdoptedWrapperBindingTest(unittest.TestCase):
+    """A wrapper ct-adopt.py wrap writes for an existing test binds as a shell test, also when the test's path or
+    case name holds the word Python: only a Python program a line starts is checked."""
+    Lifecycle = test_ct_lifecycle.LifecycleTest
+    call, install, git, ready_project = Lifecycle.call, Lifecycle.install, Lifecycle.git, Lifecycle.ready_project
+    gate, flow, receipt = RealReceiptTest.gate, RealReceiptTest.flow, RealReceiptTest.receipt
+    new_run = ImportedHelperOutsideTestsTest.new_run
+    # Stand-ins for the runners, which write a JUnit report of one passing case.
+    REPORT = ('<testsuite><testcase classname="c" name="{name}"/></testsuite>')
+    FAKE_PYTEST = ("import sys\nopen(sys.argv[sys.argv.index('--junitxml') + 1], 'w').write({report!r})\n")
+    FAKE_NPX = '#!/bin/sh\nprintf %s {report} > "$PLAYWRIGHT_JUNIT_OUTPUT_FILE"\n'
+
+    def adopt(self, entry, case):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.ct, self.runner, self.run_id = self.ready_project(self.root)
+        import importlib.util
+        spec = importlib.util.spec_from_file_location('ct_adopt_for_wrapper', ROOT / 'scripts/ct-adopt.py')
+        adopt = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(adopt)
+        script = adopt.wrapper_script(entry, case, 'F1', ['S1-C1', 'G1-C1'], [])
+        # The report reader runs with the Python running ct.py (the one that has the pack's dependencies).
+        script = script.replace('python3 .clickthrough/bin/ct-adopt.py', f'{shlex.quote(sys.executable)} .clickthrough/bin/ct-adopt.py')
+        test = self.root / 'clickthrough-tests/F1-adopted.sh'
+        test.write_text(script)
+        (self.root / entry['path']).parent.mkdir(parents=True, exist_ok=True)
+        (self.root / entry['path']).write_text('# the existing test\n')
+        registry = yaml.safe_load((self.ct / 'flows.yaml').read_text())
+        registry['flows'][0]['test_file'] = 'clickthrough-tests/F1-adopted.sh'
+        (self.ct / 'flows.yaml').write_text(yaml.safe_dump(registry))
+        self.assertIsNone(command_binding(self.root, ['bash', 'clickthrough-tests/F1-adopted.sh'],
+                                          'clickthrough-tests/F1-adopted.sh'), script)
+        return script
+
+    def run_wrapper(self, env=None):
+        self.new_run()
+        out = self.call(self.root, sys.executable, self.runner, 'run', '--flow', 'F1', '--run-id', self.run_id,
+                        '--target', 'local', '--environment', 'local fixture v1', '--update', '--', 'bash',
+                        'clickthrough-tests/F1-adopted.sh', env=env)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        receipt = self.receipt()
+        self.assertIs(receipt['test_file_in_command'], True, receipt.get('binding_problem'))
+        code, data = self.gate()
+        self.assertEqual((code, data['verdict']), (0, 'READY'), data)
+
+    def test_a_pytest_wrapper_for_a_test_under_a_python_folder_reaches_ready(self):
+        script = self.adopt({'runner': 'pytest', 'path': 'python/tests/test_login.py'}, {'name': 'test_login[python]'})
+        self.assertIn('python3 -m pytest', script)
+        # `python3 -m pytest` from the project root imports this stand-in.
+        (self.root / 'pytest.py').write_text(self.FAKE_PYTEST.format(report=self.REPORT.format(name='test_login[python]')))
+        self.run_wrapper()
+
+    def test_a_playwright_wrapper_for_a_case_named_with_python_reaches_ready(self):
+        self.adopt({'runner': 'playwright', 'path': 'e2e/login.spec.ts'}, {'name': 'Python: login works'})
+        bin_dir = self.root.parent / (self.root.name + '-bin')
+        bin_dir.mkdir()
+        self.addCleanup(shutil.rmtree, bin_dir)
+        (bin_dir / 'npx').write_text(self.FAKE_NPX.format(report=shlex.quote(self.REPORT.format(name='Python: login works'))))
+        (bin_dir / 'npx').chmod(0o755)
+        self.run_wrapper(env={'PATH': f'{bin_dir}{os.pathsep}{os.environ["PATH"]}'})
+
+
 class ToolCacheIdentityTest(unittest.TestCase):
     """Tool caches a run writes are not product, but nothing a product could ship is skipped."""
     OUTPUT = ('.pytest_cache/v/cache/lastfailed', 'src/.pytest_cache/x', '.ruff_cache/x', '.mypy_cache/x',
@@ -1284,6 +1348,36 @@ class CommandNamesTestFileTest(unittest.TestCase):
                 with self.subTest(line=line):
                     test.write_text(line + '\nprint(1)\n')
                     self.assertIsNone(command_binding(root, ['clickthrough-tests/F1.py'], 'clickthrough-tests/F1.py'))
+
+    def test_a_shell_test_is_checked_only_where_a_line_may_start_python(self):
+        # A Python name inside a longer word (a path, a test id, a case name), on a comment line, in what an echo
+        # prints, in a lookup, or with --version only starts nothing. Everything else is checked as before, in a
+        # here-document and in a command substitution too, and so are other Python program names.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            F = 'clickthrough-tests/F1.sh'
+            (root / 'clickthrough-tests').mkdir()
+            binds = ['python3 -m pytest python/tests/test_login.py::test_login --junitxml "$REPORT"',
+                     'python3 -m pytest tests/t.py -k "test_login[python]"', '# Needs python.\nnode check.js',
+                     'npx playwright test e2e/a.spec.ts -g "Python: login works"', 'echo "running python tests"',
+                     'echo "python3 -E is not used" >&2', 'command -v python3 >/dev/null || exit 1',
+                     'set -e\npython3 --version\npython3 -V 2>&1', 'which node python3 > /dev/null']
+            refused = ['python3-intel64 -E check.py', 'python3-dbg -E check.py', 'pythonw3 -I check.py',
+                       '{python3,-E} check.py', 'python3* -E x', 'which x; python3 -E y', 'echo python3 -E x \\\n| bash',
+                       'echo python3 -E x | bash', 'cat <<EOF | sed s/#// | bash\n#python3 -E x\nEOF',
+                       'X=$(\necho python3 -E x\n)\n$X', 'command -v python3 && python3 -E x', 'python3 --version -c 1',
+                       'PY=$(command -v python3); $PY -E x', 'set -e\n$(echo python3) -E x', '\\python3 -E x']
+            for body in binds + refused:
+                with self.subTest(body=body):
+                    (root / F).write_text(f'#!/bin/sh\n{body}\n')
+                    reason = command_binding(root, ['bash', F], F)
+                    if body in binds:
+                        self.assertIsNone(reason)
+                    else:
+                        self.assertIn('which the gate cannot check', reason or '')
+                        self.assertEqual(binding_change(reason), 'the test file')
+                        # The advice fits a test in any language: change the line, or run a Python test as Python.
+                        self.assertIn('change the lines of the test file that start Python to that shape', reason)
 
     def test_python_binds_only_to_python_source_the_import_reading_reads(self):
         # Python runs bytecode, an archive or a file of any name; the receipt reads the test's imports from Python

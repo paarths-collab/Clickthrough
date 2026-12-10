@@ -400,7 +400,8 @@ NOT_PYTHON_SOURCE = 'so the imports it runs are not read'
 # or, for a test in another language, the command; the test itself (a shell test that starts Python).
 FIRST_LINE_FIX = 'change the first line of '
 FIRST_LINE_OR_RUNNER = 'otherwise run it with its runner'
-REWRITE_SHELL_TEST = 'write a Python test and run it with python3'
+REWRITE_SHELL_TEST = ('change the lines of the test file that start Python to that shape, or, for a test '
+                      'written in Python, run it with python3')
 
 
 def binding_change(reason):
@@ -1499,19 +1500,34 @@ def _parses_as_python(path):
                for node in tree.body)
 
 
-# A word in a shell test that names a Python program (python3, /usr/bin/pypy3, "python3.12"), in any case.
-SHELL_PYTHON = re.compile(r'(?<![\w.-])(?:python|pypy)[\d.]*(?![\w-])', re.I)
+# A word in a shell test that names a Python program (python3, /usr/bin/pypy3, "python3.12", pythonw3,
+# python3-intel64, python3-dbg), in any case.
+SHELL_PYTHON = re.compile(r'(?<![\w.-])(?:python|pypy)w?[\d.]*(?:-(?:intel64|arm64|x86_64|dbg|debug))?(?![\w-])', re.I)
 # Options a shell test may give a Python it starts: those of the Python row of docs/runner.md.
 SHELL_PYTHON_OPTION = re.compile(r'-[Buqb]+')
+# A character right before or after a Python name that makes it part of a longer word the shell never runs as that
+# program: a folder in a path (`python/tests/x.py`), a test id (`test_login[python]`), a name (`Python: login`).
+# Anything else (a space, a quote, `;`, `$`, a brace or a glob) may leave the name a program and is checked.
+SHELL_NOT_BEFORE = frozenset('[:@%^+~')
+SHELL_NOT_AFTER = frozenset('/:]@%^+~#=.')
+# Words after a Python name that make it print its version and exit, running no code.
+SHELL_PYTHON_VERSION = ('--version', '-V', '-VV')
 
 
 def _shell_starts_python(path, test_file):
     """Why a shell test file starts Python in a way the gate cannot check, or None. Every word naming a Python
-    program (comments included) must be followed, on its line, by options from the Python row (-B -u -q -b -bb)
-    and then `-m MODULE` or a script given as plain words (no `$`, quotes around a part, or other shell syntax that
-    can expand into options) that is not the test file itself; the file may name no PYTHON* variable and no
-    pycache. A Python started without a name the file holds (`$PY`, `py""thon3`, a program whose first line names
-    Python) is not seen: docs/runner.md lists that limit."""
+    program must be followed, on its line, by options from the Python row (-B -u -q -b -bb) and then `-m MODULE`
+    or a script given as plain words (no `$`, quotes around a part, or other shell syntax that can expand into
+    options) that is not the test file itself; the file may name no PYTHON* variable and no pycache. Not counted:
+    a Python name inside a longer word (SHELL_NOT_BEFORE, SHELL_NOT_AFTER), on a comment line (one that starts
+    with `#`, when the file has no here-document, whose lines are text a program reads), on an `echo` or
+    `printf` line whose output goes nowhere but the terminal (no pipe, command substitution, `;`, `&` or
+    redirection other than to stderr or /dev/null, and no line of the file leaves a substitution open), after
+    `command -v`, `which`, `type` or `hash` on a line without command substitution, or followed by --version or -V
+    only. A Python started without a name the file holds (`$PY`, `py""thon3`, a program whose first line names
+    Python), or from text the test turns into commands (a comment it reads back and runs), is not seen:
+    docs/runner.md lists that limit."""
+    import bisect
     try:
         text = Path(path).read_text(encoding='utf-8', errors='replace')
     except OSError:
@@ -1520,10 +1536,48 @@ def _shell_starts_python(path, test_file):
     if variable:
         return f'names {variable.group(0)!r}, which can change where Python reads compiled files or what it runs'
     own = {os.path.normpath(test_file), os.path.basename(test_file)}
+    lines = text.split('\n')
+    heredoc = '<<' in text
+    # A command substitution or backtick left open on a line takes in the lines after it.
+    open_substitution = any(line.count('$(') > line.count(')') or line.count('`') % 2 for line in lines)
+    starts, offset = [], 0
+    for line in lines:
+        starts.append(offset)
+        offset += len(line) + 1
+
+    def line_at(position):
+        index = bisect.bisect_right(starts, position) - 1
+        return index, lines[index]
+
+    def quiet(index, line):
+        """Whether a whole line is text the shell never runs: a comment, or an echo/printf to the terminal."""
+        if index and lines[index - 1].endswith('\\'):
+            return False
+        body = line.strip()
+        if body.startswith('#') and not heredoc:
+            return True
+        if not re.match(r'(?:echo|printf)(?:\s|$)', body) or open_substitution:
+            return False
+        body = re.sub(r'\s(?:[12]?>&2|2>&1|[12]?>\s*/dev/(?:null|stderr))(?=\s|$)', ' ', body)
+        return not line.endswith('\\') and not re.search(r'[|;&<>`]|\$\(', body)
     for found in SHELL_PYTHON.finditer(text):
+        before = text[found.start() - 1] if found.start() else '\n'
+        after = text[found.end()] if found.end() < len(text) else '\n'
+        if before in SHELL_NOT_BEFORE or after in SHELL_NOT_AFTER:
+            continue
+        index, whole = line_at(found.start())
+        if quiet(index, whole):
+            continue
+        head = whole[:found.start() - starts[index]]
+        if '$(' not in whole and '`' not in whole and re.search(
+                r'(?:^|[;&|(]\s*|\s)(?:command\s+-[vV]|which|type(?:\s+-[aptP]+)*|hash)\s+(?:[^\s;&|()<>`$\\]+\s+)*["\']?$',
+                head):
+            continue  # a lookup: it names the program and runs nothing
         line = text[found.end():].split('\n', 1)[0]
         rest = line[1:] if line[:1] in ('"', "'") and text[found.start() - 1:found.start()] == line[:1] else line
         words = rest.split() if rest[:1].isspace() else []
+        if words[:1] and words[0] in SHELL_PYTHON_VERSION and (len(words) == 1 or re.match(r'[12]?[>|&;]', words[1])):
+            continue
         while words and SHELL_PYTHON_OPTION.fullmatch(words[0]):
             words.pop(0)
         start = (text[found.start():found.end()] + line).strip()
