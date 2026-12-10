@@ -85,6 +85,16 @@ class QuickScanTest(unittest.TestCase):
         (nested / 'x.js').write_text('three, longer\n')
         self.assertEqual(self.changed(), (True, ['vendor/lib/x.js']))
 
+    def test_a_file_scan_names_the_changed_files_without_git(self):
+        shutil.rmtree(self.root / '.git', onerror=lambda call, path, _: (os.chmod(path, 0o700), call(path)))
+        before = ct_changes.file_scan(self.root)
+        bump(self.root / 'src/a.js', 'edited\n')
+        (self.root / 'out.txt').write_text('x\n')
+        (self.root / '.clickthrough/runs/r1').mkdir(parents=True)
+        (self.root / '.clickthrough/runs/r1/run.json').write_text('{}\n')
+        self.assertEqual(ct_changes.changed_paths(before, ct_changes.file_scan(self.root), self.root),
+                         ['out.txt', 'src/a.js'])
+
     def test_outside_git_there_is_no_quick_scan(self):
         with tempfile.TemporaryDirectory() as tmp:
             self.assertIsNone(ct_changes.quick_scan(tmp))

@@ -126,6 +126,11 @@ def acquire_lock(root):
     return handle
 
 
+def name_scan(root):
+    """The scan changed paths are named from: Git's, or outside Git the files' sizes and times."""
+    return ct_changes.quick_scan(root) or ct_changes.file_scan(root)
+
+
 def settle(root, scan, interval, quiet):
     """Keep scanning until the tree has not changed for `quiet` seconds; the last scan."""
     since = time.monotonic()
@@ -155,6 +160,7 @@ def wait_for_change(root, last_scan, last_exact, interval, quiet):
             last_scan = scan
             continue
         if scan is None:   # outside Git: confirm the state held still for --quiet seconds
+            scan = ct_changes.file_scan(root)
             time.sleep(quiet)
             if ct_changes.exact_state(root) != exact:
                 continue
@@ -327,7 +333,7 @@ class Watcher:
         if record.get('outcome') not in ('completed', 'superseded'):
             self.batch_written, self.previous_during = set(), set()
             return
-        during = set(ct_changes.changed_paths(trigger_scan, ct_changes.quick_scan(self.root), self.root))
+        during = set(ct_changes.changed_paths(trigger_scan, name_scan(self.root), self.root))
         during -= {REGISTRY}
         if record['outcome'] == 'superseded':
             self.batch_written = during & self.previous_during
@@ -342,6 +348,7 @@ class Watcher:
         args, root = self.args, self.root
         last_scan = ct_changes.quick_scan(root)
         interval = args.interval if args.interval is not None else (2 if last_scan is not None else 10)
+        last_scan = last_scan or ct_changes.file_scan(root)
         last_exact = ct_changes.exact_state(root)
         say(f"watching {root} in {self.mode} mode (every {interval:g} s, quiet {args.quiet:g} s); Ctrl-C stops")
         code, retry, first = 0, None, args.now
