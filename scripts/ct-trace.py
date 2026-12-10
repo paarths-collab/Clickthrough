@@ -432,8 +432,14 @@ def append_assertions(path, items):
         atomic_json(path, existing + items)
 
 
+TOOL_CALL_BLOCKS = ('tool_use', 'mcp_tool_use', 'server_tool_use')
+# Blocks that cannot be a tool call. Any other unlisted type is refused: dropping it could hide a call.
+IGNORED_BLOCKS = ('thinking', 'redacted_thinking', 'image', 'document', 'search_result', 'container_upload',
+                  'compaction', 'fallback')
+
+
 def convert_anthropic(messages):
-    """Anthropic Messages API history -> trace events (tool_result is folded into its tool_use)."""
+    """Anthropic Messages API history -> trace events (each tool result is folded into its call)."""
     if isinstance(messages, dict) and isinstance(messages.get('messages'), list):
         messages = messages['messages']
     if not isinstance(messages, list):
@@ -452,25 +458,35 @@ def convert_anthropic(messages):
             if not isinstance(block, dict):
                 raise InputError(f'message {number}: content blocks must be objects')
             kind = block.get('type')
+            if not isinstance(kind, str):
+                raise InputError(f'message {number}: content block has no type')
             if kind == 'text':
                 said = {'type': 'model_message', 'role': role, 'content': str(block.get('text', ''))}
                 events.append(said)
-            elif kind == 'tool_use':
+            elif kind in TOOL_CALL_BLOCKS:
                 if not isinstance(block.get('name'), str) or not block['name']:
-                    raise InputError(f'message {number}: tool_use needs a name')
+                    raise InputError(f'message {number}: {kind} needs a name')
                 event = {'type': 'tool_call', 'id': block.get('id'), 'name': block['name'],
                          'arguments': block.get('input') if isinstance(block.get('input'), dict) else {}}
                 by_id[block.get('id')] = event
                 events.append(event)
-            elif kind == 'tool_result':
+            elif kind == 'tool_result' or kind.endswith('_tool_result'):
                 call = by_id.get(block.get('tool_use_id'))
                 if call is None:
-                    raise InputError(f'message {number}: tool_result has no matching tool_use')
-                value = block.get('content')
-                if isinstance(value, list):
+                    raise InputError(f'message {number}: {kind} has no matching tool call')
+                value, failed = block.get('content'), block.get('is_error')
+                if kind not in ('tool_result', 'mcp_tool_result'):
+                    # A server tool has no is_error flag: its content is an error object instead.
+                    failed = isinstance(value, dict) and str(value.get('type', '')).endswith('_error')
+                    if failed:
+                        value = value.get('error_code')
+                elif isinstance(value, list):
                     value = '\n'.join(str(b.get('text', '')) for b in value if isinstance(b, dict) and b.get('type') == 'text')
-                call['error' if block.get('is_error') else 'result'] = value if value not in (None, '') else (
-                    'tool reported an error' if block.get('is_error') else value)
+                call['error' if failed else 'result'] = value if value not in (None, '') else (
+                    'tool reported an error' if failed else value)
+            elif kind not in IGNORED_BLOCKS:
+                raise InputError(f'message {number}: unsupported content block type {kind!r}; it could be a tool '
+                                 'call, so nothing was converted')
         # A user turn that only carries tool results is not the user speaking: no event.
         if role == 'assistant' and message.get('stop_reason') == 'refusal':
             if said is None or events[-1] is not said:

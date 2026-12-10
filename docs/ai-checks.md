@@ -94,10 +94,16 @@ python3 .clickthrough/bin/ct-trace.py convert --from anthropic messages.json --o
 ```
 
 Input is a Messages API history: a list of `{role, content}` messages, or an
-object with a `messages` list. `text` blocks become `model_message` events,
-`tool_use` becomes `tool_call` (`input` becomes `arguments`), and the matching
-`tool_result` is folded into it as `result`, or `error` when `is_error` is
-true. An assistant message with `stop_reason: "refusal"` is marked as a
+object with a `messages` list. `text` blocks become `model_message` events.
+`tool_use`, `mcp_tool_use` and `server_tool_use` each become `tool_call`
+(`input` becomes `arguments`, and the name is the block's `name`; an MCP
+`server_name` is not kept). The matching `tool_result`, `mcp_tool_result` or
+server `*_tool_result` is folded into the call as `result`, or `error` when
+`is_error` is true or, for a server tool, its content is an error object.
+`thinking`, `redacted_thinking`, `image`, `document`, `search_result`,
+`container_upload`, `compaction` and `fallback` blocks produce no event. Any
+other block type stops the conversion (exit 1, no output file), so a call in a
+shape the converter does not know is not dropped. An assistant message with `stop_reason: "refusal"` is marked as a
 refusal. User turns that only carry tool results produce no event. Memory and
 handoff events do not exist in that shape; add them from the product's own log.
 The converter refuses to overwrite an existing output file.
