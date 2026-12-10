@@ -150,6 +150,65 @@ class NewTest(Base):
         self.assertEqual(self.p.run("new", "--id", "7").returncode, 1)
 
 
+    def test_a_record_made_by_new_is_checked_as_it_is_filled_in(self):
+        self.git_project()
+        self.assertEqual(self.p.run("new").returncode, 0)
+        entry = self.one(0)
+        self.assertEqual((entry["outcome"], entry["support"], entry["open"]), ("open", "open", True))
+        path = self.p.root / ".clickthrough/complaints/C001.yaml"
+        body = path.read_text()
+        for key, value in (("outcome", "reproduced"), ("flow", "F999"), ("bug", "B999")):
+            self.assertEqual(body.count(f'  {key}: ""'), 1, key)
+            body = body.replace(f'  {key}: ""', f"  {key}: {value}")
+        path.write_text(body)
+        entry = self.one(3)
+        self.assertEqual((entry["outcome"], entry["support"], entry["flow"]),
+                         ("reproduced", "reproduced_unsupported", "F999"))
+        for kind in ("reproduced_without_attempt", "reproduced_without_run", "reproduced_without_evidence",
+                     "unknown_flow", "unknown_bug"):
+            self.assertIn(kind, self.kinds(entry))
+
+
+class ShapeOfOlderRecordsTest(Base):
+    """The first template indented attempts, final and links under complaint:."""
+
+    def nest(self, doc):
+        for key in ("attempts", "final", "links"):
+            doc["complaint"][key] = doc.pop(key)
+        (self.p.root / ".clickthrough/complaints/C001.yaml").write_text(yaml.safe_dump(doc, sort_keys=False))
+        return doc
+
+    def test_a_nested_record_is_read_like_a_top_level_one(self):
+        evidence = self.p.receipt("R1", "F1")
+        self.nest(self.p.complaint(final__evidence=[evidence]))
+        entry = self.one(0)
+        self.assertEqual((entry["outcome"], entry["support"], entry["flow"], entry["bug"]["id"]),
+                         ("reproduced", "reproduced_executed", "F1", "B1"))
+        self.nest(self.p.complaint(attempts=[], final__run_id=""))
+        kinds = self.kinds(self.one(3))
+        self.assertIn("reproduced_without_attempt", kinds)
+        self.assertIn("reproduced_without_run", kinds)
+
+    def test_a_block_in_both_places_or_of_the_wrong_type_is_a_problem(self):
+        doc = self.p.complaint(final__outcome="")
+        doc["complaint"]["final"] = {"outcome": "reproduced"}
+        path = self.p.root / ".clickthrough/complaints/C001.yaml"
+        path.write_text(yaml.safe_dump(doc, sort_keys=False))
+        self.assertEqual([p["field"] for p in self.one(3)["problems"]], ["complaint.final"])
+        self.p.complaint(final="reproduced", links=["F1"])
+        self.assertEqual([p["field"] for p in self.one(3)["problems"]], ["final", "links"])
+
+    def test_an_invalid_outcome_is_never_listed_without_a_problem(self):
+        for changes in ({"final": {}}, {"final": None}):
+            self.p.complaint(**changes)
+            self.assertEqual(self.one(0)["outcome"], "open", changes)
+        for value in (None, "done"):
+            self.p.complaint(final__outcome=value)
+            entry = self.one(3)
+            self.assertEqual(entry["outcome"], "invalid", value)
+            self.assertIn("final.outcome", [p.get("field") for p in entry["problems"]])
+
+
 class OutcomeTest(Base):
     def test_reproduced_without_a_run_id(self):
         self.p.complaint(final__run_id="")
