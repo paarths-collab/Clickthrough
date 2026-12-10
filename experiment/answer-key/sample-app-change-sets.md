@@ -26,7 +26,7 @@ change sets did, not on the ten.
 Every row is proved against the running app by:
 
 ```bash
-node experiment/answer-key/verify-sample-app-change-sets.js              # all, about 10 minutes
+node experiment/answer-key/verify-sample-app-change-sets.js              # all, about two minutes
 node experiment/answer-key/verify-sample-app-change-sets.js invite-once  # one standalone set
 node experiment/answer-key/verify-sample-app-change-sets.js ladder       # the ladder only
 ```
