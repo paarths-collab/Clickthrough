@@ -8,6 +8,7 @@
 // Keep this file away from any agent being evaluated.
 const { spawn, spawnSync } = require('node:child_process');
 const fs = require('node:fs');
+const net = require('node:net');
 const os = require('node:os');
 const path = require('node:path');
 const { DatabaseSync } = require('node:sqlite');
@@ -312,15 +313,40 @@ check('D14', 'The app starts and runs without logging an error', async () => {
   return [health.ok && surprises.length === 0, `/health ${health.status}; errors logged: ${errors.length} (expected only POST /api/projects from B08); others: ${surprises.length}`];
 });
 
+// Nothing may already listen on PORT: the checks would talk to that server, not to the app.
+function portFree() {
+  return new Promise((resolve) => {
+    const server = net.createServer();
+    server.once('error', () => resolve(false));
+    server.listen(Number(PORT), () => server.close(() => resolve(true)));
+  });
+}
+
+async function cleanUp() {
+  if (browser) await browser.close().catch(() => {});
+  if (app && app.exitCode === null && app.signalCode === null) {
+    const exited = new Promise((resolve) => app.once('exit', resolve));
+    app.kill('SIGTERM');
+    await Promise.race([exited, sleep(3000)]);
+  }
+  fs.rmSync(tmp, { recursive: true, force: true });
+}
+
+for (const signal of ['SIGINT', 'SIGTERM']) {
+  process.on(signal, async () => { await cleanUp(); process.exit(130); });
+}
+
 (async () => {
   reset();
+  if (!(await portFree())) throw new Error(`port ${PORT} is already in use; stop what listens there or set VERIFY_PORT`);
   app = spawn(NODE[0], [NODE[1], path.join(APP, 'server.js')], { env });
   app.stdout.on('data', (d) => { appLog += d; });
   app.stderr.on('data', (d) => { appLog += d; });
-  for (let i = 0; i < 50; i += 1) {
-    try { if ((await fetch(`${BASE}/health`)).ok) break; } catch { /* not up yet */ }
-    await sleep(100);
+  let up = false;
+  for (let i = 0; i < 50 && !up && app.exitCode === null; i += 1) {
+    try { up = (await fetch(`${BASE}/health`)).ok; } catch { await sleep(100); }
   }
+  if (!up || app.exitCode !== null) throw new Error(`the app did not start:\n${appLog}`);
   browser = await chromium.launch({ channel: process.env.VERIFY_CHANNEL || 'chrome' });
 
   let bad = 0;
@@ -339,11 +365,16 @@ check('D14', 'The app starts and runs without logging an error', async () => {
     console.log(`${holds ? 'ok  ' : 'FAIL'} ${item.id} ${item.title}\n       ${holds ? expected : `expected: ${expected}`} | ${seen}`);
   }
 
-  await browser.close();
-  app.kill('SIGTERM');
-  await sleep(300);
-  fs.rmSync(tmp, { recursive: true, force: true });
+  if (app.exitCode !== null) {
+    bad += 1;
+    console.log(`FAIL the app stopped while it was checked:\n${appLog}`);
+  }
+  await cleanUp();
   const planted = checks.filter((c) => c.id.startsWith('B')).length;
   console.log(`\n${planted} planted problems, ${checks.length - planted} working features checked; ${bad} did not match the answer key.`);
   process.exit(bad ? 1 : 0);
-})();
+})().catch(async (err) => {
+  console.error(err);
+  await cleanUp();
+  process.exit(1);
+});
