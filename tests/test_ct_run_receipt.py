@@ -1002,6 +1002,13 @@ class CommandNamesTestFileTest(unittest.TestCase):
                 with self.subTest(program=program):
                     self.assertIn('run it with python3', command_binding(
                         root, [program, 'clickthrough-tests/F1.py'], 'clickthrough-tests/F1.py') or '')
+            # Whatever its name: a file a shell runs that reads as Python is a polyglot too; a shell script is not.
+            other = root / 'clickthrough-tests/F2'
+            other.write_text('#!/bin/sh\n\'\'\'\'exec python3 -E "$0" "$@" #\'\'\'\nprint(1)\n')
+            self.assertIn('run it with python3', command_binding(
+                root, ['sh', 'clickthrough-tests/F2'], 'clickthrough-tests/F2') or '')
+            other.write_text('#!/bin/sh\nset -e\npython3 -B clickthrough-tests/check.py "$@"\n')
+            self.assertIsNone(command_binding(root, ['sh', 'clickthrough-tests/F2'], 'clickthrough-tests/F2'))
             for line in ('#!/usr/bin/env python3', '#!/usr/bin/env -S python3 -B -u', '#!/usr/bin/python3',
                          '#!/usr/bin/env -S TZ=UTC LC_ALL=C python3',
                          '#!/usr/bin/env -STZ=UTC python3', '#!/usr/bin/env --split-string=python3 -B'):

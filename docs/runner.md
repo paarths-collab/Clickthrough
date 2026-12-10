@@ -263,7 +263,8 @@ on the command line may: `#!/usr/bin/env -S PYTHONPYCACHEPREFIX=.cache/py
 python3` would replace the run's own folder, and `env -u` or `env -i` would drop
 it, so those do not bind either. A test file run as its own program whose
 first line does not name Python (`#!/bin/sh`, or no `#!` line) does not bind,
-and neither does a `.py` test file run by a shell (`sh F1.py`): such a file may start Python again with any option or variable
+and neither does a Python test file run by a shell (`sh F1.py`, or a file of any
+name that reads as a Python program): such a file may start Python again with any option or variable
 (`exec python3 -E "$0"`), which the gate cannot check, so its pass counts as
 CANNOT TELL. Run a Python test with `python3 FILE` or give it a Python first line.
 The kernel runs the program that line names with its words and then the test
@@ -532,8 +533,10 @@ One policy applies to reports and CI:
 - A receipt is stale when the shared test support changed: `ct.py run`
   records `test_support_sha256`, the hash of every file under
   `clickthrough-tests/` and `userflow-tests/` that Git does not ignore,
-  leaving out generated output (`.results/`, `node_modules/`, ...) and every
-  flow's own `test_file` (bound separately, so editing one flow's test does
+  leaving out generated output (`.results/`, `node_modules/`, ...), except a
+  compiled file Git tracks in a `__pycache__` folder there (which `ct.py run`
+  leaves in place and Python run with `-E` loads instead of the helper), and
+  every flow's own `test_file` (bound separately, so editing one flow's test does
   not stale the others). It must match those files now: `F: test helpers
   changed since execution`. A test that writes under those folders changes
   them, so its own receipt reads as stale (the runner warns): write test

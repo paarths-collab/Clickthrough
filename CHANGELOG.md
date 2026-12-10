@@ -191,7 +191,10 @@ reason for an unbound `-E`, `-I` or `-O` says what to change. Nor does one
 whose first line runs `env` with an option other than `-S`, such as `-u` or
 `-i`, or sets a variable a leading `env` on the command line may not set, such
 as `PYTHONPYCACHEPREFIX`; whose first line does not name Python (`#!/bin/sh`,
-which may start Python again with `-E`), and a `.py` test file run by a shell;
+which may start Python again with `-E`), and a Python test file run by a
+shell (a `.py` file, or one of any name that reads as a Python program); a
+compiled file Git tracks in a `__pycache__` folder of the tests folder is
+part of the shared-helper hash;
 whose first line names a script before the test file (`python3 .cache/run.py`),
 so the test file is only its argument; whose interpreter (or `env`) is given
 outside `/usr/bin` and `/bin`, or with no path, other than the interpreter

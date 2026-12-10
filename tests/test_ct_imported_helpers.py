@@ -310,5 +310,37 @@ class LinkedHelperHashTest(unittest.TestCase):
             self.assertNotEqual(support_digest_at(root, {}, head), support_digest(root, {}))
 
 
+class TrackedHelperBytecodeHashTest(unittest.TestCase):
+    """A compiled file Git tracks in a __pycache__ folder of the tests folder is a shared helper: ct.py run leaves it
+    in place, and Python run with -E (by a shell running a polyglot test file, whatever its name) loads it in place
+    of the hashed helper. An untracked one is not, since ct.py run deletes it."""
+
+    def test_the_helper_hash_covers_a_tracked_compiled_helper_on_disk_and_in_git(self):
+        import subprocess
+        env = {**os.environ, 'GIT_AUTHOR_NAME': 't', 'GIT_AUTHOR_EMAIL': 't@example.test',
+               'GIT_COMMITTER_NAME': 't', 'GIT_COMMITTER_EMAIL': 't@example.test'}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'clickthrough-tests/__pycache__').mkdir(parents=True)
+            (root / '.gitignore').write_text('__pycache__/\n')
+            (root / 'clickthrough-tests/checks.py').write_text(STRICT)
+            compiled = root / 'clickthrough-tests/__pycache__/checks.cpython-311.pyc'
+            compiled.write_bytes(b'strict bytecode')
+            subprocess.run(['git', 'init', '-q'], cwd=root, check=True, env=env)
+            empty = support_digest(root, {})
+            subprocess.run(['git', 'add', '-A'], cwd=root, check=True, env=env)
+            subprocess.run(['git', 'add', '-f', str(compiled)], cwd=root, check=True, env=env)
+            subprocess.run(['git', '-c', 'commit.gpgsign=false', 'commit', '-qm', 'x'], cwd=root, check=True, env=env)
+            head = subprocess.run(['git', 'rev-parse', 'HEAD'], cwd=root, capture_output=True, text=True).stdout.strip()
+            before = support_digest(root, {})
+            self.assertNotEqual(before, empty)
+            self.assertEqual(support_digest_at(root, {}, head), before)
+            compiled.write_bytes(b'weak bytecode')
+            self.assertNotEqual(support_digest(root, {}), before)
+            compiled.write_bytes(b'strict bytecode')
+            # An untracked one beside it, or in a tool cache folder further in, is not a helper.
+            (root / 'clickthrough-tests/__pycache__/other.cpython-311.pyc').write_bytes(b'x')
+            self.assertEqual(support_digest(root, {}), before)
+
 if __name__ == '__main__':
     unittest.main()

@@ -222,16 +222,21 @@ SUPPORT_SKIPPED = GENERATED | TOOL_CACHES | {'.results', 'test-results', 'playwr
 
 def support_files(root, registry=None):
     """Project-relative paths of the test support files, sorted: every file under SUPPORT_DIRS that Git
-    tracks or does not ignore (a plain walk outside Git), except generated output and, given the registry,
-    the `test_file` of any flow."""
+    tracks or does not ignore (a plain walk outside Git), except generated output (but with a compiled file
+    Git tracks in a __pycache__ folder, support_bytecode) and, given the registry, the `test_file` of any
+    flow."""
     root = Path(root).resolve()
     flows = registry.get('flows') if isinstance(registry, dict) else None
     own = {os.path.normpath(f['test_file']) for f in flows or []
            if isinstance(f, dict) and isinstance(f.get('test_file'), str) and f['test_file']}
     result = subprocess.run(['git', '-C', str(root), 'ls-files', '-z', '--cached', '--others', '--exclude-standard',
                              '--', *SUPPORT_DIRS], capture_output=True)
+    tracked = set()
     if result.returncode == 0:
         names = set(os.fsdecode(result.stdout).split('\0')) - {''}
+        listed = subprocess.run(['git', '-C', str(root), 'ls-files', '-z', '--cached', '--', *SUPPORT_DIRS],
+                                capture_output=True)
+        tracked = set(os.fsdecode(listed.stdout).split('\0')) - {''} if listed.returncode == 0 else set()
     else:
         names = set()
         for folder in SUPPORT_DIRS:
@@ -240,8 +245,17 @@ def support_files(root, registry=None):
                 # A linked folder is listed as the link (os.walk does not go into it); link_value hashes it.
                 links = [d for d in dirs if (Path(directory) / d).is_symlink()]
                 names.update(str((Path(directory) / f).relative_to(root)) for f in files + links)
-    return [name for name in sorted(names) if not set(Path(name).parts) & SUPPORT_SKIPPED
+    return [name for name in sorted(names)
+            if (not set(Path(name).parts) & SUPPORT_SKIPPED or (name in tracked and support_bytecode(Path(name).parts)))
             and os.path.normpath(name) not in own and ((root / name).is_symlink() or not (root / name).is_dir())]
+
+
+def support_bytecode(parts):
+    """Whether the path parts name a compiled file in a __pycache__ folder of the tests folders (in no other tool
+    output folder). One Git tracks is a support file: ct.py run leaves it in place (clear_bytecode_caches), and
+    Python run with -E or -I, or a program the test starts, loads it in place of the hashed helper."""
+    return (len(parts) > 2 and parts[0] in SUPPORT_DIRS and parts[-2] == '__pycache__'
+            and parts[-1].endswith('.pyc') and not set(parts[:-2]) & SUPPORT_SKIPPED)
 
 
 def _files_below(root, folder):
@@ -537,7 +551,8 @@ def support_digest_at(root, registry, commit):
             continue
         name = name[len(prefix):]
         parts = Path(name).parts
-        if not parts or parts[0] not in SUPPORT_DIRS or set(parts) & SUPPORT_SKIPPED or os.path.normpath(name) in own:
+        if not parts or parts[0] not in SUPPORT_DIRS or os.path.normpath(name) in own \
+                or (set(parts) & SUPPORT_SKIPPED and not support_bytecode(parts)):
             continue
         mode, kind, sha = (meta.split(' ') + ['', '', ''])[:3]
         if kind == 'blob':
@@ -1206,15 +1221,29 @@ def command_binding(root, command, test_file, interpreters=(), kind=None):
         return reason or (None if same(rest[1:][index]) else f'{rest[1:][index]!r} is what deno runs, not {test_file}')
     if program in ('bash', 'sh', 'zsh'):
         index, reason = script('shell', rest, program)
-        if not reason and same(rest[index]) and os.path.normpath(test_file).endswith('.py'):
+        if not reason and same(rest[index]) and (os.path.normpath(test_file).endswith('.py')
+                                                 or _parses_as_python(root / test_file)):
             # A Python test file a shell runs is a polyglot, which may start Python again with options or
-            # variables that change what code runs (`exec python3 -E "$0"`).
+            # variables that change what code runs (`exec python3 -E "$0"`), whatever its name.
             return f'{program} runs the Python test file {test_file}; run it with python3'
         return reason or (None if same(rest[index]) else f'{rest[index]!r} is what {program} runs, not {test_file}')
     if program in ('ruby', 'perl', 'tsx', 'ts-node'):
         index, reason = script('plain', rest, program)
         return reason or (None if same(rest[index]) else f'{rest[index]!r} is what {program} runs, not {test_file}')
     return f'{words[0]!r} is not one of the accepted test runners'
+
+
+def _parses_as_python(path):
+    """Whether a file reads as a Python program that does something: a shell script rarely does (a polyglot is
+    written to). One of bare words only (`true`, `ls`) is not counted."""
+    import ast
+    try:
+        with open(path, 'rb') as handle:
+            tree = ast.parse(handle.read(), str(path))
+    except (OSError, SyntaxError, ValueError, RecursionError, MemoryError):
+        return False
+    return any(not (isinstance(node, ast.Expr) and isinstance(node.value, (ast.Name, ast.Constant)))
+               for node in tree.body)
 
 
 # The folders a test file's `#!` first line may name its interpreter (or env) in: system folders, not the project.
