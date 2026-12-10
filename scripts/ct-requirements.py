@@ -802,10 +802,11 @@ def make_record(root, data, sources, source, quote, found_by, kind=None, keep_te
                     print(f"ct-requirements: warning: the ticket url looks like it contains {article(found)} {found}; "
                           "not stored", file=sys.stderr)
         title = ticket["title"].strip()
-        title = title if len(title) <= TITLE_MAX else title[:TITLE_MAX - 3].rstrip() + "..."
-        found = privacy_problem(title) if title else None
-        if title and found is None:
-            record["title"] = title
+        short = title if len(title) <= TITLE_MAX else title[:TITLE_MAX - 3].rstrip() + "..."
+        # The full title too: a cut can leave part of an address or number that the pattern no longer matches.
+        found = privacy_problem(title) or privacy_problem(short)
+        if short and found is None:
+            record["title"] = short
         elif found:
             print(f"ct-requirements: warning: the ticket title looks like it contains {article(found)} {found}; "
                   "not stored", file=sys.stderr)

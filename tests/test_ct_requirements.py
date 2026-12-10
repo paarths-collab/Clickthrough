@@ -512,6 +512,20 @@ class TicketTest(Base):
         self.assertNotIn(secret, (self.root / ".clickthrough/requirements.yaml").read_text())
         self.assertEqual(self.ledger()["requirements"][0]["url"], "https://tracker.example/issues/7")
 
+    def test_cutting_a_title_does_not_hide_personal_data_from_the_filter(self):
+        lead = "Export is broken for the customer account of our biggest client "
+        for title, name, part in ((lead + "jane.doe@bigclient.example.com since Monday", "email address", "jane.doe"),
+                                  ("x" * 68 + " +44 20 7946 0958 please call", "phone number", "+44"),
+                                  ("x" * 53 + " ghp_" + "a1" * 18, "secret or token", "ghp_")):
+            with self.subTest(name=name):
+                (self.root / ".clickthrough/requirements.yaml").unlink(missing_ok=True)
+                self.write(".ct-intake/issues.json", json.dumps([dict(self.GH[0], title=title)]))
+                out = self.add("Archiving must work for team owners.", "ticket:.ct-intake/issues.json#12")
+                self.assertIn(f"{name}; not stored", out.stderr)
+                self.assertNotIn("title", self.ledger()["requirements"][0])
+                self.assertNotIn(part, out.stdout + out.stderr)
+                self.assertNotIn(part, (self.root / ".clickthrough/requirements.yaml").read_text())
+
     def test_requote_with_keep_text_on_a_ticket_record_warns(self):
         source = "ticket:.ct-intake/issues.json#12"
         self.add("Archiving must work for team owners.", source)
