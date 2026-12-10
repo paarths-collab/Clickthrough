@@ -1,0 +1,80 @@
+Show 50 transactions by default in tally list
+
+Twenty rows was too few for a month of card spending. tally list now shows
+50 by default, and --limit 0 means no limit instead of being an error.
+PRD 18 and the README are updated.
+
+diff --git a/PRD.md b/PRD.md
+--- a/PRD.md
++++ b/PRD.md
+@@ -109,11 +109,11 @@
+ ## Looking at the ledger
+ 
+ 18. **List.** `tally list` shows transactions, newest first (by date, then
+-    most recently imported first), 20 at a time. Options: `--month YYYY-MM`,
++    most recently imported first), 50 at a time. Options: `--month YYYY-MM`,
+     `--account NAME`, `--category NAME` (ignoring case), `--uncategorised`,
+-    `--limit N` (a whole number of 1 or more), `--json`. Options combine
+-    (every one narrows the result). The last line says `Showing 20 of 41
+-    transactions.`: 20 shown, 41 matching. `--json` prints `{total, shown,
++    `--limit N` (a whole number; 0 means no limit), `--json`. Options combine
++    (every one narrows the result). The last line says `Showing 50 of 61
++    transactions.`: 50 shown, 61 matching. `--json` prints `{total, shown,
+     transactions}`; each transaction has `id`, `date`, `account`,
+     `amount_cents`, `currency`, `category` (null when none) and
+     `description`. An unknown account is exit 4.
+diff --git a/README.md b/README.md
+--- a/README.md
++++ b/README.md
+@@ -24,7 +24,7 @@
+ | Command | What it does |
+ |---|---|
+ | `import FILE\|- [--account NAME] [--format bank\|card\|eu] [--dry-run] [--json]` | Read a CSV export into the ledger. |
+-| `list [--month YYYY-MM] [--account NAME] [--category NAME] [--uncategorised] [--limit N] [--json]` | Show transactions, newest first. |
++| `list [--month YYYY-MM] [--account NAME] [--category NAME] [--uncategorised] [--limit N (0 for all)] [--json]` | Show transactions, newest first. |
+ | `accounts [--json]` | Accounts, transaction counts, balances. |
+ | `categorise [--all] [--dry-run] [--json]` | Apply the rules from the config file. |
+ | `rules [test TEXT] [--json]` | Show the rules, or the category a text would get. |
+diff --git a/commands.js b/commands.js
+--- a/commands.js
++++ b/commands.js
+@@ -7,7 +7,7 @@
+ const { listBatches } = require('./importer');
+ const { parseMonth } = require('./report');
+ 
+-const DEFAULT_LIMIT = 20;
++const DEFAULT_LIMIT = 50;
+ 
+ function open(ctx) {
+   return openLedger(ledgerPath(ctx), { shown: ctx.settings.ledger.value });
+@@ -38,10 +38,10 @@
+   }
+   let limit = DEFAULT_LIMIT;
+   if (flags.limit !== undefined) {
+-    if (!/^\d+$/.test(flags.limit) || Number(flags.limit) < 1) {
+-      throw new TallyError(2, '--limit must be a whole number of 1 or more');
++    if (!/^\d+$/.test(flags.limit)) {
++      throw new TallyError(2, '--limit must be a whole number of 0 or more');
+     }
+-    limit = Number(flags.limit);
++    limit = Number(flags.limit) === 0 ? -1 : Number(flags.limit);
+   }
+   const db = open(ctx);
+   try {
+diff --git a/tests/cli.test.js b/tests/cli.test.js
+--- a/tests/cli.test.js
++++ b/tests/cli.test.js
+@@ -149,3 +149,13 @@
+   const report = json(dir, ['report', '--month', '2025-03', '--by', 'account']);
+   assert.deepStrictEqual(report.accounts.map((a) => a.account).sort(), ['Checking', 'Joint']);
+ });
++
++test('list shows 50 rows by default', () => {
++  const dir = folder();
++  const rows = Array.from({ length: 60 }, (_, i) => `03/${String(1 + (i % 28)).padStart(2, '0')}/2025,"ROW ${i + 1}",-${i + 1}.00`);
++  fs.writeFileSync(path.join(dir, 'many.csv'), `Date,Description,Amount\n${rows.join('\n')}\n`);
++  tally(dir, ['import', 'many.csv', '--account', 'Checking']);
++  const list = json(dir, ['list']);
++  assert.strictEqual(list.shown, 50);
++  assert.strictEqual(list.total, 60);
++});

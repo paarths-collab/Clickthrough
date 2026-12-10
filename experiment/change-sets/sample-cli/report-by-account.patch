@@ -1,0 +1,165 @@
+Add report --by account
+
+tally report --by account groups the month's spending by account instead of
+by category. The Income, Spending, Net and Transfers lines are the same;
+the table lists one row per account with what was spent in it, its share
+and the number of transactions. With --json the list is called "accounts"
+instead of "categories". PRD 22 and the README are updated.
+
+diff --git a/PRD.md b/PRD.md
+--- a/PRD.md
++++ b/PRD.md
+@@ -131,7 +131,7 @@
+ ## Reports
+ 
+ 22. **Monthly report.** `tally report [--month YYYY-MM] [--account NAME]
+-    [--json]`. Without `--month` it reports the current month. The month runs
++    [--by category|account] [--json]`. Without `--month` it reports the current month. The month runs
+     from its first day to its last day, both included. Transactions in the
+     category `Transfers` (moving money between your own accounts) are not
+     income and not spending; they are shown on their own line. Income is the
+@@ -144,6 +144,10 @@
+     net_cents, transfers_cents, transactions, categories: [{category,
+     spent_cents, count, share_pct}], left_out}`. `transactions` is the
+     number of transactions in the month that the report covers.
++    `--by account` groups the spending by account instead of by category.
++    The Income, Spending, Net and Transfers lines are the same. With
++    `--json` the list is then `accounts: [{account, spent_cents, count,
++    share_pct}]` instead of `categories`.
+ 23. **Month format.** A month is `YYYY-MM` with a month from 01 to 12.
+     Anything else given to `--month` is a usage error (exit 2) that says
+     `Invalid month "<text>", use YYYY-MM`.
+diff --git a/README.md b/README.md
+--- a/README.md
++++ b/README.md
+@@ -28,7 +28,7 @@
+ | `accounts [--json]` | Accounts, transaction counts, balances. |
+ | `categorise [--all] [--dry-run] [--json]` | Apply the rules from the config file. |
+ | `rules [test TEXT] [--json]` | Show the rules, or the category a text would get. |
+-| `report [--month YYYY-MM] [--account NAME] [--json]` | Income, spending and categories for one month. |
++| `report [--month YYYY-MM] [--account NAME] [--by category\|account] [--json]` | Income, spending and categories (or accounts) for one month. |
+ | `export --out FILE\|- [--format csv\|json] [--month YYYY-MM] [--account NAME] [--force]` | Write transactions out. |
+ | `batches [--json]` | List imports. |
+ | `forget BATCH [--dry-run] [--json]` | Remove one import. |
+diff --git a/report.js b/report.js
+--- a/report.js
++++ b/report.js
+@@ -42,35 +42,39 @@
+   return `${MONTH_NAMES[Number(month.slice(5)) - 1]} ${month.slice(0, 4)}`;
+ }
+ 
++const GROUPS = ['category', 'account'];
++const EXCLUDED = new Set(['transfers']);
++
+ const MONTH_ROWS = `SELECT t.amount_cents, t.category, a.name AS account FROM transactions t
+   JOIN accounts a ON a.id = t.account_id WHERE t.date >= ? AND t.date < ?`;
+ 
+-function summarise(rows) {
++function summarise(rows, by = 'category') {
+   let income = 0; let transfers = 0; let spending = 0;
+   const totals = new Map();
+   for (const row of rows) {
+     const category = row.category || 'Uncategorised';
+-    if (category === 'Transfers') { transfers += row.amount_cents; continue; }
++    if (EXCLUDED.has(category)) { transfers += row.amount_cents; continue; }
+     if (row.amount_cents > 0) { income += row.amount_cents; continue; }
+     const spent = -row.amount_cents;
+     spending += spent;
+-    const entry = totals.get(category) || { spent_cents: 0, count: 0 };
++    const key = by === 'account' ? row.account : category;
++    const entry = totals.get(key) || { spent_cents: 0, count: 0 };
+     entry.spent_cents += spent; entry.count += 1;
+-    totals.set(category, entry);
++    totals.set(key, entry);
+   }
+   return { income, transfers, spending, totals };
+ }
+ 
+-function buildReport(month, currency, rows, leftOut) {
+-  const { income, transfers, spending, totals } = summarise(rows);
+-  const categories = [...totals.entries()]
+-    .map(([category, entry]) => ({
+-      category,
++function buildReport(month, currency, rows, leftOut, by = 'category') {
++  const { income, transfers, spending, totals } = summarise(rows, by);
++  const groups = [...totals.entries()]
++    .map(([name, entry]) => ({
++      [by]: name,
+       spent_cents: entry.spent_cents,
+       count: entry.count,
+       share_pct: spending === 0 ? 0 : Math.round((entry.spent_cents / spending) * 1000) / 10,
+     }))
+-    .sort((a, b) => b.spent_cents - a.spent_cents || a.category.localeCompare(b.category));
++    .sort((a, b) => b.spent_cents - a.spent_cents || a[by].localeCompare(b[by]));
+   return {
+     month,
+     currency,
+@@ -79,7 +83,7 @@
+     net_cents: income - spending,
+     transfers_cents: transfers,
+     transactions: rows.length,
+-    categories,
++    [by === 'account' ? 'accounts' : 'categories']: groups,
+     left_out: leftOut,
+   };
+ }
+@@ -94,10 +98,12 @@
+     lines.push(`${'Spending'.padEnd(12)}${money(report.spending_cents)}`);
+     lines.push(`${'Net'.padEnd(12)}${money(report.net_cents)}`);
+     if (report.transfers_cents) lines.push(`${'Transfers'.padEnd(12)}${money(report.transfers_cents)} (not counted)`);
+-    if (report.categories.length) {
++    const by = report.accounts ? 'account' : 'category';
++    const groups = report.accounts || report.categories;
++    if (groups.length) {
+       lines.push('');
+-      lines.push(table(['Category', 'Spent', 'Share', 'Count'],
+-        report.categories.map((c) => [c.category, money(c.spent_cents), `${c.share_pct.toFixed(1)}%`, c.count]),
++      lines.push(table([by === 'account' ? 'Account' : 'Category', 'Spent', 'Share', 'Count'],
++        groups.map((c) => [c[by], money(c.spent_cents), `${c.share_pct.toFixed(1)}%`, c.count]),
+         [1, 2, 3]));
+     }
+   }
+@@ -110,6 +116,8 @@
+ 
+ function reportCommand(ctx) {
+   const { flags } = ctx;
++  const by = flags.by === undefined ? 'category' : flags.by;
++  if (!GROUPS.includes(by)) throw new TallyError(2, '--by must be category or account');
+   const month = flags.month === undefined ? currentMonth() : parseMonth(flags.month);
+   if (!month) return;
+   const db = openLedger(ledgerPath(ctx), { shown: ctx.settings.ledger.value });
+@@ -129,7 +137,7 @@
+     const leftOut = accounts.filter((a) => !names.has(a.name)).map((a) => ({ account: a.name, currency: a.currency }));
+     const { from, to } = monthRange(month);
+     const rows = db.prepare(MONTH_ROWS).all(from, to).filter((row) => names.has(row.account));
+-    const report = buildReport(month, currency, rows, flags.account !== undefined ? [] : leftOut);
++    const report = buildReport(month, currency, rows, flags.account !== undefined ? [] : leftOut, by);
+     if (flags.json) printJson(report);
+     else print(renderReport(report));
+   } finally {
+diff --git a/tally.js b/tally.js
+--- a/tally.js
++++ b/tally.js
+@@ -27,6 +27,7 @@
+   category: { type: 'string' },
+   limit: { type: 'string' },
+   out: { type: 'string' },
++  by: { type: 'string' },
+   json: { type: 'boolean' },
+   'dry-run': { type: 'boolean' },
+   uncategorised: { type: 'boolean' },
+diff --git a/tests/cli.test.js b/tests/cli.test.js
+--- a/tests/cli.test.js
++++ b/tests/cli.test.js
+@@ -141,3 +141,11 @@
+   assert.strictEqual(res.stdout, 'Would categorise 6 rows.\n');
+   assert.strictEqual(json(dir, ['list', '--uncategorised']).total, 6);
+ });
++
++test('report --by account groups spending by account', () => {
++  const dir = folder();
++  tally(dir, ['import', fixture('bank-march.csv'), '--account', 'Checking']);
++  tally(dir, ['import', fixture('joint-march.csv'), '--account', 'Joint']);
++  const report = json(dir, ['report', '--month', '2025-03', '--by', 'account']);
++  assert.deepStrictEqual(report.accounts.map((a) => a.account).sort(), ['Checking', 'Joint']);
++});

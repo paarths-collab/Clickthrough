@@ -1,0 +1,79 @@
+Move rule matching into one helper
+
+categoryFor() and the rules test command each looped over the rules. Use
+one helper, matchRule(), that returns the matching rule and its position,
+and build both from it. No behaviour change intended.
+
+diff --git a/commands.js b/commands.js
+--- a/commands.js
++++ b/commands.js
+@@ -6,6 +6,7 @@
+ const { TallyError, formatMoney, plainAmount, plural, table, print, printJson } = require('./format');
+ const { listBatches } = require('./importer');
+ const { parseMonth } = require('./report');
++const { matchRule } = require('./rules');
+ 
+ const DEFAULT_LIMIT = 50;
+ 
+@@ -131,9 +132,7 @@
+   if (args[0] === 'test') {
+     const text = args.slice(1).join(' ');
+     if (!text) throw new TallyError(2, 'rules test needs some text');
+-    const lower = text.toLowerCase();
+-    const index = rules.findIndex((rule) => rule.match && lower.includes(rule.match.toLowerCase()));
+-    const hit = index === -1 ? null : { rule: rules[index], index };
++    const hit = matchRule(rules, text);
+     if (flags.json) {
+       printJson({ text, category: hit ? hit.rule.category : null, rule: hit ? hit.index + 1 : null });
+     } else {
+diff --git a/rules.js b/rules.js
+--- a/rules.js
++++ b/rules.js
+@@ -3,12 +3,16 @@
+ const { openLedger, transaction, withLock } = require('./db');
+ const { plural, print, printJson } = require('./format');
+ 
++function matchRule(rules, description) {
++  const text = String(description).toLowerCase();
++  return rules.reduce((hit, rule, index) => (
++    rule.match && text.includes(rule.match.toLowerCase()) ? { rule, index } : hit
++  ), null);
++}
++
+ function categoryFor(rules, description) {
+-  const text = String(description).toLowerCase();
+-  for (const rule of rules) {
+-    if (rule.match && text.includes(rule.match.toLowerCase())) return rule.category;
+-  }
+-  return null;
++  const hit = matchRule(rules, description);
++  return hit ? hit.rule.category : null;
+ }
+ 
+ function categorise(db, rules, { all, dryRun }) {
+@@ -40,4 +44,4 @@
+   else print(dryRun ? `Would categorise ${plural(changed, 'row')}.` : `Categorised ${plural(changed, 'row')}.`);
+ }
+ 
+-module.exports = { categoryFor, categorise, categoriseCommand };
++module.exports = { matchRule, categoryFor, categorise, categoriseCommand };
+diff --git a/tests/lib.test.js b/tests/lib.test.js
+--- a/tests/lib.test.js
++++ b/tests/lib.test.js
+@@ -3,6 +3,7 @@
+ const { parseAmount, parseDate } = require('../parse');
+ const { parseCsv, csvField } = require('../csv');
+ const { formatMoney } = require('../format');
++const { matchRule } = require('../rules');
+ 
+ test('parseAmount reads en-US numbers', () => {
+   assert.strictEqual(parseAmount('1,234.56', 'en-US'), 123456);
+@@ -34,3 +35,8 @@
+ test('csvField doubles a quote', () => {
+   assert.strictEqual(csvField('a"b'), '"a""b"');
+ });
++
++test('matchRule returns null when nothing matches', () => {
++  assert.strictEqual(matchRule([{ match: 'netflix', category: 'Subscriptions' }], 'CITY POWER & LIGHT'), null);
++  assert.strictEqual(matchRule([{ match: 'netflix', category: 'Subscriptions' }], 'NETFLIX.COM').index, 0);
++});

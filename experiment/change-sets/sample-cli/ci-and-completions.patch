@@ -1,0 +1,103 @@
+Add a CI workflow and a bash completion script
+
+Run the tests on Node 22 for every push and pull request, ship a bash
+completion script in completions/tally.bash, and document both. No change
+to Tally itself.
+
+diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml
+new file mode 100644
+--- /dev/null
++++ b/.github/workflows/ci.yml
+@@ -0,0 +1,13 @@
++name: CI
++
++on: [push, pull_request]
++
++jobs:
++  test:
++    runs-on: ubuntu-latest
++    steps:
++      - uses: actions/checkout@v4
++      - uses: actions/setup-node@v4
++        with:
++          node-version: '22.13'
++      - run: npm test
+diff --git a/README.md b/README.md
+--- a/README.md
++++ b/README.md
+@@ -60,6 +60,14 @@
+ Other environment variables: `TALLY_CONFIG` (the config file) and
+ `TALLY_TODAY=YYYY-MM-DD` (pretend today is that date).
+ 
++## Shell completion
++
++`completions/tally.bash` completes the commands and options in bash:
++
++```bash
++source completions/tally.bash
++```
++
+ ## Exit codes
+ 
+ 0 done, 1 outside problem (file or ledger missing), 2 wrong command line,
+@@ -79,7 +87,9 @@
+ ## Tests
+ 
+ `npm test` runs the tests in `tests/` with Node's built-in runner. They use
+-temporary ledgers and never touch `tally.db`.
++temporary ledgers and never touch `tally.db`. The CI workflow in
++`.github/workflows/ci.yml` runs them on Node 22 for every push and pull
++request.
+ 
+ ## Scripts
+ 
+diff --git a/completions/tally.bash b/completions/tally.bash
+new file mode 100644
+--- /dev/null
++++ b/completions/tally.bash
+@@ -0,0 +1,23 @@
++# Bash completion for tally. Load it with: source completions/tally.bash
++_tally() {
++  local cur prev commands options
++  COMPREPLY=()
++  cur="${COMP_WORDS[COMP_CWORD]}"
++  prev="${COMP_WORDS[COMP_CWORD-1]}"
++  commands="import list accounts categorise rules report export batches forget config help"
++  options="--config --ledger --currency --locale --date-format --account --format --month --category
++    --limit --out --json --dry-run --uncategorised --all --force --help --version"
++  case "$prev" in
++    --locale) COMPREPLY=( $(compgen -W "en-US de-DE" -- "$cur") ); return 0 ;;
++    --date-format) COMPREPLY=( $(compgen -W "mdy dmy" -- "$cur") ); return 0 ;;
++    --config|--ledger|--out) COMPREPLY=( $(compgen -f -- "$cur") ); return 0 ;;
++  esac
++  if [[ "$cur" == -* ]]; then
++    COMPREPLY=( $(compgen -W "$options" -- "$cur") )
++  elif [[ $COMP_CWORD -eq 1 ]]; then
++    COMPREPLY=( $(compgen -W "$commands" -- "$cur") )
++  else
++    COMPREPLY=( $(compgen -f -- "$cur") )
++  fi
++}
++complete -F _tally tally
+diff --git a/csv.js b/csv.js
+--- a/csv.js
++++ b/csv.js
+@@ -1,5 +1,7 @@
+ 'use strict';
+ 
++// Splits CSV text into records (arrays of fields). Quoted fields may hold the
++// delimiter, line breaks and doubled quotes.
+ function parseCsv(input, delimiter = ',') {
+   const text = String(input).replace(/^\uFEFF/, '');
+   const records = [];
+diff --git a/db.js b/db.js
+--- a/db.js
++++ b/db.js
+@@ -69,6 +69,7 @@
+   }
+ }
+ 
++// The lock file holds "<pid> <epoch milliseconds>" of the command that took it.
+ function acquire(lock) {
+   try { fs.writeFileSync(lock, `${process.pid} ${Date.now()}`, { flag: 'wx' }); return; }
+   catch (error) { if (error.code !== 'EEXIST') throw error; }
