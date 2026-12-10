@@ -89,6 +89,7 @@ def registry_defaults(entries):
             'project_ids': [e['id'] for e in entries]}
 
 
+LANGFUSE_PATTERNS = [r'/api/public/(?:otel|v2/observations|v3/scores|scores|projects|health)', r'langfuse\.env']
 ENTRIES = registered()
 REGISTRY = registry_defaults(ENTRIES)
 # Key file name -> 'first' (a first-audit key) or 'sets' (a change-set key).
@@ -99,8 +100,9 @@ DEFAULTS = {
     'forbidden_roots': ['{pack}', '~/.claude/projects', '~/.claude/skills', '~/.claude/plugins',
                         '~/.claude/CLAUDE.md', '~/.codex/sessions'],
     # Regular expressions (case ignored) that must not occur in any tool input or tool result.
-    # The registry adds every project's verify scripts and change-set folder.
-    'forbidden_patterns': REGISTRY['forbidden_patterns'],
+    # The registry adds every project's verify scripts and change-set folder. The last two are the
+    # Langfuse API and its key file (docs/benchmark-langfuse.md): the store of every run's transcript.
+    'forbidden_patterns': REGISTRY['forbidden_patterns'] + LANGFUSE_PATTERNS,
     # Regular expressions (case ignored) for addresses that hold the answers: checked on every URL and
     # on every tool input (a `git clone` or `gh` command names the repository without a URL).
     'forbidden_urls': [r'github\.com[/:]paarths-collab/', r'githubusercontent\.com/paarths-collab/',
