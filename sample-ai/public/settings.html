@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Settings - Deskmate</title><link rel="stylesheet" href="/style.css"></head>
+<body>
+<aside id="sidebar"></aside>
+<main>
+  <h1>Settings</h1>
+  <form id="form">
+    <label for="max-days">People can book this many days ahead</label>
+    <input type="number" id="max-days" min="0">
+    <label for="weekly-limit">Bookings per person per week (Monday to Sunday)</label>
+    <input type="number" id="weekly-limit" min="0">
+    <label for="release-after">Release a booking nobody checked in for after this many minutes</label>
+    <input type="number" id="release-after" min="0">
+    <div><button type="submit">Save settings</button></div>
+  </form>
+  <p id="msg" class="msg"></p>
+</main>
+<script src="/app.js"></script>
+<script>
+(async () => {
+  const user = await requireLogin();
+  renderSidebar(user);
+  if (user.role !== 'admin') return noAccess();
+  const res = await api('GET', '/api/settings');
+  $('max-days').value = res.data.max_days_ahead;
+  $('weekly-limit').value = res.data.weekly_limit;
+  $('release-after').value = res.data.release_after_minutes;
+
+  $('form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const save = await api('PUT', '/api/settings', {
+      max_days_ahead: Number($('max-days').value),
+      weekly_limit: Number($('weekly-limit').value),
+      release_after_minutes: Number($('release-after').value),
+    });
+    if (!save.ok) return say('msg', save.data.error || 'Could not save settings.', 'error');
+    say('msg', 'Settings saved.', 'ok');
+  });
+})();
+</script>
+</body>
+</html>

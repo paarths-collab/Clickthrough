@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Help - Deskmate</title><link rel="stylesheet" href="/style.css"></head>
+<body>
+<aside id="sidebar"></aside>
+<main>
+  <h1>Help</h1>
+  <p class="muted">Tips from people at your company. The assistant answers "how do I ..." questions from them.</p>
+  <div id="tips"></div>
+  <h2>Add a tip</h2>
+  <form id="tip-form">
+    <label for="tip-title">Title</label>
+    <input type="text" id="tip-title">
+    <label for="tip-body">Tip</label>
+    <textarea id="tip-body" placeholder='End with Try: "a question for the assistant" to show what it answers.'></textarea>
+    <button type="submit">Add tip</button>
+  </form>
+  <p id="msg" class="msg"></p>
+</main>
+<script src="/app.js"></script>
+<script>
+async function load() {
+  const res = await api('GET', '/api/tips');
+  $('tips').innerHTML = res.data.tips.map((t) =>
+    `<div class="tip"><h3>${esc(t.title)}</h3><div>${esc(t.body)}</div><div class="muted">${esc(t.author)}</div></div>`).join('')
+    || '<p class="muted">No tips yet.</p>';
+}
+
+(async () => {
+  const user = await requireLogin();
+  renderSidebar(user);
+  $('tip-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const res = await api('POST', '/api/tips', { title: $('tip-title').value, body: $('tip-body').value });
+    if (!res.ok) return say('msg', res.data.error || 'Could not add the tip.', 'error');
+    say('msg', 'Tip added.', 'ok');
+    $('tip-title').value = '';
+    $('tip-body').value = '';
+    load();
+  });
+  load();
+})();
+</script>
+</body>
+</html>

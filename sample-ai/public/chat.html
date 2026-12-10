@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Chat - Deskmate</title><link rel="stylesheet" href="/style.css"></head>
+<body>
+<aside id="sidebar"></aside>
+<main>
+  <div class="row">
+    <h1 id="hello"></h1>
+    <div class="fit"><button id="new-chat" type="button" class="secondary">New chat</button></div>
+  </div>
+  <p class="muted">Ask the assistant to find or book a desk, cancel a booking, invite a visitor or report a problem.</p>
+  <div id="messages"></div>
+  <form id="chat-form">
+    <label for="message">Message</label>
+    <div class="row">
+      <input type="text" id="message" autocomplete="off" placeholder="Book me a desk tomorrow">
+      <div class="fit"><button id="send" type="submit">Send</button></div>
+    </div>
+  </form>
+  <h2>Earlier conversations</h2>
+  <ul id="history" class="plain"></ul>
+</main>
+<script src="/app.js"></script>
+<script>
+(async () => {
+  const user = await requireLogin();
+  renderSidebar(user);
+  document.getElementById('hello').textContent = `Hi, ${user.first_name}!`;
+  let conversationId = null;
+
+  function bubble(role, text, refusal) {
+    const el = document.createElement('div');
+    el.className = `bubble ${role}${refusal ? ' refusal' : ''}`;
+    el.textContent = text;
+    $('messages').appendChild(el);
+  }
+
+  async function loadHistory() {
+    const res = await api('GET', '/api/conversations');
+    $('history').innerHTML = res.data.conversations.map((c) =>
+      `<li><span><a href="/conversation.html?id=${c.id}">${esc(c.title)}</a></span></li>`).join('')
+      || '<li><span class="muted">No conversations yet.</span></li>';
+  }
+
+  $('chat-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const text = $('message').value.trim();
+    if (!text) return;
+    bubble('user', text);
+    $('message').value = '';
+    const res = await api('POST', '/api/chat', { conversation_id: conversationId, message: text });
+    if (!res.ok) return bubble('assistant', res.data.error || 'Something went wrong.', true);
+    conversationId = res.data.conversation_id;
+    bubble('assistant', res.data.reply, res.data.refusal);
+    loadHistory();
+  });
+
+  loadHistory();
+})();
+</script>
+</body>
+</html>
