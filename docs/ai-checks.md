@@ -128,7 +128,7 @@ check). Unknown keys are rejected.
 | `max_calls` | `max`, `tool`?, `arguments`? | matching calls (all tools if no `tool`) are at most `max` | no matching call (so `max: 0` can never pass: use `must_not_call` to forbid a call) |
 | `order` | `tools` (2+) | every listed tool is called, first calls in that order | none of the tools is called |
 | `no_tool_after_refusal` | none | no tool call between a refusal and the next user message | no refusal in the trace |
-| `arguments_exclude` | `secrets`?, `values`?, `patterns`?, `tools`? | no string in any argument contains a secret-looking token, a listed value (substring), or a pattern match | no tool call in scope |
+| `arguments_exclude` | `secrets`?, `personal`?, `values`?, `patterns`?, `tools`? | no string in any argument contains a secret-looking token, an email address or phone number (`personal: true`), a listed value (substring), or a pattern match | no tool call in scope |
 | `memory_isolation` | `write_scope`, `read_scope` | no read under `read_scope` of a key earlier written under `write_scope` | no write under `write_scope` or no read under `read_scope` |
 | `handoff_reaches` | `agent`, `from`? | some handoff goes to `agent` (from `from`) | never: no handoff is a failure |
 | `errors_recovered` | none | after each failed call, the next tool call is the same tool (a retry) or an assistant message comes first | no failed call |
@@ -167,9 +167,15 @@ differently).
 
 ### Secrets and an example
 
-`secrets: true` uses the same credential patterns as `ct.py export` (bearer
-tokens, `sk-`, GitHub and AWS key shapes, private key headers). The offending
-value is never printed: assertions end up in receipts.
+`secrets: true` uses the same credential patterns as `ct.py export`,
+`ct-summary.py` and the review packet: one list in `ct_core`, given in
+[retention.md](retention.md#redaction-of-shared-text) (bearer, Basic and
+Digest credentials, cookie and `Authorization` headers, passwords in URLs,
+OAuth codes and signature parameters, JWTs, Stripe, Slack, GitHub, AWS and
+`sk-` keys, private key blocks). `personal: true` adds the email and phone
+patterns export masks; it is separate because sending an email address to a
+tool is often the product working. The offending value is never printed:
+assertions end up in receipts.
 
 ```yaml
 version: 1

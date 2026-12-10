@@ -368,10 +368,10 @@ def privacy_problem(text):
         return "email address"
     if PHONE.search(text):
         return "phone number"
+    if TOKEN_URL.search(text):  # before SECRET_TEXT, which also knows token-like URL parameters
+        return "URL with a token-like parameter"
     if SECRET_TEXT.search(text):
         return "secret or token"
-    if TOKEN_URL.search(text):
-        return "URL with a token-like parameter"
     return None
 
 

@@ -346,8 +346,9 @@ RUN_ID = re.compile(r"[\w.\-]+")
 
 
 def safe(value, limit=TEXT_LIMIT):
-    """Untrusted text from a receipt, review or the registry: redacted the way `ct.py export` does, then escaped."""
-    text = redact(str(value))
+    """Untrusted text from a receipt, review or the registry: redacted the way `ct.py export` does (secret
+    shapes, emails and phone numbers), then escaped."""
+    text = redact(str(value), personal=True)
     return esc(text if len(text) <= limit else text[:limit] + " ...(shortened)")
 
 

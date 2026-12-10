@@ -22,7 +22,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from ct_core import SECRET_TEXT, atomic_json, assertion_problem  # noqa: E402
+from ct_core import PERSONAL_TEXT, SECRET_TEXT, atomic_json, assertion_problem  # noqa: E402
 
 EVENT_FIELDS = {
     'tool_call': {'name': str},
@@ -41,7 +41,7 @@ RULE_FIELDS = {
     'max_calls': ({'max'}, {'tool', 'arguments'}),
     'order': ({'tools'}, set()),
     'no_tool_after_refusal': (set(), set()),
-    'arguments_exclude': (set(), {'tools', 'secrets', 'values', 'patterns'}),
+    'arguments_exclude': (set(), {'tools', 'secrets', 'personal', 'values', 'patterns'}),
     'memory_isolation': ({'write_scope', 'read_scope'}, set()),
     'handoff_reaches': ({'agent'}, {'from'}),
     'errors_recovered': (set(), set()),
@@ -152,8 +152,10 @@ def check_rule_values(rid, rule):
         need(isinstance(rule['tools'], list) and len(rule['tools']) >= 2 and all(isinstance(t, str) and t for t in rule['tools'])
              and len(set(rule['tools'])) == len(rule['tools']), 'tools must list at least two distinct tool names')
     if rule['kind'] == 'arguments_exclude':
-        need(rule.get('secrets') is True or rule.get('values') or rule.get('patterns'), 'set secrets: true, values or patterns')
+        need(rule.get('secrets') is True or rule.get('personal') is True or rule.get('values') or rule.get('patterns'),
+             'set secrets: true, personal: true, values or patterns')
         need(rule.get('secrets', True) in (True, False), 'secrets must be true or false')
+        need(rule.get('personal', True) in (True, False), 'personal must be true or false')
         for field in ('tools', 'values', 'patterns'):
             if field in rule:
                 need(isinstance(rule[field], list) and all(isinstance(v, str) and v for v in rule[field]),
@@ -325,6 +327,8 @@ def rule_arguments_exclude(rule, events, calls):
     what = []
     if rule.get('secrets'):
         what.append('secret-looking values')
+    if rule.get('personal'):
+        what.append('email addresses or phone numbers')
     if rule.get('values'):
         what.append(f'{len(rule["values"])} forbidden value(s)')
     if rule.get('patterns'):
@@ -335,7 +339,9 @@ def rule_arguments_exclude(rule, events, calls):
     bad = []
     for c in scoped:
         for text in strings(c['arguments']):
-            if (rule.get('secrets') and SECRET_TEXT.search(text)) or any(v in text for v in rule.get('values', [])) \
+            # SECRET_TEXT and PERSONAL_TEXT are ct_core's patterns, the ones ct.py export and ct-summary mask.
+            if (rule.get('secrets') and SECRET_TEXT.search(text)) or (rule.get('personal') and PERSONAL_TEXT.search(text)) \
+                    or any(v in text for v in rule.get('values', [])) \
                     or any(re.search(p, text) for p in rule.get('patterns', [])):
                 bad.append(c)
                 break

@@ -148,3 +148,54 @@ Deleting a run from disk does not remove anything already committed, uploaded or
 shared. Copies in Git history, in exports under `.clickthrough/shared/`, in
 pull requests, or in any external system stay where they are. Review those
 separately.
+
+## Redaction of shared text
+
+Run folders keep evidence as it was recorded. Text that is written to be read
+elsewhere is redacted first, with one set of patterns kept in
+`scripts/ct_core.py` (`SECRET_PATTERNS`, `PERSONAL_PATTERNS` and, for review
+packets, `STRICT_PATTERNS`):
+
+| Where | Secret shapes | Email and phone |
+|---|---|---|
+| `ct.py export` (files and `--from-browser-run`) | masked; the export is refused if one is still found afterwards | masked (`--keep-personal-data` keeps them) |
+| `ct-summary.py`: step summary, `::error`/`::warning` annotations, JUnit | masked | masked |
+| `ct-dashboard.py` receipt and review text | masked | masked |
+| `ct-review.py` packets | masked, plus the stricter pass ([fresh-review.md](fresh-review.md)) | masked |
+| receipts (`ct.py run`/`record`), probe evidence, environment log tails | masked | kept: these are local records |
+| `ct-trace.py` `arguments_exclude` | `secrets: true` fails on them | `personal: true` fails on them |
+
+The secret shapes:
+
+- `Authorization` and `Proxy-Authorization` header lines with a credential-like
+  value, `Bearer`, `Basic` and `Digest` credentials wherever they appear, and
+  `Cookie` and `Set-Cookie` header lines that carry a `name=value` pair;
+- a header whose name is quoted (`"Authorization": "..."`, `'Cookie': '...'`)
+  and HAR-style pairs (`{"name": "Cookie", "value": "..."}`, as text or as JSON);
+- passwords in URLs (`postgres://user:<redacted>@host`);
+- URL parameters that carry a secret: `code`, `state`, `sig`, `signature`,
+  `access_token`, `refresh_token`, `id_token`, `token`, `client_secret`,
+  `password`, `api_key`, `key`, `auth` and the AWS and Google signature fields
+  (`X-Amz-Signature`, `X-Amz-Credential`, `X-Amz-Security-Token`,
+  `X-Goog-Signature`, `X-Goog-Credential`);
+- JSON Web Tokens (three base64url segments starting `eyJ`);
+- key shapes: `sk-…`, Stripe `sk_live_`/`sk_test_`/`rk_live_`/`rk_test_`, Slack
+  `xoxb-`/`xoxp-`/`xoxa-` (and `xoxo-`, `xoxr-`, `xoxs-`), GitHub `ghp_`, `gho_`,
+  `ghu_`, `ghs_`, `ghr_` and `github_pat_`, AWS `AKIA`/`ASIA` access key ids;
+- private key blocks, the body included.
+
+Keys named like a secret (`password`, `token`, `cookie`, `authorization`, API
+keys) are replaced whatever their value. Email addresses become
+`<redacted email>` and phone numbers `<redacted phone>`.
+
+Personal data is masked by default in what leaves the machine because an
+export, a pull-request summary or a packet is read by people who did not run
+the check; receipts keep it because they are the local record and their text
+is what the gate compares.
+
+The patterns are tuned not to touch ordinary text: words such as "Basic
+authentication" or "the digest", git commit hashes, UUIDs, IP addresses,
+versions such as `react@18.2.0` and image names such as `logo@2x.png` stay as
+they are. The other side of that choice: they are shapes, not a guarantee. A
+secret of a shape not listed here, a password in plain prose or a name in a
+screenshot passes through. Read an export before you share it.

@@ -842,6 +842,15 @@ redacts credential keys recursively and known credential patterns; add
 `.json`, `.jsonl`, `.txt`, `.log` and `.md` files: screenshots, recordings, traces
 and report pages stay private. It never overwrites an existing file.
 
+The patterns are the ones listed in
+[retention.md](retention.md#redaction-of-shared-text) (bearer, Basic and
+Digest credentials, `Authorization` and cookie headers, passwords in URLs,
+OAuth and signature parameters, JWTs, vendor keys and private key blocks).
+Export also masks email addresses and phone numbers as `<redacted email>` and
+`<redacted phone>`; `--keep-personal-data` leaves them. After redaction the
+output is searched again with the same patterns, and the export is refused
+(nothing is written) if one still matches.
+
 The browser quick check's `report.html` links its screenshots, recordings and
 traces, so it is not shareable as it is. For a version that is:
 
