@@ -460,9 +460,8 @@ def main():
     # Before the imports are read, so the receipt records the compiled files that are left.
     left = clear_bytecode_caches(root)
     if left:
-        raise ValueError('could not delete compiled files in __pycache__ folders, which a program the test starts '
-                         'could run instead of the hashed source: ' + ', '.join(left[:5])
-                         + '; delete them and run again')
+        raise ValueError('could not clear files in __pycache__ folders, which a program the test starts could run '
+                         'instead of the hashed source: ' + '; '.join(left[:5]) + '. Nothing was run; fix that and run again')
     # Project files outside the tests folder that the test imports (docs/approved-rules.md): hashed before it runs.
     try:
         imports = test_imports(root, flow.get('test_file'))

@@ -239,9 +239,15 @@ hash. `ct.py run` gives the test (and its command probes) a fresh, empty
 removes it afterwards. A program the test starts with an environment of its
 own (a product started with only `PATH` set) does not get that folder, so
 before the test `ct.py run` also deletes the compiled files in the project's
-`__pycache__` folders that no hash covers: every one Git ignores or does not
-track, except an untracked one Git does not ignore in a `__pycache__` folder
-Git tracks files in, which the product fingerprint covers. Python writes them
+`__pycache__` folders: every `.pyc` Git ignores or does not track, except, in a
+product folder, an untracked one Git does not ignore in a `__pycache__` folder
+Git tracks files in, which the product fingerprint covers. In the tests folder
+and Clickthrough's own folders only the compiled files Git tracks are kept. Names
+are matched in any case (`__PYCACHE__`, `.PYC`), since a filesystem that ignores
+case (the macOS default) opens one for the other. A `__pycache__` that is a link,
+or a linked compiled file in one, is removed (the link only, not what it points
+at), since the files behind it are in no hash; a link Git tracks or the product
+fingerprint covers refuses the run, so make it a plain folder. Python writes them
 again from the source. Either way Python compiles the source the receipt hashed. A
 file it cannot delete refuses the run. Only `.git`, `node_modules`, `.venv`,
 `venv` and `site-packages` folders are skipped, by name: a `pyvenv.cfg` file

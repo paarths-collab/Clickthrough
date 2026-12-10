@@ -241,21 +241,34 @@ def support_files(root, registry=None):
         names = set()
         for folder in SUPPORT_DIRS:
             for directory, dirs, files in os.walk(root / folder):
-                dirs[:] = [d for d in dirs if d not in SUPPORT_SKIPPED]
+                dirs[:] = [d for d in dirs if not support_skipped((d,))]
                 # A linked folder is listed as the link (os.walk does not go into it); link_value hashes it.
                 links = [d for d in dirs if (Path(directory) / d).is_symlink()]
                 names.update(str((Path(directory) / f).relative_to(root)) for f in files + links)
     return [name for name in sorted(names)
-            if (not set(Path(name).parts) & SUPPORT_SKIPPED or (name in tracked and support_bytecode(Path(name).parts)))
+            if (not support_skipped(Path(name).parts) or (name in tracked and support_bytecode(Path(name).parts)))
             and os.path.normpath(name) not in own and ((root / name).is_symlink() or not (root / name).is_dir())]
+
+
+def pycache_name(name):
+    """Whether a folder name is __pycache__ in any case: on a filesystem that ignores case (the macOS default)
+    Python opens __pycache__/m.cpython-311.pyc and gets __PYCACHE__/m.cpython-311.PYC."""
+    return name.lower() == '__pycache__'
+
+
+def support_skipped(parts):
+    """Whether path parts under the tests folders are tool output (SUPPORT_SKIPPED, a __pycache__ folder in
+    any case)."""
+    return bool(set(parts) & SUPPORT_SKIPPED) or any(pycache_name(part) for part in parts)
 
 
 def support_bytecode(parts):
     """Whether the path parts name a compiled file in a __pycache__ folder of the tests folders (in no other tool
-    output folder). One Git tracks is a support file: ct.py run leaves it in place (clear_bytecode_caches), and
-    Python run with -E or -I, or a program the test starts, loads it in place of the hashed helper."""
-    return (len(parts) > 2 and parts[0] in SUPPORT_DIRS and parts[-2] == '__pycache__'
-            and parts[-1].endswith('.pyc') and not set(parts[:-2]) & SUPPORT_SKIPPED)
+    output folder; names in any case). One Git tracks is a support file: ct.py run leaves it in place
+    (clear_bytecode_caches), and Python run with -E or -I, or a program the test starts, loads it in place of the
+    hashed helper."""
+    return (len(parts) > 2 and parts[0] in SUPPORT_DIRS and pycache_name(parts[-2])
+            and parts[-1].lower().endswith('.pyc') and not support_skipped(parts[:-2]))
 
 
 def _files_below(root, folder):
@@ -366,15 +379,19 @@ COMPILED_SUFFIXES = ('.pyc', '.so', '.pyd')
 
 
 def clear_bytecode_caches(root):
-    """Delete the compiled files in the project's __pycache__ folders that no hash covers, so no program the test
-    starts reads one: a product started with an environment of its own (without the run's empty
-    PYTHONPYCACHEPREFIX) or a test run with -E or -I would. Python writes them again from the hashed source.
-    Kept are the files Git tracks (a submodule or nested repository with its own Git) and those the product
-    fingerprint covers (product_files: an untracked one Git does not ignore, in a __pycache__ folder Git tracks
-    files in); deleting one would change the product, or a working tree, while the test runs. An ignored one is
-    deleted wherever it is. Folders that hold installed packages are not entered, by name only (.git,
-    node_modules, .venv, venv, site-packages): a pyvenv.cfg file is one line anyone can write beside product
-    code. Returns the files that could not be deleted."""
+    """Delete the compiled files (.pyc, in any case) in the project's __pycache__ folders (the folder name in any
+    case: a filesystem that ignores case, the macOS default, opens one for the other) that Git does not track and
+    the product fingerprint does not cover, so no program the test starts reads one: a product started with an
+    environment of its own (without the run's empty PYTHONPYCACHEPREFIX) or a test run with -E or -I would. Python
+    writes them again from the hashed source. Kept are the files Git tracks (a submodule or nested repository with
+    its own Git) and those the product fingerprint covers (product_files: in a product folder, an untracked one Git
+    does not ignore, in a __pycache__ folder Git tracks files in); deleting one would change the product, or a
+    working tree, while the test runs. An ignored one is deleted wherever it is, and an untracked one in the tests
+    folders or Clickthrough's own folders. A __pycache__ folder, or a compiled file in one, that is a link (to
+    anywhere) is removed, the link only; one Git tracks or the fingerprint covers is reported, since what it leads
+    to is in no hash. Folders that hold installed packages are not entered, by name only (.git, node_modules,
+    .venv, venv, site-packages): a pyvenv.cfg file is one line anyone can write beside product code. Returns the
+    paths that could not be cleared, each with the reason."""
     root = Path(root).resolve()
 
     def kept_in(repo, prefix, project_root):
@@ -384,23 +401,39 @@ def clear_bytecode_caches(root):
         return {prefix + n for n in tracked | set(product_files(repo, project_root))}
     kept = kept_in(root, '', True)
     left = []
+
+    def remove(path, what):
+        relative = path.relative_to(root).as_posix()
+        if relative in kept:
+            if what:
+                left.append(f'{relative} ({what})')
+            return
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            left.append(f'{relative} (could not be deleted: {exc.strerror or exc})')
     for directory, dirs, files in os.walk(root):
         here = Path(directory)
         if here != root and (here / '.git').exists():
             kept |= kept_in(here, here.relative_to(root).as_posix() + '/', False)
+        in_cache = pycache_name(here.name)
+        # A linked __pycache__ (a folder or a broken link; os.walk does not go into either) sends Python to files
+        # no hash covers, as does a linked compiled file in one.
+        for name in dirs + files:
+            path = here / name
+            if (pycache_name(name) or in_cache and name.lower().endswith('.pyc')) and path.is_symlink():
+                remove(path, 'a link Git tracks or the product fingerprint covers; what it leads to is in no hash, '
+                       'so make it a plain folder or file')
         dirs[:] = [d for d in dirs if d not in ('.git', 'node_modules', '.venv', 'venv', 'site-packages')
                    and not (here / d).is_symlink()]
-        if here.name != '__pycache__':
+        if not in_cache:
             continue
         for name in files:
             path = here / name
-            if name.endswith('.pyc') and path.relative_to(root).as_posix() not in kept:
-                try:
-                    path.unlink()
-                except FileNotFoundError:
-                    pass
-                except OSError:
-                    left.append(path.relative_to(root).as_posix())
+            if name.lower().endswith('.pyc') and not path.is_symlink():
+                remove(path, None)
     return left
 
 
@@ -434,26 +467,37 @@ def _compiled_modules(root, modules):
 
 def _kept_bytecode(root, modules):
     """Project-relative compiled files in a __pycache__ folder for the module paths `modules` (no extension) that
-    ct.py run may leave in place (clear_bytecode_caches): every one in a folder that Git tracks files in (in the
-    project's repository, or in a submodule or nested repository holding that folder)."""
+    ct.py run may leave in place (clear_bytecode_caches keeps those Git tracks and those the product fingerprint
+    covers; read after it, this is what is left): every one on disk in a folder that Git tracks files in (in the
+    project's repository, or in a submodule or nested repository holding that folder), and every one behind a
+    __pycache__ that is a link. Names are compared in any case, as a filesystem that ignores case opens them."""
     folders = {}
     for base in modules:
-        if not base or base.startswith('..') or '__pycache__' in base.split('/') or '.git' in base.split('/'):
+        if not base or base.startswith('..') or '.git' in base.split('/') \
+                or any(pycache_name(part) for part in base.split('/')):
             continue
         head, _, name = base.rpartition('/')
-        folders.setdefault((head + '/' if head else '') + '__pycache__', set()).add(name)
-        folders.setdefault(base + '/__pycache__', set()).add('__init__')
+        folders.setdefault(head, set()).add(name.lower())
+        folders.setdefault(base, set()).add('__init__')
     out = set()
-    for folder, names in sorted(folders.items()):
-        path = Path(root) / folder
-        if not path.is_dir() or path.is_symlink():
+    for parent, names in sorted(folders.items()):
+        try:
+            entries = os.listdir(Path(root) / parent) if parent else os.listdir(root)
+        except OSError:
             continue
-        listed = subprocess.run(['git', '-C', str(path), 'ls-files', '-z', '--cached', '--', '.'], capture_output=True)
-        if listed.returncode != 0 or not any(n and '/' not in n for n in os.fsdecode(listed.stdout).split('\0')):
-            continue
-        for file in os.listdir(path):
-            if file.endswith('.pyc') and file.split('.', 1)[0] in names and (path / file).is_file():
-                out.add(f'{folder}/{file}')
+        for cache in entries:
+            path = Path(root) / parent / cache
+            if not pycache_name(cache) or not path.is_dir():
+                continue
+            folder = (parent + '/' if parent else '') + cache
+            if not path.is_symlink():
+                listed = subprocess.run(['git', '-C', str(path), 'ls-files', '-z', '--cached', '--', '.'],
+                                        capture_output=True)
+                if listed.returncode != 0 or not any(n and '/' not in n for n in os.fsdecode(listed.stdout).split('\0')):
+                    continue
+            for file in os.listdir(path):
+                if file.lower().endswith('.pyc') and file.split('.', 1)[0].lower() in names and (path / file).is_file():
+                    out.add(f'{folder}/{file}')
     return out
 
 
@@ -552,7 +596,7 @@ def support_digest_at(root, registry, commit):
         name = name[len(prefix):]
         parts = Path(name).parts
         if not parts or parts[0] not in SUPPORT_DIRS or os.path.normpath(name) in own \
-                or (set(parts) & SUPPORT_SKIPPED and not support_bytecode(parts)):
+                or (support_skipped(parts) and not support_bytecode(parts)):
             continue
         mode, kind, sha = (meta.split(' ') + ['', '', ''])[:3]
         if kind == 'blob':

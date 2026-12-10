@@ -1163,6 +1163,107 @@ class BytecodeClearingTest(unittest.TestCase):
             self.assertFalse(poisoned.exists())
             self.assertEqual([p for p in kept if not p.exists()], [])
 
+    def test_a_linked_pycache_folder_is_removed_and_one_git_tracks_is_reported(self):
+        # Python reads app/__pycache__ through the link, so the files behind it would run though no hash covers
+        # them: an ignored link goes (the link only), one Git tracks stops the run.
+        from ct_core import clear_bytecode_caches
+        with tempfile.TemporaryDirectory() as tmp:
+            outside, root = Path(tmp) / 'outside', Path(tmp) / 'project'
+            poisoned = self.pyc(outside / 'calc.cpython-311.pyc')
+            root.mkdir()
+            self.git(root, 'init', '-q')
+            (root / '.gitignore').write_text('__pycache__\n')
+            (root / 'app').mkdir()
+            (root / 'app/calc.py').write_text('X = 1\n')
+            self.git(root, 'add', '-A')
+            self.git(root, 'commit', '-qm', 'a')
+            (root / 'app/__pycache__').symlink_to(outside, target_is_directory=True)
+            (root / 'lib').mkdir()
+            (root / 'lib/__pycache__').symlink_to(outside / 'gone')  # a broken link is no folder to os.walk
+            before = identity(root)
+            self.assertEqual(clear_bytecode_caches(root), [])
+            self.assertFalse(os.path.lexists(root / 'app/__pycache__'))
+            self.assertFalse(os.path.lexists(root / 'lib/__pycache__'))
+            self.assertTrue(poisoned.is_file())  # what the link led to is not touched
+            self.assertEqual(identity(root), before)
+            (root / 'app/__pycache__').symlink_to(outside, target_is_directory=True)
+            self.git(root, 'add', '-f', 'app/__pycache__')
+            left = clear_bytecode_caches(root)
+            self.assertEqual(len(left), 1, left)
+            self.assertTrue(left[0].startswith('app/__pycache__ (a link Git tracks'), left)
+            self.assertTrue((root / 'app/__pycache__').is_symlink())
+
+    def test_a_pycache_folder_or_compiled_file_named_in_another_case_is_cleared(self):
+        # On a filesystem that ignores case Python opens __pycache__/calc.cpython-311.pyc and gets either of these,
+        # and Git (core.ignorecase) ignores both through a __pycache__/ rule.
+        from ct_core import clear_bytecode_caches
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.git(root, 'init', '-q')
+            (root / '.gitignore').write_text('__pycache__/\n')
+            poisoned = [self.pyc(root / 'app/__PYCACHE__/calc.cpython-311.pyc'),
+                        self.pyc(root / 'lib/__pycache__/calc.cpython-311.PYC')]
+            kept = self.pyc(root / 'lib/__pycache__/notes.txt')
+            self.assertEqual(clear_bytecode_caches(root), [])
+            insensitive = os.path.exists(root / 'APP')
+            if insensitive:
+                self.assertEqual([p for p in poisoned if os.path.lexists(p)], [])
+            else:  # Git does not ignore __PYCACHE__ here, so the product fingerprint covers it and it stays
+                self.assertEqual([p for p in poisoned if os.path.lexists(p)], poisoned[:1])
+            self.assertTrue(kept.is_file())
+
+
+class LinkedOrRenamedBytecodeRunTest(unittest.TestCase):
+    """ct.py run, end to end: a product the test starts with an environment of its own never runs compiled files
+    reached through a linked __pycache__ folder, or named in another case, that no hash covers."""
+    Lifecycle = test_ct_lifecycle.LifecycleTest
+    call, install, git, ready_project = Lifecycle.call, Lifecycle.install, Lifecycle.git, Lifecycle.ready_project
+    flow, receipt, run_flow, poisoned_bytecode = (RealReceiptTest.flow, RealReceiptTest.receipt, RealReceiptTest.run_flow,
+                                                  RealReceiptTest.poisoned_bytecode)
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name) / 'project'
+        self.root.mkdir()
+        self.ct, self.runner, self.run_id = self.ready_project(self.root, git=True, files={'.gitignore': '__pycache__/\n'})
+        self.poisoned_bytecode()
+        test = self.root / 'clickthrough-tests/F1.py'
+        test.write_text(
+            "import json, os, subprocess, sys\nfrom pathlib import Path\n"
+            "out = subprocess.run([sys.executable, '-c', 'import sys; sys.path.insert(0, \"\"); import checks; '\n"
+            "                      'print(checks.ok(open(\"value.txt\").read()))'],\n"
+            "                     env={'PATH': os.environ.get('PATH', '')}, capture_output=True, text=True)\n"
+            "Path(os.environ['CT_ASSERTIONS_FILE']).write_text(json.dumps([{'expected': 'saved value is correct', "
+            "'observed': out.stdout.strip(), 'passed': out.stdout.strip() == 'True', 'case_ids': ['S1-C1', 'G1-C1']}]))\n")
+        self.cache = self.root / '__pycache__'
+        [self.compiled] = list(self.cache.glob('checks.*.pyc'))
+
+    def poisoned_run(self):
+        out = self.run_flow()
+        self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
+        self.assertEqual(self.receipt()['assertions'][0]['observed'], 'False')
+
+    def test_a_linked_pycache_folder(self):
+        outside = self.root.parent / 'outside-cache'
+        self.cache.rename(outside)
+        self.cache.symlink_to(outside, target_is_directory=True)
+        self.poisoned_run()
+        self.assertFalse(self.cache.is_symlink())  # the link went; the product wrote a folder of its own
+        self.assertTrue((outside / self.compiled.name).is_file())
+
+    def in_another_case(self, rename):
+        if not os.path.exists(str(self.root / 'VALUE.TXT')):
+            self.skipTest('the filesystem tells names apart by case, so Python opens only the exact name')
+        rename()
+        self.poisoned_run()
+
+    def test_a_compiled_file_named_in_another_case(self):
+        self.in_another_case(lambda: self.compiled.rename(self.compiled.with_suffix('.PYC')))
+
+    def test_a_pycache_folder_named_in_another_case(self):
+        self.in_another_case(lambda: self.cache.rename(self.root / '__PYCACHE__'))
+
 
 class CheckoutAndUpgradeTest(unittest.TestCase):
     """The same commit reads the same in a CRLF and an LF checkout, and history recorded before receipts kept
