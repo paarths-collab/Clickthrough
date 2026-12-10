@@ -1,6 +1,7 @@
 """scripts/ct_changes.py: the cheap scan and the exact state that ct-watch and --stop-on-change compare."""
 import os
 from pathlib import Path
+import shutil
 import sys
 import tempfile
 import time
@@ -88,6 +89,45 @@ class QuickScanTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             self.assertIsNone(ct_changes.quick_scan(tmp))
             self.assertIsNone(ct_changes.git_operation(tmp))
+
+
+class SubfolderTest(unittest.TestCase):
+    """A project below the top of its repository: Git names paths from the top, the scan from the project."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        self.top = Path(tmp.name) / 'mono'
+        (self.top / 'app').mkdir(parents=True)
+        self.root = make_project(self.top / 'app')
+        shutil.rmtree(self.root / '.git', onerror=lambda call, path, _: (os.chmod(path, 0o700), call(path)))
+        (self.top / 'outside.txt').write_text('one\n')
+        git(self.top, 'init', '-q')
+        git(self.top, 'add', '-A')
+        git(self.top, 'commit', '-qm', 'base')
+
+    def paths(self, before):
+        return ct_changes.changed_paths(before, ct_changes.quick_scan(self.root), self.root)
+
+    def test_second_edit_of_an_already_modified_file_is_seen(self):
+        bump(self.root / 'src/a.js', 'first\n')
+        before = ct_changes.quick_scan(self.root)
+        (self.root / 'src/a.js').write_text('second, longer\n')
+        self.assertEqual(self.paths(before), ['src/a.js'])
+
+    def test_moved_head_names_the_project_files_only(self):
+        before = ct_changes.quick_scan(self.root)
+        (self.root / 'src/a.js').write_text('committed\n')
+        (self.top / 'outside.txt').write_text('two\n')
+        git(self.top, 'commit', '-qam', 'next')
+        self.assertEqual(self.paths(before), ['src/a.js'])
+
+    def test_runs_folder_and_files_outside_the_project_are_not_seen(self):
+        before = ct_changes.quick_scan(self.root)
+        (self.root / '.clickthrough/runs/r1').mkdir(parents=True)
+        (self.root / '.clickthrough/runs/r1/run.json').write_text('{}\n')
+        (self.top / 'outside.txt').write_text('edited\n')
+        self.assertEqual(self.paths(before), [])
 
 
 class ExactStateTest(unittest.TestCase):

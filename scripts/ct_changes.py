@@ -70,10 +70,15 @@ def _registry_refs(root):
 
 
 def _status_entries(root, depth, prefix=''):
-    """{path: signature} for what `git status` lists in one repository, nested ones included."""
-    listed = _git(root, 'status', '--porcelain=v2', '-z', '--untracked-files=all', '--ignore-submodules=none')
-    if listed.returncode != 0:
+    """{path: signature} for what `git status` lists under `root`, nested repositories included."""
+    # status names paths from the top of the repository, which may be above `root` (a project in a subfolder):
+    # list this folder only, and take its own path off each name.
+    inside = _git(root, 'rev-parse', '--show-prefix')
+    listed = _git(root, 'status', '--porcelain=v2', '-z', '--untracked-files=all', '--ignore-submodules=none',
+                  '--', '.')
+    if inside.returncode != 0 or listed.returncode != 0:
         return None
+    above = len(os.fsdecode(inside.stdout).rstrip('\n'))
     entries = {}
     records = os.fsdecode(listed.stdout).split('\0')
     i = 0
@@ -97,7 +102,7 @@ def _status_entries(root, depth, prefix=''):
             name, line = parts[10], 'unmerged'
         else:
             continue
-        name = name.rstrip('/')
+        name = name[above:].rstrip('/')
         if own_path(name) or (kind == '?' and tool_output(name)):
             continue
         path = Path(root) / name
@@ -131,7 +136,7 @@ def changed_paths(before, after, root=None):
     old, new = before['entries'], after['entries']
     names = {name for name in set(old) | set(new) if old.get(name) != new.get(name)}
     if before['head'] != after['head'] and root is not None:
-        diff = _git(root, 'diff', '--name-only', '-z', before['head'], after['head'], '--')
+        diff = _git(root, 'diff', '--name-only', '--relative', '-z', before['head'], after['head'], '--')
         if diff.returncode == 0:
             names |= set(os.fsdecode(diff.stdout).split('\0')) - {''}
         else:
