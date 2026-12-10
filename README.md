@@ -1,193 +1,177 @@
-<div align="center">
-
 # Clickthrough
 
-**Your tests pass. Does the product actually work for the person using it?**
+**Help your coding agent check whether the product actually works for its users.**
 
-A skill pack that makes AI coding agents test your product the way a real user would:
-every flow, on the real running app, with evidence.
+Clickthrough is a skill pack and local toolkit for Claude Code, Codex and Cursor.
+It guides an agent through mapping user journeys, testing the running product,
+and reporting what passed, what broke, and what it could not verify—with evidence.
 
-Claude Code · Codex · Cursor &nbsp;|&nbsp; any language &nbsp;|&nbsp; web, API, CLI, mobile, desktop, firmware
+[Get started](#get-started) · [Try a browser demo](docs/quickstart.md) · [Documentation](docs/README.md) · [Changelog](CHANGELOG.md)
 
-</div>
+## How it works
 
----
-
-## Why
-
-Agents say "done" when the code looks right. Users find out it isn't.
-**clickthrough** makes the agent stop reading code and start using the product:
-
-1. **Map** everything a user can touch: pages, endpoints, commands, jobs.
-2. **List** every flow, including every route to the same goal.
-3. **Test** each flow against the running app, security included.
-4. **Report** flow by flow, with proof: "tested 42 of 42, 3 broken, here's how".
-
-## Try it and see the evidence
-
-Run the [browser demo](docs/quickstart.md): three seeded failures, the same checks
-against the corrected app, and a local HTML report with screenshots, video,
-traces and before/after results. Then use `ct.py init` and `ct.py check` for your
-own configured journeys. This is a scoped check, not a full release verdict.
-
-## Quick start
-
-**1. Install.** Ask your agent, from your project root:
-
-```bash
-git clone --depth 1 https://github.com/paarths-collab/Clickthrough.git /tmp/clickthrough && bash /tmp/clickthrough/install.sh both .
+```mermaid
+flowchart LR
+    Map["Map pages, endpoints, commands and jobs"] --> Plan["Define journeys and expected outcomes"]
+    Plan --> Review["Person reviews expectations and scope"]
+    Review --> Run["Agent tests the running product"]
+    Run --> Evidence["Save results and evidence"]
+    Evidence --> Verdict["Report readiness and gaps"]
 ```
 
-Commit what it adds and merge it into your default branch.
-It preserves audit records, validates instruction markers, and backs up replaced files. It is safe to run again.
+Use it for a release audit, a feature check, or reproducing a user complaint.
+The audit skills work across web, API, CLI, mobile, desktop and firmware projects;
+your agent needs suitable tools and access to exercise each product. The bundled
+configured browser runner uses Playwright and Chromium.
 
-**2. Ask.** In a new session (not the one that built the product):
+## Choose your starting point
 
-```
-/ct-run auto
-```
-
-That is the Claude Code slash command; `/ct-run` alone stops for your review
-after the map and the flow list. Before a building session says "done", it
-runs `/ct-ready-check`. In other agents, or in words, ask: "Is this project
-ready for real users? Use ct-run. auto"
-
-For a large product, do it in two steps, so you see the whole map before
-any testing starts.
-
-On a small usage plan (or if you don't say), the agent does this by itself:
-it maps everything first, stops, and tells you how big the job is. Set
-`CT_BUDGET` (`small`, `medium`, `large` or `metered`) in the session's
-environment to tell it your budget; the guide has a table mapping Claude,
-ChatGPT/Codex and Cursor plans and seats to these sizes. On `metered`
-(pay per use) it asks for a spending cap first. Every bug it reports comes
-with proof in `.clickthrough/proof/`: a video and trace of the failing flow,
-or a request and response transcript.
-
-*Step 1, discover everything* (stops when the map is done):
-
-```
-Discover every user flow and workflow in this project. Use ct-run discover. auto. Map every page, endpoint, tool and job, and write a workflow card for every goal. Do not test yet.
-
-You may build a local test copy of the product and download the tools it needs (database, auth server, browser), pinned by version. Run only against local or test data; never write to a remote or production database. Put what you need from me in the tester kit.
-```
-
-*Step 2, test everything* (new session; repeat until the report says every flow is tested):
-
-```
-Test the user-flow map. Use ct-run continue. auto. Audit only: do not change product code.
-
-You may build a local test copy of the product and download the tools it needs, pinned by version, and use service doubles for outside services. Run only against local or test data; never write to a remote or production database. Put what you need from me in the tester kit.
-```
-
-Prefer the Claude Code plugin? `/plugin install clickthrough --marketplace paarths-collab/Clickthrough`
-(Claude Code v2.1.275 or later). On an older version use two steps:
-`/plugin marketplace add paarths-collab/Clickthrough`, then
-`/plugin install clickthrough@clickthrough`. The plugin is per person: cloud
-sessions do not load it, so for a team use the install command above.
-With the plugin the commands are also `/clickthrough:ct-run` and
-`/clickthrough:ct-ready-check`.
-
-**Set up before the rename (user-flow-qa, `uf-*` skills)?** Run the install
-again. It moves `.userflow/` to `.clickthrough/` and `userflow-tests/` to
-`clickthrough-tests/`, updates the rules block, and lists the old `uf-*`
-skill folders for you to delete. Environment variables `UF_*` (such as
-`UF_BUDGET`) are now `CT_*`. Plugin users: uninstall `user-flow-qa` and
-install `clickthrough`.
-
-## What you get
-
-| Ask for | Skill |
+| You want to… | Start here |
 |---|---|
-| A full release audit | `ct-run` |
-| A check before the agent says "done" | `ct-ready-check` |
-| Every case of one feature or workflow | `ct-cases` |
-| What other users, roles, keys or agents can reach | `ct-security` |
-| Software issues in the code (swallowed errors, wrong writes, jobs that never catch up, races, config drift) | `ct-code` |
-| Fixes, each proven by a real run | `ct-fix` |
-| A throwaway test copy of your app | `ct-env` |
+| See a working example before installing | [Browser demo](docs/quickstart.md): three planted failures, then the same checks against the corrected app |
+| Audit your own product with an agent | [Install and ask](#get-started) below |
+| Run specific browser journeys | [Configure a browser check](docs/quickstart.md#configure-your-application) |
+| Bring an existing test suite | [Use existing tests as flow evidence](docs/existing-tests.md) |
+| Add a readiness check to CI | [Pull requests and CI](docs/pull-requests.md) |
 
-More in [`skills/`](skills/). Try it on the bundled demo apps with planted bugs:
-[`sample-app/`](sample-app/) (10 bugs) and [`sample-app-hard/`](sample-app-hard/) (25 bugs).
+A passing browser check covers its configured journeys. It is **not a full
+release verdict**.
 
-## Requirements
+## Get started
 
-bash, git and Python 3.11+ to install; PyYAML for the checker and runner.
-The agent picks its own tools to drive your product.
+### 1. Install in your project
 
-
-## Evidence-backed release checks
-
-The runner captures observed assertions and hashes the product, test and evidence.
-The release gate rejects stale evidence, missing coverage and unresolved critical/high
-bugs. Blocked and traced flows are shown separately from executed flows.
-
-What the gate does not judge is whether a test is strong enough. A test edited
-and not rerun, or deleted, leaves stale or missing evidence, so the gate answers
-CANNOT TELL; a weakened test that was rerun and passes gives READY. Weakened
-tests are caught elsewhere: `ct-guard.py` lists changes under protected paths
-(such as `clickthrough-tests/`) against a base revision, `ct-history.py bugs
---fail-on test_changed` flags a changed regression test of a fixed bug, and
-`ct-mutate.py` shows whether a test notices the faults you listed. Receipts
-detect drift, not forgery: someone who rewrites every file consistently is not
-caught locally. The enforcement boundary is the guard run from the base revision
-in CI (the template's `protected-paths` job), with required reviewers on the
-protected paths.
+You need **Git, Bash and Python 3.11+**, plus an agent that can run your app.
+Run this from the root of the project you want to test. It clones the pack's
+`main` branch into a fresh temporary directory and installs support for all
+three agents:
 
 ```bash
+python3 -m venv .venv
+source .venv/bin/activate
+python3 -m pip install 'PyYAML>=6,<7'
+ct_pack_dir="$(mktemp -d)"
+git clone --depth 1 --branch main https://github.com/paarths-collab/Clickthrough.git "$ct_pack_dir"
+bash "$ct_pack_dir/install.sh" both .
 python3 .clickthrough/bin/ct.py doctor
+```
+
+If your project already has a Python environment, activate it and skip creating
+`.venv`. Use the same environment for subsequent commands. `doctor` reports
+missing requirements and the next step; browser dependencies are optional until
+you use the [browser runner](docs/quickstart.md).
+
+The installer adds skills, agent instructions and the `.clickthrough/` toolkit.
+It preserves audit records and backs up replaced files. Review the changes and
+commit the shared setup when you want teammates to use it. See
+[installation options, plugins and upgrades](docs/installation.md).
+
+<details>
+<summary>Prefer the Claude Code plugin?</summary>
+
+```text
+/plugin marketplace add paarths-collab/Clickthrough
+/plugin install clickthrough@clickthrough
+```
+
+Claude Code v2.1.275 or later also supports the one-step command
+`/plugin install clickthrough --marketplace paarths-collab/Clickthrough`.
+See [plugin setup](docs/installation.md#claude-code-plugin) for project setup
+and team installation.
+
+</details>
+
+### 2. Ask your agent to audit
+
+Start a fresh agent session in your project, then paste:
+
+```text
+Is this project ready for real users? Use ct-run. auto.
+Audit only: do not change product code. Use local or test data only.
+Put missing access, credentials and setup questions in the tester kit.
+```
+
+In Claude Code, the short command is `/ct-run auto`; `/ct-run` pauses for review
+after mapping and listing flows. With the plugin, use `/clickthrough:ct-run`.
+Before a building session says “done”, ask it to run `/ct-ready-check`.
+
+For a large project, [discover first, then test](docs/audit-workflow.md).
+By default, a small or unspecified budget stops after mapping to show the scope.
+Set `CT_BUDGET` to `small`, `medium`, `large` or `metered` to guide the work;
+metered use asks for a spending cap first. Plan and expectation approvals still
+come from a person.
+
+### 3. Read the evidence and next steps
+
+From your project root:
+
+```bash
+python3 .clickthrough/bin/ct.py status
 python3 .clickthrough/bin/ct.py resume
 python3 .clickthrough/bin/ct-check.py --json --require-ready
 ```
 
-See [the runner and upgrade guide](docs/runner.md),
-[service-double failure scenarios](docs/service-doubles.md), and
-[behavioral evaluations and benchmarks](docs/evaluations.md).
+`status` shows progress, `resume` identifies unfinished or stale work, and the
+last command checks the recorded evidence. **The gate does not run tests.**
+See the [audit workflow](docs/audit-workflow.md) for reports, reruns and fixes.
 
-### More tools
+## What you get
 
-Each is a separate script installed into `.clickthrough/bin/`.
+```mermaid
+flowchart TD
+    Audit["Product audit"] --> Registry["Flow map, cases and bug register"]
+    Audit --> Runs["Run receipts and captured evidence"]
+    Registry --> Gate["Release gate"]
+    Runs --> Gate
+    Gate --> Result["READY / NOT READY / CANNOT TELL"]
+    Runs --> Report["Reports and evidence for review"]
+```
 
-| Need | Tool | Guide |
-|---|---|---|
-| A person approves expectations and the plan (`cases`, `plan`), a changed test after a recorded failure (`test FLOW...` or `test --all-changed`), the inventory review (`inventory`); `list` shows what was agreed | `ct-approve.py` | [approved rules](docs/approved-rules.md) |
-| Record a walk the agent did by hand, labelled as agent-reported | `ct.py record` | [native evidence](docs/native-evidence.md) |
-| Start, reset and stop a declared local environment | `ct-env.py` | [environments](docs/environments.md) |
-| Offline, failed, dropped and slow requests; accessibility | quick-check steps | [quickstart](docs/quickstart.md) |
-| Re-run a flow to tell stable from flaky | `ct-repeat.py` | [flaky detection](docs/flaky.md) |
-| Pick the flows to run first after a change (the gate still requires every flow rerun on the changed product) | `ct-affected.py` | [change-aware selection](docs/change-aware.md) |
-| Plant listed faults and see which tests notice | `ct-mutate.py` | [test the tests](docs/test-the-tests.md) |
-| Cover pairs of options with few cases | `ct-pairs.py` | [pairwise](docs/pairwise.md) |
-| Hand a sealed packet to a separate reviewer session | `ct-review.py` | [fresh review](docs/fresh-review.md) |
-| Static HTML view of the audit | `ct-dashboard.py` | [dashboard](docs/dashboard.md) |
-| Read-only audit state for MCP clients | `ct-mcp.py` | [MCP server](docs/mcp.md) (`install.sh … --with-mcp`) |
-| Optional Claude Code Stop hook (`install.sh … --with-hook`) and SessionStart note | `ct-hook.py` | [hooks](docs/hooks.md) |
-| Gaps and mechanical conflicts between requirements and flows | `ct-intent.py` | [requirements check](docs/requirements-check.md) |
-| Per-flow pass and fail history; whether a fix is on record | `ct-history.py` | [history](docs/history.md) |
-| Check what an AI agent inside the product did, from a recorded trace | `ct-trace.py` | [AI checks](docs/ai-checks.md) |
-| Run several flows at once without losing results | `ct-parallel.py` | [parallel runs](docs/parallel.md) |
-| Select, run and gate the flows a change affects in one command (a change check: READY still needs every flow rerun) | `ct-parallel.py --affected-since REF --new-run --gate` | [parallel runs](docs/parallel.md) |
-| Verdict on the pull request: summary, annotations, JUnit | `ct-summary.py` | [pull requests](docs/pull-requests.md) |
-| Run every local flow with one command: CI, your own machine, a pre-push hook | `ct-run-all.py` | [GitHub checks](docs/github-checks.md) |
-| Post the verdict to a commit or pull request from any machine, no Actions needed | `ct-github.py` | [GitHub checks](docs/github-checks.md) |
-| Which check categories apply to this repository, with the evidence | `ct-applicable.py` | [applicability](docs/applicability.md) |
-| Use tests you already have as flow evidence | `ct-adopt.py` | [existing tests](docs/existing-tests.md) |
-| Compare screenshots with baselines a person approved | `ct-visual.py` | [visual checks](docs/visual-checks.md) |
-| Three runnable browser demos | `examples/` | [demos](docs/demos.md) |
-| The runner itself checks saved data and side effects | `probes` in a flow | [outcome checks](docs/outcome-checks.md) |
-| Several users in one journey, denial checks, browser clock | quick-check steps | [multi-user and time](docs/multi-user.md) |
-| Remove old run folders that nothing references | `ct-prune.py` | [retention](docs/retention.md) |
+| Result | Meaning |
+|---|---|
+| **READY** | The recorded audit meets the gate's coverage, approval and evidence requirements. Read any qualifications printed with the verdict. |
+| **NOT READY** | Executed evidence shows a blocking failure, such as a failed P0 flow or an unresolved critical/high bug. |
+| **CANNOT TELL** | Evidence, coverage or approvals are missing, stale or insufficient. The output explains what to resolve. |
 
-The `ct-repro` skill turns a user complaint into a reproduction, and `ct-env` and
-`ct-review` skills drive the matching tools. Contributors: see the
-[architecture note](docs/architecture.md).
-Raw recordings stay private and Git-ignored. Share reviewed sanitized exports.
+Raw runs and bug recordings stay private and Git-ignored. Review and sanitize
+exports before sharing them. Hashes detect changed or missing evidence; they do
+not prove assertions are truthful or tests are strong. A weakened test can pass
+after a rerun. Use [protected tests and approvals](docs/approved-rules.md),
+[independent review](docs/fresh-review.md) and [test-the-tests checks](docs/test-the-tests.md)
+where needed. After a product change, [change-aware selection](docs/change-aware.md)
+helps order testing; the gate still requires every flow rerun on the changed product.
 
-The recorded hard-demo baseline and treatment both found 25/25 planted issues;
-the treatment produced a reusable flow/test record at higher initial cost. These
-exploratory runs do not establish a detection improvement. The benchmark tooling
-requires repeated comparable cohorts before presenting a comparison.
+<details>
+<summary>Recording a person's approvals</summary>
 
-## License
+`ct-approve.py` records agreed expectations (`cases`) and scope (`plan`), a
+changed test after a recorded failure (`test FLOW...` or `test --all-changed`),
+and the inventory review (`inventory`). Its `list` command shows what was agreed.
+These commands record a person's decision; they do not replace review.
+See [approved rules](docs/approved-rules.md) for instructions.
 
-[MIT](LICENSE)
+</details>
+
+See [trust boundaries](docs/architecture.md#trust-boundaries-stated-in-the-code-and-docs).
+
+## Useful requests
+
+| Ask your agent to… | Skill |
+|---|---|
+| Audit readiness across the product | `ct-run` |
+| Check its work before saying “done” | `ct-ready-check` |
+| Cover the cases of one feature or workflow | `ct-cases` |
+| Check permissions across users, roles and keys | `ct-security` |
+| Investigate software issues in the code | `ct-code` |
+| Reproduce a user complaint | `ct-repro` |
+| Fix a failure and prove the fix with a run | `ct-fix` |
+| Prepare a disposable test environment | `ct-env` |
+
+Find the full tool catalog in the [documentation index](docs/README.md).
+
+## Learn more
+
+- [Runnable demos](docs/demos.md): browser journeys with planted defects.
+- [Evaluations and benchmarks](docs/evaluations.md): methods, results and limitations. The recorded hard-demo baseline and treatment both found 25/25 planted issues; those exploratory runs do not establish a detection improvement.
+- [Architecture and contributor checks](docs/architecture.md): how the toolkit works and how to verify changes.
+- [MIT license](LICENSE).
