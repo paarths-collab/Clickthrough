@@ -618,6 +618,50 @@ class IgnoredTestValuesTest(unittest.TestCase):
             self.assertEqual(run(root, 'git', 'check-ignore', '-q', 'clickthrough-tests/.results/auth/owner.json').returncode, 0)
 
 
+class IgnoredToolsTest(unittest.TestCase):
+    """A repo rule such as [Bb]in/ or vendor/ must not keep the installed tools out of the commit."""
+
+    def installed(self, tmp, rules):
+        if shutil.which('git') is None:
+            self.skipTest('git is not installed')
+        root = Path(tmp)
+        self.assertEqual(run(root, 'git', 'init', '-q').returncode, 0)
+        (root / '.gitignore').write_text(rules)
+        out = install(root)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        return root, out
+
+    def committable(self, root):
+        """What the printed `git add` stages."""
+        added = run(root, 'git', 'add', '.claude/skills', 'CLAUDE.md', '.agents/skills', 'AGENTS.md',
+                    '.clickthrough', '.gitignore')
+        self.assertEqual(added.returncode, 0, added.stderr)
+        return set(run(root, 'git', 'ls-files').stdout.splitlines())
+
+    def test_tools_hidden_by_a_bin_or_vendor_rule_are_kept(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, out = self.installed(tmp, '[Bb]in/\nvendor/')  # no final newline
+            self.assertNotIn('WARNING: git still ignores', out.stderr)
+            ignore = (root / '.gitignore').read_text()
+            self.assertIn('[Bb]in/\nvendor/\n', ignore)
+            self.assertEqual(install(root).returncode, 0)
+            self.assertEqual((root / '.gitignore').read_text(), ignore)
+            tracked = self.committable(root)
+            for name in ('ct.py', 'ct-check.py', 'vendor/axe.min.js'):
+                self.assertIn('.clickthrough/bin/' + name, tracked)
+
+    def test_a_tool_another_rule_hides_is_named_in_a_warning(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _, out = self.installed(tmp, '*.min.js\n')
+            self.assertIn('git still ignores 1 Clickthrough file(s), such as .clickthrough/bin/vendor/axe.min.js', out.stderr)
+
+    def test_a_rule_hiding_the_whole_folder_is_only_warned_about(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, out = self.installed(tmp, '.clickthrough/\n')
+            self.assertIn('WARNING: git still ignores', out.stderr)
+            self.assertNotIn('!.clickthrough', (root / '.gitignore').read_text())
+
+
 def example_stop_entries():
     return json.loads((ROOT / 'hooks/claude-code-stop-hook.example.json').read_text())['hooks']['Stop']
 

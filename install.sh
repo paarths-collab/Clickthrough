@@ -77,6 +77,32 @@ keep_tracked() { # $1 = folder (.claude or .agents), $2 = path inside it to keep
   fi
 }
 
+# A rule such as [Bb]in/ or vendor/ matches a folder at any depth, so it hides
+# the tools too, and teammates, cloud sessions and CI never get them. Re-include
+# the folders it hides, then say how many files other rules still keep out.
+keep_tools() {
+  local ignore="$project/.gitignore" folder left count
+  git -C "$project" rev-parse --is-inside-work-tree >/dev/null 2>&1 || return 0
+  # A rule that hides all of .clickthrough/ cannot be undone from inside it: warn only.
+  if ! git -C "$project" check-ignore -q --no-index .clickthrough/ 2>/dev/null; then
+    for folder in bin bin/vendor templates sandbox; do
+      git -C "$project" check-ignore -q --no-index ".clickthrough/$folder/" 2>/dev/null || continue
+      if [ -s "$ignore" ] && [ -n "$(tail -c1 "$ignore")" ]; then printf '\n' >> "$ignore"; fi
+      printf '!.clickthrough/%s/\n' "$folder" >> "$ignore"
+      echo "ignore   -> a git ignore rule hid .clickthrough/$folder/; .gitignore now keeps it"
+      touch_path .gitignore
+    done
+  fi
+  # Only what was installed above: runs/ and proof/ are private, and ignored on purpose.
+  left=$(cd "$project" && git ls-files --others --ignored --exclude-standard -- \
+    .clickthrough/{bin,templates,sandbox,guide.md,browser-requirements.txt,flows.yaml,tool-gaps.md,bugs.yaml,coverage.yaml} 2>/dev/null |
+    grep -vE '/__pycache__/|\.pyc$|/\.DS_Store$' || true)
+  if [ -n "$left" ]; then
+    count=$(printf '%s\n' "$left" | wc -l | tr -d ' ')
+    echo "ignore   -> WARNING: git still ignores $count Clickthrough file(s), such as ${left%%$'\n'*}, so a commit leaves them out; see the rule with git check-ignore -v, and add them with git add -f" >&2
+  fi
+}
+
 install_skills() { # $1 = skills folder inside the project
   local dest="$project/$1" skill
   mkdir -p "$dest"
@@ -265,6 +291,7 @@ for line in '.clickthrough/runs/' '.clickthrough/proof/' '.clickthrough/complain
     touch_path .gitignore
   fi
 done
+keep_tools
 
 # The runner needs Python 3.11 or newer, and every command we print (and the guide and
 # skills write) starts with python3. Check that python3; when it is too old, find a newer

@@ -418,6 +418,11 @@ plain `__init__.py`, found before a hashed helper of the same name, whether it
 sits in `clickthrough-tests/` (where the shared-helper hash leaves ignored
 files out) or outside it, and what it imports is followed.
 
+The installer re-includes `.clickthrough/bin/`, `bin/vendor/`, `templates/` and
+`sandbox/` in `.gitignore` when a rule such as `[Bb]in/` or `vendor/` hid them,
+and warns when another rule still keeps an installed file out of a commit.
+Before, such a repository committed no tools and nothing said so.
+
 ### Migration
 
 Reinstall, convert P0 case cards to structured YAML, fill coverage.yaml, regenerate
