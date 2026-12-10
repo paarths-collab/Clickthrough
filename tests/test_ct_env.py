@@ -317,6 +317,18 @@ class EnvTest(unittest.TestCase):
         self.assertIn('argument array', result.stderr)
         self.assertFalse((self.root / 'data.json').exists(), 'reset must not run with a broken check')
 
+    def test_template_empty_reset_check_counts_as_not_declared(self):
+        # The registry template ships `reset_check: []`; seed and reset must run and say the data is not verified.
+        self.write(run={'reset_check': []})
+        for step in ('seed', 'reset'):
+            result = self.ct(step)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn('data state not verified: declare run.reset_check', result.stdout)
+            self.assertIsNone(self.data_record()['verified'])
+        for bad in ([''], ['node', 3]):
+            self.write(run={'reset_check': bad})
+            self.assertIn('argument array', self.ct('reset').stderr)
+
     def test_missing_reset_fails_loudly(self):
         self.write(run={'reset': None})
         result = self.ct('reset')

@@ -632,8 +632,11 @@ def cmd_status(stack, args):
 
 
 def reset_check_of(run):
-    """run.reset_check as an argument array, None when it is not declared; raises when it is malformed."""
+    """run.reset_check as an argument array, None when it is not declared; raises when it is malformed.
+    An empty list, the registry template's placeholder, counts as not declared."""
     check = run.get('reset_check')
+    if check == []:
+        return None
     if check is not None and not (isinstance(check, list) and check and all(isinstance(x, str) and x for x in check)):
         raise EnvError('run.reset_check must be an argument array, for example [node, clickthrough-tests/stack/check-seeded.js]')
     return check
