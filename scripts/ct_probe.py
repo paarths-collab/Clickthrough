@@ -89,6 +89,12 @@ def declared_ids(probes):
     return [p.get('id', f'probe-{n}') if isinstance(p, dict) else f'probe-{n}' for n, p in enumerate(probes or [], 1)]
 
 
+def _off_limits(root, path):
+    """Is the resolved path, inside root, in one of OFF_LIMITS? Without regard to letter case: macOS and
+    Windows open .git as .GIT too, and resolve() keeps the spelling it was given."""
+    return any(part.casefold() in OFF_LIMITS for part in path.relative_to(root).parts)
+
+
 # ---- validation: everything is refused before anything runs ---------------------
 
 POINTER_INDEX = re.compile(r'0|[1-9][0-9]*')   # RFC 6901 array index: ASCII digits, no leading zero
@@ -272,7 +278,7 @@ def _file_plan(where, probe, root):
     path = (root / relative).resolve()
     if not path.is_relative_to(root) or path == root:
         raise ProbeError(f'{where}: path escapes the project')
-    if set(path.relative_to(root).parts) & OFF_LIMITS:
+    if _off_limits(root, path):
         raise ProbeError(f'{where}: path is inside {", ".join(sorted(OFF_LIMITS))}, which the audit or the test writes')
     if 'exists' in probe and type(probe['exists']) is not bool:
         raise ProbeError(f'{where}: exists must be true or false')
@@ -523,7 +529,7 @@ def _walk(root, folder, deadline, label):
                 elif entry.is_file():
                     path = Path(entry.path)
                     resolved = path.resolve()
-                    if resolved.is_relative_to(root) and not set(resolved.relative_to(root).parts) & OFF_LIMITS:
+                    if resolved.is_relative_to(root) and not _off_limits(root, resolved):
                         files.append(path)
                         if len(files) >= MAX_FILES:
                             return files, True
@@ -538,7 +544,7 @@ def _file(root, probe, plan_):
     path = Path(probe['resolved'])
     # Re-resolve: a link created since validation must not lead outside the project.
     real = path.resolve()
-    if not real.is_relative_to(root) or set(real.relative_to(root).parts) & OFF_LIMITS:
+    if not real.is_relative_to(root) or _off_limits(root, real):
         raise ProbeFailure(f'{probe["path"]} now resolves outside the allowed project folders')
     capped = False
     if real.is_dir():

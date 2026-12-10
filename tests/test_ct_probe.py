@@ -681,6 +681,17 @@ class ProbeEvaluationTest(unittest.TestCase):
         _, record = ct_probe.conclude(plan_, before, after)
         self.assertEqual(record['probes'][0]['verdict'], 'error')
 
+    def test_off_limits_folders_are_refused_in_any_letter_case(self):
+        # macOS opens clickthrough-tests/ as Clickthrough-Tests/ too, so the spelling cannot decide.
+        for path in ('Clickthrough-Tests/F1.py', '.ClickThrough/flows.yaml', '.GIT/config'):
+            flow = {'persisted': ['x'], 'probes': [{'kind': 'file', 'path': path, 'exists': True, 'backs': 'x'}]}
+            with self.subTest(path=path), self.assertRaisesRegex(ct_probe.ProbeError, 'path is inside'):
+                ct_probe.validate(self.root, flow)
+        (self.root / 'outbox/Clickthrough-Tests').mkdir(parents=True)
+        (self.root / 'outbox/Clickthrough-Tests/note.txt').write_text('Welcome')
+        held, observed, detail = ct_probe._file(self.root, self.file_probe(contains='Welcome'), {})
+        self.assertEqual((held, detail['files_seen']), (False, 0), observed)
+
     def test_file_probe_keeps_its_timeout(self):
         outbox = self.root / 'outbox'
         outbox.mkdir()
