@@ -11,8 +11,8 @@
           write: []                   # sandbox-exec only: extra writable paths outside the project
           hide: [.env]                # sandbox-exec only: project paths the test may not read
 
-env-only gives the test only the listed variables (plus PATH HOME USER LANG LC_ALL TMPDIR TERM and
-the runner's CT_* variables). It hides no file and blocks no network.
+env-only gives the test only the listed variables (plus PATH HOME USER LANG LC_ALL TMPDIR TERM, and
+the runner's CT_* variables and PYTHONPYCACHEPREFIX). It hides no file and blocks no network.
 
 sandbox-exec (macOS only) also runs the test under a generated sandbox profile: HOME and this user's
 temporary folders (as macOS names them, not TMPDIR) unreadable except `read:`, writes only to the evidence folder, a private TMPDIR and
@@ -60,8 +60,10 @@ def _ct_env():
 
 # One list for the variables every child gets: the one ct-env gives the stack.
 BASE_ENV = _ct_env().BASE_ENV
-# Set by ct.py run itself; always passed.
-RUNNER_ENV = ('CT_ASSERTIONS_FILE', 'CT_EVIDENCE_DIR', 'CT_RECORD', 'CT_FLOW_ID', 'CT_TARGET', 'CT_BASE_URL')
+# Set by ct.py run itself; always passed. PYTHONPYCACHEPREFIX is the run's own empty bytecode cache: without it
+# an isolated test would read __pycache__ folders, which no receipt hashes.
+RUNNER_ENV = ('CT_ASSERTIONS_FILE', 'CT_EVIDENCE_DIR', 'CT_RECORD', 'CT_FLOW_ID', 'CT_TARGET', 'CT_BASE_URL',
+              'PYTHONPYCACHEPREFIX')
 # Added inside the process by macOS (__CF_USER_TEXT_ENCODING) and by Python's locale handling (LC_CTYPE).
 PLATFORM_ENV = ('__CF_USER_TEXT_ENCODING', 'LC_CTYPE')
 VAR = re.compile(r'[A-Za-z_][A-Za-z0-9_]*')
@@ -207,7 +209,7 @@ def policy(registry, target_name):
 def child_env(pol, env):
     """(environment, passed names, unset names, withheld count) for a test under `pol`.
 
-    `env` is the environment ct.py run built: the shell's plus its CT_* variables. Only BASE_ENV, the listed
+    `env` is the environment ct.py run built: the shell's plus the runner's variables. Only BASE_ENV, the listed
     names and the runner's variables are kept. Values never leave this function except in the environment."""
     keep = {k: env[k] for k in (*BASE_ENV, *RUNNER_ENV) if k in env}
     passed = [n for n in pol['env'] if n in env]
@@ -496,7 +498,7 @@ def judge(plan, params, observed):
         problems.append('the environment inside differs from the one built: '
                         + ', '.join([*(f'unexpected {n}' for n in extra), *(f'missing {n}' for n in missing)]))
     else:
-        verified['environment'] = 'only the listed names, the base names and the runner CT_* variables'
+        verified['environment'] = 'only the listed names, the base names and the runner\'s variables'
     readable = [label for label, _ in params['paths'] if (observed.get('paths') or {}).get(label) != 'EPERM']
     if readable:
         problems.append('readable inside the sandbox (or not shown denied): ' + ', '.join(readable))
@@ -600,6 +602,10 @@ class Isolation:
         evidence = os.path.realpath(attempt)
         self.tmpdir = os.path.realpath(tempfile.mkdtemp(prefix='ct-isolated-'))
         child['TMPDIR'] = self.tmpdir + '/'
+        if 'PYTHONPYCACHEPREFIX' in child:
+            # The runner's folder is in this user's temporary folders, which the profile hides: use an empty
+            # one of this attempt that the test can read and write.
+            child['PYTHONPYCACHEPREFIX'] = os.path.join(self.tmpdir, 'pycache')
         path = Path(evidence) / 'isolation.sb'
         try:
             text = profile(plan, evidence, self.tmpdir)

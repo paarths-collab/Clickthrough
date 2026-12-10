@@ -500,6 +500,21 @@ class RunTest(unittest.TestCase):
         self.assertNotIn('value-a', text)
         self.assertNotIn('secret-value-zz9', text)
 
+    def test_an_isolated_run_keeps_the_runners_own_empty_bytecode_cache(self):
+        # The runner gives every test a fresh PYTHONPYCACHEPREFIX, so a .pyc no receipt hashes cannot change what
+        # runs. The isolated environment is narrowed to listed names and must still carry it.
+        run_id = self.project({'env': []})
+        (self.root / 'clickthrough-tests/F1.py').write_text(
+            "import json, os, sys\nfrom pathlib import Path\n"
+            "own = os.environ.get('PYTHONPYCACHEPREFIX')\n"
+            "ok = bool(own) and sys.pycache_prefix == own and own != os.environ.get('CT_FIXTURE_INHERITED')\n"
+            "Path(os.environ['CT_ASSERTIONS_FILE']).write_text(json.dumps(\n"
+            "    [{'expected': 'a bytecode cache of the run itself', 'observed': str(own), 'passed': ok}]))\n")
+        inherited = str(self.root / 'inherited-cache')
+        out = self.run_flow(run_id, env={'PYTHONPYCACHEPREFIX': inherited, 'CT_FIXTURE_INHERITED': inherited})
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertEqual(self.receipt()[0]['status'], 'pass')
+
     def test_without_isolation_the_receipt_has_no_record_and_the_shell_passes_through(self):
         run_id = self.project(None)
         (self.root / 'clickthrough-tests/F1.py').write_text(NAMES_TEST.replace("and 'FAKE_SECRET' not in os.environ", ''))

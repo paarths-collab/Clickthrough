@@ -80,6 +80,13 @@ if keychain:
 LAUNCH_PROBE
 seen['launch_services'] = launch_lookup()
 seen['secret_seen'] = any(seen_secret)
+cache = os.environ.get('PYTHONPYCACHEPREFIX') or ''
+def write_bytecode():
+    Path(cache).mkdir(exist_ok=True)
+    Path(cache, 'probe.pyc').write_bytes(b'x')
+    return 'written'
+attempt('bytecode_cache', write_bytecode)
+seen['bytecode_cache_own'] = sys.pycache_prefix == cache and cache.startswith(os.environ['TMPDIR'])
 Path(os.environ['CT_EVIDENCE_DIR'], 'seen.json').write_text(json.dumps(seen))
 expected_loopback = os.environ['CT_FIXTURE_LOOPBACK']
 checks = [('credential file under HOME unreadable', seen['home_credentials'] == 'EPERM'),
@@ -89,7 +96,9 @@ checks = [('credential file under HOME unreadable', seen['home_credentials'] == 
           ('Unix socket connect denied', seen['unix_socket'] == 'EPERM'),
           ('project not writable', seen['project_write'] == 'EPERM'),
           ('LaunchServices refused, so open cannot start apps or URLs', seen['launch_services'] == 'not found'),
-          ('no secret seen', not seen['secret_seen'])]
+          ('no secret seen', not seen['secret_seen']),
+          ('bytecode cache of the run, under TMPDIR and writable',
+           seen['bytecode_cache_own'] and seen['bytecode_cache'] == 'written')]
 if keychain:
     checks.append(('keychain sentinel unreadable', seen['keychain'] != 'sentinel read'))
 Path(os.environ['CT_ASSERTIONS_FILE']).write_text(json.dumps(

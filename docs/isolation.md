@@ -63,7 +63,8 @@ folder is created.
 With either mechanism the test gets only `PATH HOME USER LANG LC_ALL TMPDIR
 TERM` (the list `ct-env` gives the stack), the names in `env` that are set, and
 the runner's `CT_ASSERTIONS_FILE CT_EVIDENCE_DIR CT_RECORD CT_FLOW_ID CT_TARGET
-CT_BASE_URL`. macOS and Python may add `__CF_USER_TEXT_ENCODING` and
+CT_BASE_URL` and `PYTHONPYCACHEPREFIX` (an empty bytecode cache of the run's
+own; under `sandbox-exec` it is inside the private `TMPDIR`). macOS and Python may add `__CF_USER_TEXT_ENCODING` and
 `LC_CTYPE` inside the process.
 
 Under `sandbox-exec` the test also runs under a profile written for this
@@ -201,7 +202,7 @@ Runners that write into the project fail or warn under `sandbox-exec`,
 because the project is not writable:
 
 - pytest: pass `-p no:cacheprovider` (or `-o cache_dir=$TMPDIR/pytest-cache`).
-  Python's `__pycache__` writes fail silently.
+  Python's bytecode goes to the run's own cache, not to `__pycache__`.
 - Playwright Test (Node) writes `test-results/` by default: set `outputDir` in
   `playwright.config` to a folder under `process.env.CT_EVIDENCE_DIR` or
   `process.env.TMPDIR`. Not tried here.

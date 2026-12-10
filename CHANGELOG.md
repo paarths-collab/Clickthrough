@@ -182,7 +182,8 @@ flow's test inputs change while it runs; it never records or removes a receipt.
 
 A target can declare `isolation:` in flows.yaml. With `env` (required, any OS)
 the test command `ct.py run` starts gets only the listed variables, the base
-names and the runner's `CT_*` variables; files and network are not isolated.
+names, the runner's `CT_*` variables and the run's own `PYTHONPYCACHEPREFIX`;
+files and network are not isolated.
 With `mechanism: sandbox-exec` (macOS only) it also runs under a generated
 profile that hides HOME, limits writes and the network, and denies the
 keychain, clipboard and app-launch services (`open` included); a check under
