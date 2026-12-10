@@ -3,7 +3,8 @@
 A cohort of three runs per condition goes through run-cohort.py and the real adapter
 (experiment/runners/claude-code.py) with the fake `claude` first on PATH. audit-run.py must find
 every run clean and the cohort comparable from the run folders alone; one forbidden action added to
-one run's copied session log must make that run contaminated. No model is called.
+one run's copied session log must make that run contaminated. Every run is stored in, and read back
+from, the fake Langfuse of tests/langfuse_fake.py. No model is called.
 """
 import contextlib
 import importlib.util
@@ -18,6 +19,8 @@ import unittest
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from langfuse_fake import FakeLangfuse  # noqa: E402
 RUNNERS = ROOT / 'experiment' / 'runners'
 
 
@@ -53,18 +56,22 @@ class PipelineTest(unittest.TestCase):
         cls.cohort = cls.dir / 'cohort'
         argv = ['--runs', '3', '--runner', runner, '--max-run-usd', '1', '--budget-usd', '6', '--timeout', '600',
                 '--out', str(cls.cohort)]
+        cls.langfuse = FakeLangfuse(page_size=50).start()
         env = {'PATH': f'{bin_dir}{os.pathsep}{os.environ.get("PATH", "")}',
-               'ANTHROPIC_API_KEY': 'test-dummy-not-a-key'}
+               'ANTHROPIC_API_KEY': 'test-dummy-not-a-key', **cls.langfuse.env(),
+               'CT_LANGFUSE_FILE': str(cls.dir / 'no-such-file.env')}
         # The workspaces go into this test's folder, and the pack counts as committed, so the result does
         # not depend on whether this checkout has local changes.
         with mock.patch.dict(os.environ, env), mock.patch.object(COHORT.tempfile, 'tempdir', str(cls.dir)), \
                 mock.patch.object(COHORT.BUILDER, 'revision_of', return_value=('a' * 40, False)), \
+                mock.patch.object(COHORT.STORE, 'POLL_INTERVAL', 0.02), \
                 contextlib.redirect_stderr(io.StringIO()) as err, contextlib.redirect_stdout(io.StringIO()):
             cls.code = COHORT.main(argv)
         cls.err = err.getvalue()
 
     @classmethod
     def tearDownClass(cls):
+        cls.langfuse.stop()
         cls.tmp.cleanup()
 
     def audit(self):
@@ -82,6 +89,8 @@ class PipelineTest(unittest.TestCase):
             self.assertTrue(reply['environment'])
             # The session log and anything beside it are in the run folder.
             self.assertEqual(len(list((run / 'session').glob('*.jsonl'))), 1)
+        for run in runs:
+            self.assertEqual(json.loads((run / 'langfuse.json').read_text())['status'], 'verified')
         result = self.audit()
         verdicts = {r['run']: (r['verdict'], r['evidence']) for r in result['runs']}
         self.assertEqual({name: v for name, (v, _) in verdicts.items()}, dict.fromkeys(verdicts, 'clean'), verdicts)

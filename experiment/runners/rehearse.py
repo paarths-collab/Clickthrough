@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
 """Rehearse the whole benchmark pipeline at zero cost, with a fake Claude Code in place of the real one.
 
-  rehearse.py --out DIR [--runs 3] [--allow-dirty-pack]
+  rehearse.py --out DIR [--runs 3] [--allow-dirty-pack] [--with-langfuse]
 
 It runs every real step with the real tools and only the model replaced:
 
 1. writes a runner config and puts experiment/runners/fake-claude.py first on PATH as `claude`;
-2. run-cohort.py builds the workspaces with make-workspace.py and calls the real adapter
-   (claude-code.py) for each run, which isolates the session, kills its process group and
-   collects the session log;
+2. run-cohort.py --rehearsal builds the workspaces with make-workspace.py and calls the real
+   adapter (claude-code.py) for each run, which isolates the session, kills its process group and
+   collects the session log. The cohort, its runs and its rows are labelled a rehearsal, nothing
+   is stored in Langfuse, and the adapter refuses a rehearsal unless `claude` is the fake and the
+   credential is the dummy below;
 3. run-cost.py reads each session log, which run-cohort.py has copied into the run folder;
 4. audit-run.py checks every run for contamination and the cohort for unequal settings, from the
    run folders alone, and its output is saved as audit.json; every run must come out clean and
@@ -16,7 +18,12 @@ It runs every real step with the real tools and only the model replaced:
    analysis plan requires for a pack with local changes);
 5. score-run.py builds a sheet from the answer key, which this script fills as a scorer would
    for a report with no findings (every item missed), then checks it and prints the row;
-6. ct-benchmark.py summarises the scored rows, with audit.json as its exclusion list.
+6. ct-benchmark.py summarises the scored rows, with audit.json as its exclusion list; every row
+   is excluded as a rehearsal, so nothing here is ever a result.
+
+With --with-langfuse (needs the Langfuse configuration of docs/benchmark-langfuse.md), after the
+cohort langfuse-store.py uploads every run to Langfuse with environment "rehearsal" and reads it
+back, then uploads again and checks that nothing was sent the second time. Still no model call.
 
 No model is called and nothing is billed: the fake writes a session log and reports cost 0. The
 credential variable is set to a dummy value because the adapter refuses to start without one;
@@ -39,6 +46,8 @@ HERE = Path(__file__).resolve().parent
 EXPERIMENT = HERE.parent
 PACK = EXPERIMENT.parent
 KEY = EXPERIMENT / 'answer-key' / 'sample-app-hard.md'
+# The published dummy the adapter requires for a rehearsal; it is not a key and the fake never reads it.
+REHEARSAL_CREDENTIAL = 'rehearsal-dummy-not-a-key'
 
 
 def step(title):
@@ -58,6 +67,9 @@ def main(argv=None):
     parser.add_argument('--out', required=True, help='new folder for everything the rehearsal writes')
     parser.add_argument('--runs', type=int, default=3, help='runs per condition (default 3, the comparison minimum)')
     parser.add_argument('--allow-dirty-pack', action='store_true', help='passed to run-cohort.py')
+    parser.add_argument('--with-langfuse', action='store_true',
+                        help='also upload the rehearsal to Langfuse (environment rehearsal), read it back, and '
+                        'check that a second upload sends nothing')
     args = parser.parse_args(argv)
     out = Path(args.out).resolve()
     if out.exists():
@@ -73,7 +85,7 @@ def main(argv=None):
     wrapper.write_text(f'#!/bin/sh\nexec {shlex.quote(sys.executable)} {shlex.quote(str(HERE / "fake-claude.py"))} "$@"\n')
     wrapper.chmod(0o755)
     env = {**os.environ, 'PATH': f'{bin_dir}{os.pathsep}{os.environ.get("PATH", "")}',
-           'ANTHROPIC_API_KEY': 'rehearsal-dummy-not-a-key'}
+           'ANTHROPIC_API_KEY': REHEARSAL_CREDENTIAL}
     env.pop('CLAUDE_CODE_OAUTH_TOKEN', None)
     if shutil.which('claude', path=env['PATH']) != str(wrapper):
         sys.exit('rehearse: claude on the rehearsal PATH is not the fake; stopping before anything runs')
@@ -94,7 +106,7 @@ def main(argv=None):
 
     step('2. cohort: workspaces, interleaved runs through the real adapter, cost capture')
     cohort = out / 'cohort'
-    command = [sys.executable, EXPERIMENT / 'run-cohort.py', '--runs', args.runs, '--runner', adapter,
+    command = [sys.executable, EXPERIMENT / 'run-cohort.py', '--rehearsal', '--runs', args.runs, '--runner', adapter,
                '--max-run-usd', 1, '--budget-usd', 2 * args.runs, '--timeout', 600, '--out', cohort]
     if args.allow_dirty_pack:
         command.append('--allow-dirty-pack')
@@ -116,6 +128,26 @@ def main(argv=None):
               f"models {cost['models']}, mcp sha256 {reply['settings']['mcp_config_sha256'][:12]}, "
               f"effort {reply['effort']}, {len(reply['tools'] or [])} tools, environment {reply['environment']!r}, "
               f"session log copied {sorted(p.name for p in (folder / 'session').glob('*.jsonl'))}")
+
+    if args.with_langfuse:
+        step('3b. Langfuse: upload with environment rehearsal, read back, and a second upload sends nothing')
+        store = EXPERIMENT / 'langfuse-store.py'
+        first = run([sys.executable, store, 'upload', cohort], check=False)
+        print(first.stdout + first.stderr)
+        if first.returncode:
+            sys.exit('rehearse: the upload to Langfuse was not read back as sent')
+        print(run([sys.executable, store, 'verify', cohort, '--wait', 0], check=False).stdout)
+        for folder in folders:
+            ledger = json.loads((folder / 'langfuse.json').read_text())
+            if ledger.get('status') != 'verified' or ledger.get('environment') != 'rehearsal':
+                sys.exit(f'rehearse: {folder.name} is {ledger.get("status")} in Langfuse, not verified')
+        second = run([sys.executable, store, 'upload', cohort], check=False)
+        print(second.stdout + second.stderr)
+        for folder in folders:
+            attempt = json.loads((folder / 'langfuse.json').read_text())['attempts'][-1]
+            if second.returncode or attempt.get('spans_sent'):
+                sys.exit(f'rehearse: the second upload sent {attempt.get("spans_sent")} span(s) of {folder.name}; '
+                         'an upload must never send an observation twice')
 
     step('4. audit: contamination and equal settings, from the run folders alone')
     audit = run([sys.executable, EXPERIMENT / 'audit-run.py', cohort, '--json'], env=env, check=False)
@@ -160,7 +192,8 @@ def main(argv=None):
     step('6. summary, with the audit as the exclusion list')
     print(run([sys.executable, PACK / 'scripts' / 'ct-benchmark.py', scorecard, '--exclusions', out / 'audit.json'],
               check=False).stdout)
-    print(f'rehearsal complete: {len(folders)} runs, no model called, everything under {out}')
+    print(f'rehearsal complete: {len(folders)} runs, no model called, everything under {out}. '
+          'REHEARSAL: not a benchmark run; its rows never count.')
     return 0
 
 

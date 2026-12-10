@@ -49,6 +49,19 @@ DIR/rows-unscored.csv has one scorecard row per finished run with the scoring
 columns blank and cost_usd from the runner; score each run with score-run.py. DIR/cohort.json says whether
 the cohort is complete. Exit 0 complete, 1 stopped, 2 refused before any call.
 
+Every run is stored in Langfuse (docs/benchmark-langfuse.md). Before anything is built, a pre-flight
+reads the Langfuse configuration (LANGFUSE_HOST, LANGFUSE_PUBLIC_KEY, LANGFUSE_SECRET_KEY, or the key file
+named by CT_LANGFUSE_FILE), checks Langfuse's health, the keys' project, that the cohort id is unused,
+and writes and reads back a probe; any failure refuses the cohort (exit 2). No option takes a key, and
+a key on the command line is refused. Before every run the health and the keys are checked again, and
+after it experiment/langfuse-store.py uploads the run from this host (the runner and the agent never get
+a Langfuse or OpenTelemetry variable) and reads it back. When Langfuse is down before a run, or a run is
+not read back as sent, the cohort stops (exit 1) with nothing deleted; that run does not count.
+
+--rehearsal is the only way to run without Langfuse: the cohort is labelled a rehearsal in cohort.json,
+run.json (mode rehearsal) and every row, the runner is told so (the Claude Code adapter then refuses
+anything but the fake `claude` with the dummy credential), and ct-benchmark.py never counts its rows.
+
 Not installed into projects; it is a tool for evaluating the pack itself.
 """
 import argparse
@@ -82,7 +95,10 @@ def load(name, path):
 
 BUILDER = load('make_workspace', HERE / 'make-workspace.py')
 ORDER = BUILDER.CONDITIONS
+STORE = load('langfuse_store', HERE / 'langfuse-store.py')
 CANARY = re.compile(r'CLICKTHROUGH-BENCH-CANARY [0-9a-f-]{36}')
+KEY_IN_ARGV = re.compile(r'[ps]k-lf-')
+REHEARSAL_BANNER = 'REHEARSAL: not a benchmark run; nothing is stored in Langfuse; its rows never count'
 
 
 def canaries():
@@ -203,7 +219,24 @@ def check_plan(args):
     if builder_dirty and not args.allow_dirty_pack:
         raise Refused('the pack had uncommitted changes, so its revision names no exact pack; commit first, or '
                       'pass --allow-dirty-pack to record the pack runs with pack revision unknown')
+    args.cohort_id = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')
+    args.instrument_revision = builder + ('-dirty' if BUILDER.revision_of(BUILDER.PACK)[1] else '')
+    args.langfuse = None if args.rehearsal else langfuse_gate(args)
     return revisions
+
+
+def langfuse_gate(args):
+    """The Langfuse pre-flight: configuration, health, the keys' project, an unused cohort id and a probe
+    written and read back. Anything wrong refuses the cohort before a workspace is built."""
+    try:
+        config = STORE.load_config(os.environ, out=args.out)
+        client = STORE.Client(config)
+        record = STORE.preflight(client, args.cohort_id)
+    except STORE.ConfigError as error:
+        raise Refused(f'Langfuse pre-flight: {error}')
+    except (STORE.Outage, STORE.Rejected) as error:
+        raise Refused(f'Langfuse pre-flight: {error}')
+    return {'client': client, 'record': record}
 
 
 def block_order(conditions, number):
@@ -251,10 +284,12 @@ def publish_manifests(plan):
 
 def invoke(command, request, timeout):
     """Run the runner in a process group of its own; past the timeout the whole group is killed, so
-    nothing it started (a session, a server, a browser) keeps running or spending."""
+    nothing it started (a session, a server, a browser) keeps running or spending. The runner's
+    environment has no Langfuse or OpenTelemetry variable."""
     try:
         process = subprocess.Popen(shlex.split(command), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                   stderr=subprocess.PIPE, text=True, start_new_session=True)
+                                   stderr=subprocess.PIPE, text=True, start_new_session=True,
+                                   env=STORE.child_environment(os.environ))
     except OSError as error:
         raise Stop(f'runner could not start: {error}')
     try:
@@ -339,9 +374,13 @@ def write_rows(out, rows):
 def run_cohort(args, revisions):
     out = Path(args.out)
     out.mkdir(parents=True)
-    cohort_id = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')
+    cohort_id = args.cohort_id
     marks = canaries()
-    state = {'cohort_id': cohort_id, 'complete': False, 'project': args.project,
+    if args.rehearsal:
+        print(REHEARSAL_BANNER, file=sys.stderr)
+    state = {'cohort_id': cohort_id, 'kind': 'rehearsal' if args.rehearsal else 'benchmark',
+             'instrument_revision': args.instrument_revision,
+             'langfuse': args.langfuse['record'] if args.langfuse else None, 'complete': False, 'project': args.project,
              'conditions': list(args.condition_list), 'change_sets': list(args.change_set),
              'runs_planned': len(args.condition_list) * args.runs,
              'max_run_usd': args.max_run_usd, 'budget_usd': args.budget_usd, 'timeout_seconds': args.timeout,
@@ -377,11 +416,21 @@ def run_plan(args, revisions, plan, state, out, cohort_id, marks, budget, rows):
             state['stopped'] = 'budget cannot reserve another run at the cap'
             return False
         run_id = f"{cohort_id}-{item['index']:02d}-{condition}"
+        if args.langfuse:
+            # Langfuse must be up with the same keys before anything is spent on this run.
+            try:
+                STORE.check_alive(args.langfuse['client'], args.langfuse['record']['project_id'])
+            except (STORE.Outage, STORE.ConfigError, STORE.Rejected) as error:
+                state['stopped'] = f"Langfuse unreachable before run {item['index']:02d}: {error}"
+                state['langfuse_outage'] = True
+                return False
         folder = out / 'runs' / f"{item['index']:02d}-{condition}"
         folder.mkdir(parents=True)
         (folder / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
         request = {'prompt': manifest['prompt'], 'workspace': manifest['workspace'], 'condition': condition,
                    'fresh_session': True, 'max_cost_usd': args.max_run_usd, 'timeout_seconds': args.timeout}
+        if args.rehearsal:
+            request['rehearsal'] = True
         record = {'run_id': run_id, 'condition': condition, 'workspace': manifest['workspace'], 'folder': str(folder)}
         state['runs'].append(record)
         started = datetime.now(timezone.utc)
@@ -427,12 +476,17 @@ def run_plan(args, revisions, plan, state, out, cohort_id, marks, budget, rows):
                'model': data['model'].strip(), 'condition': condition, 'audit_index': manifest['audit_index'],
                'change_set': '+'.join(manifest['change_sets']),
                'prior_run': 'sha256:' + manifest['prior_report'][:16] if manifest['prior_report'] else '',
-               'budget': budget, 'mode': 'auto', 'minutes': minutes, 'tokens': tokens, 'cost_usd': cost,
+               'budget': budget, 'mode': 'rehearsal' if args.rehearsal else 'auto', 'minutes': minutes,
+               'tokens': tokens, 'cost_usd': cost, 'block': item['number'],
                'human_help': 0, 'pack_revision': pack, 'manifest': item['manifest_path'],
                'session_log': str(Path(log).relative_to(folder)) if log and folder in Path(log).parents else log,
                'contaminated': contaminated}
+        if not args.rehearsal:
+            run['langfuse_trace_id'] = STORE.trace_id_of(run_id)
         write_json(folder / 'run.json', run)
         notes = 'Headless run through the cohort runner; report.md is the runner answer.'
+        if args.rehearsal:
+            notes = 'REHEARSAL: not a benchmark run; its rows never count. ' + notes
         if contaminated:
             notes += ' CONTAMINATED: an answer-key canary is in the report or session log; do not score this run.'
         if condition in BUILDER.WITH_PACK and not pack:
@@ -443,6 +497,24 @@ def run_plan(args, revisions, plan, state, out, cohort_id, marks, budget, rows):
                         for k, v in run.items()}, **dict.fromkeys(SCORING, ''), 'notes': notes})
         write_rows(out, rows)
         record['status'] = 'done'
+        if args.langfuse:
+            # Uploaded from this host, after the runner's process group (and any container) has ended.
+            try:
+                ledger = STORE.upload_run(args.langfuse['client'], folder)
+            except Exception as error:  # anything that keeps the run from Langfuse stops the cohort
+                record['langfuse'] = 'failed_upload'
+                state['stopped'] = f'{run_id}: Langfuse upload failed ({type(error).__name__}: {error})'
+                write_json(out / 'cohort.json', state)
+                return False
+            record['langfuse'] = ledger['status']
+            state.setdefault('langfuse_runs', []).append({'run_id': run_id, 'trace_id': ledger['trace_id'],
+                                                          'status': ledger['status']})
+            if ledger['status'] != 'verified':
+                state['stopped'] = f"{run_id}: Langfuse {ledger['status']}; the run is kept but does not count"
+                if ledger['status'] in ('outage', 'failed_upload'):
+                    state['langfuse_outage'] = True
+                write_json(out / 'cohort.json', state)
+                return False
         write_json(out / 'cohort.json', state)
     return True
 
@@ -465,6 +537,14 @@ def main(argv=None):
     parser.add_argument('--out', required=True, help='new folder for the results')
     parser.add_argument('--allow-dirty-pack', action='store_true',
                         help='run although the pack has uncommitted changes; pack rows get pack revision unknown')
+    parser.add_argument('--rehearsal', action='store_true',
+                        help='a zero-cost rehearsal with the fake claude: nothing is stored in Langfuse and its '
+                        'rows never count')
+    raw = list(sys.argv[1:] if argv is None else argv)
+    if any(KEY_IN_ARGV.search(str(a)) for a in raw):
+        print('run-cohort: a Langfuse key is on the command line; keys come only from the environment or the '
+              'key file (docs/benchmark-langfuse.md)', file=sys.stderr)
+        return 2
     args = parser.parse_args(argv)
     try:
         revisions = check_plan(args)

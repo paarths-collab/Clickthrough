@@ -1,4 +1,8 @@
-"""experiment/run-cohort.py: interleaved cohort runs through a fake runner adapter, offline and free."""
+"""experiment/run-cohort.py: interleaved cohort runs through a fake runner adapter, offline and free.
+
+Every cohort here is a real (not rehearsal) cohort, so it is stored in the fake Langfuse of
+tests/langfuse_fake.py; tests/test_langfuse_store.py tests the Langfuse side itself.
+"""
 import contextlib
 import csv
 import importlib.util
@@ -15,6 +19,8 @@ import unittest
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from langfuse_fake import FakeLangfuse  # noqa: E402
 
 
 def load(name, path):
@@ -72,8 +78,13 @@ class CohortTest(unittest.TestCase):
         self.behave([OK])
         # Workspaces go to temporary folders; keep them inside this test's folder. The pack is clean
         # unless a test says otherwise, so the result does not depend on this checkout's state.
+        self.langfuse = FakeLangfuse(page_size=50).start()
+        self.addCleanup(self.langfuse.stop)
+        env = dict(self.langfuse.env(), CT_LANGFUSE_FILE=str(self.dir / 'no-such-file.env'))
         for patch in (mock.patch.object(COHORT.tempfile, 'tempdir', str(self.dir)),
-                      mock.patch.object(COHORT.BUILDER, 'revision_of', return_value=('a' * 40, False))):
+                      mock.patch.object(COHORT.BUILDER, 'revision_of', return_value=('a' * 40, False)),
+                      mock.patch.dict(os.environ, env), mock.patch.object(COHORT.STORE, 'POLL_INTERVAL', 0.02),
+                      mock.patch.object(COHORT.STORE, 'VERIFY_SECONDS', 2)):
             patch.start()
             self.addCleanup(patch.stop)
 
@@ -139,6 +150,8 @@ class CohortTest(unittest.TestCase):
         # Once the cohort is over, each manifest is also beside its workspace for --carry-from.
         for run in sorted((self.dir / 'out/runs').iterdir()):
             manifest = json.loads((run / 'manifest.json').read_text())
+            # The run folder's copy also says where the run is in Langfuse; the published one is untouched.
+            self.assertEqual(manifest.pop('langfuse')['status'], 'verified')
             self.assertEqual(json.loads(COHORT.BUILDER.manifest_path(manifest['workspace']).read_text()), manifest)
 
     def test_three_conditions_rotate_inside_each_block(self):
