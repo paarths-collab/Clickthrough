@@ -421,7 +421,9 @@ files out) or outside it, and what it imports is followed.
 The installer re-includes `.clickthrough/bin/`, `bin/vendor/`, `templates/` and
 `sandbox/` in `.gitignore` when a rule such as `[Bb]in/` or `vendor/` hid them,
 and warns when another rule still keeps an installed file out of a commit.
-Before, such a repository committed no tools and nothing said so.
+Before, such a repository committed no tools and nothing said so. The command
+`ct.py doctor` prints for a missing ignore line starts on a new line, so it no
+longer joins onto a last rule that has no newline and un-ignores it.
 
 ### Migration
 
