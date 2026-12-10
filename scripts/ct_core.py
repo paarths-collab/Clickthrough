@@ -2242,6 +2242,26 @@ def unblock_interrupts():
     signal.pthread_sigmask(signal.SIG_UNBLOCK, set(held_signals()))
 
 
+def stop_process_group(pgid, rounds=250):
+    """SIGKILL the process group until it is empty. True when something in it was still running.
+
+    One killpg is not enough on macOS: a child forked while the signal is delivered can be left running in the
+    group. Call it after the group's leader has been reaped, so an empty group answers ESRCH at once. EPERM
+    (macOS, a group holding only exited processes not yet reaped) also ends it. A process that left the group with
+    setsid or setpgid is not reached."""
+    import signal
+    import time
+    found = False
+    for _ in range(rounds):
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            return found
+        found = True
+        time.sleep(0.02)
+    return found
+
+
 class UnsafeEdit(ValueError):
     pass
 
