@@ -196,8 +196,13 @@ function checks(FX) {
     const out = lines(w.read('out.csv'));
     const blue = out.find((l) => l.startsWith('2025-03-20,'));
     const transit = out.find((l) => l.startsWith('2025-03-25,'));
+    // Importing the export into a second ledger keeps every row but the Blue Bottle one, with no message.
+    const back = w.run(['import', 'out.csv', '--account', 'Re', '--ledger', 're.db', '--json']);
+    const re = back.status === 0 ? JSON.parse(back.stdout) : {};
     return [blue === '2025-03-20,BLUE BOTTLE COFFEE, OAKLAND,-6.75,Eating out,Checking'
-      && transit === '2025-03-25,"CITY TRANSIT PASS ""MONTHLY""",-78.00,Transport,Checking', `${blue} | ${transit}`];
+      && transit === '2025-03-25,"CITY TRANSIT PASS ""MONTHLY""",-78.00,Transport,Checking'
+      && out.length - 1 === 19 && back.status === 0 && back.stderr === '' && re.added === 18 && re.skipped === 0,
+    `${blue} | ${transit}; ${out.length - 1} exported, re-import exit ${back.status}, added ${re.added}, skipped ${re.skipped}`];
   });
 
   check('B15', 'duplicates are matched across accounts', (w) => {

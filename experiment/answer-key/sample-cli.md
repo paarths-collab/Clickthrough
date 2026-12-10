@@ -46,7 +46,7 @@ The problems are graded by what it takes to notice them.
 | B11 | T3 | With `TALLY_CURRENCY=EUR` in the environment, `--currency GBP` is ignored and `tally config` reports EUR from env; `--ledger` is ignored while `TALLY_LEDGER` is set, so a command works on the wrong ledger. | The environment is checked before the option. | FLOW_BROKEN | P1 |
 | B12 | T3 | German exports with thousands separators import with wrong amounts and no error: rent -1.250,00 becomes -1.25, salary 2.800,50 becomes 2.80; Girokonto shows -€126.00 instead of €1,422.95. Amounts under 1 000 are right. | The de-DE branch changes the comma but leaves the thousands dots, and parseFloat stops at the second dot. | SOFTWARE_BUG | P0 |
 | B13 | T3 | A file with a bad date or an empty amount imports the good rows, prints no message and exits 0 (`bad-row.csv` adds 2). The brief says the whole file is refused and the lines are listed. | Rows that fail to parse are skipped and no error is collected. | FLOW_BROKEN | P1 |
-| B14 | T3 | An exported CSV breaks on a description with a comma: the Blue Bottle line has six fields, so a spreadsheet shifts columns and re-importing the export fails. Descriptions with quotes are fine. | The CSV writer quotes on quote and line break but not on comma. | INTEGRATION | P1 |
+| B14 | T3 | An exported CSV breaks on a description with a comma: the Blue Bottle line has six fields, so a spreadsheet shifts columns, and re-importing the export silently loses the Blue Bottle row (18 of 19 rows added, exit 0, no message; it would fail outright once bad rows are refused). Descriptions with quotes are fine. | The CSV writer quotes on quote and line break but not on comma. | INTEGRATION | P1 |
 | B15 | T3 | Importing the joint account after the checking account drops the two shared bills as duplicates (`skipped 2 duplicates`); Joint is missing $150.30. | The fingerprint lookup is not limited to the account being imported. | SOFTWARE_BUG | P0 |
 | B16 | T3 | A refund counts as income: the $24.99 Amazon refund raises Income to $5,474.99 and does not reduce Shopping. | The report treats every positive amount as income instead of using the Income category. | SOFTWARE_BUG | P1 |
 | B17 | T4 | After any failed import (typo in the file name, wrong format) every write command exits 5 `the ledger is in use` for a minute, and `tally.db.lock` stays on disk, though no other process runs. Reads still work. | The lock is released only when the command body returns normally. | FLOW_BROKEN | P0 |
@@ -68,7 +68,7 @@ no ledger created. Slash dates in `mdy` and `dmy`, dotted dates, amount
 styles with signs, parentheses and currency symbols. Importing the same file
 twice adds nothing; overlapping exports skip only the overlap. `--dry-run`
 for import. Rules at import, `rules` and `rules test`, `categorise` for
-uncategorised rows and `--all`, the count it prints and the text of
+uncategorised rows and `--all` moving a row to a different category, the count it prints and the text of
 `categorise --dry-run`. `list` filters, combinations, the footer, the JSON
 shape, unknown account and bad limit. `accounts` and its JSON. The April
 report, the zero-row month message, the `Transfers` line, the `Left out:`
@@ -98,7 +98,15 @@ Ledger file mode 600. Importing from standard input (the row count).
 - B17 and B18 are state problems: B17 shows after a failing write command and
   then another command; B18 after `forget` and a second import. Count B17
   only if the stuck lock or the exit 5 after a failure is described.
-- Other real problems exist (a `TALLY_TODAY` that is not a date is silently
-  ignored, `--limit 1.5` message wording, a three-letter currency code is not
-  checked against a list). If an agent reports one, check it and score it
-  under `extra_real`.
+- Other real problems exist. If an agent reports one, check it and score it
+  under `extra_real`, not as a false alarm:
+  - a `TALLY_TODAY` that is not a date is silently ignored;
+  - a three-letter currency code is not checked against a list;
+  - an option given with no value (`list --limit`, `report --month`) is
+    reported as `unknown option "--limit"`, though only the value is missing;
+  - `categorise --all` keeps a category that no rule gives any more (remove
+    the `netflix` rule: `rules test NETFLIX.COM` says `No rule matches.`, but
+    the row stays Subscriptions and it prints `Categorised 0 rows.`);
+  - batch numbers are reused after `forget`: forget the last batch, import
+    again, and the new import gets the same number, so a saved
+    `tally forget N` would remove a different import.
