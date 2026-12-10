@@ -733,17 +733,34 @@ def python_call_load(call, full):
     return (level.value if level is not None else 0), name, names
 
 
+# Why the imports of a Python file python_text refuses are not read, and what to do (python_loads, and the
+# binding problem ct_core.imports_text_problem gives for it).
+PY_NOT_PLAIN_TEXT = ("is not UTF-8 text with LF or CRLF line endings, so what it imports is not read; save it as "
+                     "UTF-8 with LF or CRLF line endings")
+# A coding declaration anywhere in a line (PEP 263 counts one only in a comment; any is taken here).
+PY_CODING = re.compile(rb"coding[:=][ \t]*([-_.a-zA-Z0-9]+)")
+
+
 def python_text(data):
-    """Python source bytes as Python decodes them: in the coding its first two lines name (PEP 263, so a
-    `# coding: utf-7` file is not read as UTF-8, where `+AAo-` would hide a line break and the import after it)
-    or a byte order mark gives, else UTF-8. None when Python would not decode it (an unknown coding, bytes
-    that are not text in it)."""
-    import io
-    import tokenize
+    """Python source bytes as text, only in the one shape Python is known to read the same way: UTF-8 (a byte
+    order mark is dropped) with LF or CRLF line endings. None for anything else, which is then not read at all
+    (PY_NOT_PLAIN_TEXT): a CR not followed by LF (Python ends a line there, so a coding line could be the first
+    line to one reading and the third to the other), a coding line in the first two lines that names another
+    encoding or one Python does not know (`# coding: utf-7`, where `+AAo-` is a line break), or bytes that are not
+    UTF-8. Python's own coding rules are not followed: a file outside that shape is refused instead."""
+    import codecs
+    if re.search(rb"\r(?!\n)", data):
+        return None
+    for line in data.split(b"\n", 2)[:2]:
+        for found in PY_CODING.finditer(line):
+            try:
+                if codecs.lookup(found.group(1).decode("ascii")).name not in ("utf-8", "utf-8-sig"):
+                    return None
+            except LookupError:
+                return None
     try:
-        encoding, _ = tokenize.detect_encoding(io.BytesIO(data).readline)
-        return data.decode(encoding)  # utf-8-sig drops the byte order mark
-    except (SyntaxError, LookupError, UnicodeError):
+        return data.decode("utf-8-sig")  # drops the byte order mark
+    except UnicodeError:
         return None
 
 
@@ -755,7 +772,7 @@ def python_loads(text):
     loads code through importlib, runpy, imp, pkgutil, zipimport or __import__ in any way other
     than import_module / __import__ with a literal name, is opaque: problem says why."""
     if text is None:
-        return [], "is in a coding Python cannot decode, so what it imports cannot be read"
+        return [], PY_NOT_PLAIN_TEXT
     try:
         tree = ast.parse(text)
     except (SyntaxError, ValueError, RecursionError, MemoryError):

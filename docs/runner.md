@@ -207,7 +207,14 @@ from that source. Compiled bytecode (`F002.pyc`, also without an extension),
 an archive (`.pyz`), syntax newer than the Python running `ct.py`, a test file
 larger than 4 MB (the most the import reading reads), or a Python test named
 `F002.js` leaves the run unbound, since what it imports would be in no
-hash. Give a Python test a `.py` name and its source. The gate checks the
+hash. Give a Python test a `.py` name and its source. Any Python file the
+import reading reads for the run (the test file, run by Python or by pytest or
+unittest, and every file it reaches) must be UTF-8 text (a byte order mark is
+fine) with LF or CRLF line endings: a CR not followed by LF, a coding line
+naming another encoding, or bytes that are not UTF-8 leaves the run unbound,
+and the reason says to save that file as UTF-8 with LF or CRLF line endings.
+The gate reads those files again, so this holds for a receipt an older runner
+wrote too. The gate checks the
 command again with the Python running `ct-check.py`, so a test in syntax newer
 than that Python (a 3.12 f-string under a 3.11 gate, while CI runs 3.12) is
 CANNOT TELL there although `ct.py` bound it: the reason names that Python's
@@ -343,11 +350,14 @@ the reason says to change that line (to `#!/usr/bin/env python3`, or to run the
 file as `python3 FILE`), the command when a first line naming bash, node or
 another runner says to run the file with it, either when the first line names
 no runner the gate knows, the test file when it is not something the gate can
-check (not Python source, or a shell test that starts Python as above), and the
-Python running Clickthrough when that Python cannot parse the test file. The
+check (not Python source, or a shell test that starts Python as above), the
+files it names when a file the test loads as Python is to be saved as UTF-8
+with LF or CRLF line endings, and the Python running Clickthrough when that
+Python cannot parse the test file. The
 verdict names every one its flows' reasons say, none dropped. The Stop hook
 says to change what the gate says to change (the command, the test file's
-first line, the test file, or the Python running Clickthrough).
+first line, the test file, the files it names, or the Python running
+Clickthrough).
 The kernel runs the program that line names with its words and then the test
 file, so a word there that is not an option (`#!/usr/bin/env -S python3
 .cache/run.py`) is the script Python runs, and the test file only its

@@ -326,10 +326,14 @@ is listed in the receipt's `test_imports_unresolved`, as
 docs/approved-rules.md already said; the file it loads that way is still not
 hashed.
 
-Python files are read for their imports in the coding Python decodes them in
-(a `# coding:` line or a byte order mark), not always as UTF-8: a
-`# coding: utf-7` test file or helper could hide an import Python runs behind
-what UTF-8 reads as a comment, so a helper weakened after a failure was not held.
+A Python file is read for its imports only when it is UTF-8 text (a byte order
+mark is fine) with LF or CRLF line endings. A test file or helper with a CR not
+followed by LF, a `# coding:` line naming another encoding (`# coding: utf-7`),
+or bytes that are not UTF-8 could hide an import Python runs from the reading,
+so a helper weakened after a failure was not held; such a file now leaves the
+run unbound, and the reason says to save it as UTF-8 with LF or CRLF line
+endings. The gate reads the files again, so a receipt an older runner bound is
+not counted either.
 
 The receipt's `test_imports` also records compiled files Python may load
 instead of a hashed source or without one: a folder holding only

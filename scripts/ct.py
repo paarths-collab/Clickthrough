@@ -27,7 +27,7 @@ try:
     from ct_core import (atomic_json, digest, identity, flow_digest, local_file, redact, SECRET_TEXT, ARTIFACT_TYPES,
                          EXECUTED, evidence_errors, read_registry, run_guard, assertion_problem, hash_artifacts, run_inputs, result_fields,
                          registry_lock, interrupts_held, unblock_interrupts, save_result_in_place, support_digest, NOT_CHECKED,
-                         clear_bytecode_caches, command_binding, binding_change, command_names_file, interpreter_word, content_digest, code_loading_env, test_imports, registry_shape_problem, BINDING_DOC, ENV_UNBOUND, target_url, TRACE_RULES, trace_rules_problem, run_trace_rules)
+                         clear_bytecode_caches, command_binding, binding_change, command_names_file, interpreter_word, content_digest, code_loading_env, test_imports, imports_text_problem, registry_shape_problem, BINDING_DOC, ENV_UNBOUND, target_url, TRACE_RULES, trace_rules_problem, run_trace_rules)
     CORE_ERROR = None
 except (ImportError, SyntaxError) as exc:  # a damaged install: doctor reports it instead of a traceback
     CORE_ERROR = exc
@@ -498,6 +498,14 @@ def main():
     except Exception as exc:  # a reading failure must not stop the run; it is recorded as not followed
         imports = {'files': {}, 'sha256': None,  # nothing to compare with later
                    'unresolved': [{'path': flow.get('test_file'), 'reason': f'imports could not be read: {exc}'}]}
+    # A Python file the reading did not read because it is not UTF-8 text with LF or CRLF line endings may import
+    # anything: the run is not bound (the gate checks the files again).
+    by_suite = args.suite_command and not names_test  # --suite-command covers only a command that names no test file
+    text_problem = imports_text_problem(imports)
+    if text_problem and names_test:
+        binding_problem, names_test = text_problem, False
+        print(f'Clickthrough: warning: {text_problem}, so a pass will not count toward READY. Change '
+                  f'{binding_change(text_problem)} as that says ({BINDING_DOC})', file=sys.stderr)
     attempt = root / '.clickthrough/runs' / args.run_id / 'evidence' / uuid.uuid4().hex
     attempt.mkdir(mode=0o700)
     assertion_path = attempt / 'assertions.json'
@@ -606,7 +614,7 @@ def main():
                **({'ct_interpreter': sys.executable} if any(('/' in w or os.sep in w) and interpreter_word(root, w)
                                                               for w in command) else {}),
                **({'binding_problem': binding_problem} if binding_problem else {}),
-               **({'suite_command': True} if args.suite_command and not names_test else {}),
+               **({'suite_command': True} if by_suite else {}),
                'exit_code': code, 'status': status, 'recorded_at': datetime.now(timezone.utc).isoformat(),
                'environment': {'target': args.target, 'description': args.environment, 'stubs': (registry.get('run') or {}).get('stubs', []),
                                **({'base_url': declared_url} if declared_url else {}),

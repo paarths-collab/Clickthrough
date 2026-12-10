@@ -23,7 +23,8 @@ import builtins
 from ct_core import (AGENT_REPORTED, BROWSER_CLOCK_ONLY, visual_flag_options, CAPTURE_TYPES, CATEGORIES, TRACE_RULES, trace_rules_outcome,
                      trace_rules_problem, EXECUTED, command_binding, binding_change, command_names_file, BINDING_DOC, ENV_UNBOUND, content_digests, digest, redact, identity, evidence_errors,
                      executed_failures, item_pattern, load_review, local_file, match_pattern, unchecked_reasons,
-                     observation, product_files, read_receipt, receipt_source, support_digests, surface_patterns)
+                     observation, product_files, read_receipt, receipt_source, support_digests, surface_patterns,
+                     imports_text_problem, test_imports)
 import hashlib
 import json
 import os
@@ -62,7 +63,8 @@ APPROVALS = ".clickthrough/approvals.yaml"
 
 
 # What binding_change may name, in the order the verdict lists them.
-CHANGE_ORDER = ("the command", "the test file's first line", "the test file", "the Python running Clickthrough")
+CHANGE_ORDER = ("the command", "the test file's first line", "the test file", "the files it names",
+                "the Python running Clickthrough")
 
 
 def refused_change(reasons):
@@ -1105,6 +1107,13 @@ def main():
                     if binding is None and receipt.get("test_file_in_command") is False:
                         binding = receipt.get("binding_problem") if isinstance(receipt.get("binding_problem"), str) \
                             else "the runner recorded that the command does not run the test file"
+                    if binding is None:
+                        # Read again from the files as they are (the receipt binds their hashes): a Python file the
+                        # import reading cannot read leaves the run unbound, also in a receipt an older runner wrote.
+                        try:
+                            binding = imports_text_problem(test_imports(root, receipt.get("test_file")))
+                        except Exception as exc:  # a reading failure must not let the pass count
+                            binding = f"the imports of {receipt.get('test_file')} could not be read ({exc})"
                 if binding is not None:
                     if receipt.get("suite_command") is True:
                         suite_commands.append(fid)

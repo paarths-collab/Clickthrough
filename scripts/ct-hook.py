@@ -262,8 +262,8 @@ def evaluate(root, here):
         if unbound:
             parts.append('passes from a command that is not bound to the flow\'s test file: ' + short(unbound)
                          + ' (run `' + tool(root, here, 'ct-check.py') + '` for the reason; change what it says to change '
-                         '(the command, the test file\'s first line, the test file, or the Python running '
-                         'Clickthrough) and rerun them)')
+                         '(the command, the test file\'s first line, the test file, the files it names, or the Python '
+                         'running Clickthrough) and rerun them)')
         if env_unbound:
             parts.append('passes run in an environment that sets a variable that can load other code before the '
                          'test: ' + short(env_unbound) + ' (run `' + tool(root, here, 'ct-check.py') + '` for the '

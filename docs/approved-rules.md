@@ -320,10 +320,14 @@ the reading cannot see, and imports in languages the reading does not know
 (JavaScript and style sheets outside the tests folder are read; others are
 not) are not followed. A Python file that imports by a computed name or runs
 code from text is listed in the receipt's `test_imports_unresolved` with the
-reason. A Python file is read in the coding Python decodes it in (a
-`# coding:` line or a byte order mark, else UTF-8), so a `# coding: utf-7`
-line does not hide an import from the reading; one in a coding Python cannot
-decode is listed in `test_imports_unresolved`. The test file is read as Python whatever its name when Python may run
+reason. A Python file is read only when it is UTF-8 text (a byte order mark
+is fine) with LF or CRLF line endings: one with a CR not followed by LF (Python
+ends a line there, which can move a coding line), a `# coding:` line in its
+first two lines naming another encoding (`# coding: utf-7`, where `+AAo-` is a
+line break), or bytes that are not UTF-8 is not read at all. It is listed in
+`test_imports_unresolved`, and the run does not bind: the runner warns, and
+the gate (which reads the files again) answers CANNOT TELL with a reason that
+says to save the file as UTF-8 with LF or CRLF line endings. The test file is read as Python whatever its name when Python may run
 it: one named `.py`, one without an extension (`python3 clickthrough-tests/F002`),
 one whose first line names Python, or one that reads as Python (a name for
 JavaScript or a style sheet is read as that). A run in which Python runs the

@@ -378,6 +378,19 @@ def test_imports(root, test_file, names=None):
             'unresolved': [{'path': p, 'reason': r} for p, r in sorted(opaque.items())]}
 
 
+def imports_text_problem(imports):
+    """Why a run is not bound because a Python file the import reading read for it (the test file, or a file it
+    reaches) is not UTF-8 text with LF or CRLF line endings, so the reading did not read it (ct-affected
+    python_text), or None. `imports` is what test_imports returns."""
+    reason = _affected().PY_NOT_PLAIN_TEXT
+    named = sorted(str(u.get('path')) for u in (imports or {}).get('unresolved') or ()
+                   if isinstance(u, dict) and u.get('reason') == reason)
+    if not named:
+        return None
+    also = f' (so are {", ".join(named[1:5])}{" ..." if len(named) > 5 else ""})' if len(named) > 1 else ''
+    return f'{named[0]}, which the test loads as Python, {reason}{also}'
+
+
 COMPILED_SUFFIXES = ('.pyc', '.so', '.pyd')
 _AFFECTED = []
 
@@ -409,13 +422,16 @@ def binding_change(reason):
     the gate and its verdict say it: "the test file's first line" when the reason says to change that line,
     "the command or the test file's first line" when it says either, "the Python running Clickthrough" when that
     Python cannot parse a test file that may be valid newer source, "the test file" when the file itself is not
-    something the gate can check (not Python source; a shell test that starts Python), else "the command" (a first
+    something the gate can check (not Python source; a shell test that starts Python), "the files it names" when a
+    file the test loads as Python is to be saved as UTF-8 with LF or CRLF line endings, else "the command" (a first
     line naming bash or node included: the reason then says to run the file with that runner)."""
     text = str(reason or '')
     if NEWER_PYTHON in text:
         return 'the Python running Clickthrough'
     if NOT_PYTHON_SOURCE in text or REWRITE_SHELL_TEST in text:
         return 'the test file'
+    if SAVE_PLAIN_TEXT in text:
+        return 'the files it names'
     if FIRST_LINE_FIX in text:
         return "the command or the test file's first line" if FIRST_LINE_OR_RUNNER in text else \
             "the test file's first line"
@@ -427,10 +443,15 @@ def binding_change(reason):
 NEWER_PYTHON = 'run ct.py and ct-check.py with a Python that reads the test file\'s syntax (the one the test runs with)'
 
 
+# What _not_source calls a test file that is not UTF-8 text with LF or CRLF line endings (ct-affected python_text).
+NOT_PLAIN_TEXT = 'not UTF-8 text with LF or CRLF line endings'
+SAVE_PLAIN_TEXT = 'save it as UTF-8 with LF or CRLF line endings'
+
+
 def _not_source(data):
     """What a test file's bytes are when they are not Python source text, or None: compiled bytecode (a magic
     number then \\r\\n), an archive (a zip file, also behind a first line), binary data (a null byte), or text
-    Python would not decode in its coding."""
+    that is not UTF-8 with LF or CRLF line endings (NOT_PLAIN_TEXT)."""
     import io
     import zipfile
     if len(data) >= 16 and data[2:4] == b'\r\n':
@@ -443,7 +464,7 @@ def _not_source(data):
     if b'\0' in data:
         return 'binary data'
     if _affected().python_text(data) is None:
-        return 'not text in the coding Python decodes it in'
+        return NOT_PLAIN_TEXT
     return None
 
 
@@ -472,6 +493,8 @@ def python_source_problem(root, test_file):
     except OSError as exc:
         return f'{test_file} cannot be read ({exc.strerror or exc}), {NOT_PYTHON_SOURCE}'
     kind = _not_source(data)
+    if kind == NOT_PLAIN_TEXT:
+        return f'Python runs {test_file}, which is {kind}, {NOT_PYTHON_SOURCE}; {SAVE_PLAIN_TEXT}'
     if kind:
         return (f'Python runs {test_file}, which is {kind}, not Python source, {NOT_PYTHON_SOURCE}; run a Python '
                 f'source test file')

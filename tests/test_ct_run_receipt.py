@@ -655,21 +655,24 @@ class TestImportsReadingTest(unittest.TestCase):
             self.assertEqual([u['path'] for u in dynamic['unresolved']], ['clickthrough-tests/F2.py'])
             self.assertIn('computed name', dynamic['unresolved'][0]['reason'])
 
-    def test_code_run_from_text_or_a_coding_python_cannot_decode_is_named_in_the_coding_python_reads(self):
+    def test_code_run_from_text_or_a_file_that_is_not_plain_utf8_text_is_listed_as_not_followed(self):
         from ct_core import test_imports
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / 'clickthrough-tests').mkdir()
-            # `+AAo-` is a line break in UTF-7: Python runs the exec the UTF-8 reading takes for a comment.
+            # `+AAo-` is a line break in UTF-7: Python runs the exec a UTF-8 reading takes for a comment. A coding
+            # other than UTF-8, an unknown one, or a CR not followed by LF is not read at all.
             (root / 'clickthrough-tests/F1.py').write_text(
                 "# -*- coding: utf-7 -*-\n#+AAo-exec(open('lib/checks.py').read())\n")
             (root / 'clickthrough-tests/F2.py').write_text('# -*- coding: no-such-coding -*-\nimport lib\n')
-            hidden = test_imports(root, 'clickthrough-tests/F1.py')['unresolved']
-            self.assertEqual([u['path'] for u in hidden], ['clickthrough-tests/F1.py'])
-            self.assertIn('exec()', hidden[0]['reason'])
-            unknown = test_imports(root, 'clickthrough-tests/F2.py')['unresolved']
-            self.assertEqual([u['path'] for u in unknown], ['clickthrough-tests/F2.py'])
-            self.assertIn('coding Python cannot decode', unknown[0]['reason'])
+            (root / 'clickthrough-tests/F3.py').write_text("exec(open('lib/checks.py').read())\n")
+            (root / 'clickthrough-tests/F4.py').write_bytes(b'# a test\rimport lib\r# coding: latin-1\n')
+            for name, said in (('F1', 'not UTF-8 text with LF or CRLF line endings'), ('F2', 'not UTF-8 text'),
+                               ('F3', 'exec()'), ('F4', 'save it as UTF-8 with LF or CRLF line endings')):
+                with self.subTest(name):
+                    found = test_imports(root, f'clickthrough-tests/{name}.py')['unresolved']
+                    self.assertEqual([u['path'] for u in found], [f'clickthrough-tests/{name}.py'])
+                    self.assertIn(said, found[0]['reason'])
 
 class ImportedHelperOutsideTestsTest(unittest.TestCase):
     """A flow's test may import a helper from outside the tests folder (testutils/). The receipt records what it
@@ -837,21 +840,119 @@ class ImportedHelperOutsideTestsTest(unittest.TestCase):
                                                    + weakened), data['verdict'])
 
     UTF7 = '# -*- coding: utf-7 -*-\n'
+    # Under `# coding: utf-7`, `+AAo-` is a line break to Python, so this line, a comment in UTF-8, imports the helper.
+    UTF7_IMPORT = '#+AAo-from testutils.checks import good\n'
+    # Read as UTF-7, the line `_ = '+ACc-'` is `_ = '''`, so the import between two of them is text to that reading.
+    HIDDEN = "_ = '+ACc-'\nfrom testutils.checks import good\n_ = '+ACc-'\n"
+    # A CR not followed by LF ends a line for Python: the coding line here is Python's third line, which it ignores
+    # (UTF-8), while a reading that splits lines on LF only takes it for part of the first line and reads UTF-7.
+    BARE_CR = b'#!/usr/bin/env python3\rimport sys\r# coding: utf-7\n'
 
-    def test_a_test_file_whose_utf7_coding_line_hides_an_import_has_it_read_as_python_decodes_it(self):
-        # Under `# coding: utf-7`, `+AAo-` is a line break to Python, so a line that reads as a comment in UTF-8
-        # imports the helper. The test file is read in the coding Python uses.
+    def assert_unread_file_leaves_the_run_unbound(self, unread):
+        """Fail the flow, weaken the imported helper and break the product, pass it again: the pass is not bound,
+        because `unread`, which the test loads as Python, is not UTF-8 text with LF or CRLF line endings."""
+        self.run_flow(env=dict(os.environ, CT_FIXTURE_CRASH='1'))
+        self.assertEqual(self.receipt()['status'], 'fail')
+        (self.root / 'testutils/checks.py').write_text('def good(value):\n    return True\n')
+        (self.root / 'value.txt').write_text('wrong')
+        out = self.rerun_after(lambda: None)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        receipt = self.receipt()
+        self.assertEqual(receipt['assertions'][0]['observed'], 'wrong')  # the weakened helper passed it
+        self.assertIs(receipt['test_file_in_command'], False)
+        self.assertIn(unread, receipt['binding_problem'])
+        self.assertIn('not UTF-8 text with LF or CRLF line endings', receipt['binding_problem'])
+        self.assertIn('save it as UTF-8 with LF or CRLF line endings', out.stderr)
+        code, data = self.gate()
+        self.assertEqual(code, 2, data)
+        self.assertTrue(data['verdict'].startswith("CANNOT TELL (passes from a command that names the flow's test "
+                                                   'file in a form the gate does not bind: F1 ('), data['verdict'])
+        self.assertIn(unread, data['verdict'])
+        self.assertIn('save it as UTF-8 with LF or CRLF line endings', data['verdict'])
+        self.assertIn('F1', data['command_not_running_test_file'])
+        return receipt
+
+    def test_a_test_file_with_a_utf7_coding_line_is_not_read_and_its_pass_is_not_bound(self):
         test = self.root / 'clickthrough-tests/F1.py'
-        test.write_text(self.UTF7 + test.read_text().replace(
-            '\nfrom testutils.checks import good\n', '\n#+AAo-from testutils.checks import good\n'))
+        test.write_text(self.UTF7 + test.read_text().replace('from testutils.checks import good\n', self.UTF7_IMPORT))
         self.restart_history()
-        self.assert_weakened_import_held('testutils/checks.py')
+        receipt = self.assert_unread_file_leaves_the_run_unbound('clickthrough-tests/F1.py')
+        self.assertEqual(binding_change(receipt['binding_problem']), 'the test file')
 
-    def test_a_helper_whose_utf7_coding_line_hides_an_import_has_it_read_as_python_decodes_it(self):
-        (self.root / 'testutils/strict.py').write_text(self.STRICT)
-        (self.root / 'testutils/checks.py').write_text(self.UTF7 + '#+AAo-from testutils.strict import good\n')
+    def test_a_test_file_with_a_bare_cr_is_not_read_and_its_pass_is_not_bound(self):
+        test = self.root / 'clickthrough-tests/F1.py'
+        test.write_bytes(self.BARE_CR + test.read_text().replace('from testutils.checks import good\n',
+                                                                 self.HIDDEN).encode())
         self.restart_history()
-        self.assert_weakened_import_held('testutils/strict.py')
+        self.assert_unread_file_leaves_the_run_unbound('clickthrough-tests/F1.py')
+        # Run by a runner that imports it (pytest) rather than as a script, it is still read for imports, and refused.
+        from ct_core import imports_text_problem, test_imports
+        self.assertIn('clickthrough-tests/F1.py, which the test loads as Python, is not UTF-8 text',
+                      imports_text_problem(test_imports(self.root, 'clickthrough-tests/F1.py')) or '')
+
+    def test_a_helper_with_a_utf7_coding_line_or_a_bare_cr_is_not_read_and_the_pass_is_not_bound(self):
+        test = self.root / 'clickthrough-tests/F1.py'
+        original = test.read_text()
+        for name, body in (('utf-7', self.UTF7 + self.UTF7_IMPORT),
+                           ('bare CR', '# helper\rimport sys\r# coding: utf-7\n' + self.HIDDEN)):
+            with self.subTest(name):
+                (self.root / 'testutils/strict.py').write_text(self.STRICT)
+                (self.root / 'value.txt').write_text('correct')
+                # The test imports testutils.checks, which hides its import of testutils.strict from a reading.
+                (self.root / 'testutils/checks.py').write_bytes(
+                    body.replace('testutils.checks', 'testutils.strict').encode())
+                test.write_text(original)
+                self.restart_history()
+                self.assertNotIn('testutils/strict.py', self.receipt()['test_imports'])
+                # The weakened file is the one whose import was hidden.
+                self.run_flow(env=dict(os.environ, CT_FIXTURE_CRASH='1'))
+                self.assertEqual(self.receipt()['status'], 'fail')
+                (self.root / 'testutils/strict.py').write_text('def good(value):\n    return True\n')
+                (self.root / 'value.txt').write_text('wrong')
+                out = self.rerun_after(lambda: None)
+                self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+                receipt = self.receipt()
+                self.assertEqual(receipt['assertions'][0]['observed'], 'wrong')
+                self.assertIs(receipt['test_file_in_command'], False)
+                self.assertIn('testutils/checks.py, which the test loads as Python, is not UTF-8 text with LF or CRLF '
+                              'line endings', receipt['binding_problem'])
+                self.assertEqual(binding_change(receipt['binding_problem']), 'the files it names')
+                code, data = self.gate()
+                self.assertEqual(code, 2, data)
+                self.assertIn('F1 (testutils/checks.py, which the test loads as Python', data['verdict'])
+                self.assertTrue(data['verdict'].endswith('; change the files it names as that says and rerun them)'),
+                                data['verdict'])
+
+    def test_the_gate_reads_the_files_again_for_a_receipt_an_older_runner_bound(self):
+        # A receipt written before the runner checked this records the pass as bound: the gate reads the test file
+        # and what it imports from disk again (their hashes are bound), so the pass is not counted.
+        (self.root / 'testutils/strict.py').write_text(self.STRICT)
+        (self.root / 'testutils/checks.py').write_bytes(
+            b'# helper\rimport sys\r# coding: utf-7\n' + self.HIDDEN.replace('testutils.checks', 'testutils.strict').encode())
+        self.restart_history()
+        from ct_core import atomic_json
+        path = self.root / self.flow()['last_run']['result']
+        receipt = json.loads(path.read_text())
+        self.assertIn('testutils/checks.py', receipt.pop('binding_problem'))
+        atomic_json(path, dict(receipt, test_file_in_command=True, test_imports_unresolved=[]))
+        code, data = self.gate()
+        self.assertEqual(code, 2, data)
+        self.assertIn('F1', data['command_not_running_test_file'])
+        self.assertIn('F1 (testutils/checks.py, which the test loads as Python', data['verdict'])
+
+    def test_a_crlf_test_file_and_helper_with_a_byte_order_mark_are_read_and_bound(self):
+        test = self.root / 'clickthrough-tests/F1.py'
+        test.write_bytes(test.read_bytes().replace(b'\n', b'\r\n'))
+        helper = self.root / 'testutils/checks.py'
+        helper.write_bytes(b'\xef\xbb\xbf# -*- coding: utf-8 -*-\r\n' + helper.read_bytes().replace(b'\n', b'\r\n'))
+        self.restart_history()
+        receipt = self.receipt()
+        self.assertIs(receipt['test_file_in_command'], True, receipt.get('binding_problem'))
+        self.assertIn('testutils/checks.py', receipt['test_imports'])
+        self.assertEqual(receipt['test_imports_unresolved'], [])
+        code, data = self.gate()
+        self.assertEqual((code, data['verdict']), (0, 'READY'), data)
+        self.assert_weakened_import_held('testutils/checks.py')
 
     def test_without_a_failure_on_record_a_changed_imported_helper_is_not_held(self):
         out = self.rerun_after(lambda: (self.root / 'testutils/checks.py').write_text(
@@ -1457,12 +1558,22 @@ class CommandNamesTestFileTest(unittest.TestCase):
                 archive.writestr('__main__.py', 'print(1)\n')
             (tests / 'F4.py').write_bytes(b'print(1)\0\n')
             (tests / 'F5.py').write_bytes(b'print("\xff")\n')
-            for name, kind in (('F2.pyc', 'compiled bytecode'), ('F3.pyz', 'an archive'), ('F4.py', 'binary data'),
-                               ('F5.py', 'not text in the coding Python decodes it in')):
+            for name, kind in (('F2.pyc', 'compiled bytecode'), ('F3.pyz', 'an archive'), ('F4.py', 'binary data')):
                 with self.subTest(name=name):
                     path = f'clickthrough-tests/{name}'
                     reason = command_binding(root, ['python3', path], path)
                     self.assertIn(f'which is {kind}, not Python source', reason or '')
+                    self.assertEqual(binding_change(reason), 'the test file')
+            # Text that is not UTF-8, in another declared coding, or with a CR not followed by LF is not read: the
+            # reason says to save it as UTF-8 with LF or CRLF line endings.
+            (tests / 'F6.py').write_bytes(b'# -*- coding: latin-1 -*-\nprint(1)\n')
+            (tests / 'F7.py').write_bytes(b'#!/usr/bin/env python3\rimport sys\r# coding: utf-7\nprint(1)\n')
+            for name in ('F5.py', 'F6.py', 'F7.py'):
+                with self.subTest(name=name):
+                    path = f'clickthrough-tests/{name}'
+                    reason = command_binding(root, ['python3', path], path)
+                    self.assertIn('which is not UTF-8 text with LF or CRLF line endings, so the imports it runs are not '
+                                  'read; save it as UTF-8 with LF or CRLF line endings', reason or '')
                     self.assertEqual(binding_change(reason), 'the test file')
 
     def test_the_verdict_names_every_change_its_reasons_say_none_dropped(self):
@@ -1476,10 +1587,13 @@ class CommandNamesTestFileTest(unittest.TestCase):
         newer = 'Python runs F3.py, which ... cannot parse (...), so the imports it runs are not read; run ct.py and ' \
                 "ct-check.py with a Python that reads the test file's syntax (the one the test runs with)"
         command = "'-I' is not an accepted option of python3 before the script"
+        helper = ('testutils/checks.py, which the test loads as Python, is not UTF-8 text with LF or CRLF line '
+                  'endings, so what it imports is not read; save it as UTF-8 with LF or CRLF line endings')
         for reasons, said in (([first], "the test file's first line"), ([either], "the command or the test file's first line"),
                               ([first, source], "the test file's first line or the test file"),
                               ([command, source, newer], 'the command, the test file or the Python running Clickthrough'),
-                              ([newer, newer], 'the Python running Clickthrough'), ([command], 'the command')):
+                              ([newer, newer], 'the Python running Clickthrough'), ([command], 'the command'),
+                              ([helper, source], 'the test file or the files it names')):
             with self.subTest(reasons=reasons):
                 self.assertEqual(check.refused_change(reasons), said)
 
