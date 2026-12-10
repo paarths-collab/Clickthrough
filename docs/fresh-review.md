@@ -53,7 +53,8 @@ Text artifacts (`.txt`, `.log`, `.json`, `.jsonl`, `.har`, `.cast`, `.md`,
 header-style `{name, value}` pairs such as HAR cookies, plus a stricter pass
 for packets: whole private key blocks, passwords in URLs
 (`postgres://user:<redacted>@host`), the full value of `Authorization`,
-`Cookie` and `Set-Cookie` headers (any scheme, `Basic` included), and
+`Cookie` and `Set-Cookie` headers (any scheme, `Basic` included; also when
+printed as JSON or a dict, and the rest of that line goes), and
 `NAME=value` / `NAME: value` where the name contains secret, token,
 password, api key, access key, private key or credential
 (`AWS_SECRET_ACCESS_KEY=...`). Binary artifacts are

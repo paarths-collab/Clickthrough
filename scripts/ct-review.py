@@ -80,8 +80,9 @@ STRICT = [
      '<redacted private key>'),
     # Credentials inside a URL: scheme://user:password@host
     (re.compile(r'(?i)\b([a-z][a-z0-9+.\-]*://[^/\s:@]+:)[^/\s@]+@'), r'\1<redacted>@'),
-    # Header lines whose whole value is a credential, whatever the scheme.
-    (re.compile(r'(?im)\b((?:proxy-)?authorization|(?:set-)?cookie)(\s*:\s*)[^\r\n]+'), r'\1\2<redacted>'),
+    # Header lines whose whole value is a credential, whatever the scheme. The name may be quoted, as in
+    # headers printed as JSON or a dict; the rest of the line goes.
+    (re.compile(r'''(?im)\b((?:proxy-)?authorization|(?:set-)?cookie)((?:\\*["'])?\s*:\s*)[^\r\n]+'''), r'\1\2<redacted>'),
     # NAME=value or NAME: value where the name says it is a secret (AWS_SECRET_ACCESS_KEY=...).
     (re.compile(r'''(?i)\b([\w.\-]*(?:secret|token|passw(?:or)?d|api[_\-]?key|access[_\-]?key|private[_\-]?key|credential)[\w.\-]*["']?\s*[=:]\s*)(?:"[^"]*"|'[^']*'|[^\s,;&"'<>]+)'''),
      r'\1<redacted>'),

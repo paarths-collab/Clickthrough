@@ -259,6 +259,11 @@ class ReviewTest(unittest.TestCase):
             pem: 'plantedkeybody0123456789',
             'Cookie: sid=plantedsessionid42; theme=dark': 'plantedsessionid42',
             'Authorization: Basic cGxhbnRlZDpiYXNpY2F1dGg=': 'cGxhbnRlZDpiYXNpY2F1dGg',
+            '{"Authorization": "Basic cGxhbnRlZDpqc29u"}': 'cGxhbnRlZDpqc29u',
+            "{'Authorization': 'Basic cGxhbnRlZDpkaWN0'}": 'cGxhbnRlZDpkaWN0',
+            '{"cookie": "sid=plantedjsoncookie"}': 'plantedjsoncookie',
+            "headers: {'Set-Cookie': 'session=planteddictcookie'}": 'planteddictcookie',
+            'sent {\\"Cookie\\": \\"sid=plantedescapedcookie\\"}': 'plantedescapedcookie',
         }
         evidence = self.runs / 'r1/evidence/F1'
         (evidence / 'env.log').write_text('\n'.join(planted) + '\nstill readable line\n')
