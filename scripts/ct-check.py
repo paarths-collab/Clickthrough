@@ -1497,7 +1497,12 @@ def main():
                 raise ValueError("items must be a list of objects")
             if stage >= 3:
                 if inventory_doc.get("product_sha256") != current["product_sha256"]:
-                    err("inventory is stale or has no product fingerprint; regenerate it")
+                    # The fingerprint is byte for byte, so a checkout that differs only in line endings (Git's
+                    # core.autocrlf) is another product: a rerun alone does not clear this.
+                    err("inventory is stale or has no product fingerprint; regenerate it (a checkout whose line "
+                        "endings differ from the one it was generated in, such as one Git converts with "
+                        "core.autocrlf, reads as a changed product too: keep every checkout's line endings the same "
+                        "with a .gitattributes rule such as `* text=auto eol=lf`, or regenerate it in each)")
                 # The review pins the entry points it reviewed (items_sha256 over the saved items, recomputed
                 # here), so an edit that adds or removes none keeps it current. A legacy review pins the product.
                 review = data.get("inventory_review") or {}

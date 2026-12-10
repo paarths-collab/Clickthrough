@@ -2244,6 +2244,39 @@ class CheckoutAndUpgradeTest(unittest.TestCase):
         self.assertTrue(any('test changed since execution' in e for e in after['errors']), after['errors'])
         self.assertTrue(any('test helpers changed since execution' in e for e in after['errors']), after['errors'])
 
+    def test_a_rerun_in_a_checkout_with_other_line_endings_also_needs_the_inventory_regenerated(self):
+        # The committed inventory pins the product fingerprint, which is byte for byte: a checkout Git converts to
+        # CRLF (core.autocrlf, a clean `git status`) is another product, so a rerun there is not enough. The gate
+        # says so, and names the .gitattributes rule that keeps every checkout the same.
+        import shutil
+        shutil.rmtree(self.root / '.clickthrough/runs' / self.run_id)
+        (self.root / '.gitignore').write_text('.clickthrough/runs/\n')
+        self.git(self.root, 'add', '-A')
+        self.git(self.root, 'commit', '-qm', 'audit')
+        self.git(self.root, 'config', 'core.autocrlf', 'true')
+        self.git(self.root, 'rm', '--cached', '-r', '-q', '.')
+        self.git(self.root, 'reset', '--hard', '-q')
+        self.assertIn(b'\r\n', (self.root / 'clickthrough-tests/F1.py').read_bytes())
+        out = self.call(self.root, sys.executable, str(self.ct / 'bin/ct-new-run.py'), '--project', str(self.root),
+                        '--mode', 'continue')
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.run_id = Path(out.stdout.strip()).name
+        self.assertEqual(self.run_flow().returncode, 0)
+        code, data = self.gate()
+        self.assertNotEqual(code, 0, data)
+        stale = [e for e in data['errors'] if 'inventory is stale' in e]
+        self.assertEqual(len(stale), 1, data['errors'])
+        self.assertIn('line endings', stale[0])
+        self.assertIn('* text=auto eol=lf', stale[0])
+        out = self.call(self.root, sys.executable, str(self.ct / 'bin/ct-inventory.py'), str(self.root), '--json',
+                        '--out', '.clickthrough/inventory.json')
+        self.assertEqual(out.returncode, 0, out.stderr)
+        out = self.call(self.root, sys.executable, str(self.ct / 'bin/ct-approve.py'), 'inventory', '--by', 'x',
+                        '--notes', 'same entry points, CRLF checkout')
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        code, data = self.gate()
+        self.assertEqual((code, data['verdict']), (0, 'READY'), data)
+
     def recorded_before_the_helper_hash(self):
         """History as main's runner recorded it: no test_support_sha256 on the receipts, then one rerun."""
         import shutil

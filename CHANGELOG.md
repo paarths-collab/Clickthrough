@@ -374,7 +374,11 @@ for a file with CRLF line endings the hash differs from what earlier versions
 recorded: such receipts, approval pins and history read as stale or changed
 once. Rerun the flows, regenerate the inventory, and have a person approve a
 pinned test again where the gate asks. A checkout whose line endings differ
-from the one that ran (`core.autocrlf`) needs a rerun too.
+from the one that ran (`core.autocrlf`) needs a rerun and a regenerated,
+reconciled inventory, even with a clean `git status`. A team mixing CRLF and LF
+checkouts must normalise them with a `.gitattributes` rule such as
+`* text=auto eol=lf`: the committed inventory can match only one of them. The
+gate's "inventory is stale" error now says this.
 
 A pipeline whose flows pass through `--suite-command` now gets CANNOT TELL: name
 each test file in the command (`ct-run-all.py --runner` does), or add

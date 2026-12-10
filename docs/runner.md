@@ -495,7 +495,13 @@ included (test files, shared helpers and the product alike): a change that
 only converts line endings is a change, since it can change what runs (a shell
 reads a CR as part of a word, so `unset ok` followed by CRLF unsets nothing).
 A checkout whose line endings differ from the one that ran (`core.autocrlf`
-on another machine) reads as changed since the run: rerun it. Git-ignored runtime data is not part of the product fingerprint;
+on another machine) reads as changed since the run, even when `git status` is
+clean: rerun it, and regenerate and reconcile the inventory there too, since
+the committed `inventory.json` pins the product fingerprint (the gate's
+"inventory is stale" error says so). A team that mixes CRLF checkouts
+(Windows with `core.autocrlf`) and LF ones (Linux CI) must normalise line
+endings with a `.gitattributes` rule such as `* text=auto eol=lf`; otherwise
+the committed inventory, and the receipts, match only one of them. Git-ignored runtime data is not part of the product fingerprint;
 describe the dataset, services and stubs in the environment. A run that times
 out, crashes or writes no valid assertions is recorded as a failure, and with
 `--update` it replaces any earlier pass.
