@@ -182,6 +182,11 @@ class DashboardTest(unittest.TestCase):
         self.assertIn('could not be built', page)
         self.assertIn('shape &lt;nobody&gt; expected', page)
 
+    def test_half_an_emoji_in_receipt_text_does_not_stop_the_page(self):
+        root = self.project()
+        self.receipt_edit(root, lambda r: r['assertions'][0].update(observed='saved \ud83d'))
+        self.assertIn('saved ?', self.page(root))
+
     def test_refuses_to_write_outside_project_or_over_non_html(self):
         root = self.project()
         outside = root.parent / 'outside.html'

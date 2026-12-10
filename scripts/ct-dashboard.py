@@ -937,7 +937,8 @@ def main(argv=None):
         text, status = unbuilt_page(exc), 1
     fd, tmp = tempfile.mkstemp(dir=out.parent, prefix=".ct-")
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+        # replace: test-written text can hold half an emoji (a lone surrogate), which is not encodable.
+        with os.fdopen(fd, "w", encoding="utf-8", errors="replace") as stream:
             stream.write(text)
         os.replace(tmp, out)
     finally:
