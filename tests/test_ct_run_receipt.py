@@ -682,8 +682,8 @@ class ImportedHelperOutsideTestsTest(unittest.TestCase):
         self.assertEqual(data['verdict'], 'CANNOT TELL (files a test imports changed since its flow failed, not approved '
                                           'by a person: F1 clickthrough-tests/F1.py imports testutils/checks.py; a person '
                                           'who reviewed the change approves it with ct-approve.py test FLOW --by NAME)', data)
-        self.assertTrue(any('the files outside the tests folder that test clickthrough-tests/F1.py of flow F1 imports '
-                            'differ from those of run' in w and ' (testutils/checks.py), ' in w
+        self.assertTrue(any('the files that test clickthrough-tests/F1.py of flow F1 imports that no helper hash '
+                            'covers differ from those of run' in w and ' (testutils/checks.py), ' in w
                             for w in data['warnings']), data['warnings'])
         self.assertEqual(data['regression_tests_changed'][0]['imports_changed_files'], ['testutils/checks.py'])
         out = self.call(self.root, sys.executable, str(self.ct / 'bin/ct-approve.py'), 'test', 'F1', '--by', 'fixture approver')

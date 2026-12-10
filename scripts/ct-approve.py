@@ -504,7 +504,7 @@ def print_list(data):
                  "no_approver": "NOT CURRENT: no approver is recorded, so the gate does not count it",
                  "test_unreadable": "cannot tell: the test file cannot be read",
                  "helpers_changed": "NOT CURRENT: the shared test helpers changed since",
-                 "imports_changed": "NOT CURRENT: the files outside the tests folder that the test imports changed since",
+                 "imports_changed": "NOT CURRENT: the files the test imports that no helper hash covers changed since",
                  "test_file_changed": "NOT CURRENT: the flow names another test file now",
                  "test_missing": "NOT CURRENT: the test file is gone",
                  "flow_missing": "NOT CURRENT: the flow is no longer in flows.yaml"}[t["status"]]

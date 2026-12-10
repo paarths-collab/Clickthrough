@@ -908,7 +908,8 @@ def regression_changes(root, facts, flows, approvals, support, bugs=()):
     {bug, flow, test_file, proving_test_file, run, status, approved_by, approved_on, restorable, versions_in,
     helpers_differ, imports_differ}; an approval counts as test_pin_problem() says.
 
-    For a flow with a failure on record, the project files outside the tests folder that the test imports
+    For a flow with a failure on record, the project files the test imports that no helper hash covers (outside the
+    tests folder, or Git-ignored or compiled ones in it)
     (receipt test_imports_sha256, ct_core.test_imports) are compared the same way: a helper in testutils/ that
     changed after the failure is 'imports_changed' until a person approves the test.
     The flows of a bug marked fixed are covered too, failure on record or not.
@@ -999,7 +1000,7 @@ def regression_changes(root, facts, flows, approvals, support, bugs=()):
 
 
 def imported_files_changed(root, facts, now):
-    """The files outside the tests folder that a test imports now ({path: hash}) and that differ from what one of
+    """The files no helper hash covers that a test imports now ({path: hash}) and that differ from what one of
     `facts` recorded (added, removed or changed), read from the newest of their receipts still on disk; [] when
     none of them is (pruned, or recorded before receipts kept the list)."""
     for fact in reversed(facts):
@@ -1020,11 +1021,11 @@ def regression_note(entry):
             'moved': f"flow {fid} now names {test} {tf}, but run {run} ran {entry['proving_test_file']}",
             'helpers_changed': f"the shared test helpers that {test} {tf} of flow {fid} may use differ from those "
                                f"of run {run}",
-            'imports_changed': (f"the files outside the tests folder that {test} {tf} of flow {fid} imports differ "
+            'imports_changed': (f"the files that {test} {tf} of flow {fid} imports that no helper hash covers differ "
                                 f"from those of run {run}" + (f" ({', '.join(entry['imports_changed_files'][:5])})"
                                                               if entry.get('imports_changed_files') else "")
                                 if not entry.get('imports_unrecorded_in') else
-                                f"{test} {tf} of flow {fid} imports files from outside the tests folder"
+                                f"{test} {tf} of flow {fid} imports files that no helper hash covers"
                                 + (f" ({', '.join(entry['imports_changed_files'][:5])})"
                                    if entry.get('imports_changed_files') else "")
                                 + f", and its failure in run {entry['imports_unrecorded_in'][0]} was recorded before "

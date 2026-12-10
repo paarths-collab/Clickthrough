@@ -91,6 +91,9 @@ class HelperOutOfSightTest(unittest.TestCase):
         data = self.assert_held(lambda: self.ignored_package('clickthrough-tests'))
         self.assertEqual(data['regression_tests_changed'][0]['imports_changed_files'],
                          ['clickthrough-tests/checks/__init__.py'])
+        # A file in the tests folder that no helper hash covers: the warning does not call it outside that folder.
+        self.assertTrue(any('imports that no helper hash covers differ from those of run' in w
+                            and '(clickthrough-tests/checks/__init__.py)' in w for w in data['warnings']), data['warnings'])
 
     def test_an_ignored_source_package_that_shadows_a_helper_outside_the_tests_folder(self):
         self.start({'testutils/checks.py': STRICT}, "sys.path.insert(0, 'testutils')\nfrom checks import good\n", git=True)
@@ -111,7 +114,7 @@ class HelperOutOfSightTest(unittest.TestCase):
             (self.root / 'testutils/checks.py').write_text(WEAK)
         data = self.assert_held(forget_imports)
         warnings = ' '.join(data['warnings'])
-        self.assertIn('imports files from outside the tests folder (testutils/__init__.py, testutils/checks.py), and '
+        self.assertIn('imports files that no helper hash covers (testutils/__init__.py, testutils/checks.py), and '
                       'its failure in run', warnings)
         self.assertIn('was recorded before receipts kept their hash, so the gate cannot tell whether they changed',
                       warnings)
