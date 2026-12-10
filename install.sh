@@ -229,6 +229,11 @@ mkdir -p "$ct/bin/vendor"
 cp "$pack"/scripts/vendor/* "$ct/bin/vendor/"
 # Bash reads a CR as part of a word, so a shell entry point checked out with CRLF (core.autocrlf) fails: keep LF.
 printf '# Clickthrough: its shell entry points keep LF line endings in every checkout (bash reads a CR as part of a word).\n*.sh text eol=lf\n' > "$ct/bin/.gitattributes"
+# The same for the shell tests and adopted wrappers in clickthrough-tests/: a wrapper ct-adopt.py writes binds only as
+# the exact text it writes. A .gitattributes the project already keeps there is left as it is.
+if [ ! -e "$project/clickthrough-tests/.gitattributes" ]; then
+  printf '# Clickthrough: shell tests and adopted wrappers keep LF line endings in every checkout (bash reads a CR as part of a word).\n*.sh text eol=lf\n' > "$project/clickthrough-tests/.gitattributes"
+fi
 mkdir -p "$ct/sandbox"
 cp "$pack/sandbox/Dockerfile" "$ct/sandbox/Dockerfile"
 cp "$pack/templates/browser-requirements.txt" "$ct/browser-requirements.txt"

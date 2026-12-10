@@ -1346,6 +1346,8 @@ exit "$CONVERT"
                                    'py.test on the runner line': "holds 'py.test' on line 11",
                                    'another program on the runner line': "runs 'behave' on line 11",
                                    'a program given with a path': "runs './node_modules/.bin/mocha' on line 11",
+                                   # The text with CRLF: its reason names the line endings, not the word.
+                                   'CRLF line endings': 'except for its line endings, CRLF',
                                    }.get(label, "holds 'python'"), str(reason))
                     self.assertIn('which the gate cannot check', str(reason))
                     self.assertEqual(binding_change(reason), 'the test file')
@@ -1408,6 +1410,43 @@ exit "$CONVERT"
                 {'runner': 'pytest', 'path': 'tests/test_a.py', 'config': '../outside.ini'}, None, 'F1', ['S1-C1'], []))
             reason = command_binding(root, ['bash', 'clickthrough-tests/F1.sh'], 'clickthrough-tests/F1.sh')
             self.assertIn('-c ../outside.ini: not a file inside the project', str(reason))
+
+    def test_an_adopted_wrapper_keeps_lf_line_endings_in_a_crlf_checkout(self):
+        """The installer keeps clickthrough-tests/*.sh at LF, so a wrapper still binds after a checkout Git converts to
+        CRLF (core.autocrlf). Without that rule, the CRLF wrapper is told to fix its line endings, not its words."""
+        for rule in (True, False):
+            with self.subTest(rule=rule):
+                self.adopt({'runner': 'pytest', 'path': 'tests/test_value.py'}, {'name': 'test_value'}, git=True)
+                attributes = self.root / 'clickthrough-tests/.gitattributes'
+                self.assertIn('*.sh text eol=lf', attributes.read_text())
+                if not rule:
+                    attributes.unlink()
+                (self.root / '.gitignore').write_text('.clickthrough/runs/\n')
+                self.git(self.root, 'add', '-A')
+                self.git(self.root, 'commit', '-qm', 'adopted')
+                self.git(self.root, 'config', 'core.autocrlf', 'true')
+                self.git(self.root, 'rm', '--cached', '-r', '-q', '.')
+                self.git(self.root, 'reset', '--hard', '-q')
+                self.assertIn(b'\r\n', (self.root / 'tests/test_value.py').read_bytes())
+                wrapper = (self.root / 'clickthrough-tests/F1-adopted.sh').read_bytes()
+                if rule:
+                    self.assertNotIn(b'\r', wrapper)
+                    self.run_wrapper()
+                    continue
+                self.assertIn(b'\r\n', wrapper)
+                reason = command_binding(self.root, ['bash', 'clickthrough-tests/F1-adopted.sh'],
+                                         'clickthrough-tests/F1-adopted.sh')
+                self.assertIn('except for its line endings', str(reason))
+                self.assertIn('*.sh text eol=lf', str(reason))
+                self.assertNotIn('take those words out', str(reason))
+                self.assertEqual(binding_change(reason), 'the test file')
+        with tempfile.TemporaryDirectory() as tmp:
+            # A hand-written wrapper copied without its last line break is told the same.
+            root = Path(tmp)
+            (root / 'clickthrough-tests').mkdir()
+            (root / 'clickthrough-tests/F1.sh').write_text(self.HAND_WRITTEN.rstrip('\n'))
+            reason = command_binding(root, ['bash', 'clickthrough-tests/F1.sh'], 'clickthrough-tests/F1.sh')
+            self.assertIn('except for its line endings', str(reason))
 
     def test_a_wrapper_whose_test_path_is_an_option_does_not_bind(self):
         import importlib.util

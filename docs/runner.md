@@ -343,7 +343,11 @@ exception is a wrapper `ct-adopt.py wrap` writes, kept exactly as it writes it:
 the gate reads the test, case and ids back from its runner and report lines,
 writes the wrapper again, and binds the file only when the two are the same
 text (the comment line naming the test may differ, since the shell never runs
-it). A comment that says the file was generated does not count by itself. A
+it). Line endings count: a wrapper checked out with CRLF, or one without a
+line break at its end, is not that text, and the reason says to fix its line
+endings. The installer writes `clickthrough-tests/.gitattributes`
+(`*.sh text eol=lf`, unless the folder already has a `.gitattributes`), so
+Git keeps the wrappers at LF in a checkout with `core.autocrlf`. A comment that says the file was generated does not count by itself. A
 wrapper written by hand for a runner `wrap` does not handle (Mocha, Node's
 built-in runner) binds when it is that same text with only its comment line
 and its runner line changed, the runner line names no Python (none of the

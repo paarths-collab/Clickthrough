@@ -445,6 +445,11 @@ REWRITE_SHELL_TEST = ('take those words out of the test file (a wrapper ct-adopt
                       'docs/existing-tests.md), or, for a test written in Python, run it with python3')
 
 
+# What a reason says to do about a wrapper that differs from the text ct-adopt.py writes only in its line endings.
+LINE_ENDINGS_FIX = ('save it with LF line endings and a line break at its end, and keep it so in every checkout with '
+                    'a .gitattributes rule such as `*.sh text eol=lf` in clickthrough-tests/ (the installer writes one)')
+
+
 def binding_change(reason):
     """What a person changes to bind a run that command_binding left unbound for `reason`, as the runner's warning,
     the gate and its verdict say it: "the test file's first line" when the reason says to change that line,
@@ -459,7 +464,7 @@ def binding_change(reason):
     text = str(reason or '')
     if NEWER_PYTHON in text:
         return 'the Python running Clickthrough'
-    if NOT_PYTHON_SOURCE in text or REWRITE_SHELL_TEST in text:
+    if NOT_PYTHON_SOURCE in text or REWRITE_SHELL_TEST in text or LINE_ENDINGS_FIX in text:
         return 'the test file'
     if SAVE_PLAIN_TEXT in text or CODING_LINE_FIX in text or IMPORTED_IN_PLACE in text or RUNS_FIRST in text \
             or WRAPPED_UNHASHED in text:
@@ -1527,6 +1532,10 @@ def command_binding(root, command, test_file, interpreters=(), kind=None):
                 return inner and (f'{test_file} is a wrapper ct-adopt.py wrap writes, {WRAPPER_BINDS_AS} '
                                   f'(`{shlex.join(argv)}`) would, on a test the receipt hashes: {inner}')
             started = _shell_starts_python(root / test_file, test_file)
+            if started and _wrapper_but_for_line_endings(root / test_file):
+                return (f'{test_file} is a wrapper ct-adopt.py writes (or one written by hand in its shape) except for '
+                        f'its line endings, CRLF or no line break at its end, so it is a shell test that names Python, '
+                        f'which the gate cannot check; {LINE_ENDINGS_FIX}')
             if started:
                 # A shell test that may start Python (on itself, a polyglot in newer syntax, or on a helper) may give
                 # it options or variables of its own: `-X pycache_prefix=DIR` or PYTHONPYCACHEPREFIX read
@@ -1723,9 +1732,31 @@ def adopted_wrapper(path):
     wrap writes (its wrapped_test, then plain_command), or None: for any other file, or when ct-adopt.py cannot be
     loaded."""
     try:
-        text = Path(path).read_bytes().decode('utf-8')
+        return _adopted_wrapper_text(Path(path).read_bytes().decode('utf-8'))
     except (OSError, UnicodeDecodeError):
         return None
+
+
+def _wrapper_but_for_line_endings(path):
+    """Whether a shell test that is not a wrapper ct-adopt.py writes (nor one written by hand in its shape) would be
+    one with LF line endings and a line break at its end: a wrapper Git checked out with CRLF (core.autocrlf), or one
+    copied without its last line break."""
+    try:
+        data = Path(path).read_bytes()
+        text = data.replace(b'\r\n', b'\n').decode('utf-8')
+    except (OSError, UnicodeDecodeError):
+        return False
+    for candidate in {text, text if text.endswith('\n') else text + '\n'}:
+        if candidate.encode('utf-8') == data:
+            continue
+        if _adopted_wrapper_text(candidate) is not None \
+                or _hand_written_runner_line(candidate.encode('utf-8')) is not None:
+            return True
+    return False
+
+
+def _adopted_wrapper_text(text):
+    """adopted_wrapper for the text of a file."""
     try:
         found = _adopt().wrapped_test(text)
         return _adopt().plain_command(found[0]) if found else None
