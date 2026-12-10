@@ -353,9 +353,10 @@ and what that command's test file loads as Python is read as for that command.
 So an adopted pytest wrapper does not bind when `python3 -m pytest FILE` would
 not: a `pytest.py` in the project root, a Git-ignored `conftest.py` or
 `__init__` file in the folders from the root to the test, a path that is an
-option (`-pevil`), or a test file that is not UTF-8 text each leave it
-unbound. The receipt's test hash covers only the wrapper, so the test it runs
-must also be a file the receipt hashes: a file inside the project, reached
+option (`-pevil`), a folder or `.` as the path (pytest then loads every
+`conftest.py` below it, which is not read), or a test file that is not UTF-8
+text each leave it unbound. The receipt's test hash covers only the wrapper, so
+the test it runs must also be one regular file the receipt hashes: a file inside the project, reached
 through no link, that the product fingerprint or the helper hash covers (for
 Go, every Go file in the package folder). A wrapped test that Git ignores, or
 one outside the project, leaves the run unbound, since it could be weakened

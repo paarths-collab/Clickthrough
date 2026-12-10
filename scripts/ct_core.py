@@ -1518,8 +1518,9 @@ def _wrapped_file_problem(root, argv, wrapped_file):
     """Why the test a wrapper ct-adopt.py writes runs is not a file the receipt binds, or None. The receipt's test
     hash covers only the wrapper: the test it runs must be a file inside the project, reached through no link, that
     the product fingerprint or the helper hash covers, so a change to it stales the run. A file Git ignores, or one
-    outside the project, could be weakened and put back without a trace. For `go test` on a package folder, every Go
-    file directly in that folder must be such a file."""
+    outside the project, could be weakened and put back without a trace. It must be one regular file: a folder
+    (pytest then loads every conftest.py below it), '.', a pattern or a missing file is refused. For `go test` on a
+    package folder, every Go file directly in that folder must be such a file."""
     root = Path(root).resolve()
     name = os.path.normpath(wrapped_file)
     fix = 'keep the test inside the project, let Git track it, and wrap it again'
@@ -1537,9 +1538,13 @@ def _wrapped_file_problem(root, argv, wrapped_file):
             return f'{Path(folder, missing).as_posix()}, {WRAPPED_UNHASHED} (Git ignores it, or it is a link); {fix}'
         return None
     path = root / name
+    if name == '.' or not path.is_file() and not path.is_symlink():
+        # A folder (`pytest tests` also loads the conftest.py files below it), '.', a pattern or a missing file.
+        return (f'{wrapped_file}, which the wrapper runs, is not a test file (a folder, a pattern or a missing file); '
+                'wrap one test file')
     if path.is_symlink() or path.resolve() != path:
         return f'{wrapped_file}, {WRAPPED_UNHASHED}: it is reached through a link; {fix}'
-    if path.is_file() and not _hashed_in_project(root, Path(name).as_posix()):
+    if not _hashed_in_project(root, Path(name).as_posix()):
         return f'{wrapped_file}, {WRAPPED_UNHASHED} (Git ignores it); {fix}'
     return None
 # What follows a module name in the file Python imports for it: a source, compiled or extension module.
@@ -1586,6 +1591,9 @@ def _module_import_problem(root, value, dotted=False, runner='unittest'):
         if relative.startswith('..'):
             return None
         parts = list(Path(relative).parts)
+        if not parts or relative == '.' or (root / relative).is_dir():
+            # A folder: the runner loads every conftest.py and __init__ file below it, which this does not read.
+            return f'{value} is a folder, not a test file; name one test file'
         if parts[-1].lower().endswith('.py'):
             parts[-1] = parts[-1][:-3]
     covered = []

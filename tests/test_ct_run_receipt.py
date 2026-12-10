@@ -1071,7 +1071,7 @@ class AdoptedWrapperBindingTest(unittest.TestCase):
     FAKE_PYTEST = ("import sys\nopen(sys.argv[sys.argv.index('--junitxml') + 1], 'w').write({report!r})\n")
     FAKE_NPX = '#!/bin/sh\nprintf %s {report} > "$PLAYWRIGHT_JUNIT_OUTPUT_FILE"\n'
 
-    def adopt(self, entry, case, git=False, bound=True):
+    def adopt(self, entry, case, git=False, bound=True, folder=False):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
@@ -1097,8 +1097,11 @@ class AdoptedWrapperBindingTest(unittest.TestCase):
                 self.FAKE_PYTEST.format(report=self.REPORT.format(name=case['name'])))
         test = self.root / 'clickthrough-tests/F1-adopted.sh'
         test.write_text(script)
-        (self.root / entry['path']).parent.mkdir(parents=True, exist_ok=True)
-        (self.root / entry['path']).write_text('# the existing test\n')
+        if folder:
+            (self.root / entry['path']).mkdir(parents=True, exist_ok=True)
+        else:
+            (self.root / entry['path']).parent.mkdir(parents=True, exist_ok=True)
+            (self.root / entry['path']).write_text('# the existing test\n')
         registry = yaml.safe_load((self.ct / 'flows.yaml').read_text())
         registry['flows'][0]['test_file'] = 'clickthrough-tests/F1-adopted.sh'
         (self.ct / 'flows.yaml').write_text(yaml.safe_dump(registry))
@@ -1154,6 +1157,22 @@ class AdoptedWrapperBindingTest(unittest.TestCase):
                 self.assertIn(why, str(reason))
                 receipt, data = self.run_wrapper(ready=False)
                 self.assertIn(why, receipt['binding_problem'])
+        # A folder as the path: `python3 -m pytest tests` also loads tests/conftest.py, which a check of the folders on
+        # the way to one file does not read, and '.' has no folders on the way at all. Neither binds.
+        for path in ('tests', '.'):
+            with self.subTest(path=path):
+                self.adopt({'runner': 'pytest', 'path': path}, {'name': 'test_value'}, git=True, bound=False,
+                           folder=True)
+                (self.root / '.gitignore').write_text('.clickthrough/runs/\nconftest.py\n')
+                (self.root / 'tests').mkdir(exist_ok=True)
+                (self.root / 'tests/test_value.py').write_text('def test_value():\n    assert False\n')
+                (self.root / 'tests/conftest.py').write_text(conftest)
+                reason = command_binding(self.root, ['bash', 'clickthrough-tests/F1-adopted.sh'],
+                                         'clickthrough-tests/F1-adopted.sh')
+                self.assertIn(f'(`python3 -m pytest {path}`)', str(reason))
+                self.assertIn(f'{path} is a folder, not a test file', str(reason))
+                receipt, data = self.run_wrapper(ready=False)
+                self.assertIn('is a folder, not a test file', receipt['binding_problem'])
 
     def test_a_wrapper_of_a_test_no_hash_covers_is_not_ready(self):
         """The receipt's test hash covers only the wrapper: a wrapped test that Git ignores, or one outside the
@@ -1804,6 +1823,9 @@ class CommandNamesTestFileTest(unittest.TestCase):
             root = Path(tmp)
             F = 'clickthrough-tests/F1.sh'
             (root / 'clickthrough-tests').mkdir()
+            for name in ('src/cart.test.js', 'e2e/a.spec.ts', 'tests/test_a.py'):
+                (root / name).parent.mkdir(parents=True, exist_ok=True)
+                (root / name).write_text('// the existing test\n')
             for entry, case, ids in (({'runner': 'jest', 'path': 'src/cart.test.js'}, 'shows the total\nand the tax', []),
                                      ({'runner': 'playwright', 'path': 'e2e/a.spec.ts'}, 'a\nb\nc', ['S1\nC1']),
                                      ({'runner': 'pytest', 'path': 'tests/test_a.py'}, 'test_x[a\nb]', [])):
