@@ -217,6 +217,11 @@ recorded in `test_imports` for each module the test imports, so for a flow
 with a failure on record a new or changed one is held like a changed helper.
 A test file Python may run is read for its imports as Python whatever its
 name, so one without an extension (`clickthrough-tests/F002`) is covered too.
+A run in which Python runs the test file (`python3 FILE`, or a Python first
+line) binds only when that file is Python source the Python running `ct.py`
+parses, under a name not taken for JavaScript or a style sheet: a test run from
+compiled bytecode (`F002.pyc`), an archive, newer syntax or a `.js` name is
+not bound, since what it imports would be in no hash.
 A command that
 names the flow's test file in a form the gate does not bind gets a runner
 warning and a verdict that give that reason and say to change the command, not

@@ -189,6 +189,15 @@ is the interpreter running `ct.py` itself, which the receipt names as
 the project root holds a `pytest.py`, `unittest.py` or a folder of that name:
 Python puts the working folder first on its path, so that file would run
 instead of the runner. Run `pytest FILE` then, or rename the file.
+When Python runs the test file itself (the Python row, or a test file whose
+first line names Python), the run binds only when that file is Python source
+that the Python running `ct.py` parses, under a name not taken for JavaScript or
+a style sheet (`.js`, `.ts`, `.css` ...): the receipt reads the test's imports
+from that source. Compiled bytecode (`F002.pyc`, also without an extension),
+an archive (`.pyz`), syntax newer than the Python running `ct.py`, or a Python
+test named `F002.js` leaves the run unbound, since what it imports would be in no
+hash. Give a Python test a `.py` name and its source, and run `ct.py` with a
+Python that reads its syntax.
 
 Wrappers: `npx`, `pnpm`, `pnpm exec`, `yarn` and `bunx` in front of
 Playwright, Jest, Vitest, Mocha or Cypress; `uv run`, `poetry run` and
@@ -547,7 +556,8 @@ One policy applies to reports and CI:
 - `ct.py run` records the project files outside the tests folders that the
   test imports, read statically (`test_imports`, `test_imports_sha256`,
   `test_imports_unresolved`); a test file Python may run is read as Python
-  whatever its name, one without an extension included. They do not make a receipt stale: the product
+  whatever its name, one without an extension included, and a run in which
+  Python runs a test file that is not Python source it parses is not bound. They do not make a receipt stale: the product
   fingerprint covers them. For a flow with a failure on record a change in
   them needs a person's approval ([approved rules](approved-rules.md)).
 - A receipt is stale when the shared test support changed: `ct.py run`

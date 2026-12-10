@@ -699,6 +699,49 @@ class ImportedHelperOutsideTestsTest(unittest.TestCase):
         self.assertEqual(code, 2, data)
         self.assertTrue(data['verdict'].startswith('CANNOT TELL (files a test imports changed since its flow failed'), data['verdict'])
 
+    def run_as(self, name, make):
+        """Make the flow's test file `name` from F1.py, fail it, weaken the helper it imports, pass it with
+        `python3 name`, and return the gate's (code, data) and the passing receipt."""
+        make(self.root / 'clickthrough-tests/F1.py', self.root / name)
+        registry = yaml.safe_load((self.ct / 'flows.yaml').read_text())
+        registry['flows'][0]['test_file'] = name
+        (self.ct / 'flows.yaml').write_text(yaml.safe_dump(registry))
+        self.new_run()
+
+        def run(env=None):
+            return self.call(self.root, sys.executable, self.runner, 'run', '--flow', 'F1', '--run-id', self.run_id,
+                             '--target', 'local', '--environment', 'local fixture v1', '--update', '--',
+                             sys.executable, name, env=env)
+        run(dict(os.environ, CT_FIXTURE_CRASH='1'))
+        self.assertEqual(self.receipt()['status'], 'fail')
+        (self.root / 'testutils/checks.py').write_text('def good(value):\n    return True\n')
+        (self.root / 'value.txt').write_text('wrong')
+        self.new_run()
+        out = run()
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        receipt = self.receipt()
+        self.assertEqual(receipt['assertions'][0]['observed'], 'wrong')  # the weakened helper passed it
+        return self.gate(), receipt, out
+
+    def test_a_python_test_python_runs_from_bytecode_or_under_another_languages_name_is_not_bound(self):
+        # Python runs clickthrough-tests/F1.pyc as bytecode and F1.js as Python, but the import reading reads
+        # neither as Python source, so the helper each imports is in no hash: the pass does not count.
+        import py_compile
+        import shutil
+        for name, make in (('clickthrough-tests/F1.pyc', lambda src, out: py_compile.compile(str(src), str(out),
+                                                                                              doraise=True)),
+                           ('clickthrough-tests/F1.js', shutil.copyfile)):
+            with self.subTest(name=name):
+                (code, data), receipt, out = self.run_as(name, make)
+                self.assertIs(receipt['test_file_in_command'], False)
+                self.assertIn('so the imports it runs are not read', receipt['binding_problem'])
+                self.assertIn('so the imports it runs are not read', out.stderr)
+                self.assertNotEqual(code, 0, data)
+                self.assertTrue(data['verdict'].startswith('CANNOT TELL'), data['verdict'])
+                self.assertIn('F1', data['command_not_running_test_file'])
+                (self.root / 'testutils/checks.py').write_text(self.STRICT)
+                (self.root / 'value.txt').write_text('correct')
+
     def test_without_a_failure_on_record_a_changed_imported_helper_is_not_held(self):
         out = self.rerun_after(lambda: (self.root / 'testutils/checks.py').write_text(
             'def good(value):\n    return value in ("correct", "right")\n'))
@@ -1059,6 +1102,40 @@ class CommandNamesTestFileTest(unittest.TestCase):
                 with self.subTest(line=line):
                     test.write_text(line + '\nprint(1)\n')
                     self.assertIsNone(command_binding(root, ['clickthrough-tests/F1.py'], 'clickthrough-tests/F1.py'))
+
+    def test_python_binds_only_to_python_source_the_import_reading_reads(self):
+        # Python runs bytecode, an archive or a file of any name; the receipt reads the test's imports from Python
+        # source only, so a test file it cannot read that way does not bind.
+        import py_compile
+        import shutil
+        import zipfile
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tests = root / 'clickthrough-tests'
+            tests.mkdir()
+            (tests / 'F1.py').write_text('import json\nprint(1)\n')
+            py_compile.compile(str(tests / 'F1.py'), str(tests / 'F1.pyc'), doraise=True)
+            shutil.copyfile(tests / 'F1.pyc', tests / 'F1')
+            with zipfile.ZipFile(tests / 'F1.pyz', 'w') as archive:
+                archive.writestr('__main__.py', 'print(1)\n')
+            (tests / 'F1.js').write_text('import json\nprint(1)\n')
+            (tests / 'F2.js').write_text('#!/usr/bin/env python3\nimport json\nprint(1)\n')
+            (tests / 'F3.py').write_text('type X = int\nprint(1)\n' if sys.version_info < (3, 12) else 'match x\n')
+            (tests / 'F4').write_text('import json\nprint(1)\n')
+            for command, name in ((['python3', 'clickthrough-tests/F1.pyc'], 'clickthrough-tests/F1.pyc'),
+                                  (['uv', 'run', 'python', 'clickthrough-tests/F1.pyc'], 'clickthrough-tests/F1.pyc'),
+                                  (['python3', 'clickthrough-tests/F1'], 'clickthrough-tests/F1'),
+                                  (['python3', 'clickthrough-tests/F1.pyz'], 'clickthrough-tests/F1.pyz'),
+                                  (['python3', '-B', 'clickthrough-tests/F1.js'], 'clickthrough-tests/F1.js'),
+                                  (['clickthrough-tests/F2.js'], 'clickthrough-tests/F2.js'),
+                                  (['python3', 'clickthrough-tests/F3.py'], 'clickthrough-tests/F3.py')):
+                with self.subTest(command=command):
+                    reason = command_binding(root, command, name)
+                    self.assertIn('so the imports it runs are not read', reason or '')
+            for command, name in ((['python3', 'clickthrough-tests/F1.py'], 'clickthrough-tests/F1.py'),
+                                  (['python3', 'clickthrough-tests/F4'], 'clickthrough-tests/F4')):
+                with self.subTest(command=command):
+                    self.assertIsNone(command_binding(root, command, name))
 
     def test_env_on_a_test_files_first_line_may_not_change_what_runs(self):
         # env on the first line runs the interpreter with the environment it is given: a variable there replaces

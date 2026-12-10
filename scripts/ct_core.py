@@ -316,11 +316,8 @@ def test_imports(root, test_file, names=None):
     support hash leaves ignored files out.
     Imports in languages that reading does not know are not seen. A receipt records these, so a helper
     outside clickthrough-tests/ that changed after a flow failed is noticed like a changed shared helper."""
-    import importlib.util
     root = Path(root)
-    spec = importlib.util.spec_from_file_location('ct_affected_imports', Path(__file__).resolve().with_name('ct-affected.py'))
-    affected = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(affected)
+    affected = _affected()
     test_file = Path(os.path.normpath(test_file)).as_posix()
     if names is None:
         # The product files (a plain walk outside Git) and the flow test folders' own files, through which a
@@ -382,6 +379,48 @@ def test_imports(root, test_file, names=None):
 
 
 COMPILED_SUFFIXES = ('.pyc', '.so', '.pyd')
+_AFFECTED = []
+
+
+def _affected():
+    """ct-affected.py, the import reading, loaded once."""
+    if not _AFFECTED:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location('ct_affected_imports',
+                                                      Path(__file__).resolve().with_name('ct-affected.py'))
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        _AFFECTED.append(module)
+    return _AFFECTED[0]
+
+
+# Part of the reason command_binding gives when Python runs a test file that is not Python source it can read.
+NOT_PYTHON_SOURCE = 'so the imports it runs are not read'
+
+
+def python_source_problem(root, test_file):
+    """None when Python running the test file (`python3 FILE`, or a Python first line) runs source the receipt's
+    import reading reads as Python, else why not. A file named for JavaScript or a style sheet is read as that;
+    compiled bytecode (`.pyc`), an archive, or source in syntax the Python running this cannot parse is not read
+    at all, so what such a test imports is in no hash and a changed helper would not be noticed."""
+    import ast
+    affected = _affected()
+    name = os.path.normpath(test_file)
+    if name.endswith(affected.JS_HOSTS + affected.STYLES):
+        return (f'Python runs {test_file}, a name the import reading takes for another language, {NOT_PYTHON_SOURCE} '
+                f'as Python; give the Python test a .py name')
+    try:
+        with open(Path(root) / test_file, 'rb') as handle:
+            ast.parse(handle.read(), name)
+    except FileNotFoundError:
+        return None  # nothing ran it here; the receipt's test file hash no longer matches
+    except OSError as exc:
+        return f'{test_file} cannot be read ({exc.strerror or exc}), {NOT_PYTHON_SOURCE}'
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return (f'Python runs {test_file}, which the Python running ct.py cannot parse as Python source (compiled '
+                f'bytecode, an archive, or newer syntax), {NOT_PYTHON_SOURCE}; run a Python source test file, and run '
+                f'ct.py with a Python that reads its syntax')
+    return None
 
 
 def runs_as_python(path, other=()):
@@ -1232,7 +1271,7 @@ def command_binding(root, command, test_file, interpreters=(), kind=None):
             # Words after the interpreter come before the test file: the first that is not an option is the
             # script Python runs, and the test file is only its argument.
             return f'{args[index]!r} on the first line of {test_file} is what Python runs, not {test_file}; {fix}'
-        return None
+        return python_source_problem(root, test_file)
     if program in QUICK_CHECK_SCRIPTS and allowed_programs is None:
         kind['quick_check'] = quick_check_binds(root, words[0], rest, same)
         return None if kind['quick_check'] else \
@@ -1266,7 +1305,7 @@ def command_binding(root, command, test_file, interpreters=(), kind=None):
             return None if kind['quick_check'] else \
                 'the quick check is not the installed ct.py check with its configuration as the test file'
         if same(rest[index]):
-            return None
+            return python_source_problem(root, test_file)
         return f'{rest[index]!r} is what {program} runs, not the flow\'s test file {test_file}'
     if allowed_programs is not None and program not in allowed_programs and not PYTHON_NAME.fullmatch(program):
         return f'{program!r} cannot be wrapped'
