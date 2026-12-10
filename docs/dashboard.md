@@ -33,6 +33,8 @@ Run it again after any audit step to refresh the page; it never updates itself.
 
 1. If the checker reported errors, a section at the very top says the audit is
    invalid or stale and lists them. No green state is shown in that case.
+   If the page cannot be built at all, it is replaced by one that says so and
+   the command exits 1, so an earlier green page does not stay behind.
 2. The verdict, exactly as `ct-check.py` prints it, including the reasons in
    its text. Next to it: the checker's independent-review notice (for example
    "no current independent review on record"), the time the page was generated,

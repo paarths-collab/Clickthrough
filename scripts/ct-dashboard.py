@@ -207,7 +207,7 @@ def counts_section(flows):
 
 def flow_card(page, flow, personas):
     persona = flow.get("persona")
-    name = personas.get(persona)
+    name = personas.get(str(persona))
     last = flow.get("last_run") if isinstance(flow.get("last_run"), dict) else {}
     evidence = strings(last.get("evidence"))
     rows = [("Persona", f"{esc(persona)}" + (f" ({esc(name)})" if name else "")),
@@ -227,17 +227,17 @@ def flow_card(page, flow, personas):
 def goals_section(page, data, flows, personas):
     by_goal = defaultdict(list)
     for f in flows:
-        by_goal[f.get("goal")].append(f)
+        by_goal[str(f.get("goal"))].append(f)  # str: a hand edit can put a list where an id belongs
     body, seen = "", set()
     for goal in dicts(data.get("goals")):
-        gid = goal.get("id")
+        gid = str(goal.get("id"))
         seen.add(gid)
         mine = by_goal.get(gid, [])
         passed = sum(f.get("status") == "pass" for f in mine)
         summary = f"{passed} of {len(mine)} flows passed" + (f"; {len(mine) - passed} not passed or not run" if passed != len(mine) else "")
         body += (f"<h3>{esc(gid)}: {esc(goal.get('title') or '(no title)')}</h3>"
                  f'<p class="muted">{esc(summary)}</p>' + "".join(flow_card(page, f, personas) for f in mine))
-    orphans = [f for f in flows if f.get("goal") not in seen]
+    orphans = [f for f in flows if str(f.get("goal")) not in seen]
     if orphans:
         body += "<h3>Flows whose goal is not registered</h3>" + "".join(flow_card(page, f, personas) for f in orphans)
     return section("Goals and flows", body or "<p>No goals or flows registered.</p>")
@@ -412,6 +412,7 @@ class Context:
 
     def reviews(self, run_id):
         """(records, problems) of the fresh-session review records stored for one run."""
+        run_id = run_id if isinstance(run_id, str) else None  # receipt text: it can be any JSON value
         if run_id not in self._reviews:
             records, problems = [], []
             folder = None
@@ -862,7 +863,7 @@ def build(root, out_dir):
     check = run_checker(root)
     data = load_yaml(ct / "flows.yaml")
     flows = dicts(data.get("flows"))
-    personas = {p.get("id"): p.get("name") for p in dicts(data.get("personas"))}
+    personas = {str(p.get("id")): p.get("name") for p in dicts(data.get("personas"))}
     bugs = dicts(load_yaml(ct / "bugs.yaml").get("bugs"))
     checks = dicts(load_yaml(ct / "coverage.yaml").get("checks"))
     current = current_identity(root)
@@ -895,6 +896,13 @@ def build(root, out_dir):
             + "".join(parts) + "</body></html>")
 
 
+def unbuilt_page(exc):
+    return ('<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Clickthrough audit dashboard</title>'
+            '</head><body><h1>The dashboard could not be built</h1>'
+            f'<p>{safe(f"{type(exc).__name__}: {exc}")}</p>'
+            '<p>This page says nothing about readiness. Run ct-check.py for the verdict.</p></body></html>')
+
+
 def resolve_output(root, out):
     """Only inside .clickthrough/runs/: anywhere else the page would count as product
     content and make the audit it shows stale. Relative paths are read from the project."""
@@ -922,7 +930,11 @@ def main(argv=None):
         print(f"ct-dashboard: {exc}", file=sys.stderr)
         return 2
     out.parent.mkdir(parents=True, exist_ok=True)
-    text = build(root, out.parent.resolve())
+    try:
+        text, status = build(root, out.parent.resolve()), 0
+    except Exception as exc:  # the earlier page may say READY: replace it rather than leave it standing
+        print(f"ct-dashboard: the page could not be built: {type(exc).__name__}: {exc}", file=sys.stderr)
+        text, status = unbuilt_page(exc), 1
     fd, tmp = tempfile.mkstemp(dir=out.parent, prefix=".ct-")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as stream:
@@ -932,7 +944,7 @@ def main(argv=None):
         if os.path.exists(tmp):
             os.unlink(tmp)
     print(out)
-    return 0
+    return status
 
 
 if __name__ == "__main__":

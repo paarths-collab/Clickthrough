@@ -140,6 +140,48 @@ class DashboardTest(unittest.TestCase):
             self.assertIn('cannot read', page)
             self.assertNotIn('class="verdict ok"', page)
 
+    def receipt_edit(self, root, change):
+        data = yaml.safe_load((root / '.clickthrough/flows.yaml').read_text())
+        path = root / data['flows'][0]['last_run']['result']
+        receipt = json.loads(path.read_text())
+        change(receipt)
+        path.write_text(json.dumps(receipt))
+
+    def test_a_list_where_an_id_belongs_replaces_the_green_page_with_the_checkers_errors(self):
+        def edit(change):
+            return lambda root: self.edit_flows(root, change)
+        breaks = {'goal': edit(lambda d: d['flows'][0].update(goal=['G1'])),
+                  'persona id': edit(lambda d: d['personas'][0].update(id=['P1'])),
+                  'flow persona': edit(lambda d: d['flows'][0].update(persona=['P1'])),
+                  'goal id': edit(lambda d: d['goals'][0].update(id=['G1'])),
+                  'run_id': lambda root: self.receipt_edit(root, lambda r: r.update(run_id=['a']))}
+        for name, break_it in breaks.items():
+            with self.subTest(name):
+                root = self.project()
+                self.assertIn('class="verdict ok">READY<', self.page(root))
+                break_it(root)
+                page = self.page(root)
+                self.assertNotIn('class="verdict ok"', page)
+                self.assertIn('Audit invalid or stale', page)
+
+    def test_a_build_that_fails_does_not_leave_the_old_green_page(self):
+        root = self.project()
+        self.assertIn('class="verdict ok">READY<', self.page(root))
+        code = ('import importlib.util, sys\n'
+                f'spec = importlib.util.spec_from_file_location("dashboard", {DASHBOARD!r})\n'
+                'dashboard = importlib.util.module_from_spec(spec)\n'
+                'spec.loader.exec_module(dashboard)\n'
+                'def build(*args):\n    raise TypeError("shape <nobody> expected")\n'
+                'dashboard.build = build\n'
+                f'sys.exit(dashboard.main(["--project", {str(root)!r}]))\n')
+        out = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True)
+        self.assertEqual(out.returncode, 1, out.stderr)
+        self.assertIn('could not be built', out.stderr)
+        page = (root / '.clickthrough/runs/dashboard.html').read_text()
+        self.assertNotIn('READY<', page)
+        self.assertIn('could not be built', page)
+        self.assertIn('shape &lt;nobody&gt; expected', page)
+
     def test_refuses_to_write_outside_project_or_over_non_html(self):
         root = self.project()
         outside = root.parent / 'outside.html'
