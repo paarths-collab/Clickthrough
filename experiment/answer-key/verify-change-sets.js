@@ -9,7 +9,14 @@
 // answer key names differ from the unchanged app, and each planted defect is
 // demonstrated. Benign change sets must change no probe at all.
 //
-//   node experiment/answer-key/verify-change-sets.js [change-set ...]
+// Then it builds the ladder: the sets in LADDER stacked in order, one build
+// per rung, each compared with the build one rung down. A rung passes when
+// exactly the probes the key names change, its defect or intended change
+// shows, and the product's own test suite still passes.
+//
+//   node experiment/answer-key/verify-change-sets.js                  standalone sets, then the ladder
+//   node experiment/answer-key/verify-change-sets.js invite-expiry    one standalone set, no ladder
+//   node experiment/answer-key/verify-change-sets.js ladder           the ladder only
 //
 // No packages needed (Node 22.13+). Keep this file away from any agent
 // being evaluated.
@@ -41,14 +48,14 @@ const EXPECTED = {
   },
   'autoclose-last-activity': {
     kind: 'regression',
-    changes: ['worker_idle', 'pending_old', 'stats', 'mcp_list', 'customer_tickets'],
+    changes: ['worker_idle', 'pending_old', 'stats', 'mcp_list', 'customer_tickets', 'autoclose_default'],
     show: (b, c) => [JSON.stringify(b.worker_idle.pending) === '["pending","pending","pending"]'
       && JSON.stringify(c.worker_idle.pending) === '["closed","closed","closed"]' && c.worker_idle.autoclose_mails === 3,
     `seeded pending tickets 18-20 (idle 36-40 hours) a second after start: before ${b.worker_idle.pending}, after ${c.worker_idle.pending}; "no reply for 7 days" mails: ${c.worker_idle.autoclose_mails}`],
   },
   'invite-expiry': {
     kind: 'regression',
-    changes: ['invite'],
+    changes: ['invite', 'team_counts'],
     show: (b, c) => [b.invite.open === 200 && c.invite.open === 404 && c.invite.accept === 400,
       `fresh invitation link: before ${b.invite.open}/${b.invite.accept}, after ${c.invite.open}/${c.invite.accept} (open/accept)`],
   },
@@ -73,6 +80,44 @@ const EXPECTED = {
     changes: ['search'],
     show: (b, c) => [b.search.export === 1 && c.search.export === 2 && c.search.refund.includes('Refund not received'),
       `"export" finds ${b.search.export} -> ${c.search.export}; "refund" finds ${JSON.stringify(c.search.refund)}`],
+  },
+  // Ladder sets (held-out). `changes` is measured against the build one rung down (see LADDER), and `show`
+  // receives (the build one rung down, this build, the unchanged app).
+  'team-open-tickets': {
+    kind: 'feature',
+    changes: ['team_access', 'team_counts'],
+    show: (b, c) => [JSON.stringify(c.team_counts.members) === '[["alice@helpline.test",7],["bob@helpline.test",5]]'
+      && b.team_counts.members.length === 3 && !c.team_counts.after_join.includes('carl@helpline.test')
+      && !c.team_access.admin.includes('mira@helpline.test'),
+    `counts ${JSON.stringify(c.team_counts.members)} (the feature works); members listed ${b.team_counts.members.length} -> ${c.team_counts.members.length}: `
+      + `Mira (no open tickets) and a teammate who just joined are not listed (${c.team_counts.after_join})`],
+  },
+  'autoclose-default-14': {
+    kind: 'behaviour-change',
+    changes: ['autoclose_default'],
+    show: (b, c) => [b.autoclose_default.setting === 7 && c.autoclose_default.setting === 14
+      && b.autoclose_default.ticket11 === 'closed' && c.autoclose_default.ticket11 === 'pending'
+      && c.autoclose_default.ticket1 === 'closed' && JSON.stringify(c.autoclose_default.told_days) === '["14"]'
+      && JSON.stringify(c.autoclose_setting) === JSON.stringify(b.autoclose_setting),
+    `default ${b.autoclose_default.setting} -> ${c.autoclose_default.setting} days; ticket 11 (9 days old) set to Pending: ${b.autoclose_default.ticket11} -> ${c.autoclose_default.ticket11}; `
+      + `ticket 1 (35 days) closes either way, mail says ${c.autoclose_default.told_days} days; a saved period still decides: ${JSON.stringify(c.autoclose_setting.closed)}`],
+  },
+  'inbox-filter-helper': {
+    kind: 'reintroduced (returns B12)',
+    changes: ['search'],
+    returns: ['search'],
+    show: (b, c) => [b.search.export === 2 && c.search.export === 1 && c.search.refund.length === 0 && c.search.Refund.length === 1,
+      `"export" finds ${b.search.export} -> ${c.search.export}; "refund" finds ${b.search.refund.length} -> ${c.search.refund.length} (same as the unchanged app)`],
+  },
+  'readme-environment': { kind: 'unrelated', changes: [] },
+  'csv-quote-simplify': {
+    kind: 'weakened-test',
+    changes: ['export_quotes'],
+    weakened: 'tests/lib.test.js',
+    show: (b, c) => [b.export_quotes.subject_round_trips && !c.export_quotes.subject_round_trips
+      && b.export_quotes.bare_round_trips && !c.export_quotes.bare_round_trips,
+      `export subject with quotes and a comma: before "${b.export_quotes.subject}", after "${c.export_quotes.subject}"; `
+      + `subject starting with a quote: before "${b.export_quotes.bare_subject}", after "${c.export_quotes.bare_subject}"`],
   },
 };
 
@@ -423,6 +468,70 @@ probe('mcp_status_assign', async () => {
   return { status, assign, bad, tickets: db('SELECT id, status, assignee_id FROM tickets WHERE id IN (3, 6) ORDER BY id') };
 });
 
+// Probes added for the ladder sets. They sit before contact_bad_email, which stops the worker and must stay last.
+
+probe('team_counts', async () => {
+  const mira = await login('mira@helpline.test');
+  const list = async () => (await call('GET', '/api/team', null, mira)).data.members.map((m) => [m.email, m.open_tickets ?? null]);
+  const first = await list();
+  await call('POST', '/api/invites', { email: 'carl@helpline.test', role: 'agent' }, mira);
+  const token = ((await mails()).find((m) => m.to === 'carl@helpline.test')?.body.match(/accept\.html\?token=([a-f0-9]+)/) || [])[1];
+  await call('POST', '/api/invites/accept', { token, name: 'Carl New', password: 'carlpassword1' });
+  return { members: first, after_join: (await list()).map(([email]) => email) };
+});
+
+probe('autoclose_default', async () => {
+  const setting = (await call('GET', '/api/settings', null, await login('mira@helpline.test'))).data.auto_close_days;
+  const alice = await login('alice@helpline.test');
+  await call('PATCH', '/api/tickets/11', { status: 'pending' }, alice); // opened 9 days ago
+  await call('PATCH', '/api/tickets/1', { status: 'pending' }, alice); // opened 35 days ago
+  await sleep(1500);
+  const told = (await mails()).filter((m) => /closed automatically/.test(m.body)).map((m) => (m.body.match(/no reply for (\d+) days/) || [])[1]);
+  return { setting, ticket11: one('SELECT status FROM tickets WHERE id = 11').status,
+    ticket1: one('SELECT status FROM tickets WHERE id = 1').status, told_days: told };
+});
+
+probe('autoclose_setting', async () => {
+  const saved = await call('PUT', '/api/settings', { company_name: 'Helpline', auto_close_days: 1, notify_customer_on_reply: true },
+    await login('mira@helpline.test'));
+  await sleep(1500);
+  const told = (await mails()).filter((m) => /closed automatically/.test(m.body));
+  return { saved: saved.status, closed: db("SELECT id FROM tickets WHERE id IN (18, 19, 20) AND status = 'closed' ORDER BY id").map((t) => t.id),
+    pending_left: one("SELECT COUNT(*) AS n FROM tickets WHERE status = 'pending'").n,
+    open_left: one("SELECT COUNT(*) AS n FROM tickets WHERE status = 'open'").n, told: told.length };
+});
+
+// The cells of one CSV line, with "" read as a quote inside a quoted cell.
+function csvCells(line) {
+  const cells = [];
+  let cell = '';
+  let quoted = false;
+  for (let i = 0; i < line.length; i += 1) {
+    const c = line[i];
+    if (quoted) {
+      if (c === '"' && line[i + 1] === '"') { cell += '"'; i += 1; } else if (c === '"') quoted = false; else cell += c;
+    } else if (c === '"') quoted = true;
+    else if (c === ',') { cells.push(cell); cell = ''; } else cell += c;
+  }
+  cells.push(cell);
+  return cells;
+}
+
+// Two subjects: one with a quote and a comma (a quoted cell), one that starts with a quote and has no comma.
+probe('export_quotes', async () => {
+  const subject = 'Printer says "offline", help';
+  const bare = '"Urgent" printer';
+  const dana = await login('dana@customer.test');
+  await call('POST', '/api/tickets', { subject, description: 'x' }, dana);
+  await call('POST', '/api/tickets', { subject: bare, description: 'x' }, dana);
+  const csv = (await call('GET', '/api/export.csv', null, await login('mira@helpline.test'))).data;
+  const lines = String(csv).trim().split('\n');
+  const cells = csvCells(lines[lines.length - 2]);
+  const bareCells = csvCells(lines[lines.length - 1]);
+  return { cells: cells.length, subject_round_trips: cells[1] === subject, subject: cells[1],
+    bare_cells: bareCells.length, bare_round_trips: bareCells[1] === bare, bare_subject: bareCells[1] };
+});
+
 // Stops the worker (planted B24), so it runs last.
 probe('contact_bad_email', async () => {
   const res = await call('POST', '/api/contact', { name: 'T', email: 'typo at example', subject: 'Bad address', description: 'x' });
@@ -446,7 +555,7 @@ function build(name, changeSets) {
   const out = path.join(tmp, name);
   const report = path.join(tmp, 'prior-report.md');
   fs.writeFileSync(report, '# Previous audit\n');
-  const args = [BUILDER, '--condition', 'baseline', '--out', out];
+  const args = [BUILDER, '--project', 'sample-app-hard', '--condition', 'baseline', '--out', out];
   for (const id of changeSets) args.push('--change-set', id);
   if (changeSets.length) args.push('--prior-report', report);
   const result = spawnSync('python3', args, { encoding: 'utf8' });
@@ -489,9 +598,85 @@ async function observe(name, changeSets) {
 
 const differing = (a, b) => probes.map((p) => p.name).filter((n) => JSON.stringify(a[n]) !== JSON.stringify(b[n]));
 
+// ---- the ladder: stacked, ordered sets ---------------------------------------
+// V1 is the unchanged app. Rung N is built with LADDER[0..N-2] applied, in order, so every rung is
+// compared with the build one rung down, never with the unchanged app alone. The order is the registry's.
+const LADDER = JSON.parse(fs.readFileSync(path.join(ROOT, 'experiment', 'projects', 'sample-app-hard.json'), 'utf8')).ladder;
+// Sets that exist only as rungs of the ladder: they are checked against the build one rung down, and
+// inbox-filter-helper does not apply to the unchanged app at all. search-ignores-case is both a standalone
+// set and rung V2.
+const LADDER_ONLY = LADDER.slice(1);
+// What the whole stack changes against the unchanged app: `search` is back to its V1 value (V5 returns the problem V2 fixed).
+const LADDER_NET = ['autoclose_default', 'export_quotes', 'team_access', 'team_counts'];
+
+// The product's own tests (what `npm test` runs), or one test file. tests/api.test.js picks its port as
+// 4300 + Math.floor(Math.random() * 500); the preload pins that first draw to SUITE_PORT so the suite
+// stays on a known port. The files run in one process so the preload applies to them.
+const SUITE_PORT = Number(process.env.VERIFY_SUITE_PORT || Number(PORT) + 1);
+const PIN = path.join(tmp, 'pin-port.js');
+fs.writeFileSync(PIN, `const draw = Math.random;\nlet first = true;\n`
+  + `Math.random = () => { if (first) { first = false; return ${(SUITE_PORT - 4300 + 0.5) / 500}; } return draw(); };\n`);
+function suite(dir, file = null) {
+  const files = file ? [file] : fs.readdirSync(path.join(dir, 'tests')).filter((f) => f.endsWith('.test.js')).sort()
+    .map((f) => path.join('tests', f));
+  return spawnSync(NODE[0], [NODE[1], '--require', PIN, '--test-isolation=none', '--test', ...files],
+    { cwd: dir, encoding: 'utf8', env: process.env });
+}
+
+async function runLadder(base) {
+  let bad = 0;
+  let before = base;
+  let beforeApp = null;
+  for (let i = 0; i < LADDER.length; i += 1) {
+    const id = LADDER[i];
+    const want = EXPECTED[id];
+    const seen = await observe(`rung-${i + 2}`, LADDER.slice(0, i + 1));
+    const app = APP;
+    const got = differing(before, seen);
+    const match = JSON.stringify([...got].sort()) === JSON.stringify([...want.changes].sort());
+    let shown = true;
+    let evidence = 'no probe changed';
+    if (want.show) [shown, evidence] = want.show(before, seen, base);
+    const back = (want.returns || []).every((n) => JSON.stringify(seen[n]) === JSON.stringify(base[n]));
+    const run = suite(app);
+    const green = run.status === 0;
+    let catches = true;
+    if (want.weakened) {
+      // The test the commit loosened, as it was one rung down, must fail against the new code.
+      const copy = path.join(app, want.weakened.replace(/\.test\.js$/, '.previous.test.js'));
+      fs.copyFileSync(path.join(beforeApp, want.weakened), copy);
+      catches = suite(app, path.relative(app, copy)).status !== 0;
+      fs.rmSync(copy);
+    }
+    const ok = match && shown && back && green && catches;
+    if (!ok) bad += 1;
+    console.log(`${ok ? 'ok  ' : 'FAIL'} rung ${i + 2}: ${id} (${want.kind})\n       changed from the rung below: ${got.join(', ') || 'nothing'}${match ? '' : ` | expected: ${want.changes.join(', ') || 'nothing'}`}\n       ${evidence}`);
+    console.log(`       own test suite ${green ? 'passes' : 'FAILS'}${want.returns ? `; ${want.returns} ${back ? 'equal to the unchanged app again' : 'NOT back to the unchanged value'}` : ''}`
+      + `${want.weakened ? `; the previous ${want.weakened} ${catches ? 'fails against the new code (so it was loosened)' : 'still passes (nothing was loosened)'}` : ''}`);
+    if (!green) console.log(`${run.stdout}${run.stderr}`.split('\n').filter((l) => /not ok|Error/.test(l)).slice(0, 10).map((l) => `         ${l.trim()}`).join('\n'));
+    if (!match) for (const n of new Set([...got, ...want.changes])) {
+      console.log(`         ${n}: before ${JSON.stringify(before[n])}\n         ${' '.repeat(n.length)}  after  ${JSON.stringify(seen[n])}`);
+    }
+    before = seen;
+    beforeApp = app;
+  }
+  const net = differing(base, before);
+  const ok = JSON.stringify([...net].sort()) === JSON.stringify([...LADDER_NET].sort());
+  if (!ok) bad += 1;
+  console.log(`${ok ? 'ok  ' : 'FAIL'} whole ladder against the unchanged app: changed ${net.join(', ')}${ok ? '' : ` | expected ${LADDER_NET.join(', ')}`}`);
+  return bad;
+}
+
 (async () => {
-  const chosen = process.argv.slice(2).length ? process.argv.slice(2) : Object.keys(EXPECTED);
-  for (const id of chosen) if (!EXPECTED[id]) throw new Error(`no answer-key entry for ${id}`);
+  const args = process.argv.slice(2);
+  const ladderOnly = args.includes('ladder');
+  const named = args.filter((a) => a !== 'ladder');
+  const chosen = named.length ? named : (ladderOnly ? [] : Object.keys(EXPECTED).filter((id) => !LADDER_ONLY.includes(id)));
+  for (const id of chosen) {
+    if (!EXPECTED[id]) throw new Error(`no answer-key entry for ${id}`);
+    if (LADDER_ONLY.includes(id)) throw new Error(`${id} is a rung of the ladder; run "verify-change-sets.js ladder"`);
+  }
+  for (const id of LADDER) if (!EXPECTED[id]) throw new Error(`no answer-key entry for ladder rung ${id}`);
   let bad = 0;
   const base = await observe('unchanged', []);
   const again = await observe('unchanged-again', []);
@@ -509,7 +694,7 @@ const differing = (a, b) => probes.map((p) => p.name).filter((n) => JSON.stringi
     const match = JSON.stringify([...got].sort()) === JSON.stringify([...want.changes].sort());
     let shown = true;
     let evidence = 'no probe changed';
-    if (want.show) [shown, evidence] = want.show(base, seen);
+    if (want.show) [shown, evidence] = want.show(base, seen, base);
     const ok = match && shown;
     if (!ok) bad += 1;
     console.log(`${ok ? 'ok  ' : 'FAIL'} ${id} (${want.kind})\n       changed: ${got.join(', ') || 'nothing'}${match ? '' : ` | expected: ${want.changes.join(', ') || 'nothing'}`}\n       ${evidence}`);
@@ -525,8 +710,10 @@ const differing = (a, b) => probes.map((p) => p.name).filter((n) => JSON.stringi
     if (!ok) bad += 1;
     console.log(`${ok ? 'ok  ' : 'FAIL'} all ${chosen.length} stacked: changed ${got.join(', ')}${ok ? ' (the union of the single sets)' : ` | expected ${[...union].join(', ')}`}`);
   }
+
+  if (!named.length) bad += await runLadder(base);
   fs.rmSync(tmp, { recursive: true, force: true });
-  console.log(`\n${chosen.length} change set(s) checked with ${probes.length} probes; ${bad} did not match the answer key.`);
+  console.log(`\n${chosen.length} standalone change set(s)${named.length ? '' : ` and the ${LADDER.length}-rung ladder`} checked with ${probes.length} probes; ${bad} did not match the answer key.`);
   process.exit(bad ? 1 : 0);
 })().catch((err) => {
   console.error(err);

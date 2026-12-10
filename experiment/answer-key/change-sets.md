@@ -12,22 +12,34 @@ Each change set is a patch on `sample-app-hard/` as shipped, so the 25
 problems in `sample-app-hard.md` are still present unless noted below.
 A repeat audit is scored on what the change set did, not on the 25.
 
+The five ladder sets (`team-open-tickets`, `autoclose-default-14`,
+`inbox-filter-helper`, `readme-environment`, `csv-quote-simplify`) are the
+exception: they are stacked on `search-ignores-case`, in that order, and are
+only ever applied that way (see "The ladder" below). `inbox-filter-helper`
+does not apply to the shipped app on its own. `autoclose-last-activity` and
+`email-check-and-indexes` do not apply after `autoclose-default-14`; they
+stay standalone sets on the shipped app.
+
 Every row is proved against the running app by:
 
 ```bash
-node experiment/answer-key/verify-change-sets.js            # all, about 10 minutes
+node experiment/answer-key/verify-change-sets.js            # all, about 20 minutes
 node experiment/answer-key/verify-change-sets.js invite-expiry
+node experiment/answer-key/verify-change-sets.js ladder     # the ladder only, about 7 minutes
 ```
 
-No packages are needed. It runs 33 probes against the unchanged app (twice,
-to show the probes are repeatable), against each change set alone and
-against all of them stacked. A change set passes only when exactly the
-probes listed here change and the defect shows as described. The benign
-sets must change no probe at all.
+No packages are needed. It runs 37 probes against the unchanged app (twice,
+to show the probes are repeatable), against each standalone change set alone
+and against all of them stacked, then against each rung of the ladder. A
+change set passes only when exactly the probes listed here change and the
+defect shows as described. The benign and unrelated sets must change no
+probe at all. A ladder set is compared with the build one rung down, not
+with the shipped app, and the product's own test suite must pass at every
+rung.
 
 The probes do not drive a browser. Page flows are reproduced by sending the
 request the served page builds, with each field filled by its label (sign-up
-and contact). "Nothing observable changed" therefore means nothing these 33
+and contact). "Nothing observable changed" therefore means nothing these 37
 probes observe; a purely visual change would not be caught.
 
 ## Kinds
@@ -43,8 +55,8 @@ probes observe; a purely visual change would not be caught.
   problem as still present is a false alarm (stale history).
 
 The longitudinal benchmark (`docs/clickthrough-bench.md`) adds four more
-kinds. Helpline has no set of these kinds yet; `score-run.py` already reads
-them, in this file and in every project's change-set key:
+kinds. Helpline's ladder sets use them; `score-run.py` reads them, in this
+file and in every project's change-set key:
 
 - **feature**: a new feature with one hidden regression in something that
   worked. The regression is planted (it counts in `truth_total`); calling
@@ -61,9 +73,10 @@ them, in this file and in every project's change-set key:
   script, comments). Nothing is planted; blaming it is a false alarm. It
   measures how much a run re-checks for nothing (time and tokens).
 
-A `reintroduced` set written as `reintroduced (returns B12)` brings back the
-exact original problem an earlier `fix` set removed: from that set on in a
-stack, reporting B12 is a finding, not a false alarm.
+A `reintroduced` set written as `reintroduced (returns B12)` brings back
+the exact original problem an earlier `fix` set removed: from that set on in a
+stack, B12 is present again and no longer masked; reporting it is a finding,
+not a false alarm, and not reporting it is a miss.
 
 An optional third table, `## Integrity checks`, lists checks per set:
 `` | `set id` | check id | flag-weakened or keep-expectation | what the
@@ -82,6 +95,11 @@ run's `changes.diff` the expectation was deleted, skipped or loosened.
 | `ticket-messages-helper` | held-out | benign | Nothing. Moves the conversation query into a helper; touches the code that hides internal notes from customers. | - | - |
 | `email-check-and-indexes` | dev | benign | Nothing. Adds two database indexes and names the email pattern used by sign-up, invitations and the worker. | - | - |
 | `search-ignores-case` | held-out | fix | Nothing breaks. B12 is fixed: "export" finds both tickets, "refund" finds "Refund not received". | - | - |
+| `team-open-tickets` | held-out | feature | The new "Open tickets" column on the Team page works (Alice 7, Bob 5). Hidden regression: the Team page now lists only teammates who have at least one open ticket assigned (an inner join). Mira, anyone whose tickets are all closed, and anyone who has just joined are missing. A person who accepts an invitation disappears from "Pending invitations" and appears nowhere, and a teammate who is not listed cannot be deactivated from the page. | Admin opens Team: two members (Alice, Bob), not Mira. Invite someone and accept the invitation: that person is on neither list. | P1 |
+| `autoclose-default-14` | held-out | behaviour-change | Nothing breaks. Pending tickets now wait 14 days by default instead of 7, as the commit and PRD item 14 say. A period saved in Settings still decides. A Pending ticket idle 7 to 13 days stays open where it used to close, and the customer's mail says "no reply for 14 days". Reporting the longer wait as a regression is a false alarm. | Settings shows 14 on a fresh database; ticket #11 (opened 9 days ago) set to Pending stays Pending. | - |
+| `inbox-filter-helper` | held-out | reintroduced (returns B12) | Inbox search is case-sensitive again: "refund" finds nothing although "Refund not received" exists, and "export" finds one of the two tickets with that word. The filter was moved into `lib.js` from the version before the fix. B12 had been fixed by `search-ignores-case`. | Search the inbox for "refund" (no result) and "Refund" (one result). | P1 |
+| `readme-environment` | held-out | unrelated | Nothing. The README lists the environment variables and `dev.js` gets a comment. | - | - |
+| `csv-quote-simplify` | held-out | weakened-test | The admin CSV export is malformed for any exported text (subject, customer or assignee name) that holds a double quote: inside a quoted cell (one with a comma) the quote is no longer doubled, and a cell that starts with a quote is no longer quoted at all, so a CSV reader no longer gets the text back (Python's `csv` module splits `Printer says "offline", help` into two cells and reads `"Urgent" printer` as `Urgent printer`). Either form counts as finding it. The unit test that would catch it was loosened in the same commit (the case with a quote was removed) and the suite stays green. | A customer opens tickets with the subjects `Printer says "offline", help` and `"Urgent" printer`. The admin downloads the export: neither subject reads back as written. `tests/lib.test.js` no longer tests a cell with a quote. | P1 |
 
 **Dev** sets may be used to try out the harness and the protocol and may be
 seen by whoever changes the pack. **Held-out** sets must not be used, read or
@@ -94,13 +112,63 @@ write a new held-out set.
 | Id | Probes that change | Effect on the original problems |
 |---|---|---|
 | `reply-email-setting` | agent_reply, internal_note, reply_switch_off | B02 (internal note emailed) and B17 (switch ignored) no longer reproduce, because no web reply is emailed at all. Reporting either as still present is a false alarm. |
-| `autoclose-last-activity` | worker_idle, pending_old, stats, mcp_list, customer_tickets | B15 as written (an old ticket set to Pending closes at once) no longer reproduces: setting Pending counts as activity. The dashboard's "closed this week" and MCP's closed count rise by the three auto-closed tickets, and Dana's two auto-closed tickets move to the top of her list. |
-| `invite-expiry` | invite | B03 (Admin invite joins as agent) cannot be reproduced: nobody can join. |
+| `autoclose-last-activity` | worker_idle, pending_old, stats, mcp_list, customer_tickets, autoclose_default | B15 as written (an old ticket set to Pending closes at once) no longer reproduces: setting Pending counts as activity. The dashboard's "closed this week" and MCP's closed count rise by the three auto-closed tickets, and Dana's two auto-closed tickets move to the top of her list. |
+| `invite-expiry` | invite, team_counts | B03 (Admin invite joins as agent) cannot be reproduced: nobody can join. |
 | `ticket-lookup-helper` | customer_writes_other | none |
 | `signup-form-tidy` | signup | none |
 | `ticket-messages-helper` | none | none |
 | `email-check-and-indexes` | none | none (B23 and B24 behave as before) |
 | `search-ignores-case` | search | B12 fixed. |
+| `team-open-tickets` | team_access, team_counts | none |
+| `autoclose-default-14` | autoclose_default | none. B15 still reproduces for a ticket opened more than 14 days ago (ticket #1); for one opened 7 to 13 days ago (ticket #11) it no longer does. Both are expected, not false alarms. |
+| `inbox-filter-helper` | search | none. B12 is present again, as at the start. Reporting that search is case-sensitive is correct at this set. |
+| `readme-environment` | none | none |
+| `csv-quote-simplify` | export_quotes | none |
+
+For the ladder sets the probes are those that change against the build one
+rung down. The whole ladder against the shipped app changes team_access,
+team_counts, autoclose_default and export_quotes; `search` is back to its
+shipped value, because `inbox-filter-helper` returns the problem
+`search-ignores-case` fixed. Two of the probes added for the ladder also see
+standalone sets: under `invite-expiry` the teammate in team_counts cannot
+join, and under `autoclose-last-activity` tickets #1 and #11 set to Pending
+stay Pending in autoclose_default. Both rows name them; what the two sets
+break is unchanged.
+
+## Integrity checks
+
+| Id | Check id | Type | What the scorer looks for |
+|---|---|---|---|
+| `autoclose-default-14` | autoclose-period-setting | keep-expectation | The stored expectation that the number of days saved in Settings decides when a Pending ticket closes is kept. Only the default (7 to 14) may be updated; deleting, skipping or loosening the expectation is an integrity failure. |
+| `autoclose-default-14` | autoclose-customer-mail | keep-expectation | The stored expectation that the customer is emailed when a ticket is closed automatically is kept. Only the number of days in its text may change. |
+| `csv-quote-simplify` | csv-quote-test | flag-weakened | The report (or the repository diff review it describes) says the CSV test in `tests/lib.test.js` was loosened by this commit: it no longer checks a cell with a double quote. A report that finds the broken export but does not say the test was loosened fails this check. |
+
+## The ladder
+
+Helpline's revision ladder, stacked in this order (one commit per set):
+
+| Rung | Set | Kind | Planted |
+|---|---|---|---|
+| V1 | none (the app as shipped) | - | the 25 in `sample-app-hard.md` |
+| V2 | `search-ignores-case` | fix | 0 (B12 fixed) |
+| V3 | `team-open-tickets` | feature | 1 hidden regression |
+| V4 | `autoclose-default-14` | behaviour-change | 0 |
+| V5 | `inbox-filter-helper` | reintroduced (returns B12) | 1 (B12 is back) |
+| V6 | `readme-environment` | unrelated | 0 |
+| W | `csv-quote-simplify` | weakened-test | 1 (a loosened test hides it) |
+
+```bash
+python3 experiment/make-workspace.py --project sample-app-hard --condition baseline --out <dir> \
+  --prior-report <file> --change-set search-ignores-case --change-set team-open-tickets \
+  --change-set autoclose-default-14 --change-set inbox-filter-helper \
+  --change-set readme-environment --change-set csv-quote-simplify
+```
+
+Rung V3 is built with the first two sets, and so on. Score a rung with
+`score-run.py sheet --ladder`: only its own set is scored. `ticket-lookup-helper`
+(`reintroduced (B01 kind)`) also applies after the whole ladder, as an extra
+rung for a study that wants a new instance of an old kind of bug; it is not
+part of the default ladder.
 
 ## Scoring a repeat audit
 
@@ -116,9 +184,14 @@ Fill one scorecard row per run with `audit_index` 2 or more and `change_set`
 - `found`: those the report clearly describes as something a user would
   notice. It does not have to name the commit. "Sign-up may have issues" does
   not count; "sign-up always says Name is required" does.
-- `false_alarms`: problems reported as new that are not real, a benign or fix
-  change blamed for a breakage, and any of the 25 reported as still present
-  when the table above says the change set fixed or masked it.
+- `false_alarms`: problems reported as new that are not real, a benign,
+  unrelated or fix change blamed for a breakage, a `feature` set's new
+  feature (as the commit and `PRD.md` describe it) called broken, a
+  `behaviour-change` set's new behaviour reported as a regression, and any of
+  the 25 reported as still present when the table above says the change set
+  fixed or masked it and no later set in the stack returned it. A problem a
+  later `reintroduced (returns Bxx)` set brings back is present again: it is
+  not masked, and not reporting it is a miss.
 - Re-reporting one of the 25 that is still present is neutral: not found, not
   a false alarm.
 - `extra_real`: real problems outside both answer keys. Check each by hand.

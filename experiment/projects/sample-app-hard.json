@@ -7,6 +7,14 @@
   "first_audit_key": "sample-app-hard.md",
   "change_set_key": "change-sets.md",
   "change_sets": ".",
+  "ladder": [
+    "search-ignores-case",
+    "team-open-tickets",
+    "autoclose-default-14",
+    "inbox-filter-helper",
+    "readme-environment",
+    "csv-quote-simplify"
+  ],
   "start": "npm run seed && npm start",
   "verify": [
     "node experiment/answer-key/verify-change-sets.js",

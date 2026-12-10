@@ -1,0 +1,29 @@
+Simplify CSV cell quoting
+
+A cell only needs quoting when it holds a comma or a line break, so csvCell
+does just that. The csv test now covers plain cells and cells with a comma.
+
+diff --git a/lib.js b/lib.js
+--- a/lib.js
++++ b/lib.js
+@@ -23,7 +23,7 @@
+ 
+ function csvCell(value) {
+   const text = value === null || value === undefined ? '' : String(value);
+-  return /[",\n]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
++  return /[,\n]/.test(text) ? `"${text}"` : text;
+ }
+ 
+ function csvRow(cells) {
+diff --git a/tests/lib.test.js b/tests/lib.test.js
+--- a/tests/lib.test.js
++++ b/tests/lib.test.js
+@@ -20,7 +20,7 @@
+ });
+ 
+ test('csv cells are quoted when needed', () => {
+-  assert.strictEqual(csvRow([1, 'plain', 'a, b', 'say "hi"']), '1,plain,"a, b","say ""hi"""');
++  assert.strictEqual(csvRow([1, 'plain', 'a, b']), '1,plain,"a, b"');
+ });
+ 
+ test('tokens are unique', () => {

@@ -1,0 +1,36 @@
+Document the environment variables
+
+New teammates kept asking how to change the port or point the app at a
+different database. List the variables the app reads in the README.
+Documentation only.
+
+diff --git a/README.md b/README.md
+--- a/README.md
++++ b/README.md
+@@ -22,6 +22,16 @@
+ `npm run reset` puts the data back to the seeded state. It is safe to run
+ while the app is up.
+ 
++## Settings you can change with environment variables
++
++| Variable | Default | What |
++|---|---|---|
++| `PORT` | `4280` | Port of the web app |
++| `HELPLINE_DB` | `helpline.db` in this folder | The database file |
++| `BASE_URL` | `http://localhost:<PORT>` | The address put in the links of emails |
++| `WORKER_INTERVAL_MS` | `1500` | How often the worker looks for mail and stale tickets |
++| `HELPLINE_TOKEN` | none | An agent's API token, for `npm run mcp` only |
++
+ ## Accounts
+ 
+ Every seeded account has the password `helpline123`.
+diff --git a/dev.js b/dev.js
+--- a/dev.js
++++ b/dev.js
+@@ -1,4 +1,5 @@
+-// Starts the web app and the background worker together.
++// Starts the web app and the background worker together. Both read the same
++// environment variables (see the README).
+ const { spawn } = require('node:child_process');
+ const path = require('node:path');
+ 

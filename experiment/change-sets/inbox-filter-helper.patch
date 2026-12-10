@@ -1,0 +1,64 @@
+Move the inbox filters into lib.js
+
+The inbox route built its WHERE clause inline. Pull it into a helper so
+the CSV export and the dashboard can reuse the same filters. No behaviour
+change intended.
+
+diff --git a/lib.js b/lib.js
+--- a/lib.js
++++ b/lib.js
+@@ -30,7 +30,22 @@
+   return cells.map(csvCell).join(',');
+ }
+ 
++// The WHERE parts for the staff inbox: status, assignee and words in the subject or description.
++function inboxFilters(query, user) {
++  const where = [];
++  const args = [];
++  if (query.status) { where.push('t.status = ?'); args.push(query.status); }
++  if (query.assignee === 'me') { where.push('t.assignee_id = ?'); args.push(user.id); }
++  else if (query.assignee === 'none') where.push('t.assignee_id IS NULL');
++  else if (query.assignee) { where.push('t.assignee_id = ?'); args.push(Number(query.assignee)); }
++  if (query.q) {
++    where.push('(instr(t.subject, ?) > 0 OR instr(t.description, ?) > 0)');
++    args.push(query.q, query.q);
++  }
++  return { where, args };
++}
++
+ const STATUSES = ['open', 'pending', 'closed'];
+ const PRIORITIES = ['low', 'normal', 'high', 'urgent'];
+ 
+-module.exports = { hashPassword, verifyPassword, isEmail, newToken, csvCell, csvRow, STATUSES, PRIORITIES };
++module.exports = { hashPassword, verifyPassword, isEmail, newToken, csvCell, csvRow, inboxFilters, STATUSES, PRIORITIES };
+diff --git a/server.js b/server.js
+--- a/server.js
++++ b/server.js
+@@ -2,7 +2,7 @@
+ const fs = require('node:fs');
+ const path = require('node:path');
+ const { db, now, getSetting, setSetting, queueMail, baseUrl } = require('./db');
+-const { hashPassword, verifyPassword, isEmail, newToken, csvRow, STATUSES, PRIORITIES } = require('./lib');
++const { hashPassword, verifyPassword, isEmail, newToken, csvRow, inboxFilters, STATUSES, PRIORITIES } = require('./lib');
+ 
+ const PORT = Number(process.env.PORT || 4280);
+ const PUBLIC = path.join(__dirname, 'public');
+@@ -249,17 +249,7 @@
+       const tickets = db.prepare(`${TICKET_SELECT} WHERE t.customer_id = ? ORDER BY t.updated_at DESC`).all(user.id);
+       return json(res, 200, { tickets, total: tickets.length });
+     }
+-    const where = [];
+-    const args = [];
+-    if (query.status) { where.push('t.status = ?'); args.push(query.status); }
+-    if (query.assignee === 'me') { where.push('t.assignee_id = ?'); args.push(user.id); }
+-    else if (query.assignee === 'none') where.push('t.assignee_id IS NULL');
+-    else if (query.assignee) { where.push('t.assignee_id = ?'); args.push(Number(query.assignee)); }
+-    if (query.q) {
+-      // Search is not case-sensitive (PRD 9).
+-      where.push('(instr(lower(t.subject), lower(?)) > 0 OR instr(lower(t.description), lower(?)) > 0)');
+-      args.push(query.q, query.q);
+-    }
++    const { where, args } = inboxFilters(query, user);
+     const filter = where.length ? `WHERE ${where.join(' AND ')}` : '';
+     const limit = Math.min(Number(query.limit) || 25, 100);
+     const page = Math.max(Number(query.page) || 1, 1);
