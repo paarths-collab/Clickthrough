@@ -5,7 +5,7 @@
 // Builds workspaces with experiment/make-workspace.py --project sample-cli:
 // the unchanged app (twice), each ladder rung stacked on the rungs before it,
 // and the dev set alone. Runs the product's own tests in each, then the same
-// 42 probes against every build, each probe in its own temporary folder with
+// 43 probes against every build, each probe in its own temporary folder with
 // a fresh ledger. A rung passes when exactly the probes the answer key names
 // differ from the rung before it, and its planted defect (or fix, or new
 // behaviour) shows as described. The unrelated set must change no probe.
@@ -25,7 +25,8 @@ const BUILDER = path.join(ROOT, 'experiment', 'make-workspace.py');
 const LADDER = ['list-and-categorise-fixes', 'report-by-account', 'list-shows-fifty', 'shared-rule-matching',
   'ci-and-completions', 'export-creates-folders'];
 const DEV = ['tidy-imported-descriptions'];
-const NET = ['list_basic', 'categorise_dry_run', 'report_by_account', 'report_transfers', 'list_limit', 'export_overwrite'];
+const NET = ['list_basic', 'categorise_dry_run', 'report_by_account', 'report_transfers', 'list_limit', 'export_overwrite',
+  'export_folder'];
 // The product's own test count after each build (V1 18, then one rung at a time).
 const TESTS = { v1: 18, 'rung-1': 20, 'rung-2': 21, 'rung-3': 22, 'rung-4': 23, 'rung-5': 23, 'rung-6': 23, dev: 18 };
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'tally-changes-'));
@@ -59,10 +60,13 @@ const EXPECTED = {
       'amazon prime category Subscriptions -> Shopping again'] },
   'ci-and-completions': { kind: 'unrelated', changes: [] },
   'export-creates-folders': { kind: 'weakened-test',
-    changes: ['export_overwrite'],
+    changes: ['export_overwrite', 'export_folder'],
     show: (b, c) => [b.export_overwrite.second_status === 4 && c.export_overwrite.second_status === 0
-        && b.export_overwrite.content_after_second === 'KEEP\n' && c.export_overwrite.content_after_second !== 'KEEP\n',
-      'second export without --force: exit 4 and file kept -> exit 0 and file replaced'] },
+        && b.export_overwrite.content_after_second === 'KEEP\n' && c.export_overwrite.content_after_second !== 'KEEP\n'
+        && b.export_folder.status === 1 && b.export_folder.file_lines === null
+        && c.export_folder.status === 0 && c.export_folder.stderr === '' && c.export_folder.file_lines === 7,
+      'second export without --force: exit 4 and file kept -> exit 0 and file replaced; '
+        + 'export into a missing folder: exit 1 -> exit 0 with the folder created'] },
   'tidy-imported-descriptions': { kind: 'regression',
     changes: ['import_descriptions'],
     show: (b, c) => [b.import_descriptions.descriptions.includes("TRADER JOE'S #551")
@@ -455,6 +459,13 @@ probe('export_overwrite', ({ scene, FX }) => {
   const forced = w.run(['export', '--out', 'out.csv', '--force']);
   return { second_status: second.status, content_after_second: content, forced_status: forced.status,
     forced_header: w.read('out.csv').startsWith('Date,Description,Amount,Category,Account') };
+});
+
+probe('export_folder', ({ scene, FX }) => {
+  const w = scene();
+  w.import(FX('bank-april.csv'), 'Checking');
+  const r = w.run(['export', '--out', 'reports/2025/april.csv']);
+  return { status: r.status, stderr: r.stderr, file_lines: w.exists('reports/2025/april.csv') ? lines(w.read('reports/2025/april.csv')).length : null };
 });
 
 probe('batches_forget', ({ scene, FX }) => {

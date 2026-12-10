@@ -1,9 +1,23 @@
 Create missing folders for export output
 
 tally export --out reports/2025/march.csv now creates reports/2025 when it
-is missing, instead of failing with a file error. The overwrite check moves
-into one helper, writeOut(), and the export test is adjusted to match.
+is missing, instead of failing with a file error, and the brief says so. The
+overwrite check moves into one helper, writeOut(), and the export test is
+adjusted to match.
 
+diff --git a/PRD.md b/PRD.md
+--- a/PRD.md
++++ b/PRD.md
+@@ -165,7 +165,8 @@
+     doubled). `--format json` writes an array of `{date, description,
+     amount_cents, currency, category, account}`. `--month` and `--account`
+     narrow it. `--out -` writes to standard output and the summary goes to
+-    standard error. The CSV can be imported again.
++    standard error. Folders in FILE that do not exist yet are created. The
++    CSV can be imported again.
+ 26. **Never overwrite by accident.** If FILE already exists, export exits 4
+     and leaves it alone, unless `--force` is given.
+ 
 diff --git a/commands.js b/commands.js
 --- a/commands.js
 +++ b/commands.js
@@ -14,25 +28,28 @@ diff --git a/commands.js b/commands.js
  const { KEYS, ledgerPath } = require('./config');
  const { toCsv } = require('./csv');
  const { openLedger } = require('./db');
-@@ -93,6 +94,12 @@
+@@ -93,6 +94,14 @@
    }
  }
  
 +function writeOut(file, text, force = true) {
-+  fs.mkdirSync(path.dirname(file), { recursive: true });
++  try { fs.mkdirSync(path.dirname(file), { recursive: true }); }
++  catch (error) { throw new TallyError(1, `cannot write ${file}: ${error.message}`); }
 +  if (!force && fs.existsSync(file)) throw new TallyError(4, `${file} already exists (use --force to overwrite it)`);
-+  fs.writeFileSync(file, text);
++  try { fs.writeFileSync(file, text); }
++  catch (error) { throw new TallyError(1, `cannot write ${file}: ${error.message}`); }
 +}
 +
  function exportCommand(ctx) {
    const { flags } = ctx;
    const out = flags.out;
-@@ -122,8 +129,7 @@
+@@ -122,9 +131,7 @@
      process.stderr.write(`Exported ${plural(rows.length, 'row')}.\n`);
      return;
    }
 -  if (fs.existsSync(out) && !flags.force) throw new TallyError(4, `${out} already exists (use --force to overwrite it)`);
--  fs.writeFileSync(out, text);
+-  try { fs.writeFileSync(out, text); }
+-  catch (error) { throw new TallyError(1, `cannot write ${out}: ${error.code === 'ENOENT' ? 'the folder does not exist' : error.message}`); }
 +  writeOut(out, text, flags.force);
    print(`Exported ${plural(rows.length, 'row')} to ${out}.`);
  }

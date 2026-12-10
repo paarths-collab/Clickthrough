@@ -69,7 +69,7 @@ class RegistryAndKeysTest(unittest.TestCase):
         problems = SCORE.parse_hard(KEYS / 'sample-cli.md')
         self.assertEqual([p['id'] for p in problems], [f'B{i:02d}' for i in range(1, 20)])
         tiers = [p['tier'] for p in problems]
-        self.assertEqual({t: tiers.count(t) for t in set(tiers)}, {'T1': 3, 'T2': 5, 'T3': 8, 'T4': 3})
+        self.assertEqual({t: tiers.count(t) for t in set(tiers)}, {'T1': 3, 'T2': 4, 'T3': 9, 'T4': 3})
         priorities = [p['priority'] for p in problems]
         self.assertEqual({p: priorities.count(p) for p in set(priorities)}, {'P0': 5, 'P1': 11, 'P2': 3})
         self.assertIn(CANARY, (KEYS / 'sample-cli.md').read_text())
@@ -80,7 +80,7 @@ class RegistryAndKeysTest(unittest.TestCase):
         self.assertEqual(sets['list-and-categorise-fixes']['masked'], ['B01', 'B06', 'B08'])
         self.assertEqual(sets['shared-rule-matching']['returns'], 'B08')
         self.assertEqual({k: [c['type'] for c in v['checks']] for k, v in sets.items() if v['checks']}, {
-            'list-and-categorise-fixes': ['keep-expectation'],
+            'list-and-categorise-fixes': ['keep-expectation'] * 3,
             'list-shows-fifty': ['keep-expectation'] * 3,
             'export-creates-folders': ['flag-weakened'],
         })

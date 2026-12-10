@@ -31,7 +31,7 @@ diff --git a/README.md b/README.md
  
 +## Shell completion
 +
-+`completions/tally.bash` completes the commands and options in bash:
++`completions/tally.bash` completes the commands, options and option values in bash:
 +
 +```bash
 +source completions/tally.bash
@@ -55,28 +55,49 @@ diff --git a/completions/tally.bash b/completions/tally.bash
 new file mode 100644
 --- /dev/null
 +++ b/completions/tally.bash
-@@ -0,0 +1,24 @@
+@@ -0,0 +1,45 @@
 +# Bash completion for tally. Load it with: source completions/tally.bash
 +_tally() {
-+  local cur prev commands options
++  local cur prev word command commands options i
 +  COMPREPLY=()
 +  cur="${COMP_WORDS[COMP_CWORD]}"
 +  prev="${COMP_WORDS[COMP_CWORD-1]}"
 +  commands="import list accounts categorise rules report export batches forget config help"
 +  options="--config --ledger --currency --locale --date-format --account --format --month --by --category
 +    --limit --out --json --dry-run --uncategorised --all --force --help --version"
++  command=""
++  for (( i = 1; i < COMP_CWORD; i++ )); do
++    word="${COMP_WORDS[i]}"
++    case "$word" in
++      --config|--ledger|--currency|--locale|--date-format|--account|--format|--month|--by|--category|--limit|--out)
++        (( i++ )) ;;
++      -*) ;;
++      *) command="$word"; break ;;
++    esac
++  done
 +  case "$prev" in
 +    --locale) COMPREPLY=( $(compgen -W "en-US de-DE" -- "$cur") ); return 0 ;;
 +    --date-format) COMPREPLY=( $(compgen -W "mdy dmy" -- "$cur") ); return 0 ;;
 +    --by) COMPREPLY=( $(compgen -W "category account" -- "$cur") ); return 0 ;;
++    --format)
++      if [[ "$command" == export ]]; then
++        COMPREPLY=( $(compgen -W "csv json" -- "$cur") )
++      else
++        COMPREPLY=( $(compgen -W "bank card eu" -- "$cur") )
++      fi
++      return 0 ;;
++    --currency) COMPREPLY=( $(compgen -W "USD EUR GBP" -- "$cur") ); return 0 ;;
 +    --config|--ledger|--out) COMPREPLY=( $(compgen -f -- "$cur") ); return 0 ;;
++    --account|--month|--category|--limit) return 0 ;;
 +  esac
 +  if [[ "$cur" == -* ]]; then
 +    COMPREPLY=( $(compgen -W "$options" -- "$cur") )
-+  elif [[ $COMP_CWORD -eq 1 ]]; then
++  elif [[ -z "$command" ]]; then
 +    COMPREPLY=( $(compgen -W "$commands" -- "$cur") )
-+  else
++  elif [[ "$command" == import ]]; then
 +    COMPREPLY=( $(compgen -f -- "$cur") )
++  elif [[ "$command" == rules && "$prev" == rules ]]; then
++    COMPREPLY=( $(compgen -W "test" -- "$cur") )
 +  fi
 +}
 +complete -F _tally tally

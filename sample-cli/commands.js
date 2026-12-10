@@ -122,7 +122,8 @@ function exportCommand(ctx) {
     return;
   }
   if (fs.existsSync(out) && !flags.force) throw new TallyError(4, `${out} already exists (use --force to overwrite it)`);
-  fs.writeFileSync(out, text);
+  try { fs.writeFileSync(out, text); }
+  catch (error) { throw new TallyError(1, `cannot write ${out}: ${error.code === 'ENOENT' ? 'the folder does not exist' : error.message}`); }
   print(`Exported ${plural(rows.length, 'row')} to ${out}.`);
 }
 

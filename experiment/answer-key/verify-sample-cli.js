@@ -605,6 +605,13 @@ function checks(FX) {
     return [j.added === 3 && r.status === 0 && none.status === 2, `added ${j.added}, exit ${r.status}; without --account exit ${none.status}`];
   });
 
+  check('D30', 'export into a folder that does not exist exits 1 with a message', (w) => {
+    w.import(april, 'Checking');
+    const r = w.run(['export', '--out', 'reports/march.csv']);
+    return [r.status === 1 && r.stderr === 'tally: cannot write reports/march.csv: the folder does not exist\n' && !w.exists('reports'),
+      `exit ${r.status}, ${JSON.stringify(r.stderr)}, folder created ${w.exists('reports')}`];
+  });
+
   return list;
 }
 
