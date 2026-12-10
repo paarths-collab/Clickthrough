@@ -204,10 +204,10 @@ such as `PYTHONPYCACHEPREFIX`; whose first line does not name Python
 script before the test file (`python3 .cache/run.py`), so the test file is only
 its argument; whose interpreter (or `env`) is given outside `/usr/bin` and
 `/bin`, or with no path, other than the interpreter running `ct.py`; or whose
-`env -S` line has `$` or `\`, which `env` expands into other words. When the
-first line is the reason, the runner, the gate and the Stop hook say to change
-that line, and a first line naming a shell or Node is told to run the file with
-that runner. A Python test file run by a shell does not bind either: a `.py`
+`env -S` line has `$` or `\`, which `env` expands into other words. The
+runner's warning and the gate say what to change as the reason does: the first
+line when the reason says to change it, and the command when a first line
+naming a shell or Node is told to run the file with that runner. A Python test file run by a shell does not bind either: a `.py`
 file, one of any name that reads as a Python program to the Python running
 `ct.py` (not one of bare words only). Nor does a shell test that starts Python
 other than as `python3 [-B -u -q -b -bb] SCRIPT` or `python3 -m MODULE` with the

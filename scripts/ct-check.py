@@ -21,7 +21,7 @@ and log a tool gap.
 import argparse
 import builtins
 from ct_core import (AGENT_REPORTED, BROWSER_CLOCK_ONLY, visual_flag_options, CAPTURE_TYPES, CATEGORIES, TRACE_RULES, trace_rules_outcome,
-                     trace_rules_problem, EXECUTED, command_binding, command_names_file, BINDING_DOC, ENV_UNBOUND, content_digests, digest, redact, identity, evidence_errors,
+                     trace_rules_problem, EXECUTED, command_binding, binding_change, command_names_file, BINDING_DOC, ENV_UNBOUND, content_digests, digest, redact, identity, evidence_errors,
                      executed_failures, item_pattern, load_review, local_file, match_pattern, unchecked_reasons,
                      observation, product_files, read_receipt, receipt_source, support_digests, surface_patterns)
 import hashlib
@@ -59,6 +59,15 @@ NEEDS_REACH = {"page", "form", "action"}
 RUN_TARGETS = ("local", "staging", "production")
 # Human approvals pinned by ct-approve.py (docs/approved-rules.md). Protect it with ct-guard.py.
 APPROVALS = ".clickthrough/approvals.yaml"
+
+
+def refused_change(reasons):
+    """What the verdict tells a person to change for passes left unbound for these reasons (binding_change of
+    each): the one thing when they agree, else both."""
+    kinds = {binding_change(reason) for reason in reasons}
+    if any("first line" in kind for kind in kinds):
+        return "the command or the test file's first line"
+    return kinds.pop() if len(kinds) == 1 else "the command or the test file"
 
 
 def fingerprint(value):
@@ -1105,7 +1114,7 @@ def main():
                             warn(f"{fid}: pass ran {command_unbound[fid]!r}, which names the flow's test file "
                                  f"{receipt.get('test_file')} in a form the gate does not bind ({redact(binding)}); it "
                                  f"does not show that test passed. Change "
-                                 + ("the test file's first line" if "first line of" in str(binding) else "the command")
+                                 + binding_change(binding)
                                  + f" as that says ({BINDING_DOC})")
                         else:
                             warn(f"{fid}: pass ran {command_unbound[fid]!r}, which does not name the flow's test file "
@@ -1992,8 +2001,7 @@ def main():
                 parts.append("passes from a command that names the flow's test file in a form the gate does not bind: "
                              + "; ".join(f"{fid} ({refused_form[fid]})" for fid in ids[:5])
                              + (" ..." if len(ids) > 5 else "") + "; change "
-                             + ("the command or the test file's first line" if any("first line of" in str(refused_form[i])
-                                                                                   for i in ids) else "the command")
+                             + refused_change(refused_form[i] for i in ids)
                              + " as that says and rerun them")
             if env_unbound:
                 names = sorted({v for why in env_unbound.values() for v in re.findall(r"\b[A-Z_][A-Z0-9_]+\b", why.split(

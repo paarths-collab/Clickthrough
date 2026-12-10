@@ -302,10 +302,15 @@ is not seen, and a test in any language can start Python with options of its own
 from code (`subprocess.run([sys.executable, '-X', ...])`); see "What binding
 does not prove". Run a Python test with `python3 FILE` or give it a Python first line.
 A test in another language whose first line names its runner (`#!/usr/bin/env
-bash`) binds as `bash FILE`, which the warning names. When the first line keeps
-a run from binding, the runner's warning, the gate and the Stop hook say to
-change that line (to `#!/usr/bin/env python3`, or to run the file as `python3
-FILE`), not the command.
+bash`) binds as `bash FILE`, which the warning names. The runner's warning and
+the gate say what to change as the reason does: the test file's first line when
+the reason says to change that line (to `#!/usr/bin/env python3`, or to run the
+file as `python3 FILE`), the command when a first line naming bash, node or
+another runner says to run the file with it, either when the first line names
+no runner the gate knows, and the test file when it is not something the gate can
+check (not Python source, or a shell test that starts Python as above). The
+Stop hook says to change the command, or the test file's first line, as the
+gate says.
 The kernel runs the program that line names with its words and then the test
 file, so a word there that is not an option (`#!/usr/bin/env -S python3
 .cache/run.py`) is the script Python runs, and the test file only its

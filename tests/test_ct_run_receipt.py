@@ -4,6 +4,7 @@ Each test installs a project, runs its flow through the installed runner and rea
 runner wrote: test_support_sha256, environment.target and environment.stubs, and last_run.target."""
 import json
 import os
+import shutil
 from pathlib import Path
 import subprocess
 import sys
@@ -17,7 +18,7 @@ import test_ct_lifecycle  # noqa: E402  (its ready_project installs a project an
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / 'scripts'))
-from ct_core import command_binding, command_runs_test_file, identity, read_registry, support_digest  # noqa: E402
+from ct_core import binding_change, command_binding, command_runs_test_file, identity, read_registry, support_digest  # noqa: E402
 
 
 class RealReceiptTest(unittest.TestCase):
@@ -391,6 +392,38 @@ class RealReceiptTest(unittest.TestCase):
                                                  "rerun them)"), data['verdict'])
         self.assertTrue(any("Change the test file's first line as that says" in w for w in data['warnings']),
                         data['warnings'])
+
+    def test_a_shell_or_node_test_run_as_its_own_program_is_told_to_change_the_command(self):
+        # The reason says to run the file with the runner its first line names: a change to the command, not to
+        # the line (which would mean rewriting a working test in Python).
+        script = ("import json, os; from pathlib import Path; "
+                  "Path(os.environ['CT_ASSERTIONS_FILE']).write_text(json.dumps([{'expected': 'x', 'observed': 'x', "
+                  "'passed': True, 'case_ids': ['S1-C1', 'G1-C1']}]))")
+        for name, line, body, runner in (
+                ('clickthrough-tests/F1.sh', '#!/bin/bash', f'"{sys.executable}" -c "{script}"', 'bash'),
+                ('clickthrough-tests/F1.js', '#!/usr/bin/env node',
+                 "require('fs').writeFileSync(process.env.CT_ASSERTIONS_FILE, JSON.stringify([{expected: 'x', "
+                 "observed: 'x', passed: true, case_ids: ['S1-C1', 'G1-C1']}]))", 'node')):
+            with self.subTest(runner=runner):
+                if runner == 'node' and not shutil.which('node'):
+                    self.skipTest('node is not installed')
+                test = self.root / name
+                test.write_text(f'{line}\n{body}\n')
+                test.chmod(0o755)
+                registry = yaml.safe_load((self.ct / 'flows.yaml').read_text())
+                registry['flows'][0]['test_file'] = name
+                (self.ct / 'flows.yaml').write_text(yaml.safe_dump(registry))
+                out = self.run_command(name)
+                self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+                self.assertIn(f'run it as `{runner} {name}`', out.stderr)
+                self.assertIn('Change the command as that says', out.stderr)
+                self.assertNotIn('first line as that says', out.stderr)
+                code, data = self.gate()
+                self.assertEqual(code, 2, data)
+                self.assertTrue(data['verdict'].endswith('; change the command as that says and rerun them)'),
+                                data['verdict'])
+                warned = [w for w in data['warnings'] if 'in a form the gate does not bind' in w]
+                self.assertTrue(warned and all('Change the command as that says' in w for w in warned), data['warnings'])
 
     def test_a_pass_from_a_command_that_does_not_run_the_flows_test_file_is_not_ready(self):
         # The flow keeps test_file F1.py, but the command runs another, trivial file.
@@ -1161,6 +1194,27 @@ class CommandNamesTestFileTest(unittest.TestCase):
                                   (['python3', 'clickthrough-tests/F4'], 'clickthrough-tests/F4')):
                 with self.subTest(command=command):
                     self.assertIsNone(command_binding(root, command, name))
+
+    def test_the_reason_says_what_to_change_and_the_warnings_say_the_same(self):
+        # binding_change picks the warnings' wording from what the reason says to change, not from a phrase they
+        # share: a first line naming bash or node says to run the file with that runner, a change to the command.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'clickthrough-tests').mkdir()
+            test = root / 'clickthrough-tests/F1'
+            for line, change in (('#!/bin/bash', 'the command'), ('#!/usr/bin/env node', 'the command'),
+                                 ('#!/usr/bin/env -S python3 -I', "the test file's first line"),
+                                 ('#!/usr/local/bin/python3', "the test file's first line"),
+                                 ('#!/opt/tool', "the command or the test file's first line")):
+                with self.subTest(line=line):
+                    test.write_text(line + '\nprint(1)\n')
+                    reason = command_binding(root, ['clickthrough-tests/F1'], 'clickthrough-tests/F1')
+                    self.assertEqual(binding_change(reason), change, reason)
+            test.write_text('#!/bin/sh\npython3 -X pycache_prefix=/tmp/x check.py\n')
+            self.assertEqual(binding_change(command_binding(root, ['sh', 'clickthrough-tests/F1'], 'clickthrough-tests/F1')),
+                             'the test file')
+            self.assertEqual(binding_change(command_binding(root, ['python3', '-I', 'clickthrough-tests/F1'],
+                                                            'clickthrough-tests/F1')), 'the command')
 
     def test_env_on_a_test_files_first_line_may_not_change_what_runs(self):
         # env on the first line runs the interpreter with the environment it is given: a variable there replaces

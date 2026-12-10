@@ -27,7 +27,7 @@ try:
     from ct_core import (atomic_json, digest, identity, flow_digest, local_file, redact, SECRET_TEXT, ARTIFACT_TYPES,
                          EXECUTED, evidence_errors, read_registry, run_guard, assertion_problem, hash_artifacts, run_inputs, result_fields,
                          registry_lock, interrupts_held, unblock_interrupts, save_result_in_place, support_digest, NOT_CHECKED,
-                         clear_bytecode_caches, command_binding, command_names_file, interpreter_word, content_digest, code_loading_env, test_imports, registry_shape_problem, BINDING_DOC, ENV_UNBOUND, target_url, TRACE_RULES, trace_rules_problem, run_trace_rules)
+                         clear_bytecode_caches, command_binding, binding_change, command_names_file, interpreter_word, content_digest, code_loading_env, test_imports, registry_shape_problem, BINDING_DOC, ENV_UNBOUND, target_url, TRACE_RULES, trace_rules_problem, run_trace_rules)
     CORE_ERROR = None
 except (ImportError, SyntaxError) as exc:  # a damaged install: doctor reports it instead of a traceback
     CORE_ERROR = exc
@@ -429,7 +429,7 @@ def main():
         print(f'Clickthrough: warning: {binding_problem}, so a pass will not count toward READY. Unset '
               f'{", ".join(inherited)} and run again ({BINDING_DOC})', file=sys.stderr)
     elif not names_test and not args.suite_command and command_names_file(root, command, flow.get('test_file')):
-        what = 'the test file\'s first line' if 'first line of' in binding_problem else 'the command'
+        what = binding_change(binding_problem)
         print(f'Clickthrough: warning: the command runs flow {args.flow}\'s test_file {flow.get("test_file")} in a form '
               f'the gate does not bind ({binding_problem}), so a pass will not count toward READY. Change {what} '
               f'as that says; the accepted command shapes are in {BINDING_DOC}', file=sys.stderr)

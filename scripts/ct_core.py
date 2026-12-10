@@ -396,6 +396,26 @@ def _affected():
 
 # Part of the reason command_binding gives when Python runs a test file that is not Python source it can read.
 NOT_PYTHON_SOURCE = 'so the imports it runs are not read'
+# Parts of command_binding's reasons that say what to change: a Python first line of the test file; the first line
+# or, for a test in another language, the command; the test itself (a shell test that starts Python).
+FIRST_LINE_FIX = 'change the first line of '
+FIRST_LINE_OR_RUNNER = 'otherwise run it with its runner'
+REWRITE_SHELL_TEST = 'write a Python test and run it with python3'
+
+
+def binding_change(reason):
+    """What a person changes to bind a run that command_binding left unbound for `reason`, as the runner's warning,
+    the gate and its verdict say it: "the test file's first line" when the reason says to change that line,
+    "the command or the test file's first line" when it says either, "the test file" when the file itself is not
+    something the gate can check (not Python source; a shell test that starts Python), else "the command" (a first
+    line naming bash or node included: the reason then says to run the file with that runner)."""
+    text = str(reason or '')
+    if NOT_PYTHON_SOURCE in text or REWRITE_SHELL_TEST in text:
+        return 'the test file'
+    if FIRST_LINE_FIX in text:
+        return "the command or the test file's first line" if FIRST_LINE_OR_RUNNER in text else \
+            "the test file's first line"
+    return 'the command'
 
 
 def python_source_problem(root, test_file):
@@ -1225,7 +1245,7 @@ def command_binding(root, command, test_file, interpreters=(), kind=None):
         # for Python, the options there must be ones the `python3 FILE` shape accepts.
         shebang = _shebang(root / test_file)
         # What to change when the first line keeps the run from binding: the line, not the command.
-        fix = f'change the first line of {test_file} to `#!/usr/bin/env python3`, or run it as `python3 {test_file}`'
+        fix = f'{FIRST_LINE_FIX}{test_file} to `#!/usr/bin/env python3`, or run it as `python3 {test_file}`'
 
         def system_program(word):
             # The kernel runs the path the first line gives (a relative one from the working folder): like a
@@ -1257,7 +1277,7 @@ def command_binding(root, command, test_file, interpreters=(), kind=None):
                 return (f'the first line of {test_file} names {runner_name}, not Python, so it is not checked; run it '
                         f'as `{runner_name} {test_file}`')
             return (f'the first line of {test_file} does not name Python, so it is not checked; if it is a Python '
-                    f'test, {fix}; otherwise run it with its runner (`bash {test_file}`, `node {test_file}` ...)')
+                    f'test, {fix}; {FIRST_LINE_OR_RUNNER} (`bash {test_file}`, `node {test_file}` ...)')
         if not ((via_env and '/' not in shebang[0]) or system_program(shebang[0])):
             # env looks a name without a path up on PATH, as the command line does for `python3`.
             where = ' (a name without a path there is a file in the working folder)' if '/' not in shebang[0] else ''
@@ -1373,7 +1393,7 @@ def command_binding(root, command, test_file, interpreters=(), kind=None):
                 return (f'{test_file} {started}; a shell test may start Python only as `python3 [-B -u -q -b -bb] '
                         f'SCRIPT` or `python3 -m MODULE` with the script named as plain words and no PYTHON* variable, '
                         f'since other options and variables (`-X pycache_prefix=DIR`, `-E`) change what code runs; '
-                        f'write a Python test and run it with python3')
+                        f'{REWRITE_SHELL_TEST}')
         return reason or (None if same(rest[index]) else f'{rest[index]!r} is what {program} runs, not {test_file}')
     if program in ('ruby', 'perl', 'tsx', 'ts-node'):
         index, reason = script('plain', rest, program)
