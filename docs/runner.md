@@ -341,8 +341,12 @@ exception is a wrapper `ct-adopt.py wrap` writes, kept exactly as it writes it:
 the gate reads the test, case and ids back from its runner and report lines,
 writes the wrapper again, and binds the file only when the two are the same
 text (the comment line naming the test may differ, since the shell never runs
-it). A comment that says the file was generated does not count by itself, and
-an edited wrapper is a shell test like any other. Such a wrapper binds only as
+it). A comment that says the file was generated does not count by itself. A
+wrapper written by hand for a runner `wrap` does not handle (Mocha, Node's
+built-in runner) binds when it is that same text with only its comment line
+and its runner line changed and the runner line names no Python
+([existing tests](existing-tests.md)); any other edit makes it a shell test
+like any other. A wrapper `wrap` writes binds only as
 the command it wraps would bind run on its own, with no case and no report
 (`python3 -m pytest FILE`, `npx playwright test FILE`, `npx jest FILE` ...),
 and what that command's test file loads as Python is read as for that command.

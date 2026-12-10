@@ -1154,6 +1154,59 @@ class AdoptedWrapperBindingTest(unittest.TestCase):
                 receipt, data = self.run_wrapper(ready=False)
                 self.assertIn(why, receipt['binding_problem'])
 
+    # A wrapper written by hand for Mocha, as docs/existing-tests.md shows it: the text ct-adopt.py writes, with
+    # only its comment line and its runner line changed.
+    HAND_WRITTEN = """#!/usr/bin/env bash
+# Written by hand for flow F1: runs the existing Mocha test test/cart.spec.js
+# and turns its reported results into Clickthrough assertions. It proves what that test asserts.
+# It does not prove the flow's persisted/side_effects claims; declare probes for those (docs/outcome-checks.md).
+set -u
+: "${CT_ASSERTIONS_FILE:?run this through ct.py run --flow ... -- bash <this file>}"
+EVIDENCE="${CT_EVIDENCE_DIR:-$(dirname "$CT_ASSERTIONS_FILE")}"
+REPORT="$EVIDENCE/adopt-report.xml"
+rm -f "$REPORT" "$REPORT.txt"  # a report left from an earlier run must not be read as this one
+STARTED=$(date +%s)
+npx mocha test/cart.spec.js --reporter mocha-junit-reporter --reporter-options mochaFile="$REPORT"
+CODE=$?
+python3 .clickthrough/bin/ct-adopt.py from-junit "$REPORT" --since "$STARTED" --out "$CT_ASSERTIONS_FILE" --case-id S1-C1 --case-id G1-C1
+CONVERT=$?
+cp "$REPORT" "$REPORT.txt" 2>/dev/null  # the runner hashes .txt/.json artifacts, not .xml
+if [ "$CODE" -ne 0 ]; then exit "$CODE"; fi
+exit "$CONVERT"
+"""
+
+    def test_a_wrapper_written_by_hand_in_the_shape_ct_adopt_writes_reaches_ready(self):
+        self.adopt({'runner': 'jest', 'path': 'test/cart.spec.js'}, None)
+        (self.root / 'clickthrough-tests/F1-adopted.sh').write_text(self.HAND_WRITTEN)
+        self.assertIsNone(command_binding(self.root, ['bash', 'clickthrough-tests/F1-adopted.sh'],
+                                          'clickthrough-tests/F1-adopted.sh'))
+        # `npx mocha ... --reporter-options mochaFile=FILE` writes a JUnit report to FILE.
+        self.runner_stand_in('npx', '#!/bin/sh\nfor a in "$@"; do case "$a" in mochaFile=*) out="${a#mochaFile=}";; '
+                                    'esac; done\n'
+                                    f'printf %s {shlex.quote(self.REPORT.format(name="adds an item"))} > "$out"\n')
+        self.run_wrapper()
+
+    def test_a_wrapper_written_by_hand_binds_only_as_that_text_with_a_runner_line_naming_no_python(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'clickthrough-tests').mkdir()
+            test = root / 'clickthrough-tests/F1.sh'
+            runner = 'npx mocha test/cart.spec.js --reporter mocha-junit-reporter --reporter-options mochaFile="$REPORT"'
+            changed = {
+                'Python on the runner line': (runner, 'PYTHONPATH=evil ' + runner),
+                'another line changed': ('set -u\n', 'set -u\nexport PYTHONPATH=evil\n'),
+                'the converter changed': ('python3 .clickthrough/bin/ct-adopt.py', 'python3 -I .clickthrough/bin/ct-adopt.py'),
+                'an option of the converter added': ('--case-id G1-C1', '--case-id G1-C1 --cases evil'),
+                'CRLF line endings': ('\n', '\r\n')}
+            for label, (old, new) in changed.items():
+                with self.subTest(label):
+                    test.write_text(self.HAND_WRITTEN.replace(old, new))
+                    reason = command_binding(root, ['bash', 'clickthrough-tests/F1.sh'], 'clickthrough-tests/F1.sh')
+                    self.assertIn({'Python on the runner line': "holds 'PYTHON' on line 11",
+                                   'another line changed': "holds 'PYTHON' on line 6"}.get(label, "holds 'python'"),
+                                  str(reason))
+                    self.assertEqual(binding_change(reason), 'the test file')
+
     def test_a_wrapper_whose_test_path_is_an_option_does_not_bind(self):
         import importlib.util
         spec = importlib.util.spec_from_file_location('ct_adopt_for_option', ROOT / 'scripts/ct-adopt.py')

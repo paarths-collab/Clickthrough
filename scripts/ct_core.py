@@ -404,7 +404,9 @@ NOT_PYTHON_SOURCE = 'so the imports it runs are not read'
 FIRST_LINE_FIX = 'change the first line of '
 FIRST_LINE_OR_RUNNER = 'otherwise run it with its runner'
 REWRITE_SHELL_TEST = ('take those words out of the test file (a wrapper ct-adopt.py wrap writes binds as it writes '
-                      'it), or, for a test written in Python, run it with python3')
+                      'it, and one written by hand binds when it is that text with only its comment and runner lines '
+                      'changed and its runner line names no Python: docs/existing-tests.md), or, for a test written '
+                      'in Python, run it with python3')
 
 
 def binding_change(reason):
@@ -1608,6 +1610,17 @@ def _parses_as_python(path):
 SHELL_PYTHON = re.compile(rb'python|pypy|(?<![\w.-])pyw?(?![\w.-])|pycache', re.I)
 
 
+def _adopt():
+    """ct-adopt.py, which writes the wrappers the gate recognises, loaded once."""
+    if not _ADOPT:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location('ct_adopt_wrappers', Path(__file__).resolve().with_name('ct-adopt.py'))
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        _ADOPT.append(module)
+    return _ADOPT[0]
+
+
 def adopted_wrapper(path):
     """(argv, test file) of the command a shell test runs when it is, character for character, a wrapper ct-adopt.py
     wrap writes (its wrapped_test, then plain_command), or None: for any other file, or when ct-adopt.py cannot be
@@ -1617,17 +1630,20 @@ def adopted_wrapper(path):
     except (OSError, UnicodeDecodeError):
         return None
     try:
-        if not _ADOPT:
-            import importlib.util
-            spec = importlib.util.spec_from_file_location('ct_adopt_wrappers',
-                                                          Path(__file__).resolve().with_name('ct-adopt.py'))
-            module = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(module)
-            _ADOPT.append(module)
-        found = _ADOPT[0].wrapped_test(text)
-        return _ADOPT[0].plain_command(found[0]) if found else None
+        found = _adopt().wrapped_test(text)
+        return _adopt().plain_command(found[0]) if found else None
     except Exception:  # a missing or broken ct-adopt.py: the wrapper is not recognised, so the run is not bound
         return None
+
+
+def _hand_written_runner_line(data):
+    """The runner line of a wrapper written by hand in the shape ct-adopt.py writes, only its comment and runner
+    lines changed (ct-adopt hand_written_runner_line), as bytes; or None."""
+    try:
+        line = _adopt().hand_written_runner_line(data.decode('utf-8'))
+    except Exception:  # not UTF-8, or a missing or broken ct-adopt.py: not recognised, so the whole file is read
+        return None
+    return None if line is None else line.encode('utf-8')
 
 
 _ADOPT = []
@@ -1639,7 +1655,9 @@ def _shell_starts_python(path, test_file):
     of its own (`-E`, `-X pycache_prefix=DIR`, PYTHONPYCACHEPREFIX) that make it read code no hash covers, and no
     reading of shell lines tells soundly whether it does: the file is not checked, whatever the line (a comment, an
     echo, a path or a case name included). A wrapper ct-adopt.py wrap writes, exactly as it writes it, is checked
-    before this as the command it wraps (adopted_wrapper). A Python started without such a word (`$PY`, `py""thon3`, `uv run x.py`, a program whose first line names Python)
+    before this as the command it wraps (adopted_wrapper). In a wrapper written by hand in that shape, only its
+    comment and runner lines changed (docs/existing-tests.md), only the runner line is read: the rest is the text
+    ct-adopt.py writes, whose Python is its own converter. A Python started without such a word (`$PY`, `py""thon3`, `uv run x.py`, a program whose first line names Python)
     is not seen: docs/runner.md lists that limit."""
     try:
         data = Path(path).read_bytes()
@@ -1648,6 +1666,13 @@ def _shell_starts_python(path, test_file):
     found = SHELL_PYTHON.search(data)
     if not found:
         return None
+    runner_line = _hand_written_runner_line(data)
+    if runner_line is not None:
+        # The rest of the file is the text ct-adopt.py writes, whose one Python is the converter it runs: only the
+        # line that runs the test is read for the word.
+        if not SHELL_PYTHON.search(runner_line):
+            return None
+        found = SHELL_PYTHON.search(data, len(b'\n'.join(data.split(b'\n')[:10])) + 1)  # on the runner line
     line = data.count(b'\n', 0, found.start()) + 1
     start = data.rfind(b'\n', 0, found.start()) + 1
     end = data.find(b'\n', found.start())
