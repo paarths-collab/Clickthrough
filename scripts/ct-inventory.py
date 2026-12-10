@@ -179,13 +179,17 @@ YAML file over MAX_STREAM, is reported as "file exceeds scan size limit".
 --json output is in a stable order (two scans of the same tree are byte-identical)
 and carries `items_sha256` and `items_count`: the digest and number of the non-test
 items as (kind, what, file, source), with the scan limits as (file, reason), line
-numbers left out. `ct-approve.py inventory` records them, so the review pins the digest
+numbers left out. An entry point (page, route, cli, mcp_tool, job, webhook) or a scan
+limit listed at several places of one file is counted at each of them. An item a
+decorator declares is named after its name argument or the function under it.
+`ct-approve.py inventory` records them, so the review pins the digest
 and the count of the entries the reviewer saw; `ct-approve.py list` compares them with
 the current inventory. The evaluate gate does not read the pin yet: it still goes by the
 product fingerprint, so the pin does not by itself keep a review current across edits.
 """
 import argparse
 import ast
+from collections import Counter
 from ct_core import identity
 import hashlib
 import json
@@ -251,12 +255,13 @@ PATTERNS = [
     # ---- CLI ------------------------------------------------------------
     ("cli", re.compile(r"\.add_parser\s*\(\s*['\"]([^'\"]+)"), lambda m: m.group(1)),
     ("cli", re.compile(r"@(?:\w+\.)?(?:command|group)\s*\(\s*(?:name\s*=\s*)?['\"]?([\w:-]*)"), lambda m: m.group(1) or "<command>"),
+    ("cli", re.compile(r"@\w+\.(?:command|group)(?=\s*(?:#|$))"), lambda m: "<command>"),
     ("cli", re.compile(r"\.command\s*\(\s*['\"]([^'\"]+)"), lambda m: m.group(1)),
     ("cli", re.compile(r"#\[(?:command|clap)\s*\(([^)]*)\)"), lambda m: m.group(1)[:60]),
     ("cli", re.compile(r"&cobra\.Command\s*\{|\bUse:\s*\"([^\"]+)\""), lambda m: (m.group(1) or "<cobra command>")),
     # ---- MCP tools ------------------------------------------------------
     ("mcp_tool", re.compile(r"\.(?:tool|registerTool|addTool)\s*\(\s*['\"]([\w.-]+)"), lambda m: m.group(1)),
-    ("mcp_tool", re.compile(r"@(?:mcp|server|app)\.tool\s*\("), lambda m: "<decorated tool>"),
+    ("mcp_tool", re.compile(r"@(\w+)\.tool\s*(?:\(|(?=\s*(?:#|$)))"), lambda m: "<decorated tool>"),
     ("mcp_tool", re.compile(r"\bname:\s*['\"]([a-z][a-z0-9_]+)['\"]\s*,\s*description:"), lambda m: m.group(1)),
     # ---- jobs -----------------------------------------------------------
     # No \b before the decorators: there is none between a space (or the line start) and "@".
@@ -286,6 +291,38 @@ PATTERNS = [
 
 GENERIC_ROUTE = PATTERNS[0][1]  # any receiver named app / router / r / ...: kept for languages without a receiver reader
 JS_ROUTE_EXT = {".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs"}
+ENTRY_KINDS = {"page", "route", "cli", "mcp_tool", "job", "webhook"}
+DECLARATION = re.compile(r"\b(?:def|fun|func|function|void)\s+([A-Za-z_$][\w$]*)\s*[(<]")
+
+
+def python_declarations(text):
+    """{decorator line: (the name the decorator gives or None, the name of the function or class under it)},
+    or None when the file does not parse."""
+    try:
+        tree = ast.parse(text)
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return None
+    out = {}
+    for node in ast.walk(tree):
+        for decorator in getattr(node, "decorator_list", []):
+            call = decorator if isinstance(decorator, ast.Call) else None
+            args = [k.value for k in call.keywords if k.arg == "name"] + call.args[:1] if call else []
+            given = next((a.value for a in args if isinstance(a, ast.Constant) and isinstance(a.value, str)), None)
+            out[decorator.lineno] = (given, node.name)
+    return out
+
+
+def declared_label(kind, what, lines, number, declarations):
+    """`what` for an item a decorator declares: a placeholder says nothing about which function it is, so a
+    renamed or swapped one would keep the reviewed digest."""
+    given, name = (declarations or {}).get(number, (None, None))
+    if declarations is None:  # not parsed Python: the first declaration at or just under the decorator
+        found = (DECLARATION.search(line) for line in lines[number - 1:number + 9])
+        name = next((m.group(1) for m in found if m), None)
+        name = name if kind == "job" or what.startswith("<") else None
+    if kind == "job":
+        return f"{what} {given or name}" if given or name else what
+    return given or name or what
 
 
 def reader_owns(ext, kind, pattern):
@@ -2138,6 +2175,7 @@ def scan(root, diagnostics=None, state=None, step=None):
                         or "FastMCP" in text) and not is_test
             if name.endswith(".html") and not is_test and once(("html page", rel)):
                 found.append({"kind": "page", "what": "/" + name, "where": f"{rel}:1", "test": False})
+            declarations = False  # parsed only for a file that has a decorated item
             for number, line in enumerate(lines, 1):
                 if len(line) > 600:
                     diagnostics.append({"path": f"{rel}:{number}", "reason": "line exceeds scan length limit"})
@@ -2155,6 +2193,10 @@ def scan(root, diagnostics=None, state=None, step=None):
                             what = label(match).strip()
                         except (IndexError, AttributeError):
                             what = match.group(0)[:60]
+                        if kind in ("mcp_tool", "cli", "job") and match.group(0).startswith("@"):
+                            if declarations is False:
+                                declarations = python_declarations(text) if ext == ".py" else None
+                            what = declared_label(kind, what, lines, number, declarations)
                         if kind == "outbound" and re.search(r"\([`'\"]/", what):
                             continue  # relative URL: the product calling itself
                         if kind == "route" and what.endswith("<file route>"):
@@ -2162,6 +2204,9 @@ def scan(root, diagnostics=None, state=None, step=None):
                                 what = what.replace("<file route>", api_path)
                             elif what.startswith("ANY "):
                                 continue  # a plain `fallback` export is a route only in a SvelteKit +server file
+                        if (kind == "mcp_tool" and match.group(0).startswith("@") and not mcp_file
+                                and match.group(1) not in ("mcp", "server", "app")):
+                            continue  # `.tool` on another name is a tool only in an MCP server file
                         key = (kind, what, rel) if kind == "env" else (kind, what, rel, number)
                         if key in seen:
                             continue
@@ -2213,16 +2258,25 @@ def file_part(where):
 
 def items_digest(items, diagnostics):
     """(SHA-256, count) of what an inventory review covers: the non-test items as
-    (kind, what, file, source) and the scan limits as (file, reason), each sorted and unique.
+    (kind, what, file, source) and the scan limits as (file, reason), each sorted.
 
     Line numbers are left out, so an edit that moves code but adds or removes no entry point
-    keeps the digest; an added, removed or renamed item changes it.
+    keeps the digest; an added, removed or renamed item changes it. An entry point or scan limit
+    that one file lists at several places carries the number of them (only above one), so one more
+    with the same name changes the digest too. Other items count once per file.
     """
-    entries = sorted({(i["kind"], i["what"], file_part(i["where"]), i.get("source", "static"))
-                      for i in items if not i.get("test")})
-    limits = sorted({(file_part(d["path"]), d["reason"]) for d in diagnostics})
-    blob = json.dumps({"items": entries, "diagnostics": limits}, separators=(",", ":"), ensure_ascii=False)
-    return hashlib.sha256(blob.encode("utf-8", errors="surrogatepass")).hexdigest(), len(entries)
+    entries = counted(((i["kind"], i["what"], file_part(i["where"]), i.get("source", "static")),
+                       i["where"] if i["kind"] in ENTRY_KINDS else None) for i in items if not i.get("test"))
+    limits = counted(((file_part(d["path"]), d["reason"]), d["path"]) for d in diagnostics)
+    blob = json.dumps({"items": [key + (n,) if n > 1 else key for key, n in entries],
+                       "diagnostics": [key + (n,) if n > 1 else key for key, n in limits]},
+                      separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(blob.encode("utf-8", errors="surrogatepass")).hexdigest(), sum(n for _, n in entries)
+
+
+def counted(rows):
+    """Sorted (key, number of distinct places) of (key, place) rows."""
+    return sorted(Counter(key for key, _ in set(rows)).items())
 
 
 ORDER = ["page", "route", "cli", "mcp_tool", "job", "webhook", "outbound", "email", "data_write", "env"]
