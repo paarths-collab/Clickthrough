@@ -52,7 +52,6 @@ import sys
 from statistics import median
 
 EXPERIMENT = Path(__file__).resolve().parent.parent / 'experiment'
-CHANGE_SETS = EXPERIMENT / 'answer-key/change-sets.md'
 PROJECTS = EXPERIMENT / 'projects'
 KEY = ('project', 'commit', 'harness', 'model', 'audit_index')
 CONDITIONS = ('baseline', 'pack', 'skills')
@@ -105,15 +104,6 @@ def arm(condition, repeat):
 
 def parse_sets(text_):
     return {name: {'split': split, 'kind': kind} for name, split, kind in SET_ROW.findall(text_)}
-
-
-def splits(path=None):
-    """Change set id -> 'dev' or 'held-out', read from Helpline's answer key; {} when it is not there."""
-    try:
-        text_ = (path or CHANGE_SETS).read_text()
-    except OSError:
-        return {}
-    return {name: entry['split'] for name, entry in parse_sets(text_).items()}
 
 
 def project_sets():

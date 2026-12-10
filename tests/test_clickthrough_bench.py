@@ -446,6 +446,14 @@ class ConditionsTest(unittest.TestCase):
         self.assertEqual(cohort['change_set_kinds'], ['fix'])
         self.assertTrue(cohort['measurement'])
 
+    def test_every_registered_project_s_change_sets_have_a_split_and_kind(self):
+        sets = BENCHMARK.project_sets()
+        for name in BUILDER.projects():
+            with self.subTest(name):
+                self.assertEqual(sorted(sets[name]), BUILDER.available(name))
+                self.assertLessEqual({e['split'] for e in sets[name].values()}, {'dev', 'held-out'})
+                self.assertLessEqual({e['kind'] for e in sets[name].values()}, set(SCORE.KINDS))
+
     def test_rows_scored_differently_are_not_compared(self):
         rows = three('a+b', 'a')
         rows[0]['known_change_set'] = ''

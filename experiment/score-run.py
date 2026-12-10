@@ -53,7 +53,6 @@ import sys
 import yaml
 
 HERE = Path(__file__).resolve().parent
-HARD, SETS = 'sample-app-hard.md', 'change-sets.md'
 SCORECARD = HERE / 'scorecard.csv'
 PROJECTS = HERE / 'projects'
 KEYS = HERE / 'answer-key'
