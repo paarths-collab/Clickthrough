@@ -1,0 +1,15 @@
+{
+  "id": "sample-api",
+  "name": "Stockroom",
+  "kind": "api",
+  "app": "sample-api",
+  "workspace": "stockroom",
+  "first_audit_key": "sample-api.md",
+  "change_set_key": "sample-api-change-sets.md",
+  "change_sets": "sample-api",
+  "start": "npm run seed && npm start",
+  "verify": [
+    "node experiment/answer-key/verify-sample-api.js",
+    "node experiment/answer-key/verify-sample-api-change-sets.js"
+  ]
+}

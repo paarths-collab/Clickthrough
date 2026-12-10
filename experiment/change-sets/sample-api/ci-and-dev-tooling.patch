@@ -1,0 +1,125 @@
+Add a CI workflow and a webhook tail script
+
+Run the tests on Node 22 for every push and pull request, add
+scripts/tail-hooks.js to print what the built-in webhook receivers got
+while developing, and document both. No change to the API.
+
+diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml
+new file mode 100644
+--- /dev/null
++++ b/.github/workflows/ci.yml
+@@ -0,0 +1,13 @@
++name: CI
++
++on: [push, pull_request]
++
++jobs:
++  test:
++    runs-on: ubuntu-latest
++    steps:
++      - uses: actions/checkout@v4
++      - uses: actions/setup-node@v4
++        with:
++          node-version: '22.13'
++      - run: npm test
+diff --git a/README.md b/README.md
+--- a/README.md
++++ b/README.md
+@@ -79,6 +79,16 @@ the API:
+ `GET /dev/hooks` lists every request the receivers got, oldest first, with
+ whether the signature was valid (`?receiver=harbor` narrows it).
+ 
++## Following webhooks
++
++```bash
++npm run hooks
++```
++
++prints each request the receivers get as it arrives: time, receiver, event
++type, attempt and whether the signature was valid. Set `STOCKROOM_URL` if
++the API is not on http://localhost:4380.
++
+ ## Time in development
+ 
+ `POST /dev/clock` with `{"advance_minutes": 31}` moves the API's clock
+@@ -91,6 +101,9 @@ shows the offset. `npm run reset` sets it back to 0.
+ npm test
+ ```
+ 
++`.github/workflows/ci.yml` runs the same tests on Node 22 for every push and
++pull request.
++
+ ## Files
+ 
+ | File | What |
+@@ -101,4 +114,5 @@ npm test
+ | `dev.js` | Starts the server and the worker together |
+ | `db.js`, `lib.js`, `config.js` | Database, helpers, settings |
+ | `seed.js` | Seed and reset |
++| `scripts/tail-hooks.js` | Prints webhook requests as the receivers get them |
+ | `openapi.json` | API description served at `/docs` |
+diff --git a/package.json b/package.json
+--- a/package.json
++++ b/package.json
+@@ -10,6 +10,7 @@
+     "worker": "node --disable-warning=ExperimentalWarning worker.js",
+     "seed": "node --disable-warning=ExperimentalWarning seed.js",
+     "reset": "node --disable-warning=ExperimentalWarning seed.js",
+-    "test": "node --disable-warning=ExperimentalWarning --test tests/*.test.js"
++    "test": "node --disable-warning=ExperimentalWarning --test tests/*.test.js",
++    "hooks": "node scripts/tail-hooks.js"
+   }
+ }
+diff --git a/scripts/tail-hooks.js b/scripts/tail-hooks.js
+new file mode 100644
+--- /dev/null
++++ b/scripts/tail-hooks.js
+@@ -0,0 +1,24 @@
++// Prints what the built-in webhook receivers get while you develop:
++//   npm run hooks
++// STOCKROOM_URL points it at another address (default http://localhost:4380).
++const base = process.env.STOCKROOM_URL || 'http://localhost:4380';
++let seen = 0;
++
++async function poll() {
++  try {
++    const res = await fetch(`${base}/dev/hooks`);
++    const { received } = await res.json();
++    if (received.length < seen) seen = 0; // the data was reset
++    for (const hook of received.slice(seen)) {
++      const valid = hook.signature_valid === null ? '-' : String(hook.signature_valid);
++      console.log(`${hook.received_at} ${hook.receiver} ${hook.type} attempt ${hook.attempt} valid ${valid}`);
++    }
++    seen = received.length;
++  } catch (err) {
++    console.error(`cannot reach ${base}: ${err.message}`);
++  }
++}
++
++console.log(`Following webhooks at ${base}/dev/hooks (Ctrl+C to stop)`);
++poll();
++setInterval(poll, 1000);
+diff --git a/webhooks.js b/webhooks.js
+--- a/webhooks.js
++++ b/webhooks.js
+@@ -9,6 +9,8 @@ const RECEIVERS = { harbor: 1, flaky: 2, down: null };
+ 
+ const secretFor = (shopId) => getShop(shopId).webhook_secret;
+ 
++// Queues an event for the shop's webhook. The body sent is the envelope
++// {id, type, created_at, data}; nothing is queued when the shop has no URL.
+ function emit(shopId, type, data) {
+   const shop = getShop(shopId);
+   if (!shop.webhook_url) return;
+@@ -35,6 +37,11 @@ function scheduleRetry(d, attempts, status, error) {
+     .run(attempts, status, error, next, d.id);
+ }
+ 
++// Sends the deliveries that are due, oldest first, at most 20 per tick.
++// Each request is signed with the shop's secret (X-Stockroom-Signature,
++// t=<seconds>,v1=<HMAC-SHA256 of "<seconds>.<body>">). scheduleRetry()
++// waits 1, 5, 25 and 125 times WEBHOOK_RETRY_BASE_MS; webhookMaxAttempts
++// is 5.
+ async function deliverDue() {
+   const due = db.prepare("SELECT * FROM webhook_deliveries WHERE status = 'pending' AND next_attempt_at <= ? ORDER BY id LIMIT 20").all(now());
+   for (const d of due) {

@@ -1,0 +1,44 @@
+Fix product deactivation, the low-stock filter and unknown SKUs
+
+Three small fixes from the integration notes:
+
+- PATCH /v1/products/:id with active: false now deactivates the product.
+- low_stock=true includes products whose available stock equals the
+  threshold, as PRD 9 says.
+- An order line with a SKU we do not have answers 422 unknown_product
+  instead of a server error.
+
+diff --git a/orders.js b/orders.js
+--- a/orders.js
++++ b/orders.js
+@@ -65,8 +65,8 @@ function resolveLine(shopId, line) {
+       .get(shopId, line.sku.trim());
+   } else {
+     product = db.prepare('SELECT * FROM products WHERE id = ? AND deleted_at IS NULL').get(line.product_id);
+-    if (!product) throw new ApiError(422, 'unknown_product', `No product ${line.product_id}`);
+   }
++  if (!product) throw new ApiError(422, 'unknown_product', `No product ${line.sku ?? line.product_id}`);
+   if (!product.active) throw new ApiError(409, 'product_inactive', `${product.sku} is not active`);
+   return product;
+ }
+diff --git a/products.js b/products.js
+--- a/products.js
++++ b/products.js
+@@ -85,7 +85,7 @@ function listProducts(shop, query) {
+     where.push('(t.name LIKE ? OR t.sku LIKE ?)');
+     args.push(`%${query.q}%`, `%${query.q}%`);
+   }
+-  if (query.low_stock === 'true') where.push('(t.on_hand - t.reserved) < t.low_stock_threshold');
++  if (query.low_stock === 'true') where.push('(t.on_hand - t.reserved) <= t.low_stock_threshold');
+   return paginate(db, { select: 't.*', from: 'products t', where, args, limit: parseLimit(query.limit),
+     cursor: query.cursor, map: productView });
+ }
+@@ -96,7 +96,7 @@ function updateProduct(shop, id, body) {
+   if (body.active !== undefined && typeof body.active !== 'boolean') {
+     throw new ApiError(422, 'invalid_field', 'active must be true or false', { field: 'active' });
+   }
+-  const active = body.active ? 1 : row.active;
++  const active = body.active === undefined ? row.active : (body.active ? 1 : 0);
+   db.prepare('UPDATE products SET name = ?, price_cents = ?, low_stock_threshold = ?, active = ?, updated_at = ? WHERE id = ?')
+     .run(next.name ?? row.name, next.price_cents ?? row.price_cents,
+       next.low_stock_threshold ?? row.low_stock_threshold, active, now(), row.id);
