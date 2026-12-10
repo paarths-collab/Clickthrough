@@ -7,6 +7,14 @@
   "first_audit_key": "sample-app.md",
   "change_set_key": "sample-app-change-sets.md",
   "change_sets": "sample-app",
+  "ladder": [
+    "settings-name-persists",
+    "project-progress",
+    "my-tasks-open-only",
+    "profile-helper",
+    "readme-config",
+    "plain-user-names"
+  ],
   "start": "npm run seed && npm start",
   "verify": [
     "node experiment/answer-key/verify-sample-app-change-sets.js",

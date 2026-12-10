@@ -5,6 +5,7 @@ import importlib.util
 import io
 import json
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -62,6 +63,27 @@ class RegistryTest(unittest.TestCase):
             for path in folder.rglob('*'):
                 if path.is_file() and 'node_modules' not in path.parts:
                     self.assertNotIn('CLICKTHROUGH-BENCH-CANARY', path.read_text(errors='replace'), path)
+
+    def test_every_ladder_has_the_rung_kinds_in_order_and_matches_its_verifier(self):
+        rungs = ['fix', 'feature', 'behaviour-change', 'reintroduced', 'unrelated', 'weakened-test']
+        for name in BUILDER.projects():
+            entry = BUILDER.project(name)
+            with self.subTest(project=name):
+                ladder = entry.get('ladder')
+                self.assertTrue(ladder, 'every project with change sets has a ladder')
+                sets = SCORE.parse_sets(EXPERIMENT / 'answer-key' / entry['change_set_key'])
+                self.assertEqual([sets[i]['kind'].split()[0] for i in ladder], rungs)
+                self.assertTrue(all(sets[i]['split'] == 'held-out' for i in ladder))
+                self.assertTrue(any(s['split'] == 'dev' for i, s in sets.items() if i not in ladder))
+                self.assertLessEqual(set(ladder), set(BUILDER.available(name)))
+                # The verifier reads the ladder from the registry, or names the same sets in the same order.
+                script = [w for c in entry['verify'] for w in c.split() if 'change-sets' in w][0]
+                text = (ROOT / script).read_text()
+                declared = re.search(r'const LADDER = (\[.*?\]);', text, re.S)
+                if declared:
+                    self.assertEqual(json.loads(declared.group(1).replace("'", '"')), ladder)
+                else:
+                    self.assertIn(f"'projects', '{name}.json'", text)
 
     def test_unknown_project_is_refused(self):
         with self.assertRaises(BUILDER.BuildError) as raised:

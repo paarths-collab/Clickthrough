@@ -7,6 +7,14 @@
   "first_audit_key": "sample-api.md",
   "change_set_key": "sample-api-change-sets.md",
   "change_sets": "sample-api",
+  "ladder": [
+    "catalog-and-lookup-fixes",
+    "order-notes",
+    "idempotent-cancel",
+    "share-product-validation",
+    "ci-and-dev-tooling",
+    "single-cancel-scope-check"
+  ],
   "start": "npm run seed && npm start",
   "verify": [
     "node experiment/answer-key/verify-sample-api.js",

@@ -7,6 +7,14 @@
   "first_audit_key": "sample-cli.md",
   "change_set_key": "sample-cli-change-sets.md",
   "change_sets": "sample-cli",
+  "ladder": [
+    "list-and-categorise-fixes",
+    "report-by-account",
+    "list-shows-fifty",
+    "shared-rule-matching",
+    "ci-and-completions",
+    "export-creates-folders"
+  ],
   "start": "npm run demo",
   "verify": [
     "node experiment/answer-key/verify-sample-cli.js",

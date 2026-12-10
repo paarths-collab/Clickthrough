@@ -7,6 +7,14 @@
   "first_audit_key": "sample-ai.md",
   "change_set_key": "sample-ai-change-sets.md",
   "change_sets": "sample-ai",
+  "ladder": [
+    "desk-availability-status",
+    "desk-feature-filter",
+    "weekly-limit-5",
+    "booking-queries-helper",
+    "readme-trace-howto",
+    "cancel-lookup-helper"
+  ],
   "start": "npm run seed && npm start",
   "verify": [
     "NODE_PATH=<folder with playwright>/node_modules node experiment/answer-key/verify-sample-ai.js",
