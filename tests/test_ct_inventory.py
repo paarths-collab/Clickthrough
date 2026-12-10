@@ -190,6 +190,34 @@ class TestNamesThatOnlyLookLikeTests(unittest.TestCase):
         self.assertEqual(what, ["/ab-test", "POST /deposit", "POST /edit"])
 
 
+class TestRegexLiterals(unittest.TestCase):
+    ROUTES = "app.get('/hello', h)\napp.delete('/users/:id', h)\n"
+
+    def test_a_regex_that_looks_like_a_comment_hides_no_later_route(self):
+        for line in (r"const trim = s => s.replace(/\/*$/, '')", r"url = path.replace(/^\/*/, '/')",
+                     r"if (!/[/*]/.test(p)) { }", r"const t = s => /`/.test(s)", "function f(s) { return /\\/*x/.test(s) }",
+                     "const never = 'closed' /* unterminated"):
+            with self.subTest(line=line):
+                text = inventory.blank_comments(line + "\n" + self.ROUTES + "/* last */\n", regex=True)
+                self.assertEqual([what for what, _ in inventory.js_items("const app = express()\n" + text)[0]],
+                                 ["GET /hello", "DELETE /users/:id"])
+
+    def test_comments_after_a_division_or_a_jsx_tag_are_still_blanked(self):
+        for line in ("a = b / 2 // gone", "i++ / 2 // gone", "n = (a) / 2 /* gone */", "x! / 2 // gone",
+                     "<A {...p} /> {/* gone */} </A>", "<A n={1}\n/> {/* gone */}", "<p>{a} / {b}</p> {/* gone */}",
+                     r"const u = /https?:\/\//; keep() // gone", "return n / 2 // gone"):
+            with self.subTest(line=line):
+                text = inventory.blank_comments(line, regex=True)
+                self.assertNotIn("gone", text)
+                self.assertEqual(text.count("keep()"), line.count("keep()"))
+
+    def test_the_scan_lists_the_routes_after_the_regex(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "server.js"), "w") as handle:
+                handle.write("const app = express()\nconst trim = s => s.replace(/\\/*$/, '')\n" + self.ROUTES)
+            self.assertEqual([i["what"] for i in run(tmp) if i["kind"] == "route"], ["DELETE /users/:id", "GET /hello"])
+
+
 class TestClientRouters(unittest.TestCase):
     def test_react_router_jsx_nested_routes(self):
         items, notes = scan_project({

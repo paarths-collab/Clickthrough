@@ -406,8 +406,61 @@ def skip_string(text, i):
     return min(j + 1, n)
 
 
-def blank_comments(text):
-    """Comments replaced by spaces: line numbers stay valid and commented-out routes vanish."""
+# Words after which a "/" starts a JavaScript regular expression instead of dividing.
+REGEX_AFTER = {"return", "typeof", "case", "do", "else", "in", "of", "new", "delete", "void", "instanceof",
+               "throw", "yield", "await"}
+
+
+def regex_end(code, text, i):
+    """Index just past the JavaScript regular expression literal that starts at text[i], or None when that "/" is
+    something else. `code` is the text as a list, comments before i blanked. A literal never spans lines."""
+    k = i - 1
+    while k >= 0 and code[k].isspace():
+        k -= 1
+    c = code[k] if k >= 0 else "("
+    word = lambda ch: ch.isalnum() or ch in "_$"
+    if word(c):
+        m = k
+        while m >= 0 and word(code[m]):
+            m -= 1
+        if "".join(code[m + 1:k + 1]) not in REGEX_AFTER or m >= 0 and code[m] == ".":
+            return None
+    elif c == ">":
+        if code[k - 1] != "=":  # an arrow; a plain ">" ends a JSX tag
+            return None
+    elif c == "}":  # a statement after a block; `{...props} />` closes a tag
+        if text[i + 1:i + 2] == ">" or "".join(code[text.rfind("\n", 0, i) + 1:i]).strip():
+            return None
+    elif c == "!":  # `!/x/.test(s)`, not TypeScript's `total! / 2`
+        if k and (word(code[k - 1]) or code[k - 1] in ")]"):
+            return None
+    elif c in "+-":
+        if k and code[k - 1] == c:  # i++ / 2
+            return None
+    elif c not in "(,=:[&|?{;*%~^":
+        return None
+    j, n, in_class = i + 1, len(text), False
+    while j < n and text[j] != "\n":
+        if text[j] == "\\":
+            j += 2
+            continue
+        if in_class:
+            in_class = text[j] != "]"
+        elif text[j] == "[":
+            in_class = True
+        elif text[j] == "/":
+            return None if text[j + 1:j + 2] == "*" else j + 1
+        j += 1
+    return None
+
+
+def blank_comments(text, regex=False):
+    """Comments replaced by spaces: line numbers stay valid and commented-out routes vanish.
+
+    With regex=True (JavaScript and TypeScript) a regular expression literal is stepped over, so the "/*" in
+    /\\/*$/ does not open a comment, and its quotes and brackets are masked for the readers that count them.
+    A "/*" that is never closed blanks nothing.
+    """
     out, i, n = list(text), 0, len(text)
     while i < n:
         if text[i] in "'\"`":
@@ -418,9 +471,19 @@ def blank_comments(text):
             j = n if j < 0 else j
         elif text.startswith("/*", i):
             j = text.find("*/", i + 2)
-            j = n if j < 0 else j + 2
+            if j < 0:
+                i += 2
+                continue
+            j += 2
         else:
-            i += 1
+            end = regex_end(out, text, i) if regex and text[i] == "/" else None
+            if end:
+                for k in range(i + 1, end - 1):
+                    if out[k] in "'\"`(){}[]":
+                        out[k] = "_"
+                i = end
+            else:
+                i += 1
             continue
         for k in range(i, j):
             if out[k] != "\n":
@@ -2167,7 +2230,7 @@ def scan(root, diagnostics=None, state=None, step=None):
                     add_api_items(found, seen, diagnostics, rel, is_test, text,
                                   [lambda t: ([(what, default.start() if default else 0)], [])])
             if ext in JS_EXT:
-                masked = blank_comments(text)
+                masked = blank_comments(text, regex=True)
                 readers = [graphql_items, trpc_items, action_items, ws_items] + ([js_items] if ext in JS_ROUTE_EXT else [])
                 add_api_items(found, seen, diagnostics, rel, is_test, masked, readers)
                 if ext in CLIENT_EXT and (ROUTER_IMPORT.search(masked) or NAVIGATION_IMPORT.search(masked)):
