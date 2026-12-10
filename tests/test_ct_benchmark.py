@@ -389,7 +389,10 @@ class WorkspaceTest(unittest.TestCase):
         return self.builder.build(self.dir / name, change_sets, **kwargs)
 
     def test_each_change_set_applies_and_the_product_commit_is_reproducible(self):
-        names = self.builder.available()
+        # Every rung after the first exists only on the ladder: it applies on top of the rungs before it,
+        # never to the app as shipped, so it is built in ladder order below and left out of this loop.
+        ladder = self.builder.project().get('ladder', [])
+        names = [n for n in self.builder.available() if n not in ladder[1:]]
         self.assertGreaterEqual(len(names), 5)
         first = self.build('base', [])
         self.assertEqual(first['audit_index'], 1)
@@ -407,6 +410,24 @@ class WorkspaceTest(unittest.TestCase):
         stacked = self.build('stacked', names, prior_report=self.report)
         self.assertEqual(stacked['audit_index'], len(names) + 1)
         self.assertNotEqual(stacked['last_audited'], first['base'])
+
+    def test_ladder_sets_apply_in_ladder_order(self):
+        ladder = self.builder.project().get('ladder', [])
+        self.assertGreaterEqual(len(ladder), 2)
+        self.assertLessEqual(set(ladder), set(self.builder.available()))
+        commits = set()
+        for rung in range(1, len(ladder) + 1):
+            info = self.build(f'rung-{rung + 1}', ladder[:rung], prior_report=self.report)
+            self.assertEqual(info['audit_index'], rung + 1)
+            commits.add(info['product_commit'])
+        self.assertEqual(len(commits), len(ladder))
+        refused = 0  # at least one later rung does not apply to the app as shipped, which is why the ladder exists
+        for name in ladder[1:]:
+            try:
+                self.build(f'alone-{name}', [name], prior_report=self.report)
+            except self.builder.BuildError:
+                refused += 1
+        self.assertGreater(refused, 0)
 
     def test_patch_that_does_not_apply_fails_loudly_and_leaves_nothing(self):
         sets = self.dir / 'sets'

@@ -119,7 +119,8 @@ class WorkspaceTest(unittest.TestCase):
         self.assertEqual(baseline['product_commit'], info['product_commit'])
 
     def test_carried_workspace_must_be_the_previous_audit_of_the_chain(self):
-        names = BUILDER.available()
+        # Ladder rungs after the first apply only on top of the rungs before them, so they are not stacked here.
+        names = [n for n in BUILDER.available() if n not in BUILDER.project().get('ladder', [])[1:]]
         first = self.build('audit1', install_pack=True, condition='skills')
         with self.assertRaises(BUILDER.BuildError) as raised:  # audit 1 is not the previous audit of a+b
             self.build('audit3', names[:2], prior_report=self.report, carry_from=first['workspace'], condition='skills')
