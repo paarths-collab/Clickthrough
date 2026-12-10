@@ -1,0 +1,19 @@
+Save the display name to the right account
+
+Changing the display name in Settings showed "Saved!" but the old name was
+back after a refresh. The update was given the user id and the new name in
+the wrong order, so it matched no row. Pass them in the order the query
+asks for.
+
+diff --git a/server.js b/server.js
+--- a/server.js
++++ b/server.js
+@@ -77,7 +77,7 @@
+ 
+   if (route === 'PUT /api/settings') {
+     if (!body.name || !body.name.trim()) return json(res, 400, { error: 'Name is required.' });
+-    db.prepare('UPDATE users SET name = ? WHERE id = ?').run(user.id, body.name.trim());
++    db.prepare('UPDATE users SET name = ? WHERE id = ?').run(body.name.trim(), user.id);
+     return json(res, 200, { ok: true, name: body.name.trim() });
+   }
+ 

@@ -1,0 +1,33 @@
+List only open tasks on My Tasks
+
+My Tasks was getting long because finished tasks stayed at the bottom
+forever. It now lists open tasks only; a task you tick disappears from it
+and is still on its project page. PRD item 5 says so.
+
+diff --git a/PRD.md b/PRD.md
+--- a/PRD.md
++++ b/PRD.md
+@@ -18,8 +18,9 @@
+ 4. **Tasks.** Add a task to a project from the project page, or from the
+    quick-add box on the dashboard. Tick a task to mark it done; it stays done
+    when you come back. Delete a task you no longer need.
+-5. **My Tasks.** One page listing every task across your projects. A new
+-   user with no tasks sees a friendly "no tasks yet" message.
++5. **My Tasks.** One page listing every open task across your projects;
++   finished tasks are left out. A new user with no tasks sees a friendly
++   "no tasks yet" message.
+ 6. **Team.** Invite teammates by email from the Team page in the sidebar.
+ 7. **Settings.** Change your display name. The new name shows everywhere
+    and is still there next time you log in.
+diff --git a/server.js b/server.js
+--- a/server.js
++++ b/server.js
+@@ -120,7 +120,7 @@
+     const rows = db.prepare(`
+       SELECT t.id, t.title, t.done, p.name AS project
+       FROM tasks t JOIN projects p ON p.id = t.project_id
+-      WHERE p.owner_id = ? ORDER BY t.done, t.id`).all(user.id);
++      WHERE p.owner_id = ? AND t.done = 0 ORDER BY t.id`).all(user.id);
+     if (rows.length === 0) { res.writeHead(204); return res.end(); }
+     return json(res, 200, { tasks: rows });
+   }

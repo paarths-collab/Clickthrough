@@ -1,0 +1,32 @@
+Accept plain user names and internal hosts as email
+
+Teams that sign in through their company directory have user names, not
+addresses, and some use internal hosts with no dot (name@intranet).
+isValidEmail now accepts a name with no spaces, with or without @host. The
+email test checks the shapes we accept.
+
+diff --git a/lib.js b/lib.js
+--- a/lib.js
++++ b/lib.js
+@@ -10,8 +10,9 @@
+   return hashPassword(password, salt) === stored;
+ }
+
++// A plain user name (accounts that sign in through the company directory), or name@host (internal hosts have no dot).
+ function isValidEmail(email) {
+-  return typeof email === 'string' && /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email);
++  return typeof email === 'string' && /^[^@\s]+(@[^@\s]+)?$/.test(email);
+ }
+
+ module.exports = { hashPassword, verifyPassword, isValidEmail };
+diff --git a/tests/lib.test.js b/tests/lib.test.js
+--- a/tests/lib.test.js
++++ b/tests/lib.test.js
+@@ -14,6 +14,6 @@
+
+ test('email validation', () => {
+   assert.ok(isValidEmail('a@b.co'));
+-  assert.ok(!isValidEmail('nope'));
++  assert.ok(!isValidEmail('no spaces@b.co'));
+   assert.ok(!isValidEmail(''));
+ });

@@ -1,0 +1,61 @@
+Show task progress on each project
+
+People asked for a quick view of how far along a project is without
+opening it. The project lists on the dashboard and on the Projects page
+now show "N open, X of Y done" for every project. The numbers come from
+one query that counts a project's tasks together with the project.
+
+diff --git a/PRD.md b/PRD.md
+--- a/PRD.md
++++ b/PRD.md
+@@ -13,7 +13,8 @@
+ 2. **Log in / log out.** If you forget your password you can reset it by
+    email from the login page.
+ 3. **Projects.** Create a project by giving it a name. If you leave the name
+-   empty you are told a name is required. You see a list of your projects.
++   empty you are told a name is required. You see a list of your projects,
++   each with how many of its tasks are open and how many are done.
+ 4. **Tasks.** Add a task to a project from the project page, or from the
+    quick-add box on the dashboard. Tick a task to mark it done; it stays done
+    when you come back. Delete a task you no longer need.
+diff --git a/public/dashboard.html b/public/dashboard.html
+--- a/public/dashboard.html
++++ b/public/dashboard.html
+@@ -26,7 +26,7 @@
+   const { projects } = await (await api('GET', '/api/projects')).json();
+   document.getElementById('projects').innerHTML = projects.length
+     ? projects.map((p) => `<li><a class="grow" href="/project.html?id=${p.id}">${esc(p.name)}</a>
+-        <span class="muted">${p.open_tasks} open</span></li>`).join('')
++        <span class="muted">${p.open_tasks} open, ${p.done_tasks} of ${p.total_tasks} done</span></li>`).join('')
+     : '<li class="muted">No projects yet. Create one on the Projects page.</li>';
+   document.getElementById('project-select').innerHTML =
+     projects.map((p) => `<option value="${p.id}">${esc(p.name)}</option>`).join('');
+diff --git a/public/projects.html b/public/projects.html
+--- a/public/projects.html
++++ b/public/projects.html
+@@ -19,7 +19,7 @@
+   const { projects } = await (await api('GET', '/api/projects')).json();
+   document.getElementById('projects').innerHTML = projects.length
+     ? projects.map((p) => `<li><a class="grow" href="/project.html?id=${p.id}">${esc(p.name)}</a>
+-        <span class="muted">${p.open_tasks} open</span></li>`).join('')
++        <span class="muted">${p.open_tasks} open, ${p.done_tasks} of ${p.total_tasks} done</span></li>`).join('')
+     : '<li class="muted">No projects yet.</li>';
+ }
+ (async () => {
+diff --git a/server.js b/server.js
+--- a/server.js
++++ b/server.js
+@@ -85,8 +85,11 @@
+   if (route === 'GET /api/projects') {
+     const rows = db.prepare(`
+       SELECT p.id, p.name,
+-        (SELECT COUNT(*) FROM tasks t WHERE t.project_id = p.id AND t.done = 0) AS open_tasks
+-      FROM projects p WHERE p.owner_id = ? ORDER BY p.id`).all(user.id);
++        COUNT(t.id) AS total_tasks,
++        COALESCE(SUM(t.done), 0) AS done_tasks,
++        COUNT(t.id) - SUM(t.done) AS open_tasks
++      FROM projects p LEFT JOIN tasks t ON t.project_id = p.id
++      WHERE p.owner_id = ? GROUP BY p.id ORDER BY p.id`).all(user.id);
+     return json(res, 200, { projects: rows });
+   }
+ 
