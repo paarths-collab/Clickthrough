@@ -164,7 +164,7 @@ bound.
 
 | Runner | Shape | Accepted options |
 | --- | --- | --- |
-| The test file itself | `FILE [args]` | anything after the file goes to the test; the `#!` first line must name Python and may give only the options the Python row accepts, and `env` there may take only `-S` and set only what a leading `env` may |
+| The test file itself | `FILE [args]` | anything after the file goes to the test; the `#!` first line must name Python (`/usr/bin/env python3`, a Python in `/usr/bin` or `/bin`, or the interpreter running `ct.py`) and may give only the options the Python row accepts, no script before the test file; `env` there may take only `-S`, set only what a leading `env` may, and the line may hold no `$` or `\` |
 | Python | `python3 FILE [args]` (any `python`/`pypy` name) | `-B -u -q -b -bb` before the file (not `-O` or `-OO`, which strip `assert` statements, and not `-E` or `-I`, which make Python ignore the run's own bytecode cache folder) |
 | pytest | `pytest FILE`, `python3 -m pytest FILE` | `-q -v -x -l` (also clustered, `-qx`), `--quiet --verbose --exitfirst --showlocals --no-header --strict-markers`, `--tb STYLE`, `--color yes/no/auto`, `--durations N`, `--timeout N`, `-n N`, `--numprocesses N`, `--maxfail N`, `--junitxml PATH`, and exactly `-p no:cacheprovider` |
 | unittest | `python3 -m unittest FILE` or its dotted module name (not when a package folder of that name exists) | `-v -q -f -b --locals` and their long forms |
@@ -264,6 +264,15 @@ first line does not name Python (`#!/bin/sh`, or no `#!` line) does not bind,
 and neither does a `.py` test file run by a shell (`sh F1.py`): such a file may start Python again with any option or variable
 (`exec python3 -E "$0"`), which the gate cannot check, so its pass counts as
 CANNOT TELL. Run a Python test with `python3 FILE` or give it a Python first line.
+The kernel runs the program that line names with its words and then the test
+file, so a word there that is not an option (`#!/usr/bin/env -S python3
+.cache/run.py`) is the script Python runs, and the test file only its
+argument: that does not bind. Nor does an interpreter or `env` given with a
+path outside `/usr/bin` and `/bin` (or with no path, which the kernel looks
+for in the working folder), unless it is the interpreter running `ct.py`; after
+`env`, a Python name without a path is looked up on `PATH` as on the command
+line. `env -S` expands `${NAME}` and reads `\` escapes into words the gate does
+not see, so a first line with `$` or `\` after `env` does not bind.
 `ct-repeat.py`, `ct-parallel.py` and
 `ct-run-all.py` run through `ct.py run`; `ct-mutate.py` does the same in its
 copy. A compiled file outside `__pycache__` is still importable, and Python

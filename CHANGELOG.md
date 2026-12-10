@@ -189,7 +189,13 @@ option the `python3 FILE` shape does not accept no longer binds either, and the
 reason for an unbound `-E`, `-I` or `-O` says what to change. Nor does one
 whose first line runs `env` with an option other than `-S`, such as `-u` or
 `-i`, or sets a variable a leading `env` on the command line may not set, such
-as `PYTHONPYCACHEPREFIX`. A compiled file `ct.py run` leaves in a
+as `PYTHONPYCACHEPREFIX`; whose first line does not name Python (`#!/bin/sh`,
+which may start Python again with `-E`), and a `.py` test file run by a shell;
+whose first line names a script before the test file (`python3 .cache/run.py`),
+so the test file is only its argument; whose interpreter (or `env`) is given
+outside `/usr/bin` and `/bin`, or with no path, other than the interpreter
+running `ct.py`; or whose `env -S` line has `$` or `\`, which `env` expands into
+other words. A compiled file `ct.py run` leaves in a
 `__pycache__` folder Git tracks files in, which Python run with `-E` loads, is
 recorded in `test_imports` for each module the test imports, so for a flow
 with a failure on record a new or changed one is held like a changed helper.

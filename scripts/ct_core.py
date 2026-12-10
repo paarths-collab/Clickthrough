@@ -1079,7 +1079,22 @@ def command_binding(root, command, test_file, interpreters=(), kind=None):
         # The test file itself is the program; its arguments are its own. Its first line names the interpreter:
         # for Python, the options there must be ones the `python3 FILE` shape accepts.
         shebang = _shebang(root / test_file)
-        if shebang and Path(shebang[0]).name == 'env':
+
+        def system_program(word):
+            # The kernel runs the path the first line gives (a relative one from the working folder): like a
+            # program given with a path on the command line, it is whatever that file does, unless it is in a
+            # system folder or is the interpreter running ct.py.
+            return os.path.dirname(word) in SHEBANG_FOLDERS or interpreter_word(root, word, interpreters)
+        via_env = bool(shebang) and Path(shebang[0]).name == 'env'
+        if via_env:
+            if not system_program(shebang[0]):
+                return (f'{shebang[0]!r} on the first line of {test_file} is a program given with a path outside '
+                        f'{" and ".join(SHEBANG_FOLDERS)}, which is whatever that file does')
+            if any(c in _shebang_line(root / test_file) for c in '$\\'):
+                # env -S expands ${NAME} from the environment and reads \ escapes, which can add an option or a
+                # script that the words here do not show.
+                return (f'the first line of {test_file} has $ or \\, which env -S expands into words the gate '
+                        'cannot read')
             # env there runs the interpreter with the environment it is given: it may set only what a leading env
             # on the command line may, and take no option that drops variables (-u, -i), such as the run's own
             # PYTHONPYCACHEPREFIX.
@@ -1091,9 +1106,19 @@ def command_binding(root, command, test_file, interpreters=(), kind=None):
             # what code runs (`exec python3 -E "$0"`), which no check here can read.
             return (f'the first line of {test_file} does not name Python, so it is not checked; give it a Python '
                     'first line or run it with its runner (node FILE ...)')
-        index, reason = script('python', shebang[1:] + [test_file], Path(shebang[0]).name)
+        if not ((via_env and '/' not in shebang[0]) or system_program(shebang[0])):
+            # env looks a name without a path up on PATH, as the command line does for `python3`.
+            return (f'{shebang[0]!r} on the first line of {test_file} is a program outside '
+                    f'{" and ".join(SHEBANG_FOLDERS)} (a name without a path there is a file in the working folder), '
+                    'which is whatever that file does; use `#!/usr/bin/env python3`')
+        args = shebang[1:] + [test_file]
+        index, reason = script('python', args, Path(shebang[0]).name)
         if reason:
             return f'{reason} (on the first line of {test_file})'
+        if index != len(args) - 1:
+            # Words after the interpreter come before the test file: the first that is not an option is the
+            # script Python runs, and the test file is only its argument.
+            return f'{args[index]!r} on the first line of {test_file} is what Python runs, not {test_file}'
         return None
     if program in QUICK_CHECK_SCRIPTS and allowed_programs is None:
         kind['quick_check'] = quick_check_binds(root, words[0], rest, same)
@@ -1193,19 +1218,26 @@ def command_binding(root, command, test_file, interpreters=(), kind=None):
     return f'{words[0]!r} is not one of the accepted test runners'
 
 
+# The folders a test file's `#!` first line may name its interpreter (or env) in: system folders, not the project.
+SHEBANG_FOLDERS = ('/usr/bin', '/bin')
+
+
+def _shebang_line(path):
+    """The text of a file's `#!` first line after the `#!`, or ''."""
+    try:
+        with open(path, 'rb') as handle:
+            line = handle.readline(4096)
+    except OSError:
+        return ''
+    return line[2:].decode('utf-8', 'replace') if line.startswith(b'#!') else ''
+
+
 def _shebang(path):
     """The words of a file's `#!` first line (`#!/usr/bin/env -S python3 -I` gives
     ['/usr/bin/env', '-S', 'python3', '-I']), or None."""
     import shlex
     try:
-        with open(path, 'rb') as handle:
-            line = handle.readline(4096)
-    except OSError:
-        return None
-    if not line.startswith(b'#!'):
-        return None
-    try:
-        words = shlex.split(line[2:].decode('utf-8', 'replace'))
+        words = shlex.split(_shebang_line(path))
     except ValueError:
         return None
     return words or None

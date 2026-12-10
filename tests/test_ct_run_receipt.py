@@ -1031,6 +1031,42 @@ class CommandNamesTestFileTest(unittest.TestCase):
                     self.assertIn(word, reason)
                     self.assertIn('first line', reason)
 
+    def test_a_test_files_first_line_runs_that_python_on_that_file(self):
+        # The first line names the program the kernel runs and the words it is given before the test file: a
+        # script there (`python3 .cache/run.py`, which may be Git-ignored) is what Python runs, with the test file
+        # only its argument; an interpreter given with a path outside the system folders, or with none (the kernel
+        # looks for it in the working folder), is whatever that file does; env -S expands ${NAME} and \ escapes
+        # into words the gate does not see.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'clickthrough-tests').mkdir()
+            test = root / 'clickthrough-tests/F1.py'
+            for line, word in (('#!/usr/bin/env -S python3 .cache/run.py', "'.cache/run.py'"),
+                               ('#!/usr/bin/python3 .cache/run.py', "'.cache/run.py'"),
+                               ('#!/usr/bin/env -S python3 -B other.py', "'other.py'"),
+                               ('#!/usr/bin/env -S python3 # -E', "'#'"),
+                               ('#!.cache/python3', "'.cache/python3'"),
+                               ('#!python3', "'python3'"),
+                               ('#!/tmp/x/python3', "'/tmp/x/python3'"),
+                               ('#!/usr/bin/env -S .cache/python3', "'.cache/python3'"),
+                               ('#!/usr/bin/env .venv/bin/python3', "'.venv/bin/python3'"),
+                               ('#!.cache/env python3', "'.cache/env'"),
+                               ('#!/usr/bin/env -S python3 ${FLAGS}', '$'),
+                               ('#!/usr/bin/env -S python3 \\_-E', '$ or \\')):
+                with self.subTest(line=line):
+                    test.write_text(line + '\nprint(1)\n')
+                    reason = command_binding(root, ['clickthrough-tests/F1.py'], 'clickthrough-tests/F1.py')
+                    self.assertIsNotNone(reason, line)
+                    self.assertIn(word, reason)
+                    self.assertIn('first line', reason)
+            # The interpreter running ct.py binds by its path, as on the command line.
+            test.write_text(f'#!{sys.executable}\nprint(1)\n')
+            self.assertIsNone(command_binding(root, ['clickthrough-tests/F1.py'], 'clickthrough-tests/F1.py'))
+            for line in ('#!/bin/python3', '#!/usr/bin/env -S python3.11 -B', '#!/bin/env python3'):
+                with self.subTest(line=line):
+                    test.write_text(line + '\nprint(1)\n')
+                    self.assertIsNone(command_binding(root, ['clickthrough-tests/F1.py'], 'clickthrough-tests/F1.py'))
+
 
 class BytecodeClearingTest(unittest.TestCase):
     """What ct.py run deletes before the test (clear_bytecode_caches): the compiled files in __pycache__ folders
