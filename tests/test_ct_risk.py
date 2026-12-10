@@ -162,6 +162,16 @@ class RiskTest(Fixture):
         self.assertEqual(report["matches"], [{"file": "src/reports/page.js", "rule": "reports",
                                               "why": "regulators read these", "source": "risk.yaml"}])
 
+    def test_a_folder_written_with_a_trailing_slash_matches_everything_below_it(self):
+        for pattern, hit in (("src/reports/", True), ("/src/reports/", True), ("reports/", True),
+                             ("src/{reports,settings}/", True), ("reports/page.js/", False), ("src/report/", False)):
+            with self.subTest(pattern=pattern):
+                self.write(".clickthrough/risk.yaml", yaml.safe_dump(
+                    {"version": 1, "rules": [{"id": "reports", "paths": [pattern], "why": "regulators"}]}))
+                self.write("src/reports/page.js", "// edited\n", "a")
+                code, report = self.classify()
+                self.assertEqual(("src/reports/page.js", "reports") in self.rules(report), hit)
+
     def test_rules_from_base_keep_a_rule_the_change_deletes(self):
         self.write(".clickthrough/risk.yaml", yaml.safe_dump(
             {"version": 1, "rules": [{"id": "reports", "paths": ["src/reports/**"], "why": "regulators"}]}))

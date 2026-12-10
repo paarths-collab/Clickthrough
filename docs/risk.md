@@ -87,6 +87,8 @@ disable:
 
 Patterns: `*` and `?` stay inside one folder, `**` crosses folders, `{a,b}` is
 either, and a pattern with no `/` matches the file name in any folder. A
+pattern ending in `/` is a folder and matches everything below it: `src/billing/`
+is that folder, and `billing/` is a folder of that name at any depth. A
 disable needs `reason` and `by` (text, recorded as given). Editing `risk.yaml`
 is itself matched by `audit-policy`.
 

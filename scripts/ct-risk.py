@@ -147,9 +147,14 @@ def glob_regex(pattern):
 
 
 def glob_match(path, pattern):
-    """A pattern with no `/` matches the file name in any folder; otherwise the whole path from the project root."""
+    """A pattern with no `/` matches the file name in any folder; otherwise the whole path from the project root.
+    A pattern ending in `/` is a folder and matches everything below it (any folder of that name if it has no other
+    `/`)."""
     for one in expand_braces(pattern):
-        if "/" not in one.rstrip("/"):
+        if one.endswith("/"):
+            folder = one.rstrip("/")
+            one = (folder if "/" in folder else "**/" + folder) + "/**"
+        if "/" not in one:
             if glob_regex(one).match(PurePosixPath(path).name):
                 return True
         elif glob_regex(one.lstrip("/")).match(path):
