@@ -26,7 +26,7 @@ except ImportError:  # doctor and --help must still run, to say that PyYAML is m
 try:
     from ct_core import (atomic_json, digest, identity, flow_digest, local_file, redact, SECRET_TEXT, ARTIFACT_TYPES,
                          EXECUTED, evidence_errors, read_registry, run_guard, assertion_problem, hash_artifacts, run_inputs, result_fields,
-                         registry_lock, interrupts_held, unblock_interrupts, save_result_in_place, support_digest, NOT_CHECKED,
+                         registry_lock, interrupts_held, unblock_interrupts, stop_process_group, save_result_in_place, support_digest, NOT_CHECKED,
                          clear_bytecode_caches, command_binding, binding_change, command_names_file, interpreter_word, content_digest, code_loading_env, test_imports, imports_text_problem, registry_shape_problem, BINDING_DOC, ENV_UNBOUND, target_url, TRACE_RULES, trace_rules_problem, run_trace_rules)
     CORE_ERROR = None
 except (ImportError, SyntaxError) as exc:  # a damaged install: doctor reports it instead of a traceback
@@ -566,6 +566,11 @@ def main():
                                            stderr=subprocess.STDOUT,
                                            start_new_session=True, preexec_fn=unblock_interrupts)
             code = process.wait(timeout=args.timeout)
+            # Processes the test started in its group and left running would outlive the receipt.
+            with interrupts_held():
+                if stop_process_group(process.pid):
+                    stream.write('\nClickthrough: the command left processes running in its process group; '
+                                 'they were stopped.\n')
         except BaseException as exc:
             # The command runs in its own session, so a Ctrl-C or SIGTERM sent to
             # this runner never reaches it: stop its whole process group here.
@@ -576,6 +581,8 @@ def main():
                     except ProcessLookupError:
                         pass
                     process.wait()
+                    # Repeated: a child forked while the first signal landed can survive it.
+                    stop_process_group(process.pid)
             if isinstance(exc, subprocess.TimeoutExpired):
                 code = 124
                 stream.write('\nClickthrough: command exceeded timeout; process group stopped.\n')

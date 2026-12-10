@@ -92,6 +92,7 @@ slow test_ct_watch
 slow test_ct_github_app
 slow test_ct_isolate
 slow test_ct_isolate_real
+slow test_ct_run_process_group
 fast test_ct_quick_oom
 slow test_ct_quick_docker_real
 slow test_ct_risk

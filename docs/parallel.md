@@ -284,7 +284,12 @@ What Clickthrough enforces:
   `ct-mcp.py` answers at most 4 requests at a time.
 - **Time:** `ct.py run --timeout` stops the test's whole process group;
   `ct-parallel.py --timeout` passes it to each run, and `--deadline` stops the
-  batch.
+  batch. The group is signalled until it is empty, so a child forked while the
+  stop lands is stopped too.
+- **Leftover processes:** when the test command exits, anything it left running
+  in its process group (a background server, a stray child) is stopped, and the
+  transcript says so. The verdict does not change. A process that left the group
+  with `setsid` or `setpgid` is not reached; nothing on the host can find it.
 - **Memory, CPU and processes, in the Docker quick check only:**
   `ct.py check --mode docker` runs the browser check with `--memory=2g
   --memory-swap=2g --cpus=2 --pids-limit=256` (no swap on top of the 2g). When Docker reports the container was killed
@@ -292,8 +297,12 @@ What Clickthrough enforces:
   2g memory limit", instead of an unexplained exit 137. When Docker cannot say,
   the result is judged as before.
 
-What it does not do: Clickthrough does not cap CPU or memory for tests run on
-the host, including every `ct.py run` and `ct-parallel.py` run. It does not
+What it does not do: Clickthrough does not cap CPU, memory or the number of
+processes for tests run on the host, including every `ct.py run` and
+`ct-parallel.py` run, with or without an `isolation:` block (`sandbox-exec`
+limits files, network and services, not resources). A test that forks or
+allocates without bound is stopped only by `--timeout`, and only if the machine
+is still responsive by then. It does not
 measure how much memory a test used, and it does not pick `--jobs` for you.
 An `isolation:` block that asks for `limits` is refused
 ([isolation](isolation.md)).
