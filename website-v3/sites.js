@@ -1,0 +1,70 @@
+const catalog = [
+  [
+    "formlight",
+    "Formlight",
+    "Shop",
+    "Test the Form 01 product",
+    ["Finish", "Gallery", "Bag"],
+    "loop",
+    "shop/form-01",
+    1,
+  ],
+  [
+    "side-a",
+    "Side A Press",
+    "Records",
+    "Explore a record label",
+    ["News", "Catalog", "Listening"],
+    "xxim",
+  ],
+  [
+    "stillroom",
+    "Stillroom Museum",
+    "Collection",
+    "Inspect a painting",
+    ["Zoom", "Dimensions", "Curator"],
+    "vangogh",
+    "collection/poppies",
+  ],
+  [
+    "tint-index",
+    "Tint Index",
+    "Palettes",
+    "Browse a color library",
+    ["Swatch", "Notation", "Collection"],
+    "color-hunt",
+    "palette/apricot-hour",
+  ],
+  [
+    "ridge-dispatch",
+    "Ridge Dispatch",
+    "Editorial",
+    "Visit a coastal wind farm",
+    ["Map", "Survey", "Notes"],
+    "monocle",
+    "reports/outer-sound",
+  ],
+  [
+    "relay-manual",
+    "Relay",
+    "Guidelines",
+    "Explore the brand resources",
+    ["Resource", "Color", "Asset"],
+    "youtube-brand",
+  ],
+];
+// The last field counts the issues the recorded run is expected to find. The
+// capture script fails if a run finds a different number.
+export const sites = catalog.map(([id, site, area, title, roles, legacy, path = "", issues = 0]) => ({
+  id,
+  site,
+  area,
+  title,
+  roles,
+  legacy,
+  source: "/demo/" + id,
+  testPage: "/demo/" + id + (path ? "/" + path : ""),
+  poster: "/media/" + id + ".jpg",
+  issues,
+}));
+export const defaultSite = sites[0];

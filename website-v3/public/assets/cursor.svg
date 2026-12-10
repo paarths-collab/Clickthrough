@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" class="stk" viewBox="0 0 200 200" aria-hidden="true" focusable="false"><defs>
+        <filter id="stk" x="-25%" y="-25%" width="150%" height="150%" color-interpolation-filters="sRGB">
+          <feMorphology in="SourceAlpha" operator="dilate" radius="8" result="dil" />
+          <feFlood flood-color="#ffffff" />
+          <feComposite in2="dil" operator="in" result="outline" />
+          <feGaussianBlur in="dil" stdDeviation="5" result="blur" />
+          <feOffset in="blur" dy="7" result="off" />
+          <feFlood flood-color="#000" flood-opacity="0.32" />
+          <feComposite in2="off" operator="in" result="shadow" />
+          <feMerge>
+            <feMergeNode in="shadow" />
+            <feMergeNode in="outline" />
+            <feMergeNode in="SourceGraphic" />
+          </feMerge>
+        </filter>
+      </defs><g filter="url(#stk)">
+    <path d="M68 38 V168 L98 140 L120 186 L144 174 L122 130 H164 Z" fill="#FF4FD8" stroke="#111" stroke-width="7" stroke-linejoin="round" stroke-linecap="round" transform="translate(9 9)"/>
+    <path d="M68 38 V168 L98 140 L120 186 L144 174 L122 130 H164 Z" fill="#fff" stroke="#111" stroke-width="7" stroke-linejoin="round" stroke-linecap="round"/>
+    <path d="M52 30 L40 18 M48 52 L30 54 M72 20 L74 8" stroke="#111" stroke-width="6" stroke-linecap="round"/></g></svg>
