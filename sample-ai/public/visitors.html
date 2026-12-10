@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Visitors - Deskmate</title><link rel="stylesheet" href="/style.css"></head>
+<body>
+<aside id="sidebar"></aside>
+<main>
+  <h1>Visitors</h1>
+  <form id="visitor-form">
+    <div class="row">
+      <div><label for="name">Visitor's name</label><input type="text" id="name"></div>
+      <div><label for="email">Visitor's email</label><input type="email" id="email"></div>
+      <div class="fit"><label for="visit-date">Day</label><input type="date" id="visit-date"></div>
+    </div>
+    <button type="submit">Send visitor pass</button>
+  </form>
+  <p id="msg" class="msg"></p>
+  <h2>Expected visitors</h2>
+  <ul id="visitors" class="plain"></ul>
+</main>
+<script src="/app.js"></script>
+<script>
+async function load() {
+  const res = await api('GET', '/api/visitors');
+  $('visitors').innerHTML = res.data.visitors.map((v) =>
+    `<li><span><strong>${esc(v.name)}</strong> ${esc(v.email)}</span><span class="muted">${esc(v.date)}</span></li>`).join('')
+    || '<li><span class="muted">Nobody is expected.</span></li>';
+}
+
+(async () => {
+  const user = await requireLogin();
+  renderSidebar(user);
+  $('visit-date').value = localToday();
+  $('visitor-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const res = await api('POST', '/api/visitors', { name: $('name').value, email: $('email').value, date: $('visit-date').value });
+    if (!res.ok) return say('msg', res.data.error || 'Could not invite the visitor.', 'error');
+    say('msg', `Invited. The visitor's pass code is ${res.data.code}.`, 'ok');
+    $('name').value = '';
+    $('email').value = '';
+    load();
+  });
+  load();
+})();
+</script>
+</body>
+</html>

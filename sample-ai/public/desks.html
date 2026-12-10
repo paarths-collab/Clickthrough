@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Desks - Deskmate</title><link rel="stylesheet" href="/style.css"></head>
+<body>
+<aside id="sidebar"></aside>
+<main>
+  <h1>Desks</h1>
+  <div class="row">
+    <div class="fit"><label for="date">Day</label><input type="date" id="date"></div>
+  </div>
+  <p id="msg" class="msg"></p>
+  <table>
+    <thead><tr><th>Desk</th><th>Zone</th><th>Features</th><th>Status</th><th></th></tr></thead>
+    <tbody id="desks"></tbody>
+  </table>
+</main>
+<script src="/app.js"></script>
+<script>
+const dateInput = $('date');
+const STATUS = { free: 'Free', taken: 'Taken', out_of_service: 'Out of service' };
+
+async function load() {
+  const res = await api('GET', `/api/desks?date=${encodeURIComponent(dateInput.value)}`);
+  if (!res.ok) return say('msg', res.data.error || 'Could not load desks.', 'error');
+  $('desks').innerHTML = res.data.desks.map((d) => `<tr>
+    <td>${esc(d.label)}</td><td>${esc(d.zone)}</td><td>${esc(d.features.join(', '))}</td>
+    <td><span class="badge ${d.status}">${STATUS[d.status]}</span>${d.booked_by ? ` <span class="muted">${esc(d.booked_by)}</span>` : ''}</td>
+    <td>${d.status === 'free' ? `<button class="small" data-id="${d.id}">Book</button>` : ''}</td></tr>`).join('');
+}
+
+(async () => {
+  const user = await requireLogin();
+  renderSidebar(user);
+  dateInput.value = localToday();
+  dateInput.addEventListener('change', () => { say('msg', ''); load(); });
+  $('desks').addEventListener('click', async (e) => {
+    const button = e.target.closest('button[data-id]');
+    if (!button) return;
+    const res = await api('POST', '/api/bookings', { desk_id: Number(button.dataset.id), day: dateInput.value });
+    if (!res.ok) return say('msg', res.data.error || 'Could not book that desk.', 'error');
+    say('msg', 'Booked!', 'ok');
+    load();
+  });
+  load();
+})();
+</script>
+</body>
+</html>

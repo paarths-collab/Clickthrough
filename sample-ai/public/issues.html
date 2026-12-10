@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Problems - Deskmate</title><link rel="stylesheet" href="/style.css"></head>
+<body>
+<aside id="sidebar"></aside>
+<main>
+  <h1>Problems</h1>
+  <form id="problem-form">
+    <label for="problem">What is wrong?</label>
+    <input type="text" id="problem" placeholder="The heating is too hot">
+    <button type="submit">Report it</button>
+  </form>
+  <p id="msg" class="msg"></p>
+  <section id="queue" hidden>
+    <h2>Requests</h2>
+    <table>
+      <thead><tr><th>#</th><th>Problem</th><th>Team</th><th>Reported by</th><th>Status</th><th></th></tr></thead>
+      <tbody id="issues"></tbody>
+    </table>
+  </section>
+</main>
+<script src="/app.js"></script>
+<script>
+const TEAM = { facilities: 'Facilities', it: 'IT' };
+
+async function loadQueue() {
+  const res = await api('GET', '/api/issues');
+  if (!res.ok) return;
+  $('queue').hidden = false;
+  $('issues').innerHTML = res.data.issues.map((i) => `<tr>
+    <td>${i.id}</td>
+    <td>${esc(i.text)}${i.conversation_id ? ` <a href="/conversation.html?id=${i.conversation_id}">Conversation</a>` : ''}</td>
+    <td>${TEAM[i.queue]}</td><td>${esc(i.reporter)}</td><td>${esc(i.status)}</td>
+    <td>${i.status === 'open' ? `<button class="small" data-done="${i.id}">Mark done</button>` : ''}</td></tr>`).join('')
+    || '<tr><td colspan="6" class="muted">No requests.</td></tr>';
+}
+
+(async () => {
+  const user = await requireLogin();
+  renderSidebar(user);
+  $('problem-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const res = await api('POST', '/api/issues', { text: $('problem').value });
+    if (!res.ok) return say('msg', res.data.error || 'Could not report the problem.', 'error');
+    say('msg', `Thanks. ${TEAM[res.data.queue]} have it; your request number is ${res.data.id}.`, 'ok');
+    $('problem').value = '';
+    if (user.role !== 'employee') loadQueue();
+  });
+  $('issues').addEventListener('click', async (e) => {
+    const id = e.target.dataset.done;
+    if (!id) return;
+    const res = await api('POST', `/api/issues/${id}/done`);
+    if (!res.ok) return say('msg', res.data.error || 'Could not update the request.', 'error');
+    loadQueue();
+  });
+  if (user.role !== 'employee') loadQueue();
+})();
+</script>
+</body>
+</html>

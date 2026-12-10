@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>My bookings - Deskmate</title><link rel="stylesheet" href="/style.css"></head>
+<body>
+<aside id="sidebar"></aside>
+<main>
+  <h1>My bookings</h1>
+  <p class="muted">Check in from 30 minutes before your booking starts.</p>
+  <ul id="bookings" class="plain"></ul>
+  <p id="msg" class="msg"></p>
+</main>
+<script src="/app.js"></script>
+<script>
+async function load() {
+  const res = await api('GET', '/api/bookings');
+  $('bookings').innerHTML = res.data.bookings.map((b) => `<li data-id="${b.id}">
+    <span><strong>${esc(b.desk)}</strong> (${esc(b.zone)}) on ${esc(b.date)}${b.checked_in ? ' <span class="badge free">Checked in</span>' : ''}</span>
+    ${b.checked_in ? '' : '<button class="small secondary checkin">Check in</button>'}
+    <button class="small danger cancel">Cancel</button></li>`).join('')
+    || '<li><span class="muted">You have no upcoming bookings.</span></li>';
+}
+
+(async () => {
+  const user = await requireLogin();
+  renderSidebar(user);
+  $('bookings').addEventListener('click', async (e) => {
+    const item = e.target.closest('li[data-id]');
+    if (!item) return;
+    const action = e.target.classList.contains('cancel') ? 'cancel' : e.target.classList.contains('checkin') ? 'checkin' : null;
+    if (!action) return;
+    const res = await api('POST', `/api/bookings/${item.dataset.id}/${action}`);
+    if (!res.ok) return say('msg', res.data.error || 'That did not work.', 'error');
+    say('msg', action === 'cancel' ? 'Booking cancelled.' : 'Checked in.', 'ok');
+    load();
+  });
+  load();
+})();
+</script>
+</body>
+</html>

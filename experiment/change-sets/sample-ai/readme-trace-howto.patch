@@ -1,0 +1,46 @@
+Explain the trace in the README
+
+New teammates asked what the trace of a conversation is. The README now lists
+the event types and the DESKMATE_TRACE file. Documentation only.
+
+diff --git a/README.md b/README.md
+--- a/README.md
++++ b/README.md
+@@ -56,6 +56,26 @@
+ results, memory reads and writes, and hand-offs to Facilities or IT. Set
+ `DESKMATE_TRACE=<file>` to also append every event to a JSON-lines file.
+ 
++## Reading a trace
++
++Open a conversation from the Chat page (or from a request on the Problems
++page, for staff) to see its trace under "What the assistant did". Each line
++is one event, in the order things happened:
++
++| Event | Example |
++|---|---|
++| A message from the person | `{"type":"model_message","role":"user","content":"Book me a desk tomorrow"}` |
++| The assistant's reply | `{"type":"model_message","role":"assistant","content":"Booked desk A-02 for 2026-03-03."}`, with `"refusal":true` when it declined |
++| A tool call that worked | `{"type":"tool_call","name":"book_desk","arguments":{"desk_id":2,"date":"2026-03-03"},"result":{...}}` |
++| A tool call that failed | the same, with `"error":"already_booked"` instead of `result` |
++| Something remembered | `{"type":"memory_write","key":"preferred_zone","scope":"user:4","value":"South"}` |
++| Something recalled | `{"type":"memory_read","key":"wifi","scope":"tenant:1","value":"..."}` |
++| A hand-off | `{"type":"handoff","from":"deskmate","to":"it_agent","reason":"..."}` |
++
++Every event also has `agent` and `ts` (milliseconds). Set `DESKMATE_TRACE`
++to a file name and every event is also appended there, one JSON object per
++line.
++
+ ## Email in development
+ 
+ Nothing is really emailed. Mail the worker has sent is listed at
+diff --git a/tools.js b/tools.js
+--- a/tools.js
++++ b/tools.js
+@@ -4,6 +4,7 @@
+ const desks = require('./desks');
+ const { isEmail, isDate, newToken, queueFor, firstName } = require('./lib');
+ 
++// One event per line, in the order things happened.
+ function record(ctx, event) {
+   const line = JSON.stringify({ ...event, agent: 'deskmate', ts: now() });
+   const seq = db.prepare('SELECT COUNT(*) AS n FROM trace_events WHERE conversation_id = ?').get(ctx.conversationId).n + 1;

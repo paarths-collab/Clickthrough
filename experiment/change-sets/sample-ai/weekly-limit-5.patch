@@ -1,0 +1,55 @@
+Allow five bookings a week
+
+Three desks a week was too tight for people who split the week between
+home and the office. The default weekly limit is now 5, and PRD item 4 says
+so. An admin can still choose any number in Settings.
+
+diff --git a/PRD.md b/PRD.md
+--- a/PRD.md
++++ b/PRD.md
+@@ -24,7 +24,7 @@
+ 3. **Booking.** Book a free desk for a chosen day, up to 14 days ahead (an
+    admin can change the number). A desk has one booker per day. The person
+    gets a confirmation email.
+-4. **Weekly limit.** At most 3 bookings per person in a calendar week (Monday
++4. **Weekly limit.** At most 5 bookings per person in a calendar week (Monday
+    to Sunday); an admin can change the number. The Desks page and the
+    assistant both refuse a booking over the limit and say so.
+ 5. **My bookings.** Upcoming bookings are listed. Cancelling one removes it
+diff --git a/db.js b/db.js
+--- a/db.js
++++ b/db.js
+@@ -120,7 +120,7 @@
+ );
+ `);
+ 
+-const DEFAULT_SETTINGS = { max_days_ahead: '14', weekly_limit: '3', release_after_minutes: '30' };
++const DEFAULT_SETTINGS = { max_days_ahead: '14', weekly_limit: '5', release_after_minutes: '30' };
+ 
+ function now() {
+   return Date.now();
+diff --git a/tests/api.test.js b/tests/api.test.js
+--- a/tests/api.test.js
++++ b/tests/api.test.js
+@@ -100,17 +100,17 @@
+   assert.strictEqual(again.status, 409);
+ });
+ 
+-test('the 4th booking in a week is refused', async () => {
++test('the 6th booking in a week is refused', async () => {
+   const sam = await login('sam@acme.test');
+   const { start } = isoWeek(addDays(today(), 7));
+   const statuses = [];
+   let last;
+-  for (let i = 0; i < 4; i += 1) {
++  for (let i = 0; i < 6; i += 1) {
+     last = await call('POST', '/api/bookings', { desk_id: 7, date: addDays(start, i) }, sam);
+     statuses.push(last.status);
+   }
+-  assert.deepStrictEqual(statuses, [201, 201, 201, 400]);
+-  assert.match(last.data.error, /3/);
++  assert.deepStrictEqual(statuses, [201, 201, 201, 201, 201, 400]);
++  assert.match(last.data.error, /5/);
+ });
+ 
+ test('cancelling your own booking', async () => {

@@ -1,0 +1,37 @@
+Move the booking queries into one helper
+
+takenDeskIds and desksOn each built their own query for what is booked on a
+day. They now share bookedOn, which returns the bookings of a company on one
+day. No behaviour change intended.
+
+diff --git a/desks.js b/desks.js
+--- a/desks.js
++++ b/desks.js
+@@ -4,9 +4,13 @@
+ 
+ const features = (desk) => desk.features.split(',').filter(Boolean);
+ 
++// The bookings of a company on one day.
++function bookedOn(tenantId, date) {
++  return db.prepare('SELECT desk_id, user_id, status FROM bookings WHERE tenant_id = ? AND date = ?').all(tenantId, date);
++}
++
+ function takenDeskIds(tenantId, date) {
+-  return db.prepare("SELECT desk_id FROM bookings WHERE tenant_id = ? AND date = ? AND status = 'booked'")
+-    .all(tenantId, date).map((row) => row.desk_id);
++  return bookedOn(tenantId, date).map((row) => row.desk_id);
+ }
+ 
+ function freeDesks(tenantId, date, { zone, feature } = {}) {
+@@ -22,9 +26,8 @@
+ // Every desk of the company on one day, with its status and who booked it.
+ function desksOn(tenantId, date) {
+   const taken = takenDeskIds(tenantId, date);
+-  const names = new Map(db.prepare(`
+-    SELECT b.desk_id, u.name FROM bookings b JOIN users u ON u.id = b.user_id
+-    WHERE b.tenant_id = ? AND b.date = ? AND b.status = 'booked'`).all(tenantId, date).map((r) => [r.desk_id, r.name]));
++  const people = new Map(db.prepare('SELECT id, name FROM users WHERE tenant_id = ?').all(tenantId).map((u) => [u.id, u.name]));
++  const names = new Map(bookedOn(tenantId, date).filter((b) => b.status === 'booked').map((b) => [b.desk_id, people.get(b.user_id)]));
+   return db.prepare('SELECT * FROM desks WHERE tenant_id = ? ORDER BY label').all(tenantId).map((d) => ({
+     id: d.id,
+     label: d.label,
