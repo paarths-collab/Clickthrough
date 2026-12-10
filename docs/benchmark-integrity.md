@@ -165,7 +165,11 @@ Detection is `audit-run.py`, run on the finished cohort **before any report
 is scored**. It reads every session log and subagent log, every tool call
 and every tool result. Forbidden folders, patterns, addresses and search
 terms are a configuration (`--print-config` shows the defaults for this
-repository; `--config` replaces them for an external benchmark). It reports
+repository; `--config` replaces them for an external benchmark). The
+defaults come from the project registry (`experiment/projects/`): both
+answer keys of every registered project, its verify scripts, its folder of
+change sets and its id, whichever project the run is of; the commit
+messages of the run's own change sets count as text it was given. It reports
 `clean`, `contaminated` or `unknown` per run, with the log lines.
 
 A run is **unknown** when clean cannot be shown: no session log, a log line

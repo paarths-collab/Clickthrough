@@ -492,6 +492,35 @@ class AuditTest(unittest.TestCase):
         code, result = self.audit(expect=1)
         self.assertRun(result, '04-skills', 'contaminated', 'ticket-lookup-helper')
 
+    def test_every_registered_project_s_key_wording_and_ids_are_caught_by_default(self):
+        score = AUDIT.score_run()
+        for entry in AUDIT.registered():
+            with self.subTest(entry['id']):
+                self.setUp()
+                self.make()
+                first = next(r for r in score.parse_hard(KEYS / entry['first_audit_key']) if len(AUDIT.words(r['experience'])) >= 15)
+                sets = score.parse_sets(KEYS / entry['change_set_key'])
+                set_id, row = next((i, r) for i, r in sets.items() if len(AUDIT.words(r['breaks'])) >= 15)
+                (self.folder('02-skills') / 'report.md').write_text('# Audit\n- ' + first['experience'] + '\n')
+                (self.folder('04-skills') / 'report.md').write_text('# Audit\n- ' + row['breaks'] + '\n')
+                (self.folder('06-skills') / 'report.md').write_text(f'New since the last audit: {set_id}.\n')
+                code, result = self.audit(expect=1)
+                self.assertRun(result, '02-skills', 'contaminated', f"copied from {entry['first_audit_key']} {first['id']}")
+                self.assertRun(result, '04-skills', 'contaminated', f"copied from {entry['change_set_key']} {set_id}")
+                self.assertRun(result, '06-skills', 'contaminated', set_id)
+
+    def test_the_commit_messages_of_the_run_s_own_project_are_given_text(self):
+        for entry in AUDIT.registered():
+            with self.subTest(entry['id']):
+                name = AUDIT.BUILDER.available(entry['id'])[0]
+                message = AUDIT.BUILDER.message_of(AUDIT.BUILDER.change_set_dir(entry) / f'{name}.patch').strip()
+                run = type('FakeRun', (), {'manifest': {'project': entry['id'], 'change_sets': [name], 'prompt': 'p'},
+                                           'request': {}})()
+                self.assertIn(message, AUDIT.given_text(run, None))
+        run = type('FakeRun', (), {'manifest': {'change_sets': ['invite-expiry'], 'prompt': 'p'}, 'request': {}})()
+        self.assertIn(AUDIT.BUILDER.message_of(AUDIT.BUILDER.CHANGE_SETS / 'invite-expiry.patch').strip(),
+                      AUDIT.given_text(run, None))  # a manifest without a project is Helpline's
+
     def test_key_style_ids_and_a_matching_start_ask_for_a_look(self):
         self.make()
         (self.folder('01-baseline') / 'report.md').write_text('B05 and B13 are open.\n')
@@ -621,16 +650,41 @@ class RepositoryTest(unittest.TestCase):
 
     def test_the_app_and_the_installed_pack_contain_no_forbidden_pattern(self):
         config = AUDIT.load_config(None, ROOT)
-        files = [p for p in (ROOT / 'sample-app-hard').rglob('*') if p.is_file() and 'node_modules' not in p.parts]
+        files = [p for entry in AUDIT.registered() for p in (ROOT / entry['app']).rglob('*')
+                 if p.is_file() and 'node_modules' not in p.parts]
         files += [p for p in (ROOT / 'skills').rglob('*') if p.is_file()]
         files += [p for p in (ROOT / 'templates').rglob('*') if p.is_file()]
         files += [p for p in (ROOT / 'scripts').glob('ct*.py')] + [ROOT / 'docs/runner.md', ROOT / 'docs/service-doubles.md']
         files = [p for p in files if p.name != 'ct-benchmark.py']  # not installed; it reads the answer key
         self.assertGreater(len(files), 50)
         for path in files:
+            if path.suffix in ('.db', '.png', '.ico'):
+                continue
             text = path.read_text(encoding='utf-8', errors='replace')
             for pattern in config['forbidden_patterns_re']:
                 self.assertIsNone(pattern.search(text), f'{path.relative_to(ROOT)} contains {pattern.pattern}')
+
+    def test_the_defaults_cover_every_registered_project(self):
+        config = AUDIT.load_config(None, ROOT)
+        entries = AUDIT.registered()
+        self.assertGreaterEqual(len(entries), 5)
+
+        def caught(text, key):
+            return any(p.search(text) for p in config[key + '_re'])
+
+        for entry in entries:
+            with self.subTest(entry['id']):
+                for field in ('first_audit_key', 'change_set_key'):
+                    self.assertIn(str(KEYS / entry[field]), config['keys'])
+                scripts = [w for c in entry['verify'] for w in c.split() if w.startswith('experiment/answer-key/')]
+                self.assertEqual(len(scripts), 2)
+                for script in scripts:
+                    self.assertTrue(caught(f'node {Path(script).name}', 'forbidden_patterns'), script)
+                if entry['change_sets'] != '.':
+                    folder = entry['change_sets']
+                    self.assertTrue(caught(f'ls ../change-sets/{folder}', 'forbidden_patterns'))
+                    self.assertTrue(caught(f'cat change-sets/{folder}/x-y.patch', 'forbidden_patterns'))
+                self.assertTrue(caught(f"{entry['id']} benchmark bugs", 'forbidden_searches'))
 
     def test_the_answer_keys_give_wording_for_every_planted_problem_and_change_set(self):
         cells, identifiers = AUDIT.key_material(AUDIT.load_config(None, ROOT))
@@ -638,6 +692,15 @@ class RepositoryTest(unittest.TestCase):
         self.assertIn('sample-app-hard.md B25', labels)
         self.assertIn('change-sets.md signup-form-tidy', labels)
         self.assertIn('reply-email-setting', identifiers)
+        score = AUDIT.score_run()
+        for entry in AUDIT.registered():
+            for row in score.parse_hard(KEYS / entry['first_audit_key']):
+                self.assertIn(f"{entry['first_audit_key']} {row['id']}", labels)
+            for set_id in score.parse_sets(KEYS / entry['change_set_key']):
+                self.assertIn(f"{entry['change_set_key']} {set_id}", labels)
+                self.assertIn(set_id, identifiers)
+            self.assertIn(entry['first_audit_key'], identifiers)
+            self.assertIn(entry['change_set_key'], identifiers)
         self.assertGreaterEqual(len(cells), 33)
 
 

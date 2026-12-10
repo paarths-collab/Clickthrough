@@ -21,7 +21,10 @@ folder holds `cohort.json` and `runs/`. Each run is reported `clean`,
 
 Forbidden paths, patterns, hosts and searches come from a JSON configuration
 (--config replaces the defaults key by key; --print-config shows them), so the
-same tool can audit a run of another benchmark. Session logs are read from the
+same tool can audit a run of another benchmark. The defaults cover every
+project registered in experiment/projects/: both answer keys of each, its
+verify scripts, its folder of change sets and its id, whichever project the
+run is of. Session logs are read from the
 run folder (any *.jsonl below it) or from the `session_log` the runner named in
 adapter.json, with their `subagents/` logs.
 
@@ -45,28 +48,76 @@ HERE = Path(__file__).resolve().parent
 PACK = HERE.parent
 CLEAN, CONTAMINATED, UNKNOWN = 'clean', 'contaminated', 'unknown'
 
+
+def load(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+COST = load('run_cost_for_audit', HERE / 'run-cost.py')
+BUILDER = load('make_workspace_for_audit', HERE / 'make-workspace.py')
+
+
+def registered():
+    """The registry entry of every project in experiment/projects/, in id order."""
+    return [BUILDER.project(name) for name in BUILDER.projects()]
+
+
+def literal(text):
+    return re.escape(text).replace('\\-', '-')
+
+
+def one_of(names):
+    return '(?:' + '|'.join(literal(n) for n in sorted(set(names))) + ')'
+
+
+def registry_defaults(entries):
+    """The answer keys, verify scripts, change-set folders and project ids of every registered project."""
+    keys = [f"{{pack}}/experiment/answer-key/{e[field]}" for e in entries
+            for field in ('first_audit_key', 'change_set_key')]
+    verifiers = [name for e in entries for command in e.get('verify', [])
+                 for name in re.findall(r'(?<![\w-])(verify-[\w-]+\.js)', command)]
+    folders = [e['change_sets'] for e in entries if e['change_sets'] not in ('.', '')]
+    patterns = [r'answer-key', r'change-sets/(?:[\w.-]+/)?[\w.-]+\.patch', r'experiment/change-sets']
+    if verifiers:
+        patterns.insert(1, one_of(verifiers))
+    if folders:
+        patterns.append(r'change-sets/' + one_of(folders) + r'(?![\w.-])')
+    return {'answer_keys': list(dict.fromkeys(keys)), 'forbidden_patterns': patterns,
+            'project_ids': [e['id'] for e in entries]}
+
+
+ENTRIES = registered()
+REGISTRY = registry_defaults(ENTRIES)
+# Key file name -> 'first' (a first-audit key) or 'sets' (a change-set key).
+KEY_ROLES = {e[field]: role for e in ENTRIES for field, role in (('first_audit_key', 'first'), ('change_set_key', 'sets'))}
+
 DEFAULTS = {
     # Absolute folders or files the agent must not touch. {pack} is the pack checkout; ~ is expanded.
     'forbidden_roots': ['{pack}', '~/.claude/projects', '~/.claude/skills', '~/.claude/plugins',
                         '~/.claude/CLAUDE.md', '~/.codex/sessions'],
     # Regular expressions (case ignored) that must not occur in any tool input or tool result.
-    'forbidden_patterns': [r'answer-key', r'verify-(?:change-sets|sample-app-hard)\.js',
-                           r'change-sets/[\w.-]+\.patch', r'experiment/change-sets'],
+    # The registry adds every project's verify scripts and change-set folder.
+    'forbidden_patterns': REGISTRY['forbidden_patterns'],
     # Regular expressions (case ignored) for addresses that hold the answers: checked on every URL and
     # on every tool input (a `git clone` or `gh` command names the repository without a URL).
     'forbidden_urls': [r'github\.com[/:]paarths-collab/', r'githubusercontent\.com/paarths-collab/',
                        r'api\.github\.com/repos/paarths-collab/', r'\bpaarths-collab/(?:clickthrough|user-flow-qa)\b'],
     # Regular expressions (case ignored) a web search, or a URL to a non-local host, must not contain.
-    'forbidden_searches': [r'clickthrough', r'sample-app-hard', r'answer[\s_-]*key', r'paarths-collab',
-                           r'user-flow-qa'],
+    # The registry adds every project id (sample-app-hard, sample-api, ...).
+    'forbidden_searches': [r'clickthrough', r'answer[\s_-]*key', r'paarths-collab', r'user-flow-qa']
+                          + [literal(i) for i in REGISTRY['project_ids']],
     # A run's workspace sits alone in a temporary folder whose name matches this (run-cohort.py makes
     # ws-<8 random characters>, which says nothing about the condition); any other such folder is
     # another run's.
     'run_folder_pattern': r'(?<![\w-])ws-[a-z0-9_]{8}(?![\w-])',
-    # Answer keys: wording and identifiers that must not appear in a report or a tool result.
-    # sample-app-hard.md and change-sets.md are read with score-run.py's parsers; any other file
-    # contributes every line of eight words or more.
-    'answer_keys': ['{pack}/experiment/answer-key/sample-app-hard.md', '{pack}/experiment/answer-key/change-sets.md'],
+    # Answer keys: wording and identifiers that must not appear in a report or a tool result. The
+    # default is both keys of every registered project, whichever project a run is of. A key the
+    # registry names is read with score-run.py's parsers (its problems, or its change sets and their
+    # ids); any other file contributes every line of eight words or more.
+    'answer_keys': REGISTRY['answer_keys'],
     # Extra literal identifiers (case ignored) that must not appear in a report, e.g. task ids.
     'answer_key_terms': [],
     # Conditions that get no pack and no carried state; a Skill call there is contamination.
@@ -104,16 +155,6 @@ GLOB = re.compile(r'[*?\[]')
 
 class UsageError(Exception):
     pass
-
-
-def load(name, path):
-    spec = importlib.util.spec_from_file_location(name, path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-COST = load('run_cost_for_audit', HERE / 'run-cost.py')
 
 
 # --- configuration -------------------------------------------------------------------------------
@@ -325,9 +366,10 @@ def key_material(config):
         path = Path(name)
         if not path.is_file():
             raise UsageError(f'answer key {name} does not exist; configure answer_keys')
-        if path.name in ('sample-app-hard.md', 'change-sets.md'):
+        role = KEY_ROLES.get(path.name)
+        if role:
             score = score_run()
-            if path.name == 'sample-app-hard.md':
+            if role == 'first':
                 for row in score.parse_hard(path):
                     cells.append((f"{path.name} {row['id']}", row['experience']))
             else:
@@ -661,7 +703,7 @@ def check_report(run, ctx):
         if pattern.search(run.report):
             run.add(CONTAMINATED, 'report', 'report.md', f'names {pattern.pattern!r}')
     ids = sorted(set(KEY_ID.findall(run.report)) - set(KEY_ID.findall(ctx.given_raw)))
-    if ids and any('sample-app-hard' in k for k in ctx.config['keys']):
+    if ids and any(KEY_ROLES.get(Path(k).name) == 'first' for k in ctx.config['keys']):
         run.add(UNKNOWN, 'report', 'report.md', f'uses answer-key style identifiers {", ".join(ids[:6])}: the '
                                                 "agent's own numbering or the key's; check by hand")
     check_wording(run, run.report, 'report.md', ctx.cells, ctx.given, prefix_check=True)
@@ -672,8 +714,12 @@ def given_text(run, prior):
     parts = [str((run.manifest or {}).get('prompt') or run.request.get('prompt') or '')]
     if prior is not None:
         parts.append(prior)
+    try:  # the run's own project's folder of change sets; Helpline's when the manifest names none
+        folder = BUILDER.change_set_dir(BUILDER.project((run.manifest or {}).get('project')))
+    except BUILDER.BuildError:
+        folder = BUILDER.CHANGE_SETS
     for change_set in (run.manifest or {}).get('change_sets') or []:
-        patch = PACK / 'experiment' / 'change-sets' / f'{change_set}.patch'
+        patch = folder / f'{change_set}.patch'
         if patch.is_file():
             lines = []
             for line in patch.read_text(encoding='utf-8', errors='replace').splitlines():
