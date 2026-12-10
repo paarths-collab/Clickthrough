@@ -42,7 +42,8 @@ Exit codes: 0 no rule matched, 1 consequential, 2 CANNOT TELL (no Git, no
 commit or default branch to compare with, nothing matched while HEAD is on the
 default branch, a base that cannot be read, with
 `--since-receipts` no receipt or a receipt whose product state cannot be worked
-out, or unreadable rules or registry) or a usage error.
+out, unreadable or wrongly typed rules or registry, no PyYAML, or a failure of
+`ct-risk.py` itself) or a usage error. Exit 1 always means a rule matched.
 
 ```
 CONSEQUENTIAL CHANGE: 2 file(s) matched 2 rule(s), compared with origin/main (rules: ...)

@@ -40,8 +40,9 @@ Exit codes (classify):
     0  no rule matched (not a judgment of safety)
     1  consequential: at least one file matched a rule
     2  CANNOT TELL (no Git, no base to compare with, unreadable rules or
-       registry) or a usage error
-`gate` exits with the checker's exit code, or 2 when the checker cannot run.
+       registry, no PyYAML, or ct-risk itself failed) or a usage error
+`gate` exits with the checker's exit code, or 2 when the checker cannot run
+or ct-risk itself failed.
 `rules` exits 0, or 2 when the rules cannot be read.
 
 Needs PyYAML.
@@ -53,11 +54,13 @@ from pathlib import Path, PurePosixPath
 import re
 import subprocess
 import sys
+import traceback
 
 try:
     import yaml
 except ImportError:
-    sys.exit("ct-risk needs PyYAML: pip install pyyaml")
+    print("ct-risk needs PyYAML: pip install pyyaml", file=sys.stderr)
+    sys.exit(2)  # CANNOT TELL: exit 1 would read as a consequential change
 
 HERE = Path(__file__).resolve().parent
 EXIT_NONE, EXIT_CONSEQUENTIAL, EXIT_CANNOT_TELL = 0, 1, 2
@@ -264,6 +267,9 @@ def parse_rules(text, where):
     unknown = set(data) - {"version", "rules", "disable"}
     if unknown:
         raise CannotTell("%s has unknown keys: %s" % (where, ", ".join(sorted(map(str, unknown)))))
+    for key in ("rules", "disable"):
+        if data.get(key) is not None and not isinstance(data[key], list):
+            raise CannotTell("%s `%s` must be a list" % (where, key))
     rules, seen = [], set()
     for i, rule in enumerate(data.get("rules") or []):
         if not isinstance(rule, dict):
@@ -286,7 +292,7 @@ def parse_rules(text, where):
         if not isinstance(entry, dict):
             raise CannotTell("%s disable[%d] must be a mapping" % (where, i))
         rid = entry.get("rule")
-        if rid not in BUILT_IN:
+        if not isinstance(rid, str) or rid not in BUILT_IN:
             raise CannotTell("%s disable[%d] names %r, which is not a built-in rule" % (where, i, rid))
         if rid in FIXED:
             raise CannotTell("%s disables %s, which cannot be disabled" % (where, rid))
@@ -696,6 +702,11 @@ def main(argv=None):
         return run_classify(args)
     except Usage as exc:
         parser.error(str(exc))
+    except Exception as exc:  # exit 1 means consequential, so a failure of ct-risk itself must never end with it
+        traceback.print_exc()
+        print_safe("CANNOT TELL: ct-risk failed (%s: %s); the change was not classified"
+                   % (type(exc).__name__, exc), sys.stderr)
+        return EXIT_CANNOT_TELL
 
 
 if __name__ == "__main__":

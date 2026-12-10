@@ -149,6 +149,15 @@ class ExecutionTests(unittest.TestCase):
         self.assertEqual(code, 1, log)
         self.assertIn('could not classify', summary)
 
+    def test_a_wrongly_typed_risk_file_fails_the_step(self):
+        self.write('.github/workflows/deploy.yml', 'on: push\n')
+        self.write('.clickthrough/risk.yaml', 'version: 1\ndisable: true\n')
+        self.commit()
+        code, log, summary = self.run_step()
+        self.assertEqual(code, 1, log)
+        self.assertIn('could not classify', summary)
+        self.assertNotIn('Files matched a risk rule', log)
+
     def test_no_ct_risk_anywhere_fails(self):
         os.remove(self.root / '.clickthrough/bin/ct-risk.py')
         self.base = self.commit('base without ct-risk')

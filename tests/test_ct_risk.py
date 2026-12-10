@@ -209,6 +209,35 @@ class RiskTest(Fixture):
         self.assertEqual((code, report["verdict"]), (2, "CANNOT TELL"))
         self.assertIn("not valid YAML", report["reason"])
 
+    def test_a_wrongly_typed_risk_file_is_cannot_tell_never_the_consequential_exit_code(self):
+        for body in ("disable: true", "rules: 5", "rules: false", "rules: ''", "disable: {}",
+                     "disable: [{rule: [ci-deploy], reason: r, by: b}]", "disable: [{rule: {a: 1}, reason: r, by: b}]"):
+            with self.subTest(body=body):
+                self.write(".clickthrough/risk.yaml", "version: 1\n%s\n" % body)
+                code, report = self.classify()
+                self.assertEqual((code, report["verdict"]), (2, "CANNOT TELL"))
+                self.assertIn("risk.yaml", report["reason"])
+                self.assertEqual(risk(self.dir, "rules").returncode, 2)
+        self.write(".clickthrough/risk.yaml", "version: 1\nrules:\ndisable:\n")  # empty keys are not wrong
+        self.assertEqual(self.classify()[1]["verdict"], "CONSEQUENTIAL")
+
+    def test_a_failure_of_ct_risk_itself_exits_2(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            shutil.copy2(SCRIPT, tmp)
+            Path(tmp, "ct-affected.py").write_text(  # answers as a command, then breaks when ct-risk loads it
+                "if __name__ != '__main__':\n    raise RuntimeError('broken tool')\nprint('{}')\n")
+            Path(tmp, "ct-check.py").write_text(STUB_CHECK)
+            script = os.path.join(tmp, "ct-risk.py")
+            for args in (["--base", "base"], ["gate", "--base", "base"]):
+                with self.subTest(args=args):
+                    result = risk(self.dir, *args, script=script)
+                    self.assertEqual(result.returncode, 2, result.stderr)
+                    self.assertIn("CANNOT TELL: ct-risk failed (RuntimeError: broken tool)", result.stderr)
+            Path(tmp, "yaml.py").write_text("raise ImportError('no yaml here')\n")
+            result = risk(self.dir, "--base", "base", env=dict(os.environ, PYTHONPATH=tmp))
+            self.assertEqual(result.returncode, 2, result.stderr)
+            self.assertIn("needs PyYAML", result.stderr)
+
     def test_bad_base_and_no_git_are_cannot_tell(self):
         code, report = self.classify(base="no-such-ref")
         self.assertEqual((code, report["verdict"]), (2, "CANNOT TELL"))
