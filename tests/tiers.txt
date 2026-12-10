@@ -8,6 +8,7 @@
 #       processes, servers or installs.
 # With no option, scripts/verify runs both tiers. Re-time before moving a module.
 fast test_audit_run
+fast test_bench_sample_ai
 fast test_benchmark_workflow
 fast test_blind_score
 fast test_claude_runner
@@ -40,15 +41,19 @@ fast test_doc_references
 fast test_egress_proxy
 fast test_estimate_budget
 fast test_exit_codes
+fast test_helpline_ladder
 fast test_install_python
 fast test_pack_workflow
 fast test_plugin_manifest
 fast test_quickstart_recipes
 fast test_report_template
 fast test_run_cost
+fast test_sample_api_bench
+fast test_sample_cli_bench
 fast test_skill_guidance
 fast test_skill_references
 fast test_support
+fast test_tasklet_ladder
 fast test_verify
 fast test_verify_installer
 fast test_workflow_pins
