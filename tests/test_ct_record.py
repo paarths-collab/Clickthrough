@@ -442,7 +442,10 @@ class RecordTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             run_id = self.project(root, test_file=True)
-            (root / 'clickthrough-tests/F1.py').write_text(
+            # Only the installed quick check (ct.py check, bound to the flow's test file as its configuration) may
+            # say a step could not run. No browser here: a stand-in at the installed path reports what it reports.
+            (root / '.clickthrough/bin').mkdir()
+            (root / '.clickthrough/bin/ct.py').write_text(
                 "import json, os, sys\nfrom pathlib import Path\nevidence = Path(os.environ['CT_EVIDENCE_DIR'])\n"
                 "Path(os.environ['CT_ASSERTIONS_FILE']).write_text(json.dumps([{'expected': 'saved value is correct', "
                 "'observed': 'not run', 'passed': False, 'outcome': 'not_checked', 'case_ids': ['S1-C1', 'G1-C1']}]))\n"
@@ -450,7 +453,7 @@ class RecordTest(unittest.TestCase):
                 "{'status': 'not_checked'}))\nsys.exit(2)\n")
             out = self.call(root, sys.executable, RUNNER, '--project', str(root), 'run', '--flow', 'F1', '--run-id', run_id,
                             '--target', 'local', '--environment', 'local fixture v1', '--update', '--',
-                            sys.executable, 'clickthrough-tests/F1.py')
+                            sys.executable, '.clickthrough/bin/ct.py', 'check', '--config', 'clickthrough-tests/F1.py')
             self.assertEqual(out.returncode, 2, out.stdout + out.stderr)
             code, result = self.gate(root, '--require-ready', '--accept-agent-reported')
             self.assertEqual(list(result['not_checked']), ['F1'], result)
@@ -494,14 +497,18 @@ class RecordTest(unittest.TestCase):
             code, result = self.gate(root, '--require-ready')
             self.assertEqual((code, result['verdict']),
                              (2, 'CANNOT TELL (test changed since its flow failed, not approved by a person: '
-                                 'F1 clickthrough-tests/F1.py)'), result)
+                                 'F1 clickthrough-tests/F1.py; a person who reviewed the change approves it with '
+                                 'ct-approve.py test FLOW --by NAME)'), result)
             self.assertTrue(any('ct-approve.py test F1 --by WHO' in w and f'(last in run {run_id})' in w
                                 for w in result['warnings']), result['warnings'])
             out = self.call(root, sys.executable, str(ROOT / 'scripts/ct-approve.py'), 'test', 'F1',
                             '--by', 'fixture approver')
             self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
             code, result = self.gate(root, '--require-ready')
-            self.assertEqual((code, result['verdict']), (0, 'READY'), result)
+            # READY names the approval it rests on.
+            self.assertEqual(code, 0, result)
+            self.assertRegex(result['verdict'], r'^READY \(test of F1 \(clickthrough-tests/F1\.py\) changed after its '
+                                                r'flow failed approved by fixture approver on \d{4}-\d{2}-\d{2}\)$')
             self.assertTrue(any('passed after failing on the same product' in w and 'ct-repeat' in w
                                 for w in result['warnings']), result['warnings'])
 
@@ -573,7 +580,10 @@ class RecordTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             code, result = self.tampered_failure_then_walk(Path(tmp), rewrite, snapshot=True)
             self.assertEqual(code, 2, result)
-            self.assertTrue(any('no longer matches its ct-history ledger record' in w for w in result['warnings']),
+            # The rewrite disagrees with the assertions the test recorded next to it, so the receipt is invalid
+            # and still counts as the failure the ledger and its assertions.json record.
+            self.assertTrue(any('no longer validates (result.json does not match what its run recorded' in w
+                                and 'it still counts as a failure on this product' in w for w in result['warnings']),
                             result['warnings'])
 
     def test_changing_the_flow_definition_after_an_executed_failure_does_not_free_a_walked_pass(self):

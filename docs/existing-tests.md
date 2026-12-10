@@ -29,8 +29,10 @@ proposed match as a hypothesis about coverage, not as coverage.
 Other limits worth knowing:
 
 - The receipt hashes the wrapper script (the flow's `test_file`) and the product
-  content, which includes the adopted test file when it is tracked. Editing the
-  adopted test therefore invalidates the receipt, as it should.
+  content, which includes the adopted test file. Editing the adopted test
+  therefore invalidates the receipt, as it should. An adopted test that Git
+  ignores, or one outside the project, is in no hash, so its wrapper does not
+  bind: keep the test in the project and let Git track it.
 - The raw reporter output is kept as run evidence (`adopt-report.xml.txt` or
   `adopt-report.json`). It is not redacted: it stays in the private run folder.
 - A passing adopted test says nothing about the tests it shares a file with, unless
@@ -129,13 +131,48 @@ it first and pass `--flow F###`. The wrapper:
 
 `scan` does not detect the next three, so `wrap` does not write a wrapper for
 them; write one by hand in the same shape (delete the old report, record the
-start, run, convert with `from-junit --since`, keep the test's exit code).
+start, run, convert with `from-junit --since`, keep the test's exit code). The
+gate binds a shell test that names Python only when it can check it, so a
+wrapper written by hand binds only when it is the text `wrap` writes with two
+lines changed: the comment on its second line and the line that runs the test.
+That runner line must not name Python (`python`, `pypy`, `pycache`, any case),
+so a Python runner such as `python3 -m xmlrunner` cannot be wrapped this way:
+run unittest tests with `pytest --junitxml` through a pytest wrapper `wrap`
+writes, or as `python3 -m unittest FILE` with a test that writes its own
+assertions. Copy this one for Mocha and change only those two lines (for a JSON
+report, start from a wrapper `wrap` writes for Jest instead):
+
+```bash
+#!/usr/bin/env bash
+# Written by hand for flow F1: runs the existing Mocha test test/cart.spec.js
+# and turns its reported results into Clickthrough assertions. It proves what that test asserts.
+# It does not prove the flow's persisted/side_effects claims; declare probes for those (docs/outcome-checks.md).
+set -u
+: "${CT_ASSERTIONS_FILE:?run this through ct.py run --flow ... -- bash <this file>}"
+EVIDENCE="${CT_EVIDENCE_DIR:-$(dirname "$CT_ASSERTIONS_FILE")}"
+REPORT="$EVIDENCE/adopt-report.xml"
+rm -f "$REPORT" "$REPORT.txt"  # a report left from an earlier run must not be read as this one
+STARTED=$(date +%s)
+npx mocha test/cart.spec.js --reporter mocha-junit-reporter --reporter-options mochaFile="$REPORT"
+CODE=$?
+python3 .clickthrough/bin/ct-adopt.py from-junit "$REPORT" --since "$STARTED" --out "$CT_ASSERTIONS_FILE" --case-id S1-C1
+CONVERT=$?
+cp "$REPORT" "$REPORT.txt" 2>/dev/null  # the runner hashes .txt/.json artifacts, not .xml
+if [ "$CODE" -ne 0 ]; then exit "$CODE"; fi
+exit "$CONVERT"
+```
+
+The `--case-id` and `--check-id` options at the end of the converter line may
+be changed too; any other change (another line, an option of `python3`, CRLF
+line endings) makes it a shell test like any other, which does not bind
+because it names Python. Only the runner line is read for Python: what it
+runs, and a script it sources, are not (docs/runner.md lists that limit).
 
 | Runner | Reporter to use | Watch out for |
 |---|---|---|
 | Mocha | `mocha-junit-reporter` (`--reporter mocha-junit-reporter --reporter-options mochaFile=...`) | Pending tests are left out unless `includePending=true`. A spec file that cannot load writes no report, so the converter fails with "report not found". mocha-junit-reporter 2.2.1 crashes under Mocha 12; Mocha 11 works. |
 | Node's built-in runner | `node --test --test-reporter=junit --test-reporter-destination=...` | Names show `&quot;` where the test has `"` (the reporter escapes twice). A file that cannot load is recorded as a failed test named after the file. |
-| unittest | `unittest-xml-reporting` (`python3 -m xmlrunner`) | It writes **one XML file per test class** and `from-junit` reads one file: convert one class per flow, or run the same tests with `pytest --junitxml` (pytest runs `unittest.TestCase` classes and writes one file). |
+| unittest | `unittest-xml-reporting` (`python3 -m xmlrunner`) | It writes **one XML file per test class** and `from-junit` reads one file: convert one class per flow, or run the same tests with `pytest --junitxml` (pytest runs `unittest.TestCase` classes and writes one file). A runner line naming Python does not bind (above): use a pytest wrapper `wrap` writes. |
 
 `ct-adopt.py` does not run any of these tools itself. The converters were checked
 against reports written by real installs: pytest 9.2 (`--junitxml`), Jest 30.5

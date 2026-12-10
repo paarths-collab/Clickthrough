@@ -162,8 +162,9 @@ the same product fingerprint, an agent-reported pass does not count even with
 `--accept-agent-reported`: the verdict is `CANNOT TELL (agent-reported pass
 after an executed failure on the same product: ...)` and `--json` lists the
 failing receipts under `agent_reported_over_executed_failure`. A run whose
-steps could not run (the quick check's own `not_checked` result) observed
-nothing, so it does not block a walk.
+steps could not run (the quick check's own `not_checked` result, from a
+command bound as the installed quick check) observed nothing, so it does not
+block a walk.
 
 The match is on flow id and product fingerprint only, whatever the flow
 definition says now: no approval pins preconditions, steps or start, so editing

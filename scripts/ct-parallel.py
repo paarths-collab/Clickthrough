@@ -4,7 +4,7 @@
 Usage:
     python3 ct-parallel.py (--run-id RUN_ID | --new-run) --target local --environment TEXT
         (FLOW_ID ... | --all | - | --affected-since REF | --needs-run)
-        [--jobs N] [--timeout SECONDS] [--deadline SECONDS] [--update] [--gate [--require-ready]]
+        [--jobs N] [--timeout SECONDS] [--deadline SECONDS] [--update] [--gate [--require-ready] [--accept-suite-command]]
         [--stop-on-change [--change-interval SECONDS]] [--keep-current]
         -- COMMAND ... {flow_id} ... {test_file} ...
 
@@ -17,6 +17,8 @@ resume` lists (not passing, or a pass whose receipt is no longer valid).
 `--new-run` creates the run (`ct-new-run.py --mode recheck`). `--gate` runs
 `ct-check.py --json` afterwards and adds its verdict, word for word, and a
 `change_check` that says which flows passed and which were not re-verified.
+With `--suite-command`, the gate counts those passes toward READY only when
+`--accept-suite-command` is also given (it is passed to `ct-check.py`).
 
 Every flow is an ordinary `ct.py run` with its own receipt, its own evidence
 folder and the same pass/fail rules; this tool only starts them, at most
@@ -273,9 +275,10 @@ class ChangeWatch:
             raise Superseded(dict(moved, paths=paths))
 
 
-def gate(root):
+def gate(root, accept_suite_command=False):
     """`ct-check.py --json` as it prints by itself. The verdict is copied, never rewritten."""
-    report, process = tool_json([str(HERE / 'ct-check.py'), '--json'], root)
+    report, process = tool_json([str(HERE / 'ct-check.py'), '--json']
+                                + (['--accept-suite-command'] if accept_suite_command else []), root)
     if report is None:
         return {'verdict': None, 'exit_code': process.returncode,
                 'errors': [f'ct-check.py printed no JSON report (exit {process.returncode}): '
@@ -425,6 +428,9 @@ def main():
                         help='afterwards run ct-check.py --json and add its verdict and a change_check to the summary')
     parser.add_argument('--require-ready', action='store_true',
                         help='with --gate: exit at least 2 when the gate verdict is not READY')
+    parser.add_argument('--accept-suite-command', action='store_true',
+                        help='with --gate: pass --accept-suite-command to ct-check.py, so suite-command passes count '
+                             'toward READY (never for a flow with a failure on record or of a bug marked fixed)')
     parser.add_argument('--target', required=True, choices=('local', 'staging', 'production'))
     parser.add_argument('--environment', required=True, help='non-secret environment/version description')
     parser.add_argument('--jobs', type=int, default=max(1, min(4, (os.cpu_count() or 2) - 1)),
@@ -474,6 +480,8 @@ def main():
             raise Usage('--keep-current needs --new-run')
         if args.change_interval <= 0:
             raise Usage('--change-interval must be positive')
+        if args.accept_suite_command and not args.gate:
+            raise Usage('--accept-suite-command needs --gate')
         root = Path(args.project).resolve()
         if args.run_id is not None and ('/' in args.run_id or args.run_id in ('', '.', '..')
                                         or not (root / '.clickthrough/runs' / args.run_id / 'run.json').is_file()):
@@ -592,7 +600,7 @@ def main():
         extra['watch_running'] = {'pid': watching}
     if args.gate:
         skipped = 'the batch was interrupted' if interrupted else ('ct-parallel hit an error' if error else None)
-        result = None if skipped else gate(root)
+        result = None if skipped else gate(root, args.accept_suite_command)
         extra.update(gate=result, change_check=change_check(jobs, list(flows), result, skipped))
         if args.require_ready and not (result and is_ready(result['verdict'])):
             code = max(code, 2)

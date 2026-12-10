@@ -693,6 +693,35 @@ class PassThroughTest(unittest.TestCase):
                            '--', sys.executable, 'suite.py', '{flow_id}')
             self.assertNotEqual(refused.returncode, 0, refused.stdout)
 
+    def test_the_gate_counts_suite_command_passes_only_with_accept_suite_command(self):
+        import test_ct_lifecycle
+        lifecycle = test_ct_lifecycle.LifecycleTest('test_full_local_lifecycle_and_stale_gate')
+        with tempfile.TemporaryDirectory() as tmp:
+            ct, _, run_id = lifecycle.ready_project(Path(tmp))
+            # A shared helper of the tests folder, so it is not a product change.
+            (Path(tmp) / 'clickthrough-tests/suite.py').write_text(
+                "import runpy\nrunpy.run_path('clickthrough-tests/F1.py', run_name='__main__')\n")
+
+            def batch(*extra):
+                out = call(tmp, sys.executable, str(ct / 'bin/ct-parallel.py'), '--project', tmp, '--run-id', run_id,
+                           '--target', 'local', '--environment', 'fixture', '--all', '--update', '--suite-command',
+                           '--gate', '--require-ready', *extra, '--', sys.executable, 'clickthrough-tests/suite.py', '{flow_id}')
+                return out, json.loads(out.stdout)
+            out, summary = batch()
+            self.assertEqual(out.returncode, 2, out.stdout + out.stderr)
+            self.assertTrue(summary['gate']['verdict'].startswith('CANNOT TELL (1 of 1 passes ran a suite command'),
+                            summary['gate'])
+            out, summary = batch('--accept-suite-command')
+            self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+            self.assertEqual(summary['gate']['verdict'], "READY (1 of 1 passes ran a suite command that does not name the "
+                             "flow's test file (ct.py run --suite-command), so the gate did not check that the test ran: "
+                             "F1; accepted with --accept-suite-command)")
+            refused = call(tmp, sys.executable, PARALLEL, '--project', tmp, '--run-id', run_id, '--target', 'local',
+                           '--environment', 'fixture', '--all', '--accept-suite-command', '--',
+                           sys.executable, 'clickthrough-tests/suite.py', '{flow_id}')
+            self.assertEqual(refused.returncode, 2, refused.stdout)
+            self.assertIn('--accept-suite-command needs --gate', refused.stdout + refused.stderr)
+
 
 class DeclaredTargetTest(unittest.TestCase):
     def test_flow_declared_for_another_target_is_not_run_not_an_error(self):

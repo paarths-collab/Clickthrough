@@ -229,6 +229,8 @@ cp "$pack/scripts/ct-requirements.py" "$pack/scripts/ct-complaint.py" "$ct/bin/"
 cp "$pack/scripts/ct_isolate.py" "$ct/bin/"
 mkdir -p "$ct/bin/vendor"
 cp "$pack"/scripts/vendor/* "$ct/bin/vendor/"
+# Bash reads a CR as part of a word, so a shell entry point checked out with CRLF (core.autocrlf) fails: keep LF.
+printf '# Clickthrough: its shell entry points keep LF line endings in every checkout (bash reads a CR as part of a word).\n*.sh text eol=lf\n' > "$ct/bin/.gitattributes"
 mkdir -p "$ct/sandbox"
 cp "$pack/sandbox/Dockerfile" "$ct/sandbox/Dockerfile"
 cp "$pack/templates/browser-requirements.txt" "$ct/browser-requirements.txt"

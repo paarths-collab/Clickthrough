@@ -126,6 +126,68 @@ class HookTest(unittest.TestCase):
             self.assertEqual(self.hook(root, {'stop_hook_active': True}), {})
             self.assertEqual(self.hook(root)['decision'], 'block')  # the flag did not consume the block
 
+    def test_a_test_waiting_for_a_persons_approval_blocks_once_and_asks_for_it(self):
+        # The gate holds a changed test (or a file it imports) of a flow that failed; nothing is stale or failing.
+        held = {'version': 1, 'verdict': 'CANNOT TELL (files a test imports changed since its flow failed, not approved '
+                'by a person: F1 clickthrough-tests/F1.py imports testutils/checks.py)', 'errors': [], 'flows': [
+                    {'id': 'F1', 'status': 'pass'}], 'regression_tests_changed': [
+                    {'bug': None, 'flow': 'F1', 'test_file': 'clickthrough-tests/F1.py', 'status': 'imports_changed',
+                     'approved_by': None, 'approved_on': None, 'imports_changed_files': ['testutils/checks.py']}]}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ct = self.ready_project(root)
+            (ct / 'bin/ct-check.py').write_text(f'import json, sys\nprint(json.dumps({held!r}))\nsys.exit(2)\n')
+            (root / 'value.txt').write_text('correct\n')  # a new state, so the hook checks again
+            result = self.hook(root)
+            self.assertEqual(result.get('decision'), 'block', result)
+            self.assertIn('F1 clickthrough-tests/F1.py imports testutils/checks.py', result['reason'])
+            self.assertIn('ct-approve.py test FLOW --by', result['reason'])
+            self.assertIn('do not approve it yourself', result['reason'])
+            self.assertEqual(self.hook(root), {})  # once per state
+            held['regression_tests_changed'][0].update(approved_by='Dana Lee', approved_on='2026-01-03')
+            (ct / 'bin/ct-check.py').write_text(f'import json, sys\nprint(json.dumps({held!r}))\n')
+            (root / 'value.txt').write_text('correct')
+            self.assertNotIn('decision', self.hook(root))
+
+    def test_passes_the_gate_does_not_count_block_once_and_say_why(self):
+        # Nothing stale or failing, but the gate answers CANNOT TELL: a suite-command pass, and a pass from a
+        # command that is not bound to its test file (python3 -I here).
+        report = {'version': 1, 'verdict': 'CANNOT TELL (...)', 'errors': [], 'flows': [
+            {'id': 'F1', 'status': 'pass'}, {'id': 'F2', 'status': 'pass'}], 'regression_tests_changed': [],
+            'suite_command_passes': ['F1'], 'command_not_running_test_file': {'F2': ['python3', '-I', 'clickthrough-tests/F2.py']}}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ct = self.ready_project(root)
+            (ct / 'bin/ct-check.py').write_text(f'import json, sys\nprint(json.dumps({report!r}))\n')
+            (root / 'value.txt').write_text('correct\n')  # a new state, so the hook checks again
+            result = self.hook(root)
+            self.assertEqual(result.get('decision'), 'block', result)
+            self.assertIn('suite command: F1', result['reason'])
+            self.assertIn('not bound to the flow\'s test file: F2', result['reason'])
+            # The reason may be the test file's first line, the test file, the files it names or the Python running
+            # Clickthrough rather than the command: the hook points to what the gate says and names every one of them.
+            self.assertIn("change what it says to change (the command, the test file's first line, the test file, "
+                          "the files it names, or the Python running Clickthrough) and rerun them", result['reason'])
+            self.assertIn('--accept-suite-command', result['reason'])
+            self.assertEqual(self.hook(root), {})  # once per state
+            # A pass left unbound by an inherited variable: the command is fine, the variable is to be unset.
+            report['command_not_running_test_file']['F3'] = ['python3', 'clickthrough-tests/F3.py']
+            report['environment_unbound'] = {'F3': 'the environment ct.py run was started in sets PYTHONSTARTUP, '
+                                                   'which can load other code before the test'}
+            (ct / 'bin/ct-check.py').write_text(f'import json, sys\nprint(json.dumps({report!r}))\n')
+            (root / 'value.txt').write_text('correct\n\n')
+            result = self.hook(root)
+            self.assertEqual(result.get('decision'), 'block', result)
+            self.assertIn('not bound to the flow\'s test file: F2 (', result['reason'])
+            self.assertIn('passes run in an environment that sets a variable that can load other code before the '
+                          'test: F3 (run `', result['reason'])
+            self.assertIn('rerun them with the variables it names unset', result['reason'])
+            for key, value in (('suite_command_passes', []), ('command_not_running_test_file', {})):
+                report[key] = value
+            (ct / 'bin/ct-check.py').write_text(f'import json, sys\nprint(json.dumps({report!r}))\n')
+            (root / 'value.txt').write_text('correct')
+            self.assertNotIn('decision', self.hook(root))
+
     def test_checker_timeout_allows_and_says_unverified(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

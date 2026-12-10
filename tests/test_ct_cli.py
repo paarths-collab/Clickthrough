@@ -103,7 +103,7 @@ class NextStepTest(unittest.TestCase):
             cases = [
                 (['--flow', 'F404', '--run-id', run_id, '--target', 'local'], ['F404', 'F001, F002', 'flows.yaml']),
                 (['--flow', 'F001', '--run-id', run_id, '--target', 'staging'], ['staging', 'targets:', 'confirmed_by']),
-                (['--flow', 'F001', '--run-id', 'no-such-run', '--target', 'local'], ['no-such-run', 'new-run.sh', '--run-id']),
+                (['--flow', 'F001', '--run-id', 'no-such-run', '--target', 'local'], ['no-such-run', 'python3 .clickthrough/bin/ct-new-run.py --mode continue', '--run-id']),
             ]
             for options, words in cases:
                 for action, tail in (('run', ['--', sys.executable, 'clickthrough-tests/F.py']), ('record', ['--observations', 'o.json'])):

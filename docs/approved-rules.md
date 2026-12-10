@@ -139,14 +139,52 @@ recorded (`test_support_sha256`, kept in the ledger too) have changed, the gate
 cannot tell whether the test still checks what failed: an assertion replaced by
 `True`, directly or in a helper, passes as well as a sound rewrite. The gate
 compares hashes; it cannot judge whether the new assertions are sound. So a
-person reads the change and approves it:
+person reads the change and approves it. A symbolic link in the tests folder
+counts by what it points at: the content of a linked file, or of every file
+in a linked folder, wherever that lies, so a helper reached through a link is
+bound like one kept in the folder.
 
 ```bash
 python3 .clickthrough/bin/ct-approve.py test F002 --by "product owner, after reading the diff"
 ```
 
-This pins the test file, its SHA-256 and the hash of the shared helpers, with
-approver and date, in `.clickthrough/approvals.yaml` under `tests`. A pin of
+A test can also import code from outside the tests folder (a `testutils/`
+package, or product code). `ct.py run` records in the receipt the project files
+the test imports, directly or through other files, that lie outside the tests
+folders (a helper kept in `.clickthrough/`, `.claude/` or `.agents/` included;
+the run records in `.clickthrough/runs/` are not read), and the compiled
+files Python may load for them instead of the source (docs/runner.md), each
+with its hash (`test_imports`), their combined hash
+(`test_imports_sha256`, kept in the ledger too) and the files whose imports
+cannot be followed (`test_imports_unresolved`). It reads them statically, with
+the same import reading `ct-affected.py` uses; nothing is executed. Only for a
+flow with a failure on record: when those files now differ from what any run of
+it on record imported, the change is held like a changed shared helper:
+`CANNOT TELL (test changed since its flow failed, not approved by a person:
+...)`, or `CANNOT TELL (files a test imports changed since its flow failed,
+not approved by a person: F002 clickthrough-tests/F002.py imports
+testutils/checks.py; a person who reviewed the change approves it with
+ct-approve.py test FLOW --by NAME)` when only those files changed, until a
+person approves the test. The imported files are compared with those of the
+failing run, so the verdict dates the change from the failure, also for a
+regression test: in an honest fix of a module the test loads in process, the
+files changed before the fix was proven. The warning, the verdict and `--json`
+(`regression_tests_changed[].imports_changed_files`) name the files that
+changed, so the person knows which diff to read. A failure recorded before receipts
+kept that hash cannot show what the test imported then: when the test now
+imports anything from outside the tests folder, the gate holds it and says it
+cannot tell (`CANNOT TELL (files a test imports cannot be compared with those
+of its failure, which was recorded before receipts kept them, not approved by
+a person: F002 clickthrough-tests/F002.py imports testutils/checks.py; ...)`,
+naming the files it imports now; `--json` lists the runs of that failure in
+`regression_tests_changed[].imports_unrecorded_in`), so a person reviews them
+and approves it once. A flow with no failure on record is
+not held for it. Product code the test imports counts too, so a fix in a module
+the test imports needs the same approval.
+
+This pins the test file, its SHA-256, the hash of the shared helpers and the
+hash of the files it imports from outside the tests folder, with approver and
+date, in `.clickthrough/approvals.yaml` under `tests`. A pin of
 other content does not count, so editing the test or a helper again needs a
 new approval. A shared helper change touches every flow that uses it: one
 person approves them in one command, naming each flow
@@ -156,17 +194,46 @@ one. If any named flow cannot be approved, nothing is.
 
 | Situation | What ct-check.py reports |
 |-----------|--------------------------|
-| Regression test of a fixed bug changed, moved or its helpers changed since a run on record, no matching approval | Warning naming the bug, flow and file, and the verdict cannot be READY: `CANNOT TELL (regression test changed since the fix was proven, not approved by a person: B001 F002 clickthrough-tests/F002.py)`. |
-| Same for a flow that failed on record, no bug marked fixed names it | `CANNOT TELL (test changed since its flow failed, not approved by a person: F002 clickthrough-tests/F002.py)`. |
-| Same, with an approval of the current content | Warning naming who approved it and when; READY is possible. |
+| Regression test of a fixed bug changed, moved or its helpers changed since a run on record, no matching approval | Warning naming the bug, flow and file, and the verdict cannot be READY: `CANNOT TELL (regression test changed since the fix was proven, not approved by a person: B001 F002 clickthrough-tests/F002.py; a person who reviewed the change approves it with ct-approve.py test FLOW --by NAME)`. |
+| Same for a flow that failed on record, no bug marked fixed names it | `CANNOT TELL (test changed since its flow failed, not approved by a person: F002 clickthrough-tests/F002.py; a person who reviewed the change approves it with ct-approve.py test FLOW --by NAME)`. |
+| Only the files the test imports that no helper hash covers (outside the tests folder, or ignored or compiled files in it) changed | The same, naming them: `CANNOT TELL (files a regression test imports changed since its flow failed, not approved by a person: B001 F002 clickthrough-tests/F002.py imports app/store.py; a person who reviewed the change approves it with ct-approve.py test FLOW --by NAME)`. |
+| Same, with an approval of the current content | Warning naming who approved it and when; READY is possible, and the READY verdict names the approval: `READY (regression test of B001 (F002 clickthrough-tests/F002.py) approved by Dana Lee on 2026-01-03)`, or `test of F002 (...) changed after its flow failed approved by ...`. |
 
 `--json` lists them in `regression_tests_changed` (bug, flow, test file, the
 file that proved the fix, the proving run, `changed`, `moved` or
-`helpers_changed`, and
+`helpers_changed` or `imports_changed`, and
 `approved_by`/`approved_on` or null). Once a run with the edited content is on
 record, restoring the old content no longer matches every run either, so only
 an approval clears it; the warning says which applies. `ct-history.py bugs
 --fail-on test_changed` reports the same findings, from the same function.
+
+### What a READY verdict names
+
+The gate does not judge who may approve: an approval is a name and a date, and
+the session that built a change can type any name. So a READY that rests on an
+approval or an edit that unlocked it says so in the verdict line itself:
+
+- each changed test of a flow with a failure on record (or of a fixed bug)
+  that was approved, with approver and date, as above;
+- failing flows below P0, with who approved the plan that set those
+  priorities and when: `READY (1 lower-priority flow failing: F002, under the
+  plan approved by product owner on 2026-01-03)`;
+- each bug that is open or `wont_fix` with a severity below `high` while an
+  earlier `ct-history.py snapshot` recorded it as `critical` or `high`:
+  `bug B007 lowered from high to low since the ledger snapshot of
+  2026-01-02`. `--json` lists these under `severity_lowered`. A snapshot
+  records every bug's severity and status in the ledger whenever they changed
+  since the last one, so a severity lowered before any snapshot recorded it
+  is not seen;
+- each bug a snapshot recorded as `critical` or `high` that `bugs.yaml` no
+  longer lists, deleted or re-filed under another id:
+  `not in bugs.yaml, recorded as blocking in the ledger: B007 (high, open,
+  snapshot of 2026-01-02)`;
+- each flow with an executed failure on record that `flows.yaml` no longer
+  lists, removed or renamed: `not in flows.yaml, failed on record: F002 (run
+  ...)`. `--json` lists both under `vanished_from_registry`. They stay named for
+  as long as the history holds them; the gate cannot tell a duplicate removed
+  on purpose from a failure hidden by renaming.
 
 The history these rules read is the live receipts plus the ledger
 (`.clickthrough/history.jsonl`). A ledger record stays when the receipt at its
@@ -244,3 +311,64 @@ touches, which card a surface or goal points to, and which goal a flow
 serves all change which cases count as P0, and none of them is in a pin.
 Review changes to `flows.yaml` in the pull request like code. Nothing here
 checks that the approver named in `--by` is real or entitled to approve.
+
+The imports a test reaches outside the tests folder are read, not observed.
+An import by a computed name (`importlib.import_module(name)`, `__import__`
+of a variable, `runpy`), code run from text with `exec`, `eval` or `compile`
+(`exec(open('testutils/checks.py').read())`), a subprocess, `sys.path` changes
+the reading cannot see, and imports in languages the reading does not know
+(JavaScript and style sheets outside the tests folder are read; others are
+not) are not followed. A Python file that imports by a computed name or runs
+code from text is listed in the receipt's `test_imports_unresolved` with the
+reason. A Python file is read only when it is UTF-8 text (a byte order mark
+is fine) with LF or CRLF line endings: one with a CR not followed by LF (Python
+ends a line there, which can move a coding line) or bytes that are not UTF-8
+is not read at all, nor is one with a coding line naming another encoding
+than UTF-8 or one Python does not know (`# coding: utf-7`, where `+AAo-` is a
+line break; `# vim: set fileencoding=ascii :` too). A coding line is what
+Python takes for one: a comment in the first line, or in the second after a
+blank or comment first line; `coding:` in a docstring or in code is not one.
+Such a file is listed in `test_imports_unresolved`, and the run does not
+bind: the runner warns, and the gate (which reads the files again) answers
+CANNOT TELL with a reason that says to save the file as UTF-8 with LF or CRLF
+line endings, or, for a coding line, to change that line to `utf-8` or
+remove it. The test file is read as Python whatever its name when Python may run
+it: one named `.py`, one without an extension (`python3 clickthrough-tests/F002`),
+one whose first line names Python, or one that reads as Python (a name for
+JavaScript or a style sheet is read as that). A run in which Python runs the
+test file (`python3 FILE`, `uv run python FILE`, or a Python first line) binds
+only when that file is Python source the Python running `ct.py` (and, when
+the gate checks it again, the Python running `ct-check.py`) parses and its
+name is not one for JavaScript or a style sheet: compiled bytecode
+(`F002.pyc`), an archive, newer syntax, a test file larger than 4 MB or a Python
+test named `F002.js` leaves the run unbound (docs/runner.md), since what it imports would be in no hash. Any
+other file Python reads that this Python cannot parse (a helper in newer
+syntax, or a shell script without an extension), or that is larger than 4 MB, is listed in
+`test_imports_unresolved`. A subprocess is not listed: it is how a test drives the product from
+outside. A shell test is not read for imports: one that names Python does not
+bind (docs/runner.md), but only the test file itself is read for that word,
+not a script it runs with `.` or `source`, so a sourced helper that starts
+Python with options of its own is not seen. Either way what such a file loads is not hashed, so a change there is
+not held. A module name that could
+mean several project files counts as all of them, except a standard-library
+name (`json`, `logging`, `http`): a project file of that name counts only at
+the project root or beside the test, where Python finds it ahead of the
+standard library, so a test that drives the product through `subprocess` is
+not tied to an `app/subprocess.py`. One put ahead of the standard library from
+another folder with `sys.path.insert` is not seen.
+
+Files a test reads as data are not recorded at all: a file it opens
+(`open('testdata/expected.json')`, `Path(...).read_text()`, `json.load`)
+outside the tests folder is in no test hash, only in the product fingerprint.
+So expected values kept in such a file can be changed together with the
+product (the original bug put back, and the expected value changed to the
+broken output), and the gate gives READY: the test and its imports are
+unchanged, and the product changed anyway. This is not closed because the gate
+cannot tell an expected value from the product state a test checks: a test
+that reads the product's own output or data file (`value.txt`, a database, a
+report the product writes) reads it the same way, and holding every such
+file after a failure would hold every honest fix. Keep expected values in the
+test file or under `clickthrough-tests/`, where the test hash or the shared
+helper hash binds them and a change after a failure needs a person's
+approval; review a change to a file a regression test reads in the pull
+request.

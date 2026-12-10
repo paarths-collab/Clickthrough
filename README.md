@@ -124,8 +124,12 @@ bugs. Blocked and traced flows are shown separately from executed flows.
 
 What the gate does not judge is whether a test is strong enough. A test edited
 and not rerun, or deleted, leaves stale or missing evidence, so the gate answers
-CANNOT TELL; a weakened test that was rerun and passes gives READY. Weakened
-tests are caught elsewhere: `ct-guard.py` lists changes under protected paths
+CANNOT TELL. A test (or shared helper) of a flow with a failure on record, or of
+a fixed bug, that changed since it ran gives CANNOT TELL until a person approves
+the new content, rerun or not. So do the files outside the tests folder that
+such a test imports, product modules loaded in process included: a fix there
+needs a person's approval too. A weakened test of a flow that never failed,
+rerun and passing, gives READY. Weakened tests are caught elsewhere: `ct-guard.py` lists changes under protected paths
 (such as `clickthrough-tests/`) against a base revision, `ct-history.py bugs
 --fail-on test_changed` flags a changed regression test of a fixed bug, and
 `ct-mutate.py` shows whether a test notices the faults you listed. Receipts

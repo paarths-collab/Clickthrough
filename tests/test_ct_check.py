@@ -672,7 +672,7 @@ class CheckTest(unittest.TestCase):
         code, out = self.p1_failure_with_every_check_passed(drop_plan=False)
         result = json.loads(out)
         # Still ready (exit 0, a READY verdict), and the line names the failing flow.
-        self.assertEqual((code, result['verdict']), (0, 'READY (1 lower-priority flow failing: F2)'), out)
+        self.assertEqual((code, result['verdict']), (0, 'READY (1 lower-priority flow failing: F2, under the plan approved by fixture approver on 2026-01-01)'), out)
         self.assertEqual(result['approvals']['plan'], 'approved')
 
     def test_scope_change_stales_the_plan_approval(self):
@@ -1097,6 +1097,7 @@ class QualifiedObservationTest(unittest.TestCase):
             def change(r):
                 r["assertions"] = [{"expected": "the page shows the invoice", "passed": False, "outcome": "not_checked",
                                     "observed": "not run: step 2 not checked"}]
+                r["command"] = quick_check_command(r["test_file"])
                 if also_failed:
                     r["assertions"].append({"expected": "the total is 10", "observed": "12", "passed": False})
             edit_receipt(root, fid, change)
@@ -1125,6 +1126,21 @@ class QualifiedObservationTest(unittest.TestCase):
         code, out = self.run_check(reg, bugs=[], mutate=self.unchecked(fid, also_failed=True))
         self.assertEqual(code, 1, out)
         self.assertIn("F1: fail but names no bug", out)
+
+    def test_a_test_that_is_not_the_bound_quick_check_cannot_say_not_checked(self):
+        # The same receipt, but its command runs the flow's own test rather than the installed quick check:
+        # a test (or a helper it imports) that writes outcome "not_checked" has a failure on record, not a
+        # step that could not run.
+        reg, fid = self.not_checked_registry()
+
+        def own_test(root):
+            self.unchecked(fid)(root)
+            edit_receipt(root, fid, lambda r: r.update(command=["node", r["test_file"]]))
+        code, out = self.run_check(reg, bugs=[], mutate=own_test, extra_args=("--require-ready",))
+        self.assertNotIn("not checked, not failed", out)
+        self.assertIn("F1: fail but names no bug", out)
+        code, out = self.run_check(reg, bugs=[], mutate=own_test, extra_args=("--json",))
+        self.assertEqual(json.loads(out)["not_checked"], {})
 
     def test_an_agent_walk_cannot_label_an_observed_value_not_checked(self):
         # Only the quick check's own report of a step that could not run makes a fail "not checked". An agent
@@ -1438,6 +1454,12 @@ class StaleCoversTest(unittest.TestCase):
             self.assertEqual(ct_core.product_files(root), ["src/a.py"])
 
 
+def quick_check_command(test_file):
+    """The command ct.py run records when the installed browser quick check is the flow's bound test: the only
+    command whose outcome "not_checked" (a step that could not run) the gate honours."""
+    return ["python3", ".clickthrough/bin/ct.py", "check", "--config", test_file]
+
+
 FAILED_ASSERTIONS = [{"expected": "home visible", "observed": "error", "passed": False, "case_ids": ["S1-C1", "G1-C1"]}]
 FAILED_IN = ".clickthrough/runs/r0/evidence/a1/result.json"
 
@@ -1527,10 +1549,11 @@ class FlakyGateTest(unittest.TestCase):
         self.assertTrue(any("F1: passed after failing on the same product" in w for w in data["warnings"]))
         # The pass ran another test than the one that failed: a person approves the new test, or it is not READY.
         self.assertEqual((code, data["verdict"]), (2, "CANNOT TELL (test changed since its flow failed, not approved by "
-                                                     "a person: F1 t/F1.test.js)"), data)
+                                                     "a person: F1 t/F1.test.js; a person who reviewed the change approves it with ct-approve.py test FLOW --by NAME)"), data)
         code, data = self.check(history_registry(), both(earlier_failure(test_sha256="0" * 64),
                                                          approve_test(by="Dana Lee")))
-        self.assertEqual((code, data["verdict"], data["flaky"]), (0, "READY", []), data)
+        self.assertEqual((code, data["verdict"], data["flaky"]), (0, "READY (test of F1 (t/F1.test.js) changed after its flow failed approved by Dana Lee on "
+                                                      "2026-01-03)", []), data)
 
     def test_a_failure_on_an_older_product_is_not_flaky(self):
         def older(root):
@@ -1542,7 +1565,7 @@ class FlakyGateTest(unittest.TestCase):
 
     def test_a_run_whose_steps_could_not_run_is_not_one_of_the_two_outcomes(self):
         unchecked = [{"expected": "home visible", "observed": "not run", "passed": False, "outcome": "not_checked"}]
-        code, data = self.check(history_registry(), earlier_failure(assertions=unchecked))
+        code, data = self.check(history_registry(), earlier_failure(assertions=unchecked, command=quick_check_command("t/F1.test.js")))
         self.assertEqual((code, data["verdict"], data["flaky"]), (0, "READY", []), data)
 
     def test_relabelling_a_ledgered_failure_as_not_checked_does_not_clear_it(self):
@@ -1562,7 +1585,7 @@ class FlakyGateTest(unittest.TestCase):
         self.assertEqual([i["failed_in"] for i in data["flaky"]], [[FAILED_IN]])
         # A run whose steps really could not run is recorded so in the ledger, and stays out of the rule.
         unchecked = [{"expected": "home visible", "observed": "not run", "passed": False, "outcome": "not_checked"}]
-        code, data = self.check(history_registry(), both(earlier_failure(assertions=unchecked), snapshot))
+        code, data = self.check(history_registry(), both(earlier_failure(assertions=unchecked, command=quick_check_command("t/F1.test.js")), snapshot))
         self.assertEqual((code, data["verdict"], data["flaky"]), (0, "READY", []), data)
 
     def snapshot(self, root):
@@ -1608,7 +1631,7 @@ class FlakyGateTest(unittest.TestCase):
         # Written before the ledger recorded not_checked: the untouched receipt decides, as it did then.
         unchecked = [{"expected": "home visible", "observed": "not run", "passed": False, "outcome": "not_checked"}]
         old = self.edit_ledger(lambda line: line.pop("not_checked", None))
-        code, data = self.check(history_registry(), both(earlier_failure(assertions=unchecked), self.snapshot, old))
+        code, data = self.check(history_registry(), both(earlier_failure(assertions=unchecked, command=quick_check_command("t/F1.test.js")), self.snapshot, old))
         self.assertEqual((code, data["verdict"], data["flaky"]), (0, "READY", []), data)
 
     def test_a_pruned_failure_kept_by_the_ledger_still_counts(self):
@@ -1733,6 +1756,8 @@ def failed_before_fix(root):
 # Under clickthrough-tests/, so that editing a test does not change the product fingerprint.
 TEST = "clickthrough-tests/F1.py"
 OTHER_TEST = "clickthrough-tests/F2.py"
+# A READY that rests on a person's approval of a changed regression test names it (approver and date).
+APPROVED_REGRESSION = f"READY (regression test of B001 (F1 {TEST}) approved by Dana Lee on 2026-01-03)"
 
 
 def proven_registry():
@@ -1792,7 +1817,8 @@ class ChangedRegressionTestGateTest(unittest.TestCase):
         code, out = self.check(later_run(content="assert True  # weakened\n"))
         self.assertEqual(code, 2, out)
         self.assertEqual(self.verdict(out), "CANNOT TELL (regression test changed since the fix was proven, not approved "
-                                            f"by a person: B001 F1 {TEST})")
+                                            f"by a person: B001 F1 {TEST}; a person who reviewed the change approves it "
+                                            "with ct-approve.py test FLOW --by NAME)")
         self.assertIn(f"WARN  bug B001: regression test {TEST} of flow F1 differs from the test that ran in run r1. The "
                       "gate cannot judge whether the new assertions are sound: have a person review the change and approve "
                       "it (ct-approve.py test F1 --by WHO); restoring an older version does not clear it, because runs on "
@@ -1807,7 +1833,7 @@ class ChangedRegressionTestGateTest(unittest.TestCase):
 
     def test_a_persons_approval_of_this_content_lets_it_through_and_is_printed(self):
         code, out = self.check(later_run(content="assert total == 90  # rewritten\n"), approve_test())
-        self.assertEqual((code, self.verdict(out)), (0, "READY"), out)
+        self.assertEqual((code, self.verdict(out)), (0, APPROVED_REGRESSION), out)
         self.assertIn(f"WARN  bug B001: regression test {TEST} of flow F1 differs from the test that ran in run r1; Dana "
                       "Lee approved this test content on 2026-01-03. The gate cannot judge whether the new assertions are "
                       "sound", out)
@@ -1823,7 +1849,8 @@ class ChangedRegressionTestGateTest(unittest.TestCase):
         data = json.loads(out)
         self.assertEqual(data["regression_tests_changed"], [
             {"bug": "B001", "flow": "F1", "test_file": TEST, "proving_test_file": TEST, "run": "r1",
-             "status": "changed", "approved_by": None, "approved_on": None}])
+             "status": "changed", "approved_by": None, "approved_on": None, "imports_changed_files": [],
+             "imports_unrecorded_in": []}])
 
 
 class FixedBugBackGateTest(unittest.TestCase):
@@ -1846,6 +1873,79 @@ class FixedBugBackGateTest(unittest.TestCase):
         data = json.loads(out)
         self.assertEqual(list(data["fixed_bugs_back"]), ["B001"])
         self.assertEqual(data["failing_flows"], ["F1"])
+
+    def test_an_accepted_suite_command_never_covers_a_flow_with_a_failure_on_record(self):
+        def suite(root):
+            path = root / ".clickthrough/runs/r1/evidence/F1/result.json"
+            receipt = json.loads(path.read_text())
+            receipt.update(command=["python3", "suite.py"], test_file_in_command=False, suite_command=True)
+            atomic_json(path, receipt)
+        # F1 failed in r0 on an older product (no bug entry), then passed in r1 through a suite command.
+        for bugs, hooks in (([], (failed_before_fix, suite)), ([fixed_bug()], (suite,))):
+            with self.subTest(bugs=bool(bugs)):
+                code, out = self.run_check(proven_registry(), bugs=bugs, files=("README.md", TEST), mutate=both(*hooks),
+                                           extra_args=("--require-ready", "--accept-suite-command"))
+                self.assertEqual(code, 2, out)
+                self.assertEqual(self.verdict(out), "CANNOT TELL (suite-command passes of flows with a failure on record "
+                                 "or a fixed bug, which --accept-suite-command does not cover: F1; rerun them with the "
+                                 "test file in the command)")
+        # With no failure on record and no fixed bug, the accepted suite command counts, and says so.
+        code, out = self.run_check(proven_registry(), files=("README.md", TEST), mutate=suite,
+                                   extra_args=("--require-ready", "--accept-suite-command"))
+        self.assertEqual(code, 0, out)
+        self.assertIn("accepted with --accept-suite-command", self.verdict(out))
+
+    def test_a_fixed_bug_that_came_back_exits_with_the_not_ready_code_even_before_triage(self):
+        # The flow failed again and nobody classified it yet: the data has errors, but the verdict line says
+        # NOT READY, so --require-ready exits 2 as the exit-code table says, never 1.
+        failed_again = later_run(status="fail")
+        code, out = self.run_check(proven_registry(), bugs=[fixed_bug()], files=("README.md", TEST),
+                                   mutate=both(failed_before_fix, failed_again), extra_args=("--require-ready",))
+        self.assertIn("ERROR F1: fail needs a failure_class", out)
+        self.assertEqual((code, self.verdict(out)), (2, "NOT READY (a bug marked fixed has come back: B001)"), out)
+        code, out = self.run_check(proven_registry(), bugs=[fixed_bug()], files=("README.md", TEST),
+                                   mutate=both(failed_before_fix, failed_again))
+        self.assertEqual(code, 1, out)  # without --require-ready, invalid data is exit 1
+
+    def test_a_pass_on_another_product_is_not_called_flaky(self):
+        # r0 failed on the product as it is now; r1, the pass on record, ran on another (the fixed) product and
+        # nothing was rerun. The flow is stale, not flaky, and r1 is not named as a pass on this product.
+        def reverted(root):
+            earlier_failure()(root)
+            ct = root / ".clickthrough/runs"
+            for path in (ct / "r1/run.json", ct / "r1/evidence/F1/result.json"):
+                atomic_json(path, dict(json.loads(path.read_text()), product_sha256="1" * 64))
+        code, out = self.run_check(proven_registry(), bugs=[fixed_bug()], files=("README.md", TEST), mutate=reverted,
+                                   extra_args=("--require-ready",))
+        self.assertNotIn("flaky", out)
+        self.assertIn("ERROR F1: stale result; product content changed", out)
+        self.assertIn("WARN  F1: this product matches one on which the flow failed before bug B001 was fixed "
+                      f"({FAILED_IN}), so the fix may have been undone", out)
+
+    def test_one_receipt_is_never_named_as_both_the_failure_and_the_pass(self):
+        # The ledger recorded r1's receipt as a failure; it now reads as a pass. That is an error, not flaky.
+        def relabelled(root):
+            earlier_failure(run_id="r1", attempt="F1")(root)
+            subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "ct-history.py"), "--project", str(root),
+                            "snapshot"], check=True, capture_output=True)
+            path = root / ".clickthrough/runs/r1/evidence/F1/result.json"
+            receipt = json.loads(path.read_text())
+            receipt.update(status="pass", exit_code=0, assertions=[dict(a, passed=True) for a in receipt["assertions"]])
+            atomic_json(path, receipt)
+        code, out = self.run_check(proven_registry(), files=("README.md", TEST), mutate=relabelled,
+                                   extra_args=("--require-ready",))
+        self.assertNotIn("flaky", out)
+        self.assertIn("ERROR F1: its receipt .clickthrough/runs/r1/evidence/F1/result.json reads as a pass, but the run "
+                      "history or the assertions its test wrote record it as a failure; rerun the flow", out)
+        self.assertEqual(code, 1, out)
+
+    def test_the_run_that_found_a_bug_does_not_prove_its_fix(self):
+        bug = fixed_bug(found_in={"run": "r1", "commit": "x"})
+        code, out = self.run_check(proven_registry(), bugs=[bug], files=("README.md", TEST), mutate=failed_before_fix,
+                                   extra_args=("--require-ready",))
+        self.assertIn("ERROR bug B001: fixed_in.run 'r1' is the run that found the bug (found_in.run), which cannot "
+                      "prove its fix", out)
+        self.assertEqual(code, 1, out)
 
     def test_a_product_back_in_a_state_that_failed_before_the_fix_stays_flaky_and_is_warned_about(self):
         def reverted(root):
@@ -1904,10 +2004,94 @@ class LowerPriorityFailureTest(unittest.TestCase):
         reg = copy.deepcopy(BASE)
         reg["flows"].append(dict(copy.deepcopy(P1_FLOW), status="fail", failure_class="SOFTWARE_BUG", finding="no error shown"))
         code, out = self.run_check(reg, files=TWO_TESTS, extra_args=("--require-ready",))
-        self.assertEqual((code, self.verdict(out)), (0, "READY (1 lower-priority flow failing: F2)"), out)
+        self.assertEqual((code, self.verdict(out)), (0, "READY (1 lower-priority flow failing: F2, under the plan approved by fixture "
+                                                     "approver on 2026-01-01)"), out)
         code, out = self.run_check(reg, files=TWO_TESTS, extra_args=("--json",))
         data = json.loads(out)
-        self.assertEqual((data["verdict"], data["failing_flows"]), ("READY (1 lower-priority flow failing: F2)", ["F2"]))
+        self.assertEqual((data["verdict"], data["failing_flows"]),
+                         ("READY (1 lower-priority flow failing: F2, under the plan approved by fixture approver on "
+                          "2026-01-01)", ["F2"]))
+
+
+    def test_the_accept_suite_command_help_names_both_exceptions(self):
+        # The code (history_keyed) excludes the flows of a bug marked fixed too, failure on record or not.
+        for script in ("ct-check.py", "ct-github.py", "ct-summary.py"):
+            with self.subTest(script=script):
+                out = subprocess.run([sys.executable, os.path.join(ROOT, "scripts", script), "--help"],
+                                     capture_output=True, text=True)
+                text = " ".join(out.stdout.split())
+                start = text.rindex("--accept-suite-command")
+                self.assertIn("failure on record", text[start:start + 400])
+                self.assertIn("bug marked fixed", text[start:start + 400])
+
+    def test_a_severity_lowered_below_blocking_since_a_snapshot_is_named(self):
+        reg = copy.deepcopy(BASE)
+        reg["flows"].append(dict(copy.deepcopy(P1_FLOW), status="fail", failure_class="SOFTWARE_BUG",
+                                 finding="no error shown", bug="B7"))
+        bug = {"id": "B7", "title": "no error shown", "severity": "high", "status": "open", "how_known": "ran",
+               "proof": ["README.md"], "flows": ["F2"]}
+
+        def snapshot_then_lower(root):
+            out = subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "ct-history.py"), "snapshot", "--json"],
+                                 cwd=root, capture_output=True, text=True)
+            self.assertEqual(out.returncode, 0, out.stderr)
+            self.assertTrue(json.loads(out.stdout)["bug_severities_recorded"], out.stdout)
+            edit_bug(lambda data: data["bugs"][0].update(severity="low"))(root)
+        code, out = self.run_check(reg, bugs=[bug], files=TWO_TESTS, mutate=snapshot_then_lower,
+                                   extra_args=("--json", "--require-ready"))
+        data = json.loads(out)
+        self.assertEqual(code, 0, data)
+        self.assertRegex(data["verdict"], r"^READY \(bug B7 lowered from high to low since the ledger snapshot of "
+                                          r"\d{4}-\d{2}-\d{2}; 1 lower-priority flow failing: F2, under the plan "
+                                          r"approved by fixture approver on 2026-01-01\)$")
+        self.assertEqual([(d["bug"], d["from"], d["to"]) for d in data["severity_lowered"]], [("B7", "high", "low")])
+        # Without a snapshot that recorded it as high, there is nothing on record to name.
+        code, out = self.run_check(reg, bugs=[dict(bug, severity="low")], files=TWO_TESTS,
+                                   extra_args=("--json", "--require-ready"))
+        self.assertEqual(json.loads(out)["severity_lowered"], [])
+
+    def test_a_blocking_bug_re_filed_under_a_new_id_or_deleted_is_named(self):
+        reg = copy.deepcopy(BASE)
+        reg["flows"].append(dict(copy.deepcopy(P1_FLOW), status="fail", failure_class="SOFTWARE_BUG",
+                                 finding="no error shown", bug="B7"))
+        bug = {"id": "B7", "title": "no error shown", "severity": "high", "status": "open", "how_known": "ran",
+               "proof": ["README.md"], "flows": ["F2"]}
+
+        def snapshot_then(change):
+            def mutate(root):
+                out = subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "ct-history.py"), "snapshot"],
+                                     cwd=root, capture_output=True, text=True)
+                self.assertEqual(out.returncode, 0, out.stderr)
+                edit_bug(change)(root)
+                path = root / ".clickthrough/flows.yaml"
+                data = yaml.safe_load(path.read_text())
+                data["flows"][1]["bug"] = "B8"
+                path.write_text(yaml.safe_dump(data))
+            return mutate
+        refile = snapshot_then(lambda data: data["bugs"][0].update(id="B8", severity="low"))
+        code, out = self.run_check(reg, bugs=[bug], files=TWO_TESTS, mutate=refile, extra_args=("--json", "--require-ready"))
+        data = json.loads(out)
+        self.assertEqual(code, 0, data)
+        self.assertRegex(data["verdict"], r"^READY \(not in bugs\.yaml, recorded as blocking in the ledger: B7 \(high, "
+                                          r"open, snapshot of \d{4}-\d{2}-\d{2}\); 1 lower-priority flow failing: F2")
+        self.assertEqual([v["bug"] for v in data["vanished_from_registry"]["bugs"]], ["B7"])
+        self.assertTrue(any(w.startswith("bug B7 is not in bugs.yaml, but the ledger snapshot") for w in data["warnings"]))
+
+    def test_a_flow_that_failed_on_record_and_is_gone_from_flows_yaml_is_named(self):
+        def renamed(root):
+            ct = root / ".clickthrough/runs"
+            atomic_json(ct / "r0/run.json", dict(json.loads((ct / "r1/run.json").read_text()), run_id="r0",
+                                                 product_sha256="0" * 64))
+            receipt = json.loads((ct / "r1/evidence/F1/result.json").read_text())
+            receipt.update(run_id="r0", flow_id="F9", status="fail", exit_code=1, recorded_at="2025-12-31T00:00:00Z",
+                           assertions=copy.deepcopy(FAILED_ASSERTIONS), product_sha256="0" * 64)
+            atomic_json(ct / "r0/evidence/a1/result.json", receipt)
+        code, out = self.run_check(proven_registry(), files=("README.md", TEST), mutate=renamed,
+                                   extra_args=("--json", "--require-ready"))
+        data = json.loads(out)
+        self.assertEqual(code, 0, data)
+        self.assertEqual(data["verdict"], "READY (not in flows.yaml, failed on record: F9 (run r0))", data)
+        self.assertEqual(data["vanished_from_registry"]["flows"], [{"flow": "F9", "run": "r0"}])
 
 
 class LedgerHistoryTest(unittest.TestCase):
@@ -1987,7 +2171,8 @@ class RegressionBaselineTest(unittest.TestCase):
     def assert_blocked(self, code, out):
         self.assertEqual(code, 2, out)
         self.assertEqual(self.verdict(out), "CANNOT TELL (regression test changed since the fix was proven, not approved "
-                                            f"by a person: B001 F1 {TEST})")
+                                            f"by a person: B001 F1 {TEST}; a person who reviewed the change approves it "
+                                            "with ct-approve.py test FLOW --by NAME)")
 
     def test_fixed_in_pointed_at_the_rerun_of_a_weakened_test_does_not_hide_it(self):
         bug = fixed_bug(fixed_in={"commit": "x", "run": "r2"})
@@ -2035,7 +2220,7 @@ class RegressionBaselineTest(unittest.TestCase):
         self.assertIn(f"the shared test helpers that regression test {TEST} of flow F1 may use differ from those of "
                       "run r1", out)
         code, out = self.check(fixed_bug(), failed_before_fix, weaken, later_run(), approve_test(), files=files)
-        self.assertEqual((code, self.verdict(out)), (0, "READY"), out)
+        self.assertEqual((code, self.verdict(out)), (0, APPROVED_REGRESSION), out)
         # An approval given before the helper changed does not cover it.
         code, out = self.check(fixed_bug(), failed_before_fix, approve_test(), weaken, later_run(), files=files)
         self.assertEqual(code, 2, out)
@@ -2086,7 +2271,8 @@ class RecordedHistoryTest(unittest.TestCase):
         code, out = self.run_check(proven_registry(), bugs=[fixed_bug()], files=("README.md", TEST),
                                    mutate=both(failed_before_fix,
                                                earlier_failure(run_id="r2", recorded_at="2026-01-02T00:00:00Z",
-                                                               assertions=unchecked),
+                                                               assertions=unchecked,
+                                                               command=quick_check_command(TEST)),
                                                later_run(run_id="r3", recorded_at="2026-01-03T00:00:00Z")),
                                    extra_args=("--require-ready",))
         # The gate still blocks this input elsewhere (the fix proof); it must not say the bug came back.
@@ -2097,7 +2283,7 @@ class RecordedHistoryTest(unittest.TestCase):
 HISTORY = os.path.join(ROOT, "scripts", "ct-history.py")
 UNCHECKED = [{"expected": "home visible", "observed": "server did not start", "passed": False, "outcome": "not_checked"}]
 REGRESSION_BLOCK = ("CANNOT TELL (regression test changed since the fix was proven, not approved by a person: "
-                    f"B001 F1 {TEST})")
+                    f"B001 F1 {TEST}; a person who reviewed the change approves it with ct-approve.py test FLOW --by NAME)")
 
 
 def snapshot(root):
@@ -2167,12 +2353,13 @@ class HistoryKeyedRegressionTest(unittest.TestCase):
                                        edit_bug(change))
                 self.assertEqual(code, 2, out)
                 self.assertRegex(self.verdict(out), r"^CANNOT TELL \((regression )?test changed .*F1 "
-                                 + TEST.replace(".", r"\.") + r"\)$")
+                                 + TEST.replace(".", r"\.") + r"; a person who reviewed the change approves it with "
+                                 r"ct-approve\.py test FLOW --by NAME\)$")
 
     def test_a_p0_flow_that_failed_then_passed_with_a_weakened_test_needs_a_person(self):
         code, out = self.check(None, failed_on("r0", "2025-12-31T00:00:00Z"), later_run(content=self.WEAKENED))
         self.assertEqual((code, self.verdict(out)), (2, "CANNOT TELL (test changed since its flow failed, not approved "
-                                                         f"by a person: F1 {TEST})"), out)
+                                                         f"by a person: F1 {TEST}; a person who reviewed the change approves it with ct-approve.py test FLOW --by NAME)"), out)
         self.assertIn(f"WARN  test {TEST} of flow F1 differs from the test that ran in run r1, and a failure of F1 is on "
                       "record", out)
 
@@ -2229,7 +2416,7 @@ class ObservedFailureTest(unittest.TestCase):
         for severity in ("medium", "high"):
             with self.subTest(severity):
                 code, out = self.check(fixed_bug(severity=severity), failed_before_fix,
-                                       failed_on("r2", "2026-01-02T00:00:00Z", assertions=UNCHECKED),
+                                       failed_on("r2", "2026-01-02T00:00:00Z", assertions=UNCHECKED, command=quick_check_command(TEST)),
                                        later_run(run_id="r3", recorded_at="2026-01-03T00:00:00Z"), snapshot, prune_r2)
                 self.assertNotIn("has come back", out)
                 self.assertEqual((code, self.verdict(out)), (0, "READY"), out)
@@ -2238,7 +2425,7 @@ class ObservedFailureTest(unittest.TestCase):
         for fixed_in in ("r1", "r3"):
             with self.subTest(fixed_in):
                 code, out = self.check(fixed_bug(fixed_in={"commit": "x", "run": fixed_in}), failed_before_fix,
-                                       failed_on("r2", "2026-01-02T00:00:00Z", assertions=UNCHECKED),
+                                       failed_on("r2", "2026-01-02T00:00:00Z", assertions=UNCHECKED, command=quick_check_command(TEST)),
                                        later_run(run_id="r3", recorded_at="2026-01-03T00:00:00Z"))
                 self.assertNotIn("also failed on the product that passed", out)
                 self.assertNotIn("passed after failing on the same product", out)
@@ -2355,7 +2542,7 @@ class GateAndHistoryAgreeTest(unittest.TestCase):
     def test_an_approved_test_change_is_not_test_changed_in_either(self):
         gate, verdict, code, out = self.history(failed_before_fix, later_run(content="assert total == 90\n"),
                                                 approve_test(), fail_on="test_changed")
-        self.assertEqual((gate, verdict), (0, "READY"))
+        self.assertEqual((gate, verdict), (0, APPROVED_REGRESSION))
         self.assertEqual(code, 0, out)
         self.assertIn("Dana Lee approved this test content", out)
 
@@ -2408,10 +2595,12 @@ class NotCheckedRecordTest(unittest.TestCase):
         return code, json.loads(out)
 
     def relabel(self, root):
+        # A rerun through the quick check that could not run a step (the only command whose word is taken).
         receipt = json.loads((root / self.CURRENT).read_text())
         for a in receipt["assertions"]:
             if not a["passed"]:
                 a["outcome"] = "not_checked"
+        receipt["command"] = quick_check_command(receipt["test_file"])
         atomic_json(root / self.CURRENT, receipt)
 
     @staticmethod
@@ -2545,7 +2734,7 @@ class ApproveSeveralTestsTest(unittest.TestCase):
         code, out = self.check(self.approve("--all-changed", seen=seen))
         self.assertEqual(seen["code"], 0, seen["out"])
         self.assertIn(f"test of F1 approved by Dana Lee on 2026-01-03: {TEST}", seen["out"])
-        self.assertEqual((code, self.verdict(out)), (0, "READY"), out)
+        self.assertEqual((code, self.verdict(out)), (0, APPROVED_REGRESSION), out)
 
     def test_several_ids_are_approved_together_or_not_at_all(self):
         seen = {}
@@ -2557,9 +2746,27 @@ class ApproveSeveralTestsTest(unittest.TestCase):
         seen = {}
         code, out = self.check(self.approve("F1", "F1", seen=seen))
         self.assertEqual((seen["code"], list(seen["tests"])), (0, ["F1"]), seen["out"])
-        self.assertEqual((code, self.verdict(out)), (0, "READY"), out)
+        self.assertEqual((code, self.verdict(out)), (0, APPROVED_REGRESSION), out)
 
     def test_ids_and_all_changed_are_not_given_together(self):
         seen = {}
         self.check(self.approve("F1", "--all-changed", seen=seen))
         self.assertEqual(seen["code"], 2, seen["out"])
+
+
+class ProtectedVerdictWordingTest(unittest.TestCase):
+    """What the verdict says about a held regression test: when the change happened, and the next step."""
+
+    def test_changed_imports_are_dated_from_the_failure_not_the_proof(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("ct_check_wording", os.path.join(ROOT, "scripts", "ct-check.py"))
+        check = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(check)
+        held = {"bug": "B002", "flow": "F2", "test_file": "clickthrough-tests/F2.py", "status": "imports_changed",
+                "approved_by": None, "imports_changed_files": ["store.py"]}
+        # The imported files are compared with those of the failing run: in an honest fix they changed before the
+        # fix was proven, so the verdict must not say "since the fix was proven".
+        self.assertEqual(check.protected_verdict("READY", [], [held]),
+                         "CANNOT TELL (files a regression test imports changed since its flow failed, not approved by a "
+                         "person: B002 F2 clickthrough-tests/F2.py imports store.py; a person who reviewed the change "
+                         "approves it with ct-approve.py test FLOW --by NAME)")

@@ -21,10 +21,16 @@ Follow `.clickthrough/guide.md`. Log each step in `decisions.md`.
 - Before the verdict, get the evidence reviewed by a session that is not
   this one: `.clickthrough/bin/ct-review.py packet --kind evidence --out
   .clickthrough/runs/<run>/review/evidence`, then `ct-review.py launch
-  --packet <dir>` and `ct-review.py record` (see `docs/fresh-review.md`).
+  --packet <dir> --reviewer "<adapter command>" --max-cost-usd N`, which runs
+  the reviewer and records its findings (see `docs/fresh-review.md`). Without
+  `--reviewer`, `launch` only prints how to hand the packet over, and the
+  findings are then recorded by hand with `ct-review.py record`.
   `ct-check.py` blocks READY while a critical or high review finding is open,
   and says "no current independent review on record" when there is none for
-  this product and `flows.yaml` (`--require-review` makes that block READY).
+  this product and `flows.yaml`. `--require-review` makes that block READY,
+  and counts only a review `launch` recorded by running a reviewer that lists
+  what it examined: a review recorded by hand counts only with
+  `--accept-self-reported-review`, which READY then names.
   `ct-review.py status` lists every finding. You close one with
   `ct-review.py resolve --finding <review>:<id> --change "<what changed>"`,
   or with `ct-review.py accept --finding <review>:<id> --by "<who>" --reason "<why>"`
