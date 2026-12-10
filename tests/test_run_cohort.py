@@ -180,11 +180,12 @@ class CohortTest(unittest.TestCase):
         requests = [json.loads(line) for line in raw.splitlines() if line.strip()]
         said = json.dumps([{k: v for k, v in request.items() if k != 'workspace'} for request in requests])
         # The answer-key wording, as the contamination audit reads it: what each planted problem does
-        # to a user (sample-app-hard.md) and what each change set breaks (change-sets.md), and the
-        # identifiers (change-set ids, key file names) an agent is never given.
+        # to a user (first-audit keys) and what each change set breaks (change-set keys) in every
+        # registered project, and the identifiers (change-set ids, key file names) an agent is never given.
         cells, identifiers = AUDIT.key_material(AUDIT.load_config(None, ROOT))
         labels = {label.split()[0] for label, _, _ in cells}
-        self.assertEqual(labels, {'sample-app-hard.md', 'change-sets.md'})  # both keys were read
+        self.assertEqual(labels, set(AUDIT.KEY_ROLES))  # every key was read
+        self.assertIn('sample-app-hard.md', labels)
         self.assertGreaterEqual(len(cells), 25)
         heard = AUDIT.Words(said)
         for label, text, words in cells:
