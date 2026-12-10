@@ -258,7 +258,8 @@ jobs:
           esac
           git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null \
             || not_classified "The base commit is not in this clone (the checkout needs fetch-depth 0)."
-          python3 -c 'import yaml' 2>/dev/null || python3 -m pip install --quiet 'PyYAML>=6.0,<7' \
+          # -P keeps this checkout off sys.path: a yaml.py or pip.py from the pull request must not run.
+          python3 -P -c 'import yaml' 2>/dev/null || python3 -P -m pip install --quiet 'PyYAML>=6.0,<7' \
             || not_classified "Could not install PyYAML, which ct-risk.py needs."
           # The tools as the base branch has them, so the pull request cannot quieten them.
           bin="$RUNNER_TEMP/ct-risk-bin"

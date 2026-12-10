@@ -81,7 +81,7 @@ class ExecutionTests(unittest.TestCase):
         self.git('commit', '-qm', message)
         return self.git('rev-parse', 'HEAD')
 
-    def run_step(self, base=None):
+    def run_step(self, base=None, pythonpath=None):
         bindir = self.tmp / 'bin'
         bindir.mkdir(exist_ok=True)
         shim = bindir / 'python3'
@@ -97,6 +97,8 @@ class ExecutionTests(unittest.TestCase):
         env = {k: v for k, v in os.environ.items() if not k.startswith(('CT_', 'GITHUB_'))}
         env.update(PATH=str(bindir) + os.pathsep + os.environ['PATH'], RUNNER_TEMP=str(runner_temp),
                    GITHUB_STEP_SUMMARY=str(summary), BASE_SHA=self.base if base is None else base)
+        if pythonpath:
+            env['PYTHONPATH'] = str(pythonpath)
         done = subprocess.run(['bash', '--noprofile', '--norc', '-eo', 'pipefail', str(script)], cwd=self.root,
                               env=env, text=True, capture_output=True, timeout=120)
         return done.returncode, done.stdout + done.stderr, summary.read_text()
@@ -128,6 +130,30 @@ class ExecutionTests(unittest.TestCase):
         self.assertEqual(code, 0, log)
         self.assertIn('package-lock.json', summary)
         self.assertIn('.clickthrough/bin/ct-risk.py', summary)   # audit-policy: the tools themselves changed
+
+    def test_modules_in_the_checkout_are_never_imported(self):
+        # The step runs in the pull request's checkout, so `-c` and `-m` must not look for modules there.
+        # A runner without PyYAML is stood in for by a yaml on PYTHONPATH that only a stand-in pip removes.
+        base = self.git('rev-parse', 'HEAD')
+        for name in ('yaml.py', 'pip.py', 'pip/__main__.py'):
+            with self.subTest(name=name):
+                self.git('reset', '-q', '--hard', base)
+                ran = self.tmp / 'pr-code-ran'
+                self.write(name, 'open(%r, "w").close()\nraise SystemExit(0)\n' % str(ran))
+                self.write('package-lock.json', '{}\n')
+                self.commit()
+                runner = self.tmp / 'runner-site'
+                runner.mkdir(exist_ok=True)
+                installed = self.tmp / 'installed'
+                installed.unlink(missing_ok=True)
+                (runner / 'yaml.py').write_text('raise ImportError("PyYAML is not installed")\n')
+                (runner / 'pip.py').write_text('import os\nos.remove(%r)\nopen(%r, "w").close()\n'
+                                               % (str(runner / 'yaml.py'), str(installed)))
+                code, log, summary = self.run_step(pythonpath=runner)
+                self.assertFalse(ran.exists(), log)
+                self.assertTrue(installed.exists(), log)
+                self.assertEqual(code, 0, log)
+                self.assertIn('package-lock.json', summary)
 
     def test_names_from_the_pull_request_never_become_workflow_commands(self):
         self.write('src/billing/::error title=forged::x.py', 'x\n')
