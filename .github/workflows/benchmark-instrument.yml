@@ -1,28 +1,46 @@
 name: benchmark answer keys
-# Proves that the hidden answer keys still match sample-app-hard and the change
-# sets: every planted problem still shows, every "works" item still works, and
-# each change set changes exactly the probes its key names. A change to the app
-# or a patch that silently invalidates a key fails here.
+# Proves that the hidden answer keys still match the benchmark projects and their
+# change sets: every planted problem still shows, every "works" item still works,
+# and each change set changes exactly the probes its key names. A change to an app
+# or a patch that silently invalidates a key fails here. Every project registered
+# in experiment/projects/ has its two verify scripts run below.
 #
-# It spends nothing: no model, no API key, no secret. Node runs the app and the
-# probes; Playwright drives a local Chromium.
+# It spends nothing: no model, no API key, no secret. Node runs the apps and the
+# probes; Playwright drives a local Chromium; python3 and git (on the runner image)
+# build the change-set workspaces with experiment/make-workspace.py.
 #
-# Runs only when the app, the experiment folder or this file changes. A workflow
-# skipped by a paths filter leaves its checks "Pending", so do not make this job a
-# required check:
+# The work is split into jobs that run side by side, each well inside its time
+# limit: the first-audit verifiers that drive a browser share one Playwright
+# install, and each long change-set verifier has its own job.
+#
+# Runs only when an app, the experiment folder or this file changes. A workflow
+# skipped by a paths filter leaves its checks "Pending", so do not make these jobs
+# required checks:
 # https://docs.github.com/en/actions/using-workflows/triggering-a-workflow#example-including-paths
 # workflow_dispatch runs it by hand once this file is on the default branch:
 # https://docs.github.com/en/actions/writing-workflows/choosing-when-your-workflow-runs/events-that-trigger-workflows#workflow_dispatch
 on:
   pull_request:
     paths:
+      - 'sample-app/**'
       - 'sample-app-hard/**'
+      - 'sample-api/**'
+      - 'sample-cli/**'
+      - 'sample-ai/**'
       - 'experiment/**'
+      - 'scripts/ct-trace.py'
+      - 'scripts/ct_core.py'
       - '.github/workflows/benchmark-instrument.yml'
   push:
     paths:
+      - 'sample-app/**'
       - 'sample-app-hard/**'
+      - 'sample-api/**'
+      - 'sample-cli/**'
+      - 'sample-ai/**'
       - 'experiment/**'
+      - 'scripts/ct-trace.py'
+      - 'scripts/ct_core.py'
       - '.github/workflows/benchmark-instrument.yml'
   workflow_dispatch:
 
@@ -32,20 +50,24 @@ permissions:
   contents: read
 
 jobs:
-  answer-keys:
+  first-audits-in-a-browser:
     runs-on: ubuntu-24.04  # Playwright 1.58 has no Chromium build for newer images
-    timeout-minutes: 30
+    timeout-minutes: 20
     steps:
       # Actions are pinned to full commit SHAs; the tag each SHA was resolved from is in the comment.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # node:sqlite without a flag needs Node 22.13 or later (sample-app-hard/package.json engines).
+      # node:sqlite without a flag needs Node 22.13 or later (each app's package.json engines).
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
-      - name: Change sets - each changes exactly the probes its key names (about 10 minutes)
-        run: node experiment/answer-key/verify-change-sets.js
+      # verify-sample-ai.js checks the assistant's traces with scripts/ct-trace.py, which reads its rules with PyYAML.
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.11'
+      - name: Install PyYAML
+        run: pip install 'PyYAML>=6.0,<7'
       - name: Install Playwright for Node and Chromium
         # The same Playwright version as templates/browser-requirements.txt, outside the checkout.
         run: |
@@ -55,3 +77,69 @@ jobs:
         env:
           VERIFY_CHANNEL: chromium  # Playwright's own Chromium, not a Google Chrome on the runner
         run: NODE_PATH="$RUNNER_TEMP/pw/node_modules" node experiment/answer-key/verify-sample-app-hard.js
+      - name: sample-app - every planted problem shows, every working item works
+        env:
+          VERIFY_CHANNEL: chromium
+        run: NODE_PATH="$RUNNER_TEMP/pw/node_modules" node experiment/answer-key/verify-sample-app.js
+      - name: sample-ai - every planted problem shows, every working item works
+        env:
+          VERIFY_CHANNEL: chromium
+        run: NODE_PATH="$RUNNER_TEMP/pw/node_modules" node experiment/answer-key/verify-sample-ai.js
+
+  helpline-change-sets:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+      - name: sample-app-hard change sets and ladder - each changes exactly the probes its key names (about 15 minutes)
+        run: node experiment/answer-key/verify-change-sets.js
+
+  stockroom:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+      - name: sample-api - every planted problem shows, every working item works
+        run: node experiment/answer-key/verify-sample-api.js
+      - name: sample-api change sets - each changes exactly the probes its key names (about 12 minutes)
+        run: node experiment/answer-key/verify-sample-api-change-sets.js
+
+  deskmate-change-sets:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+      - name: sample-ai change sets and ladder - each changes exactly the probes its key names (about 15 minutes)
+        run: node experiment/answer-key/verify-sample-ai-change-sets.js
+
+  tasklet-and-tally:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+      - name: sample-app change sets and ladder - each changes exactly the probes its key names (about 2 minutes)
+        run: node experiment/answer-key/verify-sample-app-change-sets.js
+      - name: sample-cli - every planted problem shows, every working item works
+        run: node experiment/answer-key/verify-sample-cli.js
+      - name: sample-cli change sets and ladder - each changes exactly the probes its key names (about 3 minutes)
+        run: node experiment/answer-key/verify-sample-cli-change-sets.js

@@ -1,4 +1,5 @@
-"""The answer-key workflow runs both verifiers when the app or experiment changes, and spends nothing."""
+"""The answer-key workflow runs every registered project's verifiers when an app or the experiment changes,
+and spends nothing."""
 import json
 import re
 import unittest
@@ -8,7 +9,10 @@ import yaml
 
 ROOT = Path(__file__).resolve().parent.parent
 WORKFLOW = ROOT / ".github" / "workflows" / "benchmark-instrument.yml"
-VERIFIERS = ("experiment/answer-key/verify-change-sets.js", "experiment/answer-key/verify-sample-app-hard.js")
+PROJECTS = [json.loads(p.read_text(encoding="utf-8")) for p in sorted((ROOT / "experiment" / "projects").glob("*.json"))]
+# Every verify script the registry names, and those that need Playwright (named with NODE_PATH there).
+VERIFIERS = [w for e in PROJECTS for c in e["verify"] for w in c.split() if w.startswith("experiment/answer-key/")]
+BROWSER = [c.split()[-1] for e in PROJECTS for c in e["verify"] if c.startswith("NODE_PATH=")]
 
 
 class BenchmarkWorkflowTests(unittest.TestCase):
@@ -22,7 +26,8 @@ class BenchmarkWorkflowTests(unittest.TestCase):
     def test_triggers_on_the_app_and_experiment_and_by_hand(self):
         for event in ("pull_request", "push"):
             paths = self.on[event]["paths"]
-            self.assertIn("sample-app-hard/**", paths)
+            for entry in PROJECTS:
+                self.assertIn(entry["app"] + "/**", paths)
             self.assertIn("experiment/**", paths)
         self.assertIn("workflow_dispatch", self.on)
 
@@ -32,11 +37,25 @@ class BenchmarkWorkflowTests(unittest.TestCase):
             self.assertLessEqual(job["timeout-minutes"], 30)
             self.assertNotIn("permissions", job)
 
-    def test_runs_both_verifiers_and_they_exist(self):
-        runs = " ".join(s.get("run", "") for job in self.doc["jobs"].values() for s in job["steps"])
+    def test_runs_every_registered_verifier_and_they_exist(self):
+        self.assertGreaterEqual(len(PROJECTS), 5)
+        self.assertEqual(len(VERIFIERS), 2 * len(PROJECTS))
+        runs = [s.get("run", "") for job in self.doc["jobs"].values() for s in job["steps"]]
         for script in VERIFIERS:
-            self.assertIn("node " + script, runs)
+            self.assertEqual(sum(1 for r in runs if r.endswith("node " + script)), 1, script)
             self.assertTrue((ROOT / script).is_file(), script)
+
+    def test_browser_verifiers_run_after_playwright_with_its_chromium(self):
+        self.assertGreaterEqual(len(BROWSER), 3)
+        for script in BROWSER:
+            jobs = [j for j in self.doc["jobs"].values() if any(s.get("run", "").endswith(script) for s in j["steps"])]
+            self.assertEqual(len(jobs), 1, script)
+            steps = jobs[0]["steps"]
+            names = [s.get("name", "") for s in steps]
+            at = next(i for i, s in enumerate(steps) if s.get("run", "").endswith(script))
+            self.assertLess(names.index("Install Playwright for Node and Chromium"), at)
+            self.assertIn('NODE_PATH="$RUNNER_TEMP/pw/node_modules"', steps[at]["run"])
+            self.assertEqual(steps[at].get("env", {}).get("VERIFY_CHANNEL"), "chromium")
 
     def test_spends_nothing(self):
         # No secrets, no model or API keys, no credentials kept in the checkout.
