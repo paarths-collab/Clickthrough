@@ -94,7 +94,8 @@ cycle reports `fingerprint_seconds`, so a slow repository is visible. Nested
 repositories and submodules are scanned with their own `git status`, up to three
 levels deep. An edit inside a repository nested deeper than that starts no cycle
 until something else changes. Outside Git there is no cheap scan: the full
-fingerprint is compared every 10 seconds by default (`--interval` changes it).
+fingerprint is compared every 10 seconds by default (`--interval` changes it),
+and the changed paths are named from each file's size and modification time.
 
 ## Tests that write into the project
 

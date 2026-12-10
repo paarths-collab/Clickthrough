@@ -12,11 +12,14 @@
           hide: [.env]                # sandbox-exec only: project paths the test may not read
 
 env-only gives the test only the listed variables (plus PATH HOME USER LANG LC_ALL TMPDIR TERM, and
-the runner's CT_* variables and PYTHONPYCACHEPREFIX). It hides no file and blocks no network.
+the runner's CT_* variables and PYTHONPYCACHEPREFIX). It hides no file and blocks no network, and a test
+can still read the other variables from the process that started it, ct.py included (for example with
+`ps eww`): only sandbox-exec closes that.
 
 sandbox-exec (macOS only) also runs the test under a generated sandbox profile: HOME and this user's
 temporary folders (as macOS names them, not TMPDIR) unreadable except `read:`, writes only to the evidence folder, a private TMPDIR and
-`write:`, the keychain, clipboard, LaunchServices and AppleEvents services denied, and outbound
+`write:`, the keychain, clipboard, LaunchServices and AppleEvents services denied, the command lines
+and environments of processes outside the sandbox unreadable, and outbound
 connections limited by `network:`. Before each test a small Python check runs under the same profile
 file and environment and must show each of these; if it cannot, nothing runs. The check runs
 python3, not the test.
@@ -119,6 +122,11 @@ def launch_lookup():
 '''
 # Commands that must fail inside: they read the keychain search list and the clipboard. Output is discarded.
 DENIED_COMMANDS = (('keychain', ['/usr/bin/security', 'list-keychains']), ('clipboard', ['/usr/bin/pbpaste']))
+# Another process's command line and environment (sysctl kern.procargs2, what `ps eww` reads) would hand the test what
+# env: withheld. macOS allows the read unless both rules deny it. The test's own processes stay readable.
+PROCESS_RULES = ('(deny sysctl-read (sysctl-name-prefix "kern.procargs"))',
+                 '(deny process-info-pidinfo)',
+                 '(allow process-info-pidinfo (target self) (target same-sandbox))')
 PROBE_HOST = '192.0.2.1'  # TEST-NET-1: never routed, so only a sandbox denial (EPERM) shows anything
 EPERM = 1
 BOOTSTRAP_NOT_PRIVILEGED = 1100
@@ -128,7 +136,7 @@ UNIX_SOCKETS_OPEN = ('Unix sockets, such as SSH, GPG or password-manager agents 
                      '(network: unrestricted)')
 NOT_ISOLATED_SANDBOX = [
     'other macOS services reached by message: only the keychain, clipboard, LaunchServices and AppleEvents ones are denied',
-    'command lines of your other processes',
+    'names and process ids of your other processes',
 ]
 UNSAFE_PATH = re.compile(r'["\\\x00-\x1f\x7f]')
 
@@ -378,6 +386,7 @@ def profile(plan, evidence, tmpdir):
         lines.append('(allow network-outbound)')
     lines.append('(deny mach-lookup ' + ' '.join(f'(global-name "{n}")' for n, _ in MACH_DENIED)
                  + ''.join(f' (global-name-prefix "{p}")' for p in MACH_DENIED_PREFIXES) + ')')
+    lines += PROCESS_RULES
     return '\n'.join(lines) + '\n'
 
 
@@ -440,6 +449,16 @@ for label, path in p['writes']:
         out['writes'][label] = 'written'
     except OSError as e:
         out['writes'][label] = errno.errorcode.get(e.errno, str(e.errno))
+# The parent is the process that started this check, which holds every variable the test is not given.
+# What is read is dropped unseen; only whether the read was refused goes out.
+try:
+    libc = ctypes.CDLL('/usr/lib/libSystem.B.dylib', use_errno=True)
+    mib = (ctypes.c_int * 3)(1, 49, os.getppid())  # CTL_KERN, KERN_PROCARGS2
+    size = ctypes.c_size_t(1 << 20)
+    failed = libc.sysctl(mib, 3, ctypes.create_string_buffer(size.value), ctypes.byref(size), None, 0)
+    out['parent_env'] = errno.errorcode.get(ctypes.get_errno(), str(ctypes.get_errno())) if failed else 'readable'
+except Exception as e:
+    out['parent_env'] = type(e).__name__
 print(json.dumps(out))
 '''
 
@@ -571,6 +590,12 @@ def judge(plan, params, observed):
         problems.append('the evidence folder or the private TMPDIR is not writable inside the sandbox')
     if not any('write' in p for p in problems):
         verified['writes'] = 'project denied; evidence folder and TMPDIR writable'
+    parent = observed.get('parent_env')
+    if parent != 'EPERM':
+        problems.append('the environment of the process that started the check, withheld variables included, is not '
+                        f'shown unreadable inside: reading it gave {parent!r}, not the sandbox\'s denial (EPERM)')
+    else:
+        verified['parent_environment'] = 'reading it (sysctl kern.procargs2): denied (EPERM)'
     return problems, verified
 
 

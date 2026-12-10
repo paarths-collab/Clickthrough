@@ -4,6 +4,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import shutil
 import signal
 import subprocess
 import sys
@@ -257,6 +258,21 @@ class RunModeTest(ProjectCase):
         self.assertEqual(third['outcome'], 'completed')
         self.assertEqual(fourth['outcome'], 'changed_by_batch')
         self.assertEqual(sum(1 for line in watch.lines() if 'batch' in line), 2)
+
+    def test_test_writing_into_the_project_does_not_loop_outside_git(self):
+        shutil.rmtree(self.root / '.git', onerror=lambda call, path, _: (os.chmod(path, 0o700), call(path)))
+        watch = Watch(self, self.root, '--now', '--max-cycles', '5', '--change-interval', '60',
+                      env={'CT_FIXTURE_WRITE': '1'})
+        first, second = watch.wait_lines(2, timeout=90)[:2]
+        self.assertEqual({flow['outcome'] for flow in first['batch']['flows']}, {'error'})
+        self.assertEqual(second['outcome'], 'changed_by_batch', watch.stderr())
+        self.assertEqual(second['paths'], ['out.txt'])
+        # An edit is still seen and tested, and named.
+        edit(self.root / 'src/b.js', 'edited\n')
+        third, fourth = watch.wait_lines(4, timeout=90)[2:4]
+        self.assertEqual((third['outcome'], third['trigger']['paths']), ('completed', ['src/b.js']))
+        self.assertEqual(fourth['outcome'], 'changed_by_batch')
+        no_further_cycle(watch, 4)
 
     def test_test_writing_into_the_project_does_not_loop_when_it_supersedes_its_batch(self):
         # The default --change-interval (2 s) and a test that writes out.txt, then keeps running past it:

@@ -204,6 +204,9 @@ class ResolveTest(unittest.TestCase):
             self.assertIn(f'(global-name "{name}")', text)
         # `open` uses the com.apple.lsd.* names, so the whole prefix is denied, not only launchservicesd.
         self.assertIn('(global-name-prefix "com.apple.lsd.")', text)
+        # Other processes' environments, which hold what env: withheld.
+        self.assertIn('(deny sysctl-read (sysctl-name-prefix "kern.procargs"))\n(deny process-info-pidinfo)\n'
+                      '(allow process-info-pidinfo (target self) (target same-sandbox))\n', text)
         none = ct_isolate.profile({**plan, 'network': 'none'}, '/ev', '/tmpdir')
         self.assertNotIn('allow network-outbound', none)
         wide = ct_isolate.profile({**plan, 'network': 'unrestricted'}, '/ev', '/tmpdir')
@@ -348,7 +351,8 @@ def observed_ok(params):
             'mach': {name: 1100 for name, _ in ct_isolate.MACH_DENIED},
             'launch': 'not found',
             'commands': {'keychain': 1, 'clipboard': 1},
-            'writes': {'project': 'EPERM', 'evidence': 'written', 'tmpdir': 'written'}}
+            'writes': {'project': 'EPERM', 'evidence': 'written', 'tmpdir': 'written'},
+            'parent_env': 'EPERM'}
 
 
 class JudgeTest(unittest.TestCase):
@@ -371,6 +375,7 @@ class JudgeTest(unittest.TestCase):
         self.assertEqual(verified['outside_connect'], 'denied (EPERM)')
         self.assertEqual(verified['services_denied'], ['AppleEvents', 'clipboard', 'keychain', 'opening apps and URLs'])
         self.assertIn('refused inside', verified['launch_services'])
+        self.assertIn('denied (EPERM)', verified['parent_environment'])
 
     def test_opening_apps_is_claimed_only_when_launch_services_refuses_inside(self):
         # Name lookups alone missed `open`: LaunchServices must also refuse a real (read-only) question inside.
@@ -398,6 +403,8 @@ class JudgeTest(unittest.TestCase):
             'commands that should fail inside succeeded: keychain': {'commands': {'keychain': 0}},
             'a write into the project': {'writes': {'project': 'written'}},
             'not writable inside the sandbox': {'writes': {'tmpdir': 'EPERM'}},
+            "reading it gave 'readable'": {'parent_env': 'readable'},
+            'reading it gave None': {'parent_env': None},
         }
         for words, change in cases.items():
             with self.subTest(words=words):

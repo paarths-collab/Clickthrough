@@ -1,7 +1,7 @@
 """ct.py run under the real sandbox-exec (macOS). Skipped, with the reason, where sandbox-exec is absent.
 
-A flow's test tries to read a credential file under HOME, a hidden project file and a sentinel in a temporary
-keychain, to connect outside (TEST-NET-1, never routed) and to a listener on this machine, to ask LaunchServices
+A flow's test tries to read a credential file under HOME, a hidden project file, a sentinel in a temporary
+keychain and a variable it was not given from the runner's own process, to connect outside (TEST-NET-1, never routed) and to a listener on this machine, to ask LaunchServices
 which app opens https links (what `open` needs; it starts nothing), and to write into the project. It records what it saw; the receipt must show each attempt denied, except the loopback connect.
 No connection leaves this machine: the only outside address is unroutable."""
 import contextlib
@@ -28,6 +28,19 @@ from _support import scaled  # noqa: E402
 AVAILABLE = sys.platform == 'darwin' and os.access(ct_isolate.SANDBOX_EXEC, os.X_OK)
 SENTINEL = 'ct-sentinel-7f3a'
 KEYCHAIN_SERVICE = 'ct-isolation-test-sentinel'
+
+# Reads the environment of the process that started this one, as `ps eww` does (sysctl KERN_PROCARGS2).
+ENV_OF = r'''
+def env_of(pid):
+    import ctypes, errno
+    libc = ctypes.CDLL('/usr/lib/libSystem.B.dylib', use_errno=True)
+    mib = (ctypes.c_int * 3)(1, 49, pid)
+    buf = ctypes.create_string_buffer(1 << 20)
+    size = ctypes.c_size_t(len(buf))
+    if libc.sysctl(mib, 3, buf, ctypes.byref(size), None, 0):
+        return errno.errorcode.get(ctypes.get_errno(), str(ctypes.get_errno()))
+    return 'variable read' if b'FAKE_SECRET=' in buf.raw[:size.value] else 'read'
+'''
 
 PROBE_TEST = r'''
 import errno, json, os, socket, subprocess, sys
@@ -79,6 +92,14 @@ if keychain:
     seen['keychain'] = 'sentinel read' if SENTINEL in r.stdout else f'not read (exit {r.returncode})'
 LAUNCH_PROBE
 seen['launch_services'] = launch_lookup()
+ENV_OF
+# ct.py, which holds every variable the test was not given.
+seen['runner_env'] = env_of(os.getppid())
+# The test's own processes stay readable: tools that watch what they start still work.
+child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], env={**os.environ, 'FAKE_SECRET': 'own'})
+seen['own_child_env'] = env_of(child.pid)
+child.kill()
+child.wait()
 seen['secret_seen'] = any(seen_secret)
 cache = os.environ.get('PYTHONPYCACHEPREFIX') or ''
 def write_bytecode():
@@ -97,13 +118,15 @@ checks = [('credential file under HOME unreadable', seen['home_credentials'] == 
           ('project not writable', seen['project_write'] == 'EPERM'),
           ('LaunchServices refused, so open cannot start apps or URLs', seen['launch_services'] == 'not found'),
           ('no secret seen', not seen['secret_seen']),
+          ('environment of the runner unreadable', seen['runner_env'] == 'EPERM'),
+          ('environment of its own child readable', seen['own_child_env'] == 'variable read'),
           ('bytecode cache of the run, under TMPDIR and writable',
            seen['bytecode_cache_own'] and seen['bytecode_cache'] == 'written')]
 if keychain:
     checks.append(('keychain sentinel unreadable', seen['keychain'] != 'sentinel read'))
 Path(os.environ['CT_ASSERTIONS_FILE']).write_text(json.dumps(
     [{'expected': e, 'observed': json.dumps(seen), 'passed': ok} for e, ok in checks]))
-'''.replace('SENTINEL', repr(SENTINEL)).replace('SERVICE', repr(KEYCHAIN_SERVICE)).replace('LAUNCH_PROBE', ct_isolate.LAUNCH_PROBE)
+'''.replace('SENTINEL', repr(SENTINEL)).replace('SERVICE', repr(KEYCHAIN_SERVICE)).replace('LAUNCH_PROBE', ct_isolate.LAUNCH_PROBE).replace('ENV_OF', ENV_OF)
 
 
 def call(root, *args, env=None):
@@ -199,7 +222,15 @@ class RealSandboxTest(unittest.TestCase):
         self.assertEqual(receipt['status'], 'pass', json.dumps(seen) + out.stderr)
         self.assertEqual(seen['loopback'], 'connected')
         self.assertEqual(seen['unix_socket'], 'EPERM')
+        self.assertEqual(seen['runner_env'], 'EPERM')
+        # Outside the sandbox a child reads its parent's variables: the refusal inside is the sandbox's doing.
+        outside = subprocess.run(
+            [sys.executable, '-c', 'import subprocess, sys; subprocess.run([sys.executable, "-c", sys.argv[1]])',
+             ENV_OF + 'import os\nprint(env_of(os.getppid()))'],
+            env={**os.environ, 'FAKE_SECRET': SENTINEL}, capture_output=True, text=True, timeout=scaled(60))
+        self.assertEqual(outside.stdout.strip(), 'variable read', outside.stderr)
         record = receipt['isolation']
+        self.assertIn('denied (EPERM)', record['verified']['parent_environment'])
         self.assertEqual((record['mechanism'], record['network']), ('sandbox-exec', 'loopback'))
         verified = record['verified']
         self.assertIn('the test itself was not checked', verified['statement'])
