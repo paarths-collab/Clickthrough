@@ -71,8 +71,9 @@ session with `ct-run`.
    `clickthrough-tests/`, doing what you did through the same door. Use the
    project's own test runner if it can.
    If a test is not practical yet and the project has a run open, you may
-   keep the walk instead with `ct.py record`: your steps, what you saw, and a
-   screenshot or video of the product saved inside that run's folder
+   keep the walk instead with `ct.py record`: your steps (each with its
+   `flow_step`), what you saw, and a screenshot or video of the product saved
+   inside that run's folder, named as `capture` on the assertion it shows
    (`docs/native-evidence.md`). It is one observation, labelled
    agent-reported, not a rerunnable test, and it does not count toward READY
    unless the gate is run with `--accept-agent-reported`.
