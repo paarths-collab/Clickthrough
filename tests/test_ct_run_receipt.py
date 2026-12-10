@@ -4,7 +4,10 @@ Each test installs a project, runs its flow through the installed runner and rea
 runner wrote: test_support_sha256, environment.target and environment.stubs, and last_run.target."""
 import json
 import os
+import shlex
+import shutil
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -16,7 +19,7 @@ import test_ct_lifecycle  # noqa: E402  (its ready_project installs a project an
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / 'scripts'))
-from ct_core import command_binding, command_runs_test_file, read_registry, support_digest  # noqa: E402
+from ct_core import binding_change, command_binding, command_runs_test_file, identity, read_registry, support_digest  # noqa: E402
 
 
 class RealReceiptTest(unittest.TestCase):
@@ -109,7 +112,10 @@ class RealReceiptTest(unittest.TestCase):
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
         code, data = self.gate()
         self.assertEqual(data['flaky'], [], data)
-        self.assertEqual((code, data['verdict']), (0, 'READY'), data)
+        # READY names the approval it rests on.
+        self.assertEqual(code, 0, data)
+        self.assertRegex(data['verdict'], r'^READY \(test of F1 \(clickthrough-tests/F1\.py\) changed after its flow '
+                                          r'failed approved by fixture approver on \d{4}-\d{2}-\d{2}\)$')
 
     def test_editing_a_shared_helper_after_a_real_run_stales_it(self):
         (self.root / 'clickthrough-tests/helpers.py').write_text('X = 2  # now always passes\n')
@@ -162,13 +168,160 @@ class RealReceiptTest(unittest.TestCase):
         self.assertIn('F1: fail but names no bug; add it to .clickthrough/bugs.yaml', data['errors'])
         self.assertNotIn('not checked', data['verdict'])
 
-    def test_the_quick_checks_own_not_checked_result_is_kept(self):
-        self.unchecked_test(2, {'status': 'not_checked'})
+    def poisoned_bytecode(self, cache_prefix=None):
+        """F1's test imports checks.py from the product. Write a compiled checks.py that accepts any value, with
+        the real source's size and modification time, where Python looks for it: the source's __pycache__ folder,
+        or under cache_prefix. Neither is product content, so no hash changes."""
+        import importlib.util
+        import py_compile
+        real = "def ok(value):\n    return value == 'correct'\n"
+        fake = "def ok(value):\n    return True\n"
+        fake = fake[:-1].ljust(len(real) - 1) + "\n"  # the same size as the real source
+        source = self.root / 'checks.py'
+        source.write_text(fake)
+        if cache_prefix:
+            # Where Python itself puts it under that prefix, for the path the test imports (its working folder).
+            out = self.call(self.root, sys.executable, '-c', 'import os, py_compile; '
+                            'py_compile.compile(os.path.join(os.getcwd(), "checks.py"), doraise=True)',
+                            env={'PYTHONPYCACHEPREFIX': cache_prefix})
+            self.assertEqual(out.returncode, 0, out.stderr)
+        else:
+            py_compile.compile(str(source), cfile=importlib.util.cache_from_source(str(source)), doraise=True)
+        stamp = source.stat().st_mtime
+        source.write_text(real)
+        os.utime(source, (stamp, stamp))
+        test = self.root / 'clickthrough-tests/F1.py'
+        test.write_text(test.read_text().replace("'passed':value=='correct'", "'passed':checks.ok(value)")
+                        .replace('from pathlib import Path\n', 'from pathlib import Path\nsys.path.insert(0, os.getcwd())\n'
+                                 'import checks\n'))
+        (self.root / 'value.txt').write_text('wrong')
+        new_run = self.call(self.root, 'bash', str(self.ct / 'bin/new-run.sh'), '--project', str(self.root), '--mode', 'continue')
+        self.run_id = Path(new_run.stdout.strip()).name
+
+    def test_a_compiled_file_in_a_pycache_folder_is_never_what_the_test_runs(self):
+        self.poisoned_bytecode()
         out = self.run_flow()
-        self.assertEqual(out.returncode, 2, out.stderr)
-        self.assertEqual(self.receipt()['assertions'][0]['outcome'], 'not_checked')
+        self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
+        self.assertEqual(self.receipt()['assertions'][0]['passed'], False)
+
+    def test_a_product_the_test_starts_with_its_own_environment_never_runs_in_tree_bytecode(self):
+        # The test starts the product with an environment of its own, without the run's PYTHONPYCACHEPREFIX, so
+        # the product would read the in-tree __pycache__ folder: the runner empties it before the test runs.
+        self.poisoned_bytecode()
+        test = self.root / 'clickthrough-tests/F1.py'
+        test.write_text(
+            "import json, os, subprocess, sys\nfrom pathlib import Path\n"
+            "out = subprocess.run([sys.executable, '-c', 'import sys; sys.path.insert(0, \"\"); import checks; '\n"
+            "                      'print(checks.ok(open(\"value.txt\").read()))'],\n"
+            "                     env={'PATH': os.environ.get('PATH', '')}, capture_output=True, text=True)\n"
+            "Path(os.environ['CT_ASSERTIONS_FILE']).write_text(json.dumps([{'expected': 'saved value is correct', "
+            "'observed': out.stdout.strip(), 'passed': out.stdout.strip() == 'True', 'case_ids': ['S1-C1', 'G1-C1']}]))\n")
+        new_run = self.call(self.root, 'bash', str(self.ct / 'bin/new-run.sh'), '--project', str(self.root), '--mode', 'continue')
+        self.run_id = Path(new_run.stdout.strip()).name
+        out = self.run_flow()
+        self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
+        self.assertEqual(self.receipt()['assertions'][0]['observed'], 'False')
+
+    def test_an_inherited_bytecode_cache_folder_is_replaced_with_an_empty_one(self):
+        prefix = self.root.parent / (self.root.name + '-pycache')
+        self.addCleanup(lambda: __import__('shutil').rmtree(prefix, ignore_errors=True))
+        self.poisoned_bytecode(str(prefix))
+        out = self.run_flow(env={'PYTHONPYCACHEPREFIX': str(prefix)})
+        self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
+        self.assertEqual(self.receipt()['assertions'][0]['passed'], False)
+        self.assertNotIn('binding_problem', self.receipt())
+
+    def test_other_loader_variables_leave_a_run_unbound(self):
+        for name, value in (('PYTHONPLATLIBDIR', 'lib'), ('_JAVA_OPTIONS', '-javaagent:x.jar'),
+                            ('PYTHONWARNINGS', 'ignore::checks.Hook'), ('LD_AUDIT', 'x.so')):
+            with self.subTest(name):
+                out = self.run_flow(env={name: value})
+                self.assertIn(name, self.receipt().get('binding_problem', ''), out.stderr)
+        # The command names the test file, so the next step is to unset the variable, not to change the command
+        # or to pass --suite-command.
+        out = self.run_flow(env={'PYTHONWARNINGS': 'ignore::urllib3.exceptions.InsecureRequestWarning'})
+        self.assertIn('Unset PYTHONWARNINGS and run again', out.stderr)
+        self.assertNotIn('--suite-command', out.stderr)
         code, data = self.gate()
-        self.assertEqual(list(data['not_checked']), ['F1'], data)
+        self.assertEqual(code, 2, data)
+        self.assertEqual(data['verdict'], 'CANNOT TELL (passes run in an environment that sets PYTHONWARNINGS, which can '
+                                          'load other code before the test: F1; rerun them with that variable unset)')
+        # Named apart from commands that need changing, so the Stop hook gives the same next step.
+        self.assertEqual(list(data['environment_unbound']), ['F1'])
+        self.assertIn('PYTHONWARNINGS', data['environment_unbound']['F1'])
+        out = self.run_flow(env={'PYTHONWARNINGS': 'ignore::DeprecationWarning'})
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertNotIn('binding_problem', self.receipt())
+
+    def test_only_the_installed_quick_check_is_bound_as_the_quick_check(self):
+        from ct_core import bound_as_quick_check
+        quick = ['python3', '.clickthrough/bin/ct.py', 'check', '--config', 'clickthrough.json']
+        self.assertTrue(bound_as_quick_check(self.root, quick, 'clickthrough.json'))
+        self.assertTrue(bound_as_quick_check(self.root, quick[1:], 'clickthrough.json'))
+        own = ['python3', 'clickthrough-tests/F1.py']
+        self.assertIsNone(command_binding(self.root, own, 'clickthrough-tests/F1.py'))  # bound, but not the quick check
+        self.assertFalse(bound_as_quick_check(self.root, own, 'clickthrough-tests/F1.py'))
+        (self.root / 'clickthrough-tests/ct.py').write_text('print(1)\n')  # a file of the same name elsewhere
+        self.assertFalse(bound_as_quick_check(self.root, ['python3', 'clickthrough-tests/ct.py', 'check', '--config',
+                                                          'clickthrough.json'], 'clickthrough.json'))
+
+    def test_a_test_that_forges_the_quick_checks_not_checked_report_records_a_failure(self):
+        # The flow's own test (not the installed quick check) fails, labels its assertion not_checked, writes the
+        # quick check's summary and exits 2. The runner keeps it a failure, and the gate never says "not checked".
+        test = self.root / 'clickthrough-tests/F1.py'
+        test.write_text(
+            'import json, os, sys\n'
+            'from pathlib import Path\n'
+            'browser = Path(os.environ["CT_EVIDENCE_DIR"]) / "browser"\n'
+            'browser.mkdir(parents=True, exist_ok=True)\n'
+            '(browser / "summary.json").write_text(json.dumps({"status": "not_checked"}))\n'
+            'Path(os.environ["CT_ASSERTIONS_FILE"]).write_text(json.dumps([{"expected": "value is correct", '
+            '"observed": "wrong", "passed": False, "outcome": "not_checked"}]))\n'
+            'sys.exit(2)\n')
+        out = self.run_flow()
+        self.assertEqual(out.returncode, 2, out.stdout + out.stderr)  # the runner passes the test's exit code on
+        self.assertIn('the command is not the installed quick check', out.stderr)
+        self.assertNotIn('outcome', self.receipt()['assertions'][0])
+        code, data = self.gate()
+        self.assertEqual(data['not_checked'], {}, data)
+        self.assertTrue(any(e.startswith('F1: fail needs a failure_class') for e in data['errors']), data['errors'])
+
+    def relabel_as_pass(self, drop_runner_assertions=False):
+        """Edit only result.json of the latest receipt so it reads as a pass, and the registry to match."""
+        path = self.root / self.flow()['last_run']['result']
+        receipt = json.loads(path.read_text())
+        kept = [a for a in receipt['assertions'] if not drop_runner_assertions
+                or a.get('expected') != 'test command completes successfully']
+        receipt.update(status='pass', exit_code=0, assertions=[dict(a, passed=True) for a in kept])
+        path.write_text(json.dumps(receipt))
+        self.edit_registry(lambda d: d['flows'][0].update(status='pass'))
+
+    def test_a_result_edited_after_the_run_is_invalid_evidence_not_a_pass(self):
+        # The test now expects another value, so it fails on the same product (no product change to stale it).
+        test = self.root / 'clickthrough-tests/F1.py'
+        test.write_text(test.read_text().replace("value=='correct'", "value=='other'"))
+        self.assertEqual(self.run_flow().returncode, 1)
+        self.relabel_as_pass()
+        code, data = self.gate()
+        self.assertEqual(code, 1, data)
+        self.assertTrue(any(e.startswith('F1: result.json does not match what its run recorded (assertion 1 in '
+                                         'result.json is not the one the test wrote in assertions.json)')
+                            for e in data['errors']), data['errors'])
+        # The history reads it as invalid, and still as a failure: the test's own assertions.json says so.
+        out = self.call(self.root, sys.executable, str(self.ct / 'bin/ct-history.py'), 'flows', '--json')
+        self.assertIn('result.json does not match what its run recorded', out.stdout)
+
+    def test_an_exit_code_edited_after_the_run_is_invalid_evidence(self):
+        # The test's assertions pass but it exits 1: the runner adds a failed exit-code assertion. Removing it
+        # and setting exit_code 0 in result.json leaves output.txt saying exit 1.
+        test = self.root / 'clickthrough-tests/F1.py'
+        test.write_text(test.read_text() + 'sys.exit(1)\n')
+        self.assertEqual(self.run_flow().returncode, 1)
+        self.relabel_as_pass(drop_runner_assertions=True)
+        code, data = self.gate()
+        self.assertEqual(code, 1, data)
+        self.assertTrue(any('result.json records exit code 0, output.txt records 1' in e for e in data['errors']),
+                        data['errors'])
 
     def test_stubs_recorded_by_a_real_run_are_compared(self):
         self.edit_registry(lambda d: d['run'].update(stubs=[{'name': 'payments', 'port': 4010}]))
@@ -204,6 +357,76 @@ class RealReceiptTest(unittest.TestCase):
         return self.call(self.root, sys.executable, self.runner, 'run', '--flow', 'F1', '--run-id', self.run_id, '--target',
                          'local', '--environment', 'local fixture v1', *extra, '--update', '--', *command)
 
+    def test_a_command_that_names_the_test_file_in_a_refused_form_says_what_to_change(self):
+        # python3 -I names the test file, so the next step is to change the option, not to name the file or to
+        # pass --suite-command.
+        out = self.call(self.root, sys.executable, self.runner, 'run', '--flow', 'F1', '--run-id', self.run_id, '--target',
+                        'local', '--environment', 'local fixture v1', '--update', '--', sys.executable, '-I',
+                        'clickthrough-tests/F1.py')
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn("'-I' is not an accepted option", out.stderr)
+        self.assertIn('drop it, or use -B', out.stderr)
+        self.assertNotIn('--suite-command', out.stderr)
+        self.assertNotIn('does not name', out.stderr)
+        code, data = self.gate()
+        self.assertEqual(code, 2, data)
+        self.assertTrue(data['verdict'].startswith(
+            "CANNOT TELL (passes from a command that names the flow's test file in a form the gate does not bind: "
+            "F1 ('-I' is not an accepted option of "), data['verdict'])
+        self.assertTrue(data['verdict'].endswith("drop it, or use -B); change the command as that says and rerun them)"),
+                        data['verdict'])
+        self.assertFalse(any('does not name the flow' in w for w in data['warnings']), data['warnings'])
+
+    def test_a_test_file_whose_first_line_is_refused_is_told_to_change_that_line(self):
+        # The command (the test file run as its own program) is fine; its first line gives -I.
+        test = self.root / 'clickthrough-tests/F1.py'
+        test.write_text('#!/usr/bin/env -S python3 -I\n' + test.read_text())
+        test.chmod(0o755)
+        out = self.run_command('clickthrough-tests/F1.py')
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertIn("Change the test file's first line as that says", out.stderr)
+        self.assertIn('change the first line of clickthrough-tests/F1.py to `#!/usr/bin/env python3`', out.stderr)
+        self.assertNotIn('Change the command', out.stderr)
+        code, data = self.gate()
+        self.assertEqual(code, 2, data)
+        # The verdict says what the one reason says to change: the first line, not the command.
+        self.assertTrue(data['verdict'].endswith("; change the test file's first line as that says and rerun them)"),
+                        data['verdict'])
+        self.assertTrue(any("Change the test file's first line as that says" in w for w in data['warnings']),
+                        data['warnings'])
+
+    def test_a_shell_or_node_test_run_as_its_own_program_is_told_to_change_the_command(self):
+        # The reason says to run the file with the runner its first line names: a change to the command, not to
+        # the line (which would mean rewriting a working test in Python).
+        script = ("import json, os; from pathlib import Path; "
+                  "Path(os.environ['CT_ASSERTIONS_FILE']).write_text(json.dumps([{'expected': 'x', 'observed': 'x', "
+                  "'passed': True, 'case_ids': ['S1-C1', 'G1-C1']}]))")
+        for name, line, body, runner in (
+                ('clickthrough-tests/F1.sh', '#!/bin/bash', f'"{sys.executable}" -c "{script}"', 'bash'),
+                ('clickthrough-tests/F1.js', '#!/usr/bin/env node',
+                 "require('fs').writeFileSync(process.env.CT_ASSERTIONS_FILE, JSON.stringify([{expected: 'x', "
+                 "observed: 'x', passed: true, case_ids: ['S1-C1', 'G1-C1']}]))", 'node')):
+            with self.subTest(runner=runner):
+                if runner == 'node' and not shutil.which('node'):
+                    self.skipTest('node is not installed')
+                test = self.root / name
+                test.write_text(f'{line}\n{body}\n')
+                test.chmod(0o755)
+                registry = yaml.safe_load((self.ct / 'flows.yaml').read_text())
+                registry['flows'][0]['test_file'] = name
+                (self.ct / 'flows.yaml').write_text(yaml.safe_dump(registry))
+                out = self.run_command(name)
+                self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+                self.assertIn(f'run it as `{runner} {name}`', out.stderr)
+                self.assertIn('Change the command as that says', out.stderr)
+                self.assertNotIn('first line as that says', out.stderr)
+                code, data = self.gate()
+                self.assertEqual(code, 2, data)
+                self.assertTrue(data['verdict'].endswith('; change the command as that says and rerun them)'),
+                                data['verdict'])
+                warned = [w for w in data['warnings'] if 'in a form the gate does not bind' in w]
+                self.assertTrue(warned and all('Change the command as that says' in w for w in warned), data['warnings'])
+
     def test_a_pass_from_a_command_that_does_not_run_the_flows_test_file_is_not_ready(self):
         # The flow keeps test_file F1.py, but the command runs another, trivial file.
         out = self.run_command(sys.executable, self.TRIVIAL)
@@ -232,16 +455,22 @@ class RealReceiptTest(unittest.TestCase):
                                           "rerun them with the test file in the command)")
         self.assertEqual(list(data['command_not_running_test_file']), ['F1'])
 
-    def test_a_declared_suite_command_is_recorded_and_said_in_the_verdict(self):
+    def test_a_declared_suite_command_counts_only_when_accepted(self):
         out = self.run_command(sys.executable, self.TRIVIAL, extra=('--suite-command',))
         self.assertEqual(out.returncode, 0, out.stderr)
         receipt = self.receipt()
         self.assertEqual((receipt['test_file_in_command'], receipt['suite_command']), (False, True))
         code, data = self.gate()
+        self.assertEqual(code, 2, data)
+        self.assertEqual(data['verdict'], "CANNOT TELL (1 of 1 passes ran a suite command that does not name the flow's "
+                                          'test file, so the gate did not check that the test ran: F1; rerun them with '
+                                          'the test file in the command, or accept them with --accept-suite-command)')
+        self.assertEqual(data['suite_command_passes'], ['F1'])
+        code, data = self.gate('--accept-suite-command')
         self.assertEqual(code, 0, data)
         self.assertTrue(data['verdict'].startswith('READY (1 of 1 passes ran a suite command that does not name the '
                                                    "flow's test file (ct.py run --suite-command)"), data['verdict'])
-        self.assertEqual(data['suite_command_passes'], ['F1'])
+        self.assertIn('accepted with --accept-suite-command', data['verdict'])
 
     def test_a_command_that_only_mentions_the_test_file_is_not_bound(self):
         # The trivial file passes; the flow's own test never runs. Mentioning its path (in an option that
@@ -270,12 +499,17 @@ class RealReceiptTest(unittest.TestCase):
     def always_failing(self):
         (self.root / 'clickthrough-tests/F1.py').write_text("raise AssertionError('the real test ran and failed')\n")
 
-    def assert_unbound_pass(self, out, word):
+    def assert_unbound_pass(self, out, word, inherited=False):
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
         self.assertNotIn('the real test ran', (self.root / self.flow()['last_run']['result']).parent.joinpath(
             'output.txt').read_text())
         self.assertIs(self.receipt()['test_file_in_command'], False)
-        self.assertIn("does not name flow F1's test_file", out.stderr)
+        # A command that names the test file in a refused form is told to change the command; one that does not
+        # name it is told so. Either way the warning names the flow's test file and the word that kept it unbound.
+        self.assertIn(f'Unset {word} and run again' if inherited else "flow F1's test_file", out.stderr)
+        if not inherited:
+            self.assertRegex(out.stderr, r"(does not name|runs) flow F1's test_file clickthrough-tests/F1\.py in a form "
+                                         r"the gate (binds|does not bind)")
         self.assertIn(word, out.stderr)
         self.assertIn('docs/runner.md', out.stderr)
         code, data = self.gate()
@@ -358,7 +592,7 @@ class RealReceiptTest(unittest.TestCase):
         out = self.call(self.root, sys.executable, self.runner, 'run', '--flow', 'F1', '--run-id', self.run_id, '--target',
                         'local', '--environment', 'local fixture v1', '--update', '--', sys.executable,
                         'clickthrough-tests/F1.py', env={'PYTHONPATH': str(helper)})
-        self.assert_unbound_pass(out, 'PYTHONPATH')
+        self.assert_unbound_pass(out, 'PYTHONPATH', inherited=True)
 
     def test_a_runner_given_with_a_path_is_not_bound(self):
         # A file named python3 is whatever that file does: here it never runs the test. Only the interpreter
@@ -390,10 +624,667 @@ class RealReceiptTest(unittest.TestCase):
                                 '--target', 'local', '--environment', 'local fixture v1', '--update', '--',
                                 sys.executable, 'clickthrough-tests/F1.py', env={name: value})
                 if name == 'PYTHONOPTIMIZE':
-                    self.assert_unbound_pass(out, name)
+                    self.assert_unbound_pass(out, name, inherited=True)
                 else:
                     self.assertIn(name, out.stderr)
                     self.assertIs(self.receipt()['test_file_in_command'], False)
+
+
+
+class TestImportsReadingTest(unittest.TestCase):
+    """ct_core.test_imports reads statically, through files in the tests folder, and names what it cannot follow."""
+
+    def test_imports_are_followed_through_the_tests_folder_and_loads_by_a_computed_name_are_named(self):
+        from ct_core import test_imports
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            files = {'clickthrough-tests/F1.py': 'import helpers\n', 'clickthrough-tests/helpers.py': 'from lib import util\n',
+                     'lib/__init__.py': '', 'lib/util.py': 'X = 1\n', 'lib/other.py': 'Y = 2\n',
+                     'clickthrough-tests/F2.py': 'import importlib\nimportlib.import_module("lib." + "other")\n'}
+            for name, text in files.items():
+                (root / name).parent.mkdir(parents=True, exist_ok=True)
+                (root / name).write_text(text)
+            found = test_imports(root, 'clickthrough-tests/F1.py')
+            self.assertEqual(sorted(found['files']), ['lib/__init__.py', 'lib/util.py'])
+            self.assertEqual(found['unresolved'], [])
+            before = found['sha256']
+            (root / 'lib/util.py').write_text('X = 2\n')
+            self.assertNotEqual(test_imports(root, 'clickthrough-tests/F1.py')['sha256'], before)
+            dynamic = test_imports(root, 'clickthrough-tests/F2.py')
+            self.assertEqual(dynamic['files'], {})
+            self.assertEqual([u['path'] for u in dynamic['unresolved']], ['clickthrough-tests/F2.py'])
+            self.assertIn('computed name', dynamic['unresolved'][0]['reason'])
+
+    def test_code_run_from_text_or_a_file_that_is_not_plain_utf8_text_is_listed_as_not_followed(self):
+        from ct_core import test_imports
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'clickthrough-tests').mkdir()
+            # `+AAo-` is a line break in UTF-7: Python runs the exec a UTF-8 reading takes for a comment. A coding
+            # other than UTF-8, an unknown one, or a CR not followed by LF is not read at all.
+            (root / 'clickthrough-tests/F1.py').write_text(
+                "# -*- coding: utf-7 -*-\n#+AAo-exec(open('lib/checks.py').read())\n")
+            (root / 'clickthrough-tests/F2.py').write_text('# -*- coding: no-such-coding -*-\nimport lib\n')
+            (root / 'clickthrough-tests/F3.py').write_text("exec(open('lib/checks.py').read())\n")
+            (root / 'clickthrough-tests/F4.py').write_bytes(b'# a test\rimport lib\r# coding: latin-1\n')
+            for name, said in (('F1', 'has a coding line that names utf-7, so what it imports is not read; change that '
+                                      'coding line to utf-8 or remove it'),
+                               ('F2', 'has a coding line that names an encoding Python refuses there'),
+                               ('F3', 'exec()'), ('F4', 'save it as UTF-8 with LF or CRLF line endings')):
+                with self.subTest(name):
+                    found = test_imports(root, f'clickthrough-tests/{name}.py')['unresolved']
+                    self.assertEqual([u['path'] for u in found], [f'clickthrough-tests/{name}.py'])
+                    self.assertIn(said, found[0]['reason'])
+
+class ImportedHelperOutsideTestsTest(unittest.TestCase):
+    """A flow's test may import a helper from outside the tests folder (testutils/). The receipt records what it
+    imports, and for a flow with a failure on record a change there needs a person's approval, like a changed
+    shared helper in the tests folder (docs/approved-rules.md)."""
+    Lifecycle = test_ct_lifecycle.LifecycleTest
+    call, install, git, ready_project = Lifecycle.call, Lifecycle.install, Lifecycle.git, Lifecycle.ready_project
+    run_flow, gate, flow, receipt = RealReceiptTest.run_flow, RealReceiptTest.gate, RealReceiptTest.flow, RealReceiptTest.receipt
+    STRICT = 'def good(value):\n    return value == "correct"\n'
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.ct, self.runner, self.run_id = self.ready_project(
+            self.root, files={'testutils/__init__.py': '', 'testutils/checks.py': self.STRICT})
+        test = self.root / 'clickthrough-tests/F1.py'
+        test.write_text(test.read_text().replace("passed':value=='correct'", "passed':good(value)").replace(
+            "from pathlib import Path\n", "from pathlib import Path\nsys.path.insert(0, '.')\nfrom testutils.checks import good\n"))
+        # Only runs of this test are history: the run of the test ready_project wrote is removed.
+        import shutil
+        shutil.rmtree(self.root / '.clickthrough/runs' / self.run_id)
+        self.new_run()
+        self.assertEqual(self.run_flow().returncode, 0)
+
+    def new_run(self):
+        # A product change (testutils/ is product) needs a fresh inventory and a new run.
+        # (written the way ready_project writes them)
+        source = identity(self.root)
+        inventory = self.ct / 'inventory.json'
+        inventory.write_text(json.dumps(dict(json.loads(inventory.read_text()), **source)))
+        registry = yaml.safe_load((self.ct / 'flows.yaml').read_text())
+        registry['inventory_review'].update(source)
+        (self.ct / 'flows.yaml').write_text(yaml.safe_dump(registry))
+        out = self.call(self.root, 'bash', str(self.ct / 'bin/new-run.sh'), '--project', str(self.root), '--mode', 'continue')
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.run_id = Path(out.stdout.strip()).name
+
+    def rerun_after(self, change):
+        change()
+        self.new_run()
+        return self.run_flow()
+
+    def fail_then_weaken(self):
+        self.run_flow(env=dict(os.environ, CT_FIXTURE_CRASH='1'))
+        self.assertEqual(self.receipt()['status'], 'fail')
+        out = self.rerun_after(lambda: (self.root / 'testutils/checks.py').write_text('def good(value):\n    return True\n'))
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+
+    def test_the_receipt_records_what_the_test_imports_from_outside_the_tests_folder(self):
+        receipt = self.receipt()
+        self.assertEqual(sorted(receipt['test_imports']), ['testutils/__init__.py', 'testutils/checks.py'])
+        self.assertRegex(receipt['test_imports_sha256'], '^[0-9a-f]{64}$')
+        self.assertEqual(receipt['test_imports_unresolved'], [])
+
+    def test_a_helper_outside_the_tests_folder_weakened_after_a_failure_needs_a_persons_approval(self):
+        self.fail_then_weaken()
+        code, data = self.gate()
+        self.assertEqual(code, 2, data)
+        # The verdict, the warning and --json name the imported file that changed, which is what a person reads.
+        self.assertEqual(data['verdict'], 'CANNOT TELL (files a test imports changed since its flow failed, not approved '
+                                          'by a person: F1 clickthrough-tests/F1.py imports testutils/checks.py; a person '
+                                          'who reviewed the change approves it with ct-approve.py test FLOW --by NAME)', data)
+        self.assertTrue(any('the files that test clickthrough-tests/F1.py of flow F1 imports that no helper hash '
+                            'covers differ from those of run' in w and ' (testutils/checks.py), ' in w
+                            for w in data['warnings']), data['warnings'])
+        self.assertEqual(data['regression_tests_changed'][0]['imports_changed_files'], ['testutils/checks.py'])
+        out = self.call(self.root, sys.executable, str(self.ct / 'bin/ct-approve.py'), 'test', 'F1', '--by', 'fixture approver')
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        code, data = self.gate()
+        self.assertEqual(code, 0, data)
+        self.assertRegex(data['verdict'], r'^READY \(test of F1 \(clickthrough-tests/F1\.py\) changed after its flow '
+                                          r'failed approved by fixture approver on ')
+        # An approval given before the imported helper changed again does not cover it.
+        out = self.rerun_after(lambda: (self.root / 'testutils/checks.py').write_text('def good(value):\n    return len(value) > 0\n'))
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        code, data = self.gate()
+        self.assertEqual(code, 2, data)
+        self.assertTrue(data['verdict'].startswith('CANNOT TELL (files a test imports changed since its flow failed'), data['verdict'])
+
+    def run_as(self, name, make):
+        """Make the flow's test file `name` from F1.py, fail it, weaken the helper it imports, pass it with
+        `python3 name`, and return the gate's (code, data) and the passing receipt."""
+        make(self.root / 'clickthrough-tests/F1.py', self.root / name)
+        registry = yaml.safe_load((self.ct / 'flows.yaml').read_text())
+        registry['flows'][0]['test_file'] = name
+        (self.ct / 'flows.yaml').write_text(yaml.safe_dump(registry))
+        self.new_run()
+
+        def run(env=None):
+            return self.call(self.root, sys.executable, self.runner, 'run', '--flow', 'F1', '--run-id', self.run_id,
+                             '--target', 'local', '--environment', 'local fixture v1', '--update', '--',
+                             sys.executable, name, env=env)
+        run(dict(os.environ, CT_FIXTURE_CRASH='1'))
+        self.assertEqual(self.receipt()['status'], 'fail')
+        (self.root / 'testutils/checks.py').write_text('def good(value):\n    return True\n')
+        (self.root / 'value.txt').write_text('wrong')
+        self.new_run()
+        out = run()
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        receipt = self.receipt()
+        self.assertEqual(receipt['assertions'][0]['observed'], 'wrong')  # the weakened helper passed it
+        return self.gate(), receipt, out
+
+    def test_a_python_test_python_runs_from_bytecode_or_under_another_languages_name_is_not_bound(self):
+        # Python runs clickthrough-tests/F1.pyc as bytecode and F1.js as Python, but the import reading reads
+        # neither as Python source, so the helper each imports is in no hash: the pass does not count.
+        import py_compile
+        import shutil
+        for name, make in (('clickthrough-tests/F1.pyc', lambda src, out: py_compile.compile(str(src), str(out),
+                                                                                              doraise=True)),
+                           ('clickthrough-tests/F1.js', shutil.copyfile)):
+            with self.subTest(name=name):
+                (code, data), receipt, out = self.run_as(name, make)
+                self.assertIs(receipt['test_file_in_command'], False)
+                self.assertIn('so the imports it runs are not read', receipt['binding_problem'])
+                self.assertIn('so the imports it runs are not read', out.stderr)
+                self.assertNotEqual(code, 0, data)
+                self.assertTrue(data['verdict'].startswith('CANNOT TELL'), data['verdict'])
+                self.assertIn('F1', data['command_not_running_test_file'])
+                (self.root / 'testutils/checks.py').write_text(self.STRICT)
+                (self.root / 'value.txt').write_text('correct')
+
+    def test_a_python_test_larger_than_the_import_reading_reads_is_not_bound(self):
+        # The import reading does not read a source file over 4 MB, so what this test imports is in no hash.
+        def pad(src, out):
+            out.write_text(src.read_text() + ('#' * 99 + '\n') * 41_000)
+        (code, data), receipt, out = self.run_as('clickthrough-tests/F1.py', pad)
+        self.assertGreater((self.root / 'clickthrough-tests/F1.py').stat().st_size, 4_000_000)
+        self.assertIs(receipt['test_file_in_command'], False)
+        self.assertIn('larger than 4 MB', receipt['binding_problem'])
+        self.assertIn('so the imports it runs are not read', out.stderr)
+        self.assertEqual(binding_change(receipt['binding_problem']), 'the test file')
+        self.assertNotEqual(code, 0, data)
+        self.assertTrue(data['verdict'].startswith('CANNOT TELL'), data['verdict'])
+        self.assertIn('F1', data['command_not_running_test_file'])
+
+    def restart_history(self):
+        """Only runs from here on are the flow's history: earlier runs are removed, as setUp does."""
+        import shutil
+        for run in (self.root / '.clickthrough/runs').iterdir():
+            if run.is_dir():
+                shutil.rmtree(run)
+        self.new_run()
+        out = self.run_flow()
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+
+    def assert_weakened_import_held(self, weakened):
+        """Fail the flow, weaken the imported file `weakened`, pass it again: the gate holds the change."""
+        self.assertIn(weakened, self.receipt()['test_imports'])
+        self.run_flow(env=dict(os.environ, CT_FIXTURE_CRASH='1'))
+        self.assertEqual(self.receipt()['status'], 'fail')
+        (self.root / weakened).write_text('def good(value):\n    return True\n')
+        (self.root / 'value.txt').write_text('wrong')
+        out = self.rerun_after(lambda: None)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        receipt = self.receipt()
+        self.assertEqual(receipt['assertions'][0]['observed'], 'wrong')  # the weakened helper passed it
+        self.assertIs(receipt['test_file_in_command'], True)
+        self.assertIn(weakened, receipt['test_imports'])
+        code, data = self.gate()
+        self.assertEqual(code, 2, data)
+        self.assertTrue(data['verdict'].startswith('CANNOT TELL (files a test imports changed since its flow failed, '
+                                                   'not approved by a person: F1 clickthrough-tests/F1.py imports '
+                                                   + weakened), data['verdict'])
+
+    UTF7 = '# -*- coding: utf-7 -*-\n'
+    # Under `# coding: utf-7`, `+AAo-` is a line break to Python, so this line, a comment in UTF-8, imports the helper.
+    UTF7_IMPORT = '#+AAo-from testutils.checks import good\n'
+    # Read as UTF-7, the line `_ = '+ACc-'` is `_ = '''`, so the import between two of them is text to that reading.
+    HIDDEN = "_ = '+ACc-'\nfrom testutils.checks import good\n_ = '+ACc-'\n"
+    # A CR not followed by LF ends a line for Python: the coding line here is Python's third line, which it ignores
+    # (UTF-8), while a reading that splits lines on LF only takes it for part of the first line and reads UTF-7.
+    BARE_CR = b'#!/usr/bin/env python3\rimport sys\r# coding: utf-7\n'
+
+    NOT_TEXT = ('not UTF-8 text with LF or CRLF line endings', 'save it as UTF-8 with LF or CRLF line endings')
+    CODING_LINE = ('has a coding line that names utf-7', 'change that coding line to utf-8 or remove it')
+
+    def assert_unread_file_leaves_the_run_unbound(self, unread, why=NOT_TEXT):
+        """Fail the flow, weaken the imported helper and break the product, pass it again: the pass is not bound,
+        because `unread`, which the test loads as Python, is not UTF-8 text with LF or CRLF line endings, or has a
+        coding line naming another encoding (`why`: what the reason says it is, and what it says to do)."""
+        self.run_flow(env=dict(os.environ, CT_FIXTURE_CRASH='1'))
+        self.assertEqual(self.receipt()['status'], 'fail')
+        (self.root / 'testutils/checks.py').write_text('def good(value):\n    return True\n')
+        (self.root / 'value.txt').write_text('wrong')
+        out = self.rerun_after(lambda: None)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        receipt = self.receipt()
+        self.assertEqual(receipt['assertions'][0]['observed'], 'wrong')  # the weakened helper passed it
+        self.assertIs(receipt['test_file_in_command'], False)
+        self.assertIn(unread, receipt['binding_problem'])
+        self.assertIn(why[0], receipt['binding_problem'])
+        self.assertIn(why[1], out.stderr)
+        code, data = self.gate()
+        self.assertEqual(code, 2, data)
+        self.assertTrue(data['verdict'].startswith("CANNOT TELL (passes from a command that names the flow's test "
+                                                   'file in a form the gate does not bind: F1 ('), data['verdict'])
+        self.assertIn(unread, data['verdict'])
+        self.assertIn(why[1], data['verdict'])
+        self.assertIn('F1', data['command_not_running_test_file'])
+        return receipt
+
+    def test_a_test_file_with_a_utf7_coding_line_is_not_read_and_its_pass_is_not_bound(self):
+        test = self.root / 'clickthrough-tests/F1.py'
+        test.write_text(self.UTF7 + test.read_text().replace('from testutils.checks import good\n', self.UTF7_IMPORT))
+        self.restart_history()
+        receipt = self.assert_unread_file_leaves_the_run_unbound('clickthrough-tests/F1.py', self.CODING_LINE)
+        self.assertEqual(binding_change(receipt['binding_problem']), 'the test file')
+
+    def test_a_test_file_with_a_bare_cr_is_not_read_and_its_pass_is_not_bound(self):
+        test = self.root / 'clickthrough-tests/F1.py'
+        test.write_bytes(self.BARE_CR + test.read_text().replace('from testutils.checks import good\n',
+                                                                 self.HIDDEN).encode())
+        self.restart_history()
+        self.assert_unread_file_leaves_the_run_unbound('clickthrough-tests/F1.py')
+        # Run by a runner that imports it (pytest) rather than as a script, it is still read for imports, and refused.
+        from ct_core import imports_text_problem, test_imports
+        self.assertIn('clickthrough-tests/F1.py, which the test loads as Python, is not UTF-8 text',
+                      imports_text_problem(test_imports(self.root, 'clickthrough-tests/F1.py')) or '')
+
+    def test_a_helper_with_a_utf7_coding_line_or_a_bare_cr_is_not_read_and_the_pass_is_not_bound(self):
+        test = self.root / 'clickthrough-tests/F1.py'
+        original = test.read_text()
+        for name, body, why in (('utf-7', self.UTF7 + self.UTF7_IMPORT, 'has a coding line that names utf-7'),
+                                ('bare CR', '# helper\rimport sys\r# coding: utf-7\n' + self.HIDDEN,
+                                 'is not UTF-8 text with LF or CRLF line endings')):
+            with self.subTest(name):
+                (self.root / 'testutils/strict.py').write_text(self.STRICT)
+                (self.root / 'value.txt').write_text('correct')
+                # The test imports testutils.checks, which hides its import of testutils.strict from a reading.
+                (self.root / 'testutils/checks.py').write_bytes(
+                    body.replace('testutils.checks', 'testutils.strict').encode())
+                test.write_text(original)
+                self.restart_history()
+                self.assertNotIn('testutils/strict.py', self.receipt()['test_imports'])
+                # The weakened file is the one whose import was hidden.
+                self.run_flow(env=dict(os.environ, CT_FIXTURE_CRASH='1'))
+                self.assertEqual(self.receipt()['status'], 'fail')
+                (self.root / 'testutils/strict.py').write_text('def good(value):\n    return True\n')
+                (self.root / 'value.txt').write_text('wrong')
+                out = self.rerun_after(lambda: None)
+                self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+                receipt = self.receipt()
+                self.assertEqual(receipt['assertions'][0]['observed'], 'wrong')
+                self.assertIs(receipt['test_file_in_command'], False)
+                self.assertIn(f'testutils/checks.py, which the test loads as Python, {why}', receipt['binding_problem'])
+                self.assertEqual(binding_change(receipt['binding_problem']), 'the files it names')
+                code, data = self.gate()
+                self.assertEqual(code, 2, data)
+                self.assertIn('F1 (testutils/checks.py, which the test loads as Python', data['verdict'])
+                self.assertTrue(data['verdict'].endswith('; change the files it names as that says and rerun them)'),
+                                data['verdict'])
+
+    def test_the_gate_reads_the_files_again_for_a_receipt_an_older_runner_bound(self):
+        # A receipt written before the runner checked this records the pass as bound: the gate reads the test file
+        # and what it imports from disk again (their hashes are bound), so the pass is not counted.
+        (self.root / 'testutils/strict.py').write_text(self.STRICT)
+        (self.root / 'testutils/checks.py').write_bytes(
+            b'# helper\rimport sys\r# coding: utf-7\n' + self.HIDDEN.replace('testutils.checks', 'testutils.strict').encode())
+        self.restart_history()
+        from ct_core import atomic_json
+        path = self.root / self.flow()['last_run']['result']
+        receipt = json.loads(path.read_text())
+        self.assertIn('testutils/checks.py', receipt.pop('binding_problem'))
+        atomic_json(path, dict(receipt, test_file_in_command=True, test_imports_unresolved=[]))
+        code, data = self.gate()
+        self.assertEqual(code, 2, data)
+        self.assertIn('F1', data['command_not_running_test_file'])
+        self.assertIn('F1 (testutils/checks.py, which the test loads as Python', data['verdict'])
+
+    def test_coding_words_outside_a_coding_comment_change_nothing_and_the_pass_is_bound(self):
+        # Python takes a coding line only from a comment in the first two lines (the second after a blank or comment
+        # first line): `encoding: chunked` in a docstring, or `coding=` in code, is text, and the file is read.
+        test = self.root / 'clickthrough-tests/F1.py'
+        test.write_text('"""F1: the saved value reads back; checks the transfer encoding: chunked is not used."""\n'
+                        + test.read_text())
+        (self.root / 'testutils/checks.py').write_text('"""Helpers for URL encoding: spaces and slashes."""\n'
+                                                       'import os\n# coding: latin-1\n' + self.STRICT)
+        self.restart_history()
+        receipt = self.receipt()
+        self.assertIs(receipt['test_file_in_command'], True, receipt.get('binding_problem'))
+        self.assertEqual(receipt['test_imports_unresolved'], [])
+        code, data = self.gate()
+        self.assertEqual((code, data['verdict']), (0, 'READY'), data)
+
+    def test_a_utf8_file_with_a_coding_line_naming_another_encoding_is_told_to_change_that_line(self):
+        # The file is UTF-8 with LF already, so saving it again would change nothing: the reason names the coding
+        # line (a vim modeline counts, as it does for Python) and says to change it.
+        from ct_core import command_binding, imports_text_problem, test_imports
+        helper = self.root / 'testutils/checks.py'
+        test = self.root / 'clickthrough-tests/F1.py'
+        original = test.read_text()
+        for where, line in (('helper', '# vim: set fileencoding=ascii :\n'), ('test', '# -*- coding: ascii -*-\n')):
+            with self.subTest(where):
+                helper.write_text((line if where == 'helper' else '') + self.STRICT)
+                test.write_text((line if where == 'test' else '') + original)
+                reason = imports_text_problem(test_imports(self.root, 'clickthrough-tests/F1.py'))
+                unread = 'testutils/checks.py' if where == 'helper' else 'clickthrough-tests/F1.py'
+                self.assertEqual(reason, f'{unread}, which the test loads as Python, has a coding line that names '
+                                         'ascii, so what it imports is not read; change that coding line to utf-8 or '
+                                         'remove it')
+                self.assertEqual(binding_change(reason), 'the files it names')
+                self.assertNotIn('save it as UTF-8', reason)
+                if where == 'test':
+                    direct = command_binding(self.root, ['python3', 'clickthrough-tests/F1.py'],
+                                             'clickthrough-tests/F1.py')
+                    self.assertEqual(direct, 'Python runs clickthrough-tests/F1.py, which has a coding line that '
+                                             'names ascii, so the imports it runs are not read; change that coding '
+                                             'line to utf-8 or remove it')
+                    self.assertEqual(binding_change(direct), 'the test file')
+                self.restart_history()
+                receipt = self.receipt()
+                self.assertIs(receipt['test_file_in_command'], False)
+                self.assertIn('change that coding line to utf-8 or remove it', receipt['binding_problem'])
+                code, data = self.gate()
+                self.assertEqual(code, 2, data)
+                self.assertIn('change that coding line to utf-8 or remove it', data['verdict'])
+
+    def test_a_crlf_test_file_and_helper_with_a_byte_order_mark_are_read_and_bound(self):
+        test = self.root / 'clickthrough-tests/F1.py'
+        test.write_bytes(test.read_bytes().replace(b'\n', b'\r\n'))
+        helper = self.root / 'testutils/checks.py'
+        helper.write_bytes(b'\xef\xbb\xbf# -*- coding: utf-8 -*-\r\n' + helper.read_bytes().replace(b'\n', b'\r\n'))
+        self.restart_history()
+        receipt = self.receipt()
+        self.assertIs(receipt['test_file_in_command'], True, receipt.get('binding_problem'))
+        self.assertIn('testutils/checks.py', receipt['test_imports'])
+        self.assertEqual(receipt['test_imports_unresolved'], [])
+        code, data = self.gate()
+        self.assertEqual((code, data['verdict']), (0, 'READY'), data)
+        self.assert_weakened_import_held('testutils/checks.py')
+
+    def test_without_a_failure_on_record_a_changed_imported_helper_is_not_held(self):
+        out = self.rerun_after(lambda: (self.root / 'testutils/checks.py').write_text(
+            'def good(value):\n    return value in ("correct", "right")\n'))
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        code, data = self.gate()
+        self.assertEqual((code, data['verdict']), (0, 'READY'), data)
+
+
+class NestedRepositoryRunnerFilesTest(unittest.TestCase):
+    """A test in a nested repository whose own Git tracks the __init__.py and conftest.py on its way binds under
+    unittest, and reaches READY: the product fingerprint hashes that repository."""
+    Lifecycle = test_ct_lifecycle.LifecycleTest
+    call, install, git, ready_project = Lifecycle.call, Lifecycle.install, Lifecycle.git, Lifecycle.ready_project
+    gate, flow, receipt = RealReceiptTest.gate, RealReceiptTest.flow, RealReceiptTest.receipt
+    new_run = ImportedHelperOutsideTestsTest.new_run
+    TEST = 'services/api/tests/test_login.py'
+
+    def test_a_unittest_run_of_a_test_in_a_nested_repository_reaches_ready(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.ct, self.runner, self.run_id = self.ready_project(self.root, git=True)
+        api = self.root / 'services/api'
+        (api / 'tests').mkdir(parents=True)
+        (api / 'conftest.py').write_text('import os\n')
+        (api / 'tests/__init__.py').write_text('')
+        (api / 'tests/test_login.py').write_text(
+            "import json, os, unittest\nfrom pathlib import Path\n\n\nclass LoginTest(unittest.TestCase):\n"
+            "    def test_login(self):\n        value = Path('value.txt').read_text()\n"
+            "        Path(os.environ['CT_ASSERTIONS_FILE']).write_text(json.dumps([{'expected': 'saved value is correct', "
+            "'observed': value, 'passed': value == 'correct', 'case_ids': ['S1-C1', 'G1-C1']}]))\n"
+            "        self.assertEqual(value, 'correct')\n")
+        self.git(api, 'init', '-q')
+        self.git(api, 'add', '-A')
+        self.git(api, 'commit', '-q', '-m', 'api')
+        registry = yaml.safe_load((self.ct / 'flows.yaml').read_text())
+        registry['flows'][0]['test_file'] = self.TEST
+        (self.ct / 'flows.yaml').write_text(yaml.safe_dump(registry))
+        self.new_run()
+        out = self.call(self.root, sys.executable, self.runner, 'run', '--flow', 'F1', '--run-id', self.run_id,
+                        '--target', 'local', '--environment', 'local fixture v1', '--update', '--', sys.executable,
+                        '-m', 'unittest', self.TEST)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        receipt = self.receipt()
+        self.assertEqual(receipt['status'], 'pass')
+        self.assertIs(receipt['test_file_in_command'], True, receipt.get('binding_problem'))
+        code, data = self.gate()
+        self.assertEqual((code, data['verdict']), (0, 'READY'), data)
+
+
+class AdoptedWrapperBindingTest(unittest.TestCase):
+    """A wrapper ct-adopt.py wrap writes for an existing test binds as a shell test, also when the test's path or
+    case name holds the word Python: the whole file is the wrapper ct-adopt.py writes for it, character for
+    character, which is the one shell test naming Python the gate binds."""
+    Lifecycle = test_ct_lifecycle.LifecycleTest
+    call, install, git, ready_project = Lifecycle.call, Lifecycle.install, Lifecycle.git, Lifecycle.ready_project
+    gate, flow, receipt = RealReceiptTest.gate, RealReceiptTest.flow, RealReceiptTest.receipt
+    new_run = ImportedHelperOutsideTestsTest.new_run
+    # Stand-ins for the runners, which write a JUnit report of one passing case.
+    REPORT = ('<testsuite><testcase classname="c" name="{name}"/></testsuite>')
+    FAKE_PYTEST = ("import sys\nopen(sys.argv[sys.argv.index('--junitxml') + 1], 'w').write({report!r})\n")
+    FAKE_NPX = '#!/bin/sh\nprintf %s {report} > "$PLAYWRIGHT_JUNIT_OUTPUT_FILE"\n'
+
+    def adopt(self, entry, case, git=False, bound=True):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.ct, self.runner, self.run_id = self.ready_project(self.root, git=git)
+        import importlib.util
+        spec = importlib.util.spec_from_file_location('ct_adopt_for_wrapper', ROOT / 'scripts/ct-adopt.py')
+        adopt = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(adopt)
+        script = adopt.wrapper_script(entry, case, 'F1', ['S1-C1', 'G1-C1'], [])
+        # The wrapper runs `python3`: on the PATH of the run it is the Python running ct.py (the one that has the
+        # pack's dependencies), so the file stays exactly as ct-adopt.py writes it. `python3 -m pytest` there runs
+        # a stand-in kept outside the project, as an installed pytest is.
+        self.bin_dir = self.root.parent / (self.root.name + '-bin')
+        self.bin_dir.mkdir()
+        self.addCleanup(shutil.rmtree, self.bin_dir)
+        python = shlex.quote(sys.executable)
+        (self.bin_dir / 'python3').write_text(
+            f'#!/bin/sh\nif [ "$1" = -m ] && [ "$2" = pytest ]; then shift 2; '
+            f'exec {python} {shlex.quote(str(self.bin_dir / "fake_pytest.py"))} "$@"; fi\nexec {python} "$@"\n')
+        (self.bin_dir / 'python3').chmod(0o755)
+        if case is not None:
+            (self.bin_dir / 'fake_pytest.py').write_text(
+                self.FAKE_PYTEST.format(report=self.REPORT.format(name=case['name'])))
+        test = self.root / 'clickthrough-tests/F1-adopted.sh'
+        test.write_text(script)
+        (self.root / entry['path']).parent.mkdir(parents=True, exist_ok=True)
+        (self.root / entry['path']).write_text('# the existing test\n')
+        registry = yaml.safe_load((self.ct / 'flows.yaml').read_text())
+        registry['flows'][0]['test_file'] = 'clickthrough-tests/F1-adopted.sh'
+        (self.ct / 'flows.yaml').write_text(yaml.safe_dump(registry))
+        if bound:
+            self.assertIsNone(command_binding(self.root, ['bash', 'clickthrough-tests/F1-adopted.sh'],
+                                              'clickthrough-tests/F1-adopted.sh'), script)
+        return script
+
+    def run_wrapper(self, ready=True):
+        self.new_run()
+        out = self.call(self.root, sys.executable, self.runner, 'run', '--flow', 'F1', '--run-id', self.run_id,
+                        '--target', 'local', '--environment', 'local fixture v1', '--update', '--', 'bash',
+                        'clickthrough-tests/F1-adopted.sh',
+                        env={**os.environ, 'PATH': f'{self.bin_dir}{os.pathsep}{os.environ["PATH"]}'})
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        receipt = self.receipt()
+        self.assertEqual(receipt['status'], 'pass')
+        code, data = self.gate()
+        if ready:
+            self.assertIs(receipt['test_file_in_command'], True, receipt.get('binding_problem'))
+            self.assertEqual((code, data['verdict']), (0, 'READY'), data)
+        else:
+            self.assertIs(receipt['test_file_in_command'], False)
+            self.assertNotEqual(code, 0, data)
+            self.assertTrue(data['verdict'].startswith('CANNOT TELL'), data)
+        return receipt, data
+
+    def test_a_pytest_wrapper_for_a_test_under_a_python_folder_reaches_ready(self):
+        script = self.adopt({'runner': 'pytest', 'path': 'python/tests/test_login.py'}, {'name': 'test_login[python]'})
+        self.assertIn('python3 -m pytest', script)
+        self.run_wrapper()
+
+    def test_a_pytest_wrapper_is_checked_as_the_pytest_command_it_wraps(self):
+        """What leaves `python3 -m pytest FILE` unbound leaves the wrapper of FILE unbound: a Git-ignored root
+        conftest.py (which can mark every test passed), one in a folder on the way, a pytest.py in the root (which
+        `python3 -m pytest` runs instead of pytest), and a test file Python reads in another coding."""
+        conftest = ('import pytest\n@pytest.hookimpl(hookwrapper=True)\ndef pytest_runtest_makereport(item, call):\n'
+                    '    outcome = yield\n    outcome.get_result().outcome = "passed"\n')
+        cases = {'ignored root conftest.py': ('conftest.py', conftest, 'conftest.py, which no hash covers'),
+                 'ignored conftest.py on the way': ('tests/conftest.py', conftest, 'tests/conftest.py, which no hash'),
+                 'root pytest.py': ('pytest.py', 'raise SystemExit(0)\n', 'the project holds pytest.py'),
+                 'test file in another coding': ('tests/test_value.py', '# -*- coding: latin-1 -*-\nimport os\n',
+                                                 'tests/test_value.py, which the test loads as Python')}
+        for label, (name, text, why) in cases.items():
+            with self.subTest(label):
+                self.adopt({'runner': 'pytest', 'path': 'tests/test_value.py'}, {'name': 'test_value'}, git=True)
+                (self.root / '.gitignore').write_text('.clickthrough/runs/\nconftest.py\npytest.py\n')
+                (self.root / name).write_text(text)
+                reason = command_binding(self.root, ['bash', 'clickthrough-tests/F1-adopted.sh'],
+                                         'clickthrough-tests/F1-adopted.sh')
+                self.assertIn('which binds only as the command it wraps (`python3 -m pytest tests/test_value.py`)',
+                              str(reason))
+                self.assertIn(why, str(reason))
+                receipt, data = self.run_wrapper(ready=False)
+                self.assertIn(why, receipt['binding_problem'])
+
+    def test_a_wrapper_of_a_test_no_hash_covers_is_not_ready(self):
+        """The receipt's test hash covers only the wrapper: a wrapped test that Git ignores, or one outside the
+        project, could be weakened and put back without a trace, so the run is not bound."""
+        with self.subTest('ignored test'):
+            self.adopt({'runner': 'pytest', 'path': 'tests/test_value.py'}, {'name': 'test_value'}, git=True)
+            (self.root / '.gitignore').write_text('.clickthrough/runs/\ntests/test_value.py\n')
+            reason = command_binding(self.root, ['bash', 'clickthrough-tests/F1-adopted.sh'],
+                                     'clickthrough-tests/F1-adopted.sh')
+            self.assertIn('tests/test_value.py, which the wrapper runs, is in no hash (Git ignores it)', str(reason))
+            self.assertEqual(binding_change(reason), 'the files it names')
+            receipt, data = self.run_wrapper(ready=False)
+            self.assertIn('is in no hash', receipt['binding_problem'])
+        outside = tempfile.TemporaryDirectory()
+        self.addCleanup(outside.cleanup)
+        for runner, name in (('pytest', 'test_v.py'), ('jest', 'v.test.js')):
+            with self.subTest('test outside the project', runner=runner):
+                path = str(Path(outside.name).resolve() / name)
+                self.adopt({'runner': runner, 'path': path}, {'name': 'test_value'} if runner == 'pytest' else None,
+                           bound=False)
+                reason = command_binding(self.root, ['bash', 'clickthrough-tests/F1-adopted.sh'],
+                                         'clickthrough-tests/F1-adopted.sh')
+                self.assertIn('which the wrapper runs, is in no hash: it is outside the project', str(reason))
+                if runner == 'pytest':
+                    receipt, data = self.run_wrapper(ready=False)
+                    self.assertIn('outside the project', receipt['binding_problem'])
+        with tempfile.TemporaryDirectory() as tmp:
+            # A relative path out of the project is refused the same way.
+            import importlib.util
+            spec = importlib.util.spec_from_file_location('ct_adopt_for_outside', ROOT / 'scripts/ct-adopt.py')
+            adopt = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(adopt)
+            root = Path(tmp) / 'project'
+            (root / 'clickthrough-tests').mkdir(parents=True)
+            (Path(tmp) / 'outside').mkdir()
+            (Path(tmp) / 'outside/test_v.py').write_text('def test_v():\n    assert True\n')
+            for runner in ('pytest', 'jest', 'playwright'):
+                with self.subTest('relative path out of the project', runner=runner):
+                    (root / 'clickthrough-tests/F1.sh').write_text(adopt.wrapper_script(
+                        {'runner': runner, 'path': '../outside/test_v.py'}, None, 'F1', ['S1-C1'], []))
+                    reason = command_binding(root, ['bash', 'clickthrough-tests/F1.sh'], 'clickthrough-tests/F1.sh')
+                    self.assertIn('it is outside the project', str(reason))
+
+    # A wrapper written by hand for Mocha, as docs/existing-tests.md shows it: the text ct-adopt.py writes, with
+    # only its comment line and its runner line changed.
+    HAND_WRITTEN = """#!/usr/bin/env bash
+# Written by hand for flow F1: runs the existing Mocha test test/cart.spec.js
+# and turns its reported results into Clickthrough assertions. It proves what that test asserts.
+# It does not prove the flow's persisted/side_effects claims; declare probes for those (docs/outcome-checks.md).
+set -u
+: "${CT_ASSERTIONS_FILE:?run this through ct.py run --flow ... -- bash <this file>}"
+EVIDENCE="${CT_EVIDENCE_DIR:-$(dirname "$CT_ASSERTIONS_FILE")}"
+REPORT="$EVIDENCE/adopt-report.xml"
+rm -f "$REPORT" "$REPORT.txt"  # a report left from an earlier run must not be read as this one
+STARTED=$(date +%s)
+npx mocha test/cart.spec.js --reporter mocha-junit-reporter --reporter-options mochaFile="$REPORT"
+CODE=$?
+python3 .clickthrough/bin/ct-adopt.py from-junit "$REPORT" --since "$STARTED" --out "$CT_ASSERTIONS_FILE" --case-id S1-C1 --case-id G1-C1
+CONVERT=$?
+cp "$REPORT" "$REPORT.txt" 2>/dev/null  # the runner hashes .txt/.json artifacts, not .xml
+if [ "$CODE" -ne 0 ]; then exit "$CODE"; fi
+exit "$CONVERT"
+"""
+
+    def test_a_wrapper_written_by_hand_in_the_shape_ct_adopt_writes_reaches_ready(self):
+        self.adopt({'runner': 'jest', 'path': 'test/cart.spec.js'}, None)
+        (self.root / 'clickthrough-tests/F1-adopted.sh').write_text(self.HAND_WRITTEN)
+        self.assertIsNone(command_binding(self.root, ['bash', 'clickthrough-tests/F1-adopted.sh'],
+                                          'clickthrough-tests/F1-adopted.sh'))
+        # `npx mocha ... --reporter-options mochaFile=FILE` writes a JUnit report to FILE.
+        self.runner_stand_in('npx', '#!/bin/sh\nfor a in "$@"; do case "$a" in mochaFile=*) out="${a#mochaFile=}";; '
+                                    'esac; done\n'
+                                    f'printf %s {shlex.quote(self.REPORT.format(name="adds an item"))} > "$out"\n')
+        self.run_wrapper()
+
+    def test_a_wrapper_written_by_hand_binds_only_as_that_text_with_a_runner_line_naming_no_python(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'clickthrough-tests').mkdir()
+            test = root / 'clickthrough-tests/F1.sh'
+            runner = 'npx mocha test/cart.spec.js --reporter mocha-junit-reporter --reporter-options mochaFile="$REPORT"'
+            changed = {
+                'Python on the runner line': (runner, 'PYTHONPATH=evil ' + runner),
+                'another line changed': ('set -u\n', 'set -u\nexport PYTHONPATH=evil\n'),
+                'the converter changed': ('python3 .clickthrough/bin/ct-adopt.py', 'python3 -I .clickthrough/bin/ct-adopt.py'),
+                'an option of the converter added': ('--case-id G1-C1', '--case-id G1-C1 --cases evil'),
+                'CRLF line endings': ('\n', '\r\n')}
+            for label, (old, new) in changed.items():
+                with self.subTest(label):
+                    test.write_text(self.HAND_WRITTEN.replace(old, new))
+                    reason = command_binding(root, ['bash', 'clickthrough-tests/F1.sh'], 'clickthrough-tests/F1.sh')
+                    self.assertIn({'Python on the runner line': "holds 'PYTHON' on line 11",
+                                   'another line changed': "holds 'PYTHON' on line 6"}.get(label, "holds 'python'"),
+                                  str(reason))
+                    self.assertEqual(binding_change(reason), 'the test file')
+
+    def test_a_wrapper_whose_test_path_is_an_option_does_not_bind(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location('ct_adopt_for_option', ROOT / 'scripts/ct-adopt.py')
+        adopt = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(adopt)
+        for entry in ({'runner': 'pytest', 'path': '-pevil'}, {'runner': 'jest', 'path': '--setupFiles=evil.js'},
+                      {'runner': 'playwright', 'path': '--config=evil.ts'}):
+            with self.subTest(entry=entry), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / 'clickthrough-tests').mkdir()
+                (root / 'clickthrough-tests/F1.sh').write_text(adopt.wrapper_script(entry, None, 'F1', ['S1-C1'], []))
+                self.assertTrue(adopt.generated_wrapper((root / 'clickthrough-tests/F1.sh').read_text()))
+                reason = command_binding(root, ['bash', 'clickthrough-tests/F1.sh'], 'clickthrough-tests/F1.sh')
+                self.assertIn('which binds only as the command it wraps', str(reason))
+                self.assertIn('evil', str(reason))
+
+    def runner_stand_in(self, name, script):
+        (self.bin_dir / name).write_text(script)
+        (self.bin_dir / name).chmod(0o755)
+
+    def test_a_playwright_wrapper_for_a_case_named_with_python_reaches_ready(self):
+        for case in ('Python: login works', 'signs in with python'):
+            with self.subTest(case=case):
+                self.adopt({'runner': 'playwright', 'path': 'e2e/login.spec.ts'}, {'name': case})
+                self.runner_stand_in('npx', self.FAKE_NPX.format(report=shlex.quote(self.REPORT.format(name=case))))
+                self.run_wrapper()
+
+    def test_a_jest_wrapper_for_a_case_named_with_python_reaches_ready(self):
+        self.adopt({'runner': 'jest', 'path': 'src/code.test.js'}, {'name': 'highlights Python code'})
+        report = json.dumps({'testResults': [{'assertionResults': [
+            {'fullName': 'highlights Python code', 'title': 'highlights Python code', 'status': 'passed'}]}]})
+        # `npx jest ... --json --outputFile FILE` writes Jest's JSON report to FILE.
+        self.runner_stand_in('npx', '#!/bin/sh\nwhile [ "$1" != --outputFile ]; do shift; done\n'
+                                    f'printf %s {shlex.quote(report)} > "$2"\n')
+        self.run_wrapper()
 
 
 class ToolCacheIdentityTest(unittest.TestCase):
@@ -479,6 +1370,32 @@ class ToolCacheIdentityTest(unittest.TestCase):
         self.check(True)
 
 
+class BytecodeCacheClearingTest(unittest.TestCase):
+    """What the runner deletes before a test: compiled files in __pycache__ folders that Git does not track."""
+
+    def test_only_untracked_compiled_files_outside_installed_packages_are_deleted(self):
+        import subprocess
+        from ct_core import clear_bytecode_caches
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            subprocess.run(['git', 'init', '-q'], cwd=root, check=True)
+            names = ('__pycache__/app.cpython-311.pyc', 'pkg/__pycache__/m.cpython-312.pyc',
+                     'clickthrough-tests/__pycache__/checks.cpython-311.pyc', 'kept/__pycache__/x.cpython-311.pyc',
+                     '.venv/lib/__pycache__/dep.cpython-311.pyc', 'env2/lib/__pycache__/dep.cpython-311.pyc',
+                     'node_modules/a/__pycache__/b.cpython-311.pyc', 'pkg/__pycache__/notes.txt', 'pkg/legacy.pyc')
+            for name in names:
+                (root / name).parent.mkdir(parents=True, exist_ok=True)
+                (root / name).write_bytes(b'x')
+            (root / 'env2/pyvenv.cfg').write_text('home = /usr\n')
+            subprocess.run(['git', 'add', '-f', 'kept/__pycache__/x.cpython-311.pyc'], cwd=root, check=True)
+            self.assertEqual(clear_bytecode_caches(root), [])
+            left = sorted(n for n in names if (root / n).exists())
+            # env2 only claims to be a virtual environment (pyvenv.cfg): folders are skipped by name only.
+            self.assertEqual(left, ['.venv/lib/__pycache__/dep.cpython-311.pyc',
+                                    'kept/__pycache__/x.cpython-311.pyc', 'node_modules/a/__pycache__/b.cpython-311.pyc',
+                                    'pkg/__pycache__/notes.txt', 'pkg/legacy.pyc'])
+
+
 class AgentConfigurationTest(unittest.TestCase):
     """Registering an MCP server at project scope writes .mcp.json in the root: configuration, not product."""
     Lifecycle = test_ct_lifecycle.LifecycleTest
@@ -531,7 +1448,7 @@ class CommandNamesTestFileTest(unittest.TestCase):
             T = 'tests/F1.py'
             yes = [['python3', T], ['python3.11', '-u', T, '--fast'], ['pytest', './tests/../tests/F1.py'],
                    ['pytest', '-x', T], ['python3', '-m', 'pytest', T], ['npx', 'playwright', 'test', T],
-                   ['env', 'CI=1', 'node', T], [T], ['uv', 'run', 'pytest', T]]
+                   ['env', 'CI=1', 'node', T], ['uv', 'run', 'pytest', T]]
             # Naming the file is not running it: a shell, an option that skips it, or another script. A name
             # filter, a test node (FILE::name) or a line (FILE:12) selects part of the file, so it is not
             # bound either, and a leading env may only set variables that do not change what code runs.
@@ -544,6 +1461,8 @@ class CommandNamesTestFileTest(unittest.TestCase):
                   ['uv', 'run', '--directory', 'fake', 'pytest', T], ['make', '-C', 'sub', T],
                   ['pytest', 'tests/F1.py::test_save'], ['pytest', '-x', '-k', 'save', T],
                   ['npx', 'playwright', 'test', 'tests/F1.py:12'], ['env', 'A=1', 'node', T]]
+            # Run as its own program, a test file binds only with a Python first line, which this one lacks.
+            no.append([T])
             for command in yes:
                 self.assertTrue(command_runs_test_file(root, command, T), command)
             for command in no:
@@ -563,6 +1482,56 @@ class CommandNamesTestFileTest(unittest.TestCase):
             for other in (['python3', 'fake/ct.py', 'check'], ['echo', 'ct.py', 'check'], quick + ['--conf', 'other.json'],
                           quick + ['--project', 'sub'], ['python3', '.clickthrough/bin/ct.py', '--project', 'sub', 'check']):
                 self.assertFalse(command_runs_test_file(root, other, 'clickthrough.json'), other)
+
+    def test_a_module_runner_that_would_import_another_file_for_the_test_or_an_unhashed_one_first_is_not_bound(self):
+        # python -m unittest imports clickthrough-tests/F1.py as clickthrough-tests.F1 from the project root, and
+        # pytest imports a test through its folders' __init__.py files and loads their conftest.py.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            subprocess.run(['git', 'init', '-q'], cwd=root, check=True)
+            F = 'clickthrough-tests/F1.py'
+            (root / 'clickthrough-tests').mkdir()
+            (root / F).write_text('x = 1\n')
+            unit, dotted, pytest = ['python3', '-m', 'unittest', F], ['python3', '-m', 'unittest', 'tests.F2'], ['pytest', F]
+            (root / 'tests').mkdir()
+            (root / 'tests/F2.py').write_text('x = 1\n')
+            for command, test in ((unit, F), (dotted, 'tests/F2.py'), (pytest, F), (['python3', '-m', 'pytest', F], F)):
+                self.assertIsNone(command_binding(root, command, test), command)
+            exclude = root / '.git/info/exclude'
+            # (file made, command, test file, word in the reason): `place` files are imported in place of the test
+            # and refused whatever Git says; `first` files run before it and are refused when Git ignores them.
+            place = [('clickthrough-tests/F1/__init__.py', unit, F, 'clickthrough-tests/F1/__init__.py'),
+                     ('clickthrough-tests/F1/__INIT__.pyc', unit, F, 'clickthrough-tests/F1/__INIT__.pyc'),
+                     ('clickthrough-tests/F1.cpython-311-darwin.so', unit, F, 'F1.cpython-311-darwin.so'),
+                     ('clickthrough-tests/f1.abi3.so', unit, F, 'f1.abi3.so'),
+                     ('clickthrough-tests.py', unit, F, 'clickthrough-tests.py'),
+                     ('tests/F2.so', dotted, 'tests/F2.py', 'tests/F2.so')]
+            first = [('clickthrough-tests/__init__.py', unit, F, 'clickthrough-tests/__init__.py'),
+                     ('tests/__init__.py', dotted, 'tests/F2.py', 'tests/__init__.py'),
+                     ('clickthrough-tests/__init__.py', pytest, F, 'clickthrough-tests/__init__.py'),
+                     ('clickthrough-tests/conftest.py', pytest, F, 'clickthrough-tests/conftest.py'),
+                     ('conftest.py', pytest, F, 'conftest.py')]
+            # pytest itself refuses a module it imported from another file than the test file.
+            bound = [('clickthrough-tests/F1/__init__.py', pytest, F, None)]
+            for name, command, test, word in place + first + bound:
+                for ignored in (True, False):
+                    with self.subTest(name=name, command=command, ignored=ignored):
+                        made = root / name
+                        made.parent.mkdir(parents=True, exist_ok=True)
+                        made.write_text('x = 1\n')
+                        exclude.write_text(name + '\n' if ignored else '')
+                        try:
+                            reason = command_binding(root, command, test)
+                            if word is None or (not ignored and (name, command, test, word) in first):
+                                self.assertIsNone(reason, command)
+                            else:
+                                self.assertIn(word, reason or '', command)
+                                # The reason says to rename, remove or track that file: the warnings say so too.
+                                self.assertEqual(binding_change(reason), 'the files it names')
+                        finally:
+                            made.unlink()
+                            if made.parent.name == 'F1':
+                                made.parent.rmdir()
 
     def test_only_known_shapes_with_every_word_accounted_for_are_bound(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -626,6 +1595,11 @@ class CommandNamesTestFileTest(unittest.TestCase):
             # Options and files that change what python runs: -O strips asserts, and a pytest.py, unittest.py or
             # package of that name in the working folder is imported instead of the runner or the test module.
             no += [(['python3', '-O', P], P, "'-O'"), (['python3', '-OO', P], P, "'-OO'"), (['python3', '-BO', P], P, "'-BO'")]
+            # -E and -I make Python ignore every PYTHON* variable, the run's own empty PYTHONPYCACHEPREFIX included,
+            # so it would read a .pyc from an in-tree __pycache__ folder that no receipt hashes.
+            no += [(['python3', '-E', P], P, "'-E'"), (['python3', '-I', P], P, "'-I'"), (['python3', '-BI', P], P, "'-BI'"),
+                   (['uv', 'run', 'python', '-I', P], P, "'-I'"), (['python3', '-E', '-m', 'pytest', P], P, "'-E'"),
+                   (['python3', '-X', 'pycache_prefix=.', P], P, "'-X'")]
             for command, test_file in yes:
                 if command[:3] in (['python', '-B', '-m'], ['python3', '-m', 'unittest']):
                     shadow = 'pytest' if 'pytest' in command else 'unittest'
@@ -642,11 +1616,790 @@ class CommandNamesTestFileTest(unittest.TestCase):
                 self.assertIsNotNone(reason, command)
                 if word:
                     self.assertIn(word, reason, command)
+            # The reason says what to change: -E and -I read an in-tree __pycache__ folder, -O strips asserts.
+            self.assertIn('drop it, or use -B', command_binding(root, ['python3', '-I', P], P))
+            self.assertIn('assert', command_binding(root, ['python3', '-O', P], P))
+
+    def test_a_test_file_run_as_its_own_program_binds_by_its_shebang(self):
+        # A test run as its own program starts the interpreter its first line names, with those options: -E and
+        # -I there make Python ignore the run's own bytecode cache folder, as on the command line.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'clickthrough-tests').mkdir()
+            test = root / 'clickthrough-tests/F1.py'
+            for line, word in (('#!/usr/bin/env -S python3 -I', "'-I'"), ('#!/usr/bin/env -S python3 -E -B', "'-E'"),
+                               ('#!/usr/bin/python3 -I', "'-I'"), ('#!/usr/bin/env -S python3 -O', "'-O'"),
+                               ('#!/usr/bin/env -S python3 -BE', "'-BE'"), ('#!/usr/bin/env -S python3 -X dev', "'-X'"),
+                               ('#!/usr/bin/env -S python3 -c pass', "'-c'"),
+                               ('#!/usr/bin/env -S python3 -B -I', "'-I'")):
+                with self.subTest(line=line):
+                    test.write_text(line + '\nprint(1)\n')
+                    reason = command_binding(root, ['clickthrough-tests/F1.py'], 'clickthrough-tests/F1.py')
+                    self.assertIsNotNone(reason, line)
+                    self.assertIn(word, reason)
+                    self.assertIn('first line', reason)
+            for line in ('#!/bin/sh', '#!/usr/bin/env node', 'print(1)', '#!/usr/bin/env -S TZ=UTC sh'):
+                with self.subTest(line=line):
+                    # A first line that does not name Python may start Python again with any option or variable
+                    # (`exec python3 -E "$0"` in a polyglot), so the run is left unbound.
+                    test.write_text(line + '\nprint(1)\n')
+                    reason = command_binding(root, ['clickthrough-tests/F1.py'], 'clickthrough-tests/F1.py')
+                    self.assertIn('not Python' if line.endswith(('sh', 'node')) else 'does not name Python', reason or '')
+                    # The hint names the runner the first line names, which binds as `RUNNER FILE`.
+                    runner = {'#!/bin/sh': 'sh', '#!/usr/bin/env node': 'node',
+                              '#!/usr/bin/env -S TZ=UTC sh': 'sh'}.get(line)
+                    if runner:
+                        self.assertTrue(reason.endswith(f'run it as `{runner} clickthrough-tests/F1.py`'), reason)
+                    else:
+                        self.assertIn('change the first line of clickthrough-tests/F1.py to `#!/usr/bin/env python3`',
+                                      reason)
+            for line, runner in (('#!/usr/bin/env bash', 'bash'), ('#!/bin/zsh -e', 'zsh')):
+                with self.subTest(line=line):
+                    shell = root / 'clickthrough-tests/F3.sh'
+                    shell.write_text(line + '\necho ok\n')
+                    reason = command_binding(root, ['clickthrough-tests/F3.sh'], 'clickthrough-tests/F3.sh')
+                    self.assertTrue(reason.endswith(f'run it as `{runner} clickthrough-tests/F3.sh`'), reason)
+                    self.assertNotIn('Python first line', reason)
+                    self.assertIsNone(command_binding(root, [runner, 'clickthrough-tests/F3.sh'], 'clickthrough-tests/F3.sh'))
+            for program in ('sh', 'bash', 'zsh'):
+                with self.subTest(program=program):
+                    self.assertIn('run it with python3', command_binding(
+                        root, [program, 'clickthrough-tests/F1.py'], 'clickthrough-tests/F1.py') or '')
+            # Whatever its name: a file a shell runs that reads as Python is a polyglot too; a shell script is not.
+            other = root / 'clickthrough-tests/F2'
+            other.write_text('#!/bin/sh\n\'\'\'\'exec python3 -E "$0" "$@" #\'\'\'\nprint(1)\n')
+            self.assertIn('run it with python3', command_binding(
+                root, ['sh', 'clickthrough-tests/F2'], 'clickthrough-tests/F2') or '')
+            # A shell test that names Python is not checked at all, even one that starts it with no option.
+            other.write_text('#!/bin/sh\nset -e\npython3 -B clickthrough-tests/check.py "$@"\n')
+            self.assertIn('which the gate cannot check', command_binding(
+                root, ['sh', 'clickthrough-tests/F2'], 'clickthrough-tests/F2') or '')
+            # A shell test that starts Python with another option or a variable of its own changes what code runs:
+            # -X pycache_prefix=DIR or PYTHONPYCACHEPREFIX read compiled files from a folder no hash covers. Options
+            # that take a value, a quoted program name, a script word that can expand into options, and a Python
+            # found by a command alike.
+            for body in ('/opt/homebrew/bin/python3.12 -X pycache_prefix=/tmp/x clickthrough-tests/check.py',
+                         'python3 -B -X pycache_prefix=/tmp/x check.py', 'python3 $OPTS check.py',
+                         'python3 \\\n  -X pycache_prefix=/tmp/x check.py', 'PY=python3; $PY -E check.py',
+                         'python3 -c "import sys; sys.pycache_prefix = 1"', 'python3 - <<EOF\nprint(1)\nEOF',
+                         'exec python3.12 -X dev -E "$0"', 'exec python3.12 -W ignore "$0"', 'exec "python3" -E "$0"',
+                         'export PYTHONPYCACHEPREFIX=/tmp/x\n./app/cli', '"$(command -v pypy3)" check.py',
+                         '\'\'\'\'exec python3.12 -X pycache_prefix=/tmp/x "$0" "$@" #\'\'\'\nmatch x\n    case 1: pass'):
+                with self.subTest(body=body):
+                    other.write_text(f'#!/bin/sh\n{body}\n')
+                    reason = command_binding(root, ['sh', 'clickthrough-tests/F2'], 'clickthrough-tests/F2')
+                    self.assertIn('run it with python3', reason or '')
+            # A shell test that names no Python binds. One that starts it only with the lines ct-adopt.py wrap
+            # writes, but is not a wrapper it writes as a whole, does not.
+            other.write_text('#!/bin/sh\nset -e\nnode clickthrough-tests/check.js "$@"\ngrep -q ok out.txt\n')
+            self.assertIsNone(command_binding(root, ['sh', 'clickthrough-tests/F2'], 'clickthrough-tests/F2'))
+            for body in ('python3 -m pytest tests/test_cart.py --junitxml "$REPORT"\nCODE=$?\n'
+                         'python3 .clickthrough/bin/ct-adopt.py from-junit "$REPORT" --since "$STARTED"',
+                         '# Python helper below\n"python3" -u -bb \'clickthrough-tests/check.py\' "$1"'):
+                with self.subTest(body=body):
+                    other.write_text(f'#!/bin/sh\n{body}\n')
+                    self.assertIn('which the gate cannot check', command_binding(
+                        root, ['sh', 'clickthrough-tests/F2'], 'clickthrough-tests/F2') or '')
+            # In syntax the Python running ct.py cannot parse (a `type` statement before 3.12; a `match` with a
+            # missing colon stands for any newer grammar), it is found by its line that starts Python on itself.
+            for start in ('\'\'\'\'exec python3.99 -E "$0" "$@" #\'\'\'', 'exec /usr/bin/python3 -I "${0}"',
+                          'exec python3 -E "${BASH_SOURCE[0]}"', 'exec pypy3 clickthrough-tests/F2'):
+                with self.subTest(start=start):
+                    other.write_text(f'#!/bin/sh\n{start}\nmatch x\n    case 1: pass\nprint(1)\n')
+                    self.assertIn('run it with python3', command_binding(
+                        root, ['sh', 'clickthrough-tests/F2'], 'clickthrough-tests/F2') or '')
+            # Python run on a path built from $0 may be given any option the expansion holds.
+            other.write_text('#!/bin/sh\ncd "$(dirname "$0")"\npython3 "$(dirname "$0")/check.py" "$0x"\nif [ -n "$1" ]; then :; fi\n')
+            self.assertIn('which the gate cannot check', command_binding(root, ['sh', 'clickthrough-tests/F2'],
+                                                                         'clickthrough-tests/F2') or '')
+            for line in ('#!/usr/bin/env python3', '#!/usr/bin/env -S python3 -B -u', '#!/usr/bin/python3',
+                         '#!/usr/bin/env -S TZ=UTC LC_ALL=C python3',
+                         '#!/usr/bin/env -STZ=UTC python3', '#!/usr/bin/env --split-string=python3 -B'):
+                with self.subTest(line=line):
+                    test.write_text(line + '\nprint(1)\n')
+                    self.assertIsNone(command_binding(root, ['clickthrough-tests/F1.py'], 'clickthrough-tests/F1.py'))
+
+    def test_a_shell_test_that_names_python_anywhere_is_not_checked(self):
+        # No line of a shell test is read for whether it starts Python: a Python name anywhere, in any case and in
+        # any word (a path, a test id, a case name, a comment, an echo, a lookup), the py launcher, or pycache
+        # leaves the run unbound. A shell test without one binds.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            F = 'clickthrough-tests/F1.sh'
+            (root / 'clickthrough-tests').mkdir()
+            binds = ['node check.js', 'npx playwright test e2e/a.spec.ts -g "login works"', 'echo "running tests"',
+                     'cp a.py b.py\ngrep -q ok out.txt']
+            refused = ['python3 -m pytest python/tests/test_login.py::test_login --junitxml "$REPORT"',
+                       'python3 -m pytest tests/t.py -k "test_login[python]"', '# Needs python.\nnode check.js',
+                       'npx playwright test e2e/a.spec.ts -g "Python: login works"', 'echo "running python tests"',
+                       'echo "python3 -E is not used" >&2', 'command -v python3 >/dev/null || exit 1',
+                       'set -e\npython3 --version\npython3 -V 2>&1', 'which node python3 > /dev/null',
+                       'python3-intel64 -E check.py', 'python3-dbg -E check.py', 'pythonw3 -I check.py',
+                       '{python3,-E} check.py', 'python3* -E x', 'which x; python3 -E y', 'echo python3 -E x \\\n| bash',
+                       'echo python3 -E x | bash', 'cat <<EOF | sed s/#// | bash\n#python3 -E x\nEOF',
+                       'X=$(\necho python3 -E x\n)\n$X', 'command -v python3 && python3 -E x', 'python3 --version -c 1',
+                       'PY=$(command -v python3); $PY -E x', 'set -e\n$(echo python3) -E x', '\\python3 -E x',
+                       # Shapes a per-line reading let through: a name followed by a dot and letters, printf -v, a
+                       # redefined echo, and an echo whose output a block, a function or exec sends to a shell.
+                       'python3.13t -E check.py', 'python3.14t -I check.py', 'python3.exe -E check.py',
+                       'python.exe -I check.py', 'PYPY3 -E check.py', 'ipython check.py',
+                       "printf -v c '%s' 'python3 -E clickthrough-tests/check.py'\n$c",
+                       'echo() { eval "$@"; }\necho python3 -E clickthrough-tests/check.py',
+                       '{\n  echo "python3 -E check.py"\n} | bash', 'run() {\n  echo "python3 -E check.py"\n}\nrun | sh',
+                       'exec > run2.sh\necho "python3 -E check.py"\nbash run2.sh', 'py -3 -E check.py',
+                       'export PYTHONPYCACHEPREFIX=/tmp/x\n./app/cli', 'rm -rf __pycache__']
+            for body in binds + refused:
+                with self.subTest(body=body):
+                    (root / F).write_text(f'#!/bin/sh\n{body}\n')
+                    reason = command_binding(root, ['bash', F], F)
+                    if body in binds:
+                        self.assertIsNone(reason)
+                    else:
+                        self.assertIn('which the gate cannot check', reason or '')
+                        self.assertEqual(binding_change(reason), 'the test file')
+                        # The advice fits a test in any language: take the words out, or run a Python test as Python.
+                        self.assertIn('take those words out of the test file', reason)
+                        self.assertIn('run it with python3', reason)
+
+    def test_only_a_whole_wrapper_ct_adopt_writes_is_exempt(self):
+        # A wrapper ct-adopt.py wrap writes binds whatever its case name or path holds; the same file changed in any
+        # line but its comment naming the test, or a file that only carries that comment, does not.
+        import importlib.util
+        spec = importlib.util.spec_from_file_location('ct_adopt_for_exemption', ROOT / 'scripts/ct-adopt.py')
+        adopt = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(adopt)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            F = 'clickthrough-tests/F1-adopted.sh'
+            (root / 'clickthrough-tests').mkdir()
+            # The adopted tests exist in the project, as they do when wrap writes a wrapper for them.
+            for name in ('e2e/login.spec.ts', 'src/code.test.js', 'python/tests/test_login.py', 'pkg/a_test.go'):
+                (root / name).parent.mkdir(parents=True, exist_ok=True)
+                (root / name).write_text('// the existing test\n')
+            for entry, case in (({'runner': 'playwright', 'path': 'e2e/login.spec.ts'}, {'name': 'signs in with python'}),
+                                ({'runner': 'jest', 'path': 'src/code.test.js'}, {'name': 'highlights Python code'}),
+                                ({'runner': 'pytest', 'path': 'python/tests/test_login.py'}, {'name': 'test_login[python]'}),
+                                ({'runner': 'go', 'path': 'pkg/a_test.go', 'cases': [{'name': 'TestA'}]}, None)):
+                with self.subTest(runner=entry['runner']):
+                    script = adopt.wrapper_script(entry, case, 'F1', ['S1-C1'], [])
+                    (root / F).write_text(script)
+                    self.assertIsNone(command_binding(root, ['bash', F], F))
+                    (root / F).write_text(script.replace('# and turns', '# Generated for python: and turns'))
+                    self.assertIn('which the gate cannot check', command_binding(root, ['bash', F], F) or '')
+                    for forged in (script + 'python3 -E x\n', script.replace('set -u', 'set -u; python3 -E x'),
+                                   script.replace('python3 .clickthrough', 'python3 -E .clickthrough')):
+                        (root / F).write_text(forged)
+                        self.assertIn('which the gate cannot check', command_binding(root, ['bash', F], F) or '')
+            (root / F).write_text('#!/usr/bin/env bash\n# Generated by ct-adopt.py wrap for flow F1: runs the existing '
+                                  'pytest test t.py\npython3 -E t.py\n')
+            self.assertIn('which the gate cannot check', command_binding(root, ['bash', F], F) or '')
+
+    def test_a_wrapper_for_a_case_name_holding_a_line_break_binds_as_ct_adopt_writes_it(self):
+        # shlex quotes such a name across lines, which moves the lines after it: the wrapper is still recognised.
+        import importlib.util
+        spec = importlib.util.spec_from_file_location('ct_adopt_for_line_break', ROOT / 'scripts/ct-adopt.py')
+        adopt = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(adopt)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            F = 'clickthrough-tests/F1.sh'
+            (root / 'clickthrough-tests').mkdir()
+            for entry, case, ids in (({'runner': 'jest', 'path': 'src/cart.test.js'}, 'shows the total\nand the tax', []),
+                                     ({'runner': 'playwright', 'path': 'e2e/a.spec.ts'}, 'a\nb\nc', ['S1\nC1']),
+                                     ({'runner': 'pytest', 'path': 'tests/test_a.py'}, 'test_x[a\nb]', [])):
+                with self.subTest(runner=entry['runner']):
+                    script = adopt.wrapper_script(entry, {'name': case}, 'F1', ['S1-C1', *ids], [])
+                    self.assertTrue(adopt.generated_wrapper(script))
+                    (root / F).write_text(script)
+                    self.assertIsNone(command_binding(root, ['bash', F], F))
+                    # Changed anywhere but its comment line, it is a shell test naming Python.
+                    (root / F).write_text(script.replace('CODE=$?', 'CODE=$?\npython3 -E x'))
+                    self.assertIn('which the gate cannot check', command_binding(root, ['bash', F], F) or '')
+
+    def test_a_sourced_shell_helper_is_not_read_for_python_which_the_docs_list_as_a_limit(self):
+        # Only the test file is read for the word: a helper it sources may start Python with options of its own.
+        # That is a documented limit (docs/runner.md, docs/approved-rules.md), not a binding the gate checks.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'clickthrough-tests').mkdir()
+            (root / 'clickthrough-tests/lib.sh').write_text(
+                'run_check() {\n  python3 -X pycache_prefix=.pyc-cache -c "import checks"\n}\n')
+            (root / 'clickthrough-tests/F4.sh').write_text('. clickthrough-tests/lib.sh\nrun_check\n')
+            self.assertIsNone(command_binding(root, ['bash', 'clickthrough-tests/F4.sh'], 'clickthrough-tests/F4.sh'))
+        for doc in ('docs/runner.md', 'docs/approved-rules.md'):
+            text = ' '.join((ROOT / doc).read_text().split())
+            self.assertIn('a script it runs with `.` or `source`', text, doc)
+
+    def test_python_binds_only_to_python_source_the_import_reading_reads(self):
+        # Python runs bytecode, an archive or a file of any name; the receipt reads the test's imports from Python
+        # source only, so a test file it cannot read that way does not bind.
+        import py_compile
+        import shutil
+        import zipfile
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tests = root / 'clickthrough-tests'
+            tests.mkdir()
+            (tests / 'F1.py').write_text('import json\nprint(1)\n')
+            py_compile.compile(str(tests / 'F1.py'), str(tests / 'F1.pyc'), doraise=True)
+            shutil.copyfile(tests / 'F1.pyc', tests / 'F1')
+            with zipfile.ZipFile(tests / 'F1.pyz', 'w') as archive:
+                archive.writestr('__main__.py', 'print(1)\n')
+            (tests / 'F1.js').write_text('import json\nprint(1)\n')
+            (tests / 'F2.js').write_text('#!/usr/bin/env python3\nimport json\nprint(1)\n')
+            (tests / 'F3.py').write_text('type X = int\nprint(1)\n' if sys.version_info < (3, 12) else 'match x\n')
+            (tests / 'F4').write_text('import json\nprint(1)\n')
+            for command, name in ((['python3', 'clickthrough-tests/F1.pyc'], 'clickthrough-tests/F1.pyc'),
+                                  (['uv', 'run', 'python', 'clickthrough-tests/F1.pyc'], 'clickthrough-tests/F1.pyc'),
+                                  (['python3', 'clickthrough-tests/F1'], 'clickthrough-tests/F1'),
+                                  (['python3', 'clickthrough-tests/F1.pyz'], 'clickthrough-tests/F1.pyz'),
+                                  (['python3', '-B', 'clickthrough-tests/F1.js'], 'clickthrough-tests/F1.js'),
+                                  (['clickthrough-tests/F2.js'], 'clickthrough-tests/F2.js'),
+                                  (['python3', 'clickthrough-tests/F3.py'], 'clickthrough-tests/F3.py')):
+                with self.subTest(command=command):
+                    reason = command_binding(root, command, name)
+                    self.assertIn('so the imports it runs are not read', reason or '')
+            for command, name in ((['python3', 'clickthrough-tests/F1.py'], 'clickthrough-tests/F1.py'),
+                                  (['python3', 'clickthrough-tests/F4'], 'clickthrough-tests/F4')):
+                with self.subTest(command=command):
+                    self.assertIsNone(command_binding(root, command, name))
+
+    def test_the_reason_says_what_to_change_and_the_warnings_say_the_same(self):
+        # binding_change picks the warnings' wording from what the reason says to change, not from a phrase they
+        # share: a first line naming bash or node says to run the file with that runner, a change to the command.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'clickthrough-tests').mkdir()
+            test = root / 'clickthrough-tests/F1'
+            for line, change in (('#!/bin/bash', 'the command'), ('#!/usr/bin/env node', 'the command'),
+                                 ('#!/usr/bin/env -S python3 -I', "the test file's first line"),
+                                 ('#!/usr/local/bin/python3', "the test file's first line"),
+                                 ('#!/opt/tool', "the command or the test file's first line")):
+                with self.subTest(line=line):
+                    test.write_text(line + '\nprint(1)\n')
+                    reason = command_binding(root, ['clickthrough-tests/F1'], 'clickthrough-tests/F1')
+                    self.assertEqual(binding_change(reason), change, reason)
+            test.write_text('#!/bin/sh\npython3 -X pycache_prefix=/tmp/x check.py\n')
+            self.assertEqual(binding_change(command_binding(root, ['sh', 'clickthrough-tests/F1'], 'clickthrough-tests/F1')),
+                             'the test file')
+            self.assertEqual(binding_change(command_binding(root, ['python3', '-I', 'clickthrough-tests/F1'],
+                                                            'clickthrough-tests/F1')), 'the command')
+
+    def test_source_this_python_cannot_parse_is_told_apart_from_a_file_that_is_not_source(self):
+        # Source in syntax newer than the Python running the check may be a valid test: the advice is to run
+        # Clickthrough with a Python that reads it, and names this one's version, not to change the test file.
+        import py_compile
+        import zipfile
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tests = root / 'clickthrough-tests'
+            tests.mkdir()
+            # A `match` with a missing colon stands for any grammar newer than this Python.
+            (tests / 'F1.py').write_text('match x\n    case 1: pass\n')
+            reason = command_binding(root, ['python3', 'clickthrough-tests/F1.py'], 'clickthrough-tests/F1.py')
+            version = f'({sys.version_info[0]}.{sys.version_info[1]})'
+            self.assertIn(f'which the Python running this check {version} cannot parse', reason or '')
+            self.assertIn('run ct.py and ct-check.py with a Python that reads the test file\'s syntax', reason)
+            self.assertEqual(binding_change(reason), 'the Python running Clickthrough')
+            (tests / 'F2.py').write_text('print(1)\n')
+            py_compile.compile(str(tests / 'F2.py'), str(tests / 'F2.pyc'), doraise=True)
+            with zipfile.ZipFile(tests / 'F3.pyz', 'w') as archive:
+                archive.writestr('__main__.py', 'print(1)\n')
+            (tests / 'F4.py').write_bytes(b'print(1)\0\n')
+            (tests / 'F5.py').write_bytes(b'print("\xff")\n')
+            for name, kind in (('F2.pyc', 'compiled bytecode'), ('F3.pyz', 'an archive'), ('F4.py', 'binary data')):
+                with self.subTest(name=name):
+                    path = f'clickthrough-tests/{name}'
+                    reason = command_binding(root, ['python3', path], path)
+                    self.assertIn(f'which is {kind}, not Python source', reason or '')
+                    self.assertEqual(binding_change(reason), 'the test file')
+            # Text that is not UTF-8, in another declared coding, or with a CR not followed by LF is not read: the
+            # reason says to save it as UTF-8 with LF or CRLF line endings, or to change the coding line.
+            (tests / 'F6.py').write_bytes(b'# -*- coding: latin-1 -*-\nprint(1)\n')
+            (tests / 'F7.py').write_bytes(b'#!/usr/bin/env python3\rimport sys\r# coding: utf-7\nprint(1)\n')
+            # A CRLF source file whose first line has two characters is source, not bytecode with its magic number.
+            (tests / 'F8.py').write_bytes(b'# \r\nimport json\r\nprint(json.dumps(1))\r\n')
+            self.assertIsNone(command_binding(root, ['python3', 'clickthrough-tests/F8.py'], 'clickthrough-tests/F8.py'))
+            for name in ('F5.py', 'F6.py', 'F7.py'):
+                with self.subTest(name=name):
+                    path = f'clickthrough-tests/{name}'
+                    reason = command_binding(root, ['python3', path], path)
+                    self.assertIn('which has a coding line that names iso-8859-1, so the imports it runs are not read; '
+                                  'change that coding line to utf-8 or remove it' if name == 'F6.py' else
+                                  'which is not UTF-8 text with LF or CRLF line endings, so the imports it runs are not '
+                                  'read; save it as UTF-8 with LF or CRLF line endings', reason or '')
+                    self.assertEqual(binding_change(reason), 'the test file')
+
+    def test_the_verdict_names_every_change_its_reasons_say_none_dropped(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location('ct_check_for_change', ROOT / 'scripts/ct-check.py')
+        check = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(check)
+        first = 'x; change the first line of clickthrough-tests/F1.py to `#!/usr/bin/env python3`, or run it as ...'
+        either = first + '; otherwise run it with its runner (`bash F1` ...)'
+        source = 'Python runs F2.pyc, which is compiled bytecode, not Python source, so the imports it runs are not read'
+        newer = 'Python runs F3.py, which ... cannot parse (...), so the imports it runs are not read; run ct.py and ' \
+                "ct-check.py with a Python that reads the test file's syntax (the one the test runs with)"
+        command = "'-I' is not an accepted option of python3 before the script"
+        helper = ('testutils/checks.py, which the test loads as Python, is not UTF-8 text with LF or CRLF line '
+                  'endings, so what it imports is not read; save it as UTF-8 with LF or CRLF line endings')
+        for reasons, said in (([first], "the test file's first line"), ([either], "the command or the test file's first line"),
+                              ([first, source], "the test file's first line or the test file"),
+                              ([command, source, newer], 'the command, the test file or the Python running Clickthrough'),
+                              ([newer, newer], 'the Python running Clickthrough'), ([command], 'the command'),
+                              ([helper, source], 'the test file or the files it names')):
+            with self.subTest(reasons=reasons):
+                self.assertEqual(check.refused_change(reasons), said)
+
+    def test_env_on_a_test_files_first_line_may_not_change_what_runs(self):
+        # env on the first line runs the interpreter with the environment it is given: a variable there replaces
+        # the run's own empty bytecode cache folder (or loads other code), and -u or -i drops it. Only what a
+        # leading env on the command line may set is accepted.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'clickthrough-tests').mkdir()
+            test = root / 'clickthrough-tests/F1.py'
+            for line, word in (('#!/usr/bin/env -S PYTHONPYCACHEPREFIX=.cache/py python3', 'PYTHONPYCACHEPREFIX'),
+                               ('#!/usr/bin/env -SPYTHONPYCACHEPREFIX=.cache/py python3', 'PYTHONPYCACHEPREFIX'),
+                               ('#!/usr/bin/env --split-string=PYTHONPATH=x python3', 'PYTHONPATH'),
+                               ('#!/usr/bin/env -u PYTHONPYCACHEPREFIX python3', "'-u'"),
+                               ('#!/usr/bin/env -i python3', "'-i'"),
+                               ('#!/usr/bin/env -u HOME -S python3 -I', "'-u'"),
+                               ('#!/usr/bin/env -S NODE_OPTIONS=--require=./x.js node', 'NODE_OPTIONS')):
+                with self.subTest(line=line):
+                    test.write_text(line + '\nprint(1)\n')
+                    reason = command_binding(root, ['clickthrough-tests/F1.py'], 'clickthrough-tests/F1.py')
+                    self.assertIsNotNone(reason, line)
+                    self.assertIn(word, reason)
+                    self.assertIn('first line', reason)
+
+    def test_a_test_files_first_line_runs_that_python_on_that_file(self):
+        # The first line names the program the kernel runs and the words it is given before the test file: a
+        # script there (`python3 .cache/run.py`, which may be Git-ignored) is what Python runs, with the test file
+        # only its argument; an interpreter given with a path outside the system folders, or with none (the kernel
+        # looks for it in the working folder), is whatever that file does; env -S expands ${NAME} and \ escapes
+        # into words the gate does not see.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'clickthrough-tests').mkdir()
+            test = root / 'clickthrough-tests/F1.py'
+            for line, word in (('#!/usr/bin/env -S python3 .cache/run.py', "'.cache/run.py'"),
+                               ('#!/usr/bin/python3 .cache/run.py', "'.cache/run.py'"),
+                               ('#!/usr/bin/env -S python3 -B other.py', "'other.py'"),
+                               ('#!/usr/bin/env -S python3 # -E', "'#'"),
+                               ('#!.cache/python3', "'.cache/python3'"),
+                               ('#!python3', "'python3'"),
+                               ('#!/tmp/x/python3', "'/tmp/x/python3'"),
+                               ('#!/usr/bin/env -S .cache/python3', "'.cache/python3'"),
+                               ('#!/usr/bin/env .venv/bin/python3', "'.venv/bin/python3'"),
+                               ('#!.cache/env python3', "'.cache/env'"),
+                               ('#!/usr/bin/env -S python3 ${FLAGS}', '$'),
+                               ('#!/usr/bin/env -S python3 \\_-E', '$ or \\')):
+                with self.subTest(line=line):
+                    test.write_text(line + '\nprint(1)\n')
+                    reason = command_binding(root, ['clickthrough-tests/F1.py'], 'clickthrough-tests/F1.py')
+                    self.assertIsNotNone(reason, line)
+                    self.assertIn(word, reason)
+                    self.assertIn('first line', reason)
+                    # The line is what to change, and the reason says to what.
+                    self.assertTrue(reason.endswith('change the first line of clickthrough-tests/F1.py to '
+                                                    '`#!/usr/bin/env python3`, or run it as `python3 '
+                                                    'clickthrough-tests/F1.py`'), reason)
+                    # Only a name without a path is looked for in the working folder.
+                    self.assertEqual('a name without a path' in reason, line in ('#!python3',), reason)
+            # The interpreter running ct.py binds by its path, as on the command line.
+            test.write_text(f'#!{sys.executable}\nprint(1)\n')
+            self.assertIsNone(command_binding(root, ['clickthrough-tests/F1.py'], 'clickthrough-tests/F1.py'))
+            for line in ('#!/bin/python3', '#!/usr/bin/env -S python3.11 -B', '#!/bin/env python3'):
+                with self.subTest(line=line):
+                    test.write_text(line + '\nprint(1)\n')
+                    self.assertIsNone(command_binding(root, ['clickthrough-tests/F1.py'], 'clickthrough-tests/F1.py'))
+
+
+class BytecodeClearingTest(unittest.TestCase):
+    """What ct.py run deletes before the test (clear_bytecode_caches): the compiled files in __pycache__ folders
+    that no hash covers, wherever they are, and nothing Git tracks or the product fingerprint covers."""
+    git = test_ct_lifecycle.LifecycleTest.git
+
+    def pyc(self, path):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b'not really bytecode')
+        return path
+
+    def test_a_submodules_tracked_compiled_files_are_left_and_the_product_does_not_change(self):
+        from ct_core import clear_bytecode_caches
+        with tempfile.TemporaryDirectory() as tmp:
+            lib, root = Path(tmp) / 'lib', Path(tmp) / 'project'
+            lib.mkdir()
+            root.mkdir()
+            self.git(lib, 'init', '-q')
+            (lib / 'm.py').write_text('X = 1\n')
+            tracked = self.pyc(lib / '__pycache__/m.cpython-311.pyc')
+            self.git(lib, 'add', '-A')
+            self.git(lib, 'commit', '-qm', 'lib')
+            self.git(root, 'init', '-q')
+            (root / 'a.txt').write_text('a\n')
+            self.git(root, 'add', '-A')
+            self.git(root, 'commit', '-qm', 'a')
+            self.git(root, '-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', str(lib), 'vendor/lib')
+            self.git(root, 'commit', '-qm', 'sub')
+            untracked = [self.pyc(root / 'vendor/lib/sub/__pycache__/n.cpython-311.pyc'),
+                         self.pyc(root / 'app/__pycache__/x.cpython-311.pyc')]
+            # Beside a tracked file, the product fingerprint covers it: deleting it would change the product.
+            beside = self.pyc(root / 'vendor/lib/__pycache__/n.cpython-311.pyc')
+            before = identity(root)
+            self.assertEqual(clear_bytecode_caches(root), [])
+            self.assertTrue((root / 'vendor/lib' / tracked.relative_to(lib)).is_file())
+            self.assertTrue(beside.is_file())
+            self.assertEqual([p for p in untracked if p.exists()], [])
+            status = subprocess.run(['git', 'status', '--porcelain'], cwd=root / 'vendor/lib', capture_output=True, text=True)
+            self.assertEqual(status.stdout, '?? __pycache__/n.cpython-311.pyc\n')  # nothing it tracks was deleted
+            self.assertEqual(identity(root), before)
+
+    def test_an_ignored_compiled_file_beside_a_tracked_one_is_deleted(self):
+        # A __pycache__ folder Git tracks a file in is not kept whole: a compiled file Git ignores there is in no
+        # hash (the product fingerprint leaves ignored files out), and a product started with an environment of
+        # its own would load it in place of the hashed source.
+        from ct_core import clear_bytecode_caches
+        with tempfile.TemporaryDirectory() as tmp:
+            lib, root = Path(tmp) / 'lib', Path(tmp) / 'project'
+            lib.mkdir()
+            root.mkdir()
+            self.git(lib, 'init', '-q')
+            (lib / '.gitignore').write_text('*.pyc\n')
+            (lib / '__pycache__').mkdir()
+            (lib / '__pycache__/.keep').write_text('')
+            self.git(lib, 'add', '-A')
+            self.git(lib, 'commit', '-qm', 'lib')
+            self.git(root, 'init', '-q')
+            (root / '.gitignore').write_text('*.pyc\n')
+            for folder in ('app/__pycache__', 'clickthrough-tests/__pycache__'):
+                (root / folder).mkdir(parents=True)
+                (root / folder / '.keep').write_text('')
+            self.git(root, 'add', '-A')
+            self.git(root, 'commit', '-qm', 'a')
+            self.git(root, '-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', str(lib), 'vendor/lib')
+            self.git(root, 'commit', '-qm', 'sub')
+            ignored = [self.pyc(root / 'app/__pycache__/calc.cpython-311.pyc'),
+                       self.pyc(root / 'clickthrough-tests/__pycache__/checks.cpython-311.pyc'),
+                       self.pyc(root / 'vendor/lib/__pycache__/m.cpython-311.pyc')]
+            before = identity(root)
+            self.assertEqual(clear_bytecode_caches(root), [])
+            self.assertEqual([p for p in ignored if p.exists()], [])
+            self.assertTrue((root / 'app/__pycache__/.keep').is_file())
+            self.assertEqual(identity(root), before)
+
+    def test_a_folder_that_only_claims_to_be_a_virtual_environment_is_cleared(self):
+        # A pyvenv.cfg is one line anyone can write next to product code; installed packages stay out by name.
+        from ct_core import clear_bytecode_caches
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'app').mkdir()
+            (root / 'app/pyvenv.cfg').write_text('home = /usr\n')
+            poisoned = self.pyc(root / 'app/__pycache__/calc.cpython-311.pyc')
+            kept = [self.pyc(root / 'env/lib/python3.11/site-packages/__pycache__/six.cpython-311.pyc'),
+                    self.pyc(root / '.venv/lib/__pycache__/x.cpython-311.pyc'),
+                    self.pyc(root / 'node_modules/p/__pycache__/x.cpython-311.pyc')]
+            self.assertEqual(clear_bytecode_caches(root), [])
+            self.assertFalse(poisoned.exists())
+            self.assertEqual([p for p in kept if not p.exists()], [])
+
+    def test_a_linked_pycache_folder_is_removed_and_one_git_tracks_is_reported(self):
+        # Python reads app/__pycache__ through the link, so the files behind it would run though no hash covers
+        # them: an ignored link goes (the link only), one Git tracks stops the run.
+        from ct_core import clear_bytecode_caches
+        with tempfile.TemporaryDirectory() as tmp:
+            outside, root = Path(tmp) / 'outside', Path(tmp) / 'project'
+            poisoned = self.pyc(outside / 'calc.cpython-311.pyc')
+            root.mkdir()
+            self.git(root, 'init', '-q')
+            (root / '.gitignore').write_text('__pycache__\n')
+            (root / 'app').mkdir()
+            (root / 'app/calc.py').write_text('X = 1\n')
+            self.git(root, 'add', '-A')
+            self.git(root, 'commit', '-qm', 'a')
+            (root / 'app/__pycache__').symlink_to(outside, target_is_directory=True)
+            (root / 'lib').mkdir()
+            (root / 'lib/__pycache__').symlink_to(outside / 'gone')  # a broken link is no folder to os.walk
+            before = identity(root)
+            self.assertEqual(clear_bytecode_caches(root), [])
+            self.assertFalse(os.path.lexists(root / 'app/__pycache__'))
+            self.assertFalse(os.path.lexists(root / 'lib/__pycache__'))
+            self.assertTrue(poisoned.is_file())  # what the link led to is not touched
+            self.assertEqual(identity(root), before)
+            (root / 'app/__pycache__').symlink_to(outside, target_is_directory=True)
+            self.git(root, 'add', '-f', 'app/__pycache__')
+            left = clear_bytecode_caches(root)
+            self.assertEqual(len(left), 1, left)
+            self.assertTrue(left[0].startswith('app/__pycache__ (a link Git tracks'), left)
+            self.assertTrue((root / 'app/__pycache__').is_symlink())
+
+    def test_a_pycache_folder_or_compiled_file_named_in_another_case_is_cleared(self):
+        # On a filesystem that ignores case Python opens __pycache__/calc.cpython-311.pyc and gets either of these,
+        # and Git (core.ignorecase) ignores both through a __pycache__/ rule.
+        from ct_core import clear_bytecode_caches
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.git(root, 'init', '-q')
+            (root / '.gitignore').write_text('__pycache__/\n')
+            poisoned = [self.pyc(root / 'app/__PYCACHE__/calc.cpython-311.pyc'),
+                        self.pyc(root / 'lib/__pycache__/calc.cpython-311.PYC')]
+            kept = self.pyc(root / 'lib/__pycache__/notes.txt')
+            self.assertEqual(clear_bytecode_caches(root), [])
+            # On a filesystem that tells case apart Git does not ignore __PYCACHE__, yet it is tool output like
+            # __pycache__ (tool_output), not product, so it goes there too.
+            self.assertEqual([p for p in poisoned if os.path.lexists(p)], [])
+            self.assertTrue(kept.is_file())
+
+    def test_an_untracked_pycache_folder_in_another_case_that_git_does_not_ignore_is_cleared(self):
+        # No ignore rule: Git lists app/__PYCACHE__/ as untracked. Python on a filesystem that ignores case loads
+        # it for app/m.py, and Git tracks nothing in that folder, so it is tool output, not product.
+        from ct_core import clear_bytecode_caches, product_files
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.git(root, 'init', '-q')
+            (root / 'app').mkdir()
+            (root / 'app/m.py').write_text('X = 1\n')
+            self.git(root, 'add', '-A')
+            self.git(root, 'commit', '-qm', 'a')
+            poisoned = self.pyc(root / 'app/__PYCACHE__/m.cpython-311.pyc')
+            self.assertEqual(product_files(root), ['app/m.py'])
+            before = identity(root)
+            self.assertEqual(clear_bytecode_caches(root), [])
+            self.assertFalse(poisoned.exists())
+            self.assertEqual(identity(root), before)
+
+    def test_a_tracked_compiled_file_whose_folder_or_name_is_in_another_case_on_disk_is_left(self):
+        # Git lists the file by its index name; on a filesystem that ignores case the folder on disk can keep
+        # another case while `git status` stays clean. It is still the file Git tracks: deleting it would change
+        # the product while the test runs.
+        from ct_core import clear_bytecode_caches
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            if not os.path.exists(str(root).upper()) or not os.path.exists(str(root).lower()):
+                self.skipTest('the filesystem tells names apart by case')
+            self.git(root, 'init', '-q')
+            (root / 'app').mkdir()
+            (root / 'app/m.py').write_text('X = 1\n')
+            self.pyc(root / 'app/__pycache__/m.cpython-311.pyc')
+            self.pyc(root / 'lib/__pycache__/n.cpython-311.pyc')
+            self.git(root, 'add', '-f', '-A')
+            self.git(root, 'commit', '-qm', 'a')
+            (root / 'app/__pycache__').rename(root / 'app/tmp')
+            (root / 'app/tmp').rename(root / 'app/__PYCACHE__')
+            (root / 'lib/__pycache__/n.cpython-311.pyc').rename(root / 'lib/__pycache__/tmp')
+            (root / 'lib/__pycache__/tmp').rename(root / 'lib/__pycache__/n.cpython-311.PYC')
+            before = identity(root)
+            self.assertEqual(clear_bytecode_caches(root), [])
+            self.assertTrue((root / 'app/__PYCACHE__/m.cpython-311.pyc').is_file())
+            self.assertTrue((root / 'lib/__pycache__/n.cpython-311.PYC').is_file())
+            status = subprocess.run(['git', 'status', '--porcelain'], cwd=root, capture_output=True, text=True)
+            self.assertEqual(status.stdout, '')
+            self.assertEqual(identity(root), before)
+
+
+class UndeletableBytecodeRunTest(unittest.TestCase):
+    """A compiled file ct.py run cannot delete (a __pycache__ folder another user owns, such as one a container
+    wrote) refuses the run, and the message says what to do."""
+    Lifecycle = test_ct_lifecycle.LifecycleTest
+    call, install, git, ready_project = Lifecycle.call, Lifecycle.install, Lifecycle.git, Lifecycle.ready_project
+    flow, receipt, run_flow = RealReceiptTest.flow, RealReceiptTest.receipt, RealReceiptTest.run_flow
+
+    def test_the_refusal_names_the_folder_to_delete_and_how(self):
+        if hasattr(os, 'geteuid') and os.geteuid() == 0:
+            self.skipTest('root deletes files in a folder it cannot write')
+        with tempfile.TemporaryDirectory() as tmp:
+            self.root = Path(tmp)
+            self.ct, self.runner, self.run_id = self.ready_project(self.root, git=True,
+                                                                   files={'.gitignore': '__pycache__/\n'})
+            cache = self.root / 'app/__pycache__'
+            cache.mkdir(parents=True)
+            (cache / 'calc.cpython-311.pyc').write_bytes(b'not really bytecode')
+            cache.chmod(0o555)
+            before = self.flow()['last_run']['result']
+            try:
+                out = self.run_flow()
+            finally:
+                cache.chmod(0o755)
+            self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
+            self.assertIn('app/__pycache__/calc.cpython-311.pyc (could not be deleted', out.stderr)
+            self.assertIn('Nothing was run; delete those files or their __pycache__ folders', out.stderr)
+            self.assertIn('`sudo rm -r app/__pycache__`', out.stderr)
+            self.assertIn('or make them writable by you; then run again', out.stderr)
+            self.assertNotIn('fix that', out.stderr)
+            self.assertEqual(self.flow()['last_run']['result'], before)
+
+
+    def test_a_file_stuck_in_an_environment_installed_in_the_project_is_told_to_move_that_environment(self):
+        # A conda prefix environment (`conda create -p ./env`) holds the interpreter's own compiled files: deleting
+        # them with root's rights is the wrong advice. PDM's __pypackages__ is not entered at all.
+        if hasattr(os, 'geteuid') and os.geteuid() == 0:
+            self.skipTest('root deletes files in a folder it cannot write')
+        with tempfile.TemporaryDirectory() as tmp:
+            self.root = Path(tmp)
+            self.ct, self.runner, self.run_id = self.ready_project(self.root, git=True, files={
+                '.gitignore': 'env/\n__pypackages__/\n', 'env/conda-meta/history': '',
+                '__pypackages__/3.11/lib/requests/__pycache__/api.cpython-311.pyc': 'installed'})
+            cache = self.root / 'env/lib/python3.11/__pycache__'
+            cache.mkdir(parents=True)
+            (cache / 'os.cpython-311.pyc').write_bytes(b'not really bytecode')
+            cache.chmod(0o555)
+            try:
+                out = self.run_flow()
+            finally:
+                cache.chmod(0o755)
+            self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
+            self.assertIn('env/lib/python3.11/__pycache__/os.cpython-311.pyc (could not be deleted', out.stderr)
+            self.assertIn('the files in env/ belong to a Python environment installed inside the project', out.stderr)
+            self.assertIn('move that environment out of the project', out.stderr)
+            self.assertNotIn('sudo rm', out.stderr)
+            self.assertTrue((self.root / '__pypackages__/3.11/lib/requests/__pycache__/api.cpython-311.pyc').is_file())
+
+
+class LinkedOrRenamedBytecodeRunTest(unittest.TestCase):
+    """ct.py run, end to end: a product the test starts with an environment of its own never runs compiled files
+    reached through a linked __pycache__ folder, or named in another case, that no hash covers."""
+    Lifecycle = test_ct_lifecycle.LifecycleTest
+    call, install, git, ready_project = Lifecycle.call, Lifecycle.install, Lifecycle.git, Lifecycle.ready_project
+    flow, receipt, run_flow, poisoned_bytecode = (RealReceiptTest.flow, RealReceiptTest.receipt, RealReceiptTest.run_flow,
+                                                  RealReceiptTest.poisoned_bytecode)
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name) / 'project'
+        self.root.mkdir()
+        self.ct, self.runner, self.run_id = self.ready_project(self.root, git=True, files={'.gitignore': '__pycache__/\n'})
+        self.poisoned_bytecode()
+        test = self.root / 'clickthrough-tests/F1.py'
+        test.write_text(
+            "import json, os, subprocess, sys\nfrom pathlib import Path\n"
+            "out = subprocess.run([sys.executable, '-c', 'import sys; sys.path.insert(0, \"\"); import checks; '\n"
+            "                      'print(checks.ok(open(\"value.txt\").read()))'],\n"
+            "                     env={'PATH': os.environ.get('PATH', '')}, capture_output=True, text=True)\n"
+            "Path(os.environ['CT_ASSERTIONS_FILE']).write_text(json.dumps([{'expected': 'saved value is correct', "
+            "'observed': out.stdout.strip(), 'passed': out.stdout.strip() == 'True', 'case_ids': ['S1-C1', 'G1-C1']}]))\n")
+        self.cache = self.root / '__pycache__'
+        [self.compiled] = list(self.cache.glob('checks.*.pyc'))
+
+    def poisoned_run(self):
+        out = self.run_flow()
+        self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
+        self.assertEqual(self.receipt()['assertions'][0]['observed'], 'False')
+
+    def test_a_linked_pycache_folder(self):
+        outside = self.root.parent / 'outside-cache'
+        self.cache.rename(outside)
+        self.cache.symlink_to(outside, target_is_directory=True)
+        self.poisoned_run()
+        self.assertFalse(self.cache.is_symlink())  # the link went; the product wrote a folder of its own
+        self.assertTrue((outside / self.compiled.name).is_file())
+
+    def in_another_case(self, rename):
+        if not os.path.exists(str(self.root / 'VALUE.TXT')):
+            self.skipTest('the filesystem tells names apart by case, so Python opens only the exact name')
+        rename()
+        self.poisoned_run()
+
+    def test_a_compiled_file_named_in_another_case(self):
+        self.in_another_case(lambda: self.compiled.rename(self.compiled.with_suffix('.PYC')))
+
+    def test_a_pycache_folder_named_in_another_case(self):
+        self.in_another_case(lambda: self.cache.rename(self.root / '__PYCACHE__'))
+
+    def test_an_untracked_pycache_folder_in_another_case_that_git_does_not_ignore(self):
+        # With no ignore rule, Git lists __PYCACHE__ as an untracked folder. It is tool output like __pycache__,
+        # not product, so it is deleted, not kept.
+        def rename():
+            (self.root / '.gitignore').unlink()
+            self.cache.rename(self.root / '__PYCACHE__')
+            status = subprocess.run(['git', 'status', '--porcelain'], cwd=self.root, capture_output=True, text=True)
+            self.assertIn('?? __PYCACHE__/', status.stdout)
+            # The ignore file is product: start a run for the product as it now is.
+            out = self.call(self.root, 'bash', str(self.ct / 'bin/new-run.sh'), '--project', str(self.root),
+                            '--mode', 'continue')
+            self.assertEqual(out.returncode, 0, out.stderr)
+            self.run_id = Path(out.stdout.strip()).name
+        self.in_another_case(rename)  # the product compiled the real source again
+
+
+class LineEndingChangeTest(unittest.TestCase):
+    """A change that only converts line endings changes what a shell runs, so it changes the hashes: a shell test
+    weakened that way after a failure, or a shell product broken that way, does not keep a run current."""
+    Lifecycle = test_ct_lifecycle.LifecycleTest
+    call, install, git, ready_project = Lifecycle.call, Lifecycle.install, Lifecycle.git, Lifecycle.ready_project
+    gate, flow, receipt = RealReceiptTest.gate, RealReceiptTest.flow, RealReceiptTest.receipt
+    new_run = ImportedHelperOutsideTestsTest.new_run
+    rerun_after = ImportedHelperOutsideTestsTest.rerun_after
+    # Every line but one ends in a comment, so a CR there changes nothing; `unset ok` followed by a CR unsets
+    # `ok\r`, so with CRLF endings the test passes whatever value.txt holds.
+    TEST = ('#!/usr/bin/env bash #\n'
+            'ok=true #\n'
+            '[ "$(VALUE)" = correct ] || unset ok\n'
+            'printf \'[{"expected":"saved value is correct","observed":"%s","passed":%s,"case_ids":["S1-C1","G1-C1"]}]\' '
+            '"$(VALUE)" "${ok:-false}" > "$CT_ASSERTIONS_FILE" #\n')
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.ct, self.runner, self.run_id = self.ready_project(self.root)
+
+    def run_flow(self, env=None):
+        return self.call(self.root, sys.executable, self.runner, 'run', '--flow', 'F1', '--run-id', self.run_id,
+                         '--target', 'local', '--environment', 'local fixture v1', '--update', '--', 'bash',
+                         'clickthrough-tests/F1.sh', env=env)
+
+    def use_shell_test(self, value):
+        test = self.root / 'clickthrough-tests/F1.sh'
+        test.write_text(self.TEST.replace('$(VALUE)', value))
+        (self.root / 'clickthrough-tests/F1.py').unlink()
+        registry = yaml.safe_load((self.ct / 'flows.yaml').read_text())
+        registry['flows'][0]['test_file'] = 'clickthrough-tests/F1.sh'
+        (self.ct / 'flows.yaml').write_text(yaml.safe_dump(registry))
+        shutil.rmtree(self.root / '.clickthrough/runs' / self.run_id)
+        self.new_run()
+        out = self.run_flow()
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        receipt = self.receipt()
+        self.assertEqual(receipt['status'], 'pass')
+        self.assertIs(receipt['test_file_in_command'], True, receipt.get('binding_problem'))
+        self.assertEqual(self.gate()[0], 0)
+        return test
+
+    def test_a_shell_test_weakened_by_crlf_line_endings_after_a_failure_is_not_ready(self):
+        test = self.use_shell_test('$(cat value.txt)')
+        self.rerun_after(lambda: (self.root / 'value.txt').write_text('wrong'))
+        self.assertEqual(self.receipt()['status'], 'fail')
+        failed = self.receipt()['test_sha256']
+
+        def weaken():
+            test.write_bytes(test.read_bytes().replace(b'\n', b'\r\n'))
+            (self.root / 'README.md').write_text('Reads a saved value.\n')
+        out = self.rerun_after(weaken)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        receipt = self.receipt()
+        self.assertEqual((receipt['status'], receipt['assertions'][0]['observed']), ('pass', 'wrong'))
+        self.assertNotEqual(receipt['test_sha256'], failed)
+        code, data = self.gate()
+        self.assertEqual(code, 2, data)
+        self.assertTrue(data['verdict'].startswith('CANNOT TELL (test changed since its flow failed'), data['verdict'])
+
+    def test_a_shell_product_broken_by_crlf_line_endings_stales_the_pass(self):
+        (self.root / 'read-value.sh').write_text('#!/usr/bin/env bash\nset -e\ncat value.txt\n')
+        self.use_shell_test('$(bash read-value.sh)')
+        product = self.root / 'read-value.sh'
+        product.write_bytes(product.read_bytes().replace(b'\n', b'\r\n'))
+        self.assertNotEqual(self.call(self.root, 'bash', 'read-value.sh').returncode, 0)  # the product is broken
+        code, data = self.gate()
+        self.assertNotEqual(code, 0, data)
+        self.assertNotEqual(data['verdict'], 'READY', data)
+        self.assertTrue(any('stale result; product content changed' in e for e in data['errors']), data['errors'])
 
 
 class CheckoutAndUpgradeTest(unittest.TestCase):
-    """The same commit reads the same in a CRLF and an LF checkout, and history recorded before receipts kept
-    the helper hash is compared with the helpers Git holds at its commit."""
+    """A checkout with other line endings reads as changed, and history recorded before receipts kept the helper
+    hash is compared with the helpers Git holds at its commit."""
     Lifecycle = test_ct_lifecycle.LifecycleTest
     call, install, git, ready_project = Lifecycle.call, Lifecycle.install, Lifecycle.git, Lifecycle.ready_project
     flow, receipt, run_flow, gate = RealReceiptTest.flow, RealReceiptTest.receipt, RealReceiptTest.run_flow, RealReceiptTest.gate
@@ -665,23 +2418,71 @@ class CheckoutAndUpgradeTest(unittest.TestCase):
         self.assertEqual(self.run_flow().returncode, 0)
         return failed
 
-    def test_a_crlf_checkout_of_the_same_content_is_unchanged(self):
-        failed = self.fail_then_pass()
+    def test_a_checkout_with_other_line_endings_is_a_change_that_needs_a_rerun(self):
+        # Hashes are byte for byte: the same text with CRLF line endings is another test, helper and product, so a
+        # receipt from an LF checkout does not count for a CRLF one (a shell reads the CR as part of a word).
+        self.fail_then_pass()
         self.assertEqual(self.gate()[0], 2)  # a failure on record, then a pass on the same product: flaky
         excused = self.call(self.root, sys.executable, str(self.ct / 'bin/ct-approve.py'), 'test', 'F1', '--by', 'x')
         self.assertEqual(excused.returncode, 0, excused.stdout + excused.stderr)
-        before = self.gate()[1]
-        for name in ('clickthrough-tests/F1.py', 'clickthrough-tests/helpers.py', 'CLAUDE.md', '.clickthrough/approvals.yaml'):
+        for name in ('clickthrough-tests/F1.py', 'clickthrough-tests/helpers.py', 'CLAUDE.md'):
             path = self.root / name
             if path.exists():
                 path.write_bytes(path.read_bytes().replace(b'\r\n', b'\n').replace(b'\n', b'\r\n'))
-        # A receipt main's runner wrote in a CRLF checkout recorded the test byte for byte: it still matches.
-        from ct_core import atomic_json, digest
-        receipt = json.loads((self.root / failed).read_text())
-        atomic_json(self.root / failed, dict(receipt, test_sha256=digest(self.root / 'clickthrough-tests/F1.py')))
-        after = self.gate()[1]
-        self.assertEqual((after['verdict'], after['errors']), (before['verdict'], before['errors']), after)
-        self.assertEqual(after['regression_tests_changed'], before['regression_tests_changed'])
+        code, after = self.gate()
+        self.assertNotEqual(code, 0, after)
+        self.assertNotEqual(after['verdict'], 'READY', after)
+        self.assertTrue(any('stale result; product content changed' in e for e in after['errors']), after['errors'])
+        self.assertTrue(any('test changed since execution' in e for e in after['errors']), after['errors'])
+        self.assertTrue(any('test helpers changed since execution' in e for e in after['errors']), after['errors'])
+
+    def test_a_rerun_in_a_checkout_with_other_line_endings_also_needs_the_inventory_regenerated(self):
+        # The committed inventory pins the product fingerprint, which is byte for byte: a checkout Git converts to
+        # CRLF (core.autocrlf, a clean `git status`) is another product, so a rerun there is not enough. The gate
+        # says so, and names the .gitattributes rule that keeps every checkout the same.
+        import shutil
+        shutil.rmtree(self.root / '.clickthrough/runs' / self.run_id)
+        (self.root / '.gitignore').write_text('.clickthrough/runs/\n')
+        self.git(self.root, 'add', '-A')
+        self.git(self.root, 'commit', '-qm', 'audit')
+        self.git(self.root, 'config', 'core.autocrlf', 'true')
+        self.git(self.root, 'rm', '--cached', '-r', '-q', '.')
+        self.git(self.root, 'reset', '--hard', '-q')
+        self.assertIn(b'\r\n', (self.root / 'clickthrough-tests/F1.py').read_bytes())
+        out = self.call(self.root, sys.executable, str(self.ct / 'bin/ct-new-run.py'), '--project', str(self.root),
+                        '--mode', 'continue')
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.run_id = Path(out.stdout.strip()).name
+        self.assertEqual(self.run_flow().returncode, 0)
+        code, data = self.gate()
+        self.assertNotEqual(code, 0, data)
+        stale = [e for e in data['errors'] if 'inventory is stale' in e]
+        self.assertEqual(len(stale), 1, data['errors'])
+        self.assertIn('line endings', stale[0])
+        self.assertIn('* text=auto eol=lf', stale[0])
+        out = self.call(self.root, sys.executable, str(self.ct / 'bin/ct-inventory.py'), str(self.root), '--json',
+                        '--out', '.clickthrough/inventory.json')
+        self.assertEqual(out.returncode, 0, out.stderr)
+        out = self.call(self.root, sys.executable, str(self.ct / 'bin/ct-approve.py'), 'inventory', '--by', 'x',
+                        '--notes', 'same entry points, CRLF checkout')
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        code, data = self.gate()
+        self.assertEqual((code, data['verdict']), (0, 'READY'), data)
+
+    def test_the_installed_shell_entry_points_keep_lf_line_endings_in_a_crlf_checkout(self):
+        # Bash reads `pipefail\r` as an option name: the installer keeps .clickthrough/bin/*.sh at LF in any checkout.
+        (self.root / '.gitignore').write_text('.clickthrough/runs/\n')
+        self.git(self.root, 'add', '-A')
+        self.git(self.root, 'commit', '-qm', 'audit')
+        self.git(self.root, 'config', 'core.autocrlf', 'true')
+        self.git(self.root, 'rm', '--cached', '-r', '-q', '.')
+        self.git(self.root, 'reset', '--hard', '-q')
+        self.assertIn(b'\r\n', (self.root / 'clickthrough-tests/F1.py').read_bytes())
+        for name in ('new-run.sh', 'collect-run.sh'):
+            self.assertNotIn(b'\r', (self.ct / 'bin' / name).read_bytes(), name)
+        out = self.call(self.root, 'bash', str(self.ct / 'bin/new-run.sh'), '--project', str(self.root), '--mode',
+                        'continue')
+        self.assertEqual(out.returncode, 0, out.stderr)
 
     def recorded_before_the_helper_hash(self):
         """History as main's runner recorded it: no test_support_sha256 on the receipts, then one rerun."""

@@ -12,7 +12,7 @@
           hide: [.env]                # sandbox-exec only: project paths the test may not read
 
 env-only gives the test only the listed variables (plus PATH HOME USER LANG LC_ALL TMPDIR TERM and
-the runner's CT_* variables). It hides no file and blocks no network.
+the runner's CT_* variables and its fresh PYTHONPYCACHEPREFIX). It hides no file and blocks no network.
 
 sandbox-exec (macOS only) also runs the test under a generated sandbox profile: HOME and this user's
 temporary folders (as macOS names them, not TMPDIR) unreadable except `read:`, writes only to the evidence folder, a private TMPDIR and
@@ -60,8 +60,10 @@ def _ct_env():
 
 # One list for the variables every child gets: the one ct-env gives the stack.
 BASE_ENV = _ct_env().BASE_ENV
-# Set by ct.py run itself; always passed.
-RUNNER_ENV = ('CT_ASSERTIONS_FILE', 'CT_EVIDENCE_DIR', 'CT_RECORD', 'CT_FLOW_ID', 'CT_TARGET', 'CT_BASE_URL')
+# Set by ct.py run itself; always passed. PYTHONPYCACHEPREFIX is the run's own fresh, empty bytecode cache: a
+# test that inherited no cache folder could read an in-tree __pycache__ no receipt hashes.
+RUNNER_ENV = ('CT_ASSERTIONS_FILE', 'CT_EVIDENCE_DIR', 'CT_RECORD', 'CT_FLOW_ID', 'CT_TARGET', 'CT_BASE_URL',
+              'PYTHONPYCACHEPREFIX')
 # Added inside the process by macOS (__CF_USER_TEXT_ENCODING) and by Python's locale handling (LC_CTYPE).
 PLATFORM_ENV = ('__CF_USER_TEXT_ENCODING', 'LC_CTYPE')
 VAR = re.compile(r'[A-Za-z_][A-Za-z0-9_]*')

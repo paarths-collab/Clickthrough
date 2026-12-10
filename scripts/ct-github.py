@@ -446,12 +446,18 @@ def parse(argv):
     parser.add_argument("--input", metavar="FILE", help="ct-check.py --json output instead of running the checker")
     parser.add_argument("--exit-code", type=int, help="the checker's exit status; required with --input")
     parser.add_argument("--accept-agent-reported", action="store_true", help="passed on to the checker")
+    parser.add_argument("--accept-suite-command", action="store_true",
+                        help="passed on to the checker: passes recorded with ct.py run --suite-command count toward a "
+                             "qualified READY (never for a flow with a failure on record or of a bug marked fixed)")
     parser.add_argument("--accept-deployed-target", action="store_true",
                         help="passed on to the checker: passes against staging or production count toward a qualified "
                              "READY (the checker does not check which build answered there)")
     parser.add_argument("--require-review", action="store_true",
                         help="a READY needs a current independent review (passed on to the checker; with --input, a "
                              "READY without one is an ERROR). Use it on the machine that holds the review records")
+    parser.add_argument("--accept-self-reported-review", action="store_true",
+                        help="passed on to the checker: with --require-review, a review recorded by hand "
+                             "(ct-review.py record) counts too")
     parser.add_argument("--repo", help="owner/name (default: from the origin remote)")
     parser.add_argument("--sha", help="commit to post on (default: HEAD); its tree must equal HEAD's")
     parser.add_argument("--host", default=os.environ.get("GH_HOST") or "github.com",
@@ -493,7 +499,8 @@ def main(argv=None, _api_base=None):
         if args.input:
             result, reported = load_input(args.input, args.exit_code, args.require_review)
         else:
-            result = CS.run_checker(project, args.accept_agent_reported, args.require_review, args.accept_deployed_target)
+            result = CS.run_checker(project, args.accept_agent_reported, args.require_review, args.accept_deployed_target,
+                                    args.accept_suite_command, args.accept_self_reported_review)
         result = redacted(result)
         after = identity(project)["product_sha256"]
         mismatch = mismatches(project, sha, before, after, reported)

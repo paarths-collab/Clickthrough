@@ -85,6 +85,7 @@ not reproducible from the packet; what remains unverified.
 
 ```json
 {"harness": "...", "model": "...", "fresh_session": true, "packet_sha256": "...",
+ "examined": [{"flow": "F012", "captures": ["<sha256 of each artifact opened>"]}],
  "findings": [{"id": "R1", "target": "F012", "kind": "ambiguous_expectation",
                "statement": "Step 3 expects 'it works'; nothing a test can check.", "severity": "medium"}]}
 ```
@@ -130,9 +131,12 @@ Input: `packet` (absolute path), `kind`, `packet_sha256`, `instructions`
 (the text of `REVIEW.md`), `fresh_session: true`, `max_cost_usd`,
 `timeout_seconds`.
 
-Output: `harness`, `model`, `fresh_session`, `findings` (shape above),
-`cost_usd`. A cost missing or above `--max-cost-usd`, a non-zero exit, a
-timeout or invalid findings record nothing. The adapter chooses and starts
+Output: `harness`, `model`, `fresh_session`, `packet_sha256`, `examined`
+and `findings` (shape above), and `cost_usd`. `examined` lists each flow the
+reviewer checked, with `captures: []` for one whose JSON files only it read: a
+review with an empty `examined` is recorded but never satisfies
+`--require-review`. A cost missing or above `--max-cost-usd`, a non-zero exit,
+a timeout or invalid findings record nothing. The adapter chooses and starts
 the session, loads the `ct-review` skill, and enforces the cost cap with its
 provider; Clickthrough never picks a model or provider and cannot stop a
 provider billing after the adapter is terminated.
@@ -181,7 +185,18 @@ run:
   itself stays as it is, so existing audits do not all turn into CANNOT TELL.
 - **`--require-review`** (off by default) makes a missing or stale evidence
   review block READY: `CANNOT TELL (no current independent review on record;
-  ...)`. Use it where the review records are: on the machine that holds them,
+  ...)`. A current review counts for it only when `ct-review.py launch`
+  recorded it by running a reviewer command (`--reviewer`), and only when it
+  lists at least one flow in `examined`. A review recorded by hand with
+  `ct-review.py record`, which the building session can write itself, gives
+  `CANNOT TELL (no current evidence review that --require-review accepts:
+  <review> was recorded by hand ...)` unless the gate is also given
+  `--accept-self-reported-review`; a review that lists nothing in `examined`
+  never counts. With the accept flag the READY verdict says a review recorded
+  by hand was accepted. `ct-summary.py --run` and `ct-github.py` pass
+  `--accept-self-reported-review` on to the checker. The gate tells the two
+  apart by the `adapter` field `launch` writes; the record's hash is keyless,
+  so someone who rewrites a record can add one. Use it where the review records are: on the machine that holds them,
   or through `ct-github.py status --require-review`. Review records live in the
   Git-ignored runs folder, so a fresh CI checkout has none and the flag can
   only give CANNOT TELL there (see [pull requests](pull-requests.md)).
@@ -191,7 +206,10 @@ run:
 self-reported reviewer harness, model and `fresh_session`, whether product
 and `flows.yaml` are current, finding counts by state),
 `current_evidence_reviews`, `open_blocking`, `open_other`, `accepted`,
-`invalid`, and `limit`.
+`invalid`, and `limit`. Each record also says whether `launch` recorded it
+(`launched`) and how many flows it lists in `examined`; `required_review_ids`
+names the current reviews `--require-review` accepts, and
+`accept_self_reported` whether hand-recorded ones were accepted.
 
 What the gate cannot do: it cannot prove the reviewer ran in a separate
 session or did not read the builder's conversation; harness, model and

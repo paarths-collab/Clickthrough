@@ -128,7 +128,12 @@ shared helpers (`test_support_sha256`). It reads both the live receipts
 and the `ct-history.py` ledger, so a failing run removed by `ct-prune.py` still
 counts. Receipts from `ct-repeat.py` and from single `ct.py run` calls count
 alike: a `stable_pass` recorded after an earlier failure on the same product
-and test is still flaky.
+and test is still flaky. The product is the one the pass ran on: a pass on
+another product (one that went stale when the product changed back) is stale,
+not flaky, and the gate only warns that the current product matches one on
+which the flow failed before. A receipt that reads as a pass while the ledger
+or its own `assertions.json` records it as a failure is an error, never both
+outcomes.
 
 - A P0 flow that is flaky, and any flaky flow while no current plan approval
   settles priorities, turns a READY verdict into

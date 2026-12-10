@@ -178,10 +178,10 @@ bound.
 
 | Runner | Shape | Accepted options |
 | --- | --- | --- |
-| The test file itself | `FILE [args]` | anything after the file goes to the test |
-| Python | `python3 FILE [args]` (any `python`/`pypy` name) | `-B -u -E -I -q -b -bb` before the file (not `-O` or `-OO`, which strip `assert` statements) |
+| The test file itself | `FILE [args]` | anything after the file goes to the test; the `#!` first line must name Python (`/usr/bin/env python3`, a Python in `/usr/bin` or `/bin`, or the interpreter running `ct.py`) and may give only the options the Python row accepts, no script before the test file; `env` there may take only `-S`, set only what a leading `env` may, and the line may hold no `$` or `\` |
+| Python | `python3 FILE [args]` (any `python`/`pypy` name) | `-B -u -q -b -bb` before the file (not `-O` or `-OO`, which strip `assert` statements, and not `-E` or `-I`, which make Python ignore the run's own bytecode cache folder) |
 | pytest | `pytest FILE`, `python3 -m pytest FILE` | `-q -v -x -l` (also clustered, `-qx`), `--quiet --verbose --exitfirst --showlocals --no-header --strict-markers`, `--tb STYLE`, `--color yes/no/auto`, `--durations N`, `--timeout N`, `-n N`, `--numprocesses N`, `--maxfail N`, `--junitxml PATH`, and exactly `-p no:cacheprovider` |
-| unittest | `python3 -m unittest FILE` or its dotted module name (not when a package folder of that name exists) | `-v -q -f -b --locals` and their long forms |
+| unittest | `python3 -m unittest FILE` or its dotted module name (not when another file would be imported for it, or an ignored `__init__` file first: see below) | `-v -q -f -b --locals` and their long forms |
 | node | `node FILE [args]`, `node --test FILE` | `--no-warnings --enable-source-maps --trace-uncaught --trace-warnings`; with `--test`: `--test-reporter` (built-in), `--test-reporter-destination PATH`, `--test-timeout N`, `--test-concurrency N` |
 | Playwright | `playwright test FILE` | `--headed --quiet -x`, `--browser NAME`, `--project NAME`, `--workers N`/`-j N`, `--reporter` (built-in), `--timeout N`, `--max-failures N`, `--trace MODE`, `--output DIR`, `--config PATH` |
 | Jest | `jest FILE` | `--ci --verbose --silent --colors --runInBand -i --detectOpenHandles --forceExit --no-cache --json`, `--maxWorkers N`/`-w N`, `--testTimeout N`, `--reporters` (built-in), `--outputFile PATH`, `--config PATH` |
@@ -203,6 +203,47 @@ is the interpreter running `ct.py` itself, which the receipt names as
 the project root holds a `pytest.py`, `unittest.py` or a folder of that name:
 Python puts the working folder first on its path, so that file would run
 instead of the runner. Run `pytest FILE` then, or rename the file.
+`python3 -m unittest` imports the test by its dotted name from the project
+root (`clickthrough-tests/F1.py` is `clickthrough-tests.F1`), so it does not
+bind when Python would import another file in its place: a package folder of
+the test's name (any folder of that name for the dotted form, one holding an
+`__init__` file for FILE), an extension module of that name
+(`F1.cpython-311-darwin.so`), or a module file named like a folder on the way
+(`clickthrough-tests.py`). Nor does it bind, or a pytest run, when a folder
+from the project root to the test holds an `__init__` file (and, for pytest, a
+`conftest.py`, also at the root) that no hash covers because Git ignores it:
+the runner runs it before the test. One a submodule or nested repository
+tracks (or does not ignore) is covered, since the product fingerprint hashes
+that repository; one its own Git ignores is not. Names are compared in any case.
+When Python runs the test file itself (the Python row, or a test file whose
+first line names Python), the run binds only when that file is Python source
+that the Python running `ct.py` parses, under a name not taken for JavaScript or
+a style sheet (`.js`, `.ts`, `.css` ...): the receipt reads the test's imports
+from that source. Compiled bytecode (`F002.pyc`, also without an extension),
+an archive (`.pyz`), syntax newer than the Python running `ct.py`, a test file
+larger than 4 MB (the most the import reading reads), or a Python test named
+`F002.js` leaves the run unbound, since what it imports would be in no
+hash. Give a Python test a `.py` name and its source. Any Python file the
+import reading reads for the run (the test file, run by Python or by pytest or
+unittest, and every file it reaches) must be UTF-8 text (a byte order mark is
+fine) with LF or CRLF line endings, in the coding Python reads it in: a CR not
+followed by LF or bytes that are not UTF-8 leave the run unbound, and the
+reason says to save that file as UTF-8 with LF or CRLF line endings. So does a
+coding line naming another encoding than UTF-8 (`# -*- coding: latin-1 -*-`,
+`# vim: set fileencoding=ascii :`) or one Python does not know, whatever the
+file's bytes are, and the reason then says to change that coding line to
+`utf-8` or remove it. A coding line is what Python itself takes for one: a
+comment in the first line, or in the second after a blank or comment first
+line (`tokenize.detect_encoding`); `coding:` in a docstring or in code is
+text and changes nothing.
+The gate reads those files again, so this holds for a receipt an older runner
+wrote too. The gate checks the
+command again with the Python running `ct-check.py`, so a test in syntax newer
+than that Python (a 3.12 f-string under a 3.11 gate, while CI runs 3.12) is
+CANNOT TELL there although `ct.py` bound it: the reason names that Python's
+version, and the runner, the gate and its verdict say to change the Python
+running Clickthrough, not the test. Run `ct.py` and `ct-check.py` with the
+Python the tests use.
 
 Wrappers: `npx`, `pnpm`, `pnpm exec`, `yarn` and `bunx` in front of
 Playwright, Jest, Vitest, Mocha or Cypress; `uv run`, `poetry run` and
@@ -232,11 +273,163 @@ Everything else leaves the command unbound, including:
 `ct.py run` also does not bind a run when its own environment sets a variable
 that loads other code before the test, or changes what it checks: `BASH_ENV`,
 `ENV`, `ZDOTDIR`, `NODE_OPTIONS`, `NODE_PATH`, `PYTHONPATH`, `PYTHONSTARTUP`,
-`PYTHONHOME`, `PYTHONUSERBASE`, `PYTHONOPTIMIZE` (it strips `assert`
-statements), `PYTHONINSPECT`, `PYTEST_ADDOPTS`, `PYTEST_PLUGINS`, `RUBYOPT`,
-`RUBYLIB`, `PERL5OPT`, `PERL5LIB`, `PERLLIB`, `JAVA_TOOL_OPTIONS`, `GOFLAGS`,
-`LD_PRELOAD`, `DYLD_INSERT_LIBRARIES` or `DYLD_LIBRARY_PATH`. The receipt
-records why as `binding_problem`. The test is started with no standard input.
+`PYTHONHOME`, `PYTHONUSERBASE`, `PYTHONPLATLIBDIR`, `PYTHONEXECUTABLE`,
+`PYTHONOPTIMIZE` (it strips `assert` statements), `PYTHONINSPECT`,
+`PYTHONWARNINGS` when a filter names a warning category by a dotted path (Python
+imports that module at start), `PYTEST_ADDOPTS`, `PYTEST_PLUGINS`, `RUBYOPT`,
+`RUBYLIB`, `PERL5OPT`, `PERL5LIB`, `PERLLIB`, `JAVA_TOOL_OPTIONS`,
+`_JAVA_OPTIONS`, `JDK_JAVA_OPTIONS`, `GOFLAGS`, `LD_PRELOAD`, `LD_AUDIT`,
+`DYLD_INSERT_LIBRARIES`, `DYLD_LIBRARY_PATH` or `DYLD_FRAMEWORK_PATH`. The
+receipt records why as `binding_problem`, the runner warns to unset the
+variable, and the gate answers `CANNOT TELL (passes run in an environment that
+sets PYTHONWARNINGS, which can load other code before the test: F1; rerun them
+with that variable unset)`. The test is started with no standard input. Left out on purpose: `LD_LIBRARY_PATH`, which many CI images and conda
+environments set, and `PYTHONIOENCODING` and `PYTHONBREAKPOINT`, which load no
+test code on their own; refusing them would unbind ordinary setups.
+
+Python loads compiled bytecode from `__pycache__` folders, which are not
+product content, so a `.pyc` there could change what runs without changing any
+hash. `ct.py run` gives the test (and its command probes) a fresh, empty
+`PYTHONPYCACHEPREFIX` folder of the run's own, replacing any inherited one, and
+removes it afterwards. A program the test starts with an environment of its
+own (a product started with only `PATH` set) does not get that folder, so
+before the test `ct.py run` also deletes the compiled files in the project's
+`__pycache__` folders: every `.pyc` Git ignores or does not track, except, in a
+product folder, an untracked one Git does not ignore in a `__pycache__` folder
+Git tracks files in (the folder name compared in any case), which the product
+fingerprint covers. An untracked `__PYCACHE__` folder Git does not ignore is
+tool output like `__pycache__`, not product, so it is cleared. In the tests folder
+and Clickthrough's own folders only the compiled files Git tracks are kept. Names
+are matched in any case (`__PYCACHE__`, `.PYC`), since a filesystem that ignores
+case (the macOS default) opens one for the other; a file Git tracks stays even
+when its folder or name on disk is in another case than Git's index holds. A `__pycache__` that is a link,
+or a linked compiled file in one, is removed (the link only, not what it points
+at), since the files behind it are in no hash; a link Git tracks or the product
+fingerprint covers refuses the run, so make it a plain folder. Python writes them
+again from the source. Either way Python compiles the source the receipt hashed. A
+file it cannot delete refuses the run, and the message names its folder: delete
+the files or the `__pycache__` folder (Python writes it again), with the rights
+of the user who owns it when that is another one, such as a folder a container
+wrote through a bind mount (`sudo rm -r app/__pycache__`), or make them
+writable by you, then run again. When the file is in a Python environment
+installed inside the project (a folder holding `conda-meta/` or `pyvenv.cfg`,
+such as `conda create -p ./env`), the message says to move that environment
+out of the project, or make its `__pycache__` folders writable, instead. Only
+`.git`, `node_modules`, `.venv`, `venv`, `site-packages` and `__pypackages__`
+(PDM) folders are skipped, by name: a `pyvenv.cfg` file does not keep a folder
+out. A submodule or nested repository counts with its
+own Git, so nothing it tracks is deleted. A compiled file that is left (one
+Git tracks, or one the product fingerprint covers) is read before the test, and
+Python run with `-E` or `-I` (or a program the test starts) loads it in place
+of its source, so the receipt records in
+`test_imports`, with its hash, each one for a module the test imports (in the
+tests folder or outside it), and for a flow with a failure on record a new or
+changed one is held like a changed helper. `python3 -E` and `python3 -I` ignore every
+`PYTHON*` variable, that one included, and would read an in-tree `__pycache__`
+written while the test runs, so a command with either does not bind, and
+neither does a test file run as its own program whose first line (`#!/usr/bin/env
+-S python3 -I`) gives an option the `python3 FILE` shape does not accept (drop
+the option, or use `-B`, which only stops Python writing bytecode). An `env` on
+that first line may take only `-S` and set only the variables a leading `env`
+on the command line may: `#!/usr/bin/env -S PYTHONPYCACHEPREFIX=.cache/py
+python3` would replace the run's own folder, and `env -u` or `env -i` would drop
+it, so those do not bind either. A test file run as its own program whose
+first line does not name Python (`#!/bin/sh`, or no `#!` line) does not bind,
+and neither does a Python test file run by a shell (`sh F1.py`, or a file of any
+name that reads as a Python program): such a file may start Python again with any option or variable
+(`exec python3 -E "$0"`), which the gate cannot check, so its pass counts as
+CANNOT TELL. "Reads as a Python program" is judged with the grammar of the
+Python running `ct.py`, and a file of bare words only (`true`, `ls`) does not
+count. A shell test (`bash`/`sh`/`zsh FILE`) that holds `python` or `pypy`
+anywhere, in any case and in any word (`python3`, `/usr/bin/pypy3`,
+`python3.13t`, `python.exe`, `ipython`, a `PYTHON*` variable, a folder such as
+`python/tests/`, a test id such as `test_login[python]`, a case name, a
+comment or an `echo` alike), the `py` launcher as a word of its own, or
+`pycache`, does not bind: Python started from it may be given options or
+variables (`-E`, `-I`, `-X pycache_prefix=DIR`, `PYTHONPYCACHEPREFIX`) that
+make it read code no hash covers, and no reading of shell lines tells soundly
+whether it is (text can become a command in many ways: `printf -v`, a function
+named `echo`, a block piped to `bash`). The reason says to take those words
+out of the test file, or to run a Python test with `python3`. The one
+exception is a wrapper `ct-adopt.py wrap` writes, kept exactly as it writes it:
+the gate reads the test, case and ids back from its runner and report lines,
+writes the wrapper again, and binds the file only when the two are the same
+text (the comment line naming the test may differ, since the shell never runs
+it). A comment that says the file was generated does not count by itself. A
+wrapper written by hand for a runner `wrap` does not handle (Mocha, Node's
+built-in runner) binds when it is that same text with only its comment line
+and its runner line changed and the runner line names no Python
+([existing tests](existing-tests.md)); any other edit makes it a shell test
+like any other. A wrapper `wrap` writes binds only as
+the command it wraps would bind run on its own, with no case and no report
+(`python3 -m pytest FILE`, `npx playwright test FILE`, `npx jest FILE` ...),
+and what that command's test file loads as Python is read as for that command.
+So an adopted pytest wrapper does not bind when `python3 -m pytest FILE` would
+not: a `pytest.py` in the project root, a Git-ignored `conftest.py` or
+`__init__` file in the folders from the root to the test, a path that is an
+option (`-pevil`), or a test file that is not UTF-8 text each leave it
+unbound. The receipt's test hash covers only the wrapper, so the test it runs
+must also be a file the receipt hashes: a file inside the project, reached
+through no link, that the product fingerprint or the helper hash covers (for
+Go, every Go file in the package folder). A wrapped test that Git ignores, or
+one outside the project, leaves the run unbound, since it could be weakened
+and put back without a trace. An adopted Playwright or Jest test whose path or case name holds
+"python" binds through its wrapper. For Jest, Vitest, Playwright, Cypress,
+RSpec and Go, neither the wrapper nor the plain command reads the files the
+runner loads on its own (its setup files, plugins and configuration beyond the
+one named); see "What binding does not prove". A
+polyglot in newer syntax holds its own `python` word and is refused the same
+way. Limit: a Python started without such a word in the file (`PY=pyth""on3;
+$PY ...`, `uv run x.py`, a helper whose first line names Python, a script the
+test runs with `.` or `source` that names Python, since only the test file
+itself is read), and a test
+in any language that starts Python with options of its own from code
+(`subprocess.run([sys.executable, '-X', ...])`), are not seen; see "What binding
+does not prove". Run a Python test with `python3 FILE` or give it a Python first line.
+A test in another language whose first line names its runner (`#!/usr/bin/env
+bash`) binds as `bash FILE`, which the warning names. The runner's warning and
+the gate say what to change as the reason does: the test file's first line when
+the reason says to change that line (to `#!/usr/bin/env python3`, or to run the
+file as `python3 FILE`), the command when a first line naming bash, node or
+another runner says to run the file with it, either when the first line names
+no runner the gate knows, the test file when it is not something the gate can
+check (not Python source, or a shell test that names Python as above), the
+files it names when a file the test loads as Python is to be saved as UTF-8
+with LF or CRLF line endings or when a file `python3 -m unittest` or pytest
+would import in place of the test, or run before it, is to be renamed, removed
+or tracked, and the Python running Clickthrough when that
+Python cannot parse the test file. The
+verdict names every one its flows' reasons say, none dropped. The Stop hook
+says to change what the gate says to change (the command, the test file's
+first line, the test file, the files it names, or the Python running
+Clickthrough).
+The kernel runs the program that line names with its words and then the test
+file, so a word there that is not an option (`#!/usr/bin/env -S python3
+.cache/run.py`) is the script Python runs, and the test file only its
+argument: that does not bind. Nor does an interpreter or `env` given with a
+path outside `/usr/bin` and `/bin` (or with no path, which the kernel looks
+for in the working folder), unless it is the interpreter running `ct.py`; after
+`env`, a Python name without a path is looked up on `PATH` as on the command
+line. `env -S` expands `${NAME}` and reads `\` escapes into words the gate does
+not see, so a first line with `$` or `\` after `env` does not bind.
+`ct-repeat.py`, `ct-parallel.py` and
+`ct-run-all.py` run through `ct.py run`; `ct-mutate.py` does the same in its
+copy. A compiled file outside `__pycache__` is still importable, and Python
+may load it instead of a hashed source: a folder that holds only
+`__init__.pyc` is a package found before a `.py` module of the same name, an
+extension module (`.so`, `.pyd`) is found before the `.py`, and a sourceless
+`.pyc` needs no source at all. Git often ignores these (`*.py[cod]`), so they
+can be in no product hash. The same holds for a source file Git ignores: a
+package folder holding a plain `__init__.py` is found before a hashed `.py`
+module of the same name, in `clickthrough-tests/` (the shared-helper hash
+leaves ignored files out) or outside it. The receipt records each such file Python may load
+for a module the test imports, compiled or an ignored source (and follows what
+an ignored source imports), in the folders the import reading looks in (the
+test's folder, the project root and the folder of each file it reaches), in
+`test_imports` with its hash; for a flow with a failure on record a new or
+changed one is held like a changed helper (docs/approved-rules.md). Limit: one
+in a folder the test adds to `sys.path` that the reading does not see is not
+recorded.
 
 ### What binding does not prove
 
@@ -249,11 +442,25 @@ does not prove any of the following, and the gate accepts them as limits:
 - which executable a program name resolves to: a `python3` or `pytest` earlier
   on `PATH`, in the project, in `node_modules/.bin` or in `.venv/bin` is
   trusted by name and is not hashed (`npx` may also download a runner);
-- files a runner loads on its own that Git ignores, such as a `conftest.py`
-  or `sitecustomize.py`: they are in no receipt hash, so they can change what
-  ran and change again afterwards;
+- files a runner loads on its own that Git ignores, such as a
+  `sitecustomize.py`, a `conftest.py` pytest finds elsewhere than in the
+  folders from the project root to the test (an ignored one there, or an
+  ignored `__init__` file, leaves the run unbound, above, also behind an
+  adopted pytest wrapper), or the setup files and plugins of Jest, Vitest,
+  Playwright, Cypress or RSpec, run directly or through an adopted wrapper:
+  they are in no receipt hash, so they can change what
+  ran and change again afterwards. The same holds for what a program the
+  test starts (the product itself) loads: a Git-ignored module or package, or
+  a compiled file outside `__pycache__`, is recorded in `test_imports` only
+  when the test itself imports it;
 - a runner configuration that is hashed but narrows which tests run, and
-  variables a test sets for itself.
+  variables a test sets for itself, or options it gives a program it starts
+  (`-X pycache_prefix=DIR` makes a Python the test starts read compiled files
+  from a folder no hash covers); a shell test that names Python anywhere does
+  not bind (above), nothing else is checked. Only the shell test file itself is
+  read for that word: a script it runs with `.` or `source` (a shared
+  `clickthrough-tests/lib.sh` that runs `python3 -X pycache_prefix=DIR`) is
+  not, so a run through it binds. Keep Python out of sourced shell helpers.
 
 The enforcement for all of these is review: the CI guard (`ct-guard.py`
 against a trusted base, the `protected-paths` job of `templates/ci-github.yml`)
@@ -265,12 +472,29 @@ result, and a failure still counts. It warns, naming the word that kept the
 command from binding, and records `test_file_in_command: false`. Such a pass
 does not count, since it would be another file's outcome under this flow's
 test. If one suite command runs every flow's test without naming the file,
-pass `--suite-command`: the receipt records `suite_command: true` and a READY
-verdict names those passes. The gate reads the recorded command itself, so a
-pass whose command is not bound and is not a declared suite command gives
-`CANNOT TELL (passes from a command that does not run the flow's test file:
-...)`; `--json` lists them in `command_not_running_test_file`, and declared
-suite-command passes in `suite_command_passes`.
+pass `--suite-command`: the receipt records `suite_command: true`. Such a pass
+still does not show that the flow's own test ran, so by default the gate
+answers `CANNOT TELL (N of M passes ran a suite command that does not name the
+flow's test file, ...)`. `ct-check.py --accept-suite-command` lets them count
+toward a READY that names them, except for a flow with an executed failure on
+record (on any product) or one that proves a bug marked fixed: there a test
+that stopped running would hide a failure, so the verdict stays
+`CANNOT TELL (suite-command passes of flows with a failure on record or a fixed
+bug, which --accept-suite-command does not cover: ...)` until the flow passes
+from a command that names its test file. The gate reads the recorded command
+itself, so a pass whose command is not bound and is not a declared suite
+command gives `CANNOT TELL (passes from a command that does not run the flow's
+test file: ...)`. When the command does name the test file but in a form the
+gate does not bind (an option such as `python3 -I`, a shape not in the table),
+the runner warning and the verdict give the reason and say to change the
+command as it says, not to name the file or pass `--suite-command`:
+`CANNOT TELL (passes from a command that names the flow's test file in a form
+the gate does not bind: F1 ('-I' is not an accepted option of python3 before
+the script: ... drop it, or use -B); change the command as that says and rerun
+them)`. `--json` lists them in `command_not_running_test_file`, those left
+unbound only by an inherited variable also in `environment_unbound`, and
+declared suite-command passes in `suite_command_passes`. `ct-summary.py --run`
+and `ct-github.py` pass `--accept-suite-command` on to the checker.
 
 The runner sets `CT_FLOW_ID` to the `--flow` value for the command, replacing
 any inherited value, so a test that covers several journeys can check that it
@@ -295,19 +519,41 @@ the project root: a folder of the same name deeper in the tree, such as
 (agent configuration written when an MCP server is registered for the project;
 one deeper in the tree, including at the root of a nested repository or
 submodule, counts). Tool caches a test run writes are not product either,
-unless Git tracks them: `.pytest_cache`, `__pycache__`, `.ruff_cache` and
+unless Git tracks them: `.pytest_cache`, `__pycache__` (in any case, such as
+`__PYCACHE__`, which a filesystem that ignores case opens for it), `.ruff_cache` and
 `.mypy_cache` anywhere, `node_modules/.cache`, and Playwright's `test-results/`
 and `playwright-report/` at the project root only (a folder of that name deeper
 in the product counts). Once Git tracks a file in such a folder, the folder is
 product, and a new untracked file in it counts too. Without Git they are
-skipped the same way. Text files are hashed with CRLF line endings read as LF
-(test files, shared helpers and the product alike; a file with a NUL byte is
-binary and hashed as it is), so a checkout with `core.autocrlf` reads the same
-as one without; a test or helper hash recorded byte for byte before this still
-matches. Git-ignored runtime data is not part of the product fingerprint;
+skipped the same way. Every file is hashed byte for byte, line endings
+included (test files, shared helpers and the product alike): a change that
+only converts line endings is a change, since it can change what runs (a shell
+reads a CR as part of a word, so `unset ok` followed by CRLF unsets nothing).
+A checkout whose line endings differ from the one that ran (`core.autocrlf`
+on another machine) reads as changed since the run, even when `git status` is
+clean: rerun it, and regenerate and reconcile the inventory there too, since
+the committed `inventory.json` pins the product fingerprint (the gate's
+"inventory is stale" error says so). A team that mixes CRLF checkouts
+(Windows with `core.autocrlf`) and LF ones (Linux CI) must normalise line
+endings with a `.gitattributes` rule such as `* text=auto eol=lf`; otherwise
+the committed inventory, and the receipts, match only one of them. Git-ignored runtime data is not part of the product fingerprint;
 describe the dataset, services and stubs in the environment. A run that times
 out, crashes or writes no valid assertions is recorded as a failure, and with
 `--update` it replaces any earlier pass.
+The assertions the test wrote stay next to the receipt in `assertions.json`,
+hashed among its artifacts, and `output.txt` ends with the command's exit
+code. The gate and `ct-history.py` compare `result.json` with both: the runner
+only copies the test's assertions (dropping a `not_checked` outcome the quick
+check did not report), replaces an unusable file with one failed assertion, and
+appends assertions with `source: "runner"` and the failed exit-code assertion.
+Any other difference in count, expectation, observation, outcome or pass, or
+an exit code other than the one `output.txt` records, makes the receipt
+invalid evidence: an error for the flow's current receipt, and never a pass in
+the history. A failing receipt edited this way still counts as a failure,
+because its `assertions.json` says so. A receipt folder with no
+`assertions.json` (agent-reported walks) is not compared; deleting that file
+together with its artifact entry is a consistent forgery, which only the
+ledger and the guard catch.
 Ctrl-C, SIGTERM or a closed terminal (SIGHUP) stops the test's whole process
 group, exits 130 and records no result. Once the receipt is being written,
 all three are held until the registry is updated and the result printed, so
@@ -405,9 +651,18 @@ One policy applies to reports and CI:
   the same product and test that observed something: a later run whose steps
   could not run does not take its place, so its bug and failure class stay
   required. `--json` lists them in `not_checked`. `ct.py run` keeps
-  `outcome: not_checked` only from the browser quick check's own result
-  (exit 2 and status `not_checked` in `CT_EVIDENCE_DIR/browser/summary.json`);
-  from any other test it removes the label, warns, and records a failure.
+  `outcome: not_checked` only when the command is the installed browser quick
+  check bound as the flow's test (`ct.py check` from the pack's own scripts or
+  `.clickthrough/bin/`, with the flow's `test_file` as its configuration) and
+  it reported a step that could not run (exit 2 and status `not_checked` in
+  `CT_EVIDENCE_DIR/browser/summary.json`). From any other command, such as the
+  flow's own test or a helper it imports writing that summary, it removes the
+  label, warns, and records a failure. The gate and `ct-history.py` apply the
+  same rule to the command a receipt records, so a receipt whose command is
+  not the bound quick check is a failure whatever its assertions say. Limit:
+  the quick check is recognised by its installed path, so a project that
+  replaces `.clickthrough/bin/ct.py` itself changes what may say
+  "not checked"; that file is under the guard's protected paths.
 - A receipt is bound to the fingerprint of the local checkout, but a pass
   recorded with `--target staging` or `production` says what the deployed
   build did, and nothing ties that build to this checkout. Such a pass does
@@ -425,11 +680,20 @@ One policy applies to reports and CI:
   excluded) that matches no code-map item and no product file is a warning,
   listed in `--json` as `unmatched_covers`: the code moved or was deleted, so
   update `covers` or retire the surface. It does not make any receipt wrong.
+- `ct.py run` records the project files outside the tests folders that the
+  test imports, read statically (`test_imports`, `test_imports_sha256`,
+  `test_imports_unresolved`); a test file Python may run is read as Python
+  whatever its name, one without an extension included, and a run in which
+  Python runs a test file that is not Python source it parses is not bound. They do not make a receipt stale: the product
+  fingerprint covers them. For a flow with a failure on record a change in
+  them needs a person's approval ([approved rules](approved-rules.md)).
 - A receipt is stale when the shared test support changed: `ct.py run`
   records `test_support_sha256`, the hash of every file under
   `clickthrough-tests/` and `userflow-tests/` that Git does not ignore,
-  leaving out generated output (`.results/`, `node_modules/`, ...) and every
-  flow's own `test_file` (bound separately, so editing one flow's test does
+  leaving out generated output (`.results/`, `node_modules/`, ...), except a
+  compiled file Git tracks in a `__pycache__` folder there (which `ct.py run`
+  leaves in place and Python run with `-E` loads instead of the helper), and
+  every flow's own `test_file` (bound separately, so editing one flow's test does
   not stale the others). It must match those files now: `F: test helpers
   changed since execution`. A test that writes under those folders changes
   them, so its own receipt reads as stale (the runner warns): write test
@@ -515,7 +779,10 @@ One policy applies to reports and CI:
   are reported with who accepted them and why. Without an evidence review of
   the current product and `flows.yaml` the output says "no current
   independent review on record"; add `--require-review` to make that block
-  READY. The gate cannot prove the reviewer was a separate session, and the
+  READY. `--require-review` counts only a review `ct-review.py launch
+  --reviewer` recorded that lists what it examined; a review recorded by hand
+  counts only with `--accept-self-reported-review` (docs/fresh-review.md). The
+  gate cannot prove the reviewer was a separate session, and the
   record seal is keyless.
   Review records are local files inside run folders, which the installer
   keeps out of Git. In a checkout that holds none (a CI job), the notice adds
@@ -523,7 +790,9 @@ One policy applies to reports and CI:
   seen there, `--json` reports `reviews.records_visible: 0`, and
   `--require-review` says to run the gate where the records are stored.
 - Exit 1: invalid audit data. Exit 2 with `--require-ready`: valid data but not
-  READY. Exit 0 without the flag means validation succeeded, not release approval.
+  READY, and any NOT READY verdict even when the data also has errors (the
+  verdict line and the exit code always agree). Exit 0 without the flag means
+  validation succeeded, not release approval.
 
 ### Exit codes
 
@@ -533,7 +802,7 @@ runners, so read each tool's row.
 
 | Tool | 0 | 1 | 2 | Other |
 | --- | --- | --- | --- | --- |
-| `ct-check.py` | data valid (with `--require-ready`: READY) | invalid audit data | valid data, not READY (only with `--require-ready`) | |
+| `ct-check.py` | data valid (with `--require-ready`: READY) | invalid audit data (never with `--require-ready` and a NOT READY verdict) | not READY (only with `--require-ready`): valid data that is not READY, or a NOT READY verdict, such as a fixed bug that came back, even when the data also has errors | |
 | `ct.py run` | the flow passed | the flow failed, or the run was refused before anything ran (the message says which) | no `flows.yaml` or PyYAML (also the test's own exit 2, which it passes through) | the test's own nonzero exit code; 130 interrupted, no result |
 | `ct.py record` | the walk passed | the walk failed, or it was refused | no `flows.yaml` or PyYAML | 130 interrupted |
 | `ct.py status`, `resume`, `recheck` | done | bad input | no `flows.yaml` or PyYAML | |
@@ -621,5 +890,8 @@ on record, its older runs are then compared with the helpers Git holds at the
 commit each one names: when the helpers on disk differ from that commit, or
 Git cannot show them (no repository, a run made before the first commit), a
 person approves the current test and helpers once (`ct-approve.py test`).
-In a CRLF checkout, the product fingerprint of older receipts and of the
-inventory may differ once: rerun the flows and regenerate the inventory.
+Receipts, approvals and history written by an earlier version hashed text files
+with CRLF read as LF. Where a test file, helper or product file has CRLF line
+endings, those hashes no longer match: the gate reads the receipts as stale or
+changed, so rerun the flows, regenerate the inventory, and have a person
+approve a pinned test again where the gate asks.

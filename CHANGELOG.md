@@ -196,6 +196,225 @@ naming the 2g limit.
 `ct-risk.py` marks a change consequential by path rules (built-in and `.clickthrough/risk.yaml`), and its `gate` adds `--require-review` to the readiness gate for such a change; it only raises the bar, only where it is called, and the review it asks for is self-reported as independent (docs/risk.md).
 `ct-budget.py` records a token or minute cap a person sets, counts it from the Claude Code session logs, and with its opt-in hook stops new work at the cap; the counts are not plan usage or money, and the budget is a cooperative cap, not a security control: it stops an honest agent that keeps going by accident, not one that decides to remove it (docs/budgets.md).
 
+The exit code of `ct-check.py --require-ready` always agrees with its verdict
+line: a NOT READY verdict exits 2, also when the data has errors as well (a
+fixed bug that came back with its flow not yet triaged used to exit 1).
+
+The flaky check compares a pass with failures on the product that pass ran on,
+so a pass left stale by a product change is no longer called flaky, and a
+receipt that reads as a pass while the run history records it as a failure is
+an error instead of being named as both. The documentation no longer says the
+gate gives READY for every weakened test that was rerun: a changed test of a
+flow with a failure on record needs a person's approval.
+
+`ct.py run` ends `output.txt` with the command's exit code, and the gate and
+`ct-history.py` compare each executed receipt with the `assertions.json` and
+`output.txt` hashed next to it. A `result.json` whose status, count, outcome or
+pass of an assertion, or exit code, differs from what its run recorded is
+invalid evidence, never a pass, and a failing receipt edited that way still
+counts as a failure. A bug's `fixed_in.run` can no longer be the run named in
+its `found_in.run`.
+
+An outcome `not_checked` (a step that could not run) is honoured only when the
+recorded command is the installed quick check bound as the flow's test. A
+flow's own test, or a helper it imports, that labels a failure `not_checked`
+and writes the quick check's summary is recorded, and read by the gate and the
+history, as a failure.
+
+`ct.py run` gives the test and its command probes a fresh, empty
+`PYTHONPYCACHEPREFIX` of the run's own (never an inherited one), so a `.pyc` in
+a `__pycache__` folder, which no receipt hashes, can no longer change what ran;
+`ct-mutate.py` does the same in its copy. A run started with `PYTHONPLATLIBDIR`,
+`PYTHONEXECUTABLE`, `_JAVA_OPTIONS`, `JDK_JAVA_OPTIONS`, `LD_AUDIT`,
+`DYLD_FRAMEWORK_PATH`, or a `PYTHONWARNINGS` filter naming a dotted category is
+not bound, like the other variables that load code before the test.
+A run left unbound by such a variable gets a runner warning and a verdict
+that say to unset it, not to change the command or pass `--suite-command`.
+`python3 -E` and `python3 -I` no longer bind: they make Python ignore that
+fresh cache folder and read an in-tree `__pycache__` again. A program the test
+starts with an environment of its own does not get the folder either, so
+before the test `ct.py run` also deletes the compiled files in the project's
+`__pycache__` folders that Git ignores or does not track, except, in a product
+folder, an untracked one Git does not ignore beside a tracked file (the
+product fingerprint covers it). Folder and file names are matched in any case
+(`__PYCACHE__`, `.PYC`), which a filesystem that ignores case opens for one
+another: an untracked `__PYCACHE__` folder Git does not ignore is tool output,
+not product, and is cleared like `__pycache__`; a file Git tracks is kept when its folder on disk is named in
+another case than Git's index holds. A `__pycache__` that is a link is removed
+(the link only); one Git tracks or the product fingerprint covers refuses the run. Only `.git`, `node_modules`, `.venv`, `venv`,
+`site-packages` and `__pypackages__` are skipped, by name, and a submodule's or nested repository's
+own Git is read, so nothing it tracks is deleted and the product does not
+change during the run; a file it cannot delete refuses the run (for one in a
+Python environment installed inside the project, the message says to move that
+environment out). The imports
+are read after that, so a receipt does not record a file the run deleted.
+A compiled file Git tracks in a `__pycache__` folder of the tests folder is
+part of the shared-helper hash.
+
+A test file run as its own program whose first line gives Python `-E`, `-I` or
+another option the `python3 FILE` shape does not accept no longer binds either,
+and the reason for an unbound `-E`, `-I` or `-O` says what to change. Nor does
+one whose first line runs `env` with an option other than `-S`, such as `-u`
+or `-i`, or sets a variable a leading `env` on the command line may not set,
+such as `PYTHONPYCACHEPREFIX`; whose first line does not name Python
+(`#!/bin/sh`, which may start Python again with `-E`); whose first line names a
+script before the test file (`python3 .cache/run.py`), so the test file is only
+its argument; whose interpreter (or `env`) is given outside `/usr/bin` and
+`/bin`, or with no path, other than the interpreter running `ct.py`; or whose
+`env -S` line has `$` or `\`, which `env` expands into other words. The
+runner's warning and the gate say what to change as the reason does: the first
+line when the reason says to change it, and the command when a first line
+naming a shell or Node is told to run the file with that runner. A Python test file run by a shell does not bind either: a `.py`
+file, one of any name that reads as a Python program to the Python running
+`ct.py` (not one of bare words only). Nor does a shell test that holds
+`python` or `pypy` anywhere, in any case (a program name, a `PYTHON*` variable,
+a path, a case name or a comment alike), the `py` launcher, or `pycache`: Python
+started from it may be given `-E`, `-X pycache_prefix=DIR` or a variable that
+makes it read code no hash covers, and reading shell lines for that kept missing
+shapes (`python3.13t`, `printf -v`, a redefined `echo`, a block piped to a
+shell). The one exception is a wrapper `ct-adopt.py wrap` writes, kept exactly
+as it writes it: the gate writes it again from its runner and report lines and
+compares the text. Such a wrapper binds only as the command it wraps would bind
+run on its own (`python3 -m pytest FILE`, `npx jest FILE` ...), so a pytest
+wrapper no longer reaches READY while a Git-ignored `conftest.py`, a root
+`pytest.py`, an option given as the path or a test file that is not UTF-8 text
+decides the result; before, every `bash FILE` wrapper bound without that check.
+The test a wrapper runs must also be a file the receipt hashes (product or
+helper, inside the project, reached through no link): a wrapper of a test Git
+ignores, or of one outside the project, no longer binds.
+A wrapper written by hand for a runner `wrap` does not handle (Mocha, Node's
+built-in runner), as docs/existing-tests.md shows it, binds when it is that
+text with only its comment and runner lines changed and the runner line names
+no Python.
+A compiled file `ct.py run` leaves in a
+`__pycache__` folder Git tracks files in, which Python run with `-E` loads, is
+recorded in `test_imports` for each module the test imports, so for a flow
+with a failure on record a new or changed one is held like a changed helper.
+A test file Python may run is read for its imports as Python whatever its
+name, so one without an extension (`clickthrough-tests/F002`) is covered too.
+A run in which Python runs the test file (`python3 FILE`, or a Python first
+line) binds only when that file is Python source the Python running `ct.py`
+parses, under a name not taken for JavaScript or a style sheet: a test run from
+compiled bytecode (`F002.pyc`), an archive, newer syntax, a file larger than
+the 4 MB the import reading reads, or a `.js` name is not bound, since what it imports would be in no hash.
+Source in syntax the checking Python cannot parse (the gate checks with the
+Python running `ct-check.py`) is told apart from a file that is not source: the
+reason names that Python's version and says to run Clickthrough with a Python
+that reads the test's syntax, not to change the test.
+`python3 -m unittest FILE` no longer binds when a Git-ignored package folder
+of the test's name runs in its place, or an ignored `__init__.py` in the
+tests folder runs first: like the dotted form, it does not bind when Python
+would import another file for the test (a package folder, an extension module,
+a module file named like a folder on the way), nor, like a pytest run, when a
+folder from the project root to the test holds an `__init__` file (for pytest,
+a `conftest.py`) Git ignores. One that a submodule or nested repository tracks
+counts as hashed, so a pytest or unittest run of a test there binds.
+Wrappers `ct-adopt.py wrap` writes bind also when the adopted test's path or
+case name holds "python" (`signs in with python`, `highlights Python code`).
+A command that
+names the flow's test file in a form the gate does not bind gets a runner
+warning and a verdict that give that reason and say to change the command, not
+to name the test file or pass `--suite-command`.
+
+A pass recorded with `ct.py run --suite-command` (through `ct.py run`,
+`ct-parallel.py`, `ct-run-all.py` or `ct-repeat.py --record`) no longer counts
+toward READY on its own: the gate answers CANNOT TELL and names the flows.
+`ct-check.py --accept-suite-command` (also on `ct-summary.py --run`,
+`ct-github.py` and `ct-parallel.py --gate`) lets them count toward a READY that names them, except for a
+flow with an executed failure on record or one that proves a fixed bug, which
+stays CANNOT TELL until it passes from a command that names its test file.
+
+`ct-check.py --require-review` counts only a current evidence review that
+`ct-review.py launch` recorded by running a reviewer command and that lists at
+least one flow in `examined`. A review recorded by hand with `ct-review.py
+record` counts only with `--accept-self-reported-review` (also on
+`ct-summary.py --run` and `ct-github.py`), and the READY verdict then says so;
+one that lists nothing examined never counts. `REVIEW.md` asks every reviewer
+to list each flow it checked, with `captures: []` for one whose JSON files only
+it read, the reviewer adapter contract in docs/fresh-review.md lists
+`examined` among the outputs, and the verdict says to review again with the
+flows listed. The `ct-evaluate`, `ct-ready-check` and `ct-run` skills, the
+guide, docs/runner.md and docs/github-checks.md say the same.
+
+A READY verdict names the approvals and edits it rests on: each approved
+change to the test of a flow with a failure on record (approver and date), the
+plan approver and date when lower-priority flows fail, and each open bug whose
+severity was lowered below `high` since a ledger snapshot recorded it as
+blocking. `ct-history.py snapshot` now also records every bug's severity and
+status in the ledger when they changed. It also names each bug a snapshot recorded as critical or high that
+`bugs.yaml` no longer lists (deleted, or re-filed under a new id at a lower
+severity) and each flow with an executed failure on record that `flows.yaml`
+no longer lists (removed or renamed); `--json` lists them under
+`vanished_from_registry`.
+
+The Stop hook (`ct-hook.py`) also blocks once when nothing is stale or failing
+but the gate waits for a person to approve a test, or files it imports, that
+changed after its flow failed; it tells the agent to ask the user, not to
+approve it itself. It also blocks once when passes come from a command not
+bound to the flow's test file or from a suite command, which the gate does not
+count toward READY by default. For a pass left unbound only by an inherited
+variable that loads code, which `--json` lists in `environment_unbound`, it
+says to rerun the same command with the variable unset, as the gate does.
+For other unbound passes it says to change what the gate says to change (the
+command, the test file's first line, the test file, or the Python running
+Clickthrough), and the verdict names every one its flows' reasons say.
+
+`ct.py run` records in the receipt the project files outside the tests folder
+that the test imports (read statically, with their hashes, and the files whose
+imports cannot be followed). For a flow with a failure on record, a change in
+those files after the failure is held like a changed shared helper: CANNOT TELL
+until a person approves the test. The ledger keeps their combined hash. The
+warning, the verdict (`CANNOT TELL (files a regression test imports changed
+since its flow failed ...: B001 F002 clickthrough-tests/F002.py imports
+app/store.py; a person who reviewed the change approves it with ct-approve.py
+test FLOW --by NAME)`) and `--json` (`imports_changed_files`) name the files that
+changed. Product modules a test loads in process count too, so a fix there
+needs a person's approval; the `ct-fix` skill says so.
+
+A symbolic link among the test helpers (a file or a folder in
+`clickthrough-tests/`) is hashed by the content it points at, not only by its
+target text, and the import reading follows linked files and folders, so a
+helper reached through a link and weakened after a failure is held like any
+changed helper. Receipts of a project with such a link go stale once after the
+upgrade.
+
+What a test imports is read in the audit's own folders too: a helper kept in
+`.clickthrough/`, `.claude/` or `.agents/` is recorded in `test_imports` and
+held after a failure like one in `testutils/`.
+
+A standard-library module name a test imports (`json`, `logging`,
+`http.client`) is no longer read as every project file of that name: only one
+at the project root or beside the test counts, so a test that only drives the
+product from outside is not held over an unrelated `tools/json.py`.
+
+A file the test reaches that runs code from text (`exec`, `eval`, `compile`)
+is listed in the receipt's `test_imports_unresolved`, as
+docs/approved-rules.md already said; the file it loads that way is still not
+hashed.
+
+A Python file is read for its imports only when it is UTF-8 text (a byte order
+mark is fine) with LF or CRLF line endings. A test file or helper with a CR not
+followed by LF, a coding line naming another encoding (`# coding: utf-7`), or
+bytes that are not UTF-8 could hide an import Python runs from the reading, so
+a helper weakened after a failure was not held; such a file now leaves the run
+unbound. The reason says to save it as UTF-8 with LF or CRLF line endings, or,
+for a coding line, to change that line to `utf-8` or remove it. A coding line
+is what Python takes for one (a comment in the first two lines, as
+`tokenize.detect_encoding` reads them); `coding:` in a docstring or in code
+changes nothing. The gate reads the files again, so a receipt an older runner bound is
+not counted either.
+
+The receipt's `test_imports` also records compiled files Python may load
+instead of a hashed source or without one: a folder holding only
+`__init__.pyc`, an extension module, a sourceless `.pyc`, found for a module
+the test imports. Git often ignores them, so before this a weakened one could
+stand in for a hashed helper unseen.
+
+A source file Git ignores is recorded the same way: a package folder holding a
+plain `__init__.py`, found before a hashed helper of the same name, whether it
+sits in `clickthrough-tests/` (where the shared-helper hash leaves ignored
+files out) or outside it, and what it imports is followed.
+
 ### Migration
 
 Reinstall, convert P0 case cards to structured YAML, fill coverage.yaml, regenerate
@@ -203,7 +422,43 @@ and reconcile inventory, and execute fresh receipts. Historical records are
 preserved but cannot establish current readiness. See docs/runner.md. Previously
 tracked recordings are not automatically removed from Git or published history.
 
+A flow with a failure recorded before receipts kept what the test imports,
+whose test now imports files from outside the tests folder, gets CANNOT TELL
+once: the gate cannot tell whether those files changed since that failure.
+The verdict says so (`CANNOT TELL (files a test imports cannot be compared
+with those of its failure, which was recorded before receipts kept them ...`)
+and names the files the test imports now. A person reviews them and approves
+the test (`ct-approve.py test FLOW --by WHO`). A test that imports nothing from outside the tests folder (one that
+drives the product through a subprocess, HTTP or a browser) is not affected.
+
+Test files, shared helpers and the product are now hashed byte for byte, line
+endings included; before, text files were hashed with CRLF read as LF, so a
+change that only converted line endings (a shell test or product whose `\r`
+changes what runs) left a run current. The receipt fields keep their names, but
+for a file with CRLF line endings the hash differs from what earlier versions
+recorded: such receipts, approval pins and history read as stale or changed
+once. Rerun the flows, regenerate the inventory, and have a person approve a
+pinned test again where the gate asks. A checkout whose line endings differ
+from the one that ran (`core.autocrlf`) needs a rerun and a regenerated,
+reconciled inventory, even with a clean `git status`. A team mixing CRLF and LF
+checkouts must normalise them with a `.gitattributes` rule such as
+`* text=auto eol=lf`: the committed inventory can match only one of them. The
+gate's "inventory is stale" error now says this. The installer writes
+`.clickthrough/bin/.gitattributes` (`*.sh text eol=lf`), so `new-run.sh` and
+`collect-run.sh` still run in a checkout Git converts to CRLF, and `ct.py`
+names `python3 .clickthrough/bin/ct-new-run.py` when a run is missing.
+
+A pipeline whose flows pass through `--suite-command` now gets CANNOT TELL: name
+each test file in the command (`ct-run-all.py --runner` does), or add
+`--accept-suite-command` to the gate step.
+
 ### Limits
+
+A data file a test reads (expected values in `testdata/expected.json`) outside
+the tests folder is in no test hash, so it can change with the product after a
+failure without a person's approval; the gate cannot tell it from the product
+data a test checks. docs/approved-rules.md says so; keep expected values in the
+test or under `clickthrough-tests/`.
 
 Inventory remains heuristic. Evidence hashes do not establish the truth of an
 assertion. Provider sandbox declarations and exclusion reasons require review.

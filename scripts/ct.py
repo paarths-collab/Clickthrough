@@ -5,6 +5,7 @@ Commands execute only when explicitly supplied to `run -- ...`. `record` writes
 a receipt for a walk an agent did with its own tools; it executes nothing.
 """
 import argparse
+import atexit
 import contextlib
 import signal
 from datetime import datetime, timezone
@@ -13,8 +14,10 @@ import os
 import re
 from pathlib import Path
 import shlex
+import shutil
 import subprocess
 import sys
+import tempfile
 import uuid
 try:
     import yaml
@@ -24,7 +27,7 @@ try:
     from ct_core import (atomic_json, digest, identity, flow_digest, local_file, redact, SECRET_TEXT, ARTIFACT_TYPES,
                          EXECUTED, evidence_errors, read_registry, run_guard, assertion_problem, hash_artifacts, run_inputs, result_fields,
                          registry_lock, interrupts_held, unblock_interrupts, save_result_in_place, support_digest, NOT_CHECKED,
-                         command_binding, interpreter_word, content_digest, CODE_LOADING_ENV, registry_shape_problem, BINDING_DOC, target_url, TRACE_RULES, trace_rules_problem, run_trace_rules)
+                         clear_bytecode_caches, command_binding, binding_change, command_names_file, interpreter_word, content_digest, code_loading_env, test_imports, imports_text_problem, registry_shape_problem, BINDING_DOC, ENV_UNBOUND, target_url, TRACE_RULES, trace_rules_problem, run_trace_rules)
     CORE_ERROR = None
 except (ImportError, SyntaxError) as exc:  # a damaged install: doctor reports it instead of a traceback
     CORE_ERROR = exc
@@ -59,6 +62,17 @@ EPILOG = """browser quick check (its own options: ct.py check --help):
 Every other tool (ct-check.py, ct-inventory.py, ct-summary.py, ...) is listed
 in the tool table of .clickthrough/guide.md. Start with: ct.py doctor
 """
+
+
+def environment_of(root, folder):
+    """The project-relative folder of the installed Python environment (one holding conda-meta/ or pyvenv.cfg) that
+    holds the project-relative `folder`, or None."""
+    parts = Path(folder).parts
+    for depth in range(1, len(parts)):
+        here = Path(root, *parts[:depth])
+        if (here / 'conda-meta').is_dir() or (here / 'pyvenv.cfg').is_file():
+            return '/'.join(parts[:depth])
+    return None
 
 
 def check(root):
@@ -252,7 +266,8 @@ def preflight(root, registry, args):
                          f'tested on {args.target}, change its target: there first')
     if not (root / '.clickthrough/runs' / args.run_id / 'run.json').is_file():
         raise ValueError(f'no run named {args.run_id} (.clickthrough/runs/{args.run_id}/run.json is missing): start one with '
-                         'bash .clickthrough/bin/new-run.sh --mode continue and pass the folder name it prints as --run-id')
+                         'python3 .clickthrough/bin/ct-new-run.py --mode continue and pass the folder name it prints as '
+                         '--run-id')
     return flow
 
 
@@ -435,14 +450,22 @@ def main():
     # does not name it (a different, trivial file) would record its outcome as the flow's.
     # It still runs (and a failure still counts), but the receipt records that it is not bound, and the gate
     # does not count such a pass unless --suite-command declared it.
-    binding_problem = command_binding(root, command, flow.get('test_file'))
-    inherited = [name for name in CODE_LOADING_ENV if os.environ.get(name)]
+    binding_kind = {}
+    binding_problem = command_binding(root, command, flow.get('test_file'), kind=binding_kind)
+    inherited = code_loading_env(os.environ)
     if binding_problem is None and inherited:
         # Set in the runner's own environment, these load other code before or instead of the test.
-        binding_problem = (f'the environment ct.py run was started in sets {", ".join(inherited)}, which can load '
-                           'other code before the test')
+        binding_problem = (f'{ENV_UNBOUND}{", ".join(inherited)}, which can load other code before the test')
     names_test = binding_problem is None
-    if not names_test and not args.suite_command:
+    if inherited and binding_problem.startswith(ENV_UNBOUND):
+        print(f'Clickthrough: warning: {binding_problem}, so a pass will not count toward READY. Unset '
+              f'{", ".join(inherited)} and run again ({BINDING_DOC})', file=sys.stderr)
+    elif not names_test and not args.suite_command and command_names_file(root, command, flow.get('test_file')):
+        what = binding_change(binding_problem)
+        print(f'Clickthrough: warning: the command runs flow {args.flow}\'s test_file {flow.get("test_file")} in a form '
+              f'the gate does not bind ({binding_problem}), so a pass will not count toward READY. Change {what} '
+              f'as that says; the accepted command shapes are in {BINDING_DOC}', file=sys.stderr)
+    elif not names_test and not args.suite_command:
         print(f'Clickthrough: warning: the command does not name flow {args.flow}\'s test_file {flow.get("test_file")} '
               f'in a form the gate binds ({binding_problem}), so a pass will not count toward READY (it does not show '
               f'that test ran). The accepted command shapes are in {BINDING_DOC}; if one suite command runs every '
@@ -462,6 +485,48 @@ def main():
     test_hash = content_digest(test)
     # Shared helpers, fixtures and configuration next to the tests: the receipt goes stale when they change.
     support_hash = support_digest(root, registry)
+    # Python loads compiled bytecode from __pycache__ folders, which are not product content: a .pyc there can
+    # change what runs without changing any hash. A fresh, empty cache folder of the run's own (never an
+    # inherited PYTHONPYCACHEPREFIX) makes Python compile the source the receipt hashed. Removed afterwards.
+    # A program the test starts with an environment of its own (a product started with only PATH set) does not
+    # get that folder, so the in-tree __pycache__ folders are emptied too: it compiles the hashed source as well.
+    # Before the imports are read, so the receipt records the compiled files that are left.
+    left = clear_bytecode_caches(root)
+    if left:
+        # A file that could not be deleted is often in a folder another user owns (one a container wrote through a
+        # bind mount): say what to do, with the folders to remove.
+        stuck = sorted({os.path.dirname(item.split(' (', 1)[0]) for item in left if '(could not be deleted' in item})
+        # One in a Python environment installed inside the project (a conda prefix environment, a virtual
+        # environment under another name than .venv or venv) is the interpreter's own: move the environment out.
+        environments = sorted({env for env in (environment_of(root, folder) for folder in stuck) if env})
+        stuck = [folder for folder in stuck if not environment_of(root, folder)]
+        todo = ('delete those files or their __pycache__ folders, which Python writes again (one another user owns, '
+                'such as one a container wrote, needs that user\'s rights: `sudo rm -r '
+                + ' '.join(shlex.quote(folder) for folder in stuck[:5]) + '`), or make them writable by you; '
+                if stuck else '')
+        if environments:
+            todo += ('the files in ' + ', '.join(f'{env}/' for env in environments[:5]) + ' belong to a Python '
+                     'environment installed inside the project (it holds conda-meta or pyvenv.cfg): move that '
+                     'environment out of the project, or make its __pycache__ folders writable by you; ')
+        raise ValueError('could not clear files in __pycache__ folders, which a program the test starts could run '
+                         'instead of the hashed source: ' + '; '.join(left[:5]) + '. Nothing was run; ' + todo
+                         + ('make a linked one a plain folder or file; '
+                            if any('(could not be deleted' not in item for item in left) else '')
+                         + 'then run again')
+    # Project files outside the tests folder that the test imports (docs/approved-rules.md): hashed before it runs.
+    try:
+        imports = test_imports(root, flow.get('test_file'))
+    except Exception as exc:  # a reading failure must not stop the run; it is recorded as not followed
+        imports = {'files': {}, 'sha256': None,  # nothing to compare with later
+                   'unresolved': [{'path': flow.get('test_file'), 'reason': f'imports could not be read: {exc}'}]}
+    # A Python file the reading did not read because it is not UTF-8 text with LF or CRLF line endings may import
+    # anything: the run is not bound (the gate checks the files again).
+    by_suite = args.suite_command and not names_test  # --suite-command covers only a command that names no test file
+    text_problem = imports_text_problem(imports)
+    if text_problem and names_test:
+        binding_problem, names_test = text_problem, False
+        print(f'Clickthrough: warning: {text_problem}, so a pass will not count toward READY. Change '
+                  f'{binding_change(text_problem)} as that says ({BINDING_DOC})', file=sys.stderr)
     attempt = root / '.clickthrough/runs' / args.run_id / 'evidence' / uuid.uuid4().hex
     attempt.mkdir(mode=0o700)
     assertion_path = attempt / 'assertions.json'
@@ -473,6 +538,13 @@ def main():
     env.pop('CT_BASE_URL', None)
     if base_url:
         env['CT_BASE_URL'] = base_url
+    # A fresh, empty bytecode cache of the run's own, so a .pyc no receipt hashes cannot change what ran. Set
+    # before the isolation builds the environment, which keeps it as a runner variable.
+    pycache = tempfile.mkdtemp(prefix='ct-pycache-')
+    atexit.register(shutil.rmtree, pycache, True)
+    env['PYTHONPYCACHEPREFIX'] = pycache
+    if probes and probes.get('env') is not None:
+        probes['env']['PYTHONPYCACHEPREFIX'] = pycache
     # Under isolation the test gets only the listed variables, and a sandbox profile checked before it starts.
     argv, env = isolation.start(attempt, env, command) if isolation else (command, env)
     try:
@@ -517,6 +589,8 @@ def main():
         finally:
             if isolation:
                 isolation.close()
+        # The exit code in the hashed transcript too, so an edit of result.json alone shows.
+        stream.write(f'\nClickthrough: the command exited with code {code}\n')
     after = ct_probe.run_phase(root, probes, 'after') if probes else {}
     if identity(root)['product_sha256'] != source['product_sha256'] or content_digest(test) != test_hash:
         raise ValueError('product or test changed during execution; evidence retained, result not accepted')
@@ -538,12 +612,15 @@ def main():
         problem = 'test assertions may not claim source "runner"; only the runner writes those'
     if problem:
         assertions = [{'expected': 'test records its observed assertions', 'observed': f'{problem}; exit {code}', 'passed': False}]
-    elif any(a.get('outcome') == NOT_CHECKED for a in assertions) and not quick_check_not_checked(attempt, code):
+    elif any(a.get('outcome') == NOT_CHECKED for a in assertions) and not (
+            names_test and binding_kind.get('quick_check') is True and quick_check_not_checked(attempt, code)):
         # "Could not run" takes a failure out of the verdict and needs no bug, so only the browser quick
-        # check's own not-checked result may say it; from any other test it stays an observed failure.
-        print('Clickthrough: warning: the test marked assertions outcome "not_checked", but ct.py check did not report '
-              'a step that could not run (exit 2 and status not_checked in CT_EVIDENCE_DIR/browser/summary.json); '
-              'they are recorded as failures', file=sys.stderr)
+        # check's own not-checked result may say it, and only when the bound command is that quick check;
+        # from any other test it stays an observed failure.
+        print('Clickthrough: warning: the test marked assertions outcome "not_checked", but the command is not the '
+              'installed quick check (ct.py check) bound as this flow\'s test, or it did not report a step that could '
+              'not run (exit 2 and status not_checked in CT_EVIDENCE_DIR/browser/summary.json); they are recorded as '
+              'failures', file=sys.stderr)
         assertions = [{k: v for k, v in a.items() if not (k == 'outcome' and v == NOT_CHECKED)} for a in assertions]
     trace_checks = None
     if trace_spec is not None:
@@ -563,13 +640,15 @@ def main():
     artifacts = hash_artifacts(root, paths)
     receipt = {'version': 1, 'evidence_source': EXECUTED, 'flow_id': args.flow, 'run_id': args.run_id, **source,
                'flow_sha256': flow_digest(flow), 'test_file': flow['test_file'], 'test_sha256': test_hash,
-               'test_support_sha256': support_hash, 'command': command, 'test_file_in_command': names_test,
+               'test_support_sha256': support_hash,
+               'test_imports': imports['files'], 'test_imports_sha256': imports['sha256'],
+               'test_imports_unresolved': imports['unresolved'], 'command': command, 'test_file_in_command': names_test,
                # A program given with a path binds only as the interpreter that ran ct.py: say which one that was,
                # so the gate (perhaps started by another interpreter) can tell.
                **({'ct_interpreter': sys.executable} if any(('/' in w or os.sep in w) and interpreter_word(root, w)
                                                               for w in command) else {}),
                **({'binding_problem': binding_problem} if binding_problem else {}),
-               **({'suite_command': True} if args.suite_command and not names_test else {}),
+               **({'suite_command': True} if by_suite else {}),
                **({'isolation': isolation.record} if isolation else {}),
                'exit_code': code, 'status': status, 'recorded_at': datetime.now(timezone.utc).isoformat(),
                'environment': {'target': args.target, 'description': args.environment, 'stubs': (registry.get('run') or {}).get('stubs', []),

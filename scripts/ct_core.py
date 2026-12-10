@@ -4,7 +4,8 @@ import fnmatch
 import hashlib
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+import posixpath
 import re
 import subprocess
 import tempfile
@@ -37,23 +38,26 @@ def own_path(name):
 
 
 def tool_output_folder(name):
-    """The tool output folder a path is in (see tool_output), or None."""
+    """The tool output folder a path is in (see tool_output), or None. A __pycache__ folder in another case is
+    given as __pycache__, so the same folder on a filesystem that ignores case is one key."""
     parts = Path(name).parts
     if parts[:1] and parts[0] in ROOT_TOOL_OUTPUT:
         return parts[0]
     for i, part in enumerate(parts):
-        if part in TOOL_CACHES:
-            return '/'.join(parts[:i + 1])
+        if part in TOOL_CACHES or pycache_name(part):
+            return '/'.join(parts[:i] + ('__pycache__' if pycache_name(part) else part,))
         if parts[i:i + 2] == ('node_modules', '.cache'):
             return '/'.join(parts[:i + 2])
     return None
 
 
 def tool_output(name):
-    """Whether a project-relative path is tool output a test run writes: a tool cache anywhere, a
-    node_modules/.cache folder, or Playwright's report folders at the project root."""
+    """Whether a project-relative path is tool output a test run writes: a tool cache anywhere (__pycache__ in any
+    case, which a filesystem that ignores case, the macOS default, opens for __pycache__), a node_modules/.cache
+    folder, or Playwright's report folders at the project root."""
     parts = Path(name).parts
-    return bool(set(parts) & TOOL_CACHES) or (parts[:1] and parts[0] in ROOT_TOOL_OUTPUT) \
+    return bool(set(parts) & TOOL_CACHES) or any(pycache_name(part) for part in parts) \
+        or (parts[:1] and parts[0] in ROOT_TOOL_OUTPUT) \
         or any(parts[i:i + 2] == ('node_modules', '.cache') for i in range(len(parts) - 1))
 ARTIFACT_TYPES = {'.png', '.jpg', '.jpeg', '.gif', '.webm', '.mp4', '.mov', '.zip',
                   '.txt', '.log', '.json', '.jsonl', '.har', '.cast'}
@@ -105,29 +109,16 @@ def digest(path):
     return h.hexdigest()
 
 
-def text_bytes(data):
-    """Content with CRLF line endings read as LF, for a text file (no NUL byte); a binary file unchanged. A
-    checkout that converts line endings (core.autocrlf) then hashes the same as one that does not."""
-    return data if b'\0' in data else data.replace(b'\r\n', b'\n')
-
-
 def content_digest(path):
-    """sha256 of a file's content with line endings normalised (text_bytes): what a receipt records for the
-    test file, the shared helpers and the product. Artifacts and captures are hashed byte for byte (digest)."""
-    with open(path, 'rb') as stream:
-        head = stream.read(8192)
-        if b'\0' in head:
-            h = hashlib.sha256(head)
-            for chunk in iter(lambda: stream.read(1024 * 1024), b''):
-                h.update(chunk)
-            return h.hexdigest()
-        return hashlib.sha256(text_bytes(head + stream.read())).hexdigest()
+    """sha256 of a file's bytes, line endings included: what a receipt records for the test file, the shared
+    helpers and the product. A change that only converts line endings (CRLF for LF, as `core.autocrlf` does in a
+    checkout) is a change: a shell reads a CR as part of a word, so the same text can run differently."""
+    return digest(path)
 
 
 def content_digests(path):
-    """The hashes a recorded test hash may have for this file: line endings normalised (written since) and
-    byte for byte (written before, read for compatibility)."""
-    return {content_digest(path), digest(path)}
+    """The hashes a recorded test hash may have for this file: its bytes as they are (content_digest)."""
+    return {content_digest(path)}
 
 
 def directory_value(path, name, git):
@@ -221,49 +212,554 @@ SUPPORT_SKIPPED = GENERATED | TOOL_CACHES | {'.results', 'test-results', 'playwr
 
 def support_files(root, registry=None):
     """Project-relative paths of the test support files, sorted: every file under SUPPORT_DIRS that Git
-    tracks or does not ignore (a plain walk outside Git), except generated output and, given the registry,
-    the `test_file` of any flow."""
+    tracks or does not ignore (a plain walk outside Git), except generated output (but with a compiled file
+    Git tracks in a __pycache__ folder, support_bytecode) and, given the registry, the `test_file` of any
+    flow."""
     root = Path(root).resolve()
     flows = registry.get('flows') if isinstance(registry, dict) else None
     own = {os.path.normpath(f['test_file']) for f in flows or []
            if isinstance(f, dict) and isinstance(f.get('test_file'), str) and f['test_file']}
     result = subprocess.run(['git', '-C', str(root), 'ls-files', '-z', '--cached', '--others', '--exclude-standard',
                              '--', *SUPPORT_DIRS], capture_output=True)
+    tracked = set()
     if result.returncode == 0:
         names = set(os.fsdecode(result.stdout).split('\0')) - {''}
+        listed = subprocess.run(['git', '-C', str(root), 'ls-files', '-z', '--cached', '--', *SUPPORT_DIRS],
+                                capture_output=True)
+        tracked = set(os.fsdecode(listed.stdout).split('\0')) - {''} if listed.returncode == 0 else set()
     else:
         names = set()
         for folder in SUPPORT_DIRS:
             for directory, dirs, files in os.walk(root / folder):
-                dirs[:] = [d for d in dirs if d not in SUPPORT_SKIPPED]
-                names.update(str((Path(directory) / f).relative_to(root)) for f in files)
-    return [name for name in sorted(names) if not set(Path(name).parts) & SUPPORT_SKIPPED
-            and os.path.normpath(name) not in own and not (root / name).is_dir()]
+                dirs[:] = [d for d in dirs if not support_skipped((d,))]
+                # A linked folder is listed as the link (os.walk does not go into it); link_value hashes it.
+                links = [d for d in dirs if (Path(directory) / d).is_symlink()]
+                names.update(str((Path(directory) / f).relative_to(root)) for f in files + links)
+    return [name for name in sorted(names)
+            if (not support_skipped(Path(name).parts) or (name in tracked and support_bytecode(Path(name).parts)))
+            and os.path.normpath(name) not in own and ((root / name).is_symlink() or not (root / name).is_dir())]
 
 
-def support_digest(root, registry, raw=False):
-    """Hash of the test support files (support_files), line endings normalised (raw: byte for byte, as
-    receipts written before recorded it). A receipt records it as `test_support_sha256`, so a changed shared
-    helper stales every receipt it could have affected. A flow's own test file is bound separately
-    (`test_sha256`), so editing one flow's test does not stale the others."""
+def pycache_name(name):
+    """Whether a folder name is __pycache__ in any case: on a filesystem that ignores case (the macOS default)
+    Python opens __pycache__/m.cpython-311.pyc and gets __PYCACHE__/m.cpython-311.PYC."""
+    return name.lower() == '__pycache__'
+
+
+def support_skipped(parts):
+    """Whether path parts under the tests folders are tool output (SUPPORT_SKIPPED, a __pycache__ folder in
+    any case)."""
+    return bool(set(parts) & SUPPORT_SKIPPED) or any(pycache_name(part) for part in parts)
+
+
+def support_bytecode(parts):
+    """Whether the path parts name a compiled file in a __pycache__ folder of the tests folders (in no other tool
+    output folder; names in any case). One Git tracks is a support file: ct.py run leaves it in place
+    (clear_bytecode_caches), and Python run with -E or -I, or a program the test starts, loads it in place of the
+    hashed helper."""
+    return (len(parts) > 2 and parts[0] in SUPPORT_DIRS and pycache_name(parts[-2])
+            and parts[-1].lower().endswith('.pyc') and not support_skipped(parts[:-2]))
+
+
+def _files_below(root, folder):
+    """Project-relative paths of the files below `folder`, through linked folders (each real folder once)."""
+    out, seen = set(), set()
+    for directory, dirs, files in os.walk(root / folder, followlinks=True):
+        real = os.path.realpath(directory)
+        if real in seen:
+            dirs[:] = []
+            continue
+        seen.add(real)
+        dirs[:] = [d for d in dirs if d not in GENERATED and d != '.git']
+        out.update((Path(directory) / f).relative_to(root).as_posix() for f in files)
+    return out
+
+
+def _own_files(root):
+    """Files in the audit's own folders at the project root that Git tracks or does not ignore (a plain walk
+    outside Git), without .git, the run records or the tests folders. A test can import a helper kept there."""
+    def skip(name):
+        parts = Path(name).parts
+        return not own_path(name) or '.git' in parts or parts[0] in SUPPORT_DIRS or parts[:2] == ('.clickthrough', 'runs')
+    listed = subprocess.run(['git', '-C', str(root), 'ls-files', '-z', '--cached', '--others', '--exclude-standard',
+                             '--', *sorted(OWN - set(SUPPORT_DIRS) - {'.git'})], capture_output=True)
+    if listed.returncode == 0:
+        return {n for n in os.fsdecode(listed.stdout).split('\0') if n and not skip(n)}
+    out = set()
+    for folder in sorted(OWN - set(SUPPORT_DIRS) - {'.git'}):
+        if (root / folder).is_dir():
+            out.update(n for n in _files_below(root, folder) if not skip(n))
+    return out
+
+
+def test_imports(root, test_file, names=None):
+    """What a flow's test imports from the project outside the tests folders (SUPPORT_DIRS, bound by the support
+    hash), the audit's other folders included, directly or through other files, read statically with
+    ct-affected.py's import reading (nothing is executed):
+    {'files': {path: content sha256}, 'sha256': hash of that map (also when it is empty),
+    'unresolved': [{'path', 'reason'}] for files whose loads cannot be followed (a computed module name)}.
+    A file Git ignores that Python may load for an imported module (a package folder of a plain __init__.py,
+    found before a hashed module of the same name) is recorded too, in the tests folders as well, since the
+    support hash leaves ignored files out.
+    Imports in languages that reading does not know are not seen. A receipt records these, so a helper
+    outside clickthrough-tests/ that changed after a flow failed is noticed like a changed shared helper."""
+    root = Path(root)
+    affected = _affected()
+    test_file = Path(os.path.normpath(test_file)).as_posix()
+    if names is None:
+        # The product files (a plain walk outside Git) and the flow test folders' own files, through which a
+        # test may reach a file outside them. A linked folder is read through the link, as Python would.
+        names = set(product_files(root))
+        for name in sorted(names):
+            if (root / name).is_symlink() and (root / name).is_dir():
+                names.update(_files_below(root, name))
+        for folder in SUPPORT_DIRS:
+            names.update(_files_below(root, folder))
+        names.update(_own_files(root))
+    names = set(names)
+    # A test file Python may run is read as Python whatever its name: `python3 clickthrough-tests/F002`, or one
+    # run as its own program with a Python first line, has no .py to go by.
+    python = runs_as_python(root / test_file, affected.JS_HOSTS + affected.STYLES)
+    while True:
+        modules = set()
+        files, opaque = affected.imported_files(root, test_file, names=names, modules=modules, python=python)
+        # A source file Git ignores is in no product hash, yet Python finds it like any other: a package folder
+        # of a plain __init__.py is found before a module of the same name. Each one Python may load for a module
+        # the test imports is read too, and what it imports followed.
+        more = _ignored_sources(root, modules) - names
+        if not more:
+            break
+        names |= more
+    # Files under the tests folders are bound by the support hash, unless Git ignores them (support_files leaves
+    # those out): an ignored one is recorded here like any file outside.
+    hashed = set(support_files(root))
+
+    def bound_by_support(name):
+        parts = Path(name).parts
+        return parts[0] in SUPPORT_DIRS and any('/'.join(parts[:i]) in hashed for i in range(1, len(parts) + 1))
+    found = {}
+    # Compiled files Python loads instead of, or without, a source file: a folder holding only __init__.pyc (a
+    # package, found before a module of the same name), a sourceless .pyc, an extension module (found before the
+    # .py). Git may ignore them, so no other hash covers them.
+    # A compiled file in a __pycache__ folder that ct.py run leaves in place too (one Git tracks, or any in a folder
+    # Git tracks files in): Python run with -E or -I (or a program started with an environment of its own) loads it
+    # in place of the source.
+    reached = {name[:-3] for name in files if name.endswith('.py')}
+    for name in sorted(_compiled_modules(root, modules) | _kept_bytecode(root, modules | reached)):
+        found[name] = digest(root / name)
+    for name in files:
+        path = root / name
+        # The tests folders are bound by the support hash; any other file the test reaches counts, the audit's
+        # own folders (a helper kept in .clickthrough/ or .claude/) included.
+        if bound_by_support(name) or '.git' in Path(name).parts or not path.is_file():
+            continue
+        found[name] = content_digest(path)  # through a link, the content it points at
+    opaque = dict(opaque)
+    for name in [test_file, *files]:
+        if name not in opaque and (name.endswith('.py') or (name == test_file and python)):
+            runs = _runs_code_text(root / name)
+            if runs:
+                opaque[name] = f'calls {runs}(), which can run code from a file this cannot follow'
+    total = hashlib.sha256(json.dumps(found, sort_keys=True).encode()).hexdigest()
+    return {'files': found, 'sha256': total,
+            'unresolved': [{'path': p, 'reason': r} for p, r in sorted(opaque.items())]}
+
+
+def imports_text_problem(imports):
+    """Why a run is not bound because a Python file the import reading read for it (the test file, or a file it
+    reaches) is not UTF-8 text with LF or CRLF line endings, so the reading did not read it (ct-affected
+    python_text), or because it has a coding line naming another encoding, or None. `imports` is what test_imports
+    returns."""
+    affected = _affected()
+    unread = sorted((str(u.get('path')), u.get('reason')) for u in (imports or {}).get('unresolved') or ()
+                    if isinstance(u, dict) and isinstance(u.get('reason'), str)
+                    and (u['reason'] == affected.PY_NOT_PLAIN_TEXT or u['reason'].startswith(affected.PY_CODING_LINE)))
+    if not unread:
+        return None
+    named = [path for path, _ in unread]
+    also = f' (so are {", ".join(named[1:5])}{" ..." if len(named) > 5 else ""})' if len(named) > 1 else ''
+    return f'{named[0]}, which the test loads as Python, {unread[0][1]}{also}'
+
+
+COMPILED_SUFFIXES = ('.pyc', '.so', '.pyd')
+_AFFECTED = []
+
+
+def _affected():
+    """ct-affected.py, the import reading, loaded once."""
+    if not _AFFECTED:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location('ct_affected_imports',
+                                                      Path(__file__).resolve().with_name('ct-affected.py'))
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        _AFFECTED.append(module)
+    return _AFFECTED[0]
+
+
+# Part of the reason command_binding gives when Python runs a test file that is not Python source it can read.
+NOT_PYTHON_SOURCE = 'so the imports it runs are not read'
+# Parts of command_binding's reasons that say what to change: a Python first line of the test file; the first line
+# or, for a test in another language, the command; the test itself (a shell test that names Python).
+FIRST_LINE_FIX = 'change the first line of '
+FIRST_LINE_OR_RUNNER = 'otherwise run it with its runner'
+REWRITE_SHELL_TEST = ('take those words out of the test file (a wrapper ct-adopt.py wrap writes binds as it writes '
+                      'it, and one written by hand binds when it is that text with only its comment and runner lines '
+                      'changed and its runner line names no Python: docs/existing-tests.md), or, for a test written '
+                      'in Python, run it with python3')
+
+
+def binding_change(reason):
+    """What a person changes to bind a run that command_binding left unbound for `reason`, as the runner's warning,
+    the gate and its verdict say it: "the test file's first line" when the reason says to change that line,
+    "the command or the test file's first line" when it says either, "the Python running Clickthrough" when that
+    Python cannot parse a test file that may be valid newer source, "the test file" when the file itself is not
+    something the gate can check (not Python source; a shell test that names Python), "the files it names" when a
+    file the test loads as Python is to be saved as UTF-8 with LF or CRLF line endings, or a file a runner imports
+    in place of the test or runs before it is to be renamed, removed or tracked (_module_import_problem), or the test
+    a wrapper runs is to be kept in the project and tracked (_wrapped_file_problem), else "the command" (a first
+    line naming bash or node included: the reason then says to run the file with that runner)."""
+    text = str(reason or '')
+    if NEWER_PYTHON in text:
+        return 'the Python running Clickthrough'
+    if NOT_PYTHON_SOURCE in text or REWRITE_SHELL_TEST in text:
+        return 'the test file'
+    if SAVE_PLAIN_TEXT in text or CODING_LINE_FIX in text or IMPORTED_IN_PLACE in text or RUNS_FIRST in text \
+            or WRAPPED_UNHASHED in text:
+        return 'the files it names'
+    if FIRST_LINE_FIX in text:
+        return "the command or the test file's first line" if FIRST_LINE_OR_RUNNER in text else \
+            "the test file's first line"
+    return 'the command'
+
+
+# Part of the reason command_binding gives when the Python running it cannot parse a test file that Python runs:
+# the file may be valid source in newer syntax, which a newer Python reads.
+NEWER_PYTHON = 'run ct.py and ct-check.py with a Python that reads the test file\'s syntax (the one the test runs with)'
+
+
+# What _not_source calls a test file that is not UTF-8 text with LF or CRLF line endings (ct-affected python_text).
+NOT_PLAIN_TEXT = 'not UTF-8 text with LF or CRLF line endings'
+SAVE_PLAIN_TEXT = 'save it as UTF-8 with LF or CRLF line endings'
+# What a reason says to do about a coding line naming another encoding (ct-affected PY_CODING_FIX): the file may be
+# UTF-8 already, so saving it again would not help.
+CODING_LINE_FIX = 'change that coding line to utf-8 or remove it'
+
+
+def _bytecode_magic(head):
+    """Whether the first two bytes of a file can be a bytecode magic number rather than text: every CPython magic
+    number holds a control character (3.x: a second byte of 0x0b to 0x0e) or a byte that is not UTF-8, while a
+    source line of two characters (`# ` before CRLF) holds neither."""
+    try:
+        text = head.decode('utf-8')
+    except UnicodeDecodeError:
+        return True
+    return any(ord(c) < 0x20 and c not in '\t\x0c' for c in text)
+
+
+def _not_source(data):
+    """What a test file's bytes are when they are not Python source text, or None: compiled bytecode (a magic
+    number then \\r\\n), an archive (a zip file, also behind a first line), binary data (a null byte), text
+    that is not UTF-8 with LF or CRLF line endings (NOT_PLAIN_TEXT), or a file with a coding line naming another
+    encoding (ct-affected PY_CODING_LINE)."""
+    import io
+    import zipfile
+    if len(data) >= 16 and data[2:4] == b'\r\n' and _bytecode_magic(data[:2]):
+        return 'compiled bytecode'
+    try:
+        if zipfile.is_zipfile(io.BytesIO(data)):
+            return 'an archive'
+    except (OSError, ValueError):
+        return 'an archive'
+    if b'\0' in data:
+        return 'binary data'
+    text, why = _affected().python_text_problem(data)
+    if text is None:
+        # A coding line naming another encoding: what the file has (`has a coding line that names latin-1`).
+        return NOT_PLAIN_TEXT if why == _affected().PY_NOT_PLAIN_TEXT else why.split(', so ', 1)[0]
+    return None
+
+
+def python_source_problem(root, test_file):
+    """None when Python running the test file (`python3 FILE`, or a Python first line) runs source the receipt's
+    import reading reads as Python, else why not. A file named for JavaScript or a style sheet is read as that;
+    compiled bytecode (`.pyc`), an archive, binary data or a file larger than the import reading reads (MAX_SOURCE)
+    is not read at all, so what such a test imports is in no hash and a changed helper would not be noticed. Source
+    the Python running this cannot parse (newer syntax, or a syntax error) is not read either: the reason names
+    that Python's version and says to run Clickthrough with a Python that reads it (NEWER_PYTHON)."""
+    import ast
+    import sys
+    affected = _affected()
+    name = os.path.normpath(test_file)
+    if name.endswith(affected.JS_HOSTS + affected.STYLES):
+        return (f'Python runs {test_file}, a name the import reading takes for another language, {NOT_PYTHON_SOURCE} '
+                f'as Python; give the Python test a .py name')
+    try:
+        with open(Path(root) / test_file, 'rb') as handle:
+            if os.fstat(handle.fileno()).st_size > affected.MAX_SOURCE:
+                return (f'Python runs {test_file}, which is larger than {affected.MAX_SOURCE // 1_000_000} MB, the '
+                        f'most the import reading reads, {NOT_PYTHON_SOURCE}; split the test file')
+            data = handle.read()
+    except FileNotFoundError:
+        return None  # nothing ran it here; the receipt's test file hash no longer matches
+    except OSError as exc:
+        return f'{test_file} cannot be read ({exc.strerror or exc}), {NOT_PYTHON_SOURCE}'
+    kind = _not_source(data)
+    if kind == NOT_PLAIN_TEXT:
+        return f'Python runs {test_file}, which is {kind}, {NOT_PYTHON_SOURCE}; {SAVE_PLAIN_TEXT}'
+    if kind and kind.startswith(affected.PY_CODING_LINE):
+        return f'Python runs {test_file}, which {kind}, {NOT_PYTHON_SOURCE}; {CODING_LINE_FIX}'
+    if kind:
+        return (f'Python runs {test_file}, which is {kind}, not Python source, {NOT_PYTHON_SOURCE}; run a Python '
+                f'source test file')
+    try:
+        ast.parse(data, name)
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        version = '.'.join(str(part) for part in sys.version_info[:2])
+        return (f'Python runs {test_file}, which the Python running this check ({version}) cannot parse (syntax newer '
+                f'than it reads, or a syntax error), {NOT_PYTHON_SOURCE}; {NEWER_PYTHON}')
+    return None
+
+
+def runs_as_python(path, other=()):
+    """Whether a test file is read as Python: named .py, or not named for another language the import reading
+    knows (`other`, JavaScript and style sheets) and either without an extension, with a first line that names
+    Python, or reading as Python. One without an extension that is not Python (a shell script) is then listed in
+    test_imports' unresolved files, as Python that cannot be parsed."""
+    import ast
+    name = os.path.normpath(str(path))
+    if name.endswith('.py'):
+        return True
+    if name.endswith(tuple(other)):
+        return False
+    if not os.path.splitext(os.path.basename(name))[1] \
+            or any(PYTHON_NAME.fullmatch(Path(word).name) for word in _shebang(path) or ()):
+        return True
+    try:
+        with open(path, 'rb') as handle:
+            ast.parse(handle.read(), name)
+    except (OSError, SyntaxError, ValueError, RecursionError, MemoryError):
+        return False
+    return True
+
+
+def clear_bytecode_caches(root):
+    """Delete the compiled files (.pyc, in any case) in the project's __pycache__ folders (the folder name in any
+    case: a filesystem that ignores case, the macOS default, opens one for the other) that Git does not track and
+    the product fingerprint does not cover, so no program the test starts reads one: a product started with an
+    environment of its own (without the run's empty PYTHONPYCACHEPREFIX) or a test run with -E or -I would. Python
+    writes them again from the hashed source. Kept are the files Git tracks (a submodule or nested repository with
+    its own Git) and those the product fingerprint covers (product_files: in a product folder, an untracked one Git
+    does not ignore, in a __pycache__ folder Git tracks files in); deleting one would change the product, or a
+    working tree, while the test runs. An ignored one is deleted wherever it is, and an untracked one in the tests
+    folders or Clickthrough's own folders. A __pycache__ folder, or a compiled file in one, that is a link (to
+    anywhere) is removed, the link only; one Git tracks or the fingerprint covers is reported, since what it leads
+    to is in no hash. Folders that hold installed packages are not entered, by name only (.git, node_modules,
+    .venv, venv, site-packages, __pypackages__): a pyvenv.cfg file is one line anyone can write beside product
+    code. An environment installed in the project under another name (`conda create -p ./env`) is entered; ct.py
+    run says to move it out when a compiled file there cannot be deleted. Returns the
+    paths that could not be cleared, each with the reason."""
+    root = Path(root).resolve()
+
+    def kept_in(repo, prefix, project_root):
+        """The files in the repository at repo that Git tracks or the product fingerprint covers."""
+        listed = subprocess.run(['git', '-C', str(repo), 'ls-files', '-z', '--cached'], capture_output=True)
+        tracked = set(os.fsdecode(listed.stdout).split('\0')) - {''} if listed.returncode == 0 else set()
+        return {prefix + n for n in tracked | set(product_files(repo, project_root))}
+    kept = kept_in(root, '', True)
+    folded = {}  # kept by name in any case, built again when kept grows (a nested repository's files)
+    left = []
+
+    def is_kept(path, relative):
+        """Whether the file at path is one in kept. Git lists a file by the name in its index; on a filesystem that
+        ignores case (the macOS default) the folder or file on disk may be named in another case (a clean `git
+        status`), so a kept name in any case that is the same file on disk counts too."""
+        if relative in kept:
+            return True
+        if folded.get(None) != len(kept):
+            folded.clear()
+            folded[None] = len(kept)
+            for name in kept:
+                folded.setdefault(name.casefold(), []).append(name)
+        for name in folded.get(relative.casefold(), ()):
+            try:
+                if os.path.samefile(root / name, path):
+                    return True
+            except OSError:
+                continue
+        return False
+
+    def remove(path, what):
+        relative = path.relative_to(root).as_posix()
+        if is_kept(path, relative):
+            if what:
+                left.append(f'{relative} ({what})')
+            return
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            left.append(f'{relative} (could not be deleted: {exc.strerror or exc})')
+    for directory, dirs, files in os.walk(root):
+        here = Path(directory)
+        if here != root and (here / '.git').exists():
+            kept |= kept_in(here, here.relative_to(root).as_posix() + '/', False)
+        in_cache = pycache_name(here.name)
+        # A linked __pycache__ (a folder or a broken link; os.walk does not go into either) sends Python to files
+        # no hash covers, as does a linked compiled file in one.
+        for name in dirs + files:
+            path = here / name
+            if (pycache_name(name) or in_cache and name.lower().endswith('.pyc')) and path.is_symlink():
+                remove(path, 'a link Git tracks or the product fingerprint covers; what it leads to is in no hash, '
+                       'so make it a plain folder or file')
+        dirs[:] = [d for d in dirs if d not in ('.git', 'node_modules', '.venv', 'venv', 'site-packages', '__pypackages__')
+                   and not (here / d).is_symlink()]
+        if not in_cache:
+            continue
+        for name in files:
+            path = here / name
+            if name.lower().endswith('.pyc') and not path.is_symlink():
+                remove(path, None)
+    return left
+
+
+def _ignored_sources(root, modules):
+    """Project-relative source files on disk that Python may load for the module paths `modules` (no extension):
+    `base.py` and `base/__init__.py`, whether or not Git ignores them."""
+    out = set()
+    for base in modules:
+        if not base or base.startswith('..') or '__pycache__' in base.split('/') or '.git' in base.split('/'):
+            continue
+        for name in (base + '.py', base + '/__init__.py'):
+            if (root / name).is_file():
+                out.add(name)
+    return out
+
+
+def _compiled_modules(root, modules):
+    """Project-relative compiled files that Python may load for the module paths `modules` (no extension)."""
+    import glob
+    out = set()
+    for base in modules:
+        if not base or base.startswith('..') or '__pycache__' in base.split('/'):
+            continue
+        for stem in (base, base + '/__init__'):
+            pattern = glob.escape(str(root / stem))
+            for path in glob.glob(pattern + '.*'):
+                if path.endswith(COMPILED_SUFFIXES) and os.path.isfile(path):
+                    out.add(Path(path).relative_to(root).as_posix())
+    return out
+
+
+def _kept_bytecode(root, modules):
+    """Project-relative compiled files in a __pycache__ folder for the module paths `modules` (no extension) that
+    ct.py run may leave in place (clear_bytecode_caches keeps those Git tracks and those the product fingerprint
+    covers; read after it, this is what is left): every one on disk in a folder that Git tracks files in (in the
+    project's repository, or in a submodule or nested repository holding that folder), and every one behind a
+    __pycache__ that is a link. Names are compared in any case, as a filesystem that ignores case opens them."""
+    folders = {}
+    for base in modules:
+        if not base or base.startswith('..') or '.git' in base.split('/') \
+                or any(pycache_name(part) for part in base.split('/')):
+            continue
+        head, _, name = base.rpartition('/')
+        folders.setdefault(head, set()).add(name.lower())
+        folders.setdefault(base, set()).add('__init__')
+    out = set()
+    for parent, names in sorted(folders.items()):
+        try:
+            entries = os.listdir(Path(root) / parent) if parent else os.listdir(root)
+        except OSError:
+            continue
+        for cache in entries:
+            path = Path(root) / parent / cache
+            if not pycache_name(cache) or not path.is_dir():
+                continue
+            folder = (parent + '/' if parent else '') + cache
+            if not path.is_symlink():
+                listed = subprocess.run(['git', '-C', str(path), 'ls-files', '-z', '--cached', '--', '.'],
+                                        capture_output=True)
+                if listed.returncode != 0 or not any(n and '/' not in n for n in os.fsdecode(listed.stdout).split('\0')):
+                    continue
+            for file in os.listdir(path):
+                if file.lower().endswith('.pyc') and file.split('.', 1)[0].lower() in names and (path / file).is_file():
+                    out.add(f'{folder}/{file}')
+    return out
+
+
+def _runs_code_text(path):
+    """The first of exec, eval or compile a Python file calls (code from text, which may be read from any file),
+    or None. Only names: `exec(open('testutils/checks.py').read())` and `builtins.exec(...)` alike."""
+    import ast
+    try:
+        # In the coding Python decodes the file in (a `# coding:` line), as the import reading reads it.
+        text = _affected().python_text(Path(path).read_bytes())
+        if text is None:
+            return None  # the import reading lists it as a file it cannot decode
+        tree = ast.parse(text)
+    except (OSError, SyntaxError, ValueError, RecursionError, MemoryError):
+        return None
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            func = node.func
+            name = func.id if isinstance(func, ast.Name) else func.attr if isinstance(func, ast.Attribute) and \
+                isinstance(func.value, ast.Name) and func.value.id == 'builtins' else None
+            if name in ('exec', 'eval', 'compile'):
+                return name
+    return None
+
+
+def link_value(path):
+    """What a symlink among the test support files hashes as: its target text and the content it points at (a
+    file's content, or every file under a folder), so a helper reached through a link is bound by its content.
+    A link that points nowhere is its target text only."""
+    value = 'symlink:' + os.readlink(path)
+    try:
+        real = Path(path).resolve(strict=True)
+    except (OSError, RuntimeError):
+        return value
+    if real.is_file():
+        return value + ':' + content_digest(real)
+    if not real.is_dir():
+        return value
+    entries = {}
+    for directory, dirs, files in os.walk(real):
+        dirs[:] = [d for d in dirs if d not in SUPPORT_SKIPPED]
+        for f in files:
+            file = Path(directory) / f
+            entries[file.relative_to(real).as_posix()] = (('symlink:' + os.readlink(file)) if file.is_symlink()
+                                                         else content_digest(file) if file.is_file() else 'other')
+    return value + ':dir:' + _entries_hash(entries)
+
+
+def _entries_hash(entries):
+    h = hashlib.sha256()
+    for name in sorted(entries):
+        h.update(name.encode() + b'\0' + entries[name].encode() + b'\0')
+    return h.hexdigest()
+
+
+def support_digest(root, registry):
+    """Hash of the test support files (support_files), byte for byte (line endings included). A receipt records it
+    as `test_support_sha256`, so a changed shared helper stales every receipt it could have affected. A flow's own
+    test file is bound separately (`test_sha256`), so editing one flow's test does not stale the others."""
     root = Path(root).resolve()
     h = hashlib.sha256()
     for name in support_files(root, registry):
         path = root / name
-        value = ('symlink:' + os.readlink(path)) if path.is_symlink() else \
-            ((digest if raw else content_digest)(path) if path.is_file() else 'deleted')
+        value = link_value(path) if path.is_symlink() else (content_digest(path) if path.is_file() else 'deleted')
         h.update(name.encode() + b'\0' + value.encode() + b'\0')
     return h.hexdigest()
 
 
 def support_digests(root, registry):
-    """The values a recorded `test_support_sha256` may have for the helpers on disk: normalised, and byte for
-    byte for receipts and pins written before line endings were normalised."""
-    return (support_digest(root, registry), support_digest(root, registry, raw=True))
+    """The values a recorded `test_support_sha256` may have for the helpers on disk: support_digest only."""
+    return (support_digest(root, registry),)
 
 
 def support_digest_at(root, registry, commit):
-    """support_digest of the shared helpers Git holds at `commit` (normalised), or None when Git cannot show
+    """support_digest of the shared helpers Git holds at `commit` (their bytes as Git holds them), or None when Git cannot show
     them (no repository, an unknown commit). Used for history recorded before receipts kept the helper hash."""
     root = Path(root).resolve()
     if not isinstance(commit, str) or not re.fullmatch(r'[0-9a-f]{7,64}', commit):
@@ -277,25 +773,55 @@ def support_digest_at(root, registry, commit):
     flows = registry.get('flows') if isinstance(registry, dict) else None
     own = {os.path.normpath(f['test_file']) for f in flows or []
            if isinstance(f, dict) and isinstance(f.get('test_file'), str) and f['test_file']}
-    entries = {}
+    entries, blobs = {}, {}
     for entry in os.fsdecode(listing.stdout).split('\0'):
         meta, _, name = entry.partition('\t')
+        if (meta.split(' ') + ['', ''])[1] == 'blob':
+            blobs[name] = (meta.split(' ')[0], meta.split(' ')[2])
         if not name.startswith(prefix):
             continue
         name = name[len(prefix):]
         parts = Path(name).parts
-        if not parts or parts[0] not in SUPPORT_DIRS or set(parts) & SUPPORT_SKIPPED or os.path.normpath(name) in own:
+        if not parts or parts[0] not in SUPPORT_DIRS or os.path.normpath(name) in own \
+                or (support_skipped(parts) and not support_bytecode(parts)):
             continue
         mode, kind, sha = (meta.split(' ') + ['', '', ''])[:3]
         if kind == 'blob':
             entries[name] = (mode, sha)
+    def blob_text(sha):
+        blob = subprocess.run(['git', '-C', str(root), 'cat-file', 'blob', sha], capture_output=True)
+        return blob.stdout if blob.returncode == 0 else None
+
+    def value_of(mode, sha):
+        data = blob_text(sha)
+        if data is None:
+            return None
+        return 'symlink:' + os.fsdecode(data) if mode == '120000' else hashlib.sha256(data).hexdigest()
+
     h = hashlib.sha256()
     for name in sorted(entries):
         mode, sha = entries[name]
-        blob = subprocess.run(['git', '-C', str(root), 'cat-file', 'blob', sha], capture_output=True)
-        if blob.returncode != 0:
+        value = value_of(mode, sha)
+        if value is None:
             return None
-        value = 'symlink:' + os.fsdecode(blob.stdout) if mode == '120000' else hashlib.sha256(text_bytes(blob.stdout)).hexdigest()
+        if mode == '120000':
+            # As link_value: the content the link points at, a file or every file under a folder.
+            target = posixpath.normpath(posixpath.join(posixpath.dirname(prefix + name), value[len('symlink:'):]))
+            if target in blobs:
+                inner = value_of(*blobs[target])
+                if inner is None or blobs[target][0] == '120000':
+                    return None  # a link to a link: resolved on disk, not here
+                value += ':' + inner
+            else:
+                under = {n[len(target) + 1:]: m for n, m in blobs.items() if n.startswith(target + '/')
+                         and not set(PurePosixPath(n[len(target) + 1:]).parts[:-1]) & SUPPORT_SKIPPED}
+                if under:
+                    inside = {}
+                    for rel, (m, sha2) in under.items():
+                        inside[rel] = value_of(m, sha2)
+                        if inside[rel] is None:
+                            return None
+                    value += ':dir:' + _entries_hash(inside)
         h.update(name.encode() + b'\0' + value.encode() + b'\0')
     return h.hexdigest()
 
@@ -517,6 +1043,8 @@ QUICK_CHECK_OPTIONS = ('--config', '--mode', '--image', '--output', '--compare',
 # run is still recorded and a failure still counts, but a pass does not (ct.py run --suite-command states
 # a command that runs every flow's test without naming it).
 BINDING_DOC = 'docs/runner.md ("Commands that count for a flow\'s test file")'
+# How a receipt's binding_problem starts when the command is bound but ct.py run inherited a variable that loads code.
+ENV_UNBOUND = 'the environment ct.py run was started in sets '
 PYTHON_NAME = re.compile(r'(python|pypy)(\d+(\.\d+)*)?(\.exe)?')
 # A leading `env NAME=VALUE ...` may only set these: none of them changes which code runs.
 BINDING_ENV = {'CI', 'FORCE_COLOR', 'NO_COLOR', 'TZ', 'LANG'}
@@ -524,10 +1052,30 @@ BINDING_ENV_PREFIXES = ('LC_',)
 # Inherited by ct.py run from its own environment, these load other code before (or instead of) the test,
 # so a run made with any of them set is not bound either.
 # PYTHONOPTIMIZE belongs here too: it strips assert statements, so a test that checks with assert cannot fail.
+# PYTHONPYCACHEPREFIX is not listed: ct.py run replaces it with a fresh, empty folder of the run's own.
+# Left out on purpose (docs/runner.md): LD_LIBRARY_PATH (set by many CI images and conda), PYTHONIOENCODING
+# and PYTHONBREAKPOINT (a breakpoint() call only), which would refuse ordinary setups for little gain.
 CODE_LOADING_ENV = ('BASH_ENV', 'ENV', 'ZDOTDIR', 'NODE_OPTIONS', 'NODE_PATH', 'PYTHONPATH', 'PYTHONSTARTUP',
-                    'PYTHONHOME', 'PYTHONUSERBASE', 'PYTHONOPTIMIZE', 'PYTHONINSPECT', 'PYTEST_ADDOPTS',
-                    'PYTEST_PLUGINS', 'RUBYOPT', 'RUBYLIB', 'PERL5OPT', 'PERL5LIB', 'PERLLIB', 'JAVA_TOOL_OPTIONS',
-                    'GOFLAGS', 'LD_PRELOAD', 'DYLD_INSERT_LIBRARIES', 'DYLD_LIBRARY_PATH')
+                    'PYTHONHOME', 'PYTHONUSERBASE', 'PYTHONPLATLIBDIR', 'PYTHONEXECUTABLE', 'PYTHONOPTIMIZE',
+                    'PYTHONINSPECT', 'PYTEST_ADDOPTS', 'PYTEST_PLUGINS', 'RUBYOPT', 'RUBYLIB', 'PERL5OPT', 'PERL5LIB',
+                    'PERLLIB', 'JAVA_TOOL_OPTIONS', '_JAVA_OPTIONS', 'JDK_JAVA_OPTIONS', 'GOFLAGS', 'LD_PRELOAD',
+                    'LD_AUDIT', 'DYLD_INSERT_LIBRARIES', 'DYLD_LIBRARY_PATH', 'DYLD_FRAMEWORK_PATH')
+
+
+def code_loading_env(environ):
+    """The names in environ that load other code before or instead of the test: CODE_LOADING_ENV with a value,
+    and PYTHONWARNINGS when a filter names a warning category by a dotted path, which Python imports at start."""
+    found = [name for name in CODE_LOADING_ENV if environ.get(name)]
+    warnings = environ.get('PYTHONWARNINGS') or ''
+    if any('.' in (part.split(':') + ['', '', ''])[2] for part in warnings.split(',')):
+        found.append('PYTHONWARNINGS')
+    return found
+# Why a Python option before the script is refused, said in the binding reason so the person knows what to change.
+PYTHON_REFUSED = {'E': 'it makes Python ignore the run\'s own bytecode cache folder and read an in-tree __pycache__ '
+                       'folder; drop it, or use -B',
+                  'I': 'it makes Python ignore the run\'s own bytecode cache folder and read an in-tree __pycache__ '
+                       'folder; drop it, or use -B',
+                  'O': 'it strips assert statements, so a test that checks with assert cannot fail; drop it'}
 # Wrappers that run the rest of the command unchanged, never with options of their own, and only in
 # front of the runners of their own ecosystem.
 NODE_RUNNERS = ('playwright', 'jest', 'vitest', 'mocha', 'cypress')
@@ -561,8 +1109,9 @@ RUNNER_SPECS = {
                      '--maxfail': NUMBER, '--junitxml': 'output', '--junit-xml': 'output'},
                     (('-p', 'no:cacheprovider'),)),
     'unittest': _spec(('-v', '--verbose', '-q', '--quiet', '-f', '--failfast', '-b', '--buffer', '--locals'), 'vqfb'),
-    # Not -O or -OO: they strip assert statements, so a test that checks with assert cannot fail.
-    'python': _spec(('-B', '-u', '-E', '-I', '-q', '-b', '-bb'), 'BuEIqb'),
+    # Not -O or -OO: they strip assert statements, so a test that checks with assert cannot fail. Not -E or -I:
+    # they make Python ignore the run's own empty PYTHONPYCACHEPREFIX and read an in-tree __pycache__ folder.
+    'python': _spec(('-B', '-u', '-q', '-b', '-bb'), 'Buqb'),
     'node': _spec(('--no-warnings', '--enable-source-maps', '--trace-uncaught', '--trace-warnings')),
     'node --test': _spec(('--no-warnings', '--enable-source-maps', '--trace-uncaught', '--trace-warnings'), '',
                          {'--test-reporter': {'spec', 'tap', 'dot', 'junit', 'lcov'},
@@ -598,6 +1147,22 @@ RUNNER_SPECS = {
 }
 
 
+def command_names_file(root, command, test_file):
+    """Whether a word of a recorded command is the flow's test file, bound or not: an unbound command that names
+    it needs a change of option or shape, not the file named."""
+    if not isinstance(command, list) or not isinstance(test_file, str) or not test_file:
+        return False
+    root = Path(root).resolve()
+    for word in command:
+        if isinstance(word, str) and word and not word.startswith('-'):
+            try:
+                if (root / word).resolve() == (root / test_file).resolve():
+                    return True
+            except (OSError, RuntimeError, ValueError):
+                continue
+    return False
+
+
 def command_runs_test_file(root, command, test_file):
     """Whether a recorded command runs the flow's test file, so its result is evidence for that file."""
     return command_binding(root, command, test_file) is None
@@ -624,10 +1189,12 @@ def interpreter_word(root, word, interpreters=()):
 SHADOWED_MODULES = ('pytest', 'unittest')
 
 
-def command_binding(root, command, test_file, interpreters=()):
+def command_binding(root, command, test_file, interpreters=(), kind=None):
     """None when the recorded command is bound to the flow's test file, else the reason it is not, naming
     the word that kept it from binding. The accepted shapes are listed in docs/runner.md. interpreters are
-    paths that count as the interpreter running ct.py, besides this process's own (sys.executable)."""
+    paths that count as the interpreter running ct.py, besides this process's own (sys.executable). A dict
+    passed as kind gets 'quick_check': True when the command is bound as the installed browser quick check."""
+    kind = {} if kind is None else kind
     if not isinstance(command, list) or not command or not all(isinstance(a, str) for a in command):
         return 'the command is not a list of words'
     if not isinstance(test_file, str) or not test_file:
@@ -744,16 +1311,70 @@ def command_binding(root, command, test_file, interpreters=()):
             word = args[index]
             if word == '-' or not (word in spec['flags'] or (not word.startswith('--') and len(word) > 1
                                                               and all(c in spec['short'] for c in word[1:]))):
-                return None, f'{word!r} is not an accepted option of {label} before the script'
+                why = next((PYTHON_REFUSED[c] for c in word[1:] if c in PYTHON_REFUSED), None) \
+                    if spec_name == 'python' and not word.startswith('--') else None
+                return None, f'{word!r} is not an accepted option of {label} before the script' + (
+                    f': {why}' if why else '')
             index += 1
         if index >= len(args):
             return None, f'{label} is not given a script'
         return index, None
 
     if allowed_programs is None and same(words[0]):
-        return None  # the test file itself is the program; its arguments are its own
+        # The test file itself is the program; its arguments are its own. Its first line names the interpreter:
+        # for Python, the options there must be ones the `python3 FILE` shape accepts.
+        shebang = _shebang(root / test_file)
+        # What to change when the first line keeps the run from binding: the line, not the command.
+        fix = f'{FIRST_LINE_FIX}{test_file} to `#!/usr/bin/env python3`, or run it as `python3 {test_file}`'
+
+        def system_program(word):
+            # The kernel runs the path the first line gives (a relative one from the working folder): like a
+            # program given with a path on the command line, it is whatever that file does, unless it is in a
+            # system folder or is the interpreter running ct.py.
+            return os.path.dirname(word) in SHEBANG_FOLDERS or interpreter_word(root, word, interpreters)
+        via_env = bool(shebang) and Path(shebang[0]).name == 'env'
+        if via_env:
+            if not system_program(shebang[0]):
+                return (f'{shebang[0]!r} on the first line of {test_file} is a program given with a path outside '
+                        f'{" and ".join(SHEBANG_FOLDERS)}, which is whatever that file does; {fix}')
+            if any(c in _shebang_line(root / test_file) for c in '$\\'):
+                # env -S expands ${NAME} from the environment and reads \ escapes, which can add an option or a
+                # script that the words here do not show.
+                return (f'the first line of {test_file} has $ or \\, which env -S expands into words the gate '
+                        f'cannot read; {fix}')
+            # env there runs the interpreter with the environment it is given: it may set only what a leading env
+            # on the command line may, and take no option that drops variables (-u, -i), such as the run's own
+            # PYTHONPYCACHEPREFIX.
+            words_after, reason = _shebang_env(shebang[1:])
+            if reason:
+                return f'{reason} (on the first line of {test_file}); {fix}'
+            shebang = words_after
+        if not shebang or not PYTHON_NAME.fullmatch(Path(shebang[0]).name):
+            # Any other program there (`#!/bin/sh`) may start Python again with options or variables that change
+            # what code runs (`exec python3 -E "$0"`), which no check here can read.
+            runner_name = Path(shebang[0]).name if shebang else None
+            if runner_name in FIRST_LINE_RUNNERS:
+                return (f'the first line of {test_file} names {runner_name}, not Python, so it is not checked; run it '
+                        f'as `{runner_name} {test_file}`')
+            return (f'the first line of {test_file} does not name Python, so it is not checked; if it is a Python '
+                    f'test, {fix}; {FIRST_LINE_OR_RUNNER} (`bash {test_file}`, `node {test_file}` ...)')
+        if not ((via_env and '/' not in shebang[0]) or system_program(shebang[0])):
+            # env looks a name without a path up on PATH, as the command line does for `python3`.
+            where = ' (a name without a path there is a file in the working folder)' if '/' not in shebang[0] else ''
+            return (f'{shebang[0]!r} on the first line of {test_file} is a program outside '
+                    f'{" and ".join(SHEBANG_FOLDERS)}{where}, which is whatever that file does; {fix}')
+        args = shebang[1:] + [test_file]
+        index, reason = script('python', args, Path(shebang[0]).name)
+        if reason:
+            return f'{reason} (on the first line of {test_file}); {fix}'
+        if index != len(args) - 1:
+            # Words after the interpreter come before the test file: the first that is not an option is the
+            # script Python runs, and the test file is only its argument.
+            return f'{args[index]!r} on the first line of {test_file} is what Python runs, not {test_file}; {fix}'
+        return python_source_problem(root, test_file)
     if program in QUICK_CHECK_SCRIPTS and allowed_programs is None:
-        return None if quick_check_binds(root, words[0], rest, same) else \
+        kind['quick_check'] = quick_check_binds(root, words[0], rest, same)
+        return None if kind['quick_check'] else \
             'the quick check is not the installed ct.py check with its configuration as the test file'
     if path_problem(words[0]):
         return path_problem(words[0])
@@ -770,25 +1391,34 @@ def command_binding(root, command, test_file, interpreters=()):
                 return (f'the project holds {shadow}, which python -m {module} would run instead of {module}; '
                         f'run `{module} FILE` or rename it')
             if module == 'pytest':
-                return runner('pytest', args, 'python -m pytest')
+                return runner('pytest', args, 'python -m pytest') or _module_import_problem(root, test_file,
+                                                                                        runner='pytest')
             if module == 'unittest':
+                shadowed = []
+
                 def module_match(value):
                     # A package folder of the same dotted name is imported instead of the module file.
-                    return same(value) or (re.fullmatch(r'[A-Za-z_][\w.]*', value) is not None
-                                           and same(value.replace('.', '/') + '.py')
-                                           and not (root / value.replace('.', '/')).is_dir())
-                return runner('unittest', args, 'python -m unittest', module_match)
+                    dotted = not same(value)
+                    if dotted and not (re.fullmatch(r'[A-Za-z_][\w.]*', value) is not None
+                                       and same(value.replace('.', '/') + '.py')
+                                       and not (root / value.replace('.', '/')).is_dir()):
+                        return False
+                    shadowed.append(_module_import_problem(root, value, dotted))
+                    return True
+                reason = runner('unittest', args, 'python -m unittest', module_match)
+                return reason or next(filter(None, shadowed), None)
             return f'python -m {module} is not an accepted test runner (pytest, unittest)'
         if Path(rest[index]).name in QUICK_CHECK_SCRIPTS:
-            return None if quick_check_binds(root, rest[index], rest[index + 1:], same) else \
+            kind['quick_check'] = quick_check_binds(root, rest[index], rest[index + 1:], same)
+            return None if kind['quick_check'] else \
                 'the quick check is not the installed ct.py check with its configuration as the test file'
         if same(rest[index]):
-            return None
+            return python_source_problem(root, test_file)
         return f'{rest[index]!r} is what {program} runs, not the flow\'s test file {test_file}'
     if allowed_programs is not None and program not in allowed_programs and not PYTHON_NAME.fullmatch(program):
         return f'{program!r} cannot be wrapped'
     if program in ('pytest', 'py.test'):
-        return runner('pytest', rest)
+        return runner('pytest', rest) or _module_import_problem(root, test_file, runner='pytest')
     if program == 'jest':
         return runner('jest', rest)
     if program == 'mocha':
@@ -837,11 +1467,319 @@ def command_binding(root, command, test_file, interpreters=()):
         return reason or (None if same(rest[1:][index]) else f'{rest[1:][index]!r} is what deno runs, not {test_file}')
     if program in ('bash', 'sh', 'zsh'):
         index, reason = script('shell', rest, program)
+        if not reason and same(rest[index]) and (os.path.normpath(test_file).endswith('.py')
+                                                 or _parses_as_python(root / test_file)):
+            # A Python test file a shell runs is a polyglot, which may start Python again with options or
+            # variables that change what code runs (`exec python3 -E "$0"`), whatever its name.
+            return f'{program} runs the Python test file {test_file}; run it with python3'
+        if not reason and same(rest[index]):
+            wrapped = adopted_wrapper(root / test_file)
+            if wrapped:
+                # A wrapper ct-adopt.py writes binds as the command it wraps would bind run on its own, and what
+                # that command's test file loads as Python is read too (the gate reads the flow's test file, which
+                # is the wrapper): a pytest.py, an ignored conftest.py or __init__.py, an option given as the path,
+                # or a test file that is not UTF-8 text each leave it unbound, as they would `python3 -m pytest FILE`.
+                import shlex
+                argv, wrapped_file = wrapped
+                inner = command_binding(root, argv, wrapped_file, interpreters) or \
+                    _wrapped_file_problem(root, argv, wrapped_file) or \
+                    imports_text_problem(test_imports(root, wrapped_file))
+                return inner and (f'{test_file} is a wrapper ct-adopt.py wrap writes, which binds only as the command '
+                                  f'it wraps (`{shlex.join(argv)}`) would, on a test the receipt hashes: {inner}')
+            started = _shell_starts_python(root / test_file, test_file)
+            if started:
+                # A shell test that may start Python (on itself, a polyglot in newer syntax, or on a helper) may give
+                # it options or variables of its own: `-X pycache_prefix=DIR` or PYTHONPYCACHEPREFIX read
+                # compiled files from a folder no hash covers, -E or -I an in-tree __pycache__.
+                return (f'{test_file} {started}: a shell test that holds `python` or `pypy` anywhere (or `pycache`) '
+                        f'may start Python with options or variables that make it read code no hash covers, so it is '
+                        f'not checked; {REWRITE_SHELL_TEST}')
         return reason or (None if same(rest[index]) else f'{rest[index]!r} is what {program} runs, not {test_file}')
     if program in ('ruby', 'perl', 'tsx', 'ts-node'):
         index, reason = script('plain', rest, program)
         return reason or (None if same(rest[index]) else f'{rest[index]!r} is what {program} runs, not {test_file}')
     return f'{words[0]!r} is not one of the accepted test runners'
+
+
+# Parts of _module_import_problem's reasons (binding_change: the files they name are what to change).
+IMPORTED_IN_PLACE = 'imports in place of the'
+RUNS_FIRST = 'which no hash covers (Git ignores it), runs before the test'
+# Part of the reason a wrapper's test is in no hash (_wrapped_file_problem; binding_change: the files it names).
+WRAPPED_UNHASHED = 'which the wrapper runs, is in no hash'
+
+
+def _hashed_in_project(root, name):
+    """Whether `name` (a path relative to root) is a file of the project the receipt binds: a shared helper (a file
+    under the tests folders that Git does not ignore) or a file the product fingerprint hashes."""
+    return name in support_files(root) or fingerprinted(root, name)
+
+
+def _wrapped_file_problem(root, argv, wrapped_file):
+    """Why the test a wrapper ct-adopt.py writes runs is not a file the receipt binds, or None. The receipt's test
+    hash covers only the wrapper: the test it runs must be a file inside the project, reached through no link, that
+    the product fingerprint or the helper hash covers, so a change to it stales the run. A file Git ignores, or one
+    outside the project, could be weakened and put back without a trace. For `go test` on a package folder, every Go
+    file directly in that folder must be such a file."""
+    root = Path(root).resolve()
+    name = os.path.normpath(wrapped_file)
+    fix = 'keep the test inside the project, let Git track it, and wrap it again'
+    if os.path.isabs(name) or name == '..' or name.startswith('..' + os.sep):
+        return f'{wrapped_file}, {WRAPPED_UNHASHED}: it is outside the project; {fix}'
+    if argv[:2] == ['go', 'test']:
+        folder = os.path.dirname(name)
+        path = root / folder if folder else root
+        if path.is_symlink() or path.resolve() != (root / folder if folder else root) or not path.is_dir():
+            return f'{folder or "."}, the package folder {WRAPPED_UNHASHED}: it is not a folder of the project; {fix}'
+        names = sorted(n for n in os.listdir(path) if n.endswith('.go'))
+        missing = next((n for n in names if not ((path / n).is_file() and not (path / n).is_symlink()
+                                                and _hashed_in_project(root, Path(folder, n).as_posix()))), None)
+        if missing:
+            return f'{Path(folder, missing).as_posix()}, {WRAPPED_UNHASHED} (Git ignores it, or it is a link); {fix}'
+        return None
+    path = root / name
+    if path.is_symlink() or path.resolve() != path:
+        return f'{wrapped_file}, {WRAPPED_UNHASHED}: it is reached through a link; {fix}'
+    if path.is_file() and not _hashed_in_project(root, Path(name).as_posix()):
+        return f'{wrapped_file}, {WRAPPED_UNHASHED} (Git ignores it); {fix}'
+    return None
+# What follows a module name in the file Python imports for it: a source, compiled or extension module.
+MODULE_FILE = re.compile(r'(?:\.[^./]+)*\.(?:py|pyw|pyc|pyo|so|pyd)', re.I)
+EXTENSION_FILE = re.compile(r'(?:\.[^./]+)*\.(?:so|pyd)', re.I)
+
+
+def fingerprinted(root, name, project_root=True):
+    """Whether the product fingerprint (identity) hashes the file `name` (relative to root): product_files lists it,
+    or it is in a submodule or nested repository that product_files lists as a folder, whose own fingerprint
+    identity hashes, and that repository's product_files lists it (so not a file its Git ignores). A folder entry
+    that is not a checked-out repository counts as not hashing it."""
+    root = Path(root)
+    names = set(product_files(root, project_root))
+    if name in names:
+        return True
+    parts = name.split('/')
+    for depth in range(1, len(parts)):
+        folder = '/'.join(parts[:depth])
+        path = root / folder
+        if (folder in names or folder + '/' in names) and path.is_dir() and not path.is_symlink():  # untracked: 'a/'
+            top = subprocess.run(['git', '-C', str(path), 'rev-parse', '--show-toplevel'], capture_output=True)
+            if top.returncode == 0 and Path(os.fsdecode(top.stdout).strip()).resolve() == path.resolve():
+                return fingerprinted(path, '/'.join(parts[depth:]), False)
+            return False
+    return False
+
+
+def _module_import_problem(root, value, dotted=False, runner='unittest'):
+    """Why a runner importing the test file as a module may run a file no hash covers in place of it or before it,
+    or None. `python -m unittest` imports FILE (or, with dotted=True, the dotted name) by its dotted name from the
+    project root (`clickthrough-tests/F1.py` is `clickthrough-tests.F1`): a package folder of the test's name (a
+    folder holding an `__init__` file) or an extension module of that name (`F1.cpython-311-darwin.so`) is imported
+    in its place, as is a module file named like a folder on the way (`clickthrough-tests.py`); an `__init__` file in
+    a folder on the way runs first. pytest (runner='pytest') imports the test through the `__init__.py` files of its
+    folders and loads every `conftest.py` there; it checks itself that the module it imported is the test file.
+    Names are compared in any case. Refused: any file that takes the test's place, and an `__init__` or `conftest.py`
+    file on the way that neither the helper hash nor the product fingerprint covers (one Git ignores)."""
+    root = Path(root)
+    if dotted:
+        parts = value.split('.')
+    else:
+        relative = os.path.relpath(os.path.join(root, value), root)
+        if relative.startswith('..'):
+            return None
+        parts = list(Path(relative).parts)
+        if parts[-1].lower().endswith('.py'):
+            parts[-1] = parts[-1][:-3]
+    covered = []
+
+    def hashed(name):
+        if not covered:
+            covered.append(set(support_files(root)))
+        return name in covered[0] or fingerprinted(root, name)
+
+    def entries(folder):
+        try:
+            return sorted(os.listdir(root / folder)) if folder else sorted(os.listdir(root))
+        except OSError:
+            return []
+
+    def named(entry, name, rest=MODULE_FILE):
+        return entry.lower().startswith(name.lower()) and rest.fullmatch(entry[len(name):]) is not None
+    for depth, name in enumerate(parts):
+        parent = '/'.join(parts[:depth])
+        here = (parent + '/' if parent else '')
+        last = depth == len(parts) - 1
+        for entry in entries(parent):
+            path = here + entry
+            if runner == 'unittest' and last and entry.lower() == name.lower() and (root / path).is_dir():
+                init = next((e for e in entries(path) if named(e, '__init__')), None)
+                if init:
+                    return (f'{path}/{init} makes {path} a package, which python -m unittest {IMPORTED_IN_PLACE} '
+                            f'test file; rename the folder or the test file')
+            if runner == 'unittest' and named(entry, name, EXTENSION_FILE if last else MODULE_FILE):
+                return (f'{path} is a module of the name {".".join(parts[:depth + 1])}, which python -m unittest '
+                        f'{IMPORTED_IN_PLACE} {"test file" if last else "folder holding it"}; rename or remove it')
+        if last:
+            break
+        folder = here + name
+        for entry in entries(folder):
+            if (named(entry, '__init__') or runner == 'pytest' and entry.lower() == 'conftest.py') \
+                    and not hashed(folder + '/' + entry):
+                return (f'{folder}/{entry}, {RUNS_FIRST} when '
+                        f'{"python -m unittest" if runner == "unittest" else "pytest"} imports it; remove it, or let '
+                        f'Git track it')
+    if runner == 'pytest':
+        entry = next((e for e in entries('') if e.lower() == 'conftest.py'), None)
+        if entry and not hashed(entry):
+            return f'{entry}, {RUNS_FIRST} in pytest; remove it, or let Git track it'
+    return None
+
+
+def _parses_as_python(path):
+    """Whether a file reads as a Python program that does something: a shell script rarely does (a polyglot is
+    written to). One of bare words only (`true`, `ls`) is not counted."""
+    import ast
+    try:
+        with open(path, 'rb') as handle:
+            tree = ast.parse(handle.read(), str(path))
+    except (OSError, SyntaxError, ValueError, RecursionError, MemoryError):
+        return False
+    return any(not (isinstance(node, ast.Expr) and isinstance(node.value, (ast.Name, ast.Constant)))
+               for node in tree.body)
+
+
+# What makes a shell test unchecked: `python` or `pypy` anywhere, in any case (python3, /usr/bin/pypy3, python3.13t,
+# python.exe, ipython, PYTHONPATH, a path or a case name alike), the `py` launcher as a word of its own, or pycache.
+SHELL_PYTHON = re.compile(rb'python|pypy|(?<![\w.-])pyw?(?![\w.-])|pycache', re.I)
+
+
+def _adopt():
+    """ct-adopt.py, which writes the wrappers the gate recognises, loaded once."""
+    if not _ADOPT:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location('ct_adopt_wrappers', Path(__file__).resolve().with_name('ct-adopt.py'))
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        _ADOPT.append(module)
+    return _ADOPT[0]
+
+
+def adopted_wrapper(path):
+    """(argv, test file) of the command a shell test runs when it is, character for character, a wrapper ct-adopt.py
+    wrap writes (its wrapped_test, then plain_command), or None: for any other file, or when ct-adopt.py cannot be
+    loaded."""
+    try:
+        text = Path(path).read_bytes().decode('utf-8')
+    except (OSError, UnicodeDecodeError):
+        return None
+    try:
+        found = _adopt().wrapped_test(text)
+        return _adopt().plain_command(found[0]) if found else None
+    except Exception:  # a missing or broken ct-adopt.py: the wrapper is not recognised, so the run is not bound
+        return None
+
+
+def _hand_written_runner_line(data):
+    """The runner line of a wrapper written by hand in the shape ct-adopt.py writes, only its comment and runner
+    lines changed (ct-adopt hand_written_runner_line), as bytes; or None."""
+    try:
+        line = _adopt().hand_written_runner_line(data.decode('utf-8'))
+    except Exception:  # not UTF-8, or a missing or broken ct-adopt.py: not recognised, so the whole file is read
+        return None
+    return None if line is None else line.encode('utf-8')
+
+
+_ADOPT = []
+
+
+def _shell_starts_python(path, test_file):
+    """Why the gate cannot check a shell test file, or None. A shell test that holds `python` or `pypy` anywhere, in
+    any case, the `py` launcher as a word, or `pycache` (SHELL_PYTHON) may start Python with options or variables
+    of its own (`-E`, `-X pycache_prefix=DIR`, PYTHONPYCACHEPREFIX) that make it read code no hash covers, and no
+    reading of shell lines tells soundly whether it does: the file is not checked, whatever the line (a comment, an
+    echo, a path or a case name included). A wrapper ct-adopt.py wrap writes, exactly as it writes it, is checked
+    before this as the command it wraps (adopted_wrapper). In a wrapper written by hand in that shape, only its
+    comment and runner lines changed (docs/existing-tests.md), only the runner line is read: the rest is the text
+    ct-adopt.py writes, whose Python is its own converter. A Python started without such a word (`$PY`, `py""thon3`, `uv run x.py`, a program whose first line names Python)
+    is not seen: docs/runner.md lists that limit."""
+    try:
+        data = Path(path).read_bytes()
+    except OSError:
+        return None
+    found = SHELL_PYTHON.search(data)
+    if not found:
+        return None
+    runner_line = _hand_written_runner_line(data)
+    if runner_line is not None:
+        # The rest of the file is the text ct-adopt.py writes, whose one Python is the converter it runs: only the
+        # line that runs the test is read for the word.
+        if not SHELL_PYTHON.search(runner_line):
+            return None
+        found = SHELL_PYTHON.search(data, len(b'\n'.join(data.split(b'\n')[:10])) + 1)  # on the runner line
+    line = data.count(b'\n', 0, found.start()) + 1
+    start = data.rfind(b'\n', 0, found.start()) + 1
+    end = data.find(b'\n', found.start())
+    text = data[start:end if end >= 0 else len(data)].decode('utf-8', 'replace').strip()
+    return f'holds {found.group(0).decode("ascii", "replace")!r} on line {line} ({text[:80]!r}), which the gate cannot check'
+
+
+# Programs a test file's first line may name that ct.py run binds as `PROGRAM FILE` (docs/runner.md).
+FIRST_LINE_RUNNERS = ('bash', 'sh', 'zsh', 'node', 'bun', 'ruby', 'perl', 'tsx', 'ts-node')
+
+
+# The folders a test file's `#!` first line may name its interpreter (or env) in: system folders, not the project.
+SHEBANG_FOLDERS = ('/usr/bin', '/bin')
+
+
+def _shebang_line(path):
+    """The text of a file's `#!` first line after the `#!`, or ''."""
+    try:
+        with open(path, 'rb') as handle:
+            line = handle.readline(4096)
+    except OSError:
+        return ''
+    return line[2:].decode('utf-8', 'replace') if line.startswith(b'#!') else ''
+
+
+def _shebang(path):
+    """The words of a file's `#!` first line (`#!/usr/bin/env -S python3 -I` gives
+    ['/usr/bin/env', '-S', 'python3', '-I']), or None."""
+    import shlex
+    try:
+        words = shlex.split(_shebang_line(path))
+    except ValueError:
+        return None
+    return words or None
+
+
+def _shebang_env(words):
+    """(the words env runs, None) for the words after `env` on a first line, or (None, why it is not bound): only
+    -S (split the rest into words) is accepted, and only the variables a leading env on the command line may set."""
+    import shlex
+    words = list(words)
+    while words:
+        word = words[0]
+        try:
+            if word in ('-S', '--split-string'):
+                words = words[1:]
+                continue
+            if word.startswith('--split-string='):
+                words = shlex.split(word.split('=', 1)[1]) + words[1:]
+                continue
+            if word.startswith('-S'):
+                words = shlex.split(word[2:]) + words[1:]
+                continue
+        except ValueError:
+            return None, f'{word!r} cannot be read as words'
+        if word.startswith('-'):
+            return None, (f'{word!r}: env there may take only -S; other options (-u, -i ...) change the '
+                          'environment the run gives the test')
+        if '=' not in word:
+            break
+        name = word.split('=', 1)[0]
+        if not (name in BINDING_ENV or name.startswith(BINDING_ENV_PREFIXES)):
+            return None, (f'{word!r}: env there may only set {", ".join(sorted(BINDING_ENV))} or LC_*, which do not '
+                          'change what code runs')
+        words = words[1:]
+    return words or None, None
 
 
 def config_problem(root, value):
@@ -949,6 +1887,24 @@ def observation(assertions, field, ident):
     return found
 
 
+def bound_as_quick_check(root, command, test_file, interpreters=()):
+    """Whether a command is bound to the flow's test file as the installed browser quick check (`ct.py check`
+    with that file as its configuration): the only command whose "could not run" ct.py run keeps."""
+    kind = {}
+    return command_binding(root, command, test_file, interpreters, kind) is None and kind.get('quick_check') is True
+
+
+def unchecked_reasons(root, receipt):
+    """not_checked_reasons for a receipt in a project: only when the receipt's recorded command is bound as the
+    quick check for its test file. From any other command an outcome "not_checked" is a failure: a test or
+    helper that writes it (and the quick check's summary) must not take a failure out of the verdict."""
+    reasons = not_checked_reasons(receipt)
+    if reasons is None or receipt.get('test_file_in_command') is False:
+        return None
+    return reasons if bound_as_quick_check(root, receipt.get('command'), receipt.get('test_file'),
+                                           (receipt.get('ct_interpreter'),)) else None
+
+
 def not_checked_reasons(receipt):
     """For a failing receipt in which nothing was observed to fail: what each unchecked assertion
     recorded. That is the case when every assertion that did not pass carries outcome "not_checked"
@@ -965,6 +1921,88 @@ def not_checked_reasons(receipt):
     if receipt.get('status') != 'fail' or not failed or any(a.get('outcome') != NOT_CHECKED for a in failed):
         return None
     return [str(a.get('observed')) for a in failed]
+
+
+# What ct.py run writes next to result.json, and the assertions it adds itself (docs/runner.md).
+ASSERTIONS_FILE = 'assertions.json'
+NO_ASSERTIONS = 'test records its observed assertions'
+EXIT_ASSERTION = 'test command completes successfully'
+EXIT_LINE = re.compile(r'^Clickthrough: the command exited with code (-?\d+)$', re.M)
+
+
+def _listed(receipt, relative):
+    artifacts = receipt.get('artifacts') if isinstance(receipt.get('artifacts'), list) else []
+    return any(isinstance(a, dict) and isinstance(a.get('path'), str) and os.path.normpath(a['path']) == relative
+               for a in artifacts)
+
+
+def recorded_assertions_problem(root, receipt, result_path):
+    """Why an executed receipt disagrees with what its own run wrote next to it, or None.
+
+    ct.py run keeps the test's assertions.json (hashed among the artifacts) and copies it into result.json: it
+    may drop an outcome "not_checked" the quick check did not report, replaces an unusable file with one failed
+    assertion, and appends only assertions with source "runner" and the failed exit-code assertion. Any other
+    difference in count, expectation, observation, outcome or pass, or an exit code other than the one output.txt
+    records, means result.json was changed after the run: the receipt is invalid, never a pass. A receipt folder
+    with no assertions.json (agent-reported walks, receipts written by other tools) is not compared."""
+    if not isinstance(receipt, dict) or receipt.get('evidence_source', EXECUTED) != EXECUTED \
+            or not isinstance(result_path, str) or not result_path:
+        return None
+    folder = os.path.dirname(os.path.normpath(result_path))
+    relative = os.path.join(folder, ASSERTIONS_FILE)
+    path = Path(root) / relative
+    listed = _listed(receipt, relative)
+    if not os.path.lexists(path):
+        return f'{ASSERTIONS_FILE} is listed among the artifacts but is gone' if listed else None
+    if not listed:
+        return f'{relative} is in the receipt folder but not among its hashed artifacts'
+    result = receipt.get('assertions')
+    if not isinstance(result, list) or any(not isinstance(a, dict) for a in result):
+        return None  # reported by the shape checks
+    try:
+        written = json.loads(local_file(root, relative, nonempty=False).read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        written = None
+    if assertion_problem(written) or any(a.get('source') == 'runner' for a in written):
+        # The runner recorded one failed assertion in place of an unusable file.
+        if not result or result[0].get('passed') is not False or result[0].get('expected') != NO_ASSERTIONS:
+            return f'the test wrote no usable {ASSERTIONS_FILE}, but result.json does not record that as a failure'
+        extra = result[1:]
+    else:
+        if len(result) < len(written):
+            return f'result.json lists {len(result)} assertion(s), the test wrote {len(written)} in {ASSERTIONS_FILE}'
+        for number, (mine, kept) in enumerate(zip(written, result), 1):
+            if any(kept.get(k) != mine.get(k) for k in ('expected', 'observed', 'passed')):
+                return f'assertion {number} in result.json is not the one the test wrote in {ASSERTIONS_FILE}'
+            if kept.get('outcome') != mine.get('outcome') and not (mine.get('outcome') == NOT_CHECKED
+                                                                   and 'outcome' not in kept):
+                return f'assertion {number} in result.json has another outcome than in {ASSERTIONS_FILE}'
+        extra = result[len(written):]
+    if any(a.get('source') != 'runner' and not (a.get('expected') == EXIT_ASSERTION and a.get('passed') is False)
+           for a in extra):
+        return f'result.json lists assertions that neither the test ({ASSERTIONS_FILE}) nor the runner wrote'
+    output = os.path.join(folder, 'output.txt')
+    if _listed(receipt, output):
+        try:
+            found = EXIT_LINE.findall(local_file(root, output, nonempty=False).read_text(encoding='utf-8',
+                                                                                         errors='replace'))
+        except (OSError, ValueError):
+            found = []
+        if found and receipt.get('exit_code') != int(found[-1]):
+            return f'result.json records exit code {receipt.get("exit_code")!r}, output.txt records {found[-1]}'
+    return None
+
+
+def failed_in_assertions_file(root, result_path):
+    """Whether the assertions.json next to a receipt records a failed assertion (the test's own word)."""
+    if not isinstance(result_path, str) or not result_path:
+        return False
+    try:
+        written = json.loads(local_file(root, os.path.join(os.path.dirname(os.path.normpath(result_path)),
+                                                           ASSERTIONS_FILE), nonempty=False).read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return False
+    return isinstance(written, list) and any(isinstance(a, dict) and a.get('passed') is False for a in written)
 
 
 def read_receipt(root, flow):
@@ -1307,17 +2345,19 @@ def receipt_source(root, flow):
     return receipt.get('evidence_source', EXECUTED) if isinstance(receipt, dict) else None
 
 
-def _reads_as_executed_failure(receipt):
+def _reads_as_executed_failure(receipt, root=None, path=None):
     """Whether a receipt that fails validation still reads as an executed failure: it is not labelled
     agent-reported (or it claims a command anyway), and it says fail, has a nonzero exit code or a failed
-    assertion. Tampering must not turn a failure into nothing."""
+    assertion, in result.json or in the assertions.json the test wrote next to it. Tampering must not turn a
+    failure into nothing."""
     if not isinstance(receipt, dict):
         return False
     executed = receipt.get('evidence_source', EXECUTED) == EXECUTED or 'command' in receipt or 'exit_code' in receipt
     assertions = receipt.get('assertions')
     failed = (receipt.get('status') == 'fail'
               or (type(receipt.get('exit_code')) is int and receipt['exit_code'] != 0)
-              or (isinstance(assertions, list) and any(isinstance(a, dict) and a.get('passed') is False for a in assertions)))
+              or (isinstance(assertions, list) and any(isinstance(a, dict) and a.get('passed') is False for a in assertions))
+              or (root is not None and failed_in_assertions_file(root, path)))
     return executed and failed
 
 
@@ -1372,7 +2412,7 @@ def executed_failures(root):
             receipt = json.loads(local_file(root, bad['path']).read_text(encoding='utf-8'))
         except (OSError, ValueError):
             receipt = None
-        if _reads_as_executed_failure(receipt):
+        if _reads_as_executed_failure(receipt, root, bad['path']):
             add(bad['path'], receipt.get('flow_id'), receipt.get('product_sha256'), receipt.get('test_sha256'), bad['problems'],
                 support_sha256=receipt.get(support_field))
     problems_by_key = {bad['path']: bad['problems'] for bad in invalid}
@@ -1395,7 +2435,7 @@ def executed_failures(root):
             except (OSError, ValueError):
                 receipt = None
             state = 'invalid' if entry['problems'] or not isinstance(receipt, dict) \
-                else not_checked_reasons(receipt) is not None
+                else unchecked_reasons(root, receipt) is not None
         else:
             state = None
         entry['unchecked'] = history.unchecked(entry['ledger_not_checked'], state)
@@ -1475,6 +2515,10 @@ def evidence_errors(root, flow, current, registry=None, support=None):
             errors.append(f'{fid}: passing result contains failed assertions or command')
         if flow['status'] == 'fail' and all(a['passed'] for a in assertions):
             errors.append(f'{fid}: failed result needs a failed assertion')
+        changed = recorded_assertions_problem(root, receipt, last.get('result'))
+        if changed:
+            errors.append(f'{fid}: result.json does not match what its run recorded ({changed}); a receipt edited after '
+                          'the run is invalid evidence, rerun the flow')
         artifacts = receipt.get('artifacts')
         if not isinstance(artifacts, list) or not artifacts:
             raise ValueError('result needs hashed artifacts')

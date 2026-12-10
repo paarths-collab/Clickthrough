@@ -350,7 +350,8 @@ release gate. Every pass/fail needs `last_run.result`: a receipt tied to the run
 current product content, test hash, observed assertions and hashed artifacts.
 Independent review still decides whether those assertions actually test the claim.
 `ct-check.py` exits 0 when the data is valid, 1 when it is invalid, and with
-`--require-ready` 2 when it is valid but not READY.
+`--require-ready` 2 when it is valid but not READY, and 2 for any NOT READY
+verdict even when the data also has errors (a fixed bug that came back).
 
 `ct.py record` keeps a walk made with your own browser or computer tools. It is
 labelled agent-reported, needs a screenshot or video saved inside the run
@@ -359,7 +360,10 @@ folder, and does not count toward READY unless the gate is run with
 finding from a fresh-session review (`ct-review.py`) blocks READY until it is
 resolved or a named person accepts it; without a current evidence review the
 gate prints "no current independent review on record", and `--require-review`
-makes that block READY. Say so next to any READY.
+makes that block READY. `--require-review` counts only a review that
+`ct-review.py launch --reviewer` recorded and that lists what it examined; one
+recorded by hand with `ct-review.py record` counts only with
+`--accept-self-reported-review`. Say so next to any READY.
 
 The gate also gives CANNOT TELL when a P0 flow was not checked (every
 unpassed assertion is `outcome: not_checked`), when a case or coverage check

@@ -145,8 +145,9 @@ since the fix: review the diff`. Precedence is `missing`, then `unknown`, then
 a hash but no file path, so `moved` cannot be detected for it; the hash is
 still compared. Snapshot also records, outside the fields compared with the
 receipt, whether a failing receipt only recorded steps that could not run
-(`not_checked`) and the hash of the shared test helpers (`test_support_sha256`),
-so both survive pruning. A `flows.yaml` that cannot be parsed makes `bugs`
+(`not_checked`), the hash of the shared test helpers (`test_support_sha256`)
+and the hash of the files the test imports from outside the tests folder
+(`test_imports_sha256`), so they survive pruning. A `flows.yaml` that cannot be parsed makes `bugs`
 exit 1.
 
 ### Gating on fixes
@@ -199,6 +200,13 @@ idempotent: a receipt already in the ledger (by key) is never added again, so
 run `snapshot` as often as you like, for example before every prune. Invalid
 receipts are never recorded. The ledger is only ever appended to; nothing in
 this tool edits or deletes a line.
+
+`snapshot` also appends one line with `"kind": "bugs"` holding each bug's
+`severity` and `status` from `bugs.yaml`, whenever they differ from the last
+such line (`bug_severities_recorded` in `--json`). It is not a receipt fact:
+`flows` and `bugs` ignore it, and the readiness gate reads it to name a bug
+whose severity was lowered below `high` since a snapshot recorded it as
+`critical` or `high` ([approved rules](approved-rules.md)).
 
 `flows` and `bugs` merge ledger and live receipts by key. Facts from the ledger
 only (the receipt is gone) are marked `ledger only` in text output and
