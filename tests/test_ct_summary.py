@@ -419,6 +419,26 @@ class JUnitTests(unittest.TestCase):
             self.assertEqual(ET.parse(junit).getroot().find("testsuite").get("failures"), "0")
 
 
+class NotCheckedTests(unittest.TestCase):
+    def test_a_flow_the_gate_marks_not_checked_is_not_reported_as_failed(self):
+        # As ct-check.py writes it: the status stays `fail` and coverage still counts it.
+        flows = [flow("F001", "fail", finding="a step could not run"), flow("F002")]
+        flows[0]["outcome"] = "not_checked"
+        result = summarize(checker_json(
+            "CANNOT TELL (P0 flows not checked: F001)", flows,
+            coverage={"total": 2, "executed": 2, "agent_reported": 0, "fail": 1, "pass": 1}), 2)
+        markdown = CS.render_markdown(result)
+        self.assertIn("| F001 | not checked | not executed |", markdown)
+        self.assertIn("Executed by a test: 1 of 2 flows", markdown)
+        self.assertIn("Not verified: not checked 1", markdown)
+        self.assertNotIn("F001 failed", "\n".join(CS.render_annotations(result)))
+        suite = ET.fromstring(CS.render_junit(result).encode("utf-8")).find("testsuite")
+        case = next(c for c in suite.findall("testcase") if c.get("name") == "F001")
+        self.assertIsNone(case.find("failure"))
+        self.assertIn("not checked", case.find("skipped").get("message"))
+        self.assertEqual(suite.get("failures"), "1")        # the gate only
+
+
 REVIEW_NONE = {"status": "none", "notice": "no current independent review on record: no evidence review was recorded",
                "open_blocking": [], "open_other": []}
 REVIEW_CURRENT = {"status": "current", "notice": "", "open_blocking": [], "open_other": [],

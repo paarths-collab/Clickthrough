@@ -283,7 +283,14 @@ def load_file(path, exit_code, require_review=False):
 
 # ---- derived facts -------------------------------------------------------------
 
+def not_checked(flow):
+    """A step could not run: the status says `fail`, but nothing was observed to fail (ct-check.py)."""
+    return flow.get("outcome") == "not_checked"
+
+
 def flow_evidence(flow):
+    if not_checked(flow):
+        return "not executed"
     source = flow.get("evidence_source")
     if source == "executed":
         return "executed"
@@ -295,6 +302,8 @@ def flow_evidence(flow):
 def flow_order(flow):
     """Problems first, then agent-reported passes, then executed passes."""
     status = flow.get("status")
+    if not_checked(flow):
+        return ORDER["unverified"]
     if status == "pass":
         return 6 if flow_evidence(flow) == "executed" else 5
     return ORDER.get(status, 4) if isinstance(status, str) else 4
@@ -314,7 +323,7 @@ def blocking_reasons(result):
 
 
 def problem_flows(result):
-    return [f for f in result["flows"] if f.get("status") == "fail"]
+    return [f for f in result["flows"] if f.get("status") == "fail" and not not_checked(f)]
 
 
 # ---- Markdown ---------------------------------------------------------------------
@@ -367,7 +376,7 @@ def render_markdown(result):
         out.append("| Flow | Status | Evidence | Finding |")
         out.append("| --- | --- | --- | --- |")
         for f in flows[:MAX_ROWS]:
-            status = md(f.get("status") if f.get("status") is not None else "untested")
+            status = md("not checked" if not_checked(f) else f.get("status") if f.get("status") is not None else "untested")
             out.append("| %s | %s | %s | %s |" % (md(f.get("id"), 80), status, flow_evidence(f), md(f.get("finding"), 160)))
         if len(flows) > MAX_ROWS:
             out.append("")
@@ -397,9 +406,16 @@ def render_markdown(result):
     if cov:
         counts = {str(k): v for k, v in cov.items() if k not in ("total", "executed", "agent_reported") and isinstance(v, int)}
         gaps = {k: v for k, v in counts.items() if k not in ("pass", "fail") and v}
+        executed = cov.get("executed", "?")
+        unchecked = sum(not_checked(f) for f in result["flows"])
+        if unchecked:  # the checker's count includes them
+            gaps["not checked"] = unchecked
+            if isinstance(executed, int):
+                executed = min(executed, sum(f.get("status") in TESTED and flow_evidence(f) == "executed"
+                                             for f in result["flows"]))
         out.append("### Coverage")
         out.append("")
-        out.append("- Executed by a test: %s of %s flows" % (md(cov.get("executed", "?")), md(cov.get("total", "?"))))
+        out.append("- Executed by a test: %s of %s flows" % (md(executed), md(cov.get("total", "?"))))
         if cov.get("agent_reported"):
             out.append("- Agent-reported, not executed: %s" % md(cov.get("agent_reported")))
         if gaps:
@@ -464,7 +480,7 @@ def render_junit(result):
     kind = result["kind"]
     cases = []  # (classname, name, outcome, type, message)
     for f in result["flows"] if kind != ERROR else []:
-        status, evidence = f.get("status"), flow_evidence(f)
+        status, evidence = "not checked" if not_checked(f) else f.get("status"), flow_evidence(f)
         name = clean(f.get("id"), 120) or "unnamed flow"
         if status == "pass" and evidence == "executed":
             cases.append(("clickthrough.flows", name, "pass", "", ""))
