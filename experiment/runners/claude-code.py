@@ -36,6 +36,12 @@ group (or its container) killed and is reported with cost_usd null and status "t
 then stops the cohort with the cost unknown. The raw CLI output, stderr, the exact command and the
 session log are kept under artifacts_dir.
 
+A request with `"rehearsal": true` (run-cohort.py --rehearsal) is refused before any session unless
+`claude --version` names the fake Claude Code, isolation is "host" and the credential variable holds
+the published dummy value rehearse.py sets, so a rehearsal can never reach a paid model. Langfuse and
+OpenTelemetry variables are never passed to a session (pass_env refuses them): the upload to Langfuse is
+done by run-cohort.py on the host after the run.
+
 Exit 0 when a reply was printed (whatever happened to the run), 2 when the config or the request is
 refused before anything runs. Not installed into projects; it is a tool for evaluating the pack.
 """
@@ -61,7 +67,11 @@ CREDENTIALS = ('ANTHROPIC_API_KEY', 'CLAUDE_CODE_OAUTH_TOKEN')
 # Variables that change authentication, the endpoint, the model or Claude Code's behaviour. The
 # adapter sets the ones it needs itself; passing others through would make the conditions depend
 # on the operator's shell.
-RESERVED = re.compile(r'^(ANTHROPIC_|CLAUDE_|CLAUDECODE|DISABLE_|HOME$|TMPDIR$|PATH$|HTTPS?_PROXY$|NO_PROXY$)', re.I)
+RESERVED = re.compile(r'^(ANTHROPIC_|CLAUDE_|CLAUDECODE|DISABLE_|LANGFUSE_|OTEL_|CT_LANGFUSE_|HOME$|TMPDIR$|PATH$|'
+                      r'HTTPS?_PROXY$|NO_PROXY$)', re.I)
+# A rehearsal runs only the fake `claude` with this published dummy credential (rehearse.py sets it).
+REHEARSAL_CREDENTIAL = 'rehearsal-dummy-not-a-key'
+FAKE_VERSION_MARK = '(fake Claude Code)'
 FIXED_ENV = {
     # Documented: turns off auto-updates, telemetry, error reporting and feature-flag fetching, so a
     # run does not change version or flags half way and sends nothing but model traffic.
@@ -172,6 +182,8 @@ def check_request(request, config):
     condition = request.get('condition')
     if not isinstance(condition, str) or not condition.strip():
         raise Refused('the request has no condition')
+    if 'rehearsal' in request and not isinstance(request['rehearsal'], bool):
+        raise Refused('the request rehearsal must be true or false')
     for key, configured in (('max_cost_usd', 'max_cost_usd'), ('timeout_seconds', 'timeout_seconds')):
         value = request.get(key)
         if not positive(value) or abs(value - config[configured]) > 1e-9:
@@ -364,9 +376,23 @@ MANAGED = ('/Library/Application Support/ClaudeCode/managed-settings.json',
            '/etc/claude-code/managed-settings.json', '/etc/claude-code/managed-mcp.json')
 
 
+def check_rehearsal(config, version):
+    """A rehearsal must be unable to bill: the fake claude, on the host, with the dummy credential.
+    The credential is compared in memory and never printed."""
+    if config['isolation'] != 'host':
+        raise Refused('a rehearsal runs only with isolation "host"')
+    if FAKE_VERSION_MARK not in version:
+        raise Refused('a rehearsal runs only the fake Claude Code, and claude --version does not name it')
+    if os.environ.get(config['credential_env']) != REHEARSAL_CREDENTIAL:
+        raise Refused(f"a rehearsal needs {config['credential_env']} set to the published dummy value "
+                      f'{REHEARSAL_CREDENTIAL!r}; a real credential never travels with a rehearsal')
+
+
 def run(config, request):
     if not os.environ.get(config['credential_env']):
         raise Refused(f"{config['credential_env']} is not set; the host login is not used (see the docs)")
+    if request.get('rehearsal') is True and config['isolation'] != 'host':
+        raise Refused('a rehearsal runs only with isolation "host"')
     session_id = str(uuid.uuid4())
     stamp = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')
     # The folder holds the session's HOME and config folder, so its name must not say the condition.
@@ -381,6 +407,8 @@ def run(config, request):
     workspace = str(Path(request['workspace']).resolve())
     env = child_env(config, paths['home'], paths['config_dir'], paths['tmp'])
     version = version_of(config, env)
+    if request.get('rehearsal') is True:
+        check_rehearsal(config, version)
     on_timeout, cwd = None, workspace
     if config['isolation'] == 'container':
         name = f'ct-agent-{session_id[:12]}'
