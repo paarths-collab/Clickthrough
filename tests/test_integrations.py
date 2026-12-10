@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -313,6 +314,41 @@ class FinishCheckTest(Fixture):
                 os.kill(started[0], 9)
                 survivors.append((harness, started[0]))
         self.assertEqual(survivors, [], 'the checker kept running after the adapter timed out')
+
+    @unittest.skipUnless(os.name == 'posix', 'process groups are POSIX')
+    def test_a_block_the_adapter_never_delivered_is_given_again(self):
+        # ct-hook.py runs in its own session, so it outlives an adapter the harness kills: it must not remember
+        # a block that nobody received.
+        pids = self.root.parent / 'checker-pids'
+        report = {'verdict': 'NOT READY', 'errors': [], 'flows': [{'id': 'F1', 'status': 'fail'}]}
+        (self.bin / 'ct-check.py').write_text(
+            'import os, sys, time\n'
+            f'with open({str(pids)!r}, "a") as f:\n    f.write(f"{{os.getppid()}}\\n")\n'
+            f'time.sleep(3)\nprint({json.dumps(report)!r})\nsys.exit(2)\n')
+        for harness in self.each():
+            for sent in (signal.SIGTERM, signal.SIGKILL):
+                with self.subTest(signal=sent.name):
+                    pids.unlink(missing_ok=True)
+                    (self.root / '.clickthrough/runs/hook-state.json').unlink(missing_ok=True)
+                    run = subprocess.Popen([sys.executable, str(self.bin / 'ct-agent-hook.py'), '--harness', harness],
+                                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                           text=True, cwd=self.root, start_new_session=True)
+                    run.stdin.write(json.dumps(self.event(harness)))
+                    run.stdin.close()
+                    self.wait_until(lambda: pids.is_file() and pids.read_text().endswith('\n'))
+                    os.killpg(run.pid, sent)
+                    run.wait(timeout=30)
+                    run.stdout.close()
+                    run.stderr.close()
+                    hook = int(pids.read_text().split()[0])
+                    self.wait_until(lambda: not self.alive(hook))
+                    self.assert_block(harness, self.run_hook(harness)[0], 'F1')
+
+    def wait_until(self, done):
+        deadline = time.monotonic() + 30
+        while not done():
+            self.assertLess(time.monotonic(), deadline, 'timed out waiting')
+            time.sleep(0.05)
 
     @staticmethod
     def alive(pid):

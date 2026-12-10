@@ -321,15 +321,18 @@ def main():
     if isinstance(previous, dict) and previous.get('state') == state and previous.get('outcome') in ('clear', 'blocked'):
         return allow()  # already said what there is to say about this exact state
     outcome, text = evaluate(root, here)
+    if outcome == 'blocked':
+        print(json.dumps({'decision': 'block', 'reason': text}))
+    else:
+        allow(text or None)
+    # Remember only an answer that was handed over: this raises when whoever asked is gone (a killed
+    # ct-agent-hook.py), and a block nobody received must be given again.
+    sys.stdout.flush()
     if outcome != 'unverified':  # a check that could not run proves nothing; try again next stop
         try:
             atomic_json(root / STATE, {'version': 2, 'state': state, 'outcome': outcome})
         except OSError:
             pass
-    if outcome == 'blocked':
-        print(json.dumps({'decision': 'block', 'reason': text}))
-    else:
-        allow(text or None)
 
 
 if __name__ == '__main__':
