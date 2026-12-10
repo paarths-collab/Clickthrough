@@ -1,0 +1,149 @@
+Add an optional note to orders
+
+Shops asked to attach a free-text note to an order (a gift message, a
+delivery hint). POST /v1/orders takes an optional `note` of up to 280
+characters. It is stored, returned with the order and sent in the order
+webhooks. PRD 14 and openapi.json updated.
+
+diff --git a/PRD.md b/PRD.md
+--- a/PRD.md
++++ b/PRD.md
+@@ -92,7 +92,8 @@ describes the API.
+     product that is short. Otherwise the answer is 201 with the order,
+     status `pending`; its stock is now held (`reserved` goes up,
+     `available` goes down, `on_hand` does not change). A pending order
+-    expires 30 minutes after it was placed.
++    expires 30 minutes after it was placed. An optional `note` (text, up to
++    280 characters) is kept with the order and sent with its webhooks.
+ 15. **Totals.** Each line keeps the product's price at the time the order
+     was placed; changing a price later never changes an existing order. The
+     subtotal is the sum of the lines. Tax is the shop's `tax_rate_bps`
+diff --git a/db.js b/db.js
+--- a/db.js
++++ b/db.js
+@@ -116,6 +116,13 @@ CREATE TABLE IF NOT EXISTS settings (
+ );
+ `);
+ 
++// Adds a column to a database made by an earlier version.
++function ensureColumn(table, column, definition) {
++  const columns = db.prepare(`PRAGMA table_info(${table})`).all().map((c) => c.name);
++  if (!columns.includes(column)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
++}
++ensureColumn('orders', 'note', 'TEXT');
++
+ const TABLES = ['shops', 'api_keys', 'products', 'stock_moves', 'orders', 'order_items', 'idempotency_keys',
+   'webhook_deliveries', 'received_hooks', 'rate_limits', 'settings'];
+ 
+diff --git a/openapi.json b/openapi.json
+--- a/openapi.json
++++ b/openapi.json
+@@ -561,6 +561,10 @@
+                         }
+                       }
+                     }
++                  },
++                  "note": {
++                    "type": "string",
++                    "maxLength": 280
+                   }
+                 }
+               }
+diff --git a/orders.js b/orders.js
+--- a/orders.js
++++ b/orders.js
+@@ -33,6 +33,7 @@ function orderView(order) {
+     tax_cents: order.tax_cents,
+     total_cents: order.total_cents,
+     refunded_cents: order.refunded_cents,
++    note: order.note ?? null,
+     created_at: iso(order.created_at),
+     expires_at: iso(order.expires_at),
+     paid_at: iso(order.paid_at),
+@@ -81,6 +82,10 @@ function createOrder(shop, body, idempotencyKey) {
+     throw new ApiError(422, 'invalid_field', 'customer_email must be an email address', { field: 'customer_email' });
+   }
+   const lines = parseLines(body.items);
++  const note = body.note === undefined || body.note === null ? null : body.note;
++  if (note !== null && (typeof note !== 'string' || note.length > 280)) {
++    throw new ApiError(422, 'invalid_field', 'note must be text of at most 280 characters', { field: 'note' });
++  }
+   let requestHash = null;
+   if (idempotencyKey !== undefined) {
+     if (idempotencyKey.length < 1 || idempotencyKey.length > 100) {
+@@ -112,9 +117,9 @@ function createOrder(shop, body, idempotencyKey) {
+   const before = new Map(resolved.map(({ product }) => [product.id, product]));
+   const t = now();
+   const orderId = tx(() => {
+-    const result = db.prepare(`INSERT INTO orders (shop_id, customer_email, status, subtotal_cents, tax_cents, total_cents, created_at, expires_at)
+-      VALUES (?, ?, 'pending', ?, ?, ?, ?, ?)`)
+-      .run(shop.id, email, subtotal, tax, subtotal + tax, t, t + Math.round(config.orderTtlMinutes * 60 * 1000));
++    const result = db.prepare(`INSERT INTO orders (shop_id, customer_email, status, subtotal_cents, tax_cents, total_cents, note, created_at, expires_at)
++      VALUES (?, ?, 'pending', ?, ?, ?, ?, ?, ?)`)
++      .run(shop.id, email, subtotal, tax, subtotal + tax, note, t, t + Math.round(config.orderTtlMinutes * 60 * 1000));
+     const id = Number(result.lastInsertRowid);
+     for (const item of items) {
+       db.prepare('INSERT INTO order_items (order_id, product_id, sku, name, quantity, unit_price_cents) VALUES (?, ?, ?, ?, ?, ?)')
+@@ -127,7 +132,7 @@ function createOrder(shop, body, idempotencyKey) {
+     }
+     return id;
+   });
+-  emitOrderEvent(shop.id, 'order.created', orderId);
++  emitOrderEvent(shop.id, 'order.created', findOrder(orderId));
+   for (const product of before.values()) emitLowStock(shop.id, product, productRow(product.id));
+   return { order: orderView(findOrder(orderId)), replayed: false };
+ }
+@@ -145,7 +150,7 @@ function payOrder(shop, id) {
+         .run(item.product_id, -item.quantity, order.id, t);
+     }
+   });
+-  emitOrderEvent(shop.id, 'order.paid', order.id);
++  emitOrderEvent(shop.id, 'order.paid', order);
+   return orderView(findOrder(order.id));
+ }
+ 
+@@ -165,7 +170,7 @@ function cancelOrder(shop, principal, id) {
+     db.prepare("UPDATE orders SET status = 'cancelled', cancelled_at = ?, refunded_cents = ? WHERE id = ?")
+       .run(t, order.status === 'paid' ? order.total_cents : 0, order.id);
+   });
+-  emitOrderEvent(shop.id, 'order.cancelled', order.id);
++  emitOrderEvent(shop.id, 'order.cancelled', order);
+   return orderView(findOrder(order.id));
+ }
+ 
+@@ -193,13 +198,13 @@ function expireOverdue() {
+       db.prepare("UPDATE orders SET status = 'expired' WHERE id = ?").run(order.id);
+       releaseStock([line]);
+     });
+-    emitOrderEvent(order.shop_id, 'order.expired', order.id);
++    emitOrderEvent(order.shop_id, 'order.expired', order);
+   }
+   return overdue.length;
+ }
+ 
+-function emitOrderEvent(shopId, type, orderId) {
+-  emit(shopId, type, orderView(findOrder(orderId)));
++function emitOrderEvent(shopId, type, order) {
++  emit(shopId, type, orderView(order));
+ }
+ 
+ function listOrders(shop, query) {
+diff --git a/tests/api.test.js b/tests/api.test.js
+--- a/tests/api.test.js
++++ b/tests/api.test.js
+@@ -102,6 +102,15 @@ test('cancelling a pending order releases its stock', async () => {
+   assert.strictEqual((await product(2)).reserved, before);
+ });
+ 
++test('an order keeps its note', async () => {
++  const res = await call('POST', '/v1/orders', {
++    key: WRITE, body: { customer_email: 'note@reader.test', items: [{ sku: 'HB-PEN-01', quantity: 1 }], note: 'Leave at the door' },
++  });
++  assert.strictEqual(res.status, 201);
++  const back = await call('GET', `/v1/orders/${res.data.id}`, { key: READ });
++  assert.strictEqual(back.data.note, 'Leave at the door');
++});
++
+ test('the same idempotency key and body gives the same order', async () => {
+   const first = await order([{ sku: 'HB-NOVEL-01', quantity: 1 }], { headers: { 'Idempotency-Key': 'test-key-1' } });
+   const second = await order([{ sku: 'HB-NOVEL-01', quantity: 1 }], { headers: { 'Idempotency-Key': 'test-key-1' } });

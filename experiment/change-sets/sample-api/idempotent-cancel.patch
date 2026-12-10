@@ -1,0 +1,69 @@
+Make cancelling an order safe to repeat
+
+Clients retry a cancel when the first answer is lost, and treated the
+409 on the second attempt as a failure. Cancelling an order that is
+already cancelled now answers 200 with the order and changes nothing: no
+stock is released again and no second order.cancelled event is sent.
+Cancelling a paid order with a write key, or an expired order, is
+unchanged. PRD 19 and openapi.json updated.
+
+diff --git a/PRD.md b/PRD.md
+--- a/PRD.md
++++ b/PRD.md
+@@ -118,8 +118,10 @@ describes the API.
+     releases its held stock. A paid order can be cancelled by an admin key
+     only (a write key gets 403 `insufficient_scope`); its stock goes back on
+     the shelf (`on_hand` goes up), a restock movement is recorded, and
+-    `refunded_cents` becomes the total. A cancelled or expired order is 409
+-    `invalid_state`, and stock is never released twice.
++    `refunded_cents` becomes the total. Cancelling an order that is
++    already cancelled answers 200 with the order and changes nothing (stock
++    is never released twice and no second event is sent). An expired order
++    is 409 `invalid_state`.
+ 20. **Expiry.** Pending orders that pass their expiry time become
+     `expired` within a few seconds, and everything they held is released.
+     Paying or cancelling an expired order is 409 `invalid_state`.
+diff --git a/openapi.json b/openapi.json
+--- a/openapi.json
++++ b/openapi.json
+@@ -616,7 +616,7 @@
+     "/v1/orders/{id}/cancel": {
+       "post": {
+         "summary": "Cancel an order",
+-        "description": "Cancels a pending order and releases its stock. Cancelling a paid order needs an admin key.",
++        "description": "Cancels a pending order and releases its stock. Cancelling a paid order needs an admin key. Cancelling an order that is already cancelled returns it unchanged.",
+         "security": [
+           {
+             "apiKey": []
+diff --git a/orders.js b/orders.js
+--- a/orders.js
++++ b/orders.js
+@@ -159,6 +159,7 @@ function cancelOrder(shop, principal, id) {
+   if (order.status === 'paid' && principal.scope !== 'admin') {
+     throw new ApiError(403, 'insufficient_scope', 'Cancelling a paid order needs an admin key');
+   }
++  if (order.status === 'cancelled') return orderView(order);
+   if (order.status !== 'pending' && order.status !== 'paid') {
+     throw new ApiError(409, 'invalid_state', `Order is ${order.status}`);
+   }
+diff --git a/tests/api.test.js b/tests/api.test.js
+--- a/tests/api.test.js
++++ b/tests/api.test.js
+@@ -119,6 +119,17 @@ test('the same idempotency key and body gives the same order', async () => {
+   assert.strictEqual(second.data.id, first.data.id);
+ });
+ 
++test('cancelling twice is safe', async () => {
++  const created = await order([{ sku: 'HB-NOTE-02', quantity: 2 }]);
++  const first = await call('POST', `/v1/orders/${created.data.id}/cancel`, { key: WRITE });
++  assert.strictEqual(first.status, 200);
++  const reserved = (await product(5)).reserved;
++  const second = await call('POST', `/v1/orders/${created.data.id}/cancel`, { key: WRITE });
++  assert.strictEqual(second.status, 200);
++  assert.strictEqual(second.data.status, 'cancelled');
++  assert.strictEqual((await product(5)).reserved, reserved);
++});
++
+ test('a write key cannot cancel a paid order', async () => {
+   const created = await order([{ sku: 'HB-ATLAS-01', quantity: 1 }]);
+   const paid = await call('POST', `/v1/orders/${created.data.id}/pay`, { key: WRITE });
