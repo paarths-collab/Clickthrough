@@ -209,8 +209,12 @@ first line is the reason, the runner, the gate and the Stop hook say to change
 that line, and a first line naming a shell or Node is told to run the file with
 that runner. A Python test file run by a shell does not bind either: a `.py`
 file, one of any name that reads as a Python program to the Python running
-`ct.py` (not one of bare words only), or one with a line that starts Python on
-the file itself (`python3 -E "$0"`), which finds a polyglot in newer syntax.
+`ct.py` (not one of bare words only). Nor does a shell test that starts Python
+other than as `python3 [-B -u -q -b -bb] SCRIPT` or `python3 -m MODULE` with the
+script as plain words: an option that takes a value (`-X pycache_prefix=DIR`,
+`-W`), `-E`, a script word with `$` or other shell syntax, the test file itself (a polyglot,
+also in newer syntax), or any `PYTHON*` variable or `pycache` named in the file
+leaves the run unbound.
 A compiled file `ct.py run` leaves in a
 `__pycache__` folder Git tracks files in, which Python run with `-E` loads, is
 recorded in `test_imports` for each module the test imports, so for a flow

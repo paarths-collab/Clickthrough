@@ -1360,13 +1360,20 @@ def command_binding(root, command, test_file, interpreters=(), kind=None):
     if program in ('bash', 'sh', 'zsh'):
         index, reason = script('shell', rest, program)
         if not reason and same(rest[index]) and (os.path.normpath(test_file).endswith('.py')
-                                                 or _parses_as_python(root / test_file)
-                                                 or _starts_python_on_itself(root / test_file, test_file)):
+                                                 or _parses_as_python(root / test_file)):
             # A Python test file a shell runs is a polyglot, which may start Python again with options or
-            # variables that change what code runs (`exec python3 -E "$0"`), whatever its name. It is read with
-            # the grammar of the Python running this, so one in newer syntax is found by its line that starts
-            # Python on the file itself.
+            # variables that change what code runs (`exec python3 -E "$0"`), whatever its name.
             return f'{program} runs the Python test file {test_file}; run it with python3'
+        if not reason and same(rest[index]):
+            started = _shell_starts_python(root / test_file, test_file)
+            if started:
+                # A shell test that starts Python (on itself, a polyglot in newer syntax, or on a helper) may give
+                # it options or variables of its own: `-X pycache_prefix=DIR` or PYTHONPYCACHEPREFIX read
+                # compiled files from a folder no hash covers, -E or -I an in-tree __pycache__.
+                return (f'{test_file} {started}; a shell test may start Python only as `python3 [-B -u -q -b -bb] '
+                        f'SCRIPT` or `python3 -m MODULE` with the script named as plain words and no PYTHON* variable, '
+                        f'since other options and variables (`-X pycache_prefix=DIR`, `-E`) change what code runs; '
+                        f'write a Python test and run it with python3')
         return reason or (None if same(rest[index]) else f'{rest[index]!r} is what {program} runs, not {test_file}')
     if program in ('ruby', 'perl', 'tsx', 'ts-node'):
         index, reason = script('plain', rest, program)
@@ -1387,19 +1394,44 @@ def _parses_as_python(path):
                for node in tree.body)
 
 
-def _starts_python_on_itself(path, test_file):
-    """Whether a file has a line that starts Python (python3, pypy ..., with options) on the file itself: `$0`,
-    `${0}`, `${BASH_SOURCE[0]}` or the test file's own path or name as a whole word. A polyglot written in syntax
-    the Python running this cannot parse is found by it; one that hides it (a name built from variables) is not."""
+# A word in a shell test that names a Python program (python3, /usr/bin/pypy3, "python3.12"), in any case.
+SHELL_PYTHON = re.compile(r'(?<![\w.-])(?:python|pypy)[\d.]*(?![\w-])', re.I)
+# Options a shell test may give a Python it starts: those of the Python row of docs/runner.md.
+SHELL_PYTHON_OPTION = re.compile(r'-[Buqb]+')
+
+
+def _shell_starts_python(path, test_file):
+    """Why a shell test file starts Python in a way the gate cannot check, or None. Every word naming a Python
+    program (comments included) must be followed, on its line, by options from the Python row (-B -u -q -b -bb)
+    and then `-m MODULE` or a script given as plain words (no `$`, quotes around a part, or other shell syntax that
+    can expand into options) that is not the test file itself; the file may name no PYTHON* variable and no
+    pycache. A Python started without a name the file holds (`$PY`, `py""thon3`, a program whose first line names
+    Python) is not seen: docs/runner.md lists that limit."""
     try:
         text = Path(path).read_text(encoding='utf-8', errors='replace')
     except OSError:
-        return False
-    own = '|'.join(re.escape(n) for n in {test_file, os.path.normpath(test_file), os.path.basename(test_file),
-                                          './' + os.path.normpath(test_file)} if n)
-    itself = r'(?:\$0|\$\{0\}|\$\{BASH_SOURCE(?:\[0\])?\}|\$BASH_SOURCE|' + own + ')'
-    return re.search(r'(?<![\w./-])(?:\S*/)?(?:python|pypy)[\d.]*(?:\s+(?:-\S*|"-[^"]*"))*\s+(["\']?)' + itself
-                     + r'\1(?![\w./-])', text) is not None
+        return None
+    variable = re.search(r'PYTHON[A-Z0-9_]*', text) or re.search(r'[\w-]*pycache[\w-]*', text, re.I)
+    if variable:
+        return f'names {variable.group(0)!r}, which can change where Python reads compiled files or what it runs'
+    own = {os.path.normpath(test_file), os.path.basename(test_file)}
+    for found in SHELL_PYTHON.finditer(text):
+        line = text[found.end():].split('\n', 1)[0]
+        rest = line[1:] if line[:1] in ('"', "'") and text[found.start() - 1:found.start()] == line[:1] else line
+        words = rest.split() if rest[:1].isspace() else []
+        while words and SHELL_PYTHON_OPTION.fullmatch(words[0]):
+            words.pop(0)
+        start = (text[found.start():found.end()] + line).strip()
+        if words[:1] == ['-m'] and len(words) > 1 and re.fullmatch(r'[A-Za-z_][\w.]*', words[1]):
+            continue
+        script = words[0] if words else ''
+        if len(script) > 1 and script[0] == script[-1] and script[0] in '"\'':
+            script = script[1:-1]
+        if not re.fullmatch(r'[\w./+][\w./+-]*', script):
+            return f'starts Python as {start[:80]!r}, which the gate cannot check'
+        if os.path.normpath(script) in own or os.path.basename(script) in own:
+            return f'starts Python on the test file itself ({start[:80]!r}), a polyglot'
+    return None
 
 
 # Programs a test file's first line may name that ct.py run binds as `PROGRAM FILE` (docs/runner.md).

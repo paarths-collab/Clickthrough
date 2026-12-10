@@ -1085,6 +1085,30 @@ class CommandNamesTestFileTest(unittest.TestCase):
                 root, ['sh', 'clickthrough-tests/F2'], 'clickthrough-tests/F2') or '')
             other.write_text('#!/bin/sh\nset -e\npython3 -B clickthrough-tests/check.py "$@"\n')
             self.assertIsNone(command_binding(root, ['sh', 'clickthrough-tests/F2'], 'clickthrough-tests/F2'))
+            # A shell test that starts Python with another option or a variable of its own changes what code runs:
+            # -X pycache_prefix=DIR or PYTHONPYCACHEPREFIX read compiled files from a folder no hash covers. Options
+            # that take a value, a quoted program name, a script word that can expand into options, and a Python
+            # found by a command alike.
+            for body in ('/opt/homebrew/bin/python3.12 -X pycache_prefix=/tmp/x clickthrough-tests/check.py',
+                         'python3 -B -X pycache_prefix=/tmp/x check.py', 'python3 $OPTS check.py',
+                         'python3 \\\n  -X pycache_prefix=/tmp/x check.py', 'PY=python3; $PY -E check.py',
+                         'python3 -c "import sys; sys.pycache_prefix = 1"', 'python3 - <<EOF\nprint(1)\nEOF',
+                         'exec python3.12 -X dev -E "$0"', 'exec python3.12 -W ignore "$0"', 'exec "python3" -E "$0"',
+                         'export PYTHONPYCACHEPREFIX=/tmp/x\n./app/cli', '"$(command -v pypy3)" check.py',
+                         '\'\'\'\'exec python3.12 -X pycache_prefix=/tmp/x "$0" "$@" #\'\'\'\nmatch x\n    case 1: pass'):
+                with self.subTest(body=body):
+                    other.write_text(f'#!/bin/sh\n{body}\n')
+                    reason = command_binding(root, ['sh', 'clickthrough-tests/F2'], 'clickthrough-tests/F2')
+                    self.assertIn('run it with python3', reason or '')
+            # A shell test that names no Python binds, and so does one that starts it only as the Python row
+            # accepts (the lines ct-adopt.py wrap writes).
+            for body in ('set -e\nnode clickthrough-tests/check.js "$@"\ngrep -q ok out.txt',
+                         'python3 -m pytest tests/test_cart.py --junitxml "$REPORT"\nCODE=$?\n'
+                         'python3 .clickthrough/bin/ct-adopt.py from-junit "$REPORT" --since "$STARTED"',
+                         '# Python helper below\n"python3" -u -bb \'clickthrough-tests/check.py\' "$1"'):
+                with self.subTest(body=body):
+                    other.write_text(f'#!/bin/sh\n{body}\n')
+                    self.assertIsNone(command_binding(root, ['sh', 'clickthrough-tests/F2'], 'clickthrough-tests/F2'))
             # In syntax the Python running ct.py cannot parse (a `type` statement before 3.12; a `match` with a
             # missing colon stands for any newer grammar), it is found by its line that starts Python on itself.
             for start in ('\'\'\'\'exec python3.99 -E "$0" "$@" #\'\'\'', 'exec /usr/bin/python3 -I "${0}"',
@@ -1093,9 +1117,10 @@ class CommandNamesTestFileTest(unittest.TestCase):
                     other.write_text(f'#!/bin/sh\n{start}\nmatch x\n    case 1: pass\nprint(1)\n')
                     self.assertIn('run it with python3', command_binding(
                         root, ['sh', 'clickthrough-tests/F2'], 'clickthrough-tests/F2') or '')
-            # Python run on another file, or on a path built from $0, is not the file itself.
+            # Python run on a path built from $0 may be given any option the expansion holds.
             other.write_text('#!/bin/sh\ncd "$(dirname "$0")"\npython3 "$(dirname "$0")/check.py" "$0x"\nif [ -n "$1" ]; then :; fi\n')
-            self.assertIsNone(command_binding(root, ['sh', 'clickthrough-tests/F2'], 'clickthrough-tests/F2'))
+            self.assertIn('starts Python as', command_binding(root, ['sh', 'clickthrough-tests/F2'], 'clickthrough-tests/F2')
+                          or '')
             for line in ('#!/usr/bin/env python3', '#!/usr/bin/env -S python3 -B -u', '#!/usr/bin/python3',
                          '#!/usr/bin/env -S TZ=UTC LC_ALL=C python3',
                          '#!/usr/bin/env -STZ=UTC python3', '#!/usr/bin/env --split-string=python3 -B'):

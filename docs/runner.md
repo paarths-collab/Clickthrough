@@ -286,9 +286,21 @@ name that reads as a Python program): such a file may start Python again with an
 (`exec python3 -E "$0"`), which the gate cannot check, so its pass counts as
 CANNOT TELL. "Reads as a Python program" is judged with the grammar of the
 Python running `ct.py`, and a file of bare words only (`true`, `ls`) does not
-count; a file in newer syntax is found by a line that starts Python on the file
-itself (`python3 ... "$0"`, `"${BASH_SOURCE[0]}"` or the file's own path). Limit:
-a polyglot in newer syntax that builds that line from variables is not seen. Run a Python test with `python3 FILE` or give it a Python first line.
+count. A shell test (`bash`/`sh`/`zsh FILE`) that starts Python itself binds
+only when every word in it naming a Python program (`python3`, `/usr/bin/pypy3`,
+`"python3.12"`, in any case, comments included) is followed on its line by
+options from the Python row (`-B -u -q -b -bb`) and then `python3 -m MODULE` or
+a script given as plain words that is not the test file itself, and the file
+names no `PYTHON*` variable and no `pycache`: an option that takes a value
+(`-X pycache_prefix=DIR`, `-W`), `-E`, `-I`, a script word with `$` or other
+shell syntax (which can expand into options), or `PYTHONPYCACHEPREFIX` makes
+Python read compiled files no hash covers. A polyglot in newer syntax is found
+the same way, by its line that starts Python on the file itself
+(`exec python3 -E "$0"`). Limit: a Python started under a name the file does
+not hold (`PY=pyth""on3; $PY ...`, or a program whose first line names Python)
+is not seen, and a test in any language can start Python with options of its own
+from code (`subprocess.run([sys.executable, '-X', ...])`); see "What binding
+does not prove". Run a Python test with `python3 FILE` or give it a Python first line.
 A test in another language whose first line names its runner (`#!/usr/bin/env
 bash`) binds as `bash FILE`, which the warning names. When the first line keeps
 a run from binding, the runner's warning, the gate and the Stop hook say to
@@ -340,7 +352,10 @@ does not prove any of the following, and the gate accepts them as limits:
   a compiled file outside `__pycache__`, is recorded in `test_imports` only
   when the test itself imports it;
 - a runner configuration that is hashed but narrows which tests run, and
-  variables a test sets for itself.
+  variables a test sets for itself, or options it gives a program it starts
+  (`-X pycache_prefix=DIR` makes a Python the test starts read compiled files
+  from a folder no hash covers); a shell test's own lines that start Python are
+  checked (above), nothing else is.
 
 The enforcement for all of these is review: the CI guard (`ct-guard.py`
 against a trusted base, the `protected-paths` job of `templates/ci-github.yml`)
