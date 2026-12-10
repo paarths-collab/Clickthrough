@@ -122,11 +122,13 @@ class SubmoduleRunnerFilesTest(unittest.TestCase):
         git(path, 'commit', '-q', '-m', 'tests')
 
     def project(self, kind):
-        app = self.tmp / 'app'
+        # Each kind in a folder of its own, so one that fails leaves nothing in the way of the next.
+        base = Path(tempfile.mkdtemp(dir=self.tmp))
+        app = base / 'app'
         make_repo(app, {'README.md': 'app\n'})
         if kind == 'submodule':
-            self.make_api(self.tmp / 'api')
-            git(app, 'submodule', 'add', '-q', str(self.tmp / 'api'), 'services/api', allow_file=True)
+            self.make_api(base / 'api')
+            git(app, 'submodule', 'add', '-q', str(base / 'api'), 'services/api', allow_file=True)
             git(app, 'commit', '-q', '-m', 'add submodule')
         else:
             (app / 'services').mkdir()
@@ -148,9 +150,6 @@ class SubmoduleRunnerFilesTest(unittest.TestCase):
                 reason = command_binding(app, ['python3', '-m', 'pytest', 'services/api/local/test_x.py'],
                                          'services/api/local/test_x.py')
                 self.assertIn('services/api/local/conftest.py, which no hash covers (Git ignores it)', reason or '')
-                import shutil
-                shutil.rmtree(self.tmp)
-                self.tmp.mkdir()
 
 
 if __name__ == '__main__':
