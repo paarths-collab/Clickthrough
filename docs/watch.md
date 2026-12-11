@@ -6,6 +6,8 @@ affects and, if you give it a test command, reruns them on the local stack and
 copies the gate's verdict word for word. When the code changes again while a
 batch runs, that batch stops and the new state is tested instead.
 
+It orders affected flows first; the release gate still reruns all: flows it
+does not select keep their stale receipts until something reruns them.
 It is a convenience for faster feedback. It is not evidence and not a release
 gate: receipts still come from `ct.py run`, and only
 `ct-check.py --require-ready` gives the release verdict.

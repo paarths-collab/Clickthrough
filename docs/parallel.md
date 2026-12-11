@@ -278,6 +278,10 @@ The message names the receipt so the result can be merged by hand.
 
 ## Resource limits
 
+The limits are concurrency, timeouts/deadlines and Docker quick-check
+resources; there are no host CPU or memory limits
+([release limits](release-limits.md)).
+
 What Clickthrough enforces:
 
 - **Concurrency:** `ct-parallel.py --jobs N` runs at most N flows at once;

@@ -6,6 +6,14 @@ found in the code, or both (`source: intent | code | both`). `ct-intent.py`
 checks those records against each other and against the intent files. It does
 not call a model and does not edit `flows.yaml`.
 
+The unstated-requirement review is mechanical: it turns code-only surfaces into
+questions, promised surfaces with no flow into gaps, and matching cases with
+different expectations into conflicts; `ct-approve.py` separately flags cases
+whose `source` is missing or `assumption`. It does not infer a requirement the
+intent leaves unsaid. That is for a person or a reviewer session
+(`ct-review.py`, [fresh review](fresh-review.md)). See also
+[release limits](release-limits.md).
+
 ```bash
 python3 .clickthrough/bin/ct-intent.py            # report
 python3 .clickthrough/bin/ct-intent.py --record   # record intent-source hashes, then report

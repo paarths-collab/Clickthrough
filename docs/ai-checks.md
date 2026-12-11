@@ -8,6 +8,11 @@ written for that flow, and turns each rule into a runner assertion.
 
 It is deterministic: no model calls, no network, same input gives same output.
 
+It covers tool calls, memory, handoffs and model messages: the five event types
+below. It does not cover system-prompt or instruction changes: there is no
+event for them and no rule compares the instructions an agent ran with
+([release limits](release-limits.md)).
+
 ## What it does not prove
 
 **The trace is produced by the product or its test. Clickthrough does not

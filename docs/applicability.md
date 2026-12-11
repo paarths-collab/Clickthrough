@@ -22,6 +22,13 @@ python3 .clickthrough/bin/ct-applicable.py --json     # everything, as JSON
 python3 .clickthrough/bin/ct-applicable.py --dry-run  # print it, write nothing
 ```
 
+It reports framework and dependency signals (manifests, imports, file kinds),
+not an environment inventory: a database driver counts as a `persistence`
+signal without naming the database, and compose services are not listed.
+Databases and services are identified by the agent skill (`ct-discover`, then
+`ct-env` for the local stack), not by a deterministic tool
+([release limits](release-limits.md)).
+
 It is deterministic, makes no network or model calls, and writes exactly one
 file: `.clickthrough/applicability.yaml`, a proposal. It refuses to write when
 `.clickthrough` or that file is a symbolic link (a link committed in a

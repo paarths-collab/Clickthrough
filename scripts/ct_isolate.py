@@ -12,7 +12,9 @@
           hide: [.env]                # sandbox-exec only: project paths the test may not read
 
 env-only gives the test only the listed variables (plus PATH HOME USER LANG LC_ALL TMPDIR TERM, and
-the runner's CT_* variables and PYTHONPYCACHEPREFIX). It hides no file and blocks no network.
+the runner's CT_* variables and PYTHONPYCACHEPREFIX). It hides no file and blocks no network. It is a
+hygiene filter, not a secret boundary: on Linux a test can still read the withheld variables from its
+parent process (/proc/<ppid>/environ, ps eww). Real confinement exists only through sandbox-exec.
 
 sandbox-exec (macOS only) also runs the test under a generated sandbox profile: HOME and this user's
 temporary folders (as macOS names them, not TMPDIR) unreadable except `read:`, writes only to the evidence folder, a private TMPDIR and

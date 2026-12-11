@@ -11,13 +11,17 @@ There are two levels:
 - `env-only` (any OS) narrows the environment variables. It does **not** hide
   files: with `env-only` a test can still read `~/.aws/credentials`, a `.env`
   file in the project or anything else your user can read, and it can still use
-  the network.
+  the network. It is a hygiene filter, not a secret boundary: it keeps
+  variables out of what a test reads by accident, not from a test that looks.
+  On Linux the withheld variables stay readable from the parent `ct.py`
+  process through `/proc/<ppid>/environ`, and `ps eww` prints them.
 - `sandbox-exec` (macOS only) also hides your home folder, limits writes and
   the network, and denies the keychain, clipboard and app-launch services. It is
   checked before every test, and the run is refused when the check cannot show
   each of these.
 
-Linux gets only `env-only` for now. Docker and `bwrap` mechanisms are not
+Real confinement exists only through macOS `sandbox-exec`. Linux gets only
+`env-only` for now. Docker and `bwrap` mechanisms are not
 built, and neither are memory or CPU limits for `ct.py run` (see
 [parallel runs](parallel.md#resource-limits)).
 
