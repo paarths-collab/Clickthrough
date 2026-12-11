@@ -521,6 +521,13 @@ class SubfolderProjectTests(unittest.TestCase):
         self.write("other.txt", "changed outside the project\n")
         self.assertEqual(GH.uncommitted_product_changes(self.project), [])
 
+    def test_uncommitted_audit_policy_in_the_project_counts(self):
+        self.write("app/.clickthrough/approvals.yaml", "approvals: []\n")
+        self.write("app/clickthrough-tests/a.spec.js", "// test\n")
+        self.write("clickthrough-tests/outside.js", "// another project's\n")
+        self.assertEqual(sorted(GH.uncommitted_product_changes(self.project)),
+                         [".clickthrough/approvals.yaml", "clickthrough-tests/a.spec.js"])
+
     def test_a_tracked_tool_cache_file_in_the_project_is_product(self):
         self.write("app/src/__pycache__/m.pyc", "edited\n")
         self.assertEqual(GH.uncommitted_product_changes(self.project), ["src/__pycache__/m.pyc"])
@@ -678,6 +685,68 @@ class TreeBindingTests(Fixture):
                 self.assertEqual(self.run_main("status")[0], 1)
                 git(self.project, "reset", "-q", "--hard", "HEAD")
 
+    def commit_audit_files(self):
+        self.write(".clickthrough/flows.yaml",
+                   "flows:\n- id: F001\n  test_file: clickthrough-tests/f001.spec.js\n  status: pass\n")
+        self.write(".clickthrough/approvals.yaml", "approvals: []\n")
+        self.write(".clickthrough/bugs.yaml", "bugs: []\n")
+        self.write("clickthrough-tests/f001.spec.js", "// test\n")
+        git(self.project, "add", "-A")
+        git(self.project, "commit", "-q", "-m", "audit files")
+
+    def test_uncommitted_audit_policy_refuses(self):
+        # Items 58, 90 (D4): approvals, bugs, flow definitions and tests decide the verdict, so a verdict
+        # resting on uncommitted ones is not the commit's verdict, though the product fingerprint leaves
+        # them out.
+        self.commit_audit_files()
+        changes = {
+            "approvals edited": (".clickthrough/approvals.yaml", "approvals:\n- flow: F001\n"),
+            "bugs edited": (".clickthrough/bugs.yaml", "bugs:\n- id: B1\n"),
+            "flow definition edited": (".clickthrough/flows.yaml",
+                                       "flows:\n- id: F001\n  test_file: clickthrough-tests/other.spec.js\n"
+                                       "  status: pass\n"),
+            "flow added": (".clickthrough/flows.yaml", "flows:\n- id: F001\n  test_file: "
+                           "clickthrough-tests/f001.spec.js\n  status: pass\n- id: F002\n"),
+            "test edited": ("clickthrough-tests/f001.spec.js", "// weakened\n"),
+            "helper added": ("clickthrough-tests/helpers/login.js", "// new\n"),
+        }
+        for name, (rel, text) in changes.items():
+            with self.subTest(name):
+                self.write(rel, text)
+                code, out, err = self.run_main("status")
+                self.assertEqual(code, 1, err)
+                self.assertIn("uncommitted changes", err)
+                self.assertIn(rel, err)
+                self.assertIn("approvals, bugs, flow definitions or tests", err)
+                self.assertEqual(out, "")
+                code, out, _ = self.run_main("status", "--allow-mismatch")
+                self.assertEqual(code, 0)
+                self.assertNotIn('"state": "success"', out)
+                git(self.project, "reset", "-q", "--hard", "HEAD")
+                git(self.project, "clean", "-qfd")
+        for rel in (".clickthrough/approvals.yaml", "clickthrough-tests/f001.spec.js"):
+            with self.subTest(deleted=rel):
+                os.remove(os.path.join(self.project, rel))
+                self.assertEqual(self.run_main("status")[0], 1)
+                git(self.project, "reset", "-q", "--hard", "HEAD")
+        with self.subTest("staged only"):
+            self.write(".clickthrough/approvals.yaml", "approvals:\n- flow: F001\n")
+            git(self.project, "add", "-A")
+            self.assertEqual(self.run_main("status")[0], 1)
+
+    def test_run_output_and_receipt_fields_still_do_not_refuse(self):
+        # What a run leaves behind is not policy: its output folder, the result fields it writes into
+        # flows.yaml, and tool output in the tests folder that Git does not track.
+        self.commit_audit_files()
+        self.write(".clickthrough/flows.yaml",
+                   "# a comment\nflows:\n- id: F001\n  test_file: clickthrough-tests/f001.spec.js\n  status: fail\n"
+                   "  finding: broke\n  last_run:\n    result: .clickthrough/runs/r1/missing.json\n")
+        self.write(".clickthrough/runs/r1/output.txt", "x\n")
+        self.write(".clickthrough/check.json", "{}\n")
+        self.write("clickthrough-tests/__pycache__/h.cpython-313.pyc", "x\n")
+        self.write("clickthrough-tests/test-results/trace.zip", "x\n")
+        self.assertEqual(GH.uncommitted_product_changes(self.project), [])
+
     def test_allow_mismatch_posts_a_non_pass_that_says_so(self):
         with open(os.path.join(self.project, "app.txt"), "a") as handle:
             handle.write("changed\n")
@@ -698,6 +767,10 @@ class TreeBindingTests(Fixture):
         self.assertIn("receipt fingerprint", err)
 
     def test_receipt_for_this_tree_is_accepted(self):
+        # The flow is committed first: an uncommitted new flow is a policy change (see the audit policy tests);
+        # the receipt the run writes into it (`last_run`) is bookkeeping and may stay uncommitted.
+        self.write(".clickthrough/flows.yaml", "flows:\n- id: F001\n")
+        git(self.project, "commit", "-q", "-am", "flow")
         current = GH.identity(self.project)["product_sha256"]
         runs = os.path.join(self.project, ".clickthrough", "runs", "r1")
         os.makedirs(runs)
