@@ -109,7 +109,8 @@ protected byte for byte. `flows.yaml` is protected too, by content:
 `ct-guard.py` lets a change through only when it sets what a run writes (for an
 existing flow, its `last_run` and `finding`, and its `status` when the new
 status is `pass` or `fail`), so a pull request that commits rerun results
-passes the guard. Any other change is a protected change: a flow added,
+passes the guard. Values are compared by type as well as content (`true` is
+not `1`, `0` is not `false`). Any other change is a protected change: a flow added,
 removed or reordered, a step, expectation, priority, target or any other flow
 field, a status set by hand to anything but `pass` or `fail`, an excluded
 surface or area, and everything else outside `flows`. A `flows.yaml` the guard

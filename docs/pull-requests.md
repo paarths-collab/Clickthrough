@@ -158,7 +158,11 @@ What it does:
    `ct.py run --update`, `ct.py record --update` or `ct-repeat.py --record`
    writes is not flagged: for an existing flow, its `last_run` and `finding`,
    and its `status` when the new status is `pass` or `fail`. Comments, layout
-   and key order are not compared. Everything else is listed as a change of
+   and key order are not compared. Values are compared by type as well as
+   content, the way the probes and the runner read them: `true` and `1`, `0`
+   and `false`, or `2` and `2.0` are different, so an expected JSON value
+   changed from `true` to `1`, or `read_only: 1` changed to `read_only: true`,
+   is a change. Everything else is listed as a change of
    `flows.yaml`, with the reason: a flow added, removed or reordered; any other
    flow field (steps and what each should show, `persisted`, priority, target,
    test file, probes, failure class); a status set by hand to `untested`,
