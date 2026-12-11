@@ -3,10 +3,12 @@
 The saved scorecard contains exploratory runs and one small pilot cohort, not
 evidence of a recall gain. The hard demo's earlier baseline and treatment both
 found 25/25 planted issues. They used different commit IDs, and the notes record
-prompt/triggering limitations. In the pilot cohort (two headless runs per
-condition) both conditions found 24 or 25 of 25 and the pack cost about three
-times the tokens; [benchmark results](benchmark-results.md) has the numbers and
-what would have to be run to learn more.
+prompt/triggering limitations. The pilot cohort (four headless runs, two per
+condition) is not a comparison: neither skills run executed the procedure (no
+flows run, no receipts, no gate), so `ct-benchmark.py` leaves both out. Both
+conditions found 24 or 25 of 25, and the skills runs used about three times the
+tokens; [benchmark results](benchmark-results.md) has the numbers and what would
+have to be run to learn more.
 
 Cost so far: the baseline run took 12 minutes and 192,969 tokens, the skills
 run 49 minutes and 478,810 tokens. That is one run each, on different product
@@ -37,13 +39,25 @@ and, for the skills condition, pack revision (the `pack_revision` column; the
 baseline has no pack). Skills runs of different pack revisions are separate
 cohorts and are never pooled. A blank revision, as in every row recorded before
 the column existed, is reported as "pack revision unknown" and is not
-comparable. It reports medians, cost per confirmed issue (tokens and minutes
-per found or extra real issue) and, for repeat audits, totals of regressions
-caught and missed, false alarms and wrong verdicts. First audits (`audit_index`
+comparable. It reports medians, cost per confirmed issue (tokens, minutes and
+`cost_usd` dollars per found or extra real issue) and, for repeat audits, totals
+of regressions caught and missed, false alarms, dollars and wrong verdicts. A
+blank `false_alarms` means the extra claims were not checked: precision and the
+false-alarm total are then unknown (null), not computed as if it were 0. A blank
+`cost_usd` makes the dollar total null. When only some runs of a condition
+leave `false_alarms` or `cost_usd` blank, that condition's median of the column
+(and of precision or dollars per confirmed issue) is withheld and listed under
+`median_unknown`, rather than taken from the checked runs alone. First audits (`audit_index`
 1 or blank) and repeat audits are listed separately and never pooled.
 
+A skills run counts only when it shows that the treatment ran the procedure:
+`flows_listed` and `flows_run` above 0, `receipts` yes, and `gate_ran` yes
+(`ct-check.py --require-ready` ran) or a `gate_not_run_reason`. Other skills
+runs are left out of the cohort's numbers and listed under `excluded_runs` with
+the reasons.
+
 It labels a cohort as not comparison-ready, and says why, when it has fewer than
-two runs per condition, unequal or (for repeat audits) unrecorded budgets,
+two runs per condition (counting only skills runs that ran the procedure), unequal or (for repeat audits) unrecorded budgets,
 unequal or missing `prior_run` (both conditions must get the same prior report),
 or an unknown pack revision. Repeat cohorts are marked `measurement: true` only
 when their change set is listed as held-out in
@@ -55,7 +69,9 @@ totals.
 A scorecard row that contradicts itself stops the summary with exit code 2 and
 the run id: `found` above `truth_total`, `missed` other than `truth_total -
 found`, `found_with_evidence` above `found`, `wrong_ready` not yes or no, or
-`condition` not baseline or skills. Blank numbers stay unknown, not zero.
+`condition` not baseline or skills, `receipts` or `gate_ran` other than yes, no
+or blank, or `flows_run` above `flows_listed`. Blank numbers stay unknown, not
+zero.
 
 ## Repeat audits
 

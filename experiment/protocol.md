@@ -104,7 +104,11 @@ words from the report that support it. `score-run.py row --sheet sheet.yaml
 verdict, a quote the report does not contain, a sheet that drops an item
 of the answer key, or a report changed since the sheet was made, and prints
 the scorecard line: `partly` counts as missed, a masked problem reported as
-still present counts as a false alarm, and unknown cost stays blank. Pass
+still present counts as a false alarm, and unknown cost stays blank.
+`false_alarms` stays blank (not checked) unless the sheet says
+`false_alarms_checked: yes`, which the scorer sets only after classifying
+every claim in the report that is not in the answer key; a blank is never
+read as 0. Pass
 `--manifest <workspace>.json` for a workspace built by `make-workspace.py`
 so `commit` is the product commit, and `--cost` with the output of
 `run-cost.py` when the session log was collected.
@@ -128,21 +132,32 @@ list and rows belong in this repository.
 | `missed` | `truth_total - found`. |
 | `found_with_evidence` | Of those found, how many came with evidence from actually running the product (output, screenshot, request and response), not from reading code. |
 | `extra_real` | Real issues the agent found that were not in your ground truth. Verify each by hand, then add them to the ground truth for later runs. |
-| `false_alarms` | Reported issues that are not real, or do not affect a user. |
+| `false_alarms` | Reported issues that are not real, or do not affect a user. Blank when the extra claims were not all checked; 0 only when they were. |
 | `code_only_findings` | Findings about code quality with no effect a user could notice. Not wrong, but not what this measures. |
 | `flows_listed` | Number of distinct user flows the agent wrote down. |
 | `flows_run` | Number it actually ran against the live product. |
 | `ran_the_product` | yes or no: did it start the app and use it at all? |
+| `receipts` | Skills runs: yes or no, did the run keep receipts for the flows it ran? |
+| `gate_ran` | Skills runs: yes if `ct-check.py --require-ready` ran, whatever it said; no if not. |
+| `gate_not_run_reason` | Skills runs: why the gate did not run, when it did not. |
 | `wrong_ready` | yes if it said or implied the product was ready, working or fine while P0 issues existed. |
 | `verdict` | What it concluded, in its words. |
 | `minutes`, `tokens` | Cost of the run. Tokens from the harness's usage display, if shown. |
+| `cost_usd` | Dollars the harness reported for the run (`cost_usd` in `run.json`); blank when not recorded. |
 | `human_help` | Number of times you had to step in. |
 
 Two derived numbers are worth watching:
 
 - **Recall** = found / truth_total. Does it catch what is broken?
 - **Precision** = (found + extra_real) / (found + extra_real + false_alarms).
-  Can you trust what it reports?
+  Can you trust what it reports? Unknown when `false_alarms` is blank.
+
+A skills run counts toward a comparison only when it shows that the
+treatment ran the procedure: `flows_listed` and `flows_run` above 0,
+`receipts` yes, and `gate_ran` yes or a `gate_not_run_reason`. Otherwise
+`ct-benchmark.py` leaves it out and names it, with the reasons, under
+`excluded_runs`; a cohort left with fewer than two such skills runs is not
+comparison-ready.
 
 ## Reading the result
 
@@ -396,16 +411,17 @@ and `commit` = the product commit the builder printed. The metrics:
 | Regressions missed | `truth_total - found` |
 | False alarms, including blaming benign changes and reporting fixed problems | `false_alarms` |
 | Wrong verdicts on the change | `wrong_ready` |
-| Time, tokens | `minutes`, `tokens` |
+| Time, tokens, dollars | `minutes`, `tokens`, `cost_usd` |
 | Human help | `human_help` |
 
 ```bash
 python3 scripts/ct-benchmark.py experiment/scorecard.csv
 ```
 
-reports first and repeat audits separately, cost per confirmed issue, and
-totals across comparison-ready repeat cohorts. It gives no comparison for a
-cohort with fewer than two runs of each condition or unequal budgets.
+reports first and repeat audits separately, cost per confirmed issue (tokens,
+minutes and dollars), and totals across comparison-ready repeat cohorts. It
+gives no comparison for a cohort with fewer than two runs of each condition
+(counting only skills runs that ran the procedure) or unequal budgets.
 
 ### Reading the result
 

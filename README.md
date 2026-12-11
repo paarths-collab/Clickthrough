@@ -199,10 +199,10 @@ Raw recordings stay private and Git-ignored. Share reviewed sanitized exports.
 The recorded hard-demo baseline and treatment both found 25/25 planted issues;
 the treatment produced a reusable flow/test record at higher initial cost. These
 exploratory runs do not establish a detection improvement. The benchmark tooling
-requires repeated comparable cohorts before presenting a comparison. The first
-such cohort, a small headless pilot, shows no measured gain: both conditions
-found 24 or 25 of 25, and the pack cost about three times the tokens. See
-[benchmark results](docs/benchmark-results.md).
+requires repeated comparable cohorts before presenting a comparison, and there
+is none yet. A small headless pilot (4 runs, 2 per condition) is not one: the
+treatment did not execute the procedure (no flows run, no receipts, no gate), so
+no comparison is claimed. See [benchmark results](docs/benchmark-results.md).
 
 ## License
 

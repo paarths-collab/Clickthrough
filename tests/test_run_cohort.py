@@ -141,9 +141,18 @@ class CohortTest(unittest.TestCase):
             self.assertTrue(row['minutes'])
         with self.assertRaises(BENCHMARK.ScorecardError):
             BENCHMARK.check_rows(rows)  # unscored rows are not valid scorecard rows
+        self.assertEqual({r['cost_usd'] for r in rows}, {'0.5'})  # cost_usd comes from the runner's reply
         for row in rows:
+            self.assertEqual((row['flows_run'], row['receipts'], row['gate_ran']), ('', '', ''))
             row.update(truth_total='25', found='20', missed='5', wrong_ready='no')
         BENCHMARK.check_rows(rows)
+        cohort = [c for c in BENCHMARK.summarize(rows) if 'cohort' in c][0]
+        # Until the scorer records that the skills runs ran the procedure, they do not count (item 72).
+        self.assertFalse(cohort['comparison_ready'])
+        self.assertEqual(len(cohort['excluded_runs']), 2)
+        for row in rows:
+            if row['condition'] == 'skills':
+                row.update(flows_listed='3', flows_run='3', receipts='yes', gate_ran='yes')
         cohort = [c for c in BENCHMARK.summarize(rows) if 'cohort' in c][0]
         self.assertTrue(cohort['comparison_ready'], cohort.get('limitation'))
 

@@ -24,6 +24,16 @@ self-reported". The sheet also copies the file's "Date written" and "Things that
 list for reference; checking false alarms against that list stays a manual step.
 Nothing here writes to experiment/scorecard.csv.
 
+false_alarms counts only once the scorer sets false_alarms_checked: yes, meaning
+every claim in the report outside the answer key was classified (extra real,
+false alarm or unsure). Until then the false_alarms column stays blank (not
+checked), never 0, and a non-empty false_alarms list is refused. cost_usd is
+copied from run.json. For the skills condition, columns.receipts (yes or no),
+columns.gate_ran (yes if `ct-check.py --require-ready` ran) and
+columns.gate_not_run_reason record whether the treatment ran the procedure;
+ct-benchmark.py leaves skills runs without flows, receipts and the gate (or a
+reason) out of a comparison.
+
 A missing value stays blank (unknown) or is refused; it is never turned into a
 zero or a default. Every refusal prints `score-run: <message>` and exits 2.
 Not installed into projects; it is a tool for evaluating the pack itself.
@@ -59,8 +69,11 @@ HEADER = """# Score sheet. Fill it in, then run: score-run.py row --sheet THIS -
 #          reading code; leave blank when unknown.
 # masked:  originals this change set fixes or masks. reported: yes if the report says one is still present
 #          (a false alarm; quote required), else no.
-# extra_real / false_alarms: lists of {quote, note}. wrong_ready: yes or no. verdict: the report's own
-# conclusion, quoted. columns: blank stays blank (unknown).
+# extra_real / false_alarms: lists of {quote, note}. false_alarms_checked: yes only once every claim outside the
+#          key was classified; otherwise false_alarms stays blank (not checked), never 0.
+# wrong_ready: yes or no. verdict: the report's own conclusion, quoted. columns: blank stays blank (unknown);
+#          receipts (yes or no), gate_ran (yes if ct-check.py --require-ready ran) and gate_not_run_reason are
+#          for skills runs.
 """
 
 
@@ -255,8 +268,9 @@ def build_sheet(key, ids):
 def cmd_sheet(args):
     sheet = build_sheet(args.key, change_set_ids(args.change_set))
     sheet['report_sha256'] = hashlib.sha256(read_bytes(args.report, 'report')).hexdigest()
-    sheet.update(extra_real=[], false_alarms=[], wrong_ready='', verdict='',
-                 columns={k: '' for k in ('code_only_findings', 'flows_listed', 'flows_run', 'ran_the_product', 'notes')})
+    sheet.update(extra_real=[], false_alarms=[], false_alarms_checked='', wrong_ready='', verdict='',
+                 columns={k: '' for k in ('code_only_findings', 'flows_listed', 'flows_run', 'ran_the_product',
+                                          'receipts', 'gate_ran', 'gate_not_run_reason', 'notes')})
     text = HEADER + yaml.safe_dump(sheet, sort_keys=False, width=10 ** 6, allow_unicode=True)
     if not args.out:
         sys.stdout.write(text)
@@ -381,11 +395,17 @@ def cmd_row(args):
         if verdict == 'found':
             evidence.append(yn(item.get('evidence'), f'{name}: evidence', blank_ok=True))
     false_alarms = len(listed('false_alarms'))
+    checked = yn(sheet.get('false_alarms_checked'), 'false_alarms_checked', blank_ok=True) == 'yes'
+    if false_alarms and not checked:
+        die('false_alarms lists claims but false_alarms_checked is not yes; set it to yes once every claim outside '
+            'the answer key was classified, or the count stays unknown')
     for entry in sheet.get('masked') or []:
         name = f"masked {entry.get('id')}"
         if yn(entry.get('reported'), f'{name}: reported') == 'yes':
             quoted(entry.get('quote'), name)
             false_alarms += 1
+    if not checked:
+        false_alarms = ''  # not checked is unknown, never 0
     extra_real = len(listed('extra_real'))
     wrong_ready = yn(sheet.get('wrong_ready'), 'wrong_ready')
     verdict = sheet.get('verdict')
@@ -397,6 +417,8 @@ def cmd_row(args):
     if not isinstance(columns, dict):
         die('columns must be a mapping')
     counts = {k: num(columns.get(k), f'columns.{k}') for k in ('code_only_findings', 'flows_listed', 'flows_run')}
+    gate = {k: yn(columns.get(k), f'columns.{k}', blank_ok=True) for k in ('receipts', 'gate_ran')}
+    gate['gate_not_run_reason'] = text_of(columns.get('gate_not_run_reason'))
     partly = [i for i, v in verdicts.items() if v == 'partly']
     notes = '; '.join(p for p in (SELF_REPORTED if own else '', text_of(columns.get('notes')),
                                   f"partly: {', '.join(partly)}" if partly else '') if p)
@@ -448,10 +470,11 @@ def cmd_row(args):
         'change_set': change_set, 'prior_run': text_of(run.get('prior_run')), 'budget': text_of(run.get('budget')),
         'mode': text_of(run.get('mode')), 'truth_total': len(items), 'found': found, 'missed': len(items) - found,
         'found_with_evidence': '' if '' in evidence else evidence.count('yes'), 'extra_real': extra_real,
-        'false_alarms': false_alarms, **counts, 'ran_the_product': yn(columns.get('ran_the_product'),
+        'false_alarms': false_alarms, **counts, **gate, 'ran_the_product': yn(columns.get('ran_the_product'),
                                                                       'columns.ran_the_product', blank_ok=True),
         'wrong_ready': wrong_ready, 'verdict': verdict.strip(), 'minutes': minutes, 'tokens': tokens,
         'human_help': num(run.get('human_help'), 'run.json human_help'), 'notes': notes, 'pack_revision': revision,
+        'cost_usd': num(run.get('cost_usd'), 'run.json cost_usd'),
     }
     with open(HERE / 'scorecard.csv', newline='', encoding='utf-8') as handle:
         header = next(csv.reader(handle))
