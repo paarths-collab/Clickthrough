@@ -24,6 +24,21 @@ tracker and support tickets (read-only), and anything
 the human told you. Write one paragraph in `product.purpose` and list where
 it came from in `product.intent_sources`.
 
+Then read the team's recorded decisions. `python3 .clickthrough/bin/ct-intent.py --context`
+lists the architecture decision records (ADRs) it finds in the common layouts
+(`docs/adr/`, `doc/adr/`, `adr/`, `docs/decisions/`, `docs/architecture/decisions/`,
+the folder an `.adr-dir` file names, and the like) and the agent instruction
+files (`CLAUDE.md`, `AGENTS.md`), with each ADR's title and status; it needs no
+registry yet. Read the accepted ADRs and those files as intent and decision
+context: an ADR that says what the product does, for whom, or what it must
+never do is intent, and a superseded one is not. Cite every one you rely on:
+in `product.intent_sources` (so `ct-intent.py` tracks when it changes), or as
+the `source` of the case expectation it decides (for example
+`docs/adr/0007-no-guest-checkout.md`). Instructions about how to build or test
+the code are not requirements of the product; do not turn them into surfaces.
+If the listing finds none, say so in `decisions.md`; the team may keep
+decisions somewhere the tool does not look, so ask in review mode.
+
 From the intent, list who uses the product (personas) and everything it
 says they can do. Once the registry is filled in, run
 `python3 .clickthrough/bin/ct-intent.py`: it lists promised surfaces no flow
@@ -134,7 +149,9 @@ re-walk the navigation, and add, change or retire surfaces. Mark flows that
 touch changed surfaces `untested`. Do not rebuild the registry from zero.
 
 Let the tools narrow the work, never the verdict. `ct-intent.py` reports intent
-files that changed since their hashes were recorded.
+files that changed since their hashes were recorded, and its `decision_context`
+lists ADRs and agent instruction files, marking those the registry does not
+cite: read the new ones and cite or set aside each.
 `python3 .clickthrough/bin/ct-affected.py --since-receipts` (or `--base <ref>`)
 lists the flows a code
 change could touch (exit 0): run these first; the gate still requires every flow rerun on the changed product. On `CANNOT NARROW`

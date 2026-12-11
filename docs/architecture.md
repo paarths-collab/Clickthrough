@@ -31,8 +31,12 @@ Durable "why" has no register of its own. Intended behaviour lives in case cards
 (`expectation` and `source`) pinned by `ct-approve.py`, and the flows that run it
 check it. Paths that need more review live in `.clickthrough/risk.yaml` rules with
 a `why` (`scripts/ct-risk.py`). Architectural decisions live in the team's ADRs or
-`CLAUDE.md`, which the pack reads as context but cannot check. A run's
-`decisions.md` is a work log, pruned with the run.
+`CLAUDE.md` / `AGENTS.md`: `scripts/ct-intent.py` (`--context`, and the
+`decision_context` of its report) lists the ADRs found in common layouts and
+those files, and whether the registry cites each; `ct-discover` and `ct-run` read
+them as context and cite them, but nothing checks them against the product. A
+run's `decisions.md` is a work log, pruned with the run, so a priority change or
+judgment that must last is also written in the case card or an ADR.
 
 | File | What it does |
 |---|---|

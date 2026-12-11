@@ -18,6 +18,7 @@ fast test_ct_evals
 fast test_ct_export
 fast test_ct_identity_submodule
 fast test_ct_intent
+fast test_ct_intent_context
 fast test_ct_inventory
 fast test_ct_inventory_review
 fast test_ct_mcp_wording

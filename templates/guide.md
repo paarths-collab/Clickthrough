@@ -257,8 +257,15 @@ to work out which steps a cheaper model can follow.
 in three places: intended behaviour in case cards (`expectation` with a
 `source`) approved with `ct-approve.py`; "this path needs more review" in
 `.clickthrough/risk.yaml` rules with a `why` (`docs/risk.md`); architectural
-decisions in the team's ADRs or `CLAUDE.md`, which the pack reads as context
-but cannot check.
+decisions in the team's ADRs or `CLAUDE.md` / `AGENTS.md`. `ct-intent.py --context`
+lists the ADRs it finds in common layouts (`docs/adr/`, `doc/adr/`, `adr/`,
+`docs/decisions/`, ...) and those files, and marks the ones the registry does
+not cite; `ct-discover` and `ct-run` read them as intent and decision context
+and cite the ones they rely on in `product.intent_sources` or a case `source`.
+The pack lists and cites them but cannot check them against the product. A
+judgment a later run must keep (a changed priority, an expectation chosen
+because the intent was silent) goes in the case card (`source`, `notes:`) or an
+ADR, not only in `decisions.md`.
 
 ## Statuses
 

@@ -27,7 +27,11 @@ Two rules hold in every mode, with or without a human watching:
   checklist below. Do it; do not skip ahead, do not swap in your own plan.
   When a step cannot be done (a tool is denied, the product will not start,
   the budget says stop), record why in `decisions.md` and follow what the
-  step says to do in that case. A step that says "stop" moves you straight to
+  step says to do in that case. `decisions.md` is pruned with the run: a
+  judgment a later run must keep (a changed priority, an expectation you
+  chose because the intent was silent) also goes where it lasts, in the case
+  card (the expectation's `source`, or a `notes:` line) or in an ADR the team
+  keeps, and the report names where. A step that says "stop" moves you straight to
   "Finishing".
 - **You may not end the session without the gate.** Your last command before
   the final answer is
@@ -175,7 +179,12 @@ the first unchecked line.
    The scope never shrinks: every flow is still tested, over as many
    sessions as it takes.
 5. **Read `.clickthrough/flows.yaml`.** If it already has content, continue from
-   what is not done. Do not start again from nothing. When the human states
+   what is not done. Do not start again from nothing. Read the team's decision
+   context too: `python3 .clickthrough/bin/ct-intent.py --context` lists the
+   ADRs (`docs/adr/`, `doc/adr/`, `adr/`, `docs/decisions/` and other common
+   layouts) and `CLAUDE.md` / `AGENTS.md`. Treat them as intent and decision
+   context and cite the ones you rely on as sources (`product.intent_sources`,
+   or a case's `source`), as `ct-discover` describes. When the human states
    how something should behave, record it as a case expectation with
    `source: "described by <role>"` and ask them to approve it (`ct-cases`,
    `ct-approve.py cases`). A flow that contradicts an approved expectation is a
