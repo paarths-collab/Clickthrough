@@ -637,7 +637,8 @@ a denied folder that holds the workspace is denied to the Read tool entry by
 entry. The protocol's inline reference
 runner, which waited for ever in that case, is replaced by it, and the protocol
 says how a headless run differs from an interactive session.
-The first comparable benchmark cohort, a headless pilot on the hard demo with
-two runs per condition, is in `experiment/scorecard.csv` and
-`docs/benchmark-results.md`. It shows no measured gain: both conditions found
-24 or 25 of 25 planted problems, and the pack cost about three times the tokens.
+A headless benchmark pilot on the hard demo with two runs per condition is in
+`experiment/scorecard.csv` and `docs/benchmark-results.md`. It is not a
+comparison-ready cohort: the treatment did not execute the procedure (both
+skills runs ran no flows, kept no receipts and did not run the gate), so
+`ct-benchmark.py` leaves the skills runs out and no comparison is claimed.
