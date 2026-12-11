@@ -120,7 +120,7 @@ whole list. The guides are in the Clickthrough repository's `docs/` folder; only
 | `ct-prune.py` | list or delete old runs (run `ct-history.py snapshot` first) | `docs/retention.md` |
 | `ct-complaint.py new\|check` | start a complaint record; check its outcome against the receipts (`ct-repro`) | `docs/complaints.md` |
 | `ct-dashboard.py`, `ct-summary.py` | one-page view; pull-request summary | `docs/dashboard.md`, `docs/pull-requests.md` |
-| `ct-github.py status\|check\|comment` | post the gate's verdict on a commit or pull request; prints the request unless `--send`, and refuses when product files differ from HEAD or a receipt is for another tree | `docs/github-checks.md` |
+| `ct-github.py status\|check\|comment` | post the gate's verdict on a commit or pull request; prints the request unless `--send`, and refuses when product files, approvals, bugs, case cards, flow definitions or tests differ from HEAD or a receipt is for another tree | `docs/github-checks.md` |
 | `ct.py init\|check\|verify` | configured browser journeys: faults, accessibility, several people, clock | `docs/quickstart.md`, `docs/multi-user.md` |
 | `ct-visual.py baseline\|compare` | journey screenshots against baselines a person approved; only "same" passes, and a "changed" step needs a person to judge | `docs/visual-checks.md` |
 | `ct-guard.py` | flag edits to reviewed test paths against a trusted base | `docs/quickstart.md` |

@@ -528,6 +528,18 @@ class SubfolderProjectTests(unittest.TestCase):
         self.assertEqual(sorted(GH.uncommitted_product_changes(self.project)),
                          [".clickthrough/approvals.yaml", "clickthrough-tests/a.spec.js"])
 
+    def test_hidden_changes_are_read_relative_to_the_project(self):
+        # Ignored and index-flagged files are compared with HEAD from the project folder, not the repository root.
+        self.write(".gitignore", "*.yaml\n!flows.yaml\n")
+        git(self.repo, "add", ".gitignore")
+        git(self.repo, "commit", "-q", "-m", "ignore")
+        self.write("app/.clickthrough/approvals.yaml", "approvals: []\n")
+        git(self.repo, "update-index", "--skip-worktree", "app/app.txt", "other.txt")
+        self.write("app/app.txt", "edited\n")
+        self.write("other.txt", "edited outside the project\n")
+        self.assertEqual(sorted(GH.uncommitted_product_changes(self.project)),
+                         [".clickthrough/approvals.yaml", "app.txt"])
+
     def test_a_tracked_tool_cache_file_in_the_project_is_product(self):
         self.write("app/src/__pycache__/m.pyc", "edited\n")
         self.assertEqual(GH.uncommitted_product_changes(self.project), ["src/__pycache__/m.pyc"])
@@ -691,6 +703,123 @@ class TreeBindingTests(Fixture):
         self.write("clickthrough-tests/__pycache__/h.cpython-313.pyc", "x\n")
         self.write("clickthrough-tests/test-results/trace.zip", "x\n")
         self.assertEqual(GH.uncommitted_product_changes(self.project), [])
+
+    def assert_policy_refusal(self, rel):
+        code, out, err = self.run_main("status")
+        self.assertEqual(code, 1, err)
+        self.assertIn("uncommitted changes", err)
+        self.assertIn(rel, err)
+        self.assertNotIn('"state": "success"', out)
+
+    def reset(self):
+        git(self.project, "reset", "-q", "--hard", "HEAD")
+        git(self.project, "clean", "-qfdx")
+
+    def commit_flow(self, test_file):
+        self.write(".clickthrough/flows.yaml", "flows:\n- id: F001\n  test_file: %s\n  status: pass\n" % test_file)
+        git(self.project, "add", "-A")
+        git(self.project, "commit", "-q", "-m", "flow")
+
+    def test_an_untracked_test_in_a_folder_named_like_build_output_refuses(self):
+        # Review of items 58, 90, bypass 1: only caches and report folders are untracked run output in the tests
+        # folders; a folder named build, dist, coverage or venv can hold a test, and a flow's test_file always
+        # counts.
+        for folder in ("build", "dist", "coverage", "venv", ".venv", "node_modules"):
+            with self.subTest(folder):
+                rel = "clickthrough-tests/%s/f001.spec.js" % folder
+                self.commit_flow(rel)
+                self.write(rel, "// never committed\n")
+                self.assert_policy_refusal(rel)
+                self.reset()
+        with self.subTest("unnamed helper in dist/"):
+            self.write("clickthrough-tests/dist/helper.js", "// new\n")
+            self.assert_policy_refusal("clickthrough-tests/dist/helper.js")
+            self.reset()
+
+    def test_a_test_or_helper_kept_in_another_audit_folder_counts(self):
+        # Bypass 2: a test_file in .claude/ or .clickthrough/, a helper there that a receipt says the test
+        # reached, and a case card.
+        for rel in (".claude/tests/f001.spec.js", ".clickthrough/tests/f001.spec.js", ".agents/f001.spec.js",
+                    ".userflow/f001.spec.js"):
+            with self.subTest(rel):
+                self.commit_flow(rel)
+                self.write(rel, "// never committed\n")
+                self.assert_policy_refusal(rel)
+                self.reset()
+        with self.subTest("committed test file edited"):
+            self.commit_flow(".claude/tests/f001.spec.js")
+            self.write(".claude/tests/f001.spec.js", "// committed\n")
+            git(self.project, "add", "-A")
+            git(self.project, "commit", "-q", "-m", "test")
+            self.write(".claude/tests/f001.spec.js", "// weakened\n")
+            self.assert_policy_refusal(".claude/tests/f001.spec.js")
+            self.reset()
+        with self.subTest("helper a receipt records"):
+            self.commit_flow("clickthrough-tests/f001.spec.js")
+            self.write("clickthrough-tests/f001.spec.js", "// test\n")
+            git(self.project, "add", "-A")
+            git(self.project, "commit", "-q", "-m", "test")
+            receipt = {"version": 1, "product_sha256": GH.identity(self.project)["product_sha256"],
+                       "test_imports": {".clickthrough/helpers/login.js": "0" * 64, "app.txt": "0" * 64}}
+            self.write(".clickthrough/runs/r1/result.json", json.dumps(receipt))
+            self.write(".clickthrough/flows.yaml", "flows:\n- id: F001\n  test_file: clickthrough-tests/f001.spec.js\n"
+                       "  status: pass\n  last_run:\n    result: .clickthrough/runs/r1/result.json\n")
+            self.write(".clickthrough/helpers/login.js", "// never committed\n")
+            self.assert_policy_refusal(".clickthrough/helpers/login.js")
+            git(self.project, "add", ".clickthrough/helpers/login.js")
+            git(self.project, "commit", "-q", "-m", "helper")
+            self.assertEqual(self.run_main("status")[0], 0)   # committed: the receipt and its run output may stay
+            self.write(".clickthrough/helpers/login.js", "// edited\n")
+            self.assert_policy_refusal(".clickthrough/helpers/login.js")
+            self.reset()
+        with self.subTest("case card"):
+            self.write(".clickthrough/cases/S1.yaml", "id: S1\n")
+            self.assert_policy_refusal(".clickthrough/cases/S1.yaml")
+            self.reset()
+
+    def test_ignored_policy_files_and_helpers_count(self):
+        # Bypass 3: `git status` never lists an ignored file, but the checker and the test still read it.
+        self.commit_audit_files()
+        self.write(".gitignore", ".clickthrough/*.yaml\n!.clickthrough/flows.yaml\nclickthrough-tests/*.local.js\n"
+                   "clickthrough-tests/stack/env.test\nclickthrough-tests/node_modules/\n")
+        git(self.project, "rm", "-q", "--cached", ".clickthrough/approvals.yaml", ".clickthrough/bugs.yaml")
+        os.remove(os.path.join(self.project, ".clickthrough/approvals.yaml"))
+        os.remove(os.path.join(self.project, ".clickthrough/bugs.yaml"))
+        git(self.project, "add", "-A")
+        git(self.project, "commit", "-q", "-m", "ignore the policy files")
+        # What a run and the local setup leave in ignored places does not count.
+        self.write("clickthrough-tests/stack/env.test", "export CT_PASSWORD=x\n")
+        self.write("clickthrough-tests/node_modules/pkg/index.js", "// installed\n")
+        self.assertEqual(self.run_main("status")[0], 0)
+        for rel, text in ((".clickthrough/approvals.yaml", "approvals:\n- flow: F001\n"),
+                          (".clickthrough/bugs.yaml", "bugs: []\n"),
+                          ("clickthrough-tests/helper.local.js", "// read by the test\n")):
+            with self.subTest(rel):
+                self.write(rel, text)
+                self.assertEqual(git(self.project, "status", "--porcelain"), "")
+                self.assert_policy_refusal(rel)
+                os.remove(os.path.join(self.project, rel))
+
+    def test_index_flags_do_not_hide_a_change(self):
+        # Bypass 4: skip-worktree or assume-unchanged hides an edit from `git status`; the content is compared
+        # with HEAD's.
+        self.commit_audit_files()
+        for flag in ("--skip-worktree", "--assume-unchanged"):
+            for rel, text in ((".clickthrough/approvals.yaml", "approvals:\n- flow: F001\n"),
+                              (".clickthrough/bugs.yaml", "bugs:\n- id: B1\n"),
+                              (".clickthrough/flows.yaml", "flows:\n- id: F001\n  test_file: x.spec.js\n"),
+                              ("clickthrough-tests/f001.spec.js", "// weakened\n"),
+                              ("app.txt", "changed product\n")):
+                with self.subTest(flag=flag, path=rel):
+                    git(self.project, "update-index", flag, rel)
+                    self.write(rel, text)
+                    self.assertEqual(git(self.project, "status", "--porcelain"), "")
+                    self.assert_policy_refusal(rel)
+                    git(self.project, "update-index", flag.replace("--", "--no-"), rel)
+                    self.reset()
+        with self.subTest("flag on an unchanged file"):
+            git(self.project, "update-index", "--skip-worktree", ".clickthrough/approvals.yaml")
+            self.assertEqual(self.run_main("status")[0], 0)
 
     def test_allow_mismatch_posts_a_non_pass_that_says_so(self):
         with open(os.path.join(self.project, "app.txt"), "a") as handle:
