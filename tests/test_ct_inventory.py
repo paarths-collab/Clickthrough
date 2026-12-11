@@ -1162,6 +1162,46 @@ class TestDynamicEntryPoints(unittest.TestCase):
         flagged = sorted(n["path"] for n in notes if "command name is computed" in n["reason"])
         self.assertEqual(flagged, ["cli.py:5", "cli.py:6"])
 
+    def test_multi_line_subcommand_with_a_literal_name_is_an_item_not_a_scan_limit(self):
+        # black / ruff put a long add_parser call's arguments on their own lines: the name is still a literal.
+        items, notes = scan_project({"cli.py": (
+            "import argparse\n"
+            "sub = argparse.ArgumentParser().add_subparsers()\n"
+            "sub.add_parser(\n"
+            "    \"sync\",\n"
+            "    help=\"Copy the remote state\",\n"
+            ")\n"
+            "sub.add_parser(\n"
+            "    r'purge', help='Delete old rows')\n"
+            "sub.add_parser(name='show')\n"
+            "sub.add_parser(\n"
+            "    \"multi\"\n"
+            "    \"part\",\n"
+            ")\n")})
+        self.assertTrue({("cli", "sync"), ("cli", "purge"), ("cli", "show"), ("cli", "multipart")} <= items, items)
+        self.assertEqual([n for n in notes if "command name is computed" in n["reason"]], [])
+
+    def test_subcommand_name_built_at_run_time_is_a_scan_limit_not_an_item(self):
+        items, notes = scan_project({"cli.py": (
+            "import argparse\n"
+            "sub = argparse.ArgumentParser().add_subparsers()\n"
+            "sub.add_parser(\n"
+            "    name,\n"
+            ")\n"
+            "sub.add_parser(\n"
+            "    f'run-{name}', help='x')\n"
+            "sub.add_parser('pre-' + name)\n"
+            "sub.add_parser(**spec)\n"
+            "text = 'sub.add_parser(name)'\n")})
+        self.assertEqual({what for kind, what in items if kind == "cli"}, set())
+        flagged = sorted(n["path"] for n in notes if "command name is computed" in n["reason"])
+        self.assertEqual(flagged, ["cli.py:3", "cli.py:6", "cli.py:8", "cli.py:9"])
+
+    def test_subcommand_in_a_python_file_that_does_not_parse_is_read_line_by_line(self):
+        items, notes = scan_project({"cli.py": "sub.add_parser('export')\ndef broken(:\n"})
+        self.assertIn(("cli", "export"), items)
+        self.assertEqual([n for n in notes if "command name is computed" in n["reason"]], [])
+
     def test_computed_subcommand_in_a_test_file_is_not_a_scan_limit(self):
         _, notes = scan_project({"tests/test_cli.py": "sub.add_parser(name)\n"})
         self.assertEqual([n for n in notes if "command name is computed" in n["reason"]], [])
