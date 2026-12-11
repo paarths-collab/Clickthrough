@@ -390,8 +390,27 @@ def unseen_failure_acceptance(entry, run_id):
     return {"accepted_by": by.strip(), "reason": reason.strip(), "accepted_on": str(entry.get("accepted_on") or "")}
 
 
+def found_by_running(root, bug):
+    """Why the bug counts as found by running, or None for a bug only traced or read. how_known is what bugs.yaml
+    says now, so a bug relabelled traced or read still counts as run when found_in.run names a run, when it has
+    proof files (a recording of running it), or when a ledger snapshot recorded it as how_known: ran."""
+    how_known = bug.get("how_known")
+    if how_known not in ("traced", "read"):
+        return "how_known: ran"
+    found = bug.get("found_in") if isinstance(bug.get("found_in"), dict) else {}
+    if isinstance(found.get("run"), str) and found["run"].strip():
+        return f"how_known says {how_known}, but found_in.run names run {found['run']!r}"
+    if isinstance(bug.get("proof"), list) and bug["proof"]:
+        return f"how_known says {how_known}, but it has proof files (a recording of running it)"
+    if isinstance(bug.get("id"), str):
+        at = load_history().recorded_as_ran(Path(root), bug["id"])
+        if at:
+            return f"how_known says {how_known}, but the ledger snapshot of {at[:10]} recorded how_known: ran"
+    return None
+
+
 def fix_proof_problem(root, bug_flows, run_id, accept_agent_reported=False, excused=None, fixed_again=False,
-                      found_in_run=None, how_known=None, unseen_accepted=None):
+                      found_in_run=None, ran_because="how_known: ran", unseen_accepted=None):
     """(why fixed_in.run does not prove a serious bug's fix or None, a warning or None).
 
     The run must hold, for one of the bug's flows, a receipt that ct-history.py accepts (live and valid, or in
@@ -403,9 +422,9 @@ def fix_proof_problem(root, bug_flows, run_id, accept_agent_reported=False, excu
     record of a spoiled receipt still counts. Failures a person excused under `flaky` (excused: {flow: keys})
     do not count, and a regression is accepted for a bug that came back and was fixed again (fixed_again).
     The run that found the bug (found_in_run) never proves its fix. When no failure of the flow is on record
-    before the fix, that counts only for a bug traced or read (how_known); for a bug found by running (or with
-    no valid how_known) it counts only with unseen_accepted (unseen_failure_acceptance), and then with a
-    warning."""
+    before the fix, that counts only for a bug traced or read (ran_because None, see found_by_running); for a
+    bug found by running it counts only with unseen_accepted (unseen_failure_acceptance), and then with a
+    warning. Every warning is kept: a bug closed under both acceptances names both."""
     if not isinstance(run_id, str) or not run_id or "/" in run_id or "\\" in run_id or run_id in (".", ".."):
         return NOT_ON_RECORD, None
     if run_id == found_in_run:
@@ -424,7 +443,7 @@ def fix_proof_problem(root, bug_flows, run_id, accept_agent_reported=False, excu
     if not any(f["run_id"] == run_id for f in facts) and not os.path.isfile(
             os.path.join(root, ".clickthrough", "runs", run_id, "run.json")):
         return NOT_ON_RECORD, None
-    reasons, warning = ([] if bug_flows else ["the bug lists no flow"]), None
+    reasons, warnings = ([] if bug_flows else ["the bug lists no flow"]), []
     for fid in bug_flows:
         seq = sorted((f for f in facts if f["flow_id"] == fid), key=history.order)
         passes = [f for f in seq if f["run_id"] == run_id and f["status"] == "pass" and f["evidence_source"] == EXECUTED]
@@ -446,23 +465,25 @@ def fix_proof_problem(root, bug_flows, run_id, accept_agent_reported=False, excu
                 reasons.append(f"{fid}: the only failure before the fix is agent-reported; it counts only "
                                "with --accept-agent-reported")
                 continue
-            warning = (f"fixed_in.run {run_id!r} proves the fix of {fid} only against an agent-reported failure, "
-                       "accepted with --accept-agent-reported")
+            warnings.append(f"fixed_in.run {run_id!r} proves the fix of {fid} only against an agent-reported "
+                            "failure, accepted with --accept-agent-reported")
             continue
-        if verdict == "no_failing_run_before_fix" and how_known not in ("traced", "read"):
+        if verdict == "no_failing_run_before_fix" and ran_because:
             if not unseen_accepted:
                 reasons.append(f"{fid}: {history.BUG_TEXT[verdict]}, but the bug was found by running "
-                               "(how_known: ran), so its test must be seen failing before the fix: record an "
+                               f"({ran_because}), so its test must be seen failing before the fix: record an "
                                "executed failing run of this flow before fixed_in.run, or have a person accept the "
                                f"fix without one under `{UNSEEN_FAILURE}` in {APPROVALS}")
                 continue
-            warning = (f"fixed_in.run {run_id!r} proves the fix of {fid} {UNSEEN_NOTE}, accepted by {unseen_accepted['accepted_by']} ({unseen_accepted['reason']})")
+            warnings.append(f"fixed_in.run {run_id!r} proves the fix of {fid} {UNSEEN_NOTE}, accepted by "
+                            f"{unseen_accepted['accepted_by']} ({unseen_accepted['reason']}); the bug was found by "
+                            f"running ({ran_because})")
             continue
         if verdict in FIX_ACCEPTED or (verdict == "regressed" and fixed_again):
             return None, None
         reasons.append(f"{fid}: {history.BUG_TEXT[verdict]}")
-    if warning:
-        return None, warning
+    if warnings:
+        return None, "; ".join(warnings)
     return ("does not prove the fix (" + "; ".join(reasons) + "); run a flow that shows the fix and name that run"), None
 
 
@@ -1359,7 +1380,7 @@ def main():
                         problem, note = fix_proof_problem(root, b.get("flows") or [], fixed.get("run"),
                                                           args.accept_agent_reported, excused,
                                                           b.get("id") in fixed_again, found.get("run"),
-                                                          b.get("how_known"), unseen)
+                                                          found_by_running(root, b), unseen)
                         if note:
                             warn(f"bug {b.get('id')}: {note}")
                             if unseen and not problem and UNSEEN_NOTE in note:

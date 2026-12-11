@@ -1,5 +1,6 @@
 """ct-history.py: per-flow stability history, bug-fix verification and the pruning-proof ledger."""
 from datetime import datetime, timedelta, timezone
+import importlib.util
 import json
 import os
 import re
@@ -603,6 +604,27 @@ class LedgerTest(HistoryTestCase):
         self.assertIs(record['not_checked'], False)
         self.assertTrue(record['test_support_sha256'] is None
                         or re.fullmatch(r'[0-9a-f]{64}', record['test_support_sha256']), record)
+
+    def test_snapshot_records_how_known_so_a_relabel_is_not_lost(self):
+        # A bug found by running and later relabelled traced was still seen failing (ct-check.py, items 51).
+        self.fx.bugs({'id': 'B1', 'severity': 'high', 'status': 'open', 'how_known': 'ran', 'flows': ['F1']})
+        self.assertTrue(self.fx.run('snapshot', '--json')[1]['bug_severities_recorded'])
+        self.assertEqual(self.ledger()[-1]['bugs'], {'B1': {'severity': 'high', 'status': 'open', 'how_known': 'ran'}})
+        self.fx.bugs({'id': 'B1', 'severity': 'high', 'status': 'fixed', 'how_known': 'traced', 'flows': ['F1']})
+        self.assertTrue(self.fx.run('snapshot', '--json')[1]['bug_severities_recorded'])
+        spec = importlib.util.spec_from_file_location('ct_history_for_test', HISTORY)
+        history = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(history)
+        at = history.recorded_as_ran(self.fx.root, 'B1')
+        self.assertEqual(at, self.ledger()[-2]['snapshot_at'])
+        self.assertIsNone(history.recorded_as_ran(self.fx.root, 'B2'))
+        # A snapshot written before how_known was recorded is still read, and says nothing about it.
+        with open(self.fx.root / '.clickthrough/history.jsonl', 'a') as handle:
+            handle.write(json.dumps({'v': 1, 'kind': 'bugs', 'bugs': {'B3': {'severity': 'high', 'status': 'open'}},
+                                     'snapshot_at': '2026-01-01T00:00:00Z'}) + '\n')
+        self.assertEqual([s['bugs'] for s in history.read_bug_snapshots(self.fx.root)][-1],
+                         {'B3': {'severity': 'high', 'status': 'open'}})
+        self.assertIsNone(history.recorded_as_ran(self.fx.root, 'B3'))
 
     def test_snapshot_never_records_invalid_receipts(self):
         bad = self.fx.receipt('r0', 'F1', 'pass')
