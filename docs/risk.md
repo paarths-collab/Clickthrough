@@ -42,7 +42,8 @@ Exit codes: 0 no rule matched, 1 consequential, 2 CANNOT TELL (no Git, no
 commit or default branch to compare with, nothing matched while HEAD is on the
 default branch, a base that cannot be read, with
 `--since-receipts` no receipt or a receipt whose product state cannot be worked
-out, or unreadable rules or registry) or a usage error.
+out, unreadable or wrongly typed rules or registry, no PyYAML, or a failure of
+`ct-risk.py` itself) or a usage error. Exit 1 always means a rule matched.
 
 ```
 CONSEQUENTIAL CHANGE: 2 file(s) matched 2 rule(s), compared with origin/main (rules: ...)
@@ -66,7 +67,7 @@ not be worked out".
 | `api-contract` | `openapi*.yaml`, `openapi*.yml`, `openapi*.json`, `swagger*.*`, `*.proto`, `*.graphql` | yes |
 | `sensitive-name` | a path segment that is exactly auth, login, session, password, token, permission, role, acl, oauth, sso, payment, billing, invoice, refund, stripe, crypto, erase or gdpr, after splitting on `/ - _ .` (so `tokenizer` and `console` do not match) | yes |
 | `audit-policy` | `.clickthrough/` flows, bugs, coverage, approvals and risk files, case cards, `.clickthrough/bin/**`, `.clickthrough/baselines/**`, `clickthrough-tests/**`, `clickthrough.json` | no |
-| `p0-surface` | a file `ct-affected.py` attributes to a flow with `priority: P0` | no |
+| `p0-surface` | a file `ct-affected.py` attributes to a flow with `priority: P0`; and, also when `ct-affected.py` cannot narrow the change, a file that matches such a flow's surfaces or is its test file, or that such a file may load through any chain of imports (a computed path or a path alias counts as able to load it) | no |
 
 ## Your own rules
 
@@ -86,6 +87,8 @@ disable:
 
 Patterns: `*` and `?` stay inside one folder, `**` crosses folders, `{a,b}` is
 either, and a pattern with no `/` matches the file name in any folder. A
+pattern ending in `/` is a folder and matches everything below it: `src/billing/`
+is that folder, and `billing/` is a folder of that name at any depth. A
 disable needs `reason` and `by` (text, recorded as given). Editing `risk.yaml`
 is itself matched by `audit-policy`.
 
