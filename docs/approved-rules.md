@@ -248,7 +248,11 @@ no step could run observed nothing: it is no failure for the flaky rule, a bug
 coming back or the fix proof, before and after pruning. A bug that came back is
 fixed again once the flow passes on the current product, which is not the one
 that failed, with an unchanged or approved test; a failure a person excused
-under `flaky` does not count. `ct.py run` lists each attempt in its run's
+under `flaky` does not count. The gate's way out follows the latest pass after
+the failure: a pass on the product that failed is a flaky result (fix it, or
+have a person excuse the failure under `flaky`); a pass on another product that
+is no longer the current one is no flaky result, only out of date, so the flow
+must be rerun on the current product. `ct.py run` lists each attempt in its run's
 `run.json`, with the flow it ran for (`attempt_flows`); a listed receipt that is
 not in the ledger and is gone, no longer reads as a valid receipt (emptied,
 broken) or names another flow makes the verdict CANNOT TELL (snapshot before
