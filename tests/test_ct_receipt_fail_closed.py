@@ -2,7 +2,10 @@
 
 A receipt with no evidence_source is not read as executed, and a receipt ct.py run wrote must keep the
 assertions.json and output.txt it hashed next to it: deleting one of them together with its artifact entry
-does not stop result.json from being compared with what the run recorded."""
+does not stop result.json from being compared with what the run recorded. Every field of the test's own
+assertions is compared (case_ids, check_ids, flag, outcome), and the runner's own assertions are compared with
+what the runner recorded: probe results with the hashed probes.json, trace-rule results with the trace and rules
+they were checked against. Each test edits result.json alone (and the registry to match), with no rehash."""
 import json
 import os
 from pathlib import Path
@@ -11,6 +14,12 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import test_ct_run_receipt  # noqa: E402  (its fixture installs a project and reaches READY with a real run)
+import test_ct_probe  # noqa: E402  (a project whose flow has runner probes)
+import test_ct_trace_rules  # noqa: E402  (a project whose flow has trace rules)
+import yaml  # noqa: E402
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'scripts'))
+from ct_core import evidence_errors, identity, not_checked_reasons, recorded_assertions_problem  # noqa: E402
 
 
 class FailClosedReceiptTest(unittest.TestCase):
@@ -101,6 +110,147 @@ class FailClosedReceiptTest(unittest.TestCase):
         self.assertFalse(any('does not match what its run recorded' in e or 'invalid execution result' in e
                              for e in data['errors']), data['errors'])
         self.assertNotIn('does not match what its run recorded', self.history_problems())
+
+
+    def edit_receipt(self, change):
+        path = self.root / self.flow()['last_run']['result']
+        receipt = json.loads(path.read_text())
+        change(receipt)
+        path.write_text(json.dumps(receipt))
+        return receipt
+
+    def test_a_missing_assertions_file_relabelled_as_not_checked_is_invalid(self):
+        # The failed run's assertions.json and its listing are deleted, and result.json says the steps could not
+        # run: an observed failure must not become "nothing observed".
+        test = self.root / 'clickthrough-tests/F1.py'
+        test.write_text(test.read_text().replace("value=='correct'", "value=='other'"))
+        self.assertEqual(self.run_flow().returncode, 1)
+        self.forget('assertions.json')
+        receipt = self.edit_receipt(lambda r: r.update(assertions=[
+            {'expected': 'test records its observed assertions',
+             'observed': 'test wrote no observed assertions to CT_ASSERTIONS_FILE; exit 1', 'passed': False,
+             'outcome': 'not_checked'},
+            {'expected': 'test command completes successfully', 'observed': 'exit 1', 'passed': False,
+             'outcome': 'not_checked'}]))
+        self.assertIsNotNone(not_checked_reasons(receipt))  # what the forgery is after
+        self.assertIn('assertions.json is missing', recorded_assertions_problem(
+            self.root, receipt, self.flow()['last_run']['result']))
+        code, data = self.gate()
+        self.assertNotEqual(code, 0, data)
+        self.assertTrue(any('does not match what its run recorded' in e for e in data['errors']), data['errors'])
+
+    def test_an_outcome_added_to_the_exit_code_assertion_is_invalid(self):
+        test = self.root / 'clickthrough-tests/F1.py'
+        test.write_text(test.read_text() + 'sys.exit(1)\n')
+        self.assertEqual(self.run_flow().returncode, 1)
+        self.assertEqual(self.receipt()['assertions'][-1]['expected'], 'test command completes successfully')
+        self.edit_receipt(lambda r: r['assertions'][-1].update(outcome='not_checked'))
+        code, data = self.gate()
+        self.assertNotEqual(code, 0, data)
+        self.assertTrue(any('neither the test (assertions.json) nor the runner wrote' in e for e in data['errors']),
+                        data['errors'])
+
+    def test_case_ids_added_in_result_json_alone_are_invalid(self):
+        # The test observes only S1-C1, so G1-C1 has no passing observation; adding it in result.json alone
+        # must not make the project READY.
+        test = self.root / 'clickthrough-tests/F1.py'
+        test.write_text(test.read_text().replace("'case_ids':['S1-C1','G1-C1']", "'case_ids':['S1-C1']"))
+        self.assertEqual(self.run_flow().returncode, 0)
+        code, data = self.gate()
+        self.assertNotEqual(data['verdict'], 'READY', data)
+        for field, value in (('case_ids', ['S1-C1', 'G1-C1']), ('check_ids', ['ANY']), ('flag', 'x')):
+            with self.subTest(field=field):
+                original = self.receipt()
+                self.edit_receipt(lambda r: r['assertions'][0].update({field: value}))
+                code, data = self.gate()
+                self.assertNotEqual((code, data['verdict']), (0, 'READY'), data)
+                self.assertTrue(any('assertion 1 in result.json is not the one the test wrote' in e
+                                    for e in data['errors']), data['errors'])
+                (self.root / self.flow()['last_run']['result']).write_text(json.dumps(original))
+
+
+class ProbeReceiptForgeryTest(unittest.TestCase):
+    """A run that failed only on the runner's probes cannot be edited into a pass in result.json alone."""
+    Probe = test_ct_probe.ProbeRunTest
+    setUp, probes, project, run_ct, receipt, flow = (Probe.setUp, Probe.probes, Probe.project, Probe.run_ct,
+                                                     Probe.receipt, Probe.flow)
+
+    def errors(self):
+        return evidence_errors(self.root, self.flow(), identity(self.root))
+
+    def forge_pass(self, change=None):
+        path = self.root / self.flow()['last_run']['result']
+        receipt = json.loads(path.read_text())
+        for a in receipt['assertions']:
+            a['passed'] = True
+        for p in receipt['outcome_checks']['probes']:
+            p['verdict'] = 'pass'
+        receipt['status'] = 'pass'
+        if change:
+            change(receipt)
+        path.write_text(json.dumps(receipt))
+        registry_path = self.root / '.clickthrough/flows.yaml'
+        registry = yaml.safe_load(registry_path.read_text())
+        registry['flows'][0]['status'] = 'pass'
+        registry_path.write_text(yaml.safe_dump(registry, sort_keys=False))
+
+    def test_an_honest_probe_receipt_is_valid(self):
+        self.project(self.probes())
+        self.assertEqual(self.run_ct().returncode, 0)
+        self.assertEqual(self.errors(), [])
+
+    def test_probe_verdicts_flipped_in_result_json_are_invalid(self):
+        self.project(self.probes())
+        self.assertEqual(self.run_ct(mode='lie').returncode, 1)
+        self.assertEqual(self.errors(), [])  # an honest failure
+        self.forge_pass()
+        errors = self.errors()
+        self.assertTrue(any('outcome_checks are not the probe results recorded in probes.json' in e for e in errors),
+                        errors)
+
+    def test_runner_probe_assertions_flipped_without_outcome_checks_are_invalid(self):
+        self.project(self.probes())
+        self.assertEqual(self.run_ct(mode='lie').returncode, 1)
+        original = self.receipt()['outcome_checks']
+        self.forge_pass(lambda r: r.update(outcome_checks=original))
+        errors = self.errors()
+        self.assertTrue(any("runner probe assertion for 'item-api' is not the result recorded in probes.json" in e
+                            for e in errors), errors)
+
+
+class TraceReceiptForgeryTest(unittest.TestCase):
+    """A run that broke a trace rule cannot be edited into a pass in result.json alone."""
+    Trace = test_ct_trace_rules.TraceRulesTest
+    setUp, run_flow = Trace.setUp, Trace.run_flow
+
+    def flow(self):
+        return yaml.safe_load((self.root / '.clickthrough/flows.yaml').read_text())['flows'][0]
+
+    def errors(self):
+        return evidence_errors(self.root, self.flow(), identity(self.root))
+
+    def test_honest_trace_receipts_are_valid(self):
+        for calls in ('search', 'search,delete_all', '-'):
+            with self.subTest(calls=calls):
+                self.run_flow(calls)
+                self.assertEqual(self.errors(), [])
+
+    def test_a_broken_trace_rule_flipped_in_result_json_is_invalid(self):
+        out, receipt = self.run_flow('search,delete_all')
+        self.assertEqual(out.returncode, 1, out.stderr)
+        for a in receipt['assertions']:
+            if a.get('rule') == 'NO-DELETE':
+                a.update(passed=True, outcome='pass')
+        receipt['trace_checks']['passed'] = True
+        receipt['status'] = 'pass'
+        (self.root / self.flow()['last_run']['result']).write_text(json.dumps(receipt))
+        registry_path = self.root / '.clickthrough/flows.yaml'
+        registry = yaml.safe_load(registry_path.read_text())
+        registry['flows'][0]['status'] = 'pass'
+        registry_path.write_text(yaml.safe_dump(registry, sort_keys=False))
+        errors = self.errors()
+        self.assertTrue(any('runner trace-rule results are not what the rules in trace-rules/F1.yaml give' in e
+                            for e in errors), errors)
 
 
 if __name__ == '__main__':

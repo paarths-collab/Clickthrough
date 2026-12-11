@@ -20,7 +20,9 @@ The label is not authenticated. It is a field in a JSON file, and the receipt
 carries no signature. An agent that can rewrite a receipt can relabel an
 `agent_reported` walk as `executed`. The gate then asks for what an executed
 receipt needs (a `test_file` that exists, a command, an exit code, a matching
-test hash), so a bare relabel fails, but an agent that forges those as well
+test hash, and the `output.txt` and `assertions.json` that `ct.py run` keeps
+hashed next to every receipt, which `result.json` must agree with), so a bare
+relabel fails, but an agent that forges those as well
 is not detected. The same holds for every other field: the gate detects
 drift and missing pieces, not a deliberate forgery by someone with write
 access. Protect receipts the way `docs/approved-rules.md` protects approvals:
