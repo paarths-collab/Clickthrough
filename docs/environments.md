@@ -237,7 +237,7 @@ Anything else refuses the step, naming the command but never the host or value,
 and nothing on the target overrides it: not `confirmed_by`, not
 `remote_dependencies`. A seed that downloads fixtures from a web address is
 refused too; fetch them in `run.install` or commit them. Limits: a host the
-command reaches through a script in another language (`python -c`, an SQL
+command reaches through a script in another language (`python3 -c`, an SQL
 statement, `mongosh --eval`), a file it reads, a config file, or a shell
 variable it expands (`psql -h "$H"`) is not seen; `run.env` variables are
 checked as above, and other variables are not passed to the step.
