@@ -103,7 +103,7 @@ Results per fault and flow:
 | `not_checked` | the test said it could not check: a quick-check run (`ct.py check`, also with `--project DIR` before `check` or inside a shell wrapper such as `bash -c`) that exited 2, or every failed assertion marked `outcome: not_checked`, whether or not the control recorded it. Neither caught nor missed |
 | `unrepeatable` | it failed once, then passed or timed out on the repeat; neither caught nor missed |
 | `missed` | with the fault planted, the test exited 0 and recorded no failed assertion |
-| `cannot_tell` | the test exited 0 and recorded no failed assertion, but it may never have run the planted fault: the command names no Python interpreter ct-mutate can follow (or that interpreter could not be asked where it imports from), and the `python3` or `python` on `PATH` loads code from the original project. Neither caught nor missed; `warnings` says why (see "Code loaded from the original project") |
+| `cannot_tell` | the test exited 0 and recorded no failed assertion, but it may never have run the planted fault. Either ct-mutate found the test's Python interpreter but could not ask it where it imports from (always `cannot_tell`; the `python3` and `python` on `PATH` are not asked instead), or the command names no Python interpreter ct-mutate can follow and the `python3` or `python` on `PATH` loads code from the original project. Neither caught nor missed; `warnings` says why (see "Code loaded from the original project") |
 | `not_applied` | the fault could not be planted; the test was not run |
 | `timed_out` | the test did not finish in time; neither caught nor missed |
 
@@ -191,11 +191,21 @@ exit 2 and names the file. What works:
 A regular, non-editable install (`pip install .`) does not help: the test then
 loads the installed copy from site-packages, which has no planted fault either.
 
+When ct-mutate finds the test interpreter but cannot ask it (running it with
+`-c` in the test's environment does not print its site folders), it cannot rule
+out an editable install there. The run goes ahead, a warning says so, and every
+result that would be `missed` is reported as `cannot_tell`, whatever the
+`python3` and `python` on `PATH` load: the test does not use them, so they are
+not asked instead. Name an interpreter that can be asked, or remove the
+product from that interpreter's environment as described above.
+
 When the command names no interpreter ct-mutate can follow (`uv run`, `npm
-test`, a shell script) or that interpreter cannot be asked, ct-mutate asks the
-`python3` and `python` on `PATH` instead. If one of them loads code from the
-original project, the run goes ahead, a warning says so, and a result that
-would be `missed` is reported as `cannot_tell`.
+test`, a shell script), ct-mutate asks the `python3` and `python` on `PATH`
+instead. If one of them loads code from the original project, the run goes
+ahead, a warning says so, and a result that would be `missed` is reported as
+`cannot_tell`. If neither does, results are reported as usual.
+
+`caught_means` in the JSON explains `cannot_tell` as well.
 
 The original project's fingerprint (`ct_core.identity`) and `flows.yaml` are
 compared before and after; if either changed, the run is reported as an error.

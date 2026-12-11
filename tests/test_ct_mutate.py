@@ -1,6 +1,7 @@
 import json
 import os
 from pathlib import Path
+import shlex
 import signal
 import subprocess
 import sys
@@ -579,6 +580,51 @@ class MutateTests(unittest.TestCase):
                         report['warnings'])
         self.assertIn('F001 cannot tell', result.stderr)
         self.assert_original_unchanged()
+
+    def write_interpreter_that_cannot_be_asked(self):
+        """A `python` that runs test files but fails when asked where it imports from (`-c`)."""
+        bin_dir = Path(self.tmp.name) / 'unaskable-bin'
+        bin_dir.mkdir()
+        python = bin_dir / 'python'
+        python.write_text(f'#!/bin/sh\nif [ "$1" = -c ]; then exit 3; fi\nexec {shlex.quote(sys.executable)} "$@"\n')
+        python.chmod(0o755)
+        return python
+
+    def test_interpreter_that_cannot_be_asked_reports_cannot_tell_even_with_clean_python_on_path(self):
+        # The python3/python on PATH (this test's own interpreter) load nothing from the project; ct-mutate must
+        # not ask them in place of the interpreter the test really runs, whose site folders it could not see.
+        python = self.write_interpreter_that_cannot_be_asked()
+        faults = self.faults([{**SAVE_FAULT, 'expect_caught_by': ['F002']}])
+        result, report = self.run_tool(faults, ['F002'], command=[str(python), '{test_file}'])
+        self.assertEqual(report['status'], 'complete', result.stderr)
+        self.assertEqual(self.results(report, 'M001')['F002']['result'], 'cannot_tell')
+        self.assertEqual(result.returncode, 1, result.stderr)
+        warning = next((w for w in report['warnings'] if 'could not ask the test interpreter' in w), None)
+        self.assertIsNotNone(warning, report['warnings'])
+        self.assertIn('not asked instead', warning)
+        self.assertIn('A missed result is reported as cannot_tell.', warning)
+        self.assertIn('pip uninstall', warning)
+        self.assertNotIn('.;', warning)
+        self.assertIn('cannot_tell', report['caught_means'])
+        self.assert_original_unchanged()
+
+    def test_caught_means_explains_cannot_tell(self):
+        for extra in ((), ('--exit-code-only',)):
+            result, report = self.run_tool(self.faults([SAVE_FAULT]), ['F001'], *extra)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn('cannot_tell replaces missed', report['caught_means'], extra)
+            self.assertIn('could not ask it where it imports from', report['caught_means'], extra)
+
+    def test_docs_say_an_interpreter_that_cannot_be_asked_always_gives_cannot_tell(self):
+        # Docs and code must agree: an identified interpreter that cannot be asked is not replaced by PATH's python.
+        doc = (ROOT / 'docs/test-the-tests.md').read_text()
+        row = next(line for line in doc.splitlines() if line.startswith('| `cannot_tell`'))
+        self.assertIn('could not ask it where it imports from (always `cannot_tell`', row)
+        self.assertNotIn('or that interpreter could not be asked', row)
+        self.assertNotIn('or that interpreter cannot be asked, ct-mutate asks', ' '.join(doc.split()))
+        docstring = ' '.join(SCRIPT.read_text().split('"""')[1].split())
+        self.assertIn('could not ask it where it imports from (always cannot_tell', docstring)
+        self.assertNotIn('(or that interpreter could not be asked)', docstring)
 
     def test_clean_outside_virtualenv_is_not_refused(self):
         venv = Path(self.tmp.name) / 'clean-venv'

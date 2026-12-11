@@ -24,9 +24,11 @@ non-zero or recorded a failed assertion. Results:
 - not_checked: the test said it could not check (a quick check that exited 2,
   or every failed assertion marked outcome: not_checked).
 - cannot_tell: the test exited 0 and recorded no failed assertion, but the
-  command names no Python interpreter ct-mutate can follow (or that interpreter
-  could not be asked) and the python3/python on PATH loads code from the
-  original project, so the fault may never have reached the code it ran.
+  fault may never have reached the code it ran: either ct-mutate found the
+  test's Python interpreter but could not ask it where it imports from
+  (always cannot_tell; python3/python on PATH are not asked instead), or the
+  command names no Python interpreter ct-mutate can follow and the
+  python3/python on PATH loads code from the original project.
 
 Before running anything, ct-mutate refuses (exit 2) when the test would load
 product code from the original project, where no fault is planted: an editable
@@ -58,6 +60,10 @@ from ct_core import digest, identity
 
 SCOPE = ('Results cover only the listed faults in this file. They are not a general '
          'test-quality score and do not show that other breakages would be noticed.')
+CANNOT_TELL_MEANS = ('cannot_tell replaces missed when the planted fault may never have reached the code the test ran: '
+                     'ct-mutate found the test\'s Python interpreter but could not ask it where it imports from, or the '
+                     'command names no interpreter it can follow and the python3 or python on PATH loads code from the '
+                     'original project; warnings says which. It is neither caught nor missed.')
 CAUGHT_MEANS = ('caught means that in two fresh runs with the fault planted the test recorded at least one failed '
                 'assertion in CT_ASSERTIONS_FILE whose expected the control run (exit 0, no failed assertion) also recorded, '
                 'whatever the exit code: like ct.py run, a run fails on a non-zero exit or a recorded failed assertion. '
@@ -67,12 +73,14 @@ CAUGHT_MEANS = ('caught means that in two fresh runs with the fault planted the 
                 'test crashed, so the test did not show that it saw the wrong outcome; it does not count as caught. '
                 'missed means the test exited 0 and recorded no failed assertion. not_checked means the test said it '
                 'could not check (a quick-check run that exited 2, or every failed assertion marked not checked); it '
-                'is neither caught nor missed. A fault that failed once and passed on the repeat is unrepeatable.')
+                'is neither caught nor missed. A fault that failed once and passed on the repeat is unrepeatable. '
+                + CANNOT_TELL_MEANS)
 CAUGHT_MEANS_EXIT_ONLY = ('--exit-code-only: recorded assertions are not read. caught means only that the test command '
                           'exited non-zero in two fresh runs with the fault planted, and missed that it exited 0, even '
                           'if it recorded a failed assertion. The reason is not checked: a fault that stops the code '
                           'loading or building, a crash, or an unrelated failure also counts. A quick-check run that '
-                          'exited 2 is not_checked. A fault that failed once and passed on the repeat is unrepeatable.')
+                          'exited 2 is not_checked. A fault that failed once and passed on the repeat is unrepeatable. '
+                          + CANNOT_TELL_MEANS)
 # Results of a fault run that failed; one of these is run again in a fresh copy.
 FAILED_RUN = ('caught', 'caught_without_assertion')
 LINK_WARNING = ('Dependency folders were linked from the original project, not copied. Anything the test or '
@@ -667,8 +675,11 @@ def main(argv=None):
     if interpreter:
         dirs = import_dirs(interpreter, assigned)
         if dirs is None:
-            cannot_tell = (f'could not ask the test interpreter {interpreter} where it imports from, so code loaded '
-                           'from the original project would not be noticed')
+            cannot_tell = (f'could not ask the test interpreter {interpreter} where it imports from (running it with '
+                           '-c in the test\'s environment did not print its site folders), so code loaded from the '
+                           'original project would not be noticed; python3 and python on PATH are not asked instead, '
+                           'because the test does not use them. Name an interpreter that can be asked, or, if that interpreter has an editable '
+                           'install of the product: ' + REMEDY)
         else:
             problems += [f'the test interpreter {interpreter} has {leak}: it loads code from the original project'
                          for leak in interpreter_leaks(root, dirs)]
@@ -704,7 +715,7 @@ def main(argv=None):
     if link:
         report['warnings'].append(LINK_WARNING)
     if cannot_tell:
-        report['warnings'].append(cannot_tell + '; a missed result is reported as cannot_tell')
+        report['warnings'].append(cannot_tell + ' A missed result is reported as cannot_tell.')
     references = {}
     try:
         for flow in flows:
