@@ -283,6 +283,34 @@ class BugFixTest(HistoryTestCase):
         self.assertEqual(out.returncode, 3)
         self.assertEqual(self.fx.run('bugs')[0].returncode, 0)
 
+    def came_back_way_out(self, later_product):
+        """B1 fixed in r3 (pass on P3), F1 failed in r4 on P4 and passed in r5 on later_product; the current
+        product is the fixture's own, which is neither (P6). Returns (gate way out, text output)."""
+        self.fx.receipt('r1', 'F1', 'fail', product='P1', minute=0)
+        self.fx.receipt('r3', 'F1', 'pass', product='P3', minute=10)
+        self.fx.receipt('r4', 'F1', 'fail', product='P4', minute=20)
+        self.fx.receipt('r5', 'F1', 'pass', product=later_product, minute=30)
+        data = self.bug(fixed_in={'commit': FIX_COMMIT, 'run': 'r3'})
+        self.assertIn('B1', data['gate']['came_back'])
+        self.assertNotIn('B1', data['gate']['fixed_again'])
+        return data['gate']['way_out']['B1'], self.fx.run('bugs')[0].stdout
+
+    def test_a_pass_on_an_older_product_after_coming_back_asks_for_a_rerun_not_a_flaky_excuse(self):
+        way_out, text = self.came_back_way_out('P5')
+        self.assertEqual(way_out, 'bug B1: F1 passed again in run r5, but on an older product, not the current one, '
+                                  'so it does not show the current product is fixed. Rerun F1 on the current product: '
+                                  'a pass there after run r4 clears this; if it is not fixed, set its status to open')
+        for wrong in ('flaky', 'on the product that failed'):
+            self.assertNotIn(wrong, way_out)
+        self.assertIn(way_out, text)
+
+    def test_a_pass_on_the_product_that_failed_after_coming_back_is_flaky(self):
+        way_out, text = self.came_back_way_out('P4')
+        self.assertTrue(way_out.startswith('bug B1: F1 passed again in run r5, but on the product that failed in run r4, '
+                                           'which is a flaky result, not a fix. Fix the product and rerun F1, or have a '
+                                           'person excuse that failure under `flaky`'), way_out)
+        self.assertIn(way_out, text)
+
     def test_a_later_failure_on_the_same_fingerprint_is_flagged_as_possibly_flaky(self):
         self.fx.receipt('found', 'F1', 'fail', product='P1', minute=0)
         self.fx.receipt('fix', 'F1', 'pass', product='P2', minute=10)

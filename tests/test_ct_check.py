@@ -2477,6 +2477,19 @@ class ComeBackRecoveryTest(unittest.TestCase):
         self.assertIn("WARN  bug B001: F1 passed again in run r3, but on the product that failed in run r2, which is a "
                       "flaky result, not a fix.", out)
 
+    def test_a_pass_on_an_older_product_asks_for_a_rerun_not_a_flaky_excuse(self):
+        # Fixed in r1; F1 failed in r2 on another build and passed in r3 on yet another, which is not current either.
+        def on_older_product(root):
+            for path in (root / ".clickthrough/runs/r3/run.json", root / ".clickthrough/runs/r3/evidence/F1/result.json"):
+                atomic_json(path, dict(json.loads(path.read_text()), product_sha256="3" * 64))
+        code, out = self.check(fixed_bug(), failed_before_fix, failed_on("r2", "2026-01-02T00:00:00Z", "2" * 64),
+                               later_run(run_id="r3", recorded_at="2026-01-03T00:00:00Z"), on_older_product)
+        self.assertEqual((code, self.verdict(out)), (2, "NOT READY (a bug marked fixed has come back: B001)"), out)
+        self.assertIn("WARN  bug B001: F1 passed again in run r3, but on an older product, not the current one, so it "
+                      "does not show the current product is fixed. Rerun F1 on the current product: a pass there after "
+                      "run r2 clears this; if it is not fixed, set its status to open", out)
+        self.assertNotIn("flaky result, not a fix", out)
+
     def test_a_persons_excuse_of_the_failure_applies(self):
         def excused(root):
             path = root / CT.APPROVALS

@@ -838,7 +838,9 @@ def came_back(facts, bugs, current_product, excused=None):
     A bug marked fixed has come back when its flow failed after the first pass at or after the fix point
     fixed_in names. It is fixed again, and no longer counted, when after the last such failure the flow passed
     on the current product and that product is not the one that failed (a pass on the product that failed is
-    a flaky result). Failing receipts a person excused under `flaky` are not counted."""
+    a flaky result; a pass on another product that is no longer current says nothing about the current one and
+    needs a rerun). The way out follows the latest such pass. Failing receipts a person excused under `flaky`
+    are not counted."""
     excused = excused or {}
     back, way_out, again = {}, {}, set()
     for bug in fixed_bug_entries(bugs):
@@ -863,11 +865,19 @@ def came_back(facts, bugs, current_product, excused=None):
                 continue
             back[bug['id']] = (f"bug {bug['id']} was marked fixed and has come back: flow {fid} failed in run "
                                f"{fails[0]['run_id']} after run {proving['run_id']} proved the fix")
-            if later:
+            if later and later[-1]['product_sha256'] == last['product_sha256']:
                 way_out[bug['id']] = (
                     f"bug {bug['id']}: {fid} passed again in run {later[-1]['run_id']}, but on the product that failed "
                     f"in run {last['run_id']}, which is a flaky result, not a fix. Fix the product and rerun {fid}, or "
                     f"have a person excuse that failure under `flaky` in {APPROVALS} (docs/flaky.md)")
+            elif later:
+                # Passed on another product than the one that failed, but that product is no longer the current
+                # one: nothing says the current product is fixed, and nothing here is flaky.
+                way_out[bug['id']] = (
+                    f"bug {bug['id']}: {fid} passed again in run {later[-1]['run_id']}, but on an older product, not "
+                    f"the current one, so it does not show the current product is fixed. Rerun {fid} on the current "
+                    f"product: a pass there after run {last['run_id']} clears this; if it is not fixed, set its status "
+                    f"to open")
             else:
                 way_out[bug['id']] = (
                     f"bug {bug['id']}: if it is not fixed, set its status to open; once it is fixed again, rerun {fid}: "
