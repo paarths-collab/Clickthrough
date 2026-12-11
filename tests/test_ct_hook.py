@@ -284,11 +284,12 @@ class HookTest(unittest.TestCase):
         self.assertEqual(hook['type'], 'command')
         self.assertIn('.clickthrough/bin/ct-hook.py', hook['command'])
 
-    def run_example(self, project_dir, cwd, payload):
-        """Run the example Stop entry the way Claude Code does: exec form with args, else through a shell.
+    def run_example(self, project_dir, cwd, payload, example='claude-code-stop-hook.example.json', event='Stop'):
+        """Run an example hook entry the way Claude Code does: exec form with args, else through a shell.
 
-        `python3` on PATH is this test's interpreter, which has PyYAML."""
-        hook = json.loads((ROOT / 'hooks/claude-code-stop-hook.example.json').read_text())['hooks']['Stop'][0]['hooks'][0]
+        Exec form: `command` is spawned directly with `args`, ${CLAUDE_PROJECT_DIR} substituted as plain text
+        (hooks reference, command hook fields). `python3` on PATH is this test's interpreter, which has PyYAML."""
+        hook = json.loads((ROOT / 'hooks' / example).read_text())['hooks'][event][0]['hooks'][0]
         bindir = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, bindir)
         (bindir / 'python3').write_text('#!/bin/sh\nexec %s "$@"\n' % shlex.quote(sys.executable))
@@ -322,6 +323,41 @@ class HookTest(unittest.TestCase):
             result = json.loads(out.stdout)
             self.assertEqual(result.get('decision'), 'block', out.stdout + out.stderr)
             self.assertIn('F1', result['reason'])
+
+    def test_session_start_example_names_stale_flows_and_the_resume_command(self):
+        # Item 1: run the SessionStart entry exactly as configured, after a source change in a READY project.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ct = self.ready_project(root)
+            registry = (ct / 'flows.yaml').read_text()
+            (root / 'value.txt').write_text('changed')
+            group = json.loads((ROOT / 'hooks/claude-code-session-start-hook.example.json').read_text())['hooks']['SessionStart'][0]
+            for source in ('startup', 'resume', 'compact'):
+                with self.subTest(source=source):
+                    self.assertRegex(source, '^(?:%s)$' % group['matcher'])
+                    out = self.run_example(root, root, {'session_id': 's1', 'cwd': tmp, 'hook_event_name': 'SessionStart',
+                                                        'source': source},
+                                           example='claude-code-session-start-hook.example.json', event='SessionStart')
+                    self.assertEqual(out.returncode, 0, out.stderr)
+                    output = json.loads(out.stdout)['hookSpecificOutput']
+                    self.assertEqual(output['hookEventName'], 'SessionStart')
+                    text = output['additionalContext']
+                    for needle in ('audit is in progress', '1 stale', 'F1', '`python3 .clickthrough/bin/ct.py resume`'):
+                        self.assertIn(needle, text)
+            self.assertEqual((ct / 'flows.yaml').read_text(), registry)  # SessionStart only reads
+            self.assertFalse((ct / 'runs/hook-state.json').exists())
+            # The named command agrees: resume lists the same flow as stale and next.
+            out = self.call(root, sys.executable, str(ct / 'bin/ct.py'), 'resume')
+            self.assertEqual(out.returncode, 0, out.stderr)
+            summary = json.loads(out.stdout)
+            self.assertEqual((summary['stale_flows'], summary['next_flows']), (['F1'], ['F1']))
+
+    def test_session_start_example_is_silent_when_the_script_is_missing(self):
+        # SessionStart cannot block; a missing script must not add context or fail the session.
+        with tempfile.TemporaryDirectory() as tmp:
+            out = self.run_example(Path(tmp), Path(tmp), {'cwd': tmp, 'hook_event_name': 'SessionStart', 'source': 'startup'},
+                                   example='claude-code-session-start-hook.example.json', event='SessionStart')
+            self.assertEqual(out.stdout, '')
 
     def test_example_configuration_is_valid_session_start_hook_json(self):
         config = json.loads((ROOT / 'hooks/claude-code-session-start-hook.example.json').read_text())
