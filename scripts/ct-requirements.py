@@ -159,8 +159,13 @@ def inline(text):
 
 def heading_text(match):
     """The text of an ATX heading without its closing #s. Not done in the pattern: that backtracks for minutes on a
-    long run of spaces."""
-    return match.group(2).rstrip().rstrip("#").rstrip()
+    long run of spaces. As in CommonMark, trailing #s are a closing sequence only when a space or tab comes before
+    them (or they are the whole heading): "## Support C#" keeps its "#", "## Title ##" loses both."""
+    text = match.group(2).rstrip()
+    bare = text.rstrip("#")
+    if bare == "" or bare[-1] in " \t":
+        return bare.rstrip()
+    return text
 
 
 def blocks(text):

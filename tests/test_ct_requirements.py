@@ -178,6 +178,17 @@ class MarkdownFlatteningTest(Base):
     def test_heading_closing_marks_are_dropped(self):
         self.assert_adds("## Billing must never double charge ##\n", "## Billing must never double charge ##")
 
+    def test_a_heading_ending_in_a_hash_keeps_it(self):
+        # CommonMark: trailing #s close a heading only after a space, so "C#" is part of the text (item 2, S9).
+        self.assert_adds("## The SDK must support C#\n", "The SDK must support C#")
+        texts = lambda doc: [b["text"] for b in load_module().blocks(doc) if b["kind"] == "heading"]
+        self.assertEqual(texts("## The SDK must support C#\n"), ["The SDK must support C#"])
+        self.assertEqual(texts("## The SDK must support C# ##\n"), ["The SDK must support C#"])
+        self.assertEqual(texts("## Billing must never double charge ##\n"), ["Billing must never double charge"])
+        self.assertEqual(texts("## Billing must never double charge\t###   \n"), ["Billing must never double charge"])
+        self.assertEqual(texts("# Title#\n"), ["Title#"])
+        self.assertEqual(texts("### ###\n"), [""])
+
     def test_a_heading_with_a_long_run_of_spaces_does_not_hang(self):
         # run_tool times out after 60 seconds; the backtracking pattern took far longer than that on this line.
         self.write("docs/md.md", "# Billing" + " " * 20000 + "must never double charge\n\nIt must stop.\n")
