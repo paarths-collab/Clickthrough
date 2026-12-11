@@ -116,8 +116,9 @@ These features do less than their names might suggest:
 - **AI checks cover tool calls, memory, handoffs and model messages.** Changes
   to the system prompt or instructions are not traced or checked
   ([AI checks](ai-checks.md)). Tool calls are covered only as far as the trace
-  records them: `ct-trace.py convert --from anthropic` converts `tool_use`
-  blocks and silently drops `mcp_tool_use`, `server_tool_use` and their result
-  blocks, so MCP and server-tool calls in a converted trace are not checked.
+  records them: `ct-trace.py convert --from anthropic` converts `tool_use`,
+  `mcp_tool_use` and `server_tool_use` blocks and stops on a block type it does
+  not know, but it keeps only the tool name (an MCP `server_name` is lost), and
+  a call missing from the message history is missing from the trace.
 - **Resource limits are concurrency, timeouts/deadlines and Docker quick-check
   resources**, as above.

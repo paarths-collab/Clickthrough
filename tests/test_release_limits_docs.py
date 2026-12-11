@@ -39,8 +39,10 @@ LIMITS = {
     "benchmark independence (item 72)": ["Benchmark evaluator independence is self-attested",
                                          "`evaluator_independent: true`"],
     "submit_twice timing (item 27)": ["A `submit_twice` pass shows one run's click timing"],
-    "converter drops MCP and server tool blocks": ["`mcp_tool_use`", "`server_tool_use`",
-                                                   "MCP and server-tool calls in a converted trace are not checked"],
+    "converter covers only what the history records": ["`mcp_tool_use` and `server_tool_use` blocks",
+                                                       "stops on a block type it does not know",
+                                                       "an MCP `server_name` is lost",
+                                                       "a call missing from the message history is missing from the trace"],
     "ct-approve refuses assumption cases": ["`ct-approve.py` refuses to approve"],
     "item 6": ["Unstated-requirement review is mechanical"],
     "item 17": ["framework and dependency signals",
@@ -63,7 +65,8 @@ NARROWED = {
     "docs/watch.md": ["orders affected flows first; the release gate still reruns all"],
     "docs/ai-checks.md": ["covers tool calls, memory, handoffs and model messages",
                           "does not cover system-prompt or instruction changes",
-                          "including `mcp_tool_use`, `server_tool_use` and their result blocks"],
+                          "`tool_use`, `mcp_tool_use` and `server_tool_use` each become `tool_call`",
+                          "Any other block type stops the conversion"],
     "docs/parallel.md": ["concurrency, timeouts/deadlines and Docker quick-check resources",
                          "no host CPU or memory limits"],
     "docs/isolation.md": ["hygiene filter, not a secret boundary", "/proc/<ppid>/environ",
@@ -81,7 +84,9 @@ NARROWED = {
 OVERSTATED = {
     "README.md": ["| Rerun affected flows while you edit", "| Gaps and mechanical conflicts between",
                   "(not a sandbox on Linux)", "lists every trust assumption"],
-    "docs/release-limits.md": ["`ct-approve.py` flags", "lists, in one place"],
+    "docs/release-limits.md": ["`ct-approve.py` flags", "lists, in one place",
+                               "silently drops `mcp_tool_use`"],
+    "docs/ai-checks.md": ["dropped without a warning, including `mcp_tool_use`"],
     "docs/requirements-check.md": ["`ct-approve.py` separately flags"],
 }
 
