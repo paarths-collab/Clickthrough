@@ -1561,9 +1561,11 @@ class CommandNamesTestFileTest(unittest.TestCase):
                 self.assertTrue(command_runs_test_file(root, command, T), command)
             for command in no:
                 self.assertFalse(command_runs_test_file(root, command, T), command)
-            # A program given with a path binds only as the interpreter running ct.py.
+            # A program given with a path binds only as the interpreter running ct.py. (The other Python is one in a
+            # folder of this temporary project: a fixed path such as /usr/bin/python3.11 is the running one on some
+            # machines.)
             self.assertTrue(command_runs_test_file(root, [sys.executable, '-u', T, '--fast'], T))
-            for command in (['/usr/bin/python3.11', '-u', T], ['./python3', T], ['bin/pytest', T],
+            for command in ([str(root / 'venv/bin/python3.11'), '-u', T], ['./python3', T], ['bin/pytest', T],
                             ['/usr/bin/env', 'node', T], ['./env', 'CI=1', 'node', T], ['tools/npx', 'jest', T],
                             ['uv', 'run', './python', T], ['uv', 'run', '.venv/bin/pytest', T]):
                 self.assertIn('given with a path', command_binding(root, command, T), command)
@@ -1968,14 +1970,22 @@ class CommandNamesTestFileTest(unittest.TestCase):
             root = Path(tmp)
             (root / 'clickthrough-tests').mkdir()
             test = root / 'clickthrough-tests/F1'
+            # A Python given with a path outside /usr/bin and /bin that is not the one running these tests: one in
+            # a folder of this temporary project, which no machine runs the tests with (a fixed path such as
+            # /usr/local/bin/python3 is the running Python on some machines, and that one binds).
+            other_python = str(root / 'venv/bin/python3')
             for line, change in (('#!/bin/bash', 'the command'), ('#!/usr/bin/env node', 'the command'),
                                  ('#!/usr/bin/env -S python3 -I', "the test file's first line"),
-                                 ('#!/usr/local/bin/python3', "the test file's first line"),
+                                 ('#!' + other_python, "the test file's first line"),
                                  ('#!/opt/tool', "the command or the test file's first line")):
                 with self.subTest(line=line):
                     test.write_text(line + '\nprint(1)\n')
                     reason = command_binding(root, ['clickthrough-tests/F1'], 'clickthrough-tests/F1')
                     self.assertEqual(binding_change(reason), change, reason)
+            if ' ' not in sys.executable:
+                # The Python running Clickthrough, wherever it lives, is bound on the first line.
+                test.write_text('#!' + sys.executable + '\nprint(1)\n')
+                self.assertIsNone(command_binding(root, ['clickthrough-tests/F1'], 'clickthrough-tests/F1'))
             test.write_text('#!/bin/sh\npython3 -X pycache_prefix=/tmp/x check.py\n')
             self.assertEqual(binding_change(command_binding(root, ['sh', 'clickthrough-tests/F1'], 'clickthrough-tests/F1')),
                              'the test file')
