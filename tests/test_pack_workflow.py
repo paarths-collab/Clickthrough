@@ -74,6 +74,22 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(sorted(matrix, key=lambda v: int(v.split('.')[1])),
                          ['3.%d' % minor for minor in range(low, high + 1)])
 
+    def test_changelog_names_the_same_ci_pythons_as_the_matrix(self):
+        # The CHANGELOG once said "CI tests 3.11 and 3.15" after the matrix had gained 3.12-3.14 (audit item 59):
+        # every "CI tests ..." sentence must name exactly the matrix, as a list or as a "3.a through 3.b" range.
+        text = ' '.join((ROOT / 'CHANGELOG.md').read_text(encoding='utf-8').split())
+        sentences = re.findall(r'CI tests ([^;.]*(?:\.\d+[^;.]*)*)', text)
+        self.assertTrue(sentences, 'CHANGELOG.md no longer says which Pythons CI tests')
+        matrix = sorted(workflow()['jobs']['test']['strategy']['matrix']['python'], key=lambda v: int(v.split('.')[1]))
+        for sentence in sentences:
+            span = re.fullmatch(r'\s*(3\.\d+) through (3\.\d+)\s*', sentence)
+            if span:
+                low, high = (int(v.split('.')[1]) for v in span.groups())
+                named = ['3.%d' % minor for minor in range(low, high + 1)]
+            else:
+                named = sorted(re.findall(r'3\.\d+', sentence), key=lambda v: int(v.split('.')[1]))
+            self.assertEqual(named, matrix, 'CHANGELOG.md: CI tests ' + sentence)
+
 
 class ExecutionTests(unittest.TestCase):
     def setUp(self):

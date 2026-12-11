@@ -495,7 +495,7 @@ The service double starts without a machine-name lookup. `scripts/verify`
 gains `--fast`, `--slow` and per-module timings.
 
 The minimum supported Python is now 3.11 (3.10 reached end of life in October
-2026); CI tests 3.11 and 3.15. `install.sh` gains opt-in `--with-hook` (the Stop
+2026); CI tests 3.11 through 3.15. `install.sh` gains opt-in `--with-hook` (the Stop
 hook, merged into the project's `.claude/settings.json`) and `--with-mcp` (the
 read-only MCP server, in the project's `.mcp.json`); without a flag no Claude
 Code settings are touched. `ct-hook.py` gains an opt-in SessionStart note that
