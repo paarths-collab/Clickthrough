@@ -32,7 +32,8 @@ import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-from ct_core import identity, left_out_of_product, local_file, read_registry, redact  # noqa: E402
+from ct_core import (SUPPORT_DIRS, identity, left_out_of_product, local_file, read_registry, redact,  # noqa: E402
+                     support_skipped)
 
 _spec = importlib.util.spec_from_file_location("ct_summary", os.path.join(HERE, "ct-summary.py"))
 CS = importlib.util.module_from_spec(_spec)
@@ -116,10 +117,66 @@ def tree_of(project, sha):
 
 # ---- does the verdict belong to this commit? -----------------------------------------
 
+# The audit's own files that decide a verdict: they are not product (the fingerprint leaves them out), but a
+# verdict posted on a commit must not rest on approvals, bugs, flow definitions or tests that are not in it.
+POLICY_FILES = (".clickthrough/approvals.yaml", ".clickthrough/bugs.yaml")
+REGISTRY = ".clickthrough/flows.yaml"
+RESULT_FIELDS = ("status", "last_run", "finding")   # written by ct.py run: bookkeeping, not policy
+
+
+def registry_policy(text):
+    """flows.yaml without each flow's result fields, or `text` itself when it is not a readable registry."""
+    try:
+        import yaml
+        data = yaml.safe_load(text)
+    except Exception:  # no PyYAML, or not YAML: compared as text, so any change counts
+        return text
+    if not isinstance(data, dict) or not isinstance(data.get("flows"), list):
+        return text
+    return dict(data, flows=[{k: v for k, v in f.items() if k not in RESULT_FIELDS} if isinstance(f, dict) else f
+                             for f in data["flows"]])
+
+
+def registry_policy_changed(project):
+    """Whether flows.yaml differs from HEAD's in anything but the result fields ct.py run writes. When in
+    doubt (missing on one side, a link, unreadable), it has changed."""
+    path = os.path.join(project, REGISTRY)
+    code, committed = git(project, "show", "HEAD:./" + REGISTRY)
+    if code != 0 or os.path.islink(path):
+        return True
+    try:
+        with open(path, encoding="utf-8") as handle:
+            current = handle.read()
+    except (OSError, UnicodeDecodeError):
+        return True
+    return current != committed and registry_policy(current) != registry_policy(committed)
+
+
+def audit_policy(project):
+    """A predicate on project-relative paths: True for the audit's own files a verdict depends on: approvals,
+    bugs, flows.yaml when more than its result fields changed, and anything under the tests folders except
+    untracked tool output there (caches, .results). Run output (.clickthrough/runs/ and the like) is not."""
+    code, listed = git(project, "ls-files", "-z", "--cached", "--", *SUPPORT_DIRS)
+    tracked = set(listed.split("\0")) if code == 0 else None
+    flows = []
+
+    def policy(rel):
+        parts = rel.split("/")
+        if rel in POLICY_FILES:
+            return True
+        if rel == REGISTRY:
+            if not flows:
+                flows.append(registry_policy_changed(project))
+            return flows[0]
+        return parts[0] in SUPPORT_DIRS and (tracked is None or rel in tracked or not support_skipped(parts))
+    return policy
+
+
 def uncommitted_product_changes(project):
     """Paths that differ from HEAD (staged, unstaged or untracked, not ignored) inside the project, relative
     to it, leaving out what the product fingerprint leaves out (ct_core.left_out_of_product): Clickthrough's
-    own folders at the root only, .mcp.json at the root and untracked tool caches. A nested src/.agents/
+    own folders at the root only, .mcp.json at the root and untracked tool caches; but the audit's own files
+    a verdict rests on (audit_policy: approvals, bugs, flow definitions, tests) count. A nested src/.agents/
     file is product. git status names paths from the repository root, so the project's prefix is taken off
     first. A rename or copy counts when either side is product, and when it crosses the project's edge.
 
@@ -136,7 +193,11 @@ def uncommitted_product_changes(project):
     code, out = git(project, "status", "--porcelain=v1", "-z", "--untracked-files=all")
     if code != 0:
         raise Refusal("`git status` failed, so it is unknown whether the tree matches HEAD.")
-    entries, paths, left_out = out.split("\0"), [], left_out_of_product(project)
+    product_left_out, policy = left_out_of_product(project), audit_policy(project)
+    entries, paths = out.split("\0"), []
+
+    def left_out(rel):
+        return product_left_out(rel) and not policy(rel)
 
     unsure = object()
 
@@ -197,8 +258,11 @@ def mismatches(project, sha, before, after, reported=None):
     reasons = []
     changed = uncommitted_product_changes(project)
     if changed:
-        reasons.append("uncommitted changes (%d path%s, e.g. %s)"
-                       % (len(changed), "" if len(changed) == 1 else "s", CS.clean(changed[0], 80)))
+        policy = [path for path in changed if audit_policy(project)(path)]
+        reasons.append("uncommitted changes (%d path%s, e.g. %s)%s"
+                       % (len(changed), "" if len(changed) == 1 else "s", CS.clean((policy or changed)[0], 80),
+                          ", among them the audit's approvals, bugs, flow definitions or tests, which must be "
+                          "committed with the code they judge" if policy else ""))
     if before != after:
         reasons.append("product files changed while the checker ran")
     if isinstance(reported, dict):

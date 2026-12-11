@@ -324,7 +324,14 @@ posted on. The script refuses (exit 1, nothing sent) when:
 
 - product files differ from HEAD: staged, unstaged, or untracked and not ignored.
   Clickthrough's own directories (`.clickthrough/` and the others the product
-  fingerprint leaves out) do not count;
+  fingerprint leaves out) do not count, except for the files the verdict rests on;
+- the audit's own policy differs from HEAD: `.clickthrough/approvals.yaml`,
+  `.clickthrough/bugs.yaml`, anything under `clickthrough-tests/` (or
+  `userflow-tests/`) other than untracked tool output such as `__pycache__/` or
+  `test-results/`, or `.clickthrough/flows.yaml` in anything but the result
+  fields a run writes (`status`, `last_run`, `finding`). Commit these with the
+  code they judge. Run output (`.clickthrough/runs/` and other files under
+  `.clickthrough/`) still does not count;
 - any receipt in `.clickthrough/flows.yaml` was recorded for a different product
   fingerprint, or cannot be read (its tree is then unknown);
 - with `--input`, the supplied checker output has no `product_sha256`, or names
@@ -343,6 +350,14 @@ non-zero exit is an ERROR). `ct-check.py --json` records the tree it checked as
 `product_sha256` (and `commit`); output from another tree, or from an older
 checker without that key, is refused as above. Keep that file outside the
 repository, or in `.clickthrough/`, so it does not count as an uncommitted change.
+
+`--input` is trusted as given. The fingerprint and exit-code checks catch output
+from another tree or a mismatched exit status, not a fabricated file: anyone who
+can run this script with a token that may post statuses (or check runs) can
+write a READY for the current tree and post it without running the checker.
+The status proves only that its poster had the token. Where that matters, let
+CI run `ct-github.py` without `--input`, keep the token in CI only, and require
+the status from that source (see "Gate merges" above for the expected source).
 
 Secrets in the verdict, errors, warnings, findings and review text (passwords,
 tokens, API keys, bearer values) are masked with `ct_core.redact` before they go
