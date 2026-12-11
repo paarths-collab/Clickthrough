@@ -86,6 +86,31 @@ class RecordTest(unittest.TestCase):
     def receipt_path(self, root):
         return root / self.flow(root)['last_run']['result']
 
+    def test_the_documented_observations_example_records_a_pass(self):
+        doc = (ROOT / 'docs/native-evidence.md').read_text()
+        example = doc.split('## Observations file')[1].split('```json\n')[1].split('```')[0]
+        shown = doc.split('python3 .clickthrough/bin/ct.py record')[1].split('```')[0].split('--artifact ')[1].split()[0]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            run_id = self.project(root)
+            observations = json.loads(example.replace('RUN_ID', run_id))
+            path = root / '.clickthrough/flows.yaml'
+            registry = yaml.safe_load(path.read_text())
+            registry['flows'][0]['steps'] = [{'do': s['do'], 'see': s['saw']} for s in observations['steps']]
+            path.write_text(yaml.safe_dump(registry))
+            shown = shown.replace('RUN_ID', run_id)
+            named = {x['capture'] for x in observations['steps'] + observations['assertions'] if 'capture' in x}
+            (root / shown).parent.mkdir()
+            for number, capture in enumerate(sorted(named | {shown})):
+                (root / capture).write_bytes(b'\x89PNG\r\n\x1a\nfixture capture %d' % number)
+            saw = root / shown.replace('F001-after-reload.png', 'F001.json')
+            saw.write_text(json.dumps(observations))
+            out = self.record(root, run_id, '--observations', str(saw.relative_to(root)), '--artifact', shown)
+            self.assertEqual(out.returncode, 0, out.stderr)
+            self.assertEqual(self.flow(root)['status'], 'pass')
+        for rel in ('skills/ct-evaluate/SKILL.md', 'skills/ct-ready-check/SKILL.md', 'templates/guide.md'):
+            self.assertIn('flow_step', (ROOT / rel).read_text(), rel)
+
     def test_recorded_pass_reaches_registry_with_label(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

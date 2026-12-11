@@ -85,8 +85,9 @@ Follow `.clickthrough/guide.md`. Log each step in `decisions.md`.
    with a test, can be kept with `ct.py record --flow <id> --run-id <run-id>
    --target local --environment '<stack>' --observations <file>.json
    --artifact <capture>` (see `docs/native-evidence.md`): it needs the steps,
-   the observations and a screenshot or video of the product saved inside
-   `.clickthrough/runs/<run-id>/`. A text note, HAR or trace does not count as
+   each naming the flow step it covers (`flow_step`), the observations, and for
+   each passing assertion its own screenshot or video of the product (`capture`)
+   saved inside `.clickthrough/runs/<run-id>/`. A text note, HAR or trace does not count as
    the capture. Prefer a test when you can write one: a
    test is reusable and anyone can rerun it; a recorded walk is one
    observation. Recorded passes are labelled agent-reported and do not count
