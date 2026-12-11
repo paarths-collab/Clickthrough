@@ -13,6 +13,9 @@ Two levels:
   audit inputs a receipt depends on (flows.yaml, case cards, test files, shared
   test helpers). Outside Git it returns None: callers then compare `exact_state`
   on a longer interval.
+- `file_scan(root)` is the same shape outside Git (the size and modification time
+  of each product file and audit input), taken once a change is known, so that
+  `changed_paths` can name the files.
 - `exact_state(root)` is the product fingerprint receipts record plus a digest of
   the audit inputs that make a receipt stale. A flow's `status`, `last_run` and
   `finding` are left out, so a runner writing its result never counts as a change.
@@ -28,8 +31,8 @@ import subprocess
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from ct_core import (content_digest, identity, own_path, read_registry, run_inputs,  # noqa: E402
-                     support_digest, support_files, tool_output)
+from ct_core import (content_digest, identity, own_path, product_files, read_registry,  # noqa: E402
+                     run_inputs, support_digest, support_files, tool_output)
 
 # Markers in the Git folder while an operation leaves the tree half done.
 GIT_OPERATIONS = ('MERGE_HEAD', 'rebase-merge', 'rebase-apply', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'BISECT_LOG')
@@ -70,10 +73,15 @@ def _registry_refs(root):
 
 
 def _status_entries(root, depth, prefix=''):
-    """{path: signature} for what `git status` lists in one repository, nested ones included."""
-    listed = _git(root, 'status', '--porcelain=v2', '-z', '--untracked-files=all', '--ignore-submodules=none')
-    if listed.returncode != 0:
+    """{path: signature} for what `git status` lists under `root`, nested repositories included."""
+    # status names paths from the top of the repository, which may be above `root` (a project in a subfolder):
+    # list this folder only, and take its own path off each name.
+    inside = _git(root, 'rev-parse', '--show-prefix')
+    listed = _git(root, 'status', '--porcelain=v2', '-z', '--untracked-files=all', '--ignore-submodules=none',
+                  '--', '.')
+    if inside.returncode != 0 or listed.returncode != 0:
         return None
+    above = len(os.fsdecode(inside.stdout).rstrip('\n'))
     entries = {}
     records = os.fsdecode(listed.stdout).split('\0')
     i = 0
@@ -97,7 +105,7 @@ def _status_entries(root, depth, prefix=''):
             name, line = parts[10], 'unmerged'
         else:
             continue
-        name = name.rstrip('/')
+        name = name[above:].rstrip('/')
         if own_path(name) or (kind == '?' and tool_output(name)):
             continue
         path = Path(root) / name
@@ -117,11 +125,21 @@ def quick_scan(root):
     entries = _status_entries(root, NESTED_DEPTH)
     if entries is None:
         return None
+    return _scan(root, head.stdout.decode(errors='replace').strip() if head.returncode == 0 else 'none', entries)
+
+
+def file_scan(root):
+    """The shape of quick_scan outside Git: every product file's size and modification time, and the audit
+    inputs'. It reads no content: whether anything changed is for exact_state to say; this names the files."""
+    root = Path(root).resolve()
+    return _scan(root, 'none', {name: _signature(root / name) for name in product_files(root)})
+
+
+def _scan(root, head, entries):
     refs, _ = _registry_refs(root)
     for name in refs:
         entries['audit:' + name] = _signature(root / name)
-    return {'head': head.stdout.decode(errors='replace').strip() if head.returncode == 0 else 'none',
-            'entries': entries}
+    return {'head': head, 'entries': entries}
 
 
 def changed_paths(before, after, root=None):
@@ -131,7 +149,7 @@ def changed_paths(before, after, root=None):
     old, new = before['entries'], after['entries']
     names = {name for name in set(old) | set(new) if old.get(name) != new.get(name)}
     if before['head'] != after['head'] and root is not None:
-        diff = _git(root, 'diff', '--name-only', '-z', before['head'], after['head'], '--')
+        diff = _git(root, 'diff', '--name-only', '--relative', '-z', before['head'], after['head'], '--')
         if diff.returncode == 0:
             names |= set(os.fsdecode(diff.stdout).split('\0')) - {''}
         else:
