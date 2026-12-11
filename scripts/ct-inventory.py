@@ -175,6 +175,11 @@ An OpenAPI / Swagger document is told by a top-level `openapi` or `swagger` key 
 is in the file (a UTF-8 BOM is ignored; a JSON file over the size limit is searched for the key
 as text, so a nested occurrence counts too). A code file over the size limit, and a JSON or
 YAML file over MAX_STREAM, is reported as "file exceeds scan size limit".
+Comments are skipped before routes are read; in JavaScript and TypeScript a regular expression
+literal such as /\\/*$/ is not taken for a comment. A "/*" whose end cannot be told (never closed,
+right after a backslash, or followed on a later line by another "/*" before any "*/") is read as a
+comment only to the end of its line and reported as could not determine, so it never hides the
+rest of the file.
 
 --json output is in a stable order (two scans of the same tree are byte-identical)
 and carries `items_sha256` and `items_count`: the digest and number of the non-test
@@ -454,12 +459,33 @@ def regex_end(code, text, i):
     return None
 
 
-def blank_comments(text, regex=False):
+def comment_opener_undecided(text, i, j):
+    """Why the "/*" at text[i], whose first "*/" is at text[j], may not open a comment in JavaScript, or None.
+
+    Backslash before it: it sits inside a regular expression literal that regex_end could not delimit.
+    Another "/*" on a later line, after a space or at the line start, before the first "*/": the first
+    "/*" more likely belongs to a regular expression (or is stray) than spans those lines."""
+    if i and text[i - 1] == "\\":
+        return 'whether this "/" starts a regular expression or a comment'
+    eol = text.find("\n", i)
+    if eol < 0 or j >= 0 and j < eol:
+        return None
+    k = text.find("/*", eol, j if j >= 0 else len(text))
+    while k >= 0:
+        if text[k - 1].isspace():
+            return f'whether this "/*" opens a comment: another "/*" opens on line {text.count(chr(10), 0, k) + 1} before it closes'
+        k = text.find("/*", k + 2, j if j >= 0 else len(text))
+    return None
+
+
+def blank_comments(text, regex=False, notes=None):
     """Comments replaced by spaces: line numbers stay valid and commented-out routes vanish.
 
     With regex=True (JavaScript and TypeScript) a regular expression literal is stepped over, so the "/*" in
     /\\/*$/ does not open a comment, and its quotes and brackets are masked for the readers that count them.
-    A "/*" that is never closed blanks nothing.
+    A "/*" whose comment cannot be told for sure is blanked only to the end of its line, never to the end of
+    the file, and (offset, reason) is added to `notes`: one that is never closed, and with regex=True one
+    right after a backslash or one that would swallow a later "/*" opener on another line.
     """
     out, i, n = list(text), 0, len(text)
     while i < n:
@@ -471,10 +497,16 @@ def blank_comments(text, regex=False):
             j = n if j < 0 else j
         elif text.startswith("/*", i):
             j = text.find("*/", i + 2)
-            if j < 0:
-                i += 2
-                continue
-            j += 2
+            why = comment_opener_undecided(text, i, j) if regex else None
+            if j < 0 and not why:
+                why = 'where the comment that this "/*" opens ends: it is never closed'
+            if why:
+                if notes is not None:
+                    notes.append((i, why + "; only the rest of this line is read as a comment"))
+                j = text.find("\n", i)
+                j = n if j < 0 else j
+            else:
+                j += 2
         else:
             end = regex_end(out, text, i) if regex and text[i] == "/" else None
             if end:
@@ -2230,8 +2262,10 @@ def scan(root, diagnostics=None, state=None, step=None):
                     add_api_items(found, seen, diagnostics, rel, is_test, text,
                                   [lambda t: ([(what, default.start() if default else 0)], [])])
             if ext in JS_EXT:
-                masked = blank_comments(text, regex=True)
-                readers = [graphql_items, trpc_items, action_items, ws_items] + ([js_items] if ext in JS_ROUTE_EXT else [])
+                undecided = []
+                masked = blank_comments(text, regex=True, notes=undecided)
+                readers = [lambda t: ([], undecided), graphql_items, trpc_items, action_items, ws_items] + (
+                    [js_items] if ext in JS_ROUTE_EXT else [])
                 add_api_items(found, seen, diagnostics, rel, is_test, masked, readers)
                 if ext in CLIENT_EXT and (ROUTER_IMPORT.search(masked) or NAVIGATION_IMPORT.search(masked)):
                     client[rel.replace(os.sep, "/")] = (is_test, masked) + client_routes(masked)
