@@ -67,6 +67,10 @@ try:
     import ct_isolate
 except ImportError:  # an install that predates isolation copied no ct_isolate.py
     ct_isolate = None
+try:
+    import ct_compare
+except ImportError:  # an install that predates assertion comparison copied no ct_compare.py
+    ct_compare = None
 
 HERE = Path(__file__).resolve().parent
 QUICK = ('init', 'check', 'verify')
@@ -427,12 +431,19 @@ def main():
             summary['next_action'] = 'Resolve validation/stale evidence errors before trusting prior passes'
         else:
             summary['next_action'] = 'Execute next_flows, then require-ready' if summary['next_flows'] else 'Review verdict and unresolved checks'
+        # The receipt each flow points to, so a later --compare can say what its run observed differently.
+        receipts = {f['id']: (f.get('last_run') or {}).get('result') for f in registry['flows']
+                    if isinstance(f.get('last_run'), dict)}
+        for f in summary.get('flows', []):
+            if isinstance(receipts.get(f.get('id')), str):
+                f['receipt'] = receipts[f['id']]
         if args.compare:
             previous = json.loads(local_file(root, args.compare).read_text())
             before = {f['id']: f['status'] for f in previous.get('flows', [])}
             summary['changes'] = [{'id': f['id'], 'before': before.get(f['id'], 'not_catalogued'), 'after': f['status']}
                                   for f in summary.get('flows', []) if before.get(f['id']) != f['status']]
             summary['removed_flows'] = sorted(set(before) - {f['id'] for f in summary.get('flows', [])})
+            summary['assertion_changes'], summary['assertions_not_compared'] = compare_assertions(root, previous, summary)
         if args.save:
             path = safe_output(root, args.save)
             if not path.is_relative_to(root / '.clickthrough/runs'):
@@ -978,6 +989,39 @@ def export_browser_run(root, args):
                       'review_required': 'Inspect for personal data and unrecognized secrets before sharing: selectors, page '
                                          'text and error messages are copied as recorded. Captures remain private.'}))
     return 0
+
+
+def compare_assertions(root, previous, summary):
+    """For each flow in both summaries: what its latest receipt observed differently from the one the previous
+    summary named (ct_compare), redacted with ct_core.redact. Returns (changes, {flow id: why not compared})."""
+    if ct_compare is None:
+        return [], {f['id']: 'ct_compare.py is not installed; reinstall Clickthrough' for f in summary.get('flows', [])}
+    earlier = {f.get('id'): f.get('receipt') for f in previous.get('flows', []) if isinstance(f, dict)}
+    changes, skipped = [], {}
+    for f in summary.get('flows', []):
+        if f['id'] not in earlier:
+            continue  # only in this summary: reported by changes as not_catalogued
+        old, new = earlier[f['id']], f.get('receipt')
+        if not isinstance(old, str) or not isinstance(new, str):
+            skipped[f['id']] = ('the previous summary names no receipt for it (saved before receipts were recorded '
+                                'in summaries, or the flow had not run)' if not isinstance(old, str)
+                                else 'it has no receipt now')
+            continue
+        if old == new:
+            continue  # the same receipt: nothing was observed again
+        records = []
+        for side, path in (('previous', old), ('latest', new)):
+            found, problem = ct_compare.recorded(root, path)
+            if problem:
+                skipped[f['id']] = f'the {side} receipt: {problem}'
+                break
+            records.append(found)
+        if len(records) < 2:
+            continue
+        found = ct_compare.diff(*records)
+        if not ct_compare.unchanged(found):
+            changes.append(redact({'id': f['id'], 'before_receipt': old, 'after_receipt': new, **found}))
+    return changes, redact(skipped)
 
 
 def safe_output(root, relative):

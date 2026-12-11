@@ -35,6 +35,7 @@ from urllib.parse import quote
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from ct_core import AGENT_REPORTED, EXECUTED, capture_problem, digest, identity, load_review, local_file, redact
+import ct_compare
 
 try:
     import yaml
@@ -789,8 +790,70 @@ def history_rows(ctx, report):
     return groups_html(ctx, render)
 
 
-def compare_latest_two(hist, report):
-    """Flows whose status differs between the latest two runs on record, using ct-history's own transition logic."""
+def observed_word(entry):
+    """One assertion's observed value and result, redacted and escaped."""
+    word = "passed" if entry.get("passed") is True else "failed"
+    if entry.get("outcome"):
+        word += f', {entry["outcome"]}'
+    return f'“{safe(entry.get("observed"), 300)}” ({esc(word)})'
+
+
+def step_word(step):
+    return f'do “{safe(step.get("do"), 300)}”, saw “{safe(step.get("saw"), 300)}”'
+
+
+def observed_changes(root, pairs):
+    """Assertion- and step-level differences (ct_compare) for each flow with a valid receipt in both runs."""
+    if not pairs:
+        return ""
+    changed, same, unknown = [], 0, []
+    for fid, a, b in pairs:
+        records, why = [], None
+        for side, r in (("previous", a), ("latest", b)):
+            if r.get("source") == "ledger":
+                why = f"the {side} receipt is gone (known from the ledger only)"
+                break
+            found, problem = ct_compare.recorded(root, f'.clickthrough/runs/{r["run_id"]}/evidence/{r["attempt"]}/result.json')
+            if problem:
+                why = f"the {side} run: {problem}"
+                break
+            records.append(found)
+        if why:
+            unknown.append((fid, why))
+            continue
+        found = ct_compare.diff(*records)
+        if ct_compare.unchanged(found):
+            same += 1
+        else:
+            changed.append((fid, found))
+    body = (f"<h4>Observed assertions and steps</h4><p>Of the {len(pairs)} flows with a valid receipt in both runs, "
+            f"{len(changed)} recorded different assertions or steps, {same} recorded the same, and {len(unknown)} could "
+            "not be compared. Assertions are matched by their expected text; steps by position. Text is redacted "
+            "with the same helper as the rest of this page.</p>")
+    rows = ""
+    for fid, found in changed:
+        items = [f'<li>“{safe(c["expected"], 300)}”: {observed_word(c["before"])} → {observed_word(c["after"])}</li>'
+                 for c in found["changed"]]
+        items += [f'<li>added: “{safe(c["expected"], 300)}”: {observed_word(c)}</li>' for c in found["added"]]
+        items += [f'<li>removed: “{safe(c["expected"], 300)}”, was {observed_word(c)}</li>' for c in found["removed"]]
+        for s in found["steps"]:
+            if s["before"] is None:
+                items.append(f'<li>step {s["step"]} added: {step_word(s["after"])}</li>')
+            elif s["after"] is None:
+                items.append(f'<li>step {s["step"]} removed: {step_word(s["before"])}</li>')
+            else:
+                items.append(f'<li>step {s["step"]}: {step_word(s["before"])} → {step_word(s["after"])}</li>')
+        rows += f'<tr><td>{safe(fid)}</td><td class="wrap"><ul>{"".join(items)}</ul></td></tr>'
+    if rows:
+        body += f"<table><tr><th>Flow</th><th>What the latest run observed differently</th></tr>{rows}</table>"
+    if unknown:
+        body += ("<p>Not compared: " + "; ".join(f"{safe(fid)} ({safe(why)})" for fid, why in unknown) + ".</p>")
+    return body
+
+
+def compare_latest_two(hist, report, root):
+    """Flows whose status differs between the latest two runs on record, using ct-history's own transition logic,
+    and what each flow in both runs observed differently (ct_compare)."""
     stamps = {}
     for item in report["flows"]:
         for r in item["receipts"]:
@@ -805,13 +868,14 @@ def compare_latest_two(hist, report):
     def latest(item, run):
         found = [r for r in item["receipts"] if r["run_id"] == run]
         return found[-1] if found else None
-    changed, same, one_side, product_moved, both = [], 0, 0, 0, 0
+    changed, same, one_side, product_moved, both, pairs = [], 0, 0, 0, 0, []
     for item in report["flows"]:
         a, b = latest(item, before), latest(item, after)
         if a is None or b is None:
             one_side += 1 if (a or b) else 0
             continue
         both += 1
+        pairs.append((item["flow_id"], a, b))
         product_moved += a["product_sha256"] != b["product_sha256"]
         if a["status"] == b["status"]:
             same += 1
@@ -823,7 +887,7 @@ def compare_latest_two(hist, report):
             f'{len(changed)} changed status, {same} did not. The product fingerprint differs between the two runs for '
             f'{product_moved} of those {both}. {one_side} flows have a valid receipt in only one of the two runs.</p>')
     if not changed:
-        return body + "<p>No flow changed status between these two runs.</p>"
+        return body + "<p>No flow changed status between these two runs.</p>" + observed_changes(root, pairs)
     rows = ""
     for fid, a, b, step in changed:
         test_text = ("not applicable (an agent-reported receipt has no test)" if a["test_sha256"] is None and b["test_sha256"] is None
@@ -834,14 +898,14 @@ def compare_latest_two(hist, report):
                  f'<td><strong>{esc(b["status"].upper())}</strong> ({esc(source_word(b["evidence_source"]))})</td>'
                  f'<td>{"yes" if "product" in step["changed"] else "no"}</td><td>{esc(test_text)}</td><td class="wrap">{esc(reading)}</td></tr>')
     return body + ("<table><tr><th>Flow</th><th>Previous</th><th>Latest</th><th>Product changed</th><th>Test changed</th>"
-                   f"<th>Reading</th></tr>{rows}</table>")
+                   f"<th>Reading</th></tr>{rows}</table>" + observed_changes(root, pairs))
 
 
 def history_section(ctx):
     try:
         hist = load_history_module()
         report = hist.flows_report(ctx.root)
-        compared = compare_latest_two(hist, report)
+        compared = compare_latest_two(hist, report, ctx.root)
         rows = history_rows(ctx, report)
     except (Exception, SystemExit) as exc:  # missing or broken history never reads as a pass
         return section("History", f'<p>History is unavailable: <span class="wrap">{safe(exc)}</span>. '

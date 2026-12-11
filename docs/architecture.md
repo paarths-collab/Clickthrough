@@ -40,6 +40,7 @@ a `why` (`scripts/ct-risk.py`). Architectural decisions live in the team's ADRs 
 | `templates/case-card.yaml` | Template for a case card. |
 | `templates/coverage.yaml`, `templates/bugs.yaml` | Templates for the coverage file and the bug register, copied to `.clickthrough/`. |
 | `scripts/ct-history.py` | Per-flow stability and bug-fix verification from receipts (`flows`, `bugs`); `snapshot` appends what it saw to the ledger `.clickthrough/history.jsonl`, so facts survive pruning. |
+| `scripts/ct_compare.py` | What a flow's run observed compared with an earlier receipt: changed, added and removed assertions and changed steps. Used by `ct-dashboard.py` and `ct.py status --compare`; decides nothing. |
 | `scripts/ct-new-run.py` | Creates a private run folder with `run.json` recording the product identity. `scripts/new-run.sh` wraps it. |
 | `scripts/ct-complaint.py` | Starts complaint records (`new`) and checks each one's outcome against validated receipts, the registry and the bug register (`check`). Prints no complaint text; not part of the gate. |
 | `scripts/ct-prune.py` | Lists old run folders, and removes them only with `--delete`. A run named by the registry or the bug register, the `CURRENT` run and a run with an open review record are kept; receipts must be in the ledger first. |
