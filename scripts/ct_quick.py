@@ -25,7 +25,7 @@ REQUEST_FAULTS = ('fail_request', 'drop_response', 'delay_request', 'error_respo
 FAULT_FIELDS = {'offline': {'expect_errors'}, 'online': set(), 'clear_faults': set(),
                 'fail_request': {'method', 'path', 'expect_errors', 'times'},
                 'drop_response': {'method', 'path', 'expect_errors', 'times'},
-                'delay_request': {'method', 'path', 'ms', 'times'},
+                'delay_request': {'method', 'path', 'ms', 'expect_errors', 'times'},
                 'error_response': {'method', 'path', 'status', 'expect_errors', 'times'}, 'accessibility': {'impact'}}
 # Statuses error_response may inject: the server or a proxy in front of it having a bad moment.
 ERROR_STATUSES = (408, 429, 500, 502, 503, 504)
@@ -1160,9 +1160,21 @@ def open_actor(browser, flow, folder, name, faults, clocks, origin, state=None):
                 return route.fulfill(status=fault['status'], content_type='text/plain; charset=utf-8',
                                      body=f'Injected by Clickthrough: HTTP {fault["status"]}')
             if fault['action'] == 'delay_request':
-                faults.hit(fault, request.url)
-                holder['page'].wait_for_timeout(fault['ms'])
-                return route.continue_()
+                # The request is kept, so the page giving up on it (its own timeout aborting it) is traced to the fault.
+                faults.hit(fault, request.url, request)
+                try:
+                    deadline = time.monotonic() + fault['ms'] / 1000
+                    while not request.failure and time.monotonic() < deadline:
+                        holder['page'].wait_for_timeout(min(100, max(1, (deadline - time.monotonic()) * 1000)))
+                    if request.failure:
+                        # The page gave up on it while it was held: it never reaches the server. The route is still
+                        # settled, so Playwright is not left waiting on it when the journey ends.
+                        return route.abort('aborted')
+                    return route.continue_()
+                except Exception:
+                    if request.failure or holder['page'].is_closed():
+                        return      # abandoned by the page, or the journey ended while it was held: nothing to send on
+                    raise
             if fault['action'] == 'drop_response':
                 # The request really reaches the server; the browser never sees the answer.
                 status = route.fetch().status

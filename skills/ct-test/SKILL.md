@@ -115,7 +115,7 @@ write the same scenario in your own test tool.
 
 | To check | Step | Know this |
 |---|---|---|
-| a failed request, a lost answer, a slow save, no network | `fail_request`, `drop_response`, `delay_request`, `offline`/`online`, then `clear_faults` | Then assert what was saved (exactly one record, not two). A fault that never matched a request fails the flow. These act in the browser: they do not test server-side timeouts or a crash mid-write. |
+| a failed request, a lost answer, a slow save, a client timeout, no network | `fail_request`, `drop_response`, `delay_request` (longer than the page's own timeout, with `expect_errors`), `offline`/`online`, then `clear_faults` | Then assert what was saved (exactly one record, not two). A fault that never matched a request fails the flow. These act in the browser: they do not test server-side timeouts or a crash mid-write; for a failing or slow outside service use `ct-double.py` response sequences and count its requests. |
 | accessibility of a state (dialog open, error shown) | `accessibility` (axe-core, fails at `serious` unless `impact` says otherwise) | Covers only part of accessibility; keyboard use, focus order and screen readers still need a person. |
 | several people in one journey | `actors: [alice, bob]`, each step names its `actor` | Own browser context each; each still signs in through the product. |
 | a person must be refused | `denied` with `status`, `redirect_to` or `selector` + `value`, and `absent_text` taken from the protected item | `count` of 0 only shows an element is missing. A 403 from CSRF protection is not an ownership check. |

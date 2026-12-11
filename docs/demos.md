@@ -16,12 +16,12 @@ service.
 
 | | `examples/quickstart/` | `examples/bad-day/` | `examples/multi-user/` |
 |---|---|---|---|
-| Plants | F001 a saved note vanishes on reload; F002 another user sees a private note; F003 a mobile overlay covers Save | F001 a save whose response is lost and then retried creates a duplicate; F002 an unlabelled field and an unnamed close button in a dialog; F003 a slow save shows no progress message; F005 a double-clicked Save creates two records | F001 another team's note opens by URL and can be changed by URL (the second part is not reached in the broken run, see Limits); F003 two simultaneous saves both win and the second overwrites the first; F004 no warning before the session expires; F005 signing out leaves the session valid on the server |
+| Plants | F001 a saved note vanishes on reload; F002 another user sees a private note; F003 a mobile overlay covers Save | F001 a save whose response is lost and then retried creates a duplicate; F002 an unlabelled field and an unnamed close button in a dialog; F003 a slow save shows no progress message; F005 a double-clicked Save creates two records; F009 a double-clicked Send invite sends two invite emails and two CRM webhooks; F010 a CRM webhook answered 429 once makes the whole invite run again (stored twice, emailed twice); F011 after a request that failed before reaching the server no Retry is offered; F012 the invite request has no client timeout, so the page waits as long as the server; F013 invites are kept in memory only, so a restart loses an invite whose email was already sent | F001 another team's note opens by URL and can be changed by URL (the second part is not reached in the broken run, see Limits); F003 two simultaneous saves both win and the second overwrites the first; F004 no warning before the session expires; F005 signing out leaves the session valid on the server |
 | Control flows | none | F004: offline save, reconnect, retry; F006: the settings dialog opened, closed and refocused from the keyboard alone; F007: a save answered 503 once, then retried; F008: a double-clicked order refused once with an expected 409, one named cookie removed, a page with an iframe checked (all pass in both variants) | F002: a colleague's saved change shows after reload (passes in both variants) |
-| Demonstrates | persistence, user isolation, mobile layout | `drop_response`, `delay_request`, `offline`/`online`, `clear_faults`, `accessibility` (axe-core 4.10.3), `submit_twice` (with and without `expect_status`), `press`/`focused`, `error_response` with `times`, `clear_cookies` with `name`, `accessibility` on a page with an iframe (counted as not checked) | several actors with their own browser contexts, `denied`, `together`, `clock_install`/`clock_advance`, the "browser clock only" flag, `sessions` signed in once and reused with `signed_in`, a passphrase from `value_env` kept out of every file, `back`/`forward`, `save_cookies`/`restore_cookies` |
-| Port | 4318 | 4319 | 4320 |
-| Broken run | 3 flows fail | F001, F002, F003, F005 fail; F004, F006, F007, F008 pass | F001, F003, F004, F005 fail; F002 passes |
-| Fixed run | 3 flows pass | 8 flows pass | 5 flows pass; F004 carries a "browser clock only" warning |
+| Demonstrates | persistence, user isolation, mobile layout | `drop_response`, `delay_request`, `offline`/`online`, `clear_faults`, `accessibility` (axe-core 4.10.3), `submit_twice` (with and without `expect_status`), `press`/`focused`, `error_response` with `times`, `clear_cookies` with `name`, `accessibility` on a page with an iframe (counted as not checked), `fail_request` with `times`, `delay_request` beyond the page's own 1.5 s timeout with `expect_errors`, outbound email and webhook counted at a `ct-double.py` (one 429 then 200), an app restart between submit and the page seeing the answer | several actors with their own browser contexts, `denied`, `together`, `clock_install`/`clock_advance`, the "browser clock only" flag, `sessions` signed in once and reused with `signed_in`, a passphrase from `value_env` kept out of every file, `back`/`forward`, `save_cookies`/`restore_cookies` |
+| Port | 4318 | 4319 (its `ct-double.py` on 4321) | 4320 |
+| Broken run | 3 flows fail | F001, F002, F003, F005, F009, F010, F011, F012, F013 fail; F004, F006, F007, F008 pass | F001, F003, F004, F005 fail; F002 passes |
+| Fixed run | 3 flows pass | 13 flows pass | 5 flows pass; F004 carries a "browser clock only" warning |
 | Reference | [quickstart](quickstart.md) | [quickstart](quickstart.md#bad-day-checks-faults-and-accessibility) | [multi-user](multi-user.md) |
 
 ## Run locally
@@ -89,6 +89,11 @@ is therefore still pending.
 | In GitHub Actions | quickstart job existed before; not re-run here | not run | not run |
 | Wall time (local, both variants) | about 38 s | 40-86 s | 45-79 s |
 
+The bad-day figures above are for its first eight flows. The current 13-flow set
+(F009-F013 added) passed `verify_demo.py` in local mode on Linux x86_64 with
+Playwright 1.58.0 (Python) and its pinned Chromium headless-shell build, in about
+90-110 s for both variants; it has not yet been run in Docker or in GitHub Actions.
+
 Wall times vary with machine load (the upper figures were measured while other
 jobs were running). Making a broken variant pass on purpose (running the
 corrected app under the broken config) made `verify_demo.py` exit with status 1
@@ -113,6 +118,11 @@ with a throwaway journey, not part of the demos).
 | bad-day | F002 accessibility | step 5, axe-core: `button-name` and `label`, both critical (step 2, before the dialog opens, is clean) |
 | bad-day | F003 no progress message | step 5, `#status` never showed "Saving…" |
 | bad-day | F005 double-clicked Save | step 6, `count` of `#items li` was 2, not 1 |
+| bad-day | F009 double-clicked Send invite | step 6, the double's inbox held 2 invite emails, not 1 (and 2 CRM webhooks) |
+| bad-day | F010 webhook 429, whole invite retried | step 6, `count` of `#invites li` was 2, not 1 (the double got 2 emails and one 429 then one 200 webhook) |
+| bad-day | F011 no Retry after a failed request | step 6, `#retry-invite` never became visible |
+| bad-day | F012 no client timeout | step 5, the page waited out the whole 4 s delay and `#invite-status` said "Invite sent" instead of the timeout message |
+| bad-day | F013 invite lost on restart | step 10, `count` of `#invites li` was 0 after the restart, although the double had received its email |
 | multi-user | F001 tenant isolation | step 5 `[bob]`, `denied`: GET answered 200 |
 | multi-user | F003 lost update | step 11 `[alice]`, `#revisions li` was 3, not 2 (both saves accepted) |
 | multi-user | F004 no expiry warning | step 5 `[alice]`, warning text never appeared |
@@ -130,5 +140,14 @@ Limits worth knowing:
 - The session-expiry journey moves the browser clock only. Its pass in the fixed
   variant shows the page's own warning logic; it does not test that the server
   expires the session, and the report says so.
+- The bad-day invite flows read the counts at the double through `/_demo/outbound`,
+  a demo-harness route on the app's server that calls the double's `/_uf/`
+  endpoints without an `Origin` header (a page cannot read them itself), and
+  `verify_demo.py` counts the double's own request recording again. F013 restarts
+  the app with `/_demo/restart`, which re-executes the process on the same
+  listening socket; it shows recovery from a clean restart after the write, not a
+  crash in the middle of one. A request that the page's timeout abandons while
+  `delay_request` holds it never reaches the server (F012), so a late duplicate
+  from that request is not exercised.
 - The demos only cover what their assertions cover. A clean accessibility result
   does not mean the page is accessible.

@@ -30,6 +30,9 @@ routes:
 ```
 
 A sequence advances atomically per matching route; its last response repeats.
+`examples/bad-day/` starts a double with such a route (one 429 with `Retry-After`,
+then 200) and its browser flows check that the product stores one record and makes
+exactly one successful call, and that a double submit sends one email.
 `DELETE /_uf/requests` resets requests, inbox and sequence counters. Delays are
 bounded to 60 seconds. Required fields are checked for presence. The product's
 retry/backoff, idempotency and visible error handling are what the test asserts.

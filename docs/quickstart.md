@@ -88,7 +88,7 @@ see [breakpoints](#breakpoints-and-sideways-scrolling)), and `steps`:
 | `online` | none | Bring the browser back online |
 | `fail_request` | `method`, `path`, optional `expect_errors`, `times` | Fail matching requests before they reach the server, until `clear_faults` |
 | `drop_response` | `method`, `path`, optional `expect_errors`, `times` | Let matching requests reach the server, then drop the response so the browser never gets it, until `clear_faults` |
-| `delay_request` | `method`, `path`, `ms` (1 to 10000), optional `times` | Hold matching requests for `ms` before they continue, until `clear_faults` |
+| `delay_request` | `method`, `path`, `ms` (1 to 10000), optional `expect_errors`, `times` | Hold matching requests for `ms` before they continue, until `clear_faults`. A request the page gives up on while it is held (its own timeout) is not sent on |
 | `error_response` | `method`, `path`, `status` (408, 429, 500, 502, 503 or 504), optional `expect_errors`, `times` | Answer matching requests with that status, without contacting the server, until `clear_faults` |
 | `clear_faults` | none | Remove every `fail_request`, `drop_response`, `delay_request` and `error_response` fault |
 | `denied` | `path`, and `status` (400-599), `redirect_to` or `selector` + `value`; optional `method`, `absent_text`, `body` | Assert the actor is really refused, not merely shown a page without the element. Follow a denied write with the owner checking the data is unchanged |
@@ -361,6 +361,8 @@ are marked `expected_by` in `events.json`, never removed:
 - the exact request a `fail_request` or `drop_response` fault failed, and the
   browser's own "Failed to load resource: net::ERR_..." console message for it,
   one message per failed request;
+- the exact request a `delay_request` fault was holding when the page gave up on
+  it (a client timeout that aborts the request, `net::ERR_ABORTED`);
 - the response an `error_response` fault itself sent, matched by the request it
   answered, and the browser's "Failed to load resource: the server responded with
   a status of ..." console message for it, one message per injected response;
@@ -383,6 +385,17 @@ they do not test server-side timeouts, retries between services, or data left
 half-written by a real crash. `delay_request` holds the request before the server
 sees it, so it does not make the server itself slow. Your own assertions (for
 example "exactly one record exists") are what decide the result.
+
+**Timeouts.** A `delay_request` longer than the page's own request timeout tests
+how the page recovers when the server does not answer in time: declare the page's
+message in `expect_errors`, then assert what it shows and what was saved. A request
+the page abandons while it is held is not sent on, so this models a request that
+never reached the server, not one the server handled late. `ms` is at most 10000,
+so a client timeout longer than about 9 seconds cannot be reached this way. For a
+slow or failing outside service behind your server (a provider that answers 429,
+disconnects, or answers after your server's own client timeout), point the server
+at `ct-double.py` with a response sequence (`docs/service-doubles.md`); the
+`examples/bad-day/` invite flows do this.
 
 **Accessibility.** `accessibility` runs [axe-core](https://github.com/dequelabs/axe-core)
 4.10.3 against the current page state, so run it after opening a dialog or
@@ -411,18 +424,23 @@ accessibility step.
 
 A runnable example with seeded defects is in `examples/bad-day/` (a save that
 creates a duplicate record when the response is lost and retried, an unlabelled
-field and unnamed button in a dialog, a slow save with no progress message, and
-a double-clicked Save that creates two records), plus controls, one of which
-injects a single 503 and retries:
+field and unnamed button in a dialog, a slow save with no progress message, a
+double-clicked Save that creates two records, and five invite defects whose
+outbound email and webhook are counted at a `ct-double.py` the app starts: a
+double-clicked invite sends two emails, a webhook answered 429 once makes the whole
+invite run twice, a failed request offers no Retry, a request with no client
+timeout leaves the page waiting, and an app restart loses an invite that was
+already sent), plus controls, one of which injects a single 503 and retries:
 
 ```bash
 .venv/bin/python examples/bad-day/verify_demo.py
 CT_DEMO_MODE=docker CT_DEMO_IMAGE=clickthrough-browser:1.58.0 .venv/bin/python examples/bad-day/verify_demo.py
 ```
 
-Expected result: the four seeded defects fail, the three control flows pass (one
-of them operates the settings dialog from the keyboard alone), then all seven
-pass in the corrected variant.
+Expected result: the nine seeded defects fail, the four control flows pass (one
+of them operates the settings dialog from the keyboard alone), then all 13
+pass in the corrected variant, with exactly one invite email and one successful
+webhook per invite recorded by the double.
 
 ## Multi-user, permission, concurrency and time checks
 

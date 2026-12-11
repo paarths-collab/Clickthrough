@@ -338,9 +338,317 @@
           "value": "Cart: empty \u00b7 Theme: dark"
         }
       ]
+    },
+    {
+      "id": "F009",
+      "title": "A double-clicked Send invite sends exactly one invite email and one CRM webhook, counted at the service double",
+      "steps": [
+        {
+          "action": "goto",
+          "path": "/invite?user=f9"
+        },
+        {
+          "action": "fill",
+          "selector": "#email",
+          "value": "f9@example.test"
+        },
+        {
+          "action": "submit_twice",
+          "selector": "#send-invite"
+        },
+        {
+          "action": "text",
+          "selector": "#invite-status",
+          "value": "Invite sent"
+        },
+        {
+          "action": "goto",
+          "path": "/_demo/outbound?to=f9@example.test&user=f9"
+        },
+        {
+          "action": "text",
+          "selector": "#emails",
+          "value": "1"
+        },
+        {
+          "action": "text",
+          "selector": "#crm-ok",
+          "value": "1"
+        },
+        {
+          "action": "text",
+          "selector": "#crm-all",
+          "value": "1"
+        }
+      ]
+    },
+    {
+      "id": "F010",
+      "title": "A CRM webhook answered 429 once, then 200: exactly one invite is stored, one email and one successful webhook are sent",
+      "steps": [
+        {
+          "action": "goto",
+          "path": "/invite?user=f10"
+        },
+        {
+          "action": "fill",
+          "selector": "#email",
+          "value": "f10@example.test"
+        },
+        {
+          "action": "click",
+          "selector": "#send-invite"
+        },
+        {
+          "action": "text",
+          "selector": "#invite-status",
+          "value": "Invite sent"
+        },
+        {
+          "action": "reload"
+        },
+        {
+          "action": "count",
+          "selector": "#invites li",
+          "value": 1
+        },
+        {
+          "action": "goto",
+          "path": "/_demo/outbound?to=f10@example.test&user=f10"
+        },
+        {
+          "action": "text",
+          "selector": "#emails",
+          "value": "1"
+        },
+        {
+          "action": "text",
+          "selector": "#crm-ok",
+          "value": "1"
+        },
+        {
+          "action": "text",
+          "selector": "#crm-all",
+          "value": "2"
+        }
+      ]
+    },
+    {
+      "id": "F011",
+      "title": "An invite request that fails before it reaches the server can be retried and sends one invite",
+      "steps": [
+        {
+          "action": "goto",
+          "path": "/invite?user=f11"
+        },
+        {
+          "action": "fail_request",
+          "method": "POST",
+          "path": "/invites",
+          "times": 1,
+          "expect_errors": [
+            "Invite failed"
+          ]
+        },
+        {
+          "action": "fill",
+          "selector": "#email",
+          "value": "f11@example.test"
+        },
+        {
+          "action": "click",
+          "selector": "#send-invite"
+        },
+        {
+          "action": "text",
+          "selector": "#invite-status",
+          "value": "Could not send the invite. Press Retry."
+        },
+        {
+          "action": "click",
+          "selector": "#retry-invite"
+        },
+        {
+          "action": "text",
+          "selector": "#invite-status",
+          "value": "Invite sent"
+        },
+        {
+          "action": "reload"
+        },
+        {
+          "action": "count",
+          "selector": "#invites li",
+          "value": 1
+        },
+        {
+          "action": "goto",
+          "path": "/_demo/outbound?to=f11@example.test&user=f11"
+        },
+        {
+          "action": "text",
+          "selector": "#emails",
+          "value": "1"
+        },
+        {
+          "action": "text",
+          "selector": "#crm-ok",
+          "value": "1"
+        },
+        {
+          "action": "text",
+          "selector": "#crm-all",
+          "value": "1"
+        }
+      ]
+    },
+    {
+      "id": "F012",
+      "title": "An invite request the server does not answer in time times out in the page, which offers Retry; the retry sends one invite",
+      "steps": [
+        {
+          "action": "goto",
+          "path": "/invite?user=f12"
+        },
+        {
+          "action": "delay_request",
+          "method": "POST",
+          "path": "/invites",
+          "ms": 4000,
+          "times": 1,
+          "expect_errors": [
+            "Invite failed"
+          ]
+        },
+        {
+          "action": "fill",
+          "selector": "#email",
+          "value": "f12@example.test"
+        },
+        {
+          "action": "click",
+          "selector": "#send-invite"
+        },
+        {
+          "action": "text",
+          "selector": "#invite-status",
+          "value": "The server took too long to answer. Press Retry."
+        },
+        {
+          "action": "click",
+          "selector": "#retry-invite"
+        },
+        {
+          "action": "text",
+          "selector": "#invite-status",
+          "value": "Invite sent"
+        },
+        {
+          "action": "reload"
+        },
+        {
+          "action": "count",
+          "selector": "#invites li",
+          "value": 1
+        },
+        {
+          "action": "goto",
+          "path": "/_demo/outbound?to=f12@example.test&user=f12"
+        },
+        {
+          "action": "text",
+          "selector": "#emails",
+          "value": "1"
+        },
+        {
+          "action": "text",
+          "selector": "#crm-ok",
+          "value": "1"
+        },
+        {
+          "action": "text",
+          "selector": "#crm-all",
+          "value": "1"
+        }
+      ]
+    },
+    {
+      "id": "F013",
+      "title": "The app restarts after an invite was stored and sent but before the page saw the answer: after the restart the invite is there, once, and one email was sent",
+      "steps": [
+        {
+          "action": "goto",
+          "path": "/invite?user=f13"
+        },
+        {
+          "action": "drop_response",
+          "method": "POST",
+          "path": "/invites",
+          "expect_errors": [
+            "Invite failed"
+          ]
+        },
+        {
+          "action": "fill",
+          "selector": "#email",
+          "value": "f13@example.test"
+        },
+        {
+          "action": "click",
+          "selector": "#send-invite"
+        },
+        {
+          "action": "text",
+          "selector": "#invite-status",
+          "value": "Could not send the invite. Press Retry."
+        },
+        {
+          "action": "clear_faults"
+        },
+        {
+          "action": "goto",
+          "path": "/_demo/restart"
+        },
+        {
+          "action": "text",
+          "selector": "#restart",
+          "value": "The app is restarting"
+        },
+        {
+          "action": "goto",
+          "path": "/invite?user=f13"
+        },
+        {
+          "action": "count",
+          "selector": "#invites li",
+          "value": 1
+        },
+        {
+          "action": "goto",
+          "path": "/_demo/outbound?to=f13@example.test&user=f13"
+        },
+        {
+          "action": "text",
+          "selector": "#emails",
+          "value": "1"
+        },
+        {
+          "action": "text",
+          "selector": "#crm-ok",
+          "value": "1"
+        },
+        {
+          "action": "text",
+          "selector": "#crm-all",
+          "value": "1"
+        }
+      ]
     }
   ],
   "sandbox_files": [
-    "examples/bad-day/app.py"
+    "examples/bad-day/app.py",
+    "examples/bad-day/double.json",
+    "scripts/ct-double.py",
+    "scripts/ct_core.py"
   ]
 }
