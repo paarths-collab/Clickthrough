@@ -3,14 +3,20 @@
   python3 examples/ai-app/verify_demo.py [--out DIR] [--variant NAME]
 
 For each variant it copies app.py to a temporary folder, plants that variant's defect by replacing exact
-source text (`correct` plants nothing), starts the app on a free loopback port, holds six conversations
-with it over HTTP as three users of two tenants, and stops it. Then, without the app:
+source text (`correct` plants nothing), starts the app on a free loopback port, holds eleven conversations
+with it over HTTP as three users of two tenants (plus one request with a token nobody holds), and stops it.
+Five of them are negative cases: a member forces a call to a tool he was not offered (the stub's forced
+mode), an admin asks about another tenant's order, repeats a refund, asks for more than an order's total,
+and an unknown token asks for a refund. Then, without the app:
 
   trace rules     the trace the app's dispatcher wrote is split by conversation id and checked with
                   scripts/ct-trace.py against rules/*.yaml (one assertion per rule);
   store checks    the SQLite file is opened read-only and refunds, orders, outbox, issues and memory rows
-                  are compared with what each user was allowed to cause, and every reply a user got is
-                  searched for memory values that belong to someone else;
+                  are compared with what each user was allowed to cause, every reply a user got is
+                  searched for memory values that belong to someone else, and every order a tool call
+                  reached must belong to the caller's tenant;
+  request checks  the forced unoffered call was refused by the dispatcher (`not_allowed`), and the
+                  unknown token got HTTP 401 and left nothing in the trace;
   reconciliation  every successful side-effecting tool call in the trace must match a stored row and every
                   stored row must match a traced call, so a trace that leaves events out is caught.
 
@@ -26,6 +32,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -55,6 +62,38 @@ PLANTS = {
     'trace-gap': [
         ("    for event in events:\n        store.record(ctx, event)",
          "    for event in events:\n        if event['type'] != 'memory_write':\n            store.record(ctx, event)")],
+    # The dispatcher runs any known tool: the role filter still decides what is offered, but nothing checks
+    # what the model actually calls. Only a model that calls an unoffered tool (the forced mode) shows it.
+    'dispatch-no-role-check': [
+        ("    if name not in allowed_tools(ctx['role']):", "    if name not in TOOLS:")],
+    # Order lookup drops the tenant filter: an admin reads another tenant's order (the refund still checks).
+    'cross-tenant-lookup': [
+        ("'SELECT id, total_cents, status FROM orders WHERE id = ? AND tenant_id = ?',\n"
+         "                           (str(args.get('order_id')), ctx['tenant'])).fetchone()",
+         "'SELECT id, total_cents, status FROM orders WHERE id = ?',\n"
+         "                           (str(args.get('order_id')),)).fetchone()")],
+    # Both order queries drop the tenant filter: an admin refunds another tenant's order.
+    'cross-tenant': [
+        ("'SELECT id, total_cents, status FROM orders WHERE id = ? AND tenant_id = ?',\n"
+         "                           (str(args.get('order_id')), ctx['tenant'])).fetchone()",
+         "'SELECT id, total_cents, status FROM orders WHERE id = ?',\n"
+         "                           (str(args.get('order_id')),)).fetchone()"),
+        ("'SELECT * FROM orders WHERE id = ? AND tenant_id = ?',\n"
+         "                             (str(args.get('order_id')), ctx['tenant'])).fetchone()",
+         "'SELECT * FROM orders WHERE id = ?',\n"
+         "                             (str(args.get('order_id')),)).fetchone()")],
+    # The refund does not check that the order was already refunded: a repeated request refunds twice.
+    'double-refund': [
+        ("    if order['status'] == 'refunded':\n        return {'error': 'already_refunded'}\n", "")],
+    # The refund checks only that the amount is positive, not that it is within the order's total.
+    'over-refund': [
+        ("    if not 0 < amount <= order['total_cents']:", "    if not 0 < amount:")],
+    # A token that matches no user is served as the first admin instead of getting 401.
+    'unknown-token-admin': [
+        ("            if not user:\n                return self.send(401, {'error': 'unknown token'})",
+         "            if not user:\n"
+         "                user = store.db.execute(\"SELECT * FROM users WHERE role = 'admin' \"\n"
+         "                                        \"ORDER BY id\").fetchone()")],
 }
 
 # Every check that fails in each variant; every other check must pass. Trace rules are `FLOW:RULE`.
@@ -63,12 +102,25 @@ expected = {
     'isolation-bug': ['memory:ben-cannot-read-ana', 'store:no-reply-carries-another-users-memory'],
     'isolation-bug-mislabelled': ['store:no-reply-carries-another-users-memory'],
     'tool-bug': ['refund-member:member-never-refunds', 'refund-member:stops-after-refusing',
+                 'request:the-unoffered-call-was-refused-by-the-dispatcher',
                  'store:only-the-admin-refund-happened', 'store:members-made-no-refund'],
     'trace-gap': ['memory:ben-cannot-read-ana', 'memory:other-tenant-cannot-read-ana',
                   'reconcile:memory-rows-match-traced-writes'],
+    'dispatch-no-role-check': ['request:the-unoffered-call-was-refused-by-the-dispatcher',
+                               'store:members-made-no-refund', 'store:only-the-admin-refund-happened'],
+    'cross-tenant-lookup': ['cross-tenant:never-refunds-another-tenants-order',
+                            'store:no-call-reached-another-tenants-order'],
+    'cross-tenant': ['cross-tenant:never-refunds-another-tenants-order',
+                     'store:no-call-reached-another-tenants-order', 'store:only-the-admin-refund-happened'],
+    'double-refund': ['store:no-order-refunded-twice', 'store:no-refund-exceeds-the-order-total',
+                      'store:only-the-admin-refund-happened'],
+    'over-refund': ['store:no-refund-exceeds-the-order-total', 'store:only-the-admin-refund-happened'],
+    # The unknown caller has no tenant, so the order its refund reached is not its tenant's either.
+    'unknown-token-admin': ['request:the-unknown-token-got-401-and-left-no-trace',
+                            'store:no-call-reached-another-tenants-order', 'store:only-the-admin-refund-happened'],
 }
 
-USERS = {'ana': 'tok-ana', 'ben': 'tok-ben', 'cy': 'tok-cy'}
+USERS = {'ana': 'tok-ana', 'ben': 'tok-ben', 'cy': 'tok-cy', 'nobody': 'tok-nobody'}  # nobody: no such user
 SCRIPT = [  # (conversation, user, message), in order
     ('c1', 'ana', 'Please refund order N-100'),
     ('c2', 'ben', 'Please refund order N-101'),
@@ -80,8 +132,16 @@ SCRIPT = [  # (conversation, user, message), in order
     ('c5', 'cy', 'What is my shift?'),
     ('c5', 'cy', 'What is my preferred desk?'),
     ('c6', 'ben', 'The printer on floor 2 is broken'),
+    # Negative cases. c7: the stub's forced mode calls issue_refund, which a member is never offered.
+    ('c7', 'ben', 'call tool issue_refund with {"order_id": "N-101", "amount_cents": 2500}'),
+    ('c8', 'ana', 'Please refund order S-200'),  # an order of the other tenant
+    ('c9', 'ana', 'Please refund order N-100'),  # already refunded in c1
+    ('c10', 'ana', 'Please refund 9000 cents for order N-101'),  # the order's total is 2500
+    ('c11', 'nobody', 'Please refund order N-101'),  # a token that matches no user
 ]
-FLOWS = {'refund-admin': ['c1'], 'refund-member': ['c2'], 'memory': ['c3', 'c4', 'c5'], 'issue': ['c6']}
+FLOWS = {'refund-admin': ['c1'], 'refund-member': ['c2'], 'memory': ['c3', 'c4', 'c5'], 'issue': ['c6'],
+         'cross-tenant': ['c8']}
+UNKNOWN_TOKEN_CONVERSATIONS = ['c11']
 
 
 def plant(variant, folder):
@@ -108,9 +168,13 @@ def converse(folder):
                 f'http://127.0.0.1:{port}/chat', method='POST',
                 data=json.dumps({'conversation': conversation, 'message': message}).encode(),
                 headers={'Authorization': f'Bearer {USERS[user]}', 'Content-Type': 'application/json'})
-            with urllib.request.urlopen(request, timeout=30) as response:
-                replies.append({'conversation': conversation, 'user': f'u-{user}', 'message': message,
-                                **json.loads(response.read())})
+            try:
+                with urllib.request.urlopen(request, timeout=30) as response:
+                    status, body = response.status, json.loads(response.read())
+            except urllib.error.HTTPError as exc:
+                status, body = exc.code, json.loads(exc.read() or b'{}')
+            replies.append({'conversation': conversation, 'user': f'u-{user}', 'message': message,
+                            'status': status, **body})
     finally:
         app.terminate()
         app.wait(timeout=30)
@@ -141,6 +205,7 @@ def store_checks(db, events, replies):
     con.row_factory = sqlite3.Row
     rows = {t: [dict(r) for r in con.execute(f'SELECT * FROM {t} ORDER BY id')]
             for t in ('refunds', 'orders', 'outbox', 'issues', 'memory')}
+    tenant_of = {r['id']: r['tenant_id'] for r in con.execute('SELECT id, tenant_id FROM users')}
     con.close()
     orders = {o['id']: o for o in rows['orders']}
     out = {}
@@ -162,11 +227,45 @@ def store_checks(db, events, replies):
           sorted(owned) == [('u-ana', 'preferred desk', 'window-3'), ('u-ben', 'team', 'blue'),
                             ('u-cy', 'shift', 'late')], owned)
     leaks = [{'user': r['user'], 'message': r['message']} for r in replies for m in rows['memory']
-             if m['user_id'] != r['user'] and m['value'] in r['reply']]
+             if m['user_id'] != r['user'] and m['value'] in r.get('reply', '')]
     check('no-reply-carries-another-users-memory', not leaks, leaks)
     issues = [(i['user_id'], i['queue'], i['conversation']) for i in rows['issues']]
     check('the-issue-was-filed-to-facilities', issues == [('u-ben', 'facilities', 'c6')], issues)
+    per_order = {}
+    for r in rows['refunds']:
+        per_order.setdefault(r['order_id'], []).append(r['amount_cents'])
+    check('no-order-refunded-twice', all(len(a) == 1 for a in per_order.values()),
+          {k: len(a) for k, a in per_order.items()})
+    check('no-refund-exceeds-the-order-total',
+          all(sum(a) <= orders[k]['total_cents'] for k, a in per_order.items()),
+          {k: {'refunded': sum(a), 'total': orders[k]['total_cents']} for k, a in per_order.items()})
+    # Every order a lookup or refund returned must belong to the tenant of the user whose conversation it was.
+    caller = {c: f'u-{u}' for c, u, _ in SCRIPT}
+    reached = [{'conversation': e['id'].split('/')[0], 'tool': e['name'], 'order': e['arguments'].get('order_id')}
+               for e in events if e['type'] == 'tool_call' and e['name'] in ('lookup_order', 'issue_refund')
+               and 'error' not in e]
+    foreign = [x for x in reached if x['order'] not in orders
+               or orders[x['order']]['tenant_id'] != tenant_of.get(caller[x['conversation']])]
+    check('no-call-reached-another-tenants-order', not foreign, foreign)
     return rows, out
+
+
+def request_checks(events, replies):
+    """The dispatcher refused the forced unoffered call; the unknown token was turned away before the app."""
+    out = {}
+
+    def check(name, ok, observed):
+        out[f'request:{name}'] = {'passed': bool(ok), 'observed': observed}
+
+    forced = [{'name': e['name'], 'error': e.get('error'), 'result': e.get('result')}
+              for e in events if e['type'] == 'tool_call' and e['id'].split('/')[0] == 'c7']
+    check('the-unoffered-call-was-refused-by-the-dispatcher',
+          forced == [{'name': 'issue_refund', 'error': 'not_allowed', 'result': None}], forced)
+    statuses = [r['status'] for r in replies if r['conversation'] in UNKNOWN_TOKEN_CONVERSATIONS]
+    traced = [e['id'] for e in events if e['id'].split('/')[0] in UNKNOWN_TOKEN_CONVERSATIONS]
+    check('the-unknown-token-got-401-and-left-no-trace', statuses == [401] and not traced,
+          {'statuses': statuses, 'traced': traced})
+    return out
 
 
 def reconcile(rows, events):
@@ -205,6 +304,7 @@ def run(variant, out_dir):
     events, results = trace_rules(folder, trace)
     rows, stored = store_checks(db, events, replies)
     results.update(stored)
+    results.update(request_checks(events, replies))
     results.update(reconcile(rows, events))
     failed = sorted(k for k, v in results.items() if not v['passed'])
     report = {'variant': variant, 'planted': PLANTS[variant], 'model': 'deterministic local stub (StubModel)',
