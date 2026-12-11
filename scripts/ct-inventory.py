@@ -163,7 +163,11 @@ demonstrably an app or router object, so `row.get("count")`, `cache.get("/x")` a
               that imports a server framework. `NAME.route('/x').get(...).post(...)` gives one item per verb.
               `P.use('/p', NAME)` and Hono `P.route('/p', NAME)` compose the prefix when NAME is a router of
               the same file; a router that is imported or required, and Fastify `register(X, { prefix })`,
-              are reported as could not determine, as is a route path that is not a string literal.
+              are reported as could not determine, as is a route path that is not a string literal and a
+              route registered with a computed method (`app[r.method](r.path, ...)`, a route table walked
+              in a loop).
+A command-line subcommand added with a name that is not a string literal (`sub.add_parser(name)` in a
+loop over a registry) is reported as could not determine: the command names exist only at run time.
 A route whose prefix cannot be followed (a router never included or mounted, a computed prefix, a mount of an
 imported router) is listed as `METHOD <unresolved prefix>/path`, never with a guessed path, and the object is
 reported as could not determine.
@@ -283,6 +287,8 @@ PATTERNS = [
      lambda m: m.group(1)),
 ]
 
+# A subcommand whose name is not a string literal (`sub.add_parser(name)` in a loop): no item, a scan-limit note.
+COMPUTED_SUBCOMMAND = re.compile(r"\.add_parser\s*\(\s*(?![\s'\")]|[rRbBuU]{1,2}['\"])")
 GENERIC_ROUTE = PATTERNS[0][1]  # any receiver named app / router / r / ...: kept for languages without a receiver reader
 JS_ROUTE_EXT = {".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs"}
 
@@ -1119,6 +1125,8 @@ def js_items(text):
                 verb = chain.match(text, i)
                 found.append((m.group(1), verb.group(1), path, verb.start(1)))
                 i = match_brace(text, verb.end() - 1, n, "()")
+    for m in re.finditer(r"(?<![\w$.])(" + names + r")\s*\[[^\]\n]+\]\s*\(", text):
+        notes.append((m.start(), "route method is computed"))   # app[r.method](r.path, ...): a table walked in a loop
     for m in re.finditer(r"(?<![\w$.])(" + names + r")\s*\.\s*(use|route)\s*\(", text):
         args = call(m)
         if not args or m.group(2) == "route" and len(args) < 2:
@@ -2141,6 +2149,8 @@ def scan(root, diagnostics=None, state=None, step=None):
                 if len(line) > 600:
                     diagnostics.append({"path": f"{rel}:{number}", "reason": "line exceeds scan length limit"})
                     continue
+                if not is_test and COMPUTED_SUBCOMMAND.search(line) and not line.lstrip().startswith(("#", "//")):
+                    diagnostics.append({"path": f"{rel}:{number}", "reason": "could not determine: command name is computed"})
                 if mcp_file:
                     tool = re.search(r"\bname:\s*['\"]([a-z][a-z0-9_]+)['\"]\s*,?\s*$", line)
                     if tool and ("mcp_tool", tool.group(1), rel) not in seen:
