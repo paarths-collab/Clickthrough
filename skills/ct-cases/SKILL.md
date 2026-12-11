@@ -56,7 +56,11 @@ counts). Testing all of them is rarely possible, so:
   `"no"`), or the tool tests `true` and `false` (it warns). A pair set can
   miss a defect that needs three values together (`docs/pairwise.md`). Give
   each case a `values:` mapping and `ct-pairs.py <card> --check` verifies that
-  the card's cases cover every pair.
+  the card's cases cover every pair. List combinations that cannot exist (an
+  anonymous user on a paid plan) under `exclude:` as partial mappings, such as
+  `- {role: anonymous, plan: paid}`, with the reason; the tool then never
+  chooses them, leaves them out of `possible` and does not ask a case to
+  cover them.
 - **Every combination** where the risk is high: permissions, money,
   deletion, data shared between users: `ct-pairs.py <card> --all`. It refuses
   when the full product is above 10,000; then use the pair set and write the
