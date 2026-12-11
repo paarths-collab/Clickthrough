@@ -22,12 +22,16 @@ save it, and reuse it. Commit only when the user authorized it.
   real service works.
 - **`ct-env.py` only touches the local target.** It refuses any target whose
   name reads as production or staging (`prod`, `PRODUCTION`, `liveDb`,
-  `my_staging`, ...), anything without `confirmed_by` and `data: writable-test`,
-  any non-loopback `base_url`, data steps on a `read_only: true` target, and a
-  seed, reset, dirty, clock set, snapshot restore or job command that names a
-  host off this machine; `confirmed_by` does not override that. It never adopts or stops a process it did not start.
-  A staging or sandbox service is used as a dependency of the local stack
-  (step 2), not started or reset by this tool.
+  `my_staging`, `proddb`, ...), anything without `confirmed_by` and
+  `data: writable-test`, any non-loopback `base_url`, data steps on a
+  `read_only: true` target, and a data step (seed, reset, prove, job, clock
+  move, snapshot restore) whose commands, `run.reset_check` included, or
+  `run.env` values name a host off this machine; neither `confirmed_by` nor
+  `remote_dependencies` overrides that. It never adopts or stops a process it did not start.
+  A sandbox service (step 2) can be a dependency of the local stack for `up`
+  through `remote_dependencies`, never one whose host reads as staging or
+  production, and no data step runs while it is in use; ct-env never starts or
+  resets it.
 - **Respect the project's rules.** If containers are not allowed, use
   native packages (system package manager, nix, language toolchains).
 - **The test gets the whole shell by default.** `run.env` is for the stack, not

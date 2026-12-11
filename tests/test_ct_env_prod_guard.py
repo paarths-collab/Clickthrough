@@ -4,7 +4,9 @@ A target is refused when its name reads as production or staging in any case or 
 refused when its own command names a host off this machine, whatever confirmed_by or remote_dependencies say, and
 a target marked read_only gets no data step at all.
 """
+import contextlib
 import importlib.util
+import io
 import os
 from pathlib import Path
 import subprocess
@@ -22,6 +24,14 @@ PY = sys.executable
 # Every command writes a marker naming itself, so a test can tell that nothing ran.
 MARK = 'import sys; open("ran-" + sys.argv[1], "a").write(" ".join(sys.argv[2:]))\n'
 SECRET = 's3cretpw'
+
+
+def load_env():
+    sys.path.insert(0, str(ROOT / 'scripts'))
+    spec = importlib.util.spec_from_file_location('ct_env_under_test', SCRIPT)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 class ProdGuardTest(unittest.TestCase):
@@ -112,7 +122,7 @@ class ProdGuardTest(unittest.TestCase):
                 for action in (('clock', 'set', '2030-01-01T00:00:00Z'), ('clock', 'advance', '1d'), ('clock', 'real')):
                     self.refused(self.ct(*action), 'run.clock.set names a host')
             with self.subTest(form=form, key='job'):
-                self.write(run={'jobs': {'expire': self.cmd('job', f'postgres://u@db.example.com/app')}}, target=target)
+                self.write(run={'jobs': {'expire': self.cmd('job', 'postgres://u@db.example.com/app')}}, target=target)
                 self.refused(self.ct('job', 'expire'), 'run.jobs.expire names a host')
             with self.subTest(form=form, key='snapshot.restore'):
                 self.write(run={'snapshot': {'save': self.cmd('save'),
@@ -146,16 +156,121 @@ class ProdGuardTest(unittest.TestCase):
         self.refused(self.ct('seed', env={'DATABASE_URL': 'postgres://u@prod-db:5432/app'}), 'DATABASE_URL')
         seed = self.ct('seed', env={'DATABASE_URL': 'postgres://u@db:5432/app'})
         self.assertEqual(seed.returncode, 0, seed.stderr)
+        self.clear()
+        # remote_dependencies never lets a data step run against a remote host, whatever the host is called.
+        self.write(target={'remote_dependencies': ['DATABASE_URL']})
+        for url in (f'postgres://u:{SECRET}@db.prod.example.com/app', 'postgres://u@db.example.com/app',
+                    'postgres://u@db.staging.example.com/app', 'https://sandbox.example.com'):
+            for action in (('seed',), ('reset',), ('prove',), ('job', 'expire')):
+                with self.subTest(url=url, action=action):
+                    result = self.ct(*action, env={'DATABASE_URL': url})
+                    self.refused(result, 'DATABASE_URL', 'never lets a data step run against one')
+                    self.assertNotIn(SECRET, result.stdout + result.stderr)
+
+    def test_remote_dependencies_cover_only_a_sandbox_that_does_not_read_as_production_or_staging(self):
+        env = load_env()
+        entry = {'name': 'local', 'remote_dependencies': ['API_URL']}
+        for url in ('https://db.prod.example.com', 'https://api.staging.example.com', 'https://stage.example.com',
+                    'https://uat.example.com', 'https://proddb.example.com'):
+            with self.subTest(url=url):
+                with self.assertRaisesRegex(env.EnvError, 'production or staging'):
+                    env.check_destinations(entry, 'local', {'API_URL': url}, ['API_URL'])
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            env.check_destinations(entry, 'local', {'API_URL': 'https://sandbox.example.com'}, ['API_URL'])
+        self.assertIn('remote dependency (declared): API_URL', out.getvalue())
+
+    def clear(self):
         for path in self.root.glob('ran-*'):
             path.unlink()
-        # remote_dependencies approves a staging or sandbox service, never a production one.
-        self.write(target={'remote_dependencies': ['DATABASE_URL']})
-        result = self.ct('seed', env={'DATABASE_URL': f'postgres://u:{SECRET}@db.prod.example.com/app'})
-        self.refused(result, 'DATABASE_URL', 'production')
-        self.assertNotIn(SECRET, result.stdout + result.stderr)
-        seed = self.ct('seed', env={'DATABASE_URL': 'https://sandbox.staging.example.com'})
-        self.assertEqual(seed.returncode, 0, seed.stderr)
-        self.assertIn('remote dependency (declared): DATABASE_URL', seed.stdout)
+
+    def assert_seed_refused(self, command, needle='run.seed names a host'):
+        self.clear()
+        self.write(run={'seed': command}, target={'confirmed_by': 'human approved seeding this host'})
+        result = self.ct('seed')
+        self.refused(result, needle)
+        for hidden in ('example.com', SECRET):
+            self.assertNotIn(hidden, result.stdout + result.stderr)
+
+    def assert_seed_runs(self, command):
+        self.clear()
+        self.write(run={'seed': command})
+        result = self.ct('seed')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('ran-seed', self.ran())
+
+    def test_bypass_attached_short_host_option(self):
+        for command in (f'{PY} mark.py seed && mysql -hdb.example.com app', ['psql', '-hdb.example.com', '-f', 'seed.sql'],
+                        f'{PY} mark.py seed && redis-cli -hdb.example.com flushall'):
+            with self.subTest(command=command):
+                self.assert_seed_refused(command)
+
+    def test_bypass_address_without_a_scheme(self):
+        for tail in ('curl -X POST api.example.com/reset', 'curl -XPOST api.example.com:8080/reset',
+                     'wget api.example.com/reset', 'mongosh db.example.com/app', 'nc db.example.com 6379',
+                     'http POST api.example.com/reset', 'telnet db.example.com 6379'):
+            with self.subTest(tail=tail):
+                self.assert_seed_refused(f'{PY} mark.py seed && {tail}')
+        self.assert_seed_refused(['curl', '-X', 'POST', 'api.example.com/reset'])
+
+    def test_bypass_shell_quoting_inside_a_url(self):
+        for tail in ('curl -X POST https://api"".example.com/reset', "curl http://'api.example.com'/x",
+                     "curl https://api\\.example.com/x", "curl $'https://api\\x2eexample\\x2ecom/x'",
+                     'curl https://{api,www}.example.com/x', 'curl https://$(printf api.example.com)/x',
+                     'curl \\\n  https://api.example.com/x', 'mysql -h"db.example.com" app'):
+            with self.subTest(tail=tail):
+                self.assert_seed_refused(f'{PY} mark.py seed && {tail}')
+
+    def test_bypass_empty_variable_glued_to_a_literal_host(self):
+        for tail in ('mysql -h db.example.com${EMPTY} app', 'curl https://api.example.com${X}/reset',
+                     'mysql -h ${DBHOST:-db.example.com} app', 'PGHOST=db.example.com$EMPTY psql -f seed.sql'):
+            with self.subTest(tail=tail):
+                self.assert_seed_refused(f'{PY} mark.py seed && {tail}')
+        self.assert_seed_refused(['mysql', '-h', 'db.example.com${EMPTY}', 'app'])
+        # A host that is only a variable cannot be read, as the docs say.
+        self.assert_seed_runs(f'H= ; {PY} mark.py seed -h "$H"')
+
+    def test_bypass_ssh_options_that_name_the_host(self):
+        for tail in ('ssh -o HostName=db.example.com localhost ./reset', 'ssh -oHostName=db.example.com localhost ./reset',
+                     "ssh -o 'HostName db.example.com' localhost ./reset", 'ssh -o ProxyJump=jump.example.com localhost x',
+                     'ssh -J jump.example.com localhost x', "ssh -o 'ProxyCommand=nc db.example.com 22' localhost x",
+                     'ssh -F ./cfg localhost ./reset', 'ssh deploybox ./reset',
+                     'ssh localhost -o HostName=db.example.com ./reset', "ssh localhost 'psql -h db.example.com'",
+                     "rsync -e 'ssh -o HostName=db.example.com' seed.sql localhost:/tmp"):
+            with self.subTest(tail=tail):
+                self.assert_seed_refused(f'{PY} mark.py seed && {tail}')
+
+    def test_bypass_sql_server_forms(self):
+        for tail in ('sqlcmd -S db.example.com -i seed.sql', 'sqlcmd -Stcp:db.example.com,1433 -i seed.sql',
+                     'sqlcmd -S db.example.com\\\\SQLEXPRESS -i seed.sql',
+                     'run-seed "Server=tcp:db.example.com,1433;Database=x"',
+                     'run-seed "Data Source=db.example.com,1433;Initial Catalog=x"'):
+            with self.subTest(tail=tail):
+                self.assert_seed_refused(f'{PY} mark.py seed && {tail}')
+        self.assert_seed_runs(f'{PY} mark.py seed "Server=(localdb)\\\\MSSQLLocalDB;Database=x"')
+
+    def test_production_words_run_together_in_a_name_are_refused(self):
+        for name in ('proddb', 'livedb', 'stagingdb', 'prodeu', 'uatdb', 'PRODDB'):
+            with self.subTest(name=name):
+                self.write(target={'name': name})
+                self.refused(self.ct('seed', target=name), 'reads as a production or shared environment')
+
+    def test_reset_check_is_scanned_inside_a_data_step(self):
+        self.write(run={'reset_check': ['curl', '-X', 'POST', 'https://api.example.com/reset']})
+        for action in (('seed',), ('reset',), ('prove',)):
+            with self.subTest(action=action):
+                self.refused(self.ct(*action), 'run.reset_check names a host')
+
+    def test_honest_seeds_that_only_mention_a_url_or_use_h_for_sizes_still_run(self):
+        (self.root / 'sizes.txt').write_text('1K\n2M\n')
+        (self.root / 'data.json').write_text('{}')
+        for command in (f'{PY} mark.py seed "INSERT INTO links VALUES (\'https://example.com/avatar.png\')"',
+                        [PY, 'mark.py', 'seed', "INSERT INTO links VALUES ('https://example.com')"],
+                        f'{PY} mark.py seed && sort -h sizes.txt && du -h data.json',
+                        f'# fixtures documented at https://wiki.example.com/seed\n{PY} mark.py seed',
+                        f"{PY} mark.py seed <<'SQL'\nINSERT INTO links VALUES ('https://example.com');\nSQL\n",
+                        f'{PY} mark.py seed --email alice@example.com > seed.log 2>&1'):
+            with self.subTest(command=command):
+                self.assert_seed_runs(command)
 
     def test_repeat_reset_between_refuses_before_any_attempt(self):
         spec = importlib.util.spec_from_file_location('ct_repeat_under_test', ROOT / 'scripts' / 'ct-repeat.py')

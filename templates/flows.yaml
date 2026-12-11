@@ -37,7 +37,7 @@ targets: []
 #     accounts: {owner: CT_OWNER_EMAIL, member: CT_MEMBER_EMAIL}, inbox: CT_INBOX_API_KEY,
 #     confirmed_by: "human, in chat, <date>"}
 #   remote_dependencies: [] on a target lists run.env NAMES a human approved to point at a remote test sandbox
-#     (never a production host; and a host written into a seed, reset, clock or job command is always refused)
+#     for up only (never a production or staging host; every data step refuses a run.env value or command host off this machine)
 #   read_only: true on a target: ct-env runs no seed, reset, prove, job, clock move or snapshot restore on it
 #   isolation: {env: [CT_OWNER_EMAIL]} on a target gives the test only these variables (docs/isolation.md);
 #     add mechanism: sandbox-exec, network: loopback (macOS only) to also hide HOME and limit writes and network

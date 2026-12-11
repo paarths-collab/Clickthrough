@@ -54,9 +54,8 @@ def reset_plan(root, target, timeout):
 
     The reset between attempts is `ct-env.py reset`, so it goes through every check ct-env's reset
     makes: the local target with `confirmed_by` and `data: writable-test`, not read_only, a loopback run.base_url,
-    a run.reset that names no host off this machine, run.env values that point only at local services (or are
-    declared remote_dependencies), the
-    stack's health if ct-env started it, run.reset_check, and the data record ct-env writes. The same
+    a run.reset and run.reset_check that name no host off this machine, run.env values that point only at local
+    services (remote_dependencies do not count for a reset), the stack's health if ct-env started it, run.reset_check, and the data record ct-env writes. The same
     checks run once here first, so a refused reset stops the run before any attempt. None with no
     problem: no reset declared.
     """

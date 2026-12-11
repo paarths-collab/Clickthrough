@@ -117,10 +117,13 @@ the `run:` commands; the registry template has it as `env: []`.
   as production or a shared environment is refused outright: any name with a
   word part `prod`, `production`, `prd`, `preprod`, `preproduction`, `live`,
   `staging`, `stage`, `stg` or `uat`, in any case (`prod`, `PRODUCTION`,
-  `prod-eu`, `liveDb`, `my_staging`). The name is only an extra refusal: a
-  target with any other name still has to pass every host check. Allow-listed
-  variables that point at another host are refused too, and so is a data step
-  whose own command names one (see below).
+  `prod-eu`, `liveDb`, `my_staging`), or a word part that starts or ends with
+  one of them and has at most four more letters (`proddb`, `prodeu`,
+  `stagingdb`), unless it is an ordinary English word such as `products`,
+  `olive` or `staged`. The name is only an extra refusal: a target with any
+  other name still has to pass every host check. Allow-listed variables that
+  point at another host are refused too, and so is a data step whose own
+  command names one (see below).
 - **No data step on a `read_only` target.** A target with `read_only: true`
   gets no `seed`, `reset`, `prove`, `job`, `clock set`/`advance`/`real` or
   `snapshot restore`; `up`, `down`, `status` and `snapshot save` still run.
@@ -173,9 +176,12 @@ targets:
 ```
 
 Each declared name that points off the machine is printed as `remote dependency
-(declared): NAME`. `remote_dependencies` covers a staging or sandbox service
-only: a declared value whose host has a word part `prod`, `production`, `prd`,
-`preprod`, `preproduction` or `live` (`db.prod.example.com`) is still refused.
+(declared): NAME`. `remote_dependencies` covers `up` only: a data step (`seed`,
+`reset`, `prove`, `job`, `clock set`/`advance`/`real`, `snapshot restore`)
+refuses every `run.env` value that points off the machine, declared or not. It
+covers a sandbox service only: a declared value whose host reads as production
+or staging by the same words as target names (`db.prod.example.com`,
+`api.staging.example.com`, `uat.example.com`) is refused for every command.
 Limit: a single-label name (`db`, `plain-value`) is trusted to be a local
 container even if your DNS search domain resolves it elsewhere, unless the name
 itself reads as production (`prod-db`, `live`, `staging`), which is refused.
@@ -183,21 +189,59 @@ itself reads as production (`prod-db`, `live`, `staging`), which is refused.
 ## Where data commands point
 
 The commands that change data are checked too, before anything runs: `run.seed`
-for `seed`; `run.reset` for `reset`; `run.seed`, `run.reset`, `run.dirty` and
-`run.clock.set` for `prove`; `run.clock.set` for `clock set`, `advance` and
-`real`; `run.jobs.NAME` for `job NAME`; `run.snapshot.restore` for `snapshot
-restore`. In each command (a string or every element of an argument array) these
-hosts are read: a URL anywhere in it, a key/value DSN (`host=...`), the value of
-`-h`, `--host` or any `--...host`/`--...server` option (`--db-host=x`), a
-`NAME_HOST=value` assignment, and the host of `ssh`, `sftp`, `mosh`, or a
-`host:path` operand of `scp` and `rsync`. The same hosts count as local as for
-`run.env`. Anything else refuses the step, naming the command but never the host
-or value, and nothing on the target overrides it: not `confirmed_by`, not
-`remote_dependencies`. Limits: a host the command reaches through a script it
-runs, a file it reads, or a shell variable it expands (`psql -h "$H"`) is not
-seen; `run.env` variables are checked as above, and other variables are not
-passed to the step. `run.install`, `run.boot` and `run.reset_check` are not
-scanned.
+and `run.reset_check` for `seed`; `run.reset` and `run.reset_check` for `reset`;
+`run.seed`, `run.reset`, `run.dirty`, `run.reset_check` and `run.clock.set` for
+`prove`; `run.clock.set` for `clock set`, `advance` and `real`; `run.jobs.NAME`
+for `job NAME`; `run.snapshot.restore` for `snapshot restore`.
+
+A string command runs through bash, so it is read the way bash reads it: quotes
+and backslashes are removed (`https://api"".example.com` is
+`https://api.example.com`), `$'...'` escapes are decoded, `$NAME` and `${NAME}`
+count as empty and `${NAME:-default}` as its default, comments are skipped, and
+a redirection's file is not an operand. A `$(...)`, `` `...` `` or `<(...)` is
+read as a command of its own, and the host around it cannot be read, so it
+counts as not local (`https://$(cat host)/x`); so does a brace list or a glob
+in a host. An argument array is read element by element, with variables
+expanded the same way. In each simple command these hosts are read:
+
+- a URL in a word (`postgres://...`, `--url=https://...`); a URL inside a
+  quoted text with spaces, such as an SQL statement that stores a link, is
+  data and is not read;
+- a key/value connection string (`host=`, `hostaddr=`, `server=`,
+  `data source=`, `address=`), including SQL Server forms such as
+  `Server=tcp:db.example.com,1433` and `db\INSTANCE`;
+- the value of `--host`, `--db-host` or any `--...host`/`--...server` option, and
+  of a `NAME_HOST=`, `NAME_SERVER=` or `NAME_ADDR=` assignment;
+- the short host option of database clients, spaced or attached: `-h` for
+  `mysql`, `mariadb`, `psql`, `pg_dump`, `pg_restore`, `redis-cli`,
+  `mongorestore`, `clickhouse-client` and similar (`mysql -hdb.example.com`),
+  `-S` for `sqlcmd` and `bcp`. For any other program, `-h VALUE` counts only when
+  the value looks like an address or a dotted name that does not end in a file
+  extension, so `sort -h sizes.txt` and `du -h data.json` read no host;
+- the operands of network clients, with or without a scheme: `curl`, `wget`,
+  `httpie`/`xh`, `aria2c`, `websocat` (every operand), `nc`, `telnet`,
+  `mongosh`, `cqlsh`, `grpcurl`, `ftp` (the first operand), their proxy options,
+  and `socat` addresses (`TCP:db.example.com:5432`);
+- where `ssh`, `scp`, `sftp`, `rsync` and `mosh` connect: the host operand,
+  `-o HostName=`, `-o ProxyJump=`, `-J`, and `-o ProxyCommand=` and `rsync -e`
+  read as commands. These must be loopback (`localhost`, `127.0.0.1`, `::1`):
+  a single-label name may be an alias in ssh's config, and `-F` is refused;
+- the script given to `bash -c` (and `sh`, `su -c`, `flock -c`), `eval`,
+  `env -S`, ssh's remote command, a here-document read by a shell, and a
+  quoted command handed to another program as one word (`watch 'curl ...'`).
+  A here-document read by any other program (`psql <<SQL`) is data: only
+  connection strings in it are read.
+
+The same hosts count as local as for `run.env`, except where ssh connects.
+Anything else refuses the step, naming the command but never the host or value,
+and nothing on the target overrides it: not `confirmed_by`, not
+`remote_dependencies`. A seed that downloads fixtures from a web address is
+refused too; fetch them in `run.install` or commit them. Limits: a host the
+command reaches through a script in another language (`python -c`, an SQL
+statement, `mongosh --eval`), a file it reads, a config file, or a shell
+variable it expands (`psql -h "$H"`) is not seen; `run.env` variables are
+checked as above, and other variables are not passed to the step.
+`run.install` and `run.boot` are not scanned.
 
 A stack that runs through service doubles proves the product calls the service
 correctly, not that the real service behaves the same (see
@@ -211,8 +255,8 @@ before it does.
 
 | Tool | What it checks | What it does not check |
 |---|---|---|
-| `ct-env.py` `up`, `seed`, `reset`, `down`, `status` | The target is listed in `targets:` with `confirmed_by` and `data: writable-test`; a target whose name reads as production or staging (any case, as a word part) is refused; `run.base_url` and the target's `url` are on this machine and use the same port. `up`, `seed` and `reset` also refuse a `run.env` value that points at another host, unless the target lists it under `remote_dependencies` and the host does not read as production. `seed` and `reset` refuse a `read_only: true` target and a command that names a host off this machine, whatever the target declares. `up`, `seed`, `reset` and `down` take the target's lock exclusively. | `personas` only lists names and reads no target rule. Single-label host names are trusted to be local containers. |
-| `ct-env.py` `prove`, `accounts check`, `snapshot save`/`restore`/`delete`, `clock set`/`advance`/`real`, `job` | The same target rules as `up`, and each takes the target's lock exclusively. All but `snapshot delete` (which runs no command and only removes the local snapshot folder) also refuse `run.env` values that point at another host. `prove`, `snapshot restore`, `clock set`/`advance`/`real` and `job` refuse a `read_only: true` target and a data command that names a host off this machine (see [Where data commands point](#where-data-commands-point)). Their commands run only as argument arrays. | `accounts init` and `snapshot list` read no target rule (`init` writes only a git-ignored file); `clock now` and `status` read the clock without holding the lock; an argument-array `run.clock.now` runs only when the lock is free, and only after the same `run.env` host check. Hosts a job or `run.clock.set` reaches through a script, file or shell variable are not seen. |
+| `ct-env.py` `up`, `seed`, `reset`, `down`, `status` | The target is listed in `targets:` with `confirmed_by` and `data: writable-test`; a target whose name reads as production or staging (any case, as a word part) is refused; `run.base_url` and the target's `url` are on this machine and use the same port. `up` also refuses a `run.env` value that points at another host, unless the target lists it under `remote_dependencies` and the host does not read as production or staging; `seed` and `reset` refuse every such value, declared or not. `seed` and `reset` refuse a `read_only: true` target and a command that names a host off this machine, whatever the target declares. `up`, `seed`, `reset` and `down` take the target's lock exclusively. | `personas` only lists names and reads no target rule. Single-label host names are trusted to be local containers. |
+| `ct-env.py` `prove`, `accounts check`, `snapshot save`/`restore`/`delete`, `clock set`/`advance`/`real`, `job` | The same target rules as `up`, and each takes the target's lock exclusively. All but `snapshot delete` (which runs no command and only removes the local snapshot folder) also refuse `run.env` values that point at another host; `prove`, `snapshot restore`, `clock set`/`advance`/`real` and `job` refuse them even when listed under `remote_dependencies`. `prove`, `snapshot restore`, `clock set`/`advance`/`real` and `job` refuse a `read_only: true` target and a data command that names a host off this machine (see [Where data commands point](#where-data-commands-point)). Their commands run only as argument arrays. | `accounts init` and `snapshot list` read no target rule (`init` writes only a git-ignored file); `clock now` and `status` read the clock without holding the lock; an argument-array `run.clock.now` runs only when the lock is free, and only after the same `run.env` host check. Hosts a job or `run.clock.set` reaches through a script, file or shell variable are not seen. |
 | `ct.py run`, `ct.py record` (and so every `ct-parallel.py`, `ct-repeat.py` and `ct-run-all.py` attempt) | The target is listed with `confirmed_by` and a `data` of `writable-test` or `read-only`; a flow declared for another `target:` is refused; a `read-only` target, and any target named `production`, needs `read_only: true` on the flow (and `production` needs `data: read-only`); the target named `local` must have a loopback URL; `abuse` and `not_allowed` flows run on `local` only. `ct.py run` also refuses a target URL that names an unset variable, and gives the test that URL as `CT_BASE_URL`. | The URL of a target not named `local` is not checked against this machine. Without `isolation:` on the target, the test gets the whole shell environment; with it, only `ct-env`'s base names, the listed names, the runner's `CT_*` variables and the run's own `PYTHONPYCACHEPREFIX` ([isolation](isolation.md)). |
 | `isolation:` on a target (`ct_isolate.py`, inside `ct.py run`) | The test command only: `env` limits its variables on any OS; `sandbox-exec` (macOS) also hides HOME, limits writes and the network, denies the keychain, clipboard and app-launch services, and is checked before each test. | The app, seed and reset steps and outcome probes. With `env-only`, files and network. With `network: unrestricted`, Unix sockets such as SSH agents. |
 | `ct-parallel.py` | The above for each flow, plus a shared lock on the target for the whole batch, so `ct-env` cannot boot, seed, reset or stop it mid-batch. | Data isolation between flows that run together: that rests on `serial_group` and each flow's own data. |
