@@ -231,6 +231,29 @@ class RealReceiptTest(unittest.TestCase):
         self.assertEqual(self.receipt()['assertions'][0]['passed'], False)
         self.assertNotIn('binding_problem', self.receipt())
 
+    def test_an_inherited_bytecode_cache_folder_inside_the_project_does_not_make_the_run_stale(self):
+        # D12 (items 13, 64, 79, 92): a shell's PYTHONPYCACHEPREFIX that points inside the project made the runner's
+        # own imports write .pyc files into the product, so every run aborted with "run identity is stale". The run
+        # is started under the same environment, as a shell would; the runner writes nothing there.
+        prefix = self.root / 'py-cache-prefix'
+        env = {'PYTHONPYCACHEPREFIX': str(prefix)}
+        for where, extra in (('project folder', ()), ('another folder with --project', ('--project', str(self.root)))):
+            with self.subTest(where):
+                cwd = self.root if not extra else self.root.parent
+                new_run = self.call(cwd, 'bash', str(self.ct / 'bin/new-run.sh'), '--project', str(self.root),
+                                    '--mode', 'continue', env=env)
+                self.assertEqual(new_run.returncode, 0, new_run.stderr)
+                self.run_id = Path(new_run.stdout.strip()).name
+                before = sorted(p.relative_to(prefix).as_posix() for p in prefix.rglob('*'))
+                out = self.call(cwd, sys.executable, self.runner, *extra, 'run', '--flow', 'F1', '--run-id', self.run_id,
+                                '--target', 'local', '--environment', 'local fixture v1', '--update', '--',
+                                sys.executable, 'clickthrough-tests/F1.py', env=env)
+                self.assertNotIn('run identity is stale', out.stderr)
+                self.assertNotIn('changed during execution', out.stderr)
+                self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+                self.assertEqual(self.receipt()['status'], 'pass')
+                self.assertEqual(sorted(p.relative_to(prefix).as_posix() for p in prefix.rglob('*')), before)
+
     def test_other_loader_variables_leave_a_run_unbound(self):
         for name, value in (('PYTHONPLATLIBDIR', 'lib'), ('_JAVA_OPTIONS', '-javaagent:x.jar'),
                             ('PYTHONWARNINGS', 'ignore::checks.Hook'), ('LD_AUDIT', 'x.so')):

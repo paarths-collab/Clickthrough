@@ -464,11 +464,11 @@ class RunTest(unittest.TestCase):
         (self.root / 'clickthrough-tests').mkdir()
         (self.root / '.clickthrough').mkdir()
 
-    def project(self, isolation, flows=('F1',)):
+    def project(self, isolation, flows=('F1',), env=None):
         for flow in flows:
             (self.root / 'clickthrough-tests' / f'{flow}.py').write_text(NAMES_TEST)
         (self.root / '.clickthrough/flows.yaml').write_text(yaml.safe_dump(registry_with(isolation, flows)))
-        out = call(self.root, sys.executable, str(ROOT / 'scripts/ct-new-run.py'), '--project', str(self.root))
+        out = call(self.root, sys.executable, str(ROOT / 'scripts/ct-new-run.py'), '--project', str(self.root), env=env)
         self.assertEqual(out.returncode, 0, out.stderr)
         return Path(out.stdout.strip()).name
 
@@ -503,14 +503,17 @@ class RunTest(unittest.TestCase):
     def test_an_isolated_run_keeps_the_runners_own_empty_bytecode_cache(self):
         # The runner gives every test a fresh PYTHONPYCACHEPREFIX, so a .pyc no receipt hashes cannot change what
         # runs. The isolated environment is narrowed to listed names and must still carry it.
-        run_id = self.project({'env': []})
+        # The inherited folder is inside the project (D12, items 13, 64, 79, 92): the runner writes no bytecode there,
+        # so the product is unchanged. The run is started under the same environment, as a shell would: Python writes
+        # the bytecode of its own start-up modules there before any line of a script runs, which no script can stop.
+        inherited = str(self.root / 'inherited-cache')
+        run_id = self.project({'env': []}, env={'PYTHONPYCACHEPREFIX': inherited})
         (self.root / 'clickthrough-tests/F1.py').write_text(
             "import json, os, sys\nfrom pathlib import Path\n"
             "own = os.environ.get('PYTHONPYCACHEPREFIX')\n"
             "ok = bool(own) and sys.pycache_prefix == own and own != os.environ.get('CT_FIXTURE_INHERITED')\n"
             "Path(os.environ['CT_ASSERTIONS_FILE']).write_text(json.dumps(\n"
             "    [{'expected': 'a bytecode cache of the run itself', 'observed': str(own), 'passed': ok}]))\n")
-        inherited = str(self.root / 'inherited-cache')
         out = self.run_flow(run_id, env={'PYTHONPYCACHEPREFIX': inherited, 'CT_FIXTURE_INHERITED': inherited})
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
         self.assertEqual(self.receipt()[0]['status'], 'pass')

@@ -291,7 +291,13 @@ Python loads compiled bytecode from `__pycache__` folders, which are not
 product content, so a `.pyc` there could change what runs without changing any
 hash. `ct.py run` gives the test (and its command probes) a fresh, empty
 `PYTHONPYCACHEPREFIX` folder of the run's own, replacing any inherited one, and
-removes it afterwards. A program the test starts with an environment of its
+removes it afterwards. When the inherited `PYTHONPYCACHEPREFIX` (or `-X
+pycache_prefix`) is a folder inside the project, `ct.py` itself writes no
+bytecode (its own imports would otherwise write `.pyc` files there, changing the
+product fingerprint under the run, which then aborted as stale) and takes the
+variable out of the environment of the programs it starts. Python writes the
+bytecode of its own start-up modules there before `ct.py` starts, so start the
+run (`new-run.sh`) with the same environment as `ct.py run`. A program the test starts with an environment of its
 own (a product started with only `PATH` set) does not get that folder, so
 before the test `ct.py run` also deletes the compiled files in the project's
 `__pycache__` folders: every `.pyc` Git ignores or does not track, except, in a
