@@ -1499,6 +1499,20 @@ def both(*hooks):
     return lambda root: [hook(root) for hook in hooks]
 
 
+def accept_unseen(bug="B001", **entry):
+    """A mutate hook: a person accepts in APPROVALS that `bug` is fixed with no failing run on record before
+    fixed_in.run (docs/history.md); by default Dana Lee, for run r1."""
+    entry = {"accepted_by": "Dana Lee", "accepted_on": "2026-01-03", "reason": "the failure was seen in a walk "
+             "before the flow had a test", "run": "r1", **entry}
+
+    def mutate(root):
+        path = root / CT.APPROVALS
+        approvals = yaml.safe_load(path.read_text()) if path.exists() else {}
+        approvals.setdefault("fix_without_failing_run", {})[bug] = entry
+        path.write_text(yaml.safe_dump(approvals))
+    return mutate
+
+
 class FlakyGateTest(unittest.TestCase):
     """A flow that failed and passed on the same product and test is flaky, however the registry reads now."""
     run_check, verdict = CheckTest.run_check, CheckTest.verdict
@@ -1881,7 +1895,7 @@ class FixedBugBackGateTest(unittest.TestCase):
             receipt.update(command=["python3", "suite.py"], test_file_in_command=False, suite_command=True)
             atomic_json(path, receipt)
         # F1 failed in r0 on an older product (no bug entry), then passed in r1 through a suite command.
-        for bugs, hooks in (([], (failed_before_fix, suite)), ([fixed_bug()], (suite,))):
+        for bugs, hooks in (([], (failed_before_fix, suite)), ([fixed_bug()], (suite, accept_unseen()))):
             with self.subTest(bugs=bool(bugs)):
                 code, out = self.run_check(proven_registry(), bugs=bugs, files=("README.md", TEST), mutate=both(*hooks),
                                            extra_args=("--require-ready", "--accept-suite-command"))
@@ -2185,10 +2199,11 @@ class RegressionBaselineTest(unittest.TestCase):
                 self.assert_blocked(*self.check(bug, failed_before_fix, later_run(content=self.WEAKENED)))
 
     def test_with_no_failing_run_on_record_every_earlier_pass_is_a_baseline(self):
-        for how_known in ("read", "ran"):
+        # A bug found by running needs a failing run before the fix, or a person's acceptance of the fix without one.
+        for how_known, hooks in (("read", ()), ("ran", (accept_unseen(),))):
             with self.subTest(how_known):
                 bug = fixed_bug(how_known=how_known)
-                self.assert_blocked(*self.check(bug, later_run(content=self.WEAKENED)))
+                self.assert_blocked(*self.check(bug, later_run(content=self.WEAKENED), *hooks))
         code, out = self.check(fixed_bug(how_known="read"), later_run())
         self.assertEqual((code, self.verdict(out)), (0, "READY"), out)
 
@@ -2321,11 +2336,13 @@ class HistoryKeyedRegressionTest(unittest.TestCase):
                               extra_args=extra)
 
     def test_a_failure_after_the_fix_does_not_remove_the_passes_before_it(self):
-        for how_known in ("read", "ran"):
+        # A bug found by running needs a failing run before the fix, or a person's acceptance of the fix without one.
+        for how_known, hooks in (("read", ()), ("ran", (accept_unseen(),))):
             with self.subTest(how_known):
                 code, out = self.check(fixed_bug(how_known=how_known),
                                        failed_on("r2", "2026-01-02T00:00:00Z", "2" * 64),
-                                       later_run(content=self.WEAKENED, run_id="r3", recorded_at="2026-01-03T00:00:00Z"))
+                                       later_run(content=self.WEAKENED, run_id="r3", recorded_at="2026-01-03T00:00:00Z"),
+                                       *hooks)
                 self.assertEqual((code, self.verdict(out)), (2, REGRESSION_BLOCK), out)
 
     def test_an_appended_failure_line_does_not_move_the_baseline(self):
@@ -2336,7 +2353,8 @@ class HistoryKeyedRegressionTest(unittest.TestCase):
                 "product_sha256": "9" * 64, "test_sha256": "8" * 64, "commit": None}) + "\n")
         for bug in (fixed_bug(how_known="read"), fixed_bug(), fixed_bug(how_known="read", fixed_in={"commit": "x", "run": "r2"})):
             with self.subTest(bug["how_known"], fixed_in=bug["fixed_in"]["run"]):
-                code, out = self.check(bug, later_run(content=self.WEAKENED), forged)
+                accepted = (accept_unseen(),) if bug["how_known"] == "ran" else ()
+                code, out = self.check(bug, later_run(content=self.WEAKENED), forged, *accepted)
                 self.assertEqual(code, 2, out)
                 self.assertTrue(self.verdict(out).startswith("CANNOT TELL (regression test changed"), out)
 
@@ -2507,6 +2525,72 @@ class ComeBackRecoveryTest(unittest.TestCase):
                 self.assertEqual(code, 0, out)
                 self.assertTrue(self.verdict(out).startswith("READY (1 flow(s) failed and passed on the same product "
                                                              "and test, excused: F1 by Dana Lee"), out)
+
+
+class FixProofHowKnownTest(unittest.TestCase):
+    """A serious bug found by running (how_known: ran) is closed only by a pass after its flow's test was seen
+    failing, or with a person's acceptance that READY reports (items 51). A bug traced or read had no failing
+    test, so a pass alone proves its fix."""
+    run_check, verdict = CheckTest.run_check, CheckTest.verdict
+    UNSEEN = ("ERROR bug B001: fixed_in.run 'r1' does not prove the fix (F1: no failing run on record before the "
+              "fix, but the bug was found by running (how_known: ran), so its test must be seen failing before the fix")
+
+    def check(self, bug, *hooks, extra=("--require-ready",)):
+        return self.run_check(proven_registry(), bugs=[bug], mutate=both(*hooks), files=("README.md", TEST),
+                              extra_args=extra)
+
+    def test_a_bug_found_by_running_with_no_failing_run_before_the_fix_is_not_closed(self):
+        code, out = self.check(fixed_bug())
+        self.assertEqual(code, 1, out)
+        self.assertIn(self.UNSEEN, out)
+        self.assertEqual(self.verdict(out), "CANNOT TELL (fix the errors above first)")
+        # A later pass changes nothing: nothing failed before fixed_in.run.
+        code, out = self.check(fixed_bug(), later_run())
+        self.assertEqual(code, 1, out)
+        self.assertIn(self.UNSEEN, out)
+
+    def test_a_bug_found_by_running_with_an_executed_failure_before_the_fix_is_closed(self):
+        code, out = self.check(fixed_bug(), failed_before_fix)
+        self.assertEqual((code, self.verdict(out)), (0, "READY"), out)
+        self.assertNotIn("ERROR", out)
+
+    def test_a_bug_traced_or_read_needs_no_failing_run(self):
+        for how_known in ("traced", "read"):
+            with self.subTest(how_known):
+                code, out = self.check(fixed_bug(how_known=how_known, where="app.py:1", confidence="high"))
+                self.assertEqual((code, self.verdict(out)), (0, "READY"), out)
+
+    def test_a_persons_acceptance_closes_it_and_ready_says_so(self):
+        code, out = self.check(fixed_bug(), accept_unseen())
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.verdict(out), "READY (1 bug(s) found by running closed with no failing run on record "
+                         "before the fix, accepted: B001 by Dana Lee (the failure was seen in a walk before the flow "
+                         "had a test))")
+        self.assertIn("WARN  bug B001: fixed_in.run 'r1' proves the fix of F1 with no failing run on record before "
+                      "the fix, accepted by Dana Lee", out)
+        code, out = self.check(fixed_bug(), accept_unseen(), extra=("--json",))
+        data = json.loads(out)
+        self.assertEqual([(u["bug"], u["accepted_by"], u["run"]) for u in data["fixed_without_failing_run"]],
+                         [("B001", "Dana Lee", "r1")])
+
+    def test_an_acceptance_must_name_who_why_and_the_run(self):
+        for name, hook in (("no person", accept_unseen(accepted_by=" ")), ("no reason", accept_unseen(reason="")),
+                           ("no run", accept_unseen(run=None)), ("another run", accept_unseen(run="r0")),
+                           ("another bug", accept_unseen(bug="B002"))):
+            with self.subTest(name):
+                code, out = self.check(fixed_bug(), hook)
+                self.assertEqual(code, 1, out)
+                self.assertIn(self.UNSEEN, out)
+
+    def test_an_acceptance_that_is_not_a_mapping_is_an_error(self):
+        def broken(root):
+            path = root / CT.APPROVALS
+            approvals = yaml.safe_load(path.read_text())
+            approvals["fix_without_failing_run"] = ["B001"]
+            path.write_text(yaml.safe_dump(approvals))
+        code, out = self.check(fixed_bug(how_known="read"), broken)
+        self.assertNotEqual(code, 0, out)
+        self.assertIn("fix_without_failing_run", out)
 
 
 class GateAndHistoryAgreeTest(unittest.TestCase):

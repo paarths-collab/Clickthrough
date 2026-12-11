@@ -137,8 +137,10 @@ def load_approvals(root):
         return {}
     with open(path, encoding="utf-8") as handle:
         data = yaml.safe_load(handle) or {}
-    if not isinstance(data, dict) or any(not isinstance(data.get(k) or {}, dict) for k in ("cases", "plan", "flaky")):
-        raise ValueError("expected an object with `cases` and `plan` mappings (and an optional `flaky` mapping)")
+    if not isinstance(data, dict) or any(not isinstance(data.get(k) or {}, dict)
+                                         for k in ("cases", "plan", "flaky", "fix_without_failing_run")):
+        raise ValueError("expected an object with `cases` and `plan` mappings (and optional `flaky` and "
+                         "`fix_without_failing_run` mappings)")
     return data
 
 
@@ -364,13 +366,32 @@ def probe_outcome(root, flow):
 NOT_ON_RECORD = ("is not a run on record (no .clickthrough/runs/<run>/run.json and no ct-history ledger entry); "
                  "name the run that proved the fix")
 # ct-history.py bugs verdicts under which an executed pass in fixed_in.run closes a serious bug: verified,
-# or nothing failed before the fix (a bug only traced or read). fix_agent_reported_only is accepted only
-# with --accept-agent-reported and when no executed test failed before the fix (only a walk did).
+# or nothing failed before the fix. no_failing_run_before_fix is accepted only for a bug traced or read
+# (how_known): a bug found by running had a failing run, so its flow's test must have been seen failing,
+# unless a person accepts the fix without one (UNSEEN_FAILURE in APPROVALS, reported in READY).
+# fix_agent_reported_only is accepted only with --accept-agent-reported and when no executed test failed
+# before the fix (only a walk did).
 FIX_ACCEPTED = ("fix_verified", "no_failing_run_before_fix", "fix_agent_reported_only")
+UNSEEN_FAILURE = "fix_without_failing_run"
+UNSEEN_NOTE = "with no failing run on record before the fix"
+
+
+def unseen_failure_acceptance(entry, run_id):
+    """The acceptance a person recorded in APPROVALS under `fix_without_failing_run: {bug id: ...}` if it covers
+    the bug's fixed_in.run, else None. It must name who (`accepted_by`), why (`reason`) and the run (`run`): a
+    fix repointed at another run is not covered. `accepted_on` is optional."""
+    if not isinstance(entry, dict):
+        return None
+    by, reason, run = entry.get("accepted_by"), entry.get("reason"), entry.get("run")
+    if not isinstance(by, str) or not by.strip() or not isinstance(reason, str) or not reason.strip():
+        return None
+    if not isinstance(run, str) or run != run_id:
+        return None
+    return {"accepted_by": by.strip(), "reason": reason.strip(), "accepted_on": str(entry.get("accepted_on") or "")}
 
 
 def fix_proof_problem(root, bug_flows, run_id, accept_agent_reported=False, excused=None, fixed_again=False,
-                      found_in_run=None):
+                      found_in_run=None, how_known=None, unseen_accepted=None):
     """(why fixed_in.run does not prove a serious bug's fix or None, a warning or None).
 
     The run must hold, for one of the bug's flows, a receipt that ct-history.py accepts (live and valid, or in
@@ -381,7 +402,10 @@ def fix_proof_problem(root, bug_flows, run_id, accept_agent_reported=False, excu
     The history is ct-history.py observed_facts: a run whose steps could not run is no failure, and a ledger
     record of a spoiled receipt still counts. Failures a person excused under `flaky` (excused: {flow: keys})
     do not count, and a regression is accepted for a bug that came back and was fixed again (fixed_again).
-    The run that found the bug (found_in_run) never proves its fix."""
+    The run that found the bug (found_in_run) never proves its fix. When no failure of the flow is on record
+    before the fix, that counts only for a bug traced or read (how_known); for a bug found by running (or with
+    no valid how_known) it counts only with unseen_accepted (unseen_failure_acceptance), and then with a
+    warning."""
     if not isinstance(run_id, str) or not run_id or "/" in run_id or "\\" in run_id or run_id in (".", ".."):
         return NOT_ON_RECORD, None
     if run_id == found_in_run:
@@ -424,6 +448,15 @@ def fix_proof_problem(root, bug_flows, run_id, accept_agent_reported=False, excu
                 continue
             warning = (f"fixed_in.run {run_id!r} proves the fix of {fid} only against an agent-reported failure, "
                        "accepted with --accept-agent-reported")
+            continue
+        if verdict == "no_failing_run_before_fix" and how_known not in ("traced", "read"):
+            if not unseen_accepted:
+                reasons.append(f"{fid}: {history.BUG_TEXT[verdict]}, but the bug was found by running "
+                               "(how_known: ran), so its test must be seen failing before the fix: record an "
+                               "executed failing run of this flow before fixed_in.run, or have a person accept the "
+                               f"fix without one under `{UNSEEN_FAILURE}` in {APPROVALS}")
+                continue
+            warning = (f"fixed_in.run {run_id!r} proves the fix of {fid} {UNSEEN_NOTE}, accepted by {unseen_accepted['accepted_by']} ({unseen_accepted['reason']})")
             continue
         if verdict in FIX_ACCEPTED or (verdict == "regressed" and fixed_again):
             return None, None
@@ -1267,6 +1300,7 @@ def main():
     bug_list = []
     came_back = {}  # bug id -> sentence: marked fixed, failed again after the run that proved the fix
     way_out, fixed_again, excused = {}, set(), {}
+    unseen_fixes = []  # serious bugs found by running, fixed with no failing run on record, accepted by a person
     if stage >= 3:
         failing = [f for f in flows if f.get("status") in ("fail", "likely_broken") and f.get("id") not in not_checked]
         if os.path.exists(bugs_path):
@@ -1319,11 +1353,17 @@ def main():
                                 "flow that proves the fix to flows.yaml and to the bug's `flows`, run it, and "
                                 "name that run in fixed_in.run")
                         found = b.get("found_in") if isinstance(b.get("found_in"), dict) else {}
+                        unseen = approvals_now.get(UNSEEN_FAILURE)
+                        unseen = unseen_failure_acceptance(unseen.get(b.get("id")) if isinstance(unseen, dict)
+                                                           else None, fixed.get("run"))
                         problem, note = fix_proof_problem(root, b.get("flows") or [], fixed.get("run"),
                                                           args.accept_agent_reported, excused,
-                                                          b.get("id") in fixed_again, found.get("run"))
+                                                          b.get("id") in fixed_again, found.get("run"),
+                                                          b.get("how_known"), unseen)
                         if note:
                             warn(f"bug {b.get('id')}: {note}")
+                            if unseen and not problem and UNSEEN_NOTE in note:
+                                unseen_fixes.append(dict(unseen, bug=b.get("id"), run=fixed.get("run")))
                         if problem and b.get("id") not in came_back:
                             err(f"bug {b.get('id')}: fixed_in.run {fixed.get('run')!r} {problem}")
                 if b.get("status") == "fixed":
@@ -2064,6 +2104,11 @@ def main():
                 for r in counted)) + " (self-reported)"
                 + ("; a review recorded by hand, accepted with --accept-self-reported-review"
                    if any(not r["launched"] for r in counted) else ""))
+        if ready and unseen_fixes:
+            qualifiers.append(f"{len(unseen_fixes)} bug(s) found by running closed with no failing run on record "
+                              "before the fix, accepted: " + ", ".join(
+                                  f"{u['bug']} by {u['accepted_by']} ({u['reason']})" for u in unseen_fixes[:5])
+                              + (" ..." if len(unseen_fixes) > 5 else ""))
         if ready:
             qualifiers += approval_qualifiers(tests_changed, downgrades) + vanished_qualifiers(vanished)
             qualifiers += failing_qualifier(flows, not_checked, plan_approver)
@@ -2108,6 +2153,7 @@ def main():
             "bugs": [{"id": b.get("id"), "status": b.get("status"), "severity": b.get("severity")} for b in bug_list],
             "failing_flows": failing_flows(flows, not_checked),
             "fixed_bugs_back": came_back,
+            "fixed_without_failing_run": unseen_fixes,
             "regression_tests_changed": tests_changed,
             "severity_lowered": downgrades,
             "vanished_from_registry": vanished,

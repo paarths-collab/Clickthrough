@@ -384,6 +384,13 @@ flaky flow; a changed product or test does, or a person's excuse under
 `reason`, and every failing receipt in `receipts`; `docs/runner.md`). Never
 write that excuse yourself. Report the gate's reason as it prints it.
 
+A critical/high bug found by running (`how_known: ran`) counts as fixed only
+when its flow's test failed on record before `fixed_in.run`: run the new test
+on the unfixed product first. Without that failure only a person's acceptance
+under `fix_without_failing_run:` in `.clickthrough/approvals.yaml`
+(`accepted_by`, `reason`, and the bug's `fixed_in.run` in `run`) closes it,
+and READY names it. Never write that acceptance yourself.
+
 Critical/high open or wont-fix confirmed bugs block READY regardless of priority;
 unconfirmed serious findings mean CANNOT TELL, likely NOT READY. Every catalogued
 flow must run. Blocked and traced flows never count as executed. P0 case cards
