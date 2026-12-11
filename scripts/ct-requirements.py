@@ -17,9 +17,10 @@ This tool keeps what they found honest:
   `shall`, `should`, `is required`, user stories, Gherkin scenarios, task-list
   items under an "Acceptance criteria" or "Requirements" heading), with file
   and line, that no record accounts for. It writes nothing.
-- `add` records a requirement only when its quote is found in the cited file
-  (after Markdown flattening, whitespace collapsing and case folding). A
-  paraphrased or invented quote is refused, and so is one that looks like an
+- `add` records a requirement only when its quote is found in one paragraph,
+  list item, table cell, heading or scenario of the cited file (whole words
+  and numbers, after Markdown flattening, whitespace collapsing and case
+  folding). A paraphrased or invented quote is refused, and so is one that looks like an
   email address, a phone number or a secret, because the ledger is committed.
 - `link` maps a requirement to flows, cases, goals or surfaces that exist in
   `.clickthrough/flows.yaml`; `dismiss` records a person's reason it is not a
@@ -89,7 +90,8 @@ LINK_NOTE = ("A link is a claim recorded as given; it does not show that the flo
 LIMITS = [
     CANDIDATE_NOTE,
     LINK_NOTE,
-    "Quotes are compared after Markdown flattening, whitespace collapsing and case folding; meaning is not read. "
+    "Quotes are compared on whole words and numbers, after Markdown flattening, whitespace collapsing and case "
+    "folding; meaning is not read. "
     "Two differently worded requirements that disagree are not detected.",
     "Requirements are not read from code. Ticket sources are local export files; no ticket system is contacted.",
     "The personal-data filter is best effort: it finds email addresses, phone numbers and secret patterns, "
@@ -129,7 +131,7 @@ INLINE = [
     (re.compile(r"\*\*|__"), ""),                             # strong markers left open across a line break
 ]
 FENCE = re.compile(r"^\s*(`{3,}|~{3,})\s*([\w+-]*)")
-ATX = re.compile(r"^\s{0,3}(#{1,6})\s+(.*?)\s*#*\s*$")
+ATX = re.compile(r"^\s{0,3}(#{1,6})\s+(.*)$")
 SETEXT = re.compile(r"^\s{0,3}(=+|-+)\s*$")
 QUOTE_MARK = re.compile(r"^\s{0,3}>\s?")
 LIST_ITEM = re.compile(r"^\s*(?:[-*+]|\d{1,9}[.)])\s+(.*)$")
@@ -155,6 +157,12 @@ def inline(text):
     return text
 
 
+def heading_text(match):
+    """The text of an ATX heading without its closing #s. Not done in the pattern: that backtracks for minutes on a
+    long run of spaces."""
+    return match.group(2).rstrip().rstrip("#").rstrip()
+
+
 def blocks(text):
     """Markdown flattened to blocks: dicts with line, text, kind (para, item, task, cell, heading, gherkin)
     and criteria (under an acceptance-criteria or requirements heading). List, quote and heading markers are
@@ -178,10 +186,10 @@ def blocks(text):
             out.append(para)
         para = None
 
-    def start(kind, line_no, piece):
+    def start(kind, line_no, piece, wraps=False):
         nonlocal para
         flush()
-        para = {"kind": kind, "line": line_no, "parts": [(line_no, piece)]}
+        para = {"kind": kind, "line": line_no, "parts": [(line_no, piece)], "wraps": wraps}
 
     for line_no, raw in enumerate(text.splitlines(), 1):
         if fence:
@@ -223,8 +231,9 @@ def blocks(text):
         if heading:
             flush()
             level = len(heading.group(1))
-            headings[:] = [h for h in headings if h[0] < level] + [(level, inline(heading.group(2)))]
-            out.append({"kind": "heading", "line": line_no, "text": inline(heading.group(2)).strip(),
+            title = inline(heading_text(heading))
+            headings[:] = [h for h in headings if h[0] < level] + [(level, title)]
+            out.append({"kind": "heading", "line": line_no, "text": title.strip(),
                         "offsets": [(0, line_no)], "criteria": False})
             in_list = False
             continue
@@ -258,7 +267,8 @@ def blocks(text):
         if GHERKIN_HEAD.match(stripped) or GHERKIN_STEP.match(stripped):
             current = para["kind"] if para else None
             if GHERKIN_HEAD.match(stripped) or (GHERKIN_STEP.match(stripped).group(1) == "Given" and current != "gherkin"):
-                start("gherkin", line_no, inline(stripped))
+                start("gherkin", line_no, inline(stripped),
+                      bool(para and not was_blank) and not GHERKIN_HEAD.match(stripped))
                 continue
         item = LIST_ITEM.match(line)
         if item:
@@ -279,17 +289,41 @@ def blocks(text):
             if not re.match(r"^\s", raw):
                 in_list = False
     flush()
-    # A gherkin "block" that never had a scenario head or a second step is ordinary prose.
+    # A gherkin "block" that never had a scenario head or a second step is ordinary prose, and one that began on a
+    # wrapped line is the rest of the block above it.
+    joined = []
     for block in out:
         if block["kind"] == "gherkin" and not GHERKIN_HEAD.match(block["text"]) \
                 and len(block["offsets"]) < 2:
             block["kind"] = "para"
-    return out
+            if block.get("wraps"):
+                above = joined[-1]
+                above["offsets"].append((len(above["text"]) + 1, block["line"]))
+                above["text"] += " " + block["text"]
+                continue
+        joined.append(block)
+    return joined
 
 
-def flat_text(text):
-    """The whole document flattened as `blocks` sees it, for quote matching."""
-    return "\n".join(b["text"] for b in blocks(text))
+# A match may not start or end inside a word or a number: "at most 10" is not in "at most 100" or "at most 10.5",
+# and "who can" is not in "who can't".
+WORD_START = r"(?<!\w)(?<!\w['\u2019-])(?<!\d[.,:])"
+WORD_END = r"(?!\w|['\u2019-]\w|[.,:]\d|(?<=\d)%)"
+
+
+def contains(text, quote):
+    """Is `quote` in `text` as whole words and numbers?"""
+    return re.search(WORD_START + re.escape(quote) + WORD_END, text) is not None
+
+
+def flat_blocks(text):
+    """The normalised text of each block. A quote has to lie inside one: two cells or two list items are not one
+    statement."""
+    return [norm(b["text"]) for b in blocks(text)]
+
+
+def quoted(text, quote):
+    return any(contains(block, quote) for block in flat_blocks(text))
 
 
 def flat_quote(quote):
@@ -300,7 +334,7 @@ def flat_quote(quote):
             line = QUOTE_MARK.sub("", line, count=1)
         heading = ATX.match(line)
         if heading:
-            line = heading.group(2)
+            line = heading_text(heading)
         item = LIST_ITEM.match(line)
         if item:
             line = item.group(1)
@@ -514,14 +548,15 @@ class Sources:
 
 
 def find_by_hash(text, quote_sha, length):
-    """The normalised quote whose hash is `quote_sha`, found in `text` by sliding a window; or None."""
-    flat = norm(flat_text(text))
-    if not isinstance(length, int) or length <= 0 or length > len(flat):
+    """The normalised quote whose hash is `quote_sha`, found in a block of `text` by sliding a window; or None."""
+    if not isinstance(length, int) or length <= 0:
         return None
-    for i in range(len(flat) - length + 1):
-        piece = flat[i:i + length]
-        if sha(piece) == quote_sha:
-            return piece
+    start, end = re.compile(WORD_START), re.compile(WORD_END)
+    for flat in flat_blocks(text):
+        for i in range(len(flat) - length + 1):
+            piece = flat[i:i + length]
+            if sha(piece) == quote_sha and start.match(flat, i) and end.match(flat, i + length):
+                return piece
     return None
 
 
@@ -671,7 +706,7 @@ def record_text(record, sources):
         quote = norm(flat_quote(record["quote"]))
         if status != "ok":
             return quote, status, detail
-        return quote, ("present" if quote in norm(flat_text(text)) else "gone"), ""
+        return quote, ("present" if quoted(text, quote) else "gone"), ""
     if status != "ok":
         return None, status, detail
     found = find_by_hash(text, record["quote_sha256"], record.get("quote_length"))
@@ -735,7 +770,7 @@ def unaccounted(found, data, sources):
         text = norm(flat_quote(cand["text"]))
         quotes = by_source.get(cand["source"], [])
         # A short quote inside a long statement does not account for the whole statement.
-        if not any(text in q or (q in text and 2 * len(q) >= len(text)) for q in quotes):
+        if not any(contains(q, text) or (contains(text, q) and 2 * len(q) >= len(text)) for q in quotes):
             out.append(cand)
     return out
 
@@ -762,9 +797,10 @@ def make_record(root, data, sources, source, quote, found_by, kind=None, keep_te
                       "committed. "
                       "Quote a part without it, or leave this one out")
     flat = norm(flat_quote(quote))
-    if flat not in norm(flat_text(text)):
-        raise Invalid(f"refused: the quote is not in {source} (compared after Markdown flattening, whitespace "
-                      "and case folding). Quote the source verbatim; do not paraphrase")
+    if not quoted(text, flat):
+        raise Invalid(f"refused: the quote is not in {source} (compared on whole words and numbers within one "
+                      "paragraph, list item, table cell, heading or scenario, after Markdown flattening, whitespace and "
+                      "case folding). Quote the source verbatim; do not paraphrase")
     quote_sha = sha(flat)
     for record in data["requirements"]:
         if record["source"] == source and record["quote_sha256"] == quote_sha:
@@ -789,10 +825,11 @@ def make_record(root, data, sources, source, quote, found_by, kind=None, keep_te
                     print(f"ct-requirements: warning: the ticket url looks like it contains {article(found)} {found}; "
                           "not stored", file=sys.stderr)
         title = ticket["title"].strip()
-        title = title if len(title) <= TITLE_MAX else title[:TITLE_MAX - 3].rstrip() + "..."
-        found = privacy_problem(title) if title else None
-        if title and found is None:
-            record["title"] = title
+        short = title if len(title) <= TITLE_MAX else title[:TITLE_MAX - 3].rstrip() + "..."
+        # The full title too: a cut can leave part of an address or number that the pattern no longer matches.
+        found = privacy_problem(title) or privacy_problem(short)
+        if short and found is None:
+            record["title"] = short
         elif found:
             print(f"ct-requirements: warning: the ticket title looks like it contains {article(found)} {found}; "
                   "not stored", file=sys.stderr)

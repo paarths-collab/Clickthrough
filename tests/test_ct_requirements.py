@@ -175,6 +175,17 @@ class MarkdownFlatteningTest(Base):
         self.assert_adds("## Billing must never double charge\n", "Billing must never double charge")
 
 
+    def test_heading_closing_marks_are_dropped(self):
+        self.assert_adds("## Billing must never double charge ##\n", "## Billing must never double charge ##")
+
+    def test_a_heading_with_a_long_run_of_spaces_does_not_hang(self):
+        # run_tool times out after 60 seconds; the backtracking pattern took far longer than that on this line.
+        self.write("docs/md.md", "# Billing" + " " * 20000 + "must never double charge\n\nIt must stop.\n")
+        report = self.json("scan", "--source", "docs/md.md")
+        self.assertEqual([c["text"] for c in report["candidates"]], ["It must stop."])
+        self.add("Billing must never double charge", "docs/md.md")
+
+
 class AddTest(Base):
     def test_add_accepts_a_quote_with_other_spacing_and_case(self):
         self.add("owners MUST be able   to archive\na project they created")
@@ -274,6 +285,77 @@ class AddTest(Base):
     def add_ok_after_reset(self):
         (self.root / ".clickthrough/requirements.yaml").unlink()
         self.add(ARCHIVE)
+
+
+class BoundaryTest(Base):
+    """A quote matches whole words and numbers only, so a changed value or word is not read as present."""
+
+    def test_a_longer_number_or_word_is_gone_and_the_new_sentence_is_a_candidate(self):
+        for old, new in (("The cart must hold at most 10.", "The cart must hold at most 100."),
+                         ("Reply must arrive within 1", "Reply must arrive within 14 days."),
+                         ("The fee must be 2.", "The fee must be 2.5."),
+                         ("Guests must see what they can", "Guests must see what they can't."),
+                         ("The export must be read", "The export must be read-only.")):
+            with self.subTest(new=new):
+                (self.root / ".clickthrough/requirements.yaml").unlink(missing_ok=True)
+                self.write("docs/prd.md", old + "\n")
+                self.add(old, "docs/prd.md", "--link", "F1")
+                self.check(expect=0)
+                self.write("docs/prd.md", new + "\n")
+                _, report = self.check(expect=3)
+                self.assertEqual(self.record(report, "RQ001")["quote_state"], "gone")
+                self.assertEqual([c["text"] for c in report["new_candidates"]], [new])
+
+    def test_add_refuses_a_quote_that_starts_or_ends_inside_a_word_or_number(self):
+        self.write("docs/prd.md", "Rewrites must take 10.5 seconds or less. Then they stop.\n")
+        for quote in ("writes must take 10.5 seconds", "Rewrites must take 10", "5 seconds or less"):
+            with self.subTest(quote=quote):
+                self.run_tool("add", "--source", "docs/prd.md", "--quote", quote, expect=1)
+        self.add("Rewrites must take 10.5 seconds or less")
+        self.check(expect=3)
+
+    def test_a_ticket_quote_kept_only_as_a_hash_does_not_match_a_longer_number(self):
+        ticket = {"number": 1, "title": "Cart limit", "body": "The cart must hold at most 10"}
+        self.write(".ct-intake/i.json", json.dumps([ticket]))
+        self.add("The cart must hold at most 10", "ticket:.ct-intake/i.json#1", "--link", "F1")
+        self.write(".ct-intake/i.json", json.dumps([dict(ticket, body="The cart must hold at most 100")]))
+        _, report = self.check(expect=3)
+        self.assertEqual(self.record(report, "RQ001")["quote_state"], "gone")
+
+
+class OneBlockTest(Base):
+    """A quote lies in one paragraph, item, cell or heading; words from two of them are not a statement."""
+
+    DOC = ("| Guests must never | delete other projects |\n\n- Admins must always\n- share passwords by chat\n\n"
+           "## Members must never\n\nexport the audit log.\n")
+
+    def test_a_quote_stitched_from_two_blocks_is_refused(self):
+        self.write("docs/s.md", self.DOC)
+        for quote in ("Guests must never delete other projects", "Admins must always share passwords by chat",
+                      "Members must never export the audit log"):
+            with self.subTest(quote=quote):
+                out = self.run_tool("add", "--source", "docs/s.md", "--quote", quote, expect=1)
+                self.assertIn("not in docs/s.md", out.stderr)
+
+    def test_a_record_split_into_two_items_is_gone(self):
+        self.write("docs/s.md", "Admins must never share passwords by chat.\n")
+        self.add("Admins must never share passwords by chat", "docs/s.md", "--link", "F1")
+        self.write("docs/s.md", "- Admins must never\n- share passwords by chat\n")
+        _, report = self.check(expect=3)
+        self.assertEqual(self.record(report, "RQ001")["quote_state"], "gone")
+
+    def test_a_ticket_title_and_body_are_not_one_statement(self):
+        self.write(".ct-intake/i.json", json.dumps([{"number": 1, "title": "Guests must never",
+                                                     "body": "delete other projects"}]))
+        self.run_tool("add", "--source", "ticket:.ct-intake/i.json#1", "--quote",
+                      "Guests must never delete other projects", expect=1)
+
+    def test_a_wrapped_line_that_starts_with_given_stays_in_its_sentence(self):
+        self.write("docs/s.md", "The form must show the\nGiven Name field first.\n")
+        report = self.json("scan", "--source", "docs/s.md")
+        self.assertEqual([(c["line"], c["text"]) for c in report["candidates"]],
+                         [(1, "The form must show the Given Name field first.")])
+        self.add("The form must show the Given Name field first", "docs/s.md")
 
 
 class CheckTest(Base):
@@ -475,6 +557,20 @@ class TicketTest(Base):
         self.assertIn("token-like parameter", out.stderr)
         self.assertNotIn(secret, (self.root / ".clickthrough/requirements.yaml").read_text())
         self.assertEqual(self.ledger()["requirements"][0]["url"], "https://tracker.example/issues/7")
+
+    def test_cutting_a_title_does_not_hide_personal_data_from_the_filter(self):
+        lead = "Export is broken for the customer account of our biggest client "
+        for title, name, part in ((lead + "jane.doe@bigclient.example.com since Monday", "email address", "jane.doe"),
+                                  ("x" * 68 + " +44 20 7946 0958 please call", "phone number", "+44"),
+                                  ("x" * 53 + " ghp_" + "a1" * 18, "secret or token", "ghp_")):
+            with self.subTest(name=name):
+                (self.root / ".clickthrough/requirements.yaml").unlink(missing_ok=True)
+                self.write(".ct-intake/issues.json", json.dumps([dict(self.GH[0], title=title)]))
+                out = self.add("Archiving must work for team owners.", "ticket:.ct-intake/issues.json#12")
+                self.assertIn(f"{name}; not stored", out.stderr)
+                self.assertNotIn("title", self.ledger()["requirements"][0])
+                self.assertNotIn(part, out.stdout + out.stderr)
+                self.assertNotIn(part, (self.root / ".clickthrough/requirements.yaml").read_text())
 
     def test_requote_with_keep_text_on_a_ticket_record_warns(self):
         source = "ticket:.ct-intake/issues.json#12"
