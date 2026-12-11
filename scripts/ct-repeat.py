@@ -53,8 +53,9 @@ def reset_plan(root, target, timeout):
     """Return ((argv, env) or None, problem or None) for --reset-between.
 
     The reset between attempts is `ct-env.py reset`, so it goes through every check ct-env's reset
-    makes: the local target with `confirmed_by` and `data: writable-test`, a loopback run.base_url,
-    run.env values that point only at local services (or are declared remote_dependencies), the
+    makes: the local target with `confirmed_by` and `data: writable-test`, not read_only, a loopback run.base_url,
+    a run.reset that names no host off this machine, run.env values that point only at local services (or are
+    declared remote_dependencies), the
     stack's health if ct-env started it, run.reset_check, and the data record ct-env writes. The same
     checks run once here first, so a refused reset stops the run before any attempt. None with no
     problem: no reset declared.
@@ -68,6 +69,7 @@ def reset_plan(root, target, timeout):
             return None, None
         ct_env.reset_check_of(stack.run)
         stack.check_destinations()
+        stack.check_data_step(argparse.Namespace(action='reset'))
     except yaml.YAMLError as exc:
         return None, f'cannot parse .clickthrough/flows.yaml: {exc}'
     except ct_env.EnvError as exc:

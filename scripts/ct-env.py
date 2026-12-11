@@ -12,7 +12,8 @@
   clock     read, move or restore the server test clock through run.clock; job: run a run.jobs entry once
   prove     run the recipe from stopped and record which of its promises held
 
-Only a local target with `confirmed_by` and `data: writable-test` is operated on.
+Only a local target with `confirmed_by` and `data: writable-test` is operated on: never one whose name reads as
+production or staging, and no data step whose commands name a host off this machine or on a read_only target.
 Children get a minimal environment plus the names listed in `run.env`.
 """
 import argparse
@@ -23,6 +24,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import signal
 import socket
@@ -146,9 +148,30 @@ def value_hosts(value):
     return hosts
 
 
+# Words that mark a production or shared environment, matched as word parts of a name in any case:
+# prod, PRODUCTION, prod-eu, liveDb, my_staging2. The name is an extra refusal; the hosts decide what is local.
+PRODUCTION_WORDS = frozenset({'prod', 'production', 'prd', 'preprod', 'preproduction', 'live', 'staging', 'stage', 'stg', 'uat'})
+# Of those, the ones a declared remote dependency may never carry: a staging or sandbox service may be a
+# dependency of the local stack (the ct-env skill, step 2), a production one may not.
+PRODUCTION_ONLY_WORDS = frozenset({'prod', 'production', 'prd', 'preprod', 'preproduction', 'live'})
+
+
+def word_parts(text):
+    """Lower-case word parts of a name: split at anything that is not a letter, and at camelCase humps."""
+    text = str(text)
+    camel = re.findall(r'[A-Z]+(?![a-z])|[A-Z]?[a-z]+', text)
+    return {w.lower() for w in camel} | set(re.findall(r'[a-z]+', text.lower()))
+
+
+def production_word(text, words=PRODUCTION_WORDS):
+    """The first production-like word part of text, or None."""
+    return next((w for w in sorted(word_parts(text)) if w in words), None)
+
+
 def local_host(host):
     """Loopback, a Unix socket path, a single-label name (a compose service such as db), host.docker.internal,
-    or a name under .localhost or .test."""
+    or a name under .localhost or .test. A single-label name with a production-like word part (prod-db, live)
+    is not taken for a local container."""
     if not host or host.startswith('/') or host == 'localhost' or host == 'host.docker.internal':
         return True
     if host.endswith(('.localhost', '.test')):
@@ -159,8 +182,116 @@ def local_host(host):
         try:  # shorthand IPv4 forms such as 127.1 or 0x7f000001
             ip = ipaddress.ip_address(socket.inet_aton(host))
         except OSError:
-            return bool(LABEL.fullmatch(host))
+            return bool(LABEL.fullmatch(host)) and production_word(host) is None
     return ip.is_loopback or ip.is_unspecified
+
+
+# ---- where a data command connects ------------------------------------------------
+
+HOST_FLAG = re.compile(r'-h|(?i:--[a-z0-9_-]*(?:host|hostname|hostaddr|server))')  # -H is often a header
+HOST_NAME = re.compile(r'(?i)[A-Za-z_][A-Za-z0-9_]*(?:host|hostname|hostaddr|server)')
+SIMPLE_HOST = re.compile(r'(?i)\[[0-9a-f:.%]+\](?::\d+)?|[a-z0-9_.-]+(?::\d+)?')
+URL_END = re.compile(r'[\s\'"`;|&<>()]')
+DSN_IN_TEXT = re.compile(r'(?i)(?:^|[\s;\'"])(?:host|hostaddr|server|data source)\s*=\s*([^;\'"\s]*)')
+REMOTE_SHELLS = ('ssh', 'scp', 'sftp', 'rsync', 'mosh')
+SSH_VALUE_OPTIONS = ('-b', '-c', '-D', '-E', '-e', '-F', '-i', '-J', '-L', '-l', '-o', '-P', '-p', '-R', '-S', '-W')
+
+
+def option_hosts(value):
+    """Hosts in the value of a host option or a *_HOST assignment: a URL or DSN, or a bare host[:port],
+    single-label names included."""
+    hosts = value_hosts(value)
+    if hosts or not SIMPLE_HOST.fullmatch(value.strip()):
+        return hosts
+    host = value.strip().lower()
+    return [host[1:].partition(']')[0] if host.startswith('[') else re.sub(r':\d*$', '', host).rstrip('.')]
+
+
+def words_of(text):
+    """Shell words of a command text, with ; | & ( ) < > as words of their own; a plain split if it does not parse."""
+    try:
+        lexer = shlex.shlex(text, posix=True, punctuation_chars=True)
+        lexer.whitespace_split = True
+        return list(lexer)
+    except ValueError:
+        return text.split()
+
+
+def command_hosts(value):
+    """Hosts a run: command names: URLs and key=value DSNs anywhere in it, the value of a host option
+    (-h, --host, --db-host=...), a NAME_HOST=value assignment, and the host of ssh, scp, sftp, rsync or mosh.
+    Hosts the command reaches through a script, a file it reads or a variable it expands are not seen."""
+    texts = [value] if isinstance(value, str) else [x for x in value if isinstance(x, str)] if isinstance(value, list) else []
+    hosts, words = [], []
+    for text in texts:
+        for match in URL_START.finditer(text):
+            hosts += value_hosts(URL_END.split(text[match.start():], maxsplit=1)[0])
+        hosts += [h for m in DSN_IN_TEXT.finditer(text) for h in option_hosts(m.group(1))]
+        words += words_of(text)  # an argument array is read as one command line: [psql, -h, HOST]
+    for i, word in enumerate(words):
+        name, eq, rest = word.partition('=')
+        if eq and (HOST_FLAG.fullmatch(name) or HOST_NAME.fullmatch(name)):
+            hosts += option_hosts(rest)
+        elif HOST_FLAG.fullmatch(word) and i + 1 < len(words):
+            hosts += option_hosts(words[i + 1])
+        if os.path.basename(word) in REMOTE_SHELLS:
+            hosts += remote_shell_hosts(os.path.basename(word), words[i + 1:])
+    # localhost:$PORT is localhost; a host that is itself a shell variable cannot be read here.
+    hosts = [re.sub(r':\$\{?\w+\}?$', '', h) for h in hosts]
+    return [h for h in hosts if '$' not in h]
+
+
+def remote_shell_hosts(tool, words):
+    """The host an ssh-family command connects to: ssh's first operand, or each host:path operand of scp/rsync."""
+    hosts, skip = [], False
+    for word in words:
+        if word in (';', '&', '&&', '|', '||', '(', ')'):
+            break
+        if skip or word.startswith('-'):
+            skip = not skip and word in SSH_VALUE_OPTIONS
+            continue
+        spec = word.rpartition('@')[2]
+        if tool in ('ssh', 'sftp', 'mosh'):
+            return [spec.partition(':')[0].lower()] if '://' not in spec else []
+        if ':' in spec and not spec.startswith(('/', '.')) and '://' not in spec:
+            hosts.append(spec.partition(':')[0].lower())
+    return hosts
+
+
+def data_commands(run, args):
+    """[(label, command)] for the run: commands an action changes data with; None for actions that change none."""
+    def block(key):
+        return run.get(key) if isinstance(run.get(key), dict) else {}
+    action, verb = args.action, getattr(args, 'verb', None)
+    if action in ('seed', 'reset'):
+        return [(f'run.{action}', run.get(action))]
+    if action == 'prove':
+        return [(f'run.{k}', run.get(k)) for k in ('seed', 'reset', 'dirty')] + [('run.clock.set', block('clock').get('set'))]
+    if action == 'job':
+        return [(f'run.jobs.{args.name}', block('jobs').get(args.name))]
+    if action == 'clock' and verb != 'now':
+        return [('run.clock.set', block('clock').get('set'))]
+    if action == 'snapshot' and verb == 'restore':
+        return [('run.snapshot.restore', block('snapshot').get('restore'))]
+    return None
+
+
+def check_data_step(entry, name, run, args):
+    """Refuse an action that changes data on a read_only target, or whose commands name a host that is not this
+    machine or a local container. Nothing on the target (confirmed_by, remote_dependencies) overrides a host
+    written into a command. The refusal names the command, never the host or the value."""
+    commands = data_commands(run, args)
+    if commands is None:
+        return
+    what = args.action + (f' {args.verb}' if getattr(args, 'verb', None) else '')
+    if entry.get('read_only') not in (None, False):
+        raise EnvError(f'refusing {what}: target {name} is marked read_only, and {what} changes data')
+    remote = [label for label, value in commands if value not in (None, '', [])
+              and not all(local_host(h) for h in command_hosts(value))]
+    if remote:
+        raise EnvError(f'refusing {what}: {", ".join(remote)} names a host that is not this machine or a local container. '
+                       'ct-env changes data only through local services, and no target field (confirmed_by, '
+                       'remote_dependencies) makes a host written into a command local. Point the command at a local service')
 
 
 def check_destinations(entry, name, env, passed):
@@ -168,14 +299,20 @@ def check_destinations(entry, name, env, passed):
     declared = entry.get('remote_dependencies') or []
     if not isinstance(declared, list) or not all(isinstance(n, str) and VAR.fullmatch(n) for n in declared):
         raise EnvError(f'target {name} remote_dependencies must be a list of environment variable NAMES')
-    refused = []
+    refused, production = [], []
     for var in passed:
-        if all(local_host(h) for h in value_hosts(env[var])):
+        hosts = value_hosts(env[var])
+        if all(local_host(h) for h in hosts):
             continue
-        if var in declared:
+        if any(production_word(h, PRODUCTION_ONLY_WORDS) for h in hosts):
+            production.append(var)
+        elif var in declared:
             say(f'remote dependency (declared): {var}')
         else:
             refused.append(var)
+    if production:
+        raise EnvError(f'refusing: {", ".join(production)} (from run.env) points at a host whose name reads as production. '
+                       'ct-env seeds and resets data, and remote_dependencies does not cover a production host')
     if refused:
         raise EnvError(f'refusing: {", ".join(refused)} (from run.env) points at a host that is not this machine or a local '
                        'container. ct-env seeds and resets data, so the stack must use local services. Point it at a local '
@@ -186,8 +323,10 @@ def check_destinations(entry, name, env, passed):
 def local_target(registry, name):
     if not SAFE.fullmatch(name):
         raise EnvError('target name must be letters, digits, _ or -')
-    if name in ('staging', 'production'):
-        raise EnvError(f'refusing target {name}: ct-env builds and resets a local disposable stack only')
+    word = production_word(name)
+    if word:
+        raise EnvError(f'refusing target {name}: its name reads as a production or shared environment ({word}); '
+                       'ct-env builds and resets a local disposable stack only')
     entry = next((t for t in registry.get('targets') or [] if isinstance(t, dict) and t.get('name') == name), None)
     if entry is None:
         raise EnvError(f'no target named {name} under targets: in flows.yaml')
@@ -392,6 +531,9 @@ class Stack:
     def check_destinations(self):
         env, passed, _ = child_env(self.run, self.base_url)
         check_destinations(self.target, self.name, env, passed)
+
+    def check_data_step(self, args):
+        check_data_step(self.target, self.name, self.run, args)
 
     def prepare(self):
         self.dir.mkdir(parents=True, exist_ok=True)
@@ -767,6 +909,7 @@ def main():
     if ext and ext.mode(args) == 'no-stack':
         return ext.handle(sys.modules[__name__], root, None, args)
     stack = Stack(root, args.target)
+    stack.check_data_step(args)
     if args.action == 'status':
         return cmd_status(stack, args)
     if ext and ext.mode(args) == 'no-lock':

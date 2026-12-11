@@ -113,9 +113,17 @@ the `run:` commands; the registry template has it as `env: []`.
 
 - **Only local, confirmed test data.** The target must be named in `targets:` with
   `confirmed_by` and `data: writable-test`, and `run.base_url` (and the target's
-  `url`) must be `localhost`, `127.0.0.1` or `::1`. Targets named `staging` or
-  `production` are refused outright. Allow-listed variables that point at
-  another host are refused too (see below).
+  `url`) must be `localhost`, `127.0.0.1` or `::1`. A target whose name reads
+  as production or a shared environment is refused outright: any name with a
+  word part `prod`, `production`, `prd`, `preprod`, `preproduction`, `live`,
+  `staging`, `stage`, `stg` or `uat`, in any case (`prod`, `PRODUCTION`,
+  `prod-eu`, `liveDb`, `my_staging`). The name is only an extra refusal: a
+  target with any other name still has to pass every host check. Allow-listed
+  variables that point at another host are refused too, and so is a data step
+  whose own command names one (see below).
+- **No data step on a `read_only` target.** A target with `read_only: true`
+  gets no `seed`, `reset`, `prove`, `job`, `clock set`/`advance`/`real` or
+  `snapshot restore`; `up`, `down`, `status` and `snapshot save` still run.
 - **Never adopt or kill a process it did not start.** `up` refuses when the
   `base_url` port already answers or cannot be bound. State lives in
   `.clickthrough/runs/env/<target>.json` (pid, start time, log path), with logs
@@ -165,8 +173,31 @@ targets:
 ```
 
 Each declared name that points off the machine is printed as `remote dependency
-(declared): NAME`. Limit: a single-label name (`db`, `plain-value`) is trusted
-to be a local container even if your DNS search domain resolves it elsewhere.
+(declared): NAME`. `remote_dependencies` covers a staging or sandbox service
+only: a declared value whose host has a word part `prod`, `production`, `prd`,
+`preprod`, `preproduction` or `live` (`db.prod.example.com`) is still refused.
+Limit: a single-label name (`db`, `plain-value`) is trusted to be a local
+container even if your DNS search domain resolves it elsewhere, unless the name
+itself reads as production (`prod-db`, `live`, `staging`), which is refused.
+
+## Where data commands point
+
+The commands that change data are checked too, before anything runs: `run.seed`
+for `seed`; `run.reset` for `reset`; `run.seed`, `run.reset`, `run.dirty` and
+`run.clock.set` for `prove`; `run.clock.set` for `clock set`, `advance` and
+`real`; `run.jobs.NAME` for `job NAME`; `run.snapshot.restore` for `snapshot
+restore`. In each command (a string or every element of an argument array) these
+hosts are read: a URL anywhere in it, a key/value DSN (`host=...`), the value of
+`-h`, `--host` or any `--...host`/`--...server` option (`--db-host=x`), a
+`NAME_HOST=value` assignment, and the host of `ssh`, `sftp`, `mosh`, or a
+`host:path` operand of `scp` and `rsync`. The same hosts count as local as for
+`run.env`. Anything else refuses the step, naming the command but never the host
+or value, and nothing on the target overrides it: not `confirmed_by`, not
+`remote_dependencies`. Limits: a host the command reaches through a script it
+runs, a file it reads, or a shell variable it expands (`psql -h "$H"`) is not
+seen; `run.env` variables are checked as above, and other variables are not
+passed to the step. `run.install`, `run.boot` and `run.reset_check` are not
+scanned.
 
 A stack that runs through service doubles proves the product calls the service
 correctly, not that the real service behaves the same (see
@@ -180,8 +211,8 @@ before it does.
 
 | Tool | What it checks | What it does not check |
 |---|---|---|
-| `ct-env.py` `up`, `seed`, `reset`, `down`, `status` | The target is listed in `targets:` with `confirmed_by` and `data: writable-test`; targets named `staging` or `production` are refused; `run.base_url` and the target's `url` are on this machine and use the same port. `up`, `seed` and `reset` also refuse a `run.env` value that points at another host, unless the target lists it under `remote_dependencies`. `up`, `seed`, `reset` and `down` take the target's lock exclusively. | `personas` only lists names and reads no target rule. Single-label host names are trusted to be local containers. |
-| `ct-env.py` `prove`, `accounts check`, `snapshot save`/`restore`/`delete`, `clock set`/`advance`/`real`, `job` | The same target rules as `up`, and each takes the target's lock exclusively. All but `snapshot delete` (which runs no command and only removes the local snapshot folder) also refuse `run.env` values that point at another host. Their commands run only as argument arrays. | `accounts init` and `snapshot list` read no target rule (`init` writes only a git-ignored file); `clock now` and `status` read the clock without holding the lock; an argument-array `run.clock.now` runs only when the lock is free, and only after the same `run.env` host check. Where `run.clock.set` or a job connects is not checked. |
+| `ct-env.py` `up`, `seed`, `reset`, `down`, `status` | The target is listed in `targets:` with `confirmed_by` and `data: writable-test`; a target whose name reads as production or staging (any case, as a word part) is refused; `run.base_url` and the target's `url` are on this machine and use the same port. `up`, `seed` and `reset` also refuse a `run.env` value that points at another host, unless the target lists it under `remote_dependencies` and the host does not read as production. `seed` and `reset` refuse a `read_only: true` target and a command that names a host off this machine, whatever the target declares. `up`, `seed`, `reset` and `down` take the target's lock exclusively. | `personas` only lists names and reads no target rule. Single-label host names are trusted to be local containers. |
+| `ct-env.py` `prove`, `accounts check`, `snapshot save`/`restore`/`delete`, `clock set`/`advance`/`real`, `job` | The same target rules as `up`, and each takes the target's lock exclusively. All but `snapshot delete` (which runs no command and only removes the local snapshot folder) also refuse `run.env` values that point at another host. `prove`, `snapshot restore`, `clock set`/`advance`/`real` and `job` refuse a `read_only: true` target and a data command that names a host off this machine (see [Where data commands point](#where-data-commands-point)). Their commands run only as argument arrays. | `accounts init` and `snapshot list` read no target rule (`init` writes only a git-ignored file); `clock now` and `status` read the clock without holding the lock; an argument-array `run.clock.now` runs only when the lock is free, and only after the same `run.env` host check. Hosts a job or `run.clock.set` reaches through a script, file or shell variable are not seen. |
 | `ct.py run`, `ct.py record` (and so every `ct-parallel.py`, `ct-repeat.py` and `ct-run-all.py` attempt) | The target is listed with `confirmed_by` and a `data` of `writable-test` or `read-only`; a flow declared for another `target:` is refused; a `read-only` target, and any target named `production`, needs `read_only: true` on the flow (and `production` needs `data: read-only`); the target named `local` must have a loopback URL; `abuse` and `not_allowed` flows run on `local` only. `ct.py run` also refuses a target URL that names an unset variable, and gives the test that URL as `CT_BASE_URL`. | The URL of a target not named `local` is not checked against this machine. Without `isolation:` on the target, the test gets the whole shell environment; with it, only `ct-env`'s base names, the listed names, the runner's `CT_*` variables and the run's own `PYTHONPYCACHEPREFIX` ([isolation](isolation.md)). |
 | `isolation:` on a target (`ct_isolate.py`, inside `ct.py run`) | The test command only: `env` limits its variables on any OS; `sandbox-exec` (macOS) also hides HOME, limits writes and the network, denies the keychain, clipboard and app-launch services, and is checked before each test. | The app, seed and reset steps and outcome probes. With `env-only`, files and network. With `network: unrestricted`, Unix sockets such as SSH agents. |
 | `ct-parallel.py` | The above for each flow, plus a shared lock on the target for the whole batch, so `ct-env` cannot boot, seed, reset or stop it mid-batch. | Data isolation between flows that run together: that rests on `serial_group` and each flow's own data. |

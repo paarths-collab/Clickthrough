@@ -20,9 +20,12 @@ save it, and reuse it. Commit only when the user authorized it.
   stand-in at the network edge, built from what this product actually
   calls. List every stand-in: results through a stand-in are not proof the
   real service works.
-- **`ct-env.py` only touches the local target.** It refuses staging,
-  production, anything without `confirmed_by` and `data: writable-test`, and any
-  non-loopback `base_url`. It never adopts or stops a process it did not start.
+- **`ct-env.py` only touches the local target.** It refuses any target whose
+  name reads as production or staging (`prod`, `PRODUCTION`, `liveDb`,
+  `my_staging`, ...), anything without `confirmed_by` and `data: writable-test`,
+  any non-loopback `base_url`, data steps on a `read_only: true` target, and a
+  seed, reset, dirty, clock set, snapshot restore or job command that names a
+  host off this machine; `confirmed_by` does not override that. It never adopts or stops a process it did not start.
   A staging or sandbox service is used as a dependency of the local stack
   (step 2), not started or reset by this tool.
 - **Respect the project's rules.** If containers are not allowed, use
@@ -48,7 +51,7 @@ in a README or in your head: put it in the registry, then prove it with the tool
 | `run.env` | The NAMES of the shell variables the product needs, for example `[DATABASE_URL, CT_OWNER_PASSWORD]`. Only these reach the product, plus a minimal base. Local values go in your shell or the git-ignored `clickthrough-tests/stack/env.test`, never in the registry. |
 | `personas` | Each kind of user, with an `auth` hint that names the variables holding the credentials, never the credentials. `ct-env.py personas` lists them. Run `ct-env.py accounts init` before writing the seed (it writes generated values into the git-ignored `env.test`, never on screen), declare `run.accounts` (persona id: a sign-in check), then `ct-env.py accounts check`. That check is stack-level; flow tests and configured `sessions` stay the user-flow evidence. |
 | `run.snapshot`, `run.clock`, `run.jobs` | Optional. `snapshot`: save and restore commands that copy the data store through `$CT_SNAPSHOT_DIR` (SQLite file copy, `pg_dump`/`pg_restore`, a folder copy). `clock`: a test-only time seam in the product, read only when a flag passed through `run.env` is set, with `now` (read it back) and `set`. A seam or time endpoint that answers without that flag is a security finding. `jobs`: scheduled jobs to run on demand. |
-| `targets` | A `local` entry with `data: writable-test` and `confirmed_by`. The tool refuses anything else and any non-loopback `base_url`. |
+| `targets` | A `local` entry with `data: writable-test` and `confirmed_by`. The tool refuses anything else, any non-loopback `base_url`, and data commands that name a remote host. |
 
 Commands are argument arrays (preferred) or strings; a string runs through
 `bash -c`, except `run.stop`, which runs only as an array: a string there is
