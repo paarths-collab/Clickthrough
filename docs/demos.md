@@ -148,6 +148,9 @@ Limits worth knowing:
   listening socket; it shows recovery from a clean restart after the write, not a
   crash in the middle of one. A request that the page's timeout abandons while
   `delay_request` holds it never reaches the server (F012), so a late duplicate
-  from that request is not exercised.
+  from that request is not exercised. The timeout shown is the page's own client
+  timeout (1.5 s, below the 10 s `delay_request` limit); a timeout or disconnect
+  between the app's server and an outside service is not demonstrated (F010 shows
+  a 429 only).
 - The demos only cover what their assertions cover. A clean accessibility result
   does not mean the page is accessible.

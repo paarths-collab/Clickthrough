@@ -1160,15 +1160,17 @@ def open_actor(browser, flow, folder, name, faults, clocks, origin, state=None):
                 return route.fulfill(status=fault['status'], content_type='text/plain; charset=utf-8',
                                      body=f'Injected by Clickthrough: HTTP {fault["status"]}')
             if fault['action'] == 'delay_request':
-                # The request is kept, so the page giving up on it (its own timeout aborting it) is traced to the fault.
-                faults.hit(fault, request.url, request)
+                faults.hit(fault, request.url)
                 try:
                     deadline = time.monotonic() + fault['ms'] / 1000
                     while not request.failure and time.monotonic() < deadline:
                         holder['page'].wait_for_timeout(min(100, max(1, (deadline - time.monotonic()) * 1000)))
                     if request.failure:
-                        # The page gave up on it while it was held: it never reaches the server. The route is still
+                        # The page gave up on it while it was held (its own timeout aborted it): it never reaches the
+                        # server, so only then is the request traced to the fault. A request sent on that later fails
+                        # at the server is not caused by the delay and stays an unexpected error. The route is still
                         # settled, so Playwright is not left waiting on it when the journey ends.
+                        fault['requests'].append(request)
                         return route.abort('aborted')
                     return route.continue_()
                 except Exception:

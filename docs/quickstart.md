@@ -395,7 +395,10 @@ so a client timeout longer than about 9 seconds cannot be reached this way. For 
 slow or failing outside service behind your server (a provider that answers 429,
 disconnects, or answers after your server's own client timeout), point the server
 at `ct-double.py` with a response sequence (`docs/service-doubles.md`); the
-`examples/bad-day/` invite flows do this.
+`examples/bad-day/` invite flows do this for a provider that answers 429 once
+(they do not demonstrate a disconnect or a server-side client timeout). A delayed
+request that the page waits for is sent on, and if it then fails at the server
+that failure is still an unexpected error.
 
 **Accessibility.** `accessibility` runs [axe-core](https://github.com/dequelabs/axe-core)
 4.10.3 against the current page state, so run it after opening a dialog or

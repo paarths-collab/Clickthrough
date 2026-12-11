@@ -477,12 +477,25 @@ class FaultBookkeepingTests(unittest.TestCase):
         self.assertEqual(faults.resolve(), ([], []))
         self.assertEqual(faults.summary()[0]['hits'], 1)
 
+    def test_a_delayed_request_sent_on_that_then_fails_is_still_unexpected(self):
+        # The delay ended and the request reached the server, which then reset the connection: that failure is not
+        # caused by the delay, so it fails the flow as it did before delay_request traced abandoned requests.
+        route, faults, _ = self.delayed(ms=50, expect_errors=['Save failed'])
+        self.assertEqual(route.outcome, 'continued')
+        faults.record({'kind': 'network', 'url': route.request.url, 'message': 'net::ERR_CONNECTION_RESET'},
+                      route.request)
+        unexpected, _ = faults.resolve()
+        self.assertEqual([(e['kind'], e['message']) for e in unexpected], [('network', 'net::ERR_CONNECTION_RESET')])
+
     def test_delay_request_accepts_expect_errors(self):
         data = read_steps([{'action': 'goto', 'path': '/'},
                            {'action': 'delay_request', 'method': 'POST', 'path': '/items', 'ms': 4000, 'times': 1,
                             'expect_errors': ['Save failed']},
                            {'action': 'count', 'selector': 'li', 'value': 1}])
         self.assertEqual(data['flows'][0]['steps'][1]['expect_errors'], ['Save failed'])
+
+    def test_delay_request_expect_errors_follow_the_shared_length_rule(self):
+        # Not a delay_request rule: every expect_errors string must be at least 6 characters, for every fault.
         with self.assertRaises(ValueError):
             read_steps([{'action': 'goto', 'path': '/'},
                         {'action': 'delay_request', 'method': 'POST', 'path': '/items', 'ms': 10, 'expect_errors': ['e']},
