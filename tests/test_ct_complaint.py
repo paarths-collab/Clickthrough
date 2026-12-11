@@ -149,6 +149,115 @@ class NewTest(Base):
         self.assertTrue((self.p.root / ".clickthrough/complaints/C007.yaml").is_file())
         self.assertEqual(self.p.run("new", "--id", "7").returncode, 1)
 
+    def test_a_record_filled_where_the_template_puts_the_fields_is_checked(self):
+        """The template's attempts, final and links are the ones check reads: a `reproduced` claim
+        written into a fresh record is held to its receipts, not skipped as an open complaint."""
+        self.git_project()
+        self.assertEqual(self.p.run("new").returncode, 0)
+        path = self.p.root / ".clickthrough/complaints/C001.yaml"
+        self.assertEqual(self.one(0)["outcome"], "open")
+        doc = yaml.safe_load(path.read_text())
+        self.assertEqual(set(doc) & {"attempts", "final", "links"}, {"attempts", "final", "links"})
+        doc["final"].update(outcome="reproduced", run_id="NO-SUCH-RUN")
+        doc["links"].update(flow="F404", bug="B404")
+        path.write_text(yaml.safe_dump(doc))
+        kinds = self.kinds(self.one(3))
+        for kind in ("reproduced_without_attempt", "reproduced_without_evidence", "unknown_flow", "unknown_bug"):
+            self.assertIn(kind, kinds)
+
+    def test_the_shipped_template_nested_like_the_first_template_still_loads_and_is_checked(self):
+        """A record made by `new` from the shipped template, then indented the way the first template
+        wrote it, is migrated on load: an unsupported `reproduced` claim is still a problem (exit 3),
+        never an open or resolved complaint."""
+        self.git_project()
+        self.assertEqual(self.p.run("new").returncode, 0)
+        path = self.p.root / ".clickthrough/complaints/C001.yaml"
+        doc = yaml.safe_load(path.read_text())
+        doc["final"].update(outcome="reproduced")
+        doc["links"].update(flow="F404", bug="B404")
+        for key in ("attempts", "final", "links"):
+            doc["complaint"][key] = doc.pop(key)
+        path.write_text(yaml.safe_dump(doc, sort_keys=False))
+        entry = self.one(3)
+        self.assertEqual((entry["outcome"], entry["support"], entry["open"]),
+                         ("reproduced", "reproduced_unsupported", False))
+        for kind in ("reproduced_without_attempt", "reproduced_without_run", "reproduced_without_evidence",
+                     "unknown_flow", "unknown_bug"):
+            self.assertIn(kind, self.kinds(entry))
+        self.assertNotIn("shape", self.kinds(entry))
+
+    def test_a_record_made_by_new_is_checked_as_it_is_filled_in(self):
+        self.git_project()
+        self.assertEqual(self.p.run("new").returncode, 0)
+        entry = self.one(0)
+        self.assertEqual((entry["outcome"], entry["support"], entry["open"]), ("open", "open", True))
+        path = self.p.root / ".clickthrough/complaints/C001.yaml"
+        body = path.read_text()
+        for key, value in (("outcome", "reproduced"), ("flow", "F999"), ("bug", "B999")):
+            self.assertEqual(body.count(f'  {key}: ""'), 1, key)
+            body = body.replace(f'  {key}: ""', f"  {key}: {value}")
+        path.write_text(body)
+        entry = self.one(3)
+        self.assertEqual((entry["outcome"], entry["support"], entry["flow"]),
+                         ("reproduced", "reproduced_unsupported", "F999"))
+        for kind in ("reproduced_without_attempt", "reproduced_without_run", "reproduced_without_evidence",
+                     "unknown_flow", "unknown_bug"):
+            self.assertIn(kind, self.kinds(entry))
+
+
+class ShapeOfOlderRecordsTest(Base):
+    """The first template indented attempts, final and links under complaint:."""
+
+    def nest(self, doc):
+        for key in ("attempts", "final", "links"):
+            doc["complaint"][key] = doc.pop(key)
+        (self.p.root / ".clickthrough/complaints/C001.yaml").write_text(yaml.safe_dump(doc, sort_keys=False))
+        return doc
+
+    def test_a_nested_record_is_read_like_a_top_level_one(self):
+        evidence = self.p.receipt("R1", "F1")
+        self.nest(self.p.complaint(final__evidence=[evidence]))
+        entry = self.one(0)
+        self.assertEqual((entry["outcome"], entry["support"], entry["flow"], entry["bug"]["id"]),
+                         ("reproduced", "reproduced_executed", "F1", "B1"))
+        self.nest(self.p.complaint(attempts=[], final__run_id=""))
+        kinds = self.kinds(self.one(3))
+        self.assertIn("reproduced_without_attempt", kinds)
+        self.assertIn("reproduced_without_run", kinds)
+
+    def test_a_block_in_both_places_or_of_the_wrong_type_is_a_problem(self):
+        doc = self.p.complaint(final__outcome="")
+        doc["complaint"]["final"] = {"outcome": "reproduced"}
+        path = self.p.root / ".clickthrough/complaints/C001.yaml"
+        path.write_text(yaml.safe_dump(doc, sort_keys=False))
+        self.assertEqual([p["field"] for p in self.one(3)["problems"]], ["complaint.final"])
+        self.p.complaint(final="reproduced", links=["F1"])
+        self.assertEqual([p["field"] for p in self.one(3)["problems"]], ["final", "links"])
+
+    def test_a_malformed_block_is_refused_with_a_clear_message_wherever_it_was_written(self):
+        for nested in (False, True):
+            doc = self.p.complaint(attempts="tried it twice", final=["reproduced"], links="F1")
+            if nested:
+                self.nest(doc)
+            entry = self.one(3)
+            shape = {p["field"]: p["message"] for p in entry["problems"] if p["kind"] == "shape"}
+            self.assertEqual(sorted(shape), ["attempts", "final", "links"], nested)
+            self.assertIn("attempts must be a list of attempt objects, not text", shape["attempts"])
+            self.assertIn("final must be an object", shape["final"])
+            self.assertIn("not a list", shape["final"])
+            self.assertIn("links must be an object", shape["links"])
+            self.assertNotEqual(entry["support"], "reproduced_executed")
+
+    def test_an_invalid_outcome_is_never_listed_without_a_problem(self):
+        for changes in ({"final": {}}, {"final": None}):
+            self.p.complaint(**changes)
+            self.assertEqual(self.one(0)["outcome"], "open", changes)
+        for value in (None, "done"):
+            self.p.complaint(final__outcome=value)
+            entry = self.one(3)
+            self.assertEqual(entry["outcome"], "invalid", value)
+            self.assertIn("final.outcome", [p.get("field") for p in entry["problems"]])
+
 
 class OutcomeTest(Base):
     def test_reproduced_without_a_run_id(self):

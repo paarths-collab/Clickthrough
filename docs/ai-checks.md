@@ -56,6 +56,26 @@ What the runner records in each case:
 Try it on the example: `examples/ai-trace/` has `rules.yaml`, a passing
 `pass.jsonl` and a failing `fail.jsonl`.
 
+`examples/ai-app/` runs the whole loop on a small running application:
+
+```bash
+python3 examples/ai-app/verify_demo.py
+```
+
+Its dispatcher (tool routing, a per-role tool list, a memory store and
+side effects in SQLite) writes the trace itself while three users of two
+tenants talk to it over HTTP. The model is a deterministic local stub, so no
+model account or paid call is involved; the demo therefore shows what the
+checks do with a real dispatcher, not how a live model behaves. The script
+checks the captured trace with `ct-trace.py`, then opens the database
+read-only to check refunds, memory ownership and what each user was told, and
+reconciles every traced side effect with a stored row and back. It plants
+four defects in copies of the app (a memory leak between users, the same leak
+recorded under the owner's scope, members offered the admin-only refund tool,
+and memory writes missing from the trace) and requires each to be caught. The
+leak recorded under the owner's scope passes the trace rule and is caught
+only by the store check: trace rules see only what the product records.
+
 ## Trace format
 
 JSON lines, one event per line, in the order they happened. Blank lines are
@@ -94,10 +114,16 @@ python3 .clickthrough/bin/ct-trace.py convert --from anthropic messages.json --o
 ```
 
 Input is a Messages API history: a list of `{role, content}` messages, or an
-object with a `messages` list. `text` blocks become `model_message` events,
-`tool_use` becomes `tool_call` (`input` becomes `arguments`), and the matching
-`tool_result` is folded into it as `result`, or `error` when `is_error` is
-true. An assistant message with `stop_reason: "refusal"` is marked as a
+object with a `messages` list. `text` blocks become `model_message` events.
+`tool_use`, `mcp_tool_use` and `server_tool_use` each become `tool_call`
+(`input` becomes `arguments`, and the name is the block's `name`; an MCP
+`server_name` is not kept). The matching `tool_result`, `mcp_tool_result` or
+server `*_tool_result` is folded into the call as `result`, or `error` when
+`is_error` is true or, for a server tool, its content is an error object.
+`thinking`, `redacted_thinking`, `image`, `document`, `search_result`,
+`container_upload`, `compaction` and `fallback` blocks produce no event. Any
+other block type stops the conversion (exit 1, no output file), so a call in a
+shape the converter does not know is not dropped. An assistant message with `stop_reason: "refusal"` is marked as a
 refusal. User turns that only carry tool results produce no event. Memory and
 handoff events do not exist in that shape; add them from the product's own log.
 The converter refuses to overwrite an existing output file.

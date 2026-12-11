@@ -25,7 +25,10 @@ not confirm the folder is ignored.
 ## What `check` reports
 
 Each complaint gets an outcome, a support label, its flow, run and bug, then
-problems and notes. It writes nothing.
+problems and notes. It writes nothing. `attempts`, `final` and `links` are
+top-level keys. A record from the first template, which indented them under
+`complaint:`, is read the same way; a block present in both places is a
+problem.
 
 | Support | Meaning |
 |---|---|
@@ -50,7 +53,7 @@ Problems (exit 3):
 | `unknown_flow`, `unknown_bug` | The flow is not in `flows.yaml`; the bug is not in `bugs.yaml` (or there is no `bugs.yaml`). |
 | `bug_does_not_name_flow`, `bug_not_marked_ran` | The bug's `flows` lacks the complaint's flow; a reproduced complaint's bug is not `how_known: ran`. |
 | `possible_personal_data` | A field looks like it holds an email address, a phone number, a secret or a URL with a token. Reported by field path and pattern, never the value. |
-| `shape` | Version, id and file name, `received` date, outcome or attempt fields do not match the template. |
+| `shape` | Version, id and file name, `received` date, outcome or attempt fields do not match the template; `attempts` is not a list, or `final` or `links` is not an object (wherever the block was written); or a block sits both at the top level and under `complaint:`. |
 
 Notes (not problems): a report that reads as intermittent with one attempt
 recorded (the skill repeats it with `ct-repeat.py`), a duplicate bug followed

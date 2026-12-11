@@ -225,6 +225,22 @@ class DoubleTest(unittest.TestCase):
         self.assertEqual(self.inbox_count("aa@exact.test"), 1)
         self.assertEqual(len(self.requests_naming('"aa@exact.test"')), 1)
 
+    def test_named_recipients_are_found_and_cleared_by_their_address(self):
+        for address in ("alice@named.test", "jane@named.test", "bo@named.test"):
+            self.addCleanup(self.call, "DELETE", "/_uf/requests?to=" + address)
+        for to in ("Alice <alice@named.test>", '"Doe, Jane" <Jane@Named.test>'):
+            self.call("POST", "/emails", {"from": "app@x.test", "to": [to], "subject": "One"})
+        self.call("POST", "/email", {"From": "app@x.test", "To": "Bo <bo@named.test>, other@named.test",
+                                     "Subject": "Two"})
+        for address in ("alice@named.test", "jane@named.test", "bo@named.test", "other@named.test"):
+            with self.subTest(address=address):
+                self.assertEqual(self.inbox_count(address), 1)
+        for address in ("alice@named.test", "jane@named.test", "bo@named.test"):
+            with self.subTest(address=address):
+                self.call("DELETE", "/_uf/requests?to=" + address)
+                self.assertEqual(self.inbox_count(address), 0)
+        self.assertEqual(self.inbox_count("alice@named.te"), 0)
+
     def test_empty_scope_values_are_refused_and_clear_nothing(self):
         self.mail("empty@inbox.test")
         for query in ("to=", "path=", "to=&path=/emails", "to=%20"):
