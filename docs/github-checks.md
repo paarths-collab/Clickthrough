@@ -322,16 +322,34 @@ source or a ruleset against this template in a real repository.
 A verdict describes one tree. It is posted only when it is about the commit it is
 posted on. The script refuses (exit 1, nothing sent) when:
 
-- product files differ from HEAD: staged, unstaged, or untracked and not ignored.
+- product files differ from HEAD: staged, unstaged, or untracked and not ignored,
+  or a tracked file marked `--skip-worktree` or `--assume-unchanged`
+  (`git update-index`) whose content differs from HEAD's.
   Clickthrough's own directories (`.clickthrough/` and the others the product
   fingerprint leaves out) do not count, except for the files the verdict rests on;
-- the audit's own policy differs from HEAD: `.clickthrough/approvals.yaml`,
-  `.clickthrough/bugs.yaml`, anything under `clickthrough-tests/` (or
-  `userflow-tests/`) other than untracked tool output such as `__pycache__/` or
-  `test-results/`, or `.clickthrough/flows.yaml` in anything but the result
-  fields a run writes (`status`, `last_run`, `finding`). Commit these with the
-  code they judge. Run output (`.clickthrough/runs/` and other files under
-  `.clickthrough/`) still does not count;
+- the audit's own policy differs from HEAD, whether Git shows the change, ignores
+  the file or has it marked as above:
+  - `.clickthrough/approvals.yaml`, `.clickthrough/bugs.yaml` and the case
+    cards in `.clickthrough/cases/`;
+  - `.clickthrough/flows.yaml` in anything but the result fields a run writes
+    (`status`, `last_run`, `finding`). Editing a flow's `status` by hand is
+    therefore not refused here; the checker judges that status against its
+    receipt;
+  - each flow's `test_file`, wherever it is kept (named in HEAD's registry or
+    the one checked out), and each file in Clickthrough's own folders that a
+    receipt says the test reached (`test_imports`: a helper kept in
+    `.clickthrough/` or `.claude/`, for example);
+  - anything under `clickthrough-tests/` (or `userflow-tests/`), tracked,
+    untracked or ignored, except run output Git does not track (caches such as
+    `__pycache__/` and `.pytest_cache/`, and `.results/`, `test-results/`,
+    `playwright-report/`), an ignored folder of generated files (`node_modules/`,
+    `build/`, `dist/`, `coverage/`, `venv/`, `.venv/`) and the local test values
+    in `stack/env.test`, which stay out of Git. An untracked file in a folder
+    named like generated output still counts unless Git ignores it.
+
+  Commit these with the code they judge. Run output (`.clickthrough/runs/` and
+  other files under `.clickthrough/`) still does not count, nor do
+  `.clickthrough/coverage.yaml` and `.clickthrough/inventory.json`;
 - any receipt in `.clickthrough/flows.yaml` was recorded for a different product
   fingerprint, or cannot be read (its tree is then unknown);
 - with `--input`, the supplied checker output has no `product_sha256`, or names

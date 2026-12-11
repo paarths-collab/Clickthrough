@@ -32,8 +32,8 @@ import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-from ct_core import (SUPPORT_DIRS, identity, left_out_of_product, local_file, read_registry, redact,  # noqa: E402
-                     support_skipped)
+from ct_core import (GENERATED, SUPPORT_DIRS, SUPPORT_SKIPPED, identity, left_out_of_product, local_file,  # noqa: E402
+                     own_path, pycache_name, read_registry, redact, support_skipped)
 
 _spec = importlib.util.spec_from_file_location("ct_summary", os.path.join(HERE, "ct-summary.py"))
 CS = importlib.util.module_from_spec(_spec)
@@ -140,8 +140,14 @@ def dirty_submodules(folder, under=""):
 # The audit's own files that decide a verdict: they are not product (the fingerprint leaves them out), but a
 # verdict posted on a commit must not rest on approvals, bugs, flow definitions or tests that are not in it.
 POLICY_FILES = (".clickthrough/approvals.yaml", ".clickthrough/bugs.yaml")
+POLICY_FOLDERS = (".clickthrough/cases/",)   # case cards the flows and approvals refer to
 REGISTRY = ".clickthrough/flows.yaml"
 RESULT_FIELDS = ("status", "last_run", "finding")   # written by ct.py run: bookkeeping, not policy
+# Untracked tool output in the tests folders that a run writes: caches and report folders. Not the other names
+# ct_core.SUPPORT_SKIPPED skips (build, dist, coverage, venv, node_modules): a test can be kept there.
+RUN_OUTPUT = (SUPPORT_SKIPPED - GENERATED) | {"__pycache__"}
+# Files in the tests folders that must stay out of Git: the local test values install.sh ignores.
+LOCAL_ONLY = (("stack", "env.test"),)
 
 
 def registry_policy(text):
@@ -172,24 +178,152 @@ def registry_policy_changed(project):
     return current != committed and registry_policy(current) != registry_policy(committed)
 
 
+def project_path(name):
+    """A project-relative path in Git's spelling, or None for one that is not inside the project."""
+    if not isinstance(name, str) or not name or os.path.isabs(name):
+        return None
+    name = os.path.normpath(name).replace(os.sep, "/")
+    return None if name in (".", "..") or name.startswith("../") else name
+
+
+def named_policy_files(project):
+    """The files the registry names a verdict on: each flow's `test_file`, in HEAD's registry and in the one
+    checked out (wherever it is kept), and each file in the audit's own folders that a receipt says the flow's
+    test reached (`test_imports`: a helper kept in .clickthrough/ or .claude/, an ignored one in the tests
+    folders)."""
+    try:
+        import yaml
+    except ImportError:
+        raise Refusal("PyYAML is needed to read which test files the registry names (pip install pyyaml).")
+    texts = []
+    code, committed = git(project, "show", "HEAD:./" + REGISTRY)
+    if code == 0:
+        texts.append(committed)
+    try:
+        with open(os.path.join(project, REGISTRY), encoding="utf-8") as handle:
+            texts.append(handle.read())
+    except (OSError, UnicodeDecodeError):
+        pass
+    found = set()
+    for i, text in enumerate(texts):
+        try:
+            data = yaml.safe_load(text)
+        except Exception:  # an unreadable registry is the checker's to report
+            continue
+        flows = data.get("flows") if isinstance(data, dict) else None
+        for flow in flows if isinstance(flows, list) else ():
+            if not isinstance(flow, dict):
+                continue
+            found.add(project_path(flow.get("test_file")))
+            result = (flow.get("last_run") or {}).get("result") if isinstance(flow.get("last_run"), dict) else None
+            if i != len(texts) - 1 or not result:
+                continue   # receipts are read from the registry checked out only
+            try:
+                imports = json.loads(local_file(project, result).read_text()).get("test_imports")
+            except (OSError, ValueError, TypeError, AttributeError):
+                continue
+            for name in imports if isinstance(imports, dict) else ():
+                name = project_path(name)
+                if name and own_path(name) and ".git" not in name.split("/"):
+                    found.add(name)
+    return found - {None}
+
+
+def differs_from_head(project, names):
+    """Which of `names` (project-relative files) differ from HEAD, read from the disk: whatever Git's status
+    shows or hides (an ignored file, one marked skip-worktree or assume-unchanged). A file on one side only
+    differs; a link is compared by its target; a file is hashed with Git's own filters (line endings)."""
+    names = sorted(set(names))
+    if not names:
+        return []
+    code, listed = git(project, "ls-tree", "-z", "HEAD", "--", *names)
+    if code != 0:
+        code, _ = git(project, "rev-parse", "--verify", "-q", "HEAD")
+        if code == 0:
+            raise Refusal("`git ls-tree` failed, so it is unknown whether the tree matches HEAD.")
+        listed = ""   # no commit yet: every file present differs
+    head = {}
+    for entry in listed.split("\0"):
+        info, _, name = entry.partition("\t")
+        if name:
+            mode, _, rest = info.partition(" ")
+            head[name] = (mode, rest.partition(" ")[2])
+    changed, plain = [], []
+    for name in names:
+        path = os.path.join(project, name)
+        if os.path.islink(path):
+            if name not in head or head[name][0] != "120000":
+                changed.append(name)
+            else:
+                code, target = git(project, "cat-file", "blob", head[name][1])
+                if code != 0 or target != os.readlink(path):
+                    changed.append(name)
+        elif os.path.isfile(path):
+            if name not in head or head[name][0] not in ("100644", "100755"):
+                changed.append(name)
+            else:
+                plain.append(name)
+        elif name in head or os.path.exists(path):
+            changed.append(name)
+    if plain:
+        code, out = git(project, "hash-object", "--", *plain)
+        hashes = out.split()
+        if code != 0 or len(hashes) != len(plain):
+            raise Refusal("`git hash-object` failed, so it is unknown whether the tree matches HEAD.")
+        changed += [name for name, blob in zip(plain, hashes) if blob != head[name][1]]
+    return sorted(changed)
+
+
 def audit_policy(project):
     """A predicate on project-relative paths: True for the audit's own files a verdict depends on: approvals,
-    bugs, flows.yaml when more than its result fields changed, and anything under the tests folders except
-    untracked tool output there (caches, .results). Run output (.clickthrough/runs/ and the like) is not."""
+    bugs, case cards, flows.yaml when more than its result fields changed, the files the registry names
+    (named_policy_files: test files, helpers a receipt records) wherever they are, and anything under the tests
+    folders except untracked run output there (caches, report folders: RUN_OUTPUT) and the local test values
+    (LOCAL_ONLY). Run output (.clickthrough/runs/ and the like) is not."""
     code, listed = git(project, "ls-files", "-z", "--cached", "--", *SUPPORT_DIRS)
     tracked = set(listed.split("\0")) if code == 0 else None
+    named = named_policy_files(project)
     flows = []
 
     def policy(rel):
         parts = rel.split("/")
-        if rel in POLICY_FILES:
+        if rel in POLICY_FILES or rel in named or rel.startswith(POLICY_FOLDERS):
             return True
         if rel == REGISTRY:
             if not flows:
                 flows.append(registry_policy_changed(project))
             return flows[0]
-        return parts[0] in SUPPORT_DIRS and (tracked is None or rel in tracked or not support_skipped(parts))
+        if parts[0] not in SUPPORT_DIRS:
+            return False
+        if tracked is None or rel in tracked:
+            return True
+        return not (set(parts) & RUN_OUTPUT or any(pycache_name(p) for p in parts) or tuple(parts[1:]) in LOCAL_ONLY)
     return policy
+
+
+def hidden_changes(project):
+    """Changes `git status` does not show, project-relative: the policy files, the files the registry names, and
+    files in the tests folders that Git ignores (but not ignored run output, generated folders or the local test
+    values) when they differ from HEAD; flows.yaml when its policy changed; and any tracked file marked
+    skip-worktree or assume-unchanged (`git update-index`) whose content differs from HEAD (a sparse checkout's
+    files that are not on disk are not)."""
+    check = set(POLICY_FILES) | named_policy_files(project)
+    code, ignored = git(project, "ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--", *SUPPORT_DIRS)
+    if code != 0:
+        raise Refusal("`git ls-files` failed, so it is unknown whether the tree matches HEAD.")
+    check |= {name for name in ignored.split("\0") if name and not support_skipped(name.split("/"))
+              and tuple(name.split("/")[1:]) not in LOCAL_ONLY}
+    code, flagged = git(project, "ls-files", "-z", "-v", "--cached")
+    if code != 0:
+        raise Refusal("`git ls-files` failed, so it is unknown whether the tree matches HEAD.")
+    for entry in flagged.split("\0"):
+        tag, _, name = entry.partition(" ")
+        if name and (tag == "S" or tag.islower()) and os.path.lexists(os.path.join(project, name)):
+            check.add(name)
+    changed = differs_from_head(project, check)
+    if registry_policy_changed(project) and os.path.lexists(os.path.join(project, REGISTRY)):
+        changed.append(REGISTRY)
+    return changed
 
 
 def uncommitted_product_changes(project):
@@ -251,6 +385,7 @@ def uncommitted_product_changes(project):
         product = [rel for rel in mine if rel is not None and not left_out(rel)]
         if product or crosses:
             paths.append(product[0] if product else next(rel for rel in mine if rel is not None))
+    paths += [rel for rel in hidden_changes(project) if rel not in paths and not left_out(rel)]
     return paths + [path for path in dirty_submodules(project) if path not in paths and not left_out(path)]
 
 
@@ -279,7 +414,8 @@ def mismatches(project, sha, before, after, reported=None):
     reasons = []
     changed = uncommitted_product_changes(project)
     if changed:
-        policy = [path for path in changed if audit_policy(project)(path)]
+        in_policy = audit_policy(project)
+        policy = [path for path in changed if in_policy(path)]
         reasons.append("uncommitted changes (%d path%s, e.g. %s)%s"
                        % (len(changed), "" if len(changed) == 1 else "s", CS.clean((policy or changed)[0], 80),
                           ", among them the audit's approvals, bugs, flow definitions or tests, which must be "
