@@ -557,10 +557,17 @@ Any other difference in count, expectation, observation, outcome or pass, or
 an exit code other than the one `output.txt` records, makes the receipt
 invalid evidence: an error for the flow's current receipt, and never a pass in
 the history. A failing receipt edited this way still counts as a failure,
-because its `assertions.json` says so. A receipt folder with no
-`assertions.json` (agent-reported walks) is not compared; deleting that file
-together with its artifact entry is a consistent forgery, which only the
-ledger and the guard catch.
+because its `assertions.json` says so. Deleting a file does not skip the
+comparison: `ct.py run` always hashes `output.txt`, and always keeps
+`assertions.json` unless the test wrote none (which it records as one failed
+assertion), so a receipt whose folder lacks either, or whose artifacts do not
+list it, is invalid evidence too. The exit code is compared before anything
+else. A receipt with no `evidence_source` is invalid rather than read as
+executed: rerun the flow. Agent-reported walks are compared with their
+`observations.json` instead (`docs/native-evidence.md`). What is not detected
+is a consistent forgery: `assertions.json`, `output.txt` and `result.json`
+rewritten together with recomputed hashes, which only the ledger, review and
+the guard catch.
 Ctrl-C, SIGTERM or a closed terminal (SIGHUP) stops the test's whole process
 group, exits 130 and records no result. Once the receipt is being written,
 all three are held until the registry is updated and the result printed, so

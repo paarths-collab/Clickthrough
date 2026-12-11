@@ -44,11 +44,18 @@ class Fixture:
                    'recorded_at': (BASE + timedelta(minutes=minute)).isoformat(),
                    'environment': {'target': 'local', 'description': 'fixture'},
                    'assertions': [{'expected': 'it works', 'observed': observed, 'passed': passed}]}
+        # What ct.py run and ct.py record keep next to every receipt, hashed among its artifacts.
         if source == 'executed':
             receipt.update(test_file=test_file, test_sha256=test, command=['true'],
                            exit_code=0 if passed else 1)
+            (directory / 'output.txt').write_text(f'output {attempt}\n\nClickthrough: the command exited with code '
+                                                  f'{receipt["exit_code"]}\n')
+            atomic_json(directory / 'assertions.json', receipt['assertions'])
+            files.add(str((directory / 'assertions.json').relative_to(self.root)))
         else:
             receipt['steps'] = [{'do': 'open the page', 'saw': 'the page'}]
+            atomic_json(directory / 'observations.json', {'steps': receipt['steps'], 'assertions': receipt['assertions']})
+            files.add(str((directory / 'observations.json').relative_to(self.root)))
             if passed:
                 (directory / 'shot.png').write_bytes(b'\x89PNG\r\n\x1a\n' + b'fixture')
                 files.add(str((directory / 'shot.png').relative_to(self.root)))

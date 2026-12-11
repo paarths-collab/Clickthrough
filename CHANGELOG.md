@@ -221,6 +221,13 @@ An agent-reported receipt (`ct.py record`) is compared the same way with the
 or status differ from those observations is invalid evidence, so a failing walk
 edited into a pass is no longer READY under `--accept-agent-reported`.
 
+Receipt evidence fails closed. A receipt with no `evidence_source` is invalid
+("rerun the flow"), not read as executed. Deleting a kept file together with
+its artifact entry no longer skips the comparison: a receipt `ct.py run` wrote
+must keep `output.txt`, and `assertions.json` unless it records that the test
+wrote none, and an agent-reported receipt must keep `observations.json`. The
+exit code in `output.txt` is compared before anything else.
+
 An outcome `not_checked` (a step that could not run) is honoured only when the
 recorded command is the installed quick check bound as the flow's test. A
 flow's own test, or a helper it imports, that labels a failure `not_checked`

@@ -260,7 +260,14 @@ class ViewsTest(unittest.TestCase):
         (runs / 'run.json').write_text(json.dumps({'run_id': run, 'product_sha256': product}))
         folder = runs / 'evidence' / (attempt + flow)
         folder.mkdir(parents=True, exist_ok=True)
-        files = {f'.clickthrough/runs/{run}/evidence/{attempt}{flow}/output.txt': b'ok\n', **(files or {})}
+        assertions = assertions or [{'expected': f'{flow} works', 'observed': 'it did' if status == 'pass' else 'it did not',
+                                     'passed': status == 'pass'}]
+        steps = (extra or {}).get('steps', [{'do': 'open the page', 'saw': 'the page'}])
+        # What ct.py run (assertions.json, output.txt) or ct.py record (observations.json) keeps next to a receipt.
+        kept = ({'output.txt': b'ok\n', 'assertions.json': json.dumps(assertions).encode()} if source == 'executed'
+                else {'observations.json': json.dumps({'steps': steps, 'assertions': assertions}).encode()})
+        files = {**{f'.clickthrough/runs/{run}/evidence/{attempt}{flow}/{name}': data for name, data in kept.items()},
+                 **(files or {})}
         arts = []
         for rel, data in files.items():
             (root / rel).parent.mkdir(parents=True, exist_ok=True)
@@ -268,13 +275,12 @@ class ViewsTest(unittest.TestCase):
             arts.append({'path': rel, 'sha256': hashlib.sha256(data).hexdigest()})
         receipt = {'version': 1, 'evidence_source': source, 'flow_id': flow, 'run_id': run, 'product_sha256': product,
                    'commit': 'none', 'status': status, 'recorded_at': at, 'environment': {'target': 'local', 'description': 'fixture'},
-                   'assertions': assertions or [{'expected': f'{flow} works', 'observed': 'it did' if status == 'pass' else 'it did not',
-                                                 'passed': status == 'pass'}], 'artifacts': arts}
+                   'assertions': assertions, 'artifacts': arts}
         if source == 'executed':
             receipt.update(command=['python3', f'clickthrough-tests/{flow}.py'], exit_code=0 if status == 'pass' else 1,
                            test_sha256=test, test_file=f'clickthrough-tests/{flow}.py')
         else:
-            receipt.update(tool='browser tool', steps=[{'do': 'open the page', 'saw': 'the page'}])
+            receipt.update(tool='browser tool', steps=steps)
         receipt.update(extra or {})
         path = folder / 'result.json'
         path.write_text(json.dumps(receipt))

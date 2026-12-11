@@ -406,9 +406,10 @@ class Context:
         return self._receipts[key]
 
     def source(self, flow):
-        """executed or agent_reported as the receipt says; None when there is no readable receipt."""
+        """executed or agent_reported as the receipt says; None when there is no readable receipt. A receipt with
+        no evidence_source is not read as executed: the gate rejects it."""
         receipt = self.receipt(flow)[0]
-        return receipt.get("evidence_source", EXECUTED) if receipt else None
+        return receipt.get("evidence_source") if receipt else None
 
     def reviews(self, run_id):
         """(records, problems) of the fresh-session review records stored for one run."""
@@ -676,7 +677,7 @@ def evidence_flow(ctx, number, flow):
                 if problem == "no receipt recorded" else f"{problem}. Treat the flow as unverified.")
         return (f'<details><summary>{head} <span class="muted">(no evidence)</span></summary>'
                 f'<span id="ev-{number}"></span><p class="wrap">{safe(what)}</p></details>')
-    source = receipt.get("evidence_source", EXECUTED)
+    source = receipt.get("evidence_source")
     current = receipt.get("product_sha256") == ctx.current["product_sha256"]
     run_id = receipt.get("run_id")
     environment = receipt.get("environment") if isinstance(receipt.get("environment"), dict) else {}
@@ -685,7 +686,9 @@ def evidence_flow(ctx, number, flow):
                   "no test was executed by the runner")
         command = "none. This walk cannot be rerun as is; write the flow as a test to get a reproduction command."
     else:
-        origin = "executed: the runner ran the flow's test command" if source == EXECUTED else f"unknown source {safe(source)}"
+        origin = ("executed: the runner ran the flow's test command" if source == EXECUTED else
+                  "no evidence_source: nothing says who produced this receipt, so the gate rejects it; rerun the flow"
+                  if source is None else f"unknown source {safe(source)}")
         cmd = receipt.get("command")
         command = (f'<code class="wrap">{safe(shlex.join(str(c) for c in cmd))}</code> (run from the project root; test file '
                    f'{safe(receipt.get("test_file"))}, exit code {safe(receipt.get("exit_code"))})'
