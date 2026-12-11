@@ -63,7 +63,11 @@ updated registry. Read `.clickthrough/guide.md` first.
    and report its verdict: the bug's `gate_verdict` (`--json`) or the first line
    of the text output, which outranks what the receipts alone read. `fix_verified` needs an executed failing receipt
    before the fix and an executed passing one after, on a changed product; an
-   agent-reported pass never verifies. Exit 3 means a fixed bug is not
+   agent-reported pass never verifies. A critical/high bug found by running
+   (`how_known: ran`) is invalid as `fixed` in `ct-check.py` unless its flow
+   failed on record before `fixed_in.run` (run the test before the fix), or a
+   person accepted it under `fix_without_failing_run` in `approvals.yaml`;
+   never write that acceptance yourself. Exit 3 means a fixed bug is not
    verified or its regression test changed since the fix (`docs/history.md`). In `decisions.md`: what was wrong, what you
    changed, how you proved it.
    If the flow's test imports code from outside `clickthrough-tests/` (a

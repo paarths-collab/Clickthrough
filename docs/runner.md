@@ -624,7 +624,30 @@ One policy applies to reports and CI:
   or unproven. When the only failure before the fix is agent-reported (no
   executed test failed before it), the fix counts only with
   `--accept-agent-reported`, and the gate warns that it did. A bug only
-  traced or read is closed by adding the flow that proves the fix and running it.
+  traced or read (`how_known: traced` or `read`) is closed by adding the flow
+  that proves the fix and running it: nothing needs to have failed before. A
+  bug found by running (`how_known: ran`) was seen failing, so its flow's test
+  must be too: with no failing receipt of the flow on record before
+  `fixed_in.run`, the bug's `fixed` is invalid data. Record an executed
+  failing run of the flow before the fix (run the new test on the unfixed
+  product), or have a person accept the fix without one in
+  `.clickthrough/approvals.yaml`:
+
+  ```yaml
+  fix_without_failing_run:
+    B001:
+      accepted_by: Dana Lee
+      accepted_on: 2026-12-08
+      reason: the failure was seen in a walk before the flow had a test
+      run: RUN_ID           # the bug's fixed_in.run; another run is not covered
+  ```
+
+  The acceptance must name who, why and the bug's `fixed_in.run`. The gate
+  then warns, READY names the bug, the person and the reason (`READY (1
+  bug(s) found by running closed with no failing run on record before the
+  fix, accepted: B001 by Dana Lee (...))`), and `--json` lists it under
+  `fixed_without_failing_run`. The gate cannot prove a person wrote it, so
+  guard `approvals.yaml` with `ct-guard.py`.
 - A bug marked `duplicate` leaves the verdict, so its `duplicate_of` must
   name a bug that is not itself a duplicate (two bugs that point at each
   other are invalid data) and that is at least as severe: a critical bug

@@ -220,6 +220,10 @@ approval or an edit that unlocked it says so in the verdict line itself:
 
 - each changed test of a flow with a failure on record (or of a fixed bug)
   that was approved, with approver and date, as above;
+- each critical or high bug found by running (`how_known: ran`) closed with
+  no failing run of its flow on record before the fix, with who accepted that
+  under `fix_without_failing_run` and why (`docs/runner.md`). `--json` lists
+  these under `fixed_without_failing_run`;
 - failing flows below P0, with who approved the plan that set those
   priorities and when: `READY (1 lower-priority flow failing: F002, under the
   plan approved by product owner on 2026-01-03)`;

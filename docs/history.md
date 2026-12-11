@@ -116,7 +116,11 @@ fix run itself are never "before the fix". Verdicts per flow, worst first:
 | `fix_verified` | an **executed** failing receipt before the fix and a later **executed** passing receipt at or after it have different product fingerprints, nothing failed after the first such pass, and nothing failed after the fix on the fingerprint that passed |
 
 Agent-reported receipts are history and are shown, but they never make a fix
-`fix_verified`: nothing was executed by a test. A bug naming several flows
+`fix_verified`: nothing was executed by a test. `ct-check.py` closes a
+critical or high bug under `no_failing_run_before_fix` only when the bug was
+traced or read (`how_known`); for a bug found by running it needs an executed
+failing run before the fix or a person's `fix_without_failing_run` acceptance
+in `approvals.yaml`, which READY names (`docs/runner.md`). A bug naming several flows
 takes the worst verdict of its flows, in the order above. Attribution is by flow, not by assertion: a failure in the flow counts
 for the bug even if a different assertion failed. The verdict does not depend
 on the bug's `status`; `ct-check.py` owns whether `status: fixed` is allowed.
