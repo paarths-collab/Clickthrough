@@ -131,7 +131,7 @@ INLINE = [
     (re.compile(r"\*\*|__"), ""),                             # strong markers left open across a line break
 ]
 FENCE = re.compile(r"^\s*(`{3,}|~{3,})\s*([\w+-]*)")
-ATX = re.compile(r"^\s{0,3}(#{1,6})\s+(.*?)\s*#*\s*$")
+ATX = re.compile(r"^\s{0,3}(#{1,6})\s+(.*)$")
 SETEXT = re.compile(r"^\s{0,3}(=+|-+)\s*$")
 QUOTE_MARK = re.compile(r"^\s{0,3}>\s?")
 LIST_ITEM = re.compile(r"^\s*(?:[-*+]|\d{1,9}[.)])\s+(.*)$")
@@ -155,6 +155,12 @@ def inline(text):
     for pattern, repl in INLINE:
         text = pattern.sub(repl, text)
     return text
+
+
+def heading_text(match):
+    """The text of an ATX heading without its closing #s. Not done in the pattern: that backtracks for minutes on a
+    long run of spaces."""
+    return match.group(2).rstrip().rstrip("#").rstrip()
 
 
 def blocks(text):
@@ -225,8 +231,9 @@ def blocks(text):
         if heading:
             flush()
             level = len(heading.group(1))
-            headings[:] = [h for h in headings if h[0] < level] + [(level, inline(heading.group(2)))]
-            out.append({"kind": "heading", "line": line_no, "text": inline(heading.group(2)).strip(),
+            title = inline(heading_text(heading))
+            headings[:] = [h for h in headings if h[0] < level] + [(level, title)]
+            out.append({"kind": "heading", "line": line_no, "text": title.strip(),
                         "offsets": [(0, line_no)], "criteria": False})
             in_list = False
             continue
@@ -327,7 +334,7 @@ def flat_quote(quote):
             line = QUOTE_MARK.sub("", line, count=1)
         heading = ATX.match(line)
         if heading:
-            line = heading.group(2)
+            line = heading_text(heading)
         item = LIST_ITEM.match(line)
         if item:
             line = item.group(1)
