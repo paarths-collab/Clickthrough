@@ -194,7 +194,8 @@ for the next run to test the blocked flows.>
 ## Changes since the previous audit
 
 New failures, recovered flows, removed flows and still-blocked flows, from
-`ct.py status --compare`. State whether this was a full audit or a narrower check.
+`ct.py status --compare`, with the assertions each rerun flow observed
+differently (`assertion_changes`). State whether this was a full audit or a narrower check.
 
 ## Quality dimensions
 

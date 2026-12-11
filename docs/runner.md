@@ -842,6 +842,19 @@ redacts credential keys recursively and known credential patterns; add
 `.json`, `.jsonl`, `.txt`, `.log` and `.md` files: screenshots, recordings, traces
 and report pages stay private. It never overwrites an existing file.
 
+Each flow in a summary names the receipt its registry entry points to (`receipt`),
+so `--compare` also lists, under `assertion_changes`, every flow in both
+summaries whose receipt changed and whose run observed something different:
+assertions whose observed value, `passed` or `outcome` changed (`changed`, with
+`before` and `after`), assertions `added` or `removed` (matched by their
+`expected` text), and changed `steps` when both receipts are agent-reported
+walks. The text is redacted with `ct_core.redact`, as `export` does. A flow that
+cannot be compared is under `assertions_not_compared` with the reason: the
+previous summary names no receipt (it was saved by an older version), a receipt
+is gone (pruned) or unreadable, or its result.json no longer matches the
+assertions.json its run wrote. A flow that points to the same receipt in both
+summaries was not run again and is not listed.
+
 The browser quick check's `report.html` links its screenshots, recordings and
 traces, so it is not shareable as it is. For a version that is:
 
