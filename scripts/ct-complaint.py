@@ -56,7 +56,7 @@ from pathlib import Path
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from ct_core import SECRET_TEXT, local_file  # noqa: E402
+from ct_core import secret_found, local_file  # noqa: E402
 
 try:
     import yaml
@@ -94,9 +94,9 @@ def privacy_pattern(text):
         return "email address"
     if PHONE.search(text):
         return "phone number"
-    if TOKEN_URL.search(text):  # before SECRET_TEXT, which also knows token-like URL parameters
+    if TOKEN_URL.search(text):  # before secret_found, which also knows token-like URL parameters
         return "URL with a token-like parameter"
-    if SECRET_TEXT.search(text):
+    if secret_found(text):
         return "secret or token"
     return None
 

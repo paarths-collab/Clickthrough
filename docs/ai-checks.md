@@ -172,7 +172,12 @@ differently).
 [retention.md](retention.md#redaction-of-shared-text) (bearer, Basic and
 Digest credentials, cookie and `Authorization` headers, passwords in URLs,
 OAuth codes and signature parameters, JWTs, Stripe, Slack, GitHub, AWS and
-`sk-` keys, private key blocks). `personal: true` adds the email and phone
+`sk-` keys, private key blocks, `password=...`). It also fails on text under
+an argument key named like a secret (`{"password": "..."}`) or in a header
+pair whose name is one, which export replaces whatever it is (a number, empty
+text or digits alone, such as `max_tokens: 500`, are not counted), and it
+reads argument keys as well as values. Invisible characters are taken out
+before matching, as export does. `personal: true` adds the email and phone
 patterns export masks; it is separate because sending an email address to a
 tool is often the product working. The offending value is never printed:
 assertions end up in receipts.

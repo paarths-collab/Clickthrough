@@ -160,33 +160,75 @@ packets, `STRICT_PATTERNS`):
 |---|---|---|
 | `ct.py export` (files and `--from-browser-run`) | masked; the export is refused if one is still found afterwards | masked (`--keep-personal-data` keeps them) |
 | `ct-summary.py`: step summary, `::error`/`::warning` annotations, JUnit | masked | masked |
-| `ct-dashboard.py` receipt and review text | masked | masked |
+| `ct-dashboard.py`: receipt, review and registry text, checker errors and warnings | masked | masked |
 | `ct-review.py` packets | masked, plus the stricter pass ([fresh-review.md](fresh-review.md)) | masked |
 | receipts (`ct.py run`/`record`), probe evidence, environment log tails | masked | kept: these are local records |
 | `ct-trace.py` `arguments_exclude` | `secrets: true` fails on them | `personal: true` fails on them |
 
+The patterns read text after invisible characters are taken out: format
+characters (zero-width spaces and joiners, bidi controls) and control
+characters other than tabs and line breaks are dropped, and other spaces (a
+no-break space, for example) count as plain spaces, so `Bea<zero-width
+space>rer <token>` is a bearer token. Text in which nothing is found is left
+exactly as it was; text in which something is masked comes out without those
+characters. `ct-summary.py` also joins each line before it redacts and
+shortens it, so nothing it removes afterwards can rejoin a secret.
+
 The secret shapes:
 
 - `Authorization` and `Proxy-Authorization` header lines with a credential-like
-  value, `Bearer`, `Basic` and `Digest` credentials wherever they appear, and
-  `Cookie` and `Set-Cookie` header lines that carry a `name=value` pair;
-- a header whose name is quoted (`"Authorization": "..."`, `'Cookie': '...'`)
-  and HAR-style pairs (`{"name": "Cookie", "value": "..."}`, as text or as JSON);
-- passwords in URLs (`postgres://user:<redacted>@host`);
-- URL parameters that carry a secret: `code`, `state`, `sig`, `signature`,
-  `access_token`, `refresh_token`, `id_token`, `token`, `client_secret`,
-  `password`, `api_key`, `key`, `auth` and the AWS and Google signature fields
-  (`X-Amz-Signature`, `X-Amz-Credential`, `X-Amz-Security-Token`,
-  `X-Goog-Signature`, `X-Goog-Credential`);
+  value, and `Cookie` and `Set-Cookie` header lines that carry a `name=value`
+  pair, also inside a quoted argument (`curl -H "Cookie: ..."`, where the value
+  ends at the closing quote) and with a quoted value (`sid="..."`);
+- `Bearer` tokens (a value with a digit or symbol, mixed case, or 16
+  characters, so "the bearer of bad news" stays), `Basic` credentials (whole
+  base64 groups, so "basic flow_2024" stays) and `Digest` credentials (with a
+  `username`, `response`, `nonce`, `cnonce`, `realm` or `opaque` parameter, so
+  "digest sha256=..." stays) wherever they appear;
+- a header whose name is quoted, as a dict (`"Authorization": "..."`,
+  `'Cookie': '...'`) or as a tuple (`('cookie', '...')`, as httpx and requests
+  print headers), and HAR-style pairs (`{"name": "Cookie", "value": "..."}`,
+  with the value first too, as text, as escaped JSON text or as JSON);
+- passwords in URLs, the user name kept (`postgres://user:<redacted>@host`,
+  `redis://:<redacted>@cache`), also when the password holds a `/`;
+- URL and form parameters that carry a secret, after `?`, `&`, `#`, `;`, their
+  URL-encoded forms (`%3F`, `%26`, ... as in a redirect inside a redirect) or
+  at the start of a form body (`code=...&grant_type=...`), with `=` or `%3D`:
+  `access_token`, `refresh_token`, `id_token`, `session_token`, `token`,
+  `client_secret`, `secret`, `password`, `api_key`, `signature`,
+  `oauth_token`, `oauth_verifier`, `oauth_signature` and the AWS and Google
+  signature fields (`X-Amz-Signature`, `X-Amz-Credential`,
+  `X-Amz-Security-Token`, `X-Goog-Signature`, `X-Goog-Credential`), whatever
+  the value; `code`, `state`, `sig`, `key` and `auth` only when the value looks
+  like a credential (6 or more characters with a digit or mixed case, or 16 or
+  more), so `?state=empty` and `?key=value` stay;
 - JSON Web Tokens (three base64url segments starting `eyJ`);
-- key shapes: `sk-…`, Stripe `sk_live_`/`sk_test_`/`rk_live_`/`rk_test_`, Slack
-  `xoxb-`/`xoxp-`/`xoxa-` (and `xoxo-`, `xoxr-`, `xoxs-`), GitHub `ghp_`, `gho_`,
-  `ghu_`, `ghs_`, `ghr_` and `github_pat_`, AWS `AKIA`/`ASIA` access key ids;
-- private key blocks, the body included.
+- key shapes, also when glued to a word by an underscore (`key_sk_live_...`):
+  `sk-…` (with a digit or capital, or one unbroken run, so the CSS class
+  `sk-spinner-double-bounce` stays), Stripe `sk_live_`/`sk_test_`/`rk_live_`/
+  `rk_test_` and `whsec_`, Slack `xoxb-`/`xoxp-`/`xoxa-`/`xoxe-` (and `xoxo-`,
+  `xoxr-`, `xoxs-`, `xoxe.xoxp-`), GitHub `ghp_`, `gho_`, `ghu_`, `ghs_`, `ghr_`
+  and `github_pat_`, AWS `AKIA`/`ASIA` access key ids (capitals only);
+- private key blocks, the body included, and the tail of one whose `BEGIN`
+  line was cut off (base64 lines up to `-----END ... PRIVATE KEY-----`);
+- `NAME: value` and `NAME=value` where the name is `password`, `passwd`,
+  `secret`, `token` or an API key.
 
 Keys named like a secret (`password`, `token`, `cookie`, `authorization`, API
-keys) are replaced whatever their value. Email addresses become
-`<redacted email>` and phone numbers `<redacted phone>`.
+keys) are replaced whatever their value, and so is the value of a `{name,
+value}` pair whose name is one. Dict keys are redacted like any other text
+(`{"https://app/cb?code=...": 1}`). `ct-trace.py` `secrets: true` fails on all
+of this: a secret shape in an argument value or key, or text under a
+secret-named key or pair (a number, empty text or digits alone, such as
+`max_tokens: 500`, are not counted).
+
+Email addresses (also `user%40example.com`) become `<redacted email>`. Phone
+numbers become `<redacted phone>` when their shape says so (a leading `+`, as
+in `tel:+15551234567`; an area code in brackets; groups split by dashes or
+dots) or a word before them does (`call`, `phone`, `tel`, `mobile`, `cell`,
+`sms`, `fax`, `whatsapp`: `call 5551234567`). Groups of numbers split only by
+spaces, with no such word, are not masked: `ports 8080 3000 5000` or
+`timings 120 250 3000 ms` are test output, not phone numbers.
 
 Personal data is masked by default in what leaves the machine because an
 export, a pull-request summary or a packet is read by people who did not run
@@ -195,7 +237,8 @@ is what the gate compares.
 
 The patterns are tuned not to touch ordinary text: words such as "Basic
 authentication" or "the digest", git commit hashes, UUIDs, IP addresses,
-versions such as `react@18.2.0` and image names such as `logo@2x.png` stay as
-they are. The other side of that choice: they are shapes, not a guarantee. A
+versions such as `react@18.2.0`, image names such as `logo@2x.png`, local URLs
+with a port and an `@` in the path (`http://localhost:5173/@fs/...`) and lists
+of numbers stay as they are. The other side of that choice: they are shapes, not a guarantee. A
 secret of a shape not listed here, a password in plain prose or a name in a
 screenshot passes through. Read an export before you share it.

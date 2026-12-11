@@ -32,11 +32,10 @@ import json
 import os
 import subprocess
 import sys
-import unicodedata
 import xml.etree.ElementTree as ET
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from ct_core import redact  # noqa: E402
+from ct_core import plain_text, redact  # noqa: E402
 
 READY, NOT_READY, CANNOT_TELL, ERROR = "READY", "NOT READY", "CANNOT TELL", "ERROR"
 EXIT = {READY: 0, NOT_READY: 2, CANNOT_TELL: 2, ERROR: 1}
@@ -67,20 +66,12 @@ CHECK_TIMEOUT = 600
 def clean(value, limit=MAX_TEXT):
     """One line of plain text: redacted, no control, bidi or zero-width characters, bounded length.
 
-    Every string the summary writes passes through here, so this is where secrets and personal data go:
-    before the line is joined and shortened, so a shortened secret cannot slip past its pattern."""
+    Every string the summary writes passes through here, so this is where secrets and personal data go.
+    The invisible characters go first (ct_core.plain_text) and the line is joined, then it is redacted,
+    then shortened: a secret split by a zero-width character or a control character is one secret
+    when the patterns read it, and a shortened secret cannot slip past its pattern."""
     text = "" if value is None else value if isinstance(value, str) else str(value)
-    text = redact(text, personal=True)
-    out = []
-    for ch in text:
-        cat = unicodedata.category(ch)
-        if cat in ("Cc", "Zl", "Zp") or (cat == "Zs"):
-            out.append(" ")
-        elif cat in ("Cf", "Cs", "Co", "Cn"):
-            continue
-        else:
-            out.append(ch)
-    text = " ".join("".join(out).split())
+    text = redact(" ".join(plain_text(text).split()), personal=True)
     return text if len(text) <= limit else text[:limit - 3].rstrip() + "..."
 
 
