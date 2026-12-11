@@ -8,6 +8,11 @@ written for that flow, and turns each rule into a runner assertion.
 
 It is deterministic: no model calls, no network, same input gives same output.
 
+It covers tool calls, memory, handoffs and model messages: the five event types
+below. It does not cover system-prompt or instruction changes: there is no
+event for them and no rule compares the instructions an agent ran with
+([release limits](release-limits.md)).
+
 ## What it does not prove
 
 **The trace is produced by the product or its test. Clickthrough does not
@@ -132,6 +137,9 @@ other block type stops the conversion (exit 1, no output file), so a call in a
 shape the converter does not know is not dropped. An assistant message with `stop_reason: "refusal"` is marked as a
 refusal. User turns that only carry tool results produce no event. Memory and
 handoff events do not exist in that shape; add them from the product's own log.
+Other block types are dropped without a warning, including `mcp_tool_use`,
+`server_tool_use` and their result blocks: MCP and server-tool calls do not
+reach the trace, so no rule sees them. Add them from the product's own log.
 The converter refuses to overwrite an existing output file.
 
 ### From OpenAI-style chat messages (mapping only)

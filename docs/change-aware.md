@@ -7,7 +7,8 @@ it can miss a link. The guarantee is the readiness gate: `ct-check.py
 --require-ready` rejects every receipt recorded before the product content
 changed, so a release still needs every flow rerun on the changed product.
 When the tool cannot explain a change at all, it says "run everything" and
-exits with its own code.
+exits with its own code. In short: change-based selection orders affected flows
+first; the release gate still reruns all ([release limits](release-limits.md)).
 
 ```bash
 python3 .clickthrough/bin/ct-affected.py --base origin/main

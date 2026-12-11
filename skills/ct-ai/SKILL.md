@@ -36,6 +36,10 @@ the screen. Full reference: `docs/ai-checks.md`.
 
 ## Rules for you
 
+- **Scope.** Rules cover tool calls, memory, handoffs and model messages.
+  System-prompt or instruction changes are not traced or checked; say so
+  in the report when they matter.
+
 - **Not exercised is not a pass.** If a rule matched nothing (no errors
   happened, no refusal, the tool was never called), make the flow exercise
   it (a service double that fails, a hostile prompt) or move the rule.
