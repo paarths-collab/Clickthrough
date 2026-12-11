@@ -636,10 +636,8 @@ class CheckTest(unittest.TestCase):
             for check in data['checks']:
                 check.update(status='pass', flows=['F1'], expected='works', verification='sandbox')
             path.write_text(yaml.safe_dump(data))
-            receipt = root / '.clickthrough/runs/r1/evidence/F1/result.json'
-            data = json.loads(receipt.read_text())
-            data['assertions'][0]['check_ids'] = list(CATEGORIES)
-            receipt.write_text(json.dumps(data))
+            # As if the test had observed them: assertions.json says the same (edit_receipt).
+            edit_receipt(root, 'F1', lambda data: data['assertions'][0].update(check_ids=list(CATEGORIES)))
         code, out = self.run_check(BASE, mutate=change, extra_args=['--json'])
         result = json.loads(out)
         self.assertEqual((code, result['verdict']), (0, 'READY'), out)
@@ -658,10 +656,8 @@ class CheckTest(unittest.TestCase):
             for check in data['checks']:
                 check.update(status='pass', flows=['F1'], expected='works', verification='sandbox')
             path.write_text(yaml.safe_dump(data))
-            receipt = root / '.clickthrough/runs/r1/evidence/F1/result.json'
-            data = json.loads(receipt.read_text())
-            data['assertions'][0]['check_ids'] = list(CATEGORIES)
-            receipt.write_text(json.dumps(data))
+            # As if the test had observed them: assertions.json says the same (edit_receipt).
+            edit_receipt(root, 'F1', lambda data: data['assertions'][0].update(check_ids=list(CATEGORIES)))
             if drop_plan:
                 self.drop_plan(root)
             else:
@@ -878,6 +874,8 @@ def outcome(verdicts, probes=PROBES, **extra):
 
 
 def set_outcome(record):
+    """Give the F1 receipt the probe results `record`, the way ct.py run writes them: outcome_checks, the same
+    record in probes.json (hashed among the artifacts), and one runner assertion per probe that ran."""
     def mutate(root):
         path = root / ".clickthrough/runs/r1/evidence/F1/result.json"
         receipt = json.loads(path.read_text())
@@ -885,6 +883,13 @@ def set_outcome(record):
             receipt.pop("outcome_checks", None)
         else:
             receipt["outcome_checks"] = record
+            kept = path.parent / "probes.json"
+            atomic_json(kept, record)
+            receipt["artifacts"].append({"path": kept.relative_to(root).as_posix(), "sha256": digest(kept)})
+            receipt["assertions"] += [
+                {"expected": f"runner probe {r['id']} ({r['kind']}) backs: {r['backs']}",
+                 "observed": f"{r['verdict']}: fixture", "passed": r["verdict"] == "pass", "source": "runner",
+                 "probe_id": r["id"]} for r in record["probes"] if r["verdict"] != "skipped"]
         path.write_text(json.dumps(receipt))
     return mutate
 
@@ -912,6 +917,22 @@ class ProbeGateTest(unittest.TestCase):
                  "other probes": (dict(outcome({"row": "pass"}), probes_sha256="0" * 64), "probes changed")}
         for name, (record, reason) in cases.items():
             with self.subTest(name):
+                if name in ("error", "proved_nothing"):
+                    # ct.py run records a failed runner assertion for such a probe, so the receipt cannot be a
+                    # pass: the gate reports it as invalid evidence. probe_outcome still refuses it on its own.
+                    with tempfile.TemporaryDirectory() as tmp:
+                        receipt = Path(tmp) / ".clickthrough/runs/r1/evidence/F1/result.json"
+                        receipt.parent.mkdir(parents=True)
+                        receipt.write_text(json.dumps({"version": 1, "evidence_source": "executed", "status": "pass",
+                                                       "outcome_checks": record}))
+                        flow = dict(probed()["flows"][0], last_run={"result": str(receipt.relative_to(tmp))})
+                        found, _ = CT.probe_outcome(Path(tmp), flow)
+                        self.assertIn(reason, found or "")
+                    code, result = self.check(probed(), set_outcome(record))
+                    self.assertNotEqual((code, result["verdict"]), (0, "READY"), result)
+                    self.assertTrue(any("runner probe assertion" in e or "failed assertions" in e
+                                        for e in result["errors"]), result["errors"])
+                    continue
                 code, result = self.check(probed(), set_outcome(record))
                 self.assertEqual(code, 2, result)
                 self.assertTrue(result["verdict"].startswith("CANNOT TELL (runner probes did not run or did not pass: F1"),
