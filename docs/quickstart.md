@@ -160,13 +160,30 @@ Playwright's mobile emulation for that run: touch input and mobile viewport
 rules (`is_mobile`, `has_touch`). It is Chromium emulating a phone, not a real
 device or a real mobile browser.
 
-`fits` fails when the document is wider than the viewport, naming both widths.
-It is the check for the commonest responsive defect, a page that scrolls
-sideways; it says nothing about overlap, clipped text or touch-target size
-(`usable` checks that one element can be reached). On a `mobile` viewport a page
+`fits` fails when the document is wider than the viewport, naming both widths:
+it compares `document.documentElement.scrollWidth` with `clientWidth` once, at
+that step. It is the check for the commonest responsive defect, a page that
+scrolls sideways; it says nothing about overlap, clipped text or touch-target
+size, and does not see a box that scrolls sideways inside the page or content
+pushed off the left edge (`usable` checks that one element can be reached). On a `mobile` viewport a page
 without `<meta name="viewport" content="width=device-width">` is laid out about
 980 pixels wide and then scaled down, so `fits` can pass on a page that is
-unreadable on a phone.
+unreadable on a phone. `fits` is also defeated by
+`html, body { overflow-x: hidden }`: with overflow hidden on both, the document
+measures as wide as the screen and the step passes while content is cut off.
+
+`examples/responsive/` runs two journeys at desktop, tablet and phone sizes (a
+sideways-scrolling toolbar and a hidden Save button, both planted for the phone
+only), plus a control page with no `width=device-width` meta viewport:
+
+```bash
+.venv/bin/python examples/responsive/verify_demo.py
+```
+
+Expected result: the two phone defects fail and the five other results pass
+(the same journeys at desktop and tablet, and the control laid out 980 pixels
+wide), then all seven pass in the corrected variant. Each screen size is a
+separate result. See [demos](demos.md#screen-sizes-examplesresponsive).
 
 ## Keyboard, duplicate submit and signed-in sessions
 

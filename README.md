@@ -182,7 +182,7 @@ Each is a separate script installed into `.clickthrough/bin/`.
 | Which check categories apply to this repository, with the evidence | `ct-applicable.py` | [applicability](docs/applicability.md) |
 | Use tests you already have as flow evidence | `ct-adopt.py` | [existing tests](docs/existing-tests.md) |
 | Compare screenshots with baselines a person approved | `ct-visual.py` | [visual checks](docs/visual-checks.md) |
-| Three runnable browser demos | `examples/` | [demos](docs/demos.md) |
+| Four runnable browser demos | `examples/` | [demos](docs/demos.md) |
 | The runner itself checks saved data and side effects | `probes` in a flow | [outcome checks](docs/outcome-checks.md) |
 | Several users in one journey, denial checks, browser clock | quick-check steps | [multi-user and time](docs/multi-user.md) |
 | Remove old run folders that nothing references | `ct-prune.py` | [retention](docs/retention.md) |

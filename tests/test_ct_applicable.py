@@ -531,7 +531,7 @@ class TestNoReasonMeansCannotTell(unittest.TestCase):
         self.assertIn("no positive sign of another interface", " ".join(data["facts"]["no_ui"]["blocked_by"]))
 
     def test_this_packs_demo_apps_keep_their_browser_checks(self):
-        for demo in ("quickstart", "bad-day", "multi-user"):
+        for demo in ("quickstart", "bad-day", "multi-user", "responsive"):
             with self.subTest(demo), tempfile.TemporaryDirectory() as root:
                 folder = os.path.join(ROOT, "examples", demo)
                 for name in os.listdir(folder):

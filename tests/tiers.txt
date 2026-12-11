@@ -41,6 +41,7 @@ fast test_pack_workflow
 fast test_plugin_manifest
 fast test_quickstart_recipes
 fast test_report_template
+fast test_responsive_demo
 fast test_run_cost
 fast test_skill_guidance
 fast test_skill_references

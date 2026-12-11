@@ -1,6 +1,6 @@
 # Browser demos
 
-Three synthetic apps ship with planted bugs. Each has a `verify_demo.py` that runs
+Four synthetic apps ship with planted bugs. Each has a `verify_demo.py` that runs
 the same journeys against a **broken** variant (every planted bug must be caught,
 and the control flow must pass) and a **fixed** variant (everything must pass).
 The script exits non-zero if a broken run passes, if a flow ends in a different
@@ -24,6 +24,42 @@ service.
 | Fixed run | 3 flows pass | 13 flows pass | 6 flows pass; F004 carries a "browser clock only" warning |
 | Reference | [quickstart](quickstart.md) | [quickstart](quickstart.md#bad-day-checks-faults-and-accessibility) | [multi-user](multi-user.md) |
 
+## Screen sizes: `examples/responsive/`
+
+The fourth demo runs the same journeys at three screen sizes with the flow's
+`viewports` list: `desktop` 1280×800, `tablet` 820×1180 and `phone` 390×844,
+the last two with `"mobile": true` (Chromium's mobile emulation, not a real
+device). Each size is its own result (`F001@phone`), so the table counts
+results, not journeys. It uses port 4325.
+
+| | `examples/responsive/` |
+|---|---|
+| Plants | F001@phone a toolbar with a fixed minimum width makes the page 736 pixels wide, so it scrolls sideways; F002@phone a media query hides the Save button below 600 pixels |
+| Control flows | F001@desktop, F001@tablet, F002@desktop, F002@tablet: the same journeys at the larger sizes; F003@phone: an old page with no `width=device-width` meta viewport (all pass in both variants) |
+| Broken run | F001@phone, F002@phone fail; F001@desktop, F001@tablet, F002@desktop, F002@tablet, F003@phone pass |
+| Fixed run | 7 results pass |
+
+`verify_demo.py` also checks, from each run's `events.json`, the widths `fits`
+measured: the document width equals the viewport width at every size in the
+fixed run, 736 against 390 on the broken phone, and 980 against 980 for F003.
+F003 is there to show a limit, not a feature: a phone lays a page without the
+meta viewport out about 980 pixels wide and scales it down, so `fits` passes
+on a page whose text is unreadable on a phone. The broken F002@phone fails at
+step 3 (`usable` on `#save`: the button is hidden), before anything is clicked.
+
+What `fits` checks, and what it does not: it reads
+`document.documentElement.scrollWidth` and `clientWidth` once, at that step,
+and fails if the first is larger. It catches a page that is wider than the
+screen, including one whose sideways overflow is hidden with `overflow-x:
+hidden` on `html` alone or on `body` alone (the content is still cut off;
+observed with the pinned Chromium). Hiding it on both, the common
+`html, body { overflow-x: hidden }`, defeats `fits`: the document then
+measures as wide as the screen, so the step passes while the content is cut
+off. It does not catch a box that scrolls sideways inside the page, content pushed off the left edge, one element covering another, clipped
+or overlapping text, or controls too small to tap. `usable` checks that one
+named element is visible and unobstructed; nothing in the runner measures
+touch-target size.
+
 ## Run locally
 
 From a checkout of this repository, in a Python environment with the pinned
@@ -36,6 +72,7 @@ python3 -m venv .venv
 .venv/bin/python examples/quickstart/verify_demo.py
 .venv/bin/python examples/bad-day/verify_demo.py
 .venv/bin/python examples/multi-user/verify_demo.py
+.venv/bin/python examples/responsive/verify_demo.py
 ```
 
 Expected output, per demo: two `LOCAL MODE: ...` banners, the path of each
@@ -56,6 +93,7 @@ docker build -f sandbox/Dockerfile -t clickthrough-browser:1.58.0 .
 CT_DEMO_MODE=docker python3 examples/quickstart/verify_demo.py
 CT_DEMO_MODE=docker python3 examples/bad-day/verify_demo.py
 CT_DEMO_MODE=docker python3 examples/multi-user/verify_demo.py
+CT_DEMO_MODE=docker python3 examples/responsive/verify_demo.py
 ```
 
 `CT_DEMO_IMAGE=NAME` selects another image (the default is
@@ -66,8 +104,8 @@ rebuilding only when the Playwright pin changes.
 
 ## In CI
 
-`.github/workflows/browser-demo.yml` runs all three demos locally, builds the
-image, then runs all three again in Docker, on every push and pull request. It
+`.github/workflows/browser-demo.yml` runs all four demos locally, builds the
+image, then runs all four again in Docker, on every push and pull request. It
 needs only `contents: read` and does not upload browser artifacts. Any
 unexpected result (a broken run that passes, a control that fails, a flow that
 fails for a different reason where the script checks it) fails the job.

@@ -1,0 +1,114 @@
+{
+  "version": 1,
+  "base_url": "http://127.0.0.1:4325",
+  "start": [
+    "python3",
+    "examples/responsive/app.py",
+    "--fixed"
+  ],
+  "flows": [
+    {
+      "id": "F001",
+      "title": "The note page does not scroll sideways on desktop, tablet or phone",
+      "viewports": [
+        {
+          "name": "desktop",
+          "width": 1280,
+          "height": 800
+        },
+        {
+          "name": "tablet",
+          "width": 820,
+          "height": 1180,
+          "mobile": true
+        },
+        {
+          "name": "phone",
+          "width": 390,
+          "height": 844,
+          "mobile": true
+        }
+      ],
+      "steps": [
+        {
+          "action": "goto",
+          "path": "/"
+        },
+        {
+          "action": "fits"
+        }
+      ]
+    },
+    {
+      "id": "F002",
+      "title": "Save can be reached and works on desktop, tablet and phone",
+      "viewports": [
+        {
+          "name": "desktop",
+          "width": 1280,
+          "height": 800
+        },
+        {
+          "name": "tablet",
+          "width": 820,
+          "height": 1180,
+          "mobile": true
+        },
+        {
+          "name": "phone",
+          "width": 390,
+          "height": 844,
+          "mobile": true
+        }
+      ],
+      "steps": [
+        {
+          "action": "goto",
+          "path": "/"
+        },
+        {
+          "action": "fill",
+          "selector": "#note",
+          "value": "Fits on every screen"
+        },
+        {
+          "action": "usable",
+          "selector": "#save"
+        },
+        {
+          "action": "click",
+          "selector": "#save"
+        },
+        {
+          "action": "text",
+          "selector": "#status",
+          "value": "Saved: Fits on every screen"
+        }
+      ]
+    },
+    {
+      "id": "F003",
+      "title": "Known limit: an old page without a meta viewport fits on a phone",
+      "viewports": [
+        {
+          "name": "phone",
+          "width": 390,
+          "height": 844,
+          "mobile": true
+        }
+      ],
+      "steps": [
+        {
+          "action": "goto",
+          "path": "/legacy"
+        },
+        {
+          "action": "fits"
+        }
+      ]
+    }
+  ],
+  "sandbox_files": [
+    "examples/responsive/app.py"
+  ]
+}
