@@ -104,7 +104,17 @@ adding or removing a coverage check, or adding, removing or re-wording a
 not-applicable or excluded entry, does.
 
 The approval is kept in `approvals.yaml`, not in `flows.yaml`, because
-`flows.yaml` changes on every run and so cannot be a protected path.
+`flows.yaml` changes on every run: a file written only by `ct-approve.py` can be
+protected byte for byte. `flows.yaml` is protected too, by content:
+`ct-guard.py` lets a change through only when it sets what a run writes (for an
+existing flow, its `last_run` and `finding`, and its `status` when the new
+status is `pass` or `fail`), so a pull request that commits rerun results
+passes the guard. Any other change is a protected change: a flow added,
+removed or reordered, a step, expectation, priority, target or any other flow
+field, a status set by hand to anything but `pass` or `fail`, an excluded
+surface or area, and everything else outside `flows`. A `flows.yaml` the guard
+cannot parse is a protected change as well. See "Protected paths" in
+[pull requests](pull-requests.md).
 
 | Situation | Result |
 |---|---|

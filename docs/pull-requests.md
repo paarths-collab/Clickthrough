@@ -145,6 +145,8 @@ What it does:
    (the quick-check journeys and their assertions) and `.github/workflows`.
    Changed, added and deleted files are all listed. Add more with `CT_GUARD_PATHS`, one literal
    path per line (for example `docs/requirements`).
+   `flows.yaml` is compared by content, because runs record their results
+   there (see step 5).
 4. Checks the history ledger, `.clickthrough/history.jsonl`, as append-only.
    It is the only record of a failure whose run folder was pruned or deleted,
    and the gate uses it to refuse a pass that follows such a failure. New lines
@@ -152,6 +154,20 @@ What it does:
    deleted ledger, or a line removed or altered, is listed as a change. The
    rule protects only what the base branch holds: the installer does not ignore
    the ledger, but it exists only after the first `snapshot`, so commit it.
+5. Checks `.clickthrough/flows.yaml` by content. A change that only sets what
+   `ct.py run --update`, `ct.py record --update` or `ct-repeat.py --record`
+   writes is not flagged: for an existing flow, its `last_run` and `finding`,
+   and its `status` when the new status is `pass` or `fail`. Comments, layout
+   and key order are not compared. Everything else is listed as a change of
+   `flows.yaml`, with the reason: a flow added, removed or reordered; any other
+   flow field (steps and what each should show, `persisted`, priority, target,
+   test file, probes, failure class); a status set by hand to `untested`,
+   `blocked`, `unverified` or `likely_broken`; and any change outside `flows`
+   (surfaces and areas marked excluded, targets and their isolation, run
+   commands, `inventory_review`). A `flows.yaml` that does not parse as a
+   mapping with a `flows` list, at the base or in the pull request, is listed
+   as a change too, and so is every `flows.yaml` change when PyYAML is not
+   installed (the job installs it).
 
 `CT_GUARD_MODE` in the step's `env:` picks what a change does:
 
@@ -163,9 +179,8 @@ What it does:
 
 Any value other than `warn` behaves as `fail`. A pull request that adds a test
 or a flow is flagged like one that weakens a test or deletes a flow: the job
-does not guess which is which. `flows.yaml` also changes when someone commits
-the statuses `ct.py run --update` wrote, so expect the flag on those pull
-requests too.
+does not guess which is which. Committing the results `ct.py run --update`
+wrote to `flows.yaml` is the one exception: on its own it passes (step 5).
 With `fail`, the default, every pull request that touches these paths fails this
 job, including one that only adds a test. Someone other than the author reads
 the changes and merges past the failed check. Switch to `warn` only if nobody
@@ -213,6 +228,8 @@ request cannot change:
   from any one of them is enough. CODEOWNERS cannot tell an append from a
   rewrite, so owning `history.jsonl` asks for a review on every committed
   snapshot too; drop that line if the guard's append-only check is enough.
+  Likewise CODEOWNERS cannot tell committed run results from a policy edit, so
+  owning `flows.yaml` asks for a review on every rerun pull request.
 - Branch protection or a ruleset on the target branch that requires review from
   code owners. Without that setting CODEOWNERS only requests a review.
 - The same job's "Flag consequential changes" step lists files that match a
