@@ -144,7 +144,8 @@ def doctor(root):
     unignored = [line for line in IGNORE_LINES if not ignored(root, line)]
     add('gitignore', not unignored, 'not ignored by git: ' + ', '.join(unignored) if unignored
         else 'every path the installer ignores is ignored',
-        "printf '%s\\n' " + ' '.join(unignored) + ' >> .gitignore')
+        # The empty first line keeps a last rule without a newline (such as .env) on its own line.
+        "printf '%s\\n' '' " + ' '.join(unignored) + ' >> .gitignore')
     registry = ct / 'flows.yaml'
     if not registry.is_file():
         add('registry', False, 'no .clickthrough/flows.yaml', 'Install Clickthrough (it creates the registry): ' + INSTALL_FIX)

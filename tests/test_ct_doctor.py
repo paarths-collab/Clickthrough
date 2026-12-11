@@ -153,6 +153,17 @@ class DoctorTest(unittest.TestCase):
             self.assertFalse(found['registry']['ok'])
             self.assertTrue(found['registry']['fix'])
 
+    def test_the_fix_command_keeps_a_last_rule_without_a_newline(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.installed(tmp)
+            ignore = Path(tmp) / '.gitignore'
+            ignore.write_text('node_modules/\n.env')
+            fix = checks(ct(tmp, 'doctor'))['gitignore']['fix']
+            subprocess.run(['sh', '-c', fix], cwd=tmp, check=True)
+            self.assertEqual(subprocess.run(['git', 'check-ignore', '-q', '.env'], cwd=tmp).returncode, 0,
+                             ignore.read_text())
+            self.assertTrue(checks(ct(tmp, 'doctor'))['gitignore']['ok'], ignore.read_text())
+
     def test_a_broader_ignore_rule_counts(self):
         with tempfile.TemporaryDirectory() as tmp:
             self.installed(tmp)
