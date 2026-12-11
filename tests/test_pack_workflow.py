@@ -64,6 +64,16 @@ class PolicyTests(unittest.TestCase):
         self.assertIn(claims.pop(), matrix)
         self.assertIn(NEWEST_STABLE, matrix)
 
+    def test_matrix_has_every_python_from_the_claimed_minimum_to_the_newest_stable(self):
+        # Python 3.12 changed what unittest does when it finds no test (exit 5), which only a leg on a version
+        # between the two ends showed; each minor version in the supported range gets a leg (audit item 59).
+        claims = set(re.findall(r'Python (3\.\d+)\+', (ROOT / 'README.md').read_text(encoding='utf-8')))
+        self.assertEqual(len(claims), 1, sorted(claims))
+        low, high = int(claims.pop().split('.')[1]), int(NEWEST_STABLE.split('.')[1])
+        matrix = workflow()['jobs']['test']['strategy']['matrix']['python']
+        self.assertEqual(sorted(matrix, key=lambda v: int(v.split('.')[1])),
+                         ['3.%d' % minor for minor in range(low, high + 1)])
+
 
 class ExecutionTests(unittest.TestCase):
     def setUp(self):
