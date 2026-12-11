@@ -160,13 +160,18 @@ Playwright's mobile emulation for that run: touch input and mobile viewport
 rules (`is_mobile`, `has_touch`). It is Chromium emulating a phone, not a real
 device or a real mobile browser.
 
-`fits` fails when the document is wider than the viewport, naming both widths.
-It is the check for the commonest responsive defect, a page that scrolls
-sideways; it says nothing about overlap, clipped text or touch-target size
-(`usable` checks that one element can be reached). On a `mobile` viewport a page
+`fits` fails when the document is wider than the viewport, naming both widths:
+it compares `document.documentElement.scrollWidth` with `clientWidth` once, at
+that step. It is the check for the commonest responsive defect, a page that
+scrolls sideways; it says nothing about overlap, clipped text or touch-target
+size, and does not see a box that scrolls sideways inside the page or content
+pushed off the left edge (`usable` checks that one element can be reached). On a `mobile` viewport a page
 without `<meta name="viewport" content="width=device-width">` is laid out about
 980 pixels wide and then scaled down, so `fits` can pass on a page that is
-unreadable on a phone.
+unreadable on a phone. `examples/responsive/` runs two journeys at desktop,
+tablet and phone sizes: a sideways-scrolling toolbar and a hidden Save button
+fail on the phone only, and a control page shows the 980-pixel limit (see
+[demos](demos.md#screen-sizes-examplesresponsive)).
 
 ## Keyboard, duplicate submit and signed-in sessions
 
