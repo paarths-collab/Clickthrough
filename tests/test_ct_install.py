@@ -413,20 +413,21 @@ class RecoveryMessageTest(unittest.TestCase):
             base = Path(tmp)
             root = base / 'project'
             root.mkdir()
-            # The step fails after leaving a folder the rollback cannot delete.
-            pack = scripted_pack(base, 'mkdir -p "$2/.clickthrough/bin/locked"\ntouch "$2/.clickthrough/bin/locked/f"\n'
-                                       'chmod 500 "$2/.clickthrough/bin/locked"\nexit 1\n')
-            try:
-                out = run(root, sys.executable, str(pack / 'scripts/ct-install.py'), 'claude', str(root))
-            finally:
-                locked = root / '.clickthrough/bin/locked'
-                if locked.exists():
-                    locked.chmod(0o700)
+            (root / '.clickthrough').mkdir()
+            (root / '.clickthrough/flows.yaml').write_text('version: 2\n')
+            # The step fails after putting a file where the folder of a backed-up path was, so the rollback cannot
+            # put flows.yaml back. (A folder without write permission would not stop a run as root, which deletes
+            # it anyway; a file in place of a parent folder stops everyone.)
+            pack = scripted_pack(base, 'rm -rf "$2/.clickthrough"\necho in-the-way > "$2/.clickthrough"\nexit 1\n')
+            out = run(root, sys.executable, str(pack / 'scripts/ct-install.py'), 'claude', str(root))
             self.assertNotEqual(out.returncode, 0)
             backups = list((root / '.clickthrough-backups').iterdir())
             self.assertEqual(len(backups), 1)
             self.assertIn(str(backups[0]), out.stderr)
+            self.assertIn('stopped part-way', out.stderr)
             self.assertIn('by hand', out.stderr)
+            # What the message sends the reader to is there.
+            self.assertEqual((backups[0] / '.clickthrough/flows.yaml').read_text(), 'version: 2\n')
 
     def test_sigterm_during_install_rolls_back_and_names_the_backup(self):
         with tempfile.TemporaryDirectory() as tmp:
