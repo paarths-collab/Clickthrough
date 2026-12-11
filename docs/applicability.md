@@ -160,8 +160,10 @@ uploads in its pattern tables.
 Not read for signals (and, apart from the silent folders above, named under
 `blocked_by` as not inert): test code (same rule as `ct-inventory.py`; read
 only to check it shows no interface or server), minified files, the rest of
-`ct-inventory.py`'s skip list (`dist`, `build`, `out`, `target`, `env`, `obj`, `vendor`,
-`generated`, `third_party`, hidden folders other than `.github`), generated
+the skip list (`ct-inventory.py`'s `dist`, `build`, `out`, `target`, `env`, `obj`, `vendor`
+and hidden folders other than `.github`, plus `generated`, `third_party` and
+`_build`, which this scan adds; `ct-inventory.py` run on its own still reads
+`generated` and `third_party` and lists what it finds there), generated
 API documentation pages (pdoc, Sphinx, Javadoc, TypeDoc, Doxygen, rustdoc,
 ...), generic templates that hold no element (configuration and code
 templates; each one is read to decide), and development requirements files

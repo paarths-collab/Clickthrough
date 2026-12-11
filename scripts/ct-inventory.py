@@ -163,7 +163,15 @@ demonstrably an app or router object, so `row.get("count")`, `cache.get("/x")` a
               that imports a server framework. `NAME.route('/x').get(...).post(...)` gives one item per verb.
               `P.use('/p', NAME)` and Hono `P.route('/p', NAME)` compose the prefix when NAME is a router of
               the same file; a router that is imported or required, and Fastify `register(X, { prefix })`,
-              are reported as could not determine, as is a route path that is not a string literal.
+              are reported as could not determine, as is a route path that is not a string literal and a
+              route registered with a computed method (`app[r.method](r.path, ...)`, a route table walked
+              in a loop).
+An argparse subcommand is read from a Python file's syntax tree, so a call laid out over several lines
+(`sub.add_parser(\n    "name", ...)`, as black and ruff format it) gives the item `name`, as does
+`add_parser(name="x")`; a call in a comment or a string is not one. A subcommand added with a name that is
+not a string literal (`sub.add_parser(name)` in a loop over a registry, an f-string, `"run-" + name`) is
+reported as could not determine: the command names exist only at run time. A Python file that does not
+parse is read line by line, where only a literal name on the `.add_parser(` line counts.
 A route whose prefix cannot be followed (a router never included or mounted, a computed prefix, a mount of an
 imported router) is listed as `METHOD <unresolved prefix>/path`, never with a guessed path, and the object is
 reported as could not determine.
@@ -236,6 +244,10 @@ MAX_BYTES = 1_500_000
 MAX_STREAM = 200_000_000  # a data file (JSON, YAML) is read to the end, in pieces, up to this size
 
 M = r"(get|post|put|patch|delete|options|head|all)"
+# argparse subcommands. In a Python file that parses, python_subcommands reads them from the syntax tree; this
+# line pattern is kept for a file that does not parse (and for other languages).
+ADD_PARSER = re.compile(r"\.add_parser\s*\(\s*['\"]([^'\"]+)")
+
 PATTERNS = [
     # ---- HTTP routes ----------------------------------------------------
     ("route", re.compile(r"\b(?:app|router|server|api|r|e|g|mux|fastify)\s*\.\s*" + M +
@@ -259,7 +271,7 @@ PATTERNS = [
     ("route", re.compile(r"^\s*export\s+(?:async\s+)?(?:function|const)\s+(GET|POST|PUT|PATCH|DELETE|OPTIONS|HEAD|fallback)\b"),
      lambda m: f"{'ANY' if m.group(1) == 'fallback' else m.group(1)} <file route>"),
     # ---- CLI ------------------------------------------------------------
-    ("cli", re.compile(r"\.add_parser\s*\(\s*['\"]([^'\"]+)"), lambda m: m.group(1)),
+    ("cli", ADD_PARSER, lambda m: m.group(1)),
     ("cli", re.compile(r"@(?:\w+\.)?(?:command|group)\s*\(\s*(?:name\s*=\s*)?['\"]?([\w:-]*)"), lambda m: m.group(1) or "<command>"),
     ("cli", re.compile(r"@\w+\.(?:command|group)(?=\s*(?:#|$))"), lambda m: "<command>"),
     ("cli", re.compile(r"\.command\s*\(\s*['\"]([^'\"]+)"), lambda m: m.group(1)),
@@ -1163,6 +1175,8 @@ def js_items(text):
                 verb = chain.match(text, i)
                 found.append((m.group(1), verb.group(1), path, verb.start(1)))
                 i = match_brace(text, verb.end() - 1, n, "()")
+    for m in re.finditer(r"(?<![\w$.])(" + names + r")\s*\[[^\]\n]+\]\s*\(", text):
+        notes.append((m.start(), "route method is computed"))   # app[r.method](r.path, ...): a table walked in a loop
     for m in re.finditer(r"(?<![\w$.])(" + names + r")\s*\.\s*(use|route)\s*\(", text):
         args = call(m)
         if not args or m.group(2) == "route" and len(args) < 2:
@@ -1909,6 +1923,35 @@ def resolve_all(facts, rel, ref):
     return [t for t in (first, imported) if isinstance(t, tuple)]
 
 
+def python_subcommands(text):
+    """([(name, line)], [(line, reason)]) for the argparse `X.add_parser(...)` calls of a Python file, else None
+    when the file does not parse (the line pattern then reads it).
+
+    The syntax tree sees a call however it is laid out, so `sub.add_parser(\n    "name", ...)` (black / ruff
+    style) gives the item `name`. A name that is not a string literal (`add_parser(name)` in a loop over a
+    registry, an f-string, `"run-" + name`, `*names`, `**spec`) exists only at run time: no item, a note.
+    Comments and strings that mention add_parser are not calls. The line is the one `.add_parser` is on.
+    """
+    try:
+        tree = ast.parse(text)
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return None
+    items, notes = [], []
+    for node in ast.walk(tree):
+        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "add_parser"):
+            continue
+        line = node.func.end_lineno or node.lineno
+        name = argument(node, 0, "name")
+        if name is None and not any(k.arg is None for k in node.keywords):
+            continue  # add_parser() names nothing: argparse refuses it
+        value = literal(name)
+        if value is None:
+            notes.append((line, "command name is computed"))
+        elif value.strip():
+            items.append((value.strip(), line))
+    return sorted(items, key=lambda item: item[1]), sorted(set(notes))
+
+
 def add_python_routes(pyfiles, found, seen, diagnostics):
     """Route items for the apps and routers of Python files, with include / mount prefixes composed.
 
@@ -2145,6 +2188,7 @@ def scan(root, diagnostics=None, state=None, step=None):
             if lines is None:
                 continue
             text = "".join(lines)
+            subcommands = None  # (items, notes) of python_subcommands; None when the line pattern reads add_parser
             dsl = None  # reader of a server route DSL that owns this file's routes; the generic route patterns skip it
             if ext == ".rb" and "routes.draw" in text:
                 dsl = rails_items
@@ -2160,6 +2204,14 @@ def scan(root, diagnostics=None, state=None, step=None):
             elif ext == ".py":
                 pyfiles[rel.replace(os.sep, "/")] = (is_test, text)
                 add_api_items(found, seen, diagnostics, rel, is_test, text, [drf_items])
+                subcommands = python_subcommands(text) if ".add_parser" in text else None
+                for what, number in (subcommands or ([], []))[0]:
+                    if once(("cli", what, rel, number)):
+                        found.append({"kind": "cli", "what": what, "where": f"{rel}:{number}", "test": is_test})
+                for number, reason in [] if is_test else (subcommands or ([], []))[1]:
+                    entry = {"path": f"{rel}:{number}", "reason": "could not determine: " + reason}
+                    if entry not in diagnostics:
+                        diagnostics.append(entry)
             elif ext in (".ts", ".js", ".mjs"):
                 what = nitro_route(root, rel, package_cache)
                 default = re.search(r"^[ \t]*export\s+default\b", text, re.M)
@@ -2192,7 +2244,8 @@ def scan(root, diagnostics=None, state=None, step=None):
                         seen.add(("mcp_tool", tool.group(1), rel))
                         found.append({"kind": "mcp_tool", "what": tool.group(1), "where": f"{rel}:{number}", "test": False})
                 for kind, pattern, label in PATTERNS:
-                    if ext == ".sql" and kind not in ("data_write", "job") or dsl and kind == "route" or reader_owns(ext, kind, pattern):
+                    if ext == ".sql" and kind not in ("data_write", "job") or dsl and kind == "route" or reader_owns(ext, kind, pattern) \
+                            or pattern is ADD_PARSER and subcommands is not None:
                         continue
                     for match in pattern.finditer(line):
                         try:
