@@ -51,9 +51,11 @@ What `fits` checks, and what it does not: it reads
 `document.documentElement.scrollWidth` and `clientWidth` once, at that step,
 and fails if the first is larger. It catches a page that is wider than the
 screen, including one whose sideways overflow is hidden with `overflow-x:
-hidden` on `html` or `body` (the content is still cut off; observed with the
-pinned Chromium). It does not catch a box that scrolls sideways inside the
-page, content pushed off the left edge, one element covering another, clipped
+hidden` on `html` alone or on `body` alone (the content is still cut off;
+observed with the pinned Chromium). Hiding it on both, the common
+`html, body { overflow-x: hidden }`, defeats `fits`: the document then
+measures as wide as the screen, so the step passes while the content is cut
+off. It does not catch a box that scrolls sideways inside the page, content pushed off the left edge, one element covering another, clipped
 or overlapping text, or controls too small to tap. `usable` checks that one
 named element is visible and unobstructed; nothing in the runner measures
 touch-target size.

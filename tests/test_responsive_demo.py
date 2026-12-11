@@ -4,6 +4,7 @@ The real-browser run itself is examples/responsive/verify_demo.py, run by .githu
 import ast
 import importlib.util
 import json
+import re
 from pathlib import Path
 import unittest
 
@@ -71,6 +72,39 @@ class ResponsiveDemoTests(unittest.TestCase):
             self.assertIn(result + ' ', section_row('Plants'))
         port = json.loads((DEMO / 'broken.json').read_text())['base_url'].rsplit(':', 1)[1]
         self.assertIn(f'port {port}', (ROOT / 'docs/demos.md').read_text(encoding='utf-8'))
+
+
+    def test_every_place_that_counts_the_demos_agrees(self):
+        workflow = (ROOT / '.github/workflows/browser-demo.yml').read_text(encoding='utf-8')
+        demos = sorted(set(re.findall(r'run: python examples/([\w-]+)/verify_demo\.py', workflow)))
+        self.assertIn('responsive', demos)
+        word = {3: 'Three', 4: 'Four', 5: 'Five', 6: 'Six'}[len(demos)]
+        self.assertIn(f'| {word} runnable browser demos |', (ROOT / 'README.md').read_text(encoding='utf-8'))
+        doc = (ROOT / 'docs/demos.md').read_text(encoding='utf-8')
+        self.assertIn(f'{word} synthetic apps', doc)
+        self.assertIn(f'runs all {word.lower()} demos', doc)
+        for demo in demos:
+            self.assertIn(f'examples/{demo}/verify_demo.py', doc)
+            self.assertEqual(workflow.count(f'run: python examples/{demo}/verify_demo.py'), 2, demo)
+
+    def test_quickstart_gives_the_command_and_expected_result(self):
+        text = (ROOT / 'docs/quickstart.md').read_text(encoding='utf-8')
+        self.assertIn('.venv/bin/python examples/responsive/verify_demo.py', text)
+        expected = expected_statuses()
+        fails = sum(v == 'fail' for v in expected['broken'].values())
+        passes = len(expected['broken']) - fails
+        numbers = {2: 'two', 5: 'five', 7: 'seven'}
+        self.assertIn(f'the {numbers[fails]} phone defects fail and the {numbers[passes]} other results pass', text)
+        self.assertIn(f'then all {numbers[len(expected["fixed"])]} pass in the corrected variant', text)
+
+    def test_docs_say_hiding_overflow_on_both_html_and_body_defeats_fits(self):
+        # Observed with the pinned Chromium at 390x844 mobile: overflow-x hidden on html alone or body alone still
+        # measures the content width, but on both the document measures as wide as the screen and fits passes.
+        for path in ('docs/demos.md', 'docs/quickstart.md', 'skills/ct-test/SKILL.md'):
+            text = ' '.join((ROOT / path).read_text(encoding='utf-8').split())
+            with self.subTest(path):
+                self.assertTrue('`html, body { overflow-x: hidden }`' in text
+                                or 'on both `html` and `body`' in text, path)
 
 
 if __name__ == '__main__':
