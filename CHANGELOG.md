@@ -59,7 +59,11 @@ records is read by the gate. `examples/env-recipe/` is a tested recipe using
 every `run:` key except `install`.
 
 `ct-mutate.py` does not link `node_modules` or `.venv` into its copies unless
-`--link-deps` is given. `ct-env.py` runs `run.stop` only when it is an argument
+`--link-deps` is given. It also asks the test's Python interpreter for its site
+folders and refuses to run when an editable install there (`.pth`, `.egg-link`,
+`__editable__` finder) points into the project, also from a virtualenv outside
+it; when it cannot follow the command to an interpreter and the `python3` on
+`PATH` has such an install, a would-be `missed` is reported as `cannot_tell`. `ct-env.py` runs `run.stop` only when it is an argument
 array; a string is treated as a description and skipped. A capture for an
 agent-reported receipt must be an image or video inside the run folder.
 

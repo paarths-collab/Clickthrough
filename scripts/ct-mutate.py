@@ -23,6 +23,17 @@ non-zero or recorded a failed assertion. Results:
 - missed: the test exited 0 and recorded no failed assertion.
 - not_checked: the test said it could not check (a quick check that exited 2,
   or every failed assertion marked outcome: not_checked).
+- cannot_tell: the test exited 0 and recorded no failed assertion, but the
+  command names no Python interpreter ct-mutate can follow (or that interpreter
+  could not be asked) and the python3/python on PATH loads code from the
+  original project, so the fault may never have reached the code it ran.
+
+Before running anything, ct-mutate refuses (exit 2) when the test would load
+product code from the original project, where no fault is planted: an editable
+install (.pth, .egg-link, __editable__ finder) or link in a project dependency
+folder the test can reach, a PATH entry inside the project, or an editable
+install, link or import-path entry of the test interpreter (asked for its site
+folders) that points into the project, also from a virtualenv outside it.
 
 Entries without a non-empty `expected`, an `observed` and a boolean `passed`
 are not assertions (`ct.py run` rejects them) and are not counted.
@@ -66,6 +77,13 @@ CAUGHT_MEANS_EXIT_ONLY = ('--exit-code-only: recorded assertions are not read. c
 FAILED_RUN = ('caught', 'caught_without_assertion')
 LINK_WARNING = ('Dependency folders were linked from the original project, not copied. Anything the test or '
                 "run.reset writes inside them changes the original, and code loaded from them is the original's.")
+REMEDY = ('Remove the product from that environment (for example python3 -m pip uninstall <package>, or use a '
+          'virtualenv that does not have it installed) and have the test import the product from its working '
+          'directory, which is the copy: for example python3 -m pytest run from the project root, or env PYTHONPATH=src '
+          'before the test command. A regular, non-editable install does not help: the test would then load the '
+          'installed copy, which has no planted fault either.')
+ORIGINAL_REMEDY = ('Take project folders off PATH and name a test command inside the project by a relative path, so '
+                   'it runs from the copy.')
 SKIP = {'.git', 'node_modules', '.venv', 'venv', '__pycache__'}
 LINKED = ('node_modules', '.venv', 'venv')   # top-level dependency folders: linked only with --link-deps
 SAFE_ID = re.compile(r'[A-Za-z0-9_-]+')
@@ -170,30 +188,143 @@ def walk(top):
             continue
 
 
+def leak_target(entry, real, prefixes, ignore):
+    """Where in the original project (resolved) a link, .pth or .egg-link file or editable-install finder
+    makes Python or Node load code from, other than places ignore(target) accepts, or None."""
+    path, candidates = Path(entry.path), []
+    if entry.is_symlink():
+        candidates = [entry.path]
+    elif entry.name.endswith(('.pth', '.egg-link')) or (entry.name.startswith('__editable__') and entry.name.endswith('.py')):
+        try:
+            text = path.read_text(errors='replace')
+        except OSError:
+            return None
+        candidates = re.findall(f'(?:{prefixes})' + r'[^\'"\s,;)\]]*', text)
+        if not entry.name.endswith('.py'):
+            candidates += [str(path.parent / line.strip()) for line in text.splitlines()
+                           if line.strip() and not line.lstrip().startswith(('#', 'import'))]
+    for candidate in candidates:
+        target = Path(candidate).resolve()
+        if inside(target, real) and not ignore(target):
+            return target
+    return None
+
+
+def path_prefixes(root):
+    return '|'.join(re.escape(str(r)) for r in {root, root.resolve()})
+
+
 def dependency_leaks(root, folder):
     """Links, .pth files and editable-install finders in a dependency folder that load code
     from the original project, where a planted fault does not exist."""
     real, top = root.resolve(), (root / folder).resolve()
-    prefixes = '|'.join(re.escape(str(r)) for r in {root, real})
+    prefixes = path_prefixes(root)
     found = []
     for entry in walk(top):
-        path, candidates = Path(entry.path), []
-        if entry.is_symlink():
-            candidates = [entry.path]
-        elif entry.name.endswith(('.pth', '.egg-link')) or (entry.name.startswith('__editable__') and entry.name.endswith('.py')):
-            try:
-                text = path.read_text(errors='replace')
-            except OSError:
-                continue
-            candidates = re.findall(f'(?:{prefixes})' + r'[^\'"\s,;)\]]*', text)
-            if not entry.name.endswith('.py'):
-                candidates += [str(path.parent / line.strip()) for line in text.splitlines()
-                               if line.strip() and not line.lstrip().startswith(('#', 'import'))]
-        for candidate in candidates:
-            target = Path(candidate).resolve()
-            if inside(target, real) and not inside(target, top):
-                found.append(f'{folder}/{path.relative_to(top)} -> {target.relative_to(real)}')
-                break
+        target = leak_target(entry, real, prefixes, lambda t: inside(t, top))
+        if target is not None:
+            found.append(f'{folder}/{Path(entry.path).relative_to(top)} -> {target.relative_to(real)}')
+    return found
+
+
+PYTHON_NAME = re.compile(r'python(\d+(\.\d+)*)?w?(\.exe)?', re.IGNORECASE)
+# Asks the test interpreter where it imports from: its site folders (where .pth files and editable
+# finders are read) and its import path after they were read.
+SITE_PROBE = ('import json, site, sys\n'
+              'dirs = list(getattr(site, "getsitepackages", lambda: [])())\n'
+              'user = getattr(site, "getusersitepackages", lambda: None)()\n'
+              'dirs += [user] if user else []\n'
+              'print(json.dumps({"site": dirs, "path": [p for p in sys.path if p]}))\n')
+
+
+def test_interpreter(command, search_path):
+    """(the Python interpreter the test command runs, environment variables the command sets for it), or
+    (None, {}) when the command does not name one: a python executable, `env [NAME=VALUE...] python`, or a
+    script whose #! line runs Python (a virtualenv's pytest). A wrapper such as `uv run`, `npm test` or a
+    shell script cannot be followed."""
+    argv, assigned = list(command), {}
+    for _ in range(4):
+        if not argv:
+            break
+        name = os.path.basename(argv[0])
+        if name == 'env':
+            rest = argv[1:]
+            while rest and ('=' in rest[0] or rest[0].startswith('-')):
+                if rest[0] in ('-u', '--unset', '-C', '--chdir', '-S', '--split-string'):
+                    rest = rest[1:]
+                elif '=' in rest[0] and not rest[0].startswith('-'):
+                    key, _, value = rest[0].partition('=')
+                    assigned[key] = value
+                rest = rest[1:]
+            argv = rest
+            continue
+        if os.sep in argv[0] or (os.altsep and os.altsep in argv[0]):
+            found = argv[0]
+        else:
+            found = shutil.which(argv[0], path=search_path)
+        if not found:
+            break
+        if PYTHON_NAME.fullmatch(name):
+            return found, assigned
+        try:
+            with open(found, 'rb') as stream:
+                first = stream.readline(512)
+        except OSError:
+            break
+        if not first.startswith(b'#!'):
+            break
+        try:
+            argv = shlex.split(first[2:].decode(errors='replace').strip()) + [found]
+        except ValueError:
+            break
+    return None, {}
+
+
+def import_dirs(interpreter, assigned):
+    """The site folders and import path the interpreter has in the environment ct-mutate gives the test
+    (an empty HOME, so no user site from the real one), or None when it could not be asked."""
+    with tempfile.TemporaryDirectory(prefix='ct-mutate-probe-') as scratch:
+        env = {k: os.environ[k] for k in ('PATH', 'SYSTEMROOT', 'TMPDIR') if k in os.environ}
+        env.update(assigned, HOME=scratch, PYTHONDONTWRITEBYTECODE='1')
+        try:
+            result = subprocess.run([interpreter, '-c', SITE_PROBE], cwd=scratch, env=env, capture_output=True,
+                                    text=True, stdin=subprocess.DEVNULL, timeout=60)
+            data = json.loads(result.stdout.strip().splitlines()[-1]) if result.returncode == 0 else None
+        except (OSError, subprocess.TimeoutExpired, ValueError, IndexError):
+            data = None
+    if not isinstance(data, dict):
+        return None
+    return {kind: [d for d in data.get(kind) or [] if isinstance(d, str) and os.path.isabs(d)] for kind in ('site', 'path')}
+
+
+def interpreter_leaks(root, dirs):
+    """Editable installs (.pth, .egg-link, __editable__ finders), links and import-path entries of the
+    test interpreter that load code from the original project. Folders inside the project are the
+    project's own dependency folders, checked by dependency_leaks when the test can reach them."""
+    real, prefixes = root.resolve(), path_prefixes(root)
+    found, seen = [], set()
+    def dependency(path):
+        parts = path.relative_to(real).parts[:1]
+        return bool(parts) and (parts[0] in LINKED or (real / parts[0] / 'pyvenv.cfg').is_file())
+    for folder in dict.fromkeys(dirs['site'] + dirs['path']):
+        top = Path(folder).resolve()
+        if inside(top, real):
+            continue
+        try:
+            with os.scandir(top) as entries:
+                listed = sorted(entries, key=lambda e: e.name)
+        except OSError:
+            continue
+        for entry in listed:
+            target = leak_target(entry, real, prefixes, dependency)
+            if target is not None and target not in seen:
+                seen.add(target)
+                found.append(f'{entry.path} -> {target.relative_to(real)}')
+    for folder in dirs['path']:
+        top = Path(folder).resolve()
+        if inside(top, real) and not dependency(top) and not any(inside(top, t) or inside(t, top) for t in seen):
+            seen.add(top)
+            found.append(f'{folder} on its import path -> {top.relative_to(real)}')
     return found
 
 
@@ -529,12 +660,34 @@ def main(argv=None):
                 for entry in original]
     for folder in folders:
         problems += [f'{leak} loads code from the original project' for leak in dependency_leaks(root, folder)]
+    # The test interpreter may be a virtualenv outside the project whose editable install points into it.
+    search_path = os.environ.get('PATH', os.defpath)
+    interpreter, assigned = test_interpreter(command, search_path)
+    cannot_tell = None
+    if interpreter:
+        dirs = import_dirs(interpreter, assigned)
+        if dirs is None:
+            cannot_tell = (f'could not ask the test interpreter {interpreter} where it imports from, so code loaded '
+                           'from the original project would not be noticed')
+        else:
+            problems += [f'the test interpreter {interpreter} has {leak}: it loads code from the original project'
+                         for leak in interpreter_leaks(root, dirs)]
+    else:
+        for name in ('python3', 'python'):
+            candidate = shutil.which(name, path=search_path)
+            dirs = import_dirs(candidate, {}) if candidate else None
+            leaks = interpreter_leaks(root, dirs) if dirs else []
+            if leaks:
+                cannot_tell = (f'the test command does not name a Python interpreter ct-mutate can follow, and {name} '
+                               f'on PATH ({candidate}) loads code from the original project ({leaks[0]}). If the test '
+                               'uses it, a planted fault never reaches the code it runs. ' + REMEDY)
+                break
     if problems:
         raise InputError('cannot check faults honestly: the test would load product code from the original project, '
                          'where the planted fault does not exist, so a missed result would be false. '
-                         + '; '.join(problems[:5]) + ('; and more' if len(problems) > 5 else '')
-                         + '. Use a non-editable install or an environment outside the project, '
-                         'or have the test import the product from its working directory')
+                         + '; '.join(problems[:5]) + ('; and more' if len(problems) > 5 else '') + '. '
+                         + (ORIGINAL_REMEDY + ' ' if original else '')
+                         + (REMEDY if len(problems) > len(original) else ''))
     link = [name for name in LINKED if args.link_deps and (root / name).is_dir()]
     before_deps = snapshot(root, folders)
 
@@ -550,6 +703,8 @@ def main(argv=None):
               'controls': [], 'faults': []}
     if link:
         report['warnings'].append(LINK_WARNING)
+    if cannot_tell:
+        report['warnings'].append(cannot_tell + '; a missed result is reported as cannot_tell')
     references = {}
     try:
         for flow in flows:
@@ -585,6 +740,8 @@ def main(argv=None):
                         elif again['result'] != 'caught':
                             # Caught counts only when both runs showed a failed assertion.
                             outcome['result'] = 'caught_without_assertion'
+                    if cannot_tell and outcome['result'] == 'missed':
+                        outcome['result'] = 'cannot_tell'
                     if outcome.get('reason'):
                         entry['reason'] = outcome.pop('reason')
                     entry['results'].append({'flow': flow['id'], 'control': 'passed', **outcome,
