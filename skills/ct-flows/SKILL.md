@@ -87,14 +87,19 @@ most:
   - `P2`: nice to have, rare, or cosmetic.
 - `status: untested`.
 
-Expected results come from the intent. If the intent does not say what
+Expected results come from the intent, including the team's ADRs and
+`CLAUDE.md` / `AGENTS.md` that `ct-discover` cited. If the intent does not say what
 should happen, use what a reasonable user would expect, and record that
-judgment in `decisions.md`.
+judgment in `decisions.md` and on the case card, where it outlives the run:
+`source: assumption` (exactly that word, so `ct-approve.py` still asks for a
+real source) and the reasoning in a `notes:` line.
 
 Turn each suspicion noted during discovery into a flow a user could
 plausibly do (for example "types a display name that is just a number").
 Set priorities now, before any result is known. Changing one later needs a
-reason written in `decisions.md` and in the report.
+reason written in `decisions.md`, in the report, and somewhere durable, because
+`decisions.md` is pruned with the run: a `notes:` line on the case card of the
+flow's surface or goal, or an ADR when the team decided it (cite it there).
 
 Then load `ct-cases` and go deep on two levels: every component used by a
 P0 flow (forms, lists, dialogs, endpoints, commands, tools), and every P0

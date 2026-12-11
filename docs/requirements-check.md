@@ -10,6 +10,7 @@ not call a model and does not edit `flows.yaml`.
 python3 .clickthrough/bin/ct-intent.py            # report
 python3 .clickthrough/bin/ct-intent.py --record   # record intent-source hashes, then report
 python3 .clickthrough/bin/ct-intent.py --file path/to/.clickthrough/flows.yaml
+python3 .clickthrough/bin/ct-intent.py --context  # list ADRs and agent instruction files only
 ```
 
 The full report goes to stdout as JSON. A short summary goes to stderr.
@@ -37,6 +38,30 @@ Text is compared after collapsing whitespace, ignoring case and dropping
 trailing punctuation. Nothing more: "Shows the list" and "Lists the items"
 count as different expectations, and a conflict report may be two wordings of
 one rule. A person decides.
+
+## Decision context: ADRs, CLAUDE.md and AGENTS.md
+
+Every report has a `decision_context` section, and `--context` prints only that
+section (it needs no registry, so discovery can run it first and always exits 0).
+It lists:
+
+- architecture decision records found under the common layouts: `docs/adr/`,
+  `docs/adrs/`, `doc/adr/`, `adr/`, `adrs/`, `docs/decisions/`, `decisions/`,
+  `docs/architecture/decisions/`, `docs/decision-records/` and the like, plus
+  the folder an adr-tools `.adr-dir` file names (Markdown, reStructuredText,
+  AsciiDoc and text files, at most 500);
+- `CLAUDE.md`, `AGENTS.md` and `.claude/CLAUDE.md` at the project root.
+
+Each entry has its path, kind (`adr` or `agent_instructions`), its first heading
+as `title`, an ADR's `status` when the file states one (`Status: Accepted`, or a
+`## Status` heading and the line under it), and `cited`: whether
+`product.intent_sources` or a case `source` names the file. `ct-discover` and
+`ct-run` read these files as intent and decision context and cite the ones they
+rely on; citing one in `intent_sources` makes the hash check above track it.
+
+This section is a listing. It is never counted as a problem, does not change the
+exit code, and is not read for meaning: an uncited or superseded ADR is for a
+person or agent to read, and nothing here shows the product follows a decision.
 
 ## Conditions on case cards
 
