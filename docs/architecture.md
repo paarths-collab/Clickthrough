@@ -123,7 +123,8 @@ Protect makes changes to approved expectations and reviewed tests visible, and k
    holding the product hash. `ct.py run --flow F --run-id R --target T
    --environment E -- <command>` checks the target and run identity, then runs
    the command with no shell. The test writes assertions to `CT_ASSERTIONS_FILE`
-   and evidence to `CT_EVIDENCE_DIR`. A timeout kills the process group. No
+   and evidence to `CT_EVIDENCE_DIR`. A timeout kills the process group, and processes the command
+   leaves running in it are stopped when it exits. No
    usable assertions makes the run a recorded failure.
 3. **Receipt.** `result.json` is written under `runs/<run-id>/evidence/<attempt>/`.
    It holds the flow, test and product hashes, the target, the command, exit
