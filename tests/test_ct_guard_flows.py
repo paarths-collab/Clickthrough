@@ -181,6 +181,44 @@ class FlowsGuardTests(unittest.TestCase):
                 self.write(FLOWS, REGISTRY.replace(old, new))
                 self.assert_flagged(self.guard(), 'F001: ')
 
+    def commit_typed_base(self):
+        """F001 with a read_only flag, a JSON probe expectation and a NaN weight, committed as the base."""
+        text = REGISTRY.replace('    target: local\n    status: fail',
+                                '    read_only: 1\n    weight: .nan\n'
+                                '    probes:\n'
+                                '      - {id: paid, kind: http, backs: "tasks row with this title", path: /api/task/1,\n'
+                                '         json: {"/paid": true, "/refunds": 0}}\n'
+                                '    target: local\n    status: fail', 1)
+        self.assertEqual(yaml.safe_load(text)['flows'][0]['read_only'], 1)
+        self.write(FLOWS, text)
+        self.git('commit', '-qam', 'typed base')
+        return text
+
+    def test_values_are_compared_by_type_not_python_equality(self):
+        # Python says True == 1 == 1.0 and 0 == False, but ct_probe.same_json and `read_only is not True` do not:
+        # each edit below changes what a probe accepts or where a flow may run, next to a rerun that would pass.
+        base = self.commit_typed_base()
+        for old, new, why in (('"/paid": true', '"/paid": 1', 'F001: probes'),
+                              ('"/refunds": 0', '"/refunds": false', 'F001: probes'),
+                              ('read_only: 1', 'read_only: true', 'F001: read_only'),
+                              ('version: 2\n', 'version: 2.0\n', 'changed outside the flow results: version')):
+            with self.subTest(new=new):
+                self.assertIn(old, base)
+                edited = base.replace(old, new, 1)
+                before, after = yaml.safe_load(base), yaml.safe_load(edited)
+                for data in (before, after):
+                    data['flows'][0].pop('weight')  # NaN is never == itself
+                self.assertEqual(before, after)  # equal to Python, so only a type-strict compare sees the edit
+                self.write(FLOWS, edit_flow_text(edited, 'F001', run_update('pass', 'r2')))
+                self.assert_flagged(self.guard(), why)
+
+    def test_a_nan_value_does_not_flag_a_rerun(self):
+        base = self.commit_typed_base()
+        self.write(FLOWS, edit_flow_text(base, 'F001', run_update('pass', 'r2')))
+        result = self.guard()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('only run results changed', result.stdout)
+
     def test_comments_and_layout_alone_are_not_flagged(self):
         self.write(FLOWS, '# reformatted\n' + REGISTRY.replace('status: fail      # failed last time', 'status: fail'))
         self.assertEqual(self.guard().returncode, 0)
@@ -286,6 +324,19 @@ class TemplateJobTests(unittest.TestCase):
         code, log, summary = self.run_job()
         self.assertEqual(code, 0, log)
         self.assertIn('Protected paths match the base revision.', summary)
+
+    def test_expectation_retyped_from_true_to_1_fails_in_fail_mode(self):
+        base = REGISTRY.replace('    target: local\n    status: fail',
+                                '    probes:\n      - {id: paid, kind: http, backs: x, path: /p, json: {"/paid": true}}\n'
+                                '    target: local\n    status: fail', 1)
+        (self.root / FLOWS).write_text(base)
+        self.base = self.commit()
+        text = edit_flow_text(base.replace('"/paid": true', '"/paid": 1'), 'F001', run_update('pass', 'r2'))
+        (self.root / FLOWS).write_text(text)
+        self.commit()
+        code, log, summary = self.run_job()
+        self.assertEqual(code, 1, log)
+        self.assertIn('F001: probes', summary)
 
     def test_weakened_flow_fails_in_fail_mode(self):
         (self.root / FLOWS).write_text(REGISTRY.replace('priority: P0', 'priority: P2'))

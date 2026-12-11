@@ -22,7 +22,9 @@ compared by content, not by bytes. A change that only sets what a run writes
 (`ct.py run --update`, `ct.py record --update`, `ct-repeat.py --record`) is not
 flagged: for an existing flow, its `last_run` and `finding`, and its `status`
 when the new status is `pass` or `fail`. Comments, layout and key order are not
-compared either. Anything else is a protected change: a flow added, removed or
+compared either. Values are compared by type as well as content, as
+Clickthrough reads them: `true` and `1`, `0` and `false`, or `2` and `2.0` are
+different values, so turning a probe's expected `true` into `1` is flagged. Anything else is a protected change: a flow added, removed or
 reordered, any other flow field (steps, expectations, priority, target, test
 file, failure class...), a status set to anything but pass or fail, and every
 change outside `flows` (surfaces and areas marked excluded, targets, run
@@ -137,10 +139,30 @@ def ledger_change(top, base):
             LEDGER + ' (append-only)')
 
 
+def canonical(value):
+    """A type-strict, comparable form of parsed YAML.
+
+    Python's == treats 1, 1.0 and True as equal (and 0 as False), and NaN as unequal to itself. Clickthrough's
+    readers do not: ct_probe.same_json and `read_only is not True` tell true from 1, and ct_core.flow_digest
+    changes. So two values are the same only when their types and contents are."""
+    if isinstance(value, dict):
+        return ('map', tuple(sorted((canonical(k), canonical(v)) for k, v in value.items())))
+    if isinstance(value, (list, tuple)):
+        return ('seq', tuple(canonical(v) for v in value))
+    return (type(value).__name__, repr(value))
+
+
+def same(a, b):
+    return canonical(a) == canonical(b)
+
+
 def differing_keys(old, new):
-    """Keys present on one side only, or with different values."""
-    return [k for k in list(old) + [k for k in new if k not in old]
-            if (k in old) != (k in new) or old[k] != new[k]]
+    """Keys present on one side only, or with different values (compared type-strictly)."""
+    olds = {canonical(k): (k, v) for k, v in old.items()}
+    news = {canonical(k): (k, v) for k, v in new.items()}
+    order = list(olds) + [c for c in news if c not in olds]
+    return [(olds.get(c) or news[c])[0] for c in order
+            if (c in olds) != (c in news) or not same(olds[c][1], news[c][1])]
 
 
 def flows_results_rule(top, base, changed):
@@ -200,13 +222,13 @@ def flows_policy_change(top, base):
         return 'flows %s' % ('; '.join(parts) if parts else 'reordered or repeated')
     changed = []
     for was, now in zip(before['flows'], after['flows']):
-        if was == now:
+        if same(was, now):
             continue
         if not isinstance(was, dict) or not isinstance(now, dict):
             changed.append('%s (not a mapping)' % flow_id(now))
             continue
         fields = sorted(str(k) for k in differing_keys(was, now) if k not in RUN_FIELDS)
-        if was.get('status') != now.get('status') and now.get('status') not in RUN_STATUSES:
+        if not same(was.get('status'), now.get('status')) and now.get('status') not in RUN_STATUSES:
             fields.append('status set to %r (a run writes only pass or fail)' % now.get('status'))
         if fields:
             changed.append('%s: %s' % (flow_id(now), ', '.join(fields)))
