@@ -288,6 +288,13 @@ class BenchmarkSummaryTest(unittest.TestCase):
         self.assertIn('The treatment did not execute the procedure.', doc)
         self.assertIn('no comparison is claimed', doc)
         self.assertNotIn('as comparison-ready', doc)
+        # Item 76: the README and changelog must not present the pilot as a comparison either.
+        for name in ('README.md', 'CHANGELOG.md'):
+            text = ' '.join((ROOT / name).read_text().split())
+            self.assertIn('no comparison is claimed', text, name)
+            for claim in ('comparable benchmark cohort', 'such cohort, a small headless pilot',
+                          'shows no measured gain', 'three times the tokens'):
+                self.assertNotIn(claim, text, name)
         for cohort in output:
             if cohort is pilot:
                 continue
@@ -347,10 +354,15 @@ class BenchmarkSummaryTest(unittest.TestCase):
             self.assertNotIn('false_alarms', cohort['conditions'][name]['median'])
             self.assertIsNone(cohort['conditions'][name]['totals']['false_alarms'])
         self.assertNotIn('precision', cohort['difference_skills_minus_baseline'])
-        rows[0]['false_alarms'] = 2  # one checked run of two still leaves the total unknown
+        rows[0]['false_alarms'] = 2  # one checked run of two still leaves the total and the medians unknown
         cohort = self.cohorts(self.summarize(rows), 'repeat')[0]
-        self.assertEqual(cohort['conditions']['baseline']['median']['precision'], 0.5)
-        self.assertIsNone(cohort['conditions']['baseline']['totals']['false_alarms'])
+        base = cohort['conditions']['baseline']
+        self.assertNotIn('precision', base['median'])  # not the one checked run's 0.5
+        self.assertNotIn('false_alarms', base['median'])
+        self.assertEqual(base['median_unknown']['precision'], '1 of 2 runs blank')
+        self.assertEqual(base['median_unknown']['false_alarms'], '1 of 2 runs blank')
+        self.assertIsNone(base['totals']['false_alarms'])
+        self.assertNotIn('precision', cohort['difference_skills_minus_baseline'])
         checked = self.ready_rows(found=1, extra=1, alarms=0)
         cohort = self.cohorts(self.summarize(checked), 'repeat')[0]
         self.assertEqual(cohort['conditions']['skills']['median']['precision'], 1.0)
@@ -373,9 +385,13 @@ class BenchmarkSummaryTest(unittest.TestCase):
         self.assertAlmostEqual(base['totals']['cost_usd'], 0.6)
         self.assertAlmostEqual(skills['totals']['cost_usd_per_confirmed_issue'], 1.6 / 4)
         self.assertAlmostEqual(self.pools(output)[0]['conditions']['skills']['cost_usd'], 1.6)
-        rows[1]['cost_usd'] = ''  # a blank cost is unknown: left out of the median, the total is null
+        rows[1]['cost_usd'] = ''  # a blank cost is unknown: the median is withheld, the total is null
         cohort = self.cohorts(self.summarize(rows), 'repeat')[0]
-        self.assertAlmostEqual(cohort['conditions']['baseline']['median']['cost_usd'], 0.2)
+        base = cohort['conditions']['baseline']
+        self.assertNotIn('cost_usd', base['median'])  # not the one recorded run's 0.2
+        self.assertNotIn('cost_usd_per_confirmed_issue', base['median'])
+        self.assertEqual(base['median_unknown']['cost_usd'], '1 of 2 runs blank')
+        self.assertNotIn('cost_usd', cohort['difference_skills_minus_baseline'])
         self.assertIsNone(cohort['conditions']['baseline']['totals']['cost_usd'])
         self.assertIsNone(cohort['conditions']['baseline']['totals']['cost_usd_per_confirmed_issue'])
 

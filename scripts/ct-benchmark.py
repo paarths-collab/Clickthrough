@@ -19,7 +19,10 @@ not. Any other skills run is left out of the cohort's numbers and listed under
 excluded_runs with the reasons. A blank false_alarms means not checked: the
 run's precision and the false-alarm total stay unknown (null), never 0. Cost in
 dollars (cost_usd) is summarized beside tokens and minutes; a blank cost is
-unknown and makes a cost total null.
+unknown and makes a cost total null. When some runs of a condition leave
+false_alarms or cost_usd blank and others do not, the condition's median of that
+column (and of precision or cost per confirmed issue) is withheld and listed
+under median_unknown, not taken from the checked runs alone.
 """
 import argparse
 import csv
@@ -37,6 +40,9 @@ MEDIANS = ('minutes', 'tokens', 'cost_usd', 'false_alarms', 'found_with_evidence
 TOTALS = ('truth_total', 'found', 'missed', 'extra_real', 'human_help', 'minutes', 'tokens')
 # Totals that are unknown (null) when any run left them blank, rather than counting a blank as zero.
 KNOWN_TOTALS = ('false_alarms', 'cost_usd')
+# Medians that are withheld (listed under median_unknown) when any run of the condition left them
+# blank, so a median over only the checked runs is never shown as the condition's value.
+KNOWN_MEDIANS = ('false_alarms', 'precision', 'cost_usd', 'cost_usd_per_confirmed_issue')
 YES_NO = ('receipts', 'gate_ran')
 MIN_RUNS = 2
 
@@ -143,13 +149,17 @@ def run_metrics(row):
 
 def summarize_condition(rows, repeat):
     runs = [run_metrics(r) for r in rows]
-    medians = {}
+    medians, unknown = {}, {}
     for metric in (runs[0] if runs else {}):
         values = [r[metric] for r in runs if r[metric] is not None]
-        if values:
+        if metric in KNOWN_MEDIANS and values and len(values) < len(runs):
+            unknown[metric] = f'{len(runs) - len(values)} of {len(runs)} runs blank'
+        elif values:
             medians[metric] = median(values)
     summary = {'runs': len(rows), 'median': medians,
                'runs_without_confirmed_issue': sum(1 for r in runs if not r['confirmed_issues'])}
+    if unknown:
+        summary['median_unknown'] = unknown
     if repeat:
         summary['totals'] = totals(rows)
     return summary

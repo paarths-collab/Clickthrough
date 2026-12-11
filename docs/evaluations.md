@@ -44,7 +44,10 @@ comparable. It reports medians, cost per confirmed issue (tokens, minutes and
 of regressions caught and missed, false alarms, dollars and wrong verdicts. A
 blank `false_alarms` means the extra claims were not checked: precision and the
 false-alarm total are then unknown (null), not computed as if it were 0. A blank
-`cost_usd` is left out of the median and makes the dollar total null. First audits (`audit_index`
+`cost_usd` makes the dollar total null. When only some runs of a condition
+leave `false_alarms` or `cost_usd` blank, that condition's median of the column
+(and of precision or dollars per confirmed issue) is withheld and listed under
+`median_unknown`, rather than taken from the checked runs alone. First audits (`audit_index`
 1 or blank) and repeat audits are listed separately and never pooled.
 
 A skills run counts only when it shows that the treatment ran the procedure:
