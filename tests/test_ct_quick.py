@@ -202,8 +202,8 @@ class BadDayConfigTests(unittest.TestCase):
             {'action': 'delay_request', 'method': 'POST', 'path': '/items', 'ms': 2500},
             {'action': 'clear_faults'}, {'action': 'accessibility', 'impact': 'critical'}])
         self.assertEqual(len(data['flows'][0]['steps']), 8)
-        self.assertEqual(len(quick.read_config(ROOT / 'examples/bad-day/broken.json')['flows']), 8)
-        self.assertEqual(len(quick.read_config(ROOT / 'examples/bad-day/fixed.json')['flows']), 8)
+        self.assertEqual(len(quick.read_config(ROOT / 'examples/bad-day/broken.json')['flows']), 13)
+        self.assertEqual(len(quick.read_config(ROOT / 'examples/bad-day/fixed.json')['flows']), 13)
 
     def test_invalid_fault_and_accessibility_steps_are_rejected(self):
         bad = [
@@ -430,6 +430,76 @@ class FaultBookkeepingTests(unittest.TestCase):
         faults.step = 5
         faults.record({'kind': 'console', 'message': 'Save failed: HTTP 503', 'url': ''})
         self.assertEqual(faults.resolve()[0], [])
+
+    def delayed(self, abandon_after=None, **fault):
+        """Run one request through the real router with a delay_request declared. abandon_after: the number of waits
+        after which the page gives up on the request, as a page whose own timeout aborts its fetch."""
+        app = FakeApp()
+        faults, clocks = quick.Faults(), quick.Clocks()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        context, page = quick.open_actor(FakeBrowser(app), {'id': 'F001', 'steps': []}, Path(tmp.name), 'user', faults,
+                                         clocks, app.origin)
+        faults.step = 2
+        faults.declare(dict({'action': 'delay_request', 'method': 'POST', 'path': '/items', 'ms': 300}, **fault))
+        route = FakeRoute(FakeApp.origin + '/items', 'POST')
+        route.request.failure = None
+        waits = []
+
+        def wait_for_timeout(ms):
+            waits.append(ms)
+            if abandon_after is not None and len(waits) >= abandon_after and route.request.failure is None:
+                route.request.failure = 'net::ERR_ABORTED'
+                faults.record({'kind': 'console', 'message': 'Save failed: no answer in time', 'url': ''})
+                faults.record({'kind': 'network', 'url': route.request.url, 'message': 'net::ERR_ABORTED'}, route.request)
+        page.wait_for_timeout, page.is_closed = wait_for_timeout, lambda: False
+        faults.step = 3
+        context.route_handler(route)
+        return route, faults, waits
+
+    def test_a_delayed_request_the_page_gives_up_on_is_a_timeout_caused_by_the_fault(self):
+        # The page's own timeout aborts the held request (items 26): it is not sent on, the route is settled, and the
+        # abort and the app's own message are traced to the fault instead of failing the flow as unexpected errors.
+        route, faults, waits = self.delayed(abandon_after=2, expect_errors=['Save failed'])
+        self.assertEqual(route.outcome, 'aborted')
+        self.assertEqual(len(waits), 2)                     # stopped waiting as soon as the page gave up
+        unexpected, unused = faults.resolve()
+        self.assertEqual((unexpected, unused), ([], []))
+        self.assertEqual([e.get('expected_by') for e in faults.events if e['kind'] in ('console', 'network')], [1, 1])
+        # Without expect_errors the app's own message is still an unexpected error; the abort itself is not.
+        route, faults, _ = self.delayed(abandon_after=1)
+        self.assertEqual([e['kind'] for e in faults.resolve()[0]], ['console'])
+
+    def test_a_delayed_request_the_page_waits_for_is_sent_on_after_the_delay(self):
+        route, faults, waits = self.delayed(ms=250)
+        self.assertEqual(route.outcome, 'continued')
+        self.assertGreaterEqual(len(waits), 3)              # held for the whole delay, in short waits
+        self.assertEqual(faults.resolve(), ([], []))
+        self.assertEqual(faults.summary()[0]['hits'], 1)
+
+    def test_a_delayed_request_sent_on_that_then_fails_is_still_unexpected(self):
+        # The delay ended and the request reached the server, which then reset the connection: that failure is not
+        # caused by the delay, so it fails the flow as it did before delay_request traced abandoned requests.
+        route, faults, _ = self.delayed(ms=50, expect_errors=['Save failed'])
+        self.assertEqual(route.outcome, 'continued')
+        faults.record({'kind': 'network', 'url': route.request.url, 'message': 'net::ERR_CONNECTION_RESET'},
+                      route.request)
+        unexpected, _ = faults.resolve()
+        self.assertEqual([(e['kind'], e['message']) for e in unexpected], [('network', 'net::ERR_CONNECTION_RESET')])
+
+    def test_delay_request_accepts_expect_errors(self):
+        data = read_steps([{'action': 'goto', 'path': '/'},
+                           {'action': 'delay_request', 'method': 'POST', 'path': '/items', 'ms': 4000, 'times': 1,
+                            'expect_errors': ['Save failed']},
+                           {'action': 'count', 'selector': 'li', 'value': 1}])
+        self.assertEqual(data['flows'][0]['steps'][1]['expect_errors'], ['Save failed'])
+
+    def test_delay_request_expect_errors_follow_the_shared_length_rule(self):
+        # Not a delay_request rule: every expect_errors string must be at least 6 characters, for every fault.
+        with self.assertRaises(ValueError):
+            read_steps([{'action': 'goto', 'path': '/'},
+                        {'action': 'delay_request', 'method': 'POST', 'path': '/items', 'ms': 10, 'expect_errors': ['e']},
+                        {'action': 'count', 'selector': 'li', 'value': 1}])
 
     def test_invalid_error_response_fields_are_rejected(self):
         base = {'action': 'error_response', 'method': 'POST', 'path': '/items', 'status': 503}

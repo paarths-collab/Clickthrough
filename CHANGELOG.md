@@ -550,6 +550,14 @@ configuration error, and a used-up fault no longer excuses errors after the app
 recovered. The quickstart gains bad-day recipes. With `CI` set, `scripts/verify`
 fails when any step did not run.
 
+In the quick check, `delay_request` accepts `expect_errors`, and a request the page
+gives up on while it is held (its own client timeout) is traced to the fault and
+not sent on, so a timeout scenario no longer fails as an unexpected error. The
+bad-day demo grows from 8 to 13 flows: invite flows whose email and webhook go to
+a `ct-double.py` the app starts check a double submit, a provider answering 429
+then 200, a request failed before it reaches the server, a client timeout and an
+app restart, counting outbound requests at the double.
+
 Change-aware selection follows imports (JS/TS and Python) from a changed file
 to the surfaces that use it, and `ct-affected.py --since-receipts` compares
 each flow against the product its last receipt ran on instead of a ref you
