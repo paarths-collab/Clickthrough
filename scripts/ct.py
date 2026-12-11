@@ -4,19 +4,47 @@
 Commands execute only when explicitly supplied to `run -- ...`. `record` writes
 a receipt for a walk an agent did with its own tools; it executes nothing.
 """
+import os
+import sys
+
+
+def _no_bytecode_in_project(argv):
+    """Keep this process from writing compiled bytecode into the project. An inherited PYTHONPYCACHEPREFIX (or
+    -X pycache_prefix) that resolves inside the project would make every import below, and any later one, write a
+    .pyc file there: the product fingerprint changes under the run, which then aborts as stale. Then nothing is
+    written (sys.dont_write_bytecode) and the variable is taken out of the environment programs started from here
+    inherit (a test still gets the run's own folder). Runs before any other import; `--project` is read as main does."""
+    prefix = sys.pycache_prefix
+    if not prefix:
+        return False
+    project = '.'
+    for index, arg in enumerate(argv):
+        if arg == '--project' and index + 1 < len(argv):
+            project = argv[index + 1]
+        elif arg.startswith('--project='):
+            project = arg.split('=', 1)[1]
+        elif arg == '--':  # the test command follows
+            break
+    project, prefix = os.path.realpath(project), os.path.realpath(prefix)
+    if os.path.commonpath([project, prefix]) != project:
+        return False
+    sys.dont_write_bytecode = True
+    os.environ.pop('PYTHONPYCACHEPREFIX', None)
+    return True
+
+
+_no_bytecode_in_project(sys.argv[1:])
 import argparse
 import atexit
 import contextlib
 import signal
 from datetime import datetime, timezone
 import json
-import os
 import re
 from pathlib import Path
 import shlex
 import shutil
 import subprocess
-import sys
 import tempfile
 import uuid
 try:
