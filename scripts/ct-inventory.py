@@ -183,6 +183,11 @@ An OpenAPI / Swagger document is told by a top-level `openapi` or `swagger` key 
 is in the file (a UTF-8 BOM is ignored; a JSON file over the size limit is searched for the key
 as text, so a nested occurrence counts too). A code file over the size limit, and a JSON or
 YAML file over MAX_STREAM, is reported as "file exceeds scan size limit".
+Comments are skipped before routes are read; in JavaScript and TypeScript a regular expression
+literal such as /\\/*$/ is not taken for a comment. A "/*" whose end cannot be told (never closed,
+right after a backslash, or followed on a later line by another "/*" before any "*/") is read as a
+comment only to the end of its line and reported as could not determine, so it never hides the
+rest of the file.
 
 --json output is in a stable order (two scans of the same tree are byte-identical)
 and carries `items_sha256` and `items_count`: the digest and number of the non-test
@@ -418,8 +423,82 @@ def skip_string(text, i):
     return min(j + 1, n)
 
 
-def blank_comments(text):
-    """Comments replaced by spaces: line numbers stay valid and commented-out routes vanish."""
+# Words after which a "/" starts a JavaScript regular expression instead of dividing.
+REGEX_AFTER = {"return", "typeof", "case", "do", "else", "in", "of", "new", "delete", "void", "instanceof",
+               "throw", "yield", "await"}
+
+
+def regex_end(code, text, i):
+    """Index just past the JavaScript regular expression literal that starts at text[i], or None when that "/" is
+    something else. `code` is the text as a list, comments before i blanked. A literal never spans lines."""
+    k = i - 1
+    while k >= 0 and code[k].isspace():
+        k -= 1
+    c = code[k] if k >= 0 else "("
+    word = lambda ch: ch.isalnum() or ch in "_$"
+    if word(c):
+        m = k
+        while m >= 0 and word(code[m]):
+            m -= 1
+        if "".join(code[m + 1:k + 1]) not in REGEX_AFTER or m >= 0 and code[m] == ".":
+            return None
+    elif c == ">":
+        if code[k - 1] != "=":  # an arrow; a plain ">" ends a JSX tag
+            return None
+    elif c == "}":  # a statement after a block; `{...props} />` closes a tag
+        if text[i + 1:i + 2] == ">" or "".join(code[text.rfind("\n", 0, i) + 1:i]).strip():
+            return None
+    elif c == "!":  # `!/x/.test(s)`, not TypeScript's `total! / 2`
+        if k and (word(code[k - 1]) or code[k - 1] in ")]"):
+            return None
+    elif c in "+-":
+        if k and code[k - 1] == c:  # i++ / 2
+            return None
+    elif c not in "(,=:[&|?{;*%~^":
+        return None
+    j, n, in_class = i + 1, len(text), False
+    while j < n and text[j] != "\n":
+        if text[j] == "\\":
+            j += 2
+            continue
+        if in_class:
+            in_class = text[j] != "]"
+        elif text[j] == "[":
+            in_class = True
+        elif text[j] == "/":
+            return None if text[j + 1:j + 2] == "*" else j + 1
+        j += 1
+    return None
+
+
+def comment_opener_undecided(text, i, j):
+    """Why the "/*" at text[i], whose first "*/" is at text[j], may not open a comment in JavaScript, or None.
+
+    Backslash before it: it sits inside a regular expression literal that regex_end could not delimit.
+    Another "/*" on a later line, after a space or at the line start, before the first "*/": the first
+    "/*" more likely belongs to a regular expression (or is stray) than spans those lines."""
+    if i and text[i - 1] == "\\":
+        return 'whether this "/" starts a regular expression or a comment'
+    eol = text.find("\n", i)
+    if eol < 0 or j >= 0 and j < eol:
+        return None
+    k = text.find("/*", eol, j if j >= 0 else len(text))
+    while k >= 0:
+        if text[k - 1].isspace():
+            return f'whether this "/*" opens a comment: another "/*" opens on line {text.count(chr(10), 0, k) + 1} before it closes'
+        k = text.find("/*", k + 2, j if j >= 0 else len(text))
+    return None
+
+
+def blank_comments(text, regex=False, notes=None):
+    """Comments replaced by spaces: line numbers stay valid and commented-out routes vanish.
+
+    With regex=True (JavaScript and TypeScript) a regular expression literal is stepped over, so the "/*" in
+    /\\/*$/ does not open a comment, and its quotes and brackets are masked for the readers that count them.
+    A "/*" whose comment cannot be told for sure is blanked only to the end of its line, never to the end of
+    the file, and (offset, reason) is added to `notes`: one that is never closed, and with regex=True one
+    right after a backslash or one that would swallow a later "/*" opener on another line.
+    """
     out, i, n = list(text), 0, len(text)
     while i < n:
         if text[i] in "'\"`":
@@ -430,9 +509,25 @@ def blank_comments(text):
             j = n if j < 0 else j
         elif text.startswith("/*", i):
             j = text.find("*/", i + 2)
-            j = n if j < 0 else j + 2
+            why = comment_opener_undecided(text, i, j) if regex else None
+            if j < 0 and not why:
+                why = 'where the comment that this "/*" opens ends: it is never closed'
+            if why:
+                if notes is not None:
+                    notes.append((i, why + "; only the rest of this line is read as a comment"))
+                j = text.find("\n", i)
+                j = n if j < 0 else j
+            else:
+                j += 2
         else:
-            i += 1
+            end = regex_end(out, text, i) if regex and text[i] == "/" else None
+            if end:
+                for k in range(i + 1, end - 1):
+                    if out[k] in "'\"`(){}[]":
+                        out[k] = "_"
+                i = end
+            else:
+                i += 1
             continue
         for k in range(i, j):
             if out[k] != "\n":
@@ -2219,8 +2314,10 @@ def scan(root, diagnostics=None, state=None, step=None):
                     add_api_items(found, seen, diagnostics, rel, is_test, text,
                                   [lambda t: ([(what, default.start() if default else 0)], [])])
             if ext in JS_EXT:
-                masked = blank_comments(text)
-                readers = [graphql_items, trpc_items, action_items, ws_items] + ([js_items] if ext in JS_ROUTE_EXT else [])
+                undecided = []
+                masked = blank_comments(text, regex=True, notes=undecided)
+                readers = [lambda t: ([], undecided), graphql_items, trpc_items, action_items, ws_items] + (
+                    [js_items] if ext in JS_ROUTE_EXT else [])
                 add_api_items(found, seen, diagnostics, rel, is_test, masked, readers)
                 if ext in CLIENT_EXT and (ROUTER_IMPORT.search(masked) or NAVIGATION_IMPORT.search(masked)):
                     client[rel.replace(os.sep, "/")] = (is_test, masked) + client_routes(masked)

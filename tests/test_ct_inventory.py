@@ -190,6 +190,54 @@ class TestNamesThatOnlyLookLikeTests(unittest.TestCase):
         self.assertEqual(what, ["/ab-test", "POST /deposit", "POST /edit"])
 
 
+class TestRegexLiterals(unittest.TestCase):
+    ROUTES = "app.get('/hello', h)\napp.delete('/users/:id', h)\n"
+
+    def test_a_regex_that_looks_like_a_comment_hides_no_later_route(self):
+        for line in (r"const trim = s => s.replace(/\/*$/, '')", r"url = path.replace(/^\/*/, '/')",
+                     r"if (!/[/*]/.test(p)) { }", r"const t = s => /`/.test(s)", "function f(s) { return /\\/*x/.test(s) }",
+                     "const never = 'closed' /* unterminated"):
+            with self.subTest(line=line):
+                text = inventory.blank_comments(line + "\n" + self.ROUTES + "/* last */\n", regex=True)
+                self.assertEqual([what for what, _ in inventory.js_items("const app = express()\n" + text)[0]],
+                                 ["GET /hello", "DELETE /users/:id"])
+
+    def test_comments_after_a_division_or_a_jsx_tag_are_still_blanked(self):
+        for line in ("a = b / 2 // gone", "i++ / 2 // gone", "n = (a) / 2 /* gone */", "x! / 2 // gone",
+                     "<A {...p} /> {/* gone */} </A>", "<A n={1}\n/> {/* gone */}", "<p>{a} / {b}</p> {/* gone */}",
+                     r"const u = /https?:\/\//; keep() // gone", "return n / 2 // gone"):
+            with self.subTest(line=line):
+                text = inventory.blank_comments(line, regex=True)
+                self.assertNotIn("gone", text)
+                self.assertEqual(text.count("keep()"), line.count("keep()"))
+
+    def test_the_scan_lists_the_routes_after_the_regex(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "server.js"), "w") as handle:
+                handle.write("const app = express()\nconst trim = s => s.replace(/\\/*$/, '')\n" + self.ROUTES)
+            self.assertEqual([i["what"] for i in run(tmp) if i["kind"] == "route"], ["DELETE /users/:id", "GET /hello"])
+
+    def test_an_undecided_comment_is_a_scan_limit_and_hides_no_later_route(self):
+        # Audit items 4, 55: when it cannot tell where a "/*" comment ends, the scan says so and reads on.
+        for first in ("const never = 'closed' /* unterminated\n", "const never = 'closed' /* never closed at all\n",
+                      "if (ok) /\\/*$/.test(s)\n"):
+            last = "" if "at all" in first else "/* last */\n"
+            with self.subTest(first=first):
+                items, notes = scan_project({"server.js": "const app = express()\n" + first + self.ROUTES + last})
+                self.assertEqual({what for kind, what in items if kind == "route"}, {"GET /hello", "DELETE /users/:id"})
+                self.assertEqual([n["path"] for n in notes], ["server.js:2"], notes)
+                self.assertIn("only the rest of this line", notes[0]["reason"])
+
+    def test_an_ordinary_block_comment_is_blanked_without_a_scan_limit(self):
+        text = ("const app = express()\n/**\n * Serves /static/* files.\n * app.get('/old', h)\n */\n"
+                "/* app.post('/gone', h)\n */\n" + self.ROUTES + "x = 1 /* a */ /* b */\n")
+        notes = []
+        masked = inventory.blank_comments(text, regex=True, notes=notes)
+        self.assertEqual(notes, [])
+        self.assertEqual([what for what, _ in inventory.js_items(masked)[0]], ["GET /hello", "DELETE /users/:id"])
+        self.assertEqual(masked.count("\n"), text.count("\n"))
+
+
 class TestClientRouters(unittest.TestCase):
     def test_react_router_jsx_nested_routes(self):
         items, notes = scan_project({
