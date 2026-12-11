@@ -258,6 +258,69 @@ class HangupTest(unittest.TestCase):
                     os.kill(pid, signal.SIGKILL)
 
 
+# Starts a helper process in its own process group, writes both pids outside the project (so the
+# project, and the receipts that bind it, stay untouched), then hangs.
+HANGING_TEST = '''
+import os, subprocess, sys, time
+from pathlib import Path
+helper = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])
+Path(os.environ['CT_FIXTURE_PIDS']).write_text('%d %d' % (os.getpid(), helper.pid))
+time.sleep(60)
+'''
+
+
+class InterruptResumeTest(unittest.TestCase):
+    """Item 66: Ctrl-C (SIGINT) during `ct.py run`, then `ct.py resume` picks the audit up where it was."""
+
+    def test_sigint_records_nothing_keeps_the_registry_and_resume_lists_the_flow_next(self):
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as outside:
+            run_id = make_project(tmp, [('F001', {}), ('F002', {'test_file': 'clickthrough-tests/H.py'})])
+            (Path(tmp) / 'clickthrough-tests/H.py').write_text(HANGING_TEST)
+            out = run_flow(tmp, run_id, 'F001')
+            self.assertEqual(out.returncode, 0, out.stderr)
+            before = call(tmp, 'resume')
+            self.assertEqual(before.returncode, 0, before.stderr)
+            self.assertEqual(json.loads(before.stdout)['next_flows'], ['F002'])
+            registry_before = (Path(tmp) / '.clickthrough/flows.yaml').read_bytes()
+            receipts_before = sorted(receipts(tmp))
+            pid_file = Path(outside) / 'pids'
+            process = subprocess.Popen([sys.executable, CT, 'run', '--flow', 'F002', '--run-id', run_id, '--target', 'local',
+                                        '--environment', 'fixture', '--update', '--', sys.executable, 'clickthrough-tests/H.py'],
+                                       cwd=tmp, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                       env={**os.environ, 'CT_FIXTURE_PIDS': str(pid_file)})
+            pids = []
+            try:
+                deadline = time.time() + 30
+                while not (pid_file.exists() and pid_file.read_text()) and time.time() < deadline:
+                    time.sleep(0.05)
+                pids = [int(p) for p in pid_file.read_text().split()]
+                self.assertTrue(all(alive(p) for p in pids))
+                process.send_signal(signal.SIGINT)
+                stdout, stderr = process.communicate(timeout=30)
+                self.assertEqual(process.returncode, 130, stderr)
+                self.assertIn('Clickthrough: interrupted; no result recorded', stderr)
+                self.assertEqual(stdout, '')
+                deadline = time.time() + 5
+                while any(alive(p) for p in pids) and time.time() < deadline:
+                    time.sleep(0.05)
+                self.assertEqual([p for p in pids if alive(p)], [], 'a test process survived the interrupt')
+                self.assertEqual((Path(tmp) / '.clickthrough/flows.yaml').read_bytes(), registry_before)
+                self.assertEqual(sorted(receipts(tmp)), receipts_before)
+                after = call(tmp, 'resume')
+                self.assertEqual(after.returncode, 0, after.stderr)
+                summary = json.loads(after.stdout)
+                self.assertEqual(summary['next_flows'], ['F002'])
+                self.assertEqual(summary['stale_flows'], [])   # the earlier pass is still trusted
+                self.assertEqual(summary['untrusted_passes'], {})
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                    process.communicate()
+                for p in pids:
+                    if alive(p):
+                        os.kill(p, signal.SIGKILL)
+
+
 class StatusCostTest(unittest.TestCase):
     """status, resume and recheck read the registry and hash the test helpers once, not once per flow."""
 
