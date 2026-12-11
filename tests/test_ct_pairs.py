@@ -351,5 +351,140 @@ class CtPairsTest(unittest.TestCase):
         self.assertEqual(result.stdout, json.dumps(expected, indent=2) + "\n")
 
 
+    # `exclude`: combinations that cannot exist (an anonymous user has no paid plan).
+    ROLE_PLAN = {"role": ["anonymous", "member", "owner"], "plan": ["free", "paid"], "device": ["web", "mobile"]}
+    ANON_PAID = "exclude:\n  - {role: anonymous, plan: paid}\n"
+
+    def assert_no_anonymous_paid(self, chosen):
+        self.assertFalse([c for c in chosen if c["role"] == "anonymous" and c["plan"] == "paid"], chosen)
+
+    def assert_possible_pairs_covered(self, chosen):
+        for a, b in itertools.combinations(self.ROLE_PLAN, 2):
+            for va, vb in itertools.product(self.ROLE_PLAN[a], self.ROLE_PLAN[b]):
+                if {a: va, b: vb} == {"role": "anonymous", "plan": "paid"}:
+                    continue
+                self.assertTrue(any(c[a] == va and c[b] == vb for c in chosen), f"{a}={va}, {b}={vb}")
+
+    def test_exclude_keeps_impossible_rows_out_of_pairwise(self):
+        result = self.run_script(card_text(self.ROLE_PLAN) + self.ANON_PAID)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertEqual((report["possible"], report["excluded"]), (10, 2))
+        self.assertEqual(report["count"], len(report["chosen"]))
+        self.assert_no_anonymous_paid(report["chosen"])
+        self.assert_possible_pairs_covered(report["chosen"])
+
+    def test_exclude_keeps_impossible_rows_out_of_all(self):
+        result = self.run_script(card_text(self.ROLE_PLAN) + self.ANON_PAID, "--all")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertEqual((report["possible"], report["excluded"], report["count"]), (10, 2, 10))
+        self.assert_no_anonymous_paid(report["chosen"])
+        self.assertEqual(len({json.dumps(c, sort_keys=True) for c in report["chosen"]}), 10)
+
+    def test_exclude_counts_overlapping_and_single_value_entries(self):
+        text = card_text(self.ROLE_PLAN) + (
+            "exclude:\n  - {role: anonymous, plan: paid}\n  - {role: anonymous, plan: paid, device: web}\n"
+            "  - {device: mobile, plan: paid}\n")
+        result = self.run_script(text, "--all")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(result.stdout)
+        expected = [c for c in itertools.product(*self.ROLE_PLAN.values())
+                    if c[:2] != ("anonymous", "paid") and c[1:] != ("paid", "mobile")]
+        self.assertEqual(report["possible"], len(expected))
+        self.assertEqual(report["excluded"], 12 - len(expected))
+        self.assertEqual([tuple(c.values()) for c in report["chosen"]], expected)
+
+    def test_exclude_drops_pairs_no_allowed_row_contains(self):
+        # Every plan is ruled out for anonymous, so no row may hold role=anonymous at all.
+        dims = {"role": ["anonymous", "member"], "plan": ["free", "paid"], "device": ["web", "mobile"]}
+        text = card_text(dims) + "exclude:\n  - {role: anonymous, plan: free}\n  - {role: anonymous, plan: paid}\n"
+        report = json.loads(self.run_script(text).stdout)
+        self.assertEqual(report["possible"], 4)
+        self.assertFalse([c for c in report["chosen"] if c["role"] == "anonymous"])
+        check = self.run_script(text + "selection:\n  possible: 4\n" + f"cases: {json.dumps(self.cases_for(report))}\n",
+                                "--check")
+        self.assertEqual(check.returncode, 0, check.stderr)
+        self.assertEqual(json.loads(check.stdout)["check"]["uncovered"], [])
+
+    def test_exclude_rejecting_everything_is_an_error(self):
+        dims = {"role": ["anonymous"], "plan": ["paid"]}
+        self.assert_input_error(card_text(dims) + "exclude:\n  - {role: anonymous}\n",
+                                "rule out every combination")
+
+    def cases_for(self, report):
+        return [{"id": f"S001-C{n:02d}", "values": combo} for n, combo in enumerate(report["chosen"], 1)]
+
+    def test_check_does_not_ask_for_excluded_pairs(self):
+        report = json.loads(self.run_script(card_text(self.ROLE_PLAN) + self.ANON_PAID).stdout)
+        text = self.check_card(self.ROLE_PLAN, self.cases_for(report), 10) + self.ANON_PAID
+        result = self.run_script(text, "--check")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        check = json.loads(result.stdout)["check"]
+        self.assertEqual(check["uncovered"], [])
+        self.assertTrue(check["possible_matches"])
+        self.assertEqual(check["impossible_cases"], [])
+        self.assertEqual(result.stderr, "")
+
+    def test_check_all_does_not_ask_for_excluded_combinations(self):
+        report = json.loads(self.run_script(card_text(self.ROLE_PLAN) + self.ANON_PAID, "--all").stdout)
+        text = self.check_card(self.ROLE_PLAN, self.cases_for(report), 10) + self.ANON_PAID
+        result = self.run_script(text, "--all", "--check")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["check"]["uncovered"], [])
+
+    def test_check_with_exclude_still_reports_real_gaps_and_full_product_possible(self):
+        cases = [{"id": "S001-C01", "values": {"role": "anonymous", "plan": "free", "device": "web"}}]
+        result = self.run_script(self.check_card(self.ROLE_PLAN, cases, 12) + self.ANON_PAID, "--check")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        check = json.loads(result.stdout)["check"]
+        self.assertFalse(check["possible_matches"])
+        self.assertIn("selection.possible is 12, the dimensions less the 'exclude' entries give 10", result.stderr)
+        self.assertNotIn({"role": "anonymous", "plan": "paid"}, check["uncovered"])
+        self.assertIn({"role": "member", "plan": "paid"}, check["uncovered"])
+
+    def test_check_flags_cases_that_name_excluded_values(self):
+        report = json.loads(self.run_script(card_text(self.ROLE_PLAN) + self.ANON_PAID).stdout)
+        cases = self.cases_for(report) + [{"id": "S001-C99", "values": {"role": "anonymous", "plan": "paid"}}]
+        result = self.run_script(self.check_card(self.ROLE_PLAN, cases, 10) + self.ANON_PAID, "--check")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["check"]["impossible_cases"], ["S001-C99"])
+        self.assertIn("case(s) S001-C99 name values that 'exclude' rules out", result.stderr)
+
+    def test_exclude_input_errors(self):
+        base = card_text(self.ROLE_PLAN)
+        for exclude, message in (
+            ("exclude: {role: anonymous}\n", "'exclude' must be a list"),
+            ("exclude: [anonymous]\n", "exclude #1 must be a non-empty"),
+            ("exclude: [{}]\n", "exclude #1 must be a non-empty"),
+            ("exclude:\n  - {role: anonymous}\n  - {colour: red}\n", "exclude #2: colour is not a dimension of the card"),
+            ("exclude: [{role: admin, plan: paid}]\n", "exclude #1: role=admin is not a value of dimension 'role'"),
+            ("exclude: [{role: [anonymous, member]}]\n", "is not a value of dimension 'role'"),
+        ):
+            for args in ((), ("--all",), ("--check",)):
+                result = self.run_script(base + exclude, *args)
+                self.assertNotEqual(result.returncode, 0, exclude)
+                self.assertIn(message, result.stderr, exclude)
+                self.assertEqual(result.stdout, "")
+
+    def test_exclude_naming_a_dimension_twice_is_an_error(self):
+        text = 'dimensions:\n  1: [a, b]\n  x: [c, d]\nexclude: [{1: a, "1": b}]\n'
+        self.assert_input_error(text, "exclude #1: dimension '1' is named twice")
+
+    def test_exclude_value_comparison_is_type_aware(self):
+        text = 'dimensions:\n  flag: ["true", "false"]\n  role: [a, b]\nexclude: [{flag: true}]\n'
+        result = self.run_script(text)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("exclude #1: flag=True is not a value of dimension 'flag'", result.stderr)
+
+    def test_exclude_on_a_single_dimension_removes_the_value(self):
+        text = "dimensions:\n  role: [anonymous, member, owner]\nexclude: [{role: member}]\n"
+        report = json.loads(self.run_script(text).stdout)
+        self.assertEqual([c["role"] for c in report["chosen"]], ["anonymous", "owner"])
+        self.assertEqual((report["possible"], report["excluded"]), (2, 1))
+        check = self.run_script(text + 'cases: [{id: C1, values: {role: anonymous}}]\n', "--check")
+        self.assertEqual(json.loads(check.stdout)["check"]["uncovered"], [{"role": "owner"}])
+
+
 if __name__ == "__main__":
     unittest.main()

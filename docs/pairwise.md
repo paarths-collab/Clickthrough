@@ -13,9 +13,12 @@ python3 .clickthrough/bin/ct-pairs.py .clickthrough/cases/S001.yaml --check  # v
 
 Needs Python 3 and PyYAML (`pip install pyyaml`).
 
-The output has five fields:
+The output has five fields (six when the card has `exclude`):
 
-- `possible`: the number of full combinations (the product of the value counts).
+- `possible`: the number of full combinations (the product of the value
+  counts), less the ones `exclude` rules out.
+- `excluded`: only when the card has an `exclude` list. How many full
+  combinations it rules out, so `possible + excluded` is the full product.
 - `mode`: `pairwise` or `all`.
 - `count`: how many combinations were chosen.
 - `warnings`: a list of strings, empty when there is nothing to flag. Each
@@ -26,8 +29,8 @@ Default mode is a deterministic greedy set in which every value of every
 dimension appears with every value of every other dimension in at least one
 chosen combination. The same card always gives the same output.
 
-`--all` lists every combination. It refuses with an error when the full product
-is above 10,000; use the default mode for larger cards.
+`--all` lists every combination. It refuses with an error when `possible` is
+above 10,000; use the default mode for larger cards.
 
 A card with a single dimension returns each of its values once.
 
@@ -37,6 +40,48 @@ mapping), and reports which dimension is wrong. It also rejects two dimension
 names that are the same once written as text, such as `1` and `"1"`, or `true`
 and `"True"`. Output is keyed by the text form of each name, so such a pair would
 silently drop one dimension.
+
+## Combinations that cannot exist (exclude)
+
+Some combinations cannot happen in the product: an anonymous user has no paid
+plan. List them in the card's optional `exclude`. Each entry is a partial
+`{dimension: value}` mapping, and any combination that matches every key of an
+entry is impossible:
+
+```yaml
+dimensions:
+  role: [anonymous, member, owner]
+  plan: [free, paid]
+  device: [web, mobile]
+exclude:
+  - {role: anonymous, plan: paid}   # every device
+selection:
+  possible: 10                      # 12 combinations, 2 ruled out
+```
+
+With `exclude`:
+
+- No chosen combination, in either mode, matches an entry.
+- `possible` counts only the combinations left, and `excluded` counts the
+  ones removed. `--all` lists exactly the `possible` combinations.
+- The default mode only asks for pairs some allowed combination contains. A
+  pair is dropped when an entry names it directly (`role=anonymous`,
+  `plan=paid` above), and also when entries together leave it no allowed
+  combination (ruling out `anonymous` with every plan drops every pair with
+  `role=anonymous`). Every other pair is still covered.
+- An entry with one key removes that value entirely.
+- `--check` compares `selection.possible` with the number left, and does not
+  list ruled-out pairs or combinations as uncovered. It also adds
+  `impossible_cases` to the `check` field: the ids of cases whose `values`
+  no allowed combination contains. Any such case fails the check.
+
+`exclude` must be a list of non-empty mappings. A key that is not a dimension,
+a dimension named twice in one entry, or a value that is not one of that
+dimension's values (compared by type, as for `values`) is an error that names
+the entry. So is an `exclude` that leaves no combination at all.
+
+Write down why each entry is impossible (a comment is enough). An entry that
+removes something the product can actually reach hides it from every test.
 
 ## Quote words YAML reads as booleans
 
@@ -90,12 +135,14 @@ python3 .clickthrough/bin/ct-pairs.py .clickthrough/cases/S001.yaml --all --chec
   value is one of that dimension's values. A YAML `true` is not the string
   `"true"`. Any violation is an error that names the case, dimension and value.
 - `cases`, when present, is a list of mappings.
-- `selection.possible` equals the product of the value counts. A missing or
-  non-integer `selection.possible` does not match.
+- `selection.possible` equals the product of the value counts, less what
+  `exclude` rules out. A missing or non-integer `selection.possible` does
+  not match.
 - Every pair is covered by some case. A case covers a pair when its `values`
   names both. With `--all`, every full combination must be covered, and a case
   covers one only when its `values` names every dimension. A card with one
-  dimension needs every value covered.
+  dimension needs every value covered. Pairs and combinations that `exclude`
+  rules out are not needed.
 
 The `check` field has three keys:
 
@@ -107,8 +154,10 @@ The `check` field has three keys:
   fail the check by themselves; the pairs they would have covered show up in
   `uncovered`.
 
-The exit code is 1 when `uncovered` is not empty or `possible_matches` is
-`false`, and 0 otherwise. Each problem is also printed to stderr. Input errors
+With `exclude`, the `check` field also has `impossible_cases` (see above).
+
+The exit code is 1 when `uncovered` is not empty, `possible_matches` is
+`false` or `impossible_cases` is not empty, and 0 otherwise. Each problem is also printed to stderr. Input errors
 exit 1 with no JSON. Without `--check`, the output is the same as before.
 
 A passing check says the recorded cases name values that cover every pair. It

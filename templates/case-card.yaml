@@ -10,6 +10,8 @@ purpose: "What this component or workflow does"
 dimensions:
   role: [owner, member, other_tenant]
   state: [empty, populated]
+# exclude:                                  # optional: combinations that cannot exist, with the reason
+#   - {role: other_tenant, state: empty}    # e.g. "another tenant never sees an empty list" (docs/pairwise.md)
 selection:
   possible: 6
   chosen: 6
