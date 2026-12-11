@@ -103,6 +103,7 @@ Results per fault and flow:
 | `not_checked` | the test said it could not check: a quick-check run (`ct.py check`, also with `--project DIR` before `check` or inside a shell wrapper such as `bash -c`) that exited 2, or every failed assertion marked `outcome: not_checked`, whether or not the control recorded it. Neither caught nor missed |
 | `unrepeatable` | it failed once, then passed or timed out on the repeat; neither caught nor missed |
 | `missed` | with the fault planted, the test exited 0 and recorded no failed assertion |
+| `cannot_tell` | the test exited 0 and recorded no failed assertion, but it may never have run the planted fault. Either ct-mutate found the test's Python interpreter but could not ask it where it imports from (always `cannot_tell`; the `python3` and `python` on `PATH` are not asked instead), or the command names no Python interpreter ct-mutate can follow and the `python3` or `python` on `PATH` loads code from the original project. Neither caught nor missed; `warnings` says why (see "Code loaded from the original project") |
 | `not_applied` | the fault could not be planted; the test was not run |
 | `timed_out` | the test did not finish in time; neither caught nor missed |
 
@@ -130,8 +131,8 @@ control result, the exit code (and `repeat_exit_code` when the test was run
 again) and whether the flow was expected to catch the fault. `warnings` lists
 anything that weakens the results, such as linked dependency folders. Exit
 codes: 0 when every expected flow caught every fault; 1 when an expected flow
-missed, was caught without assertion, not checked, unrepeatable, timed out or a
-fault did not apply; 2 when there are
+missed, was caught without assertion, not checked, could not tell, unrepeatable,
+timed out or a fault did not apply; 2 when there are
 no usable results (invalid input, a failed control, the original changed, or the
 test would load code from the original project).
 
@@ -157,9 +158,54 @@ dependency folder the test can reach (linked ones, and any project virtualenv or
   project outside that folder.
 
 It also refuses a `PATH` entry or an absolute test command inside the project
-that is not a dependency folder. Any of these stops the run with exit 2 and
-names the file. Install the product non-editably, use an environment outside the
-project, or have the test import the product from its working directory.
+that is not a dependency folder. See the next section for the test interpreter
+itself.
+
+## Code loaded from the original project
+
+The test interpreter can also be a virtualenv outside the project in which the
+product was installed with `pip install -e`. Its `.pth` file or `__editable__`
+finder points into the original project, so the test imports the original
+product, never the copy with the fault, and every fault would be `missed`.
+Before running anything, ct-mutate finds the Python interpreter the test
+command runs: a `python…` executable (looked up on `PATH` as the test run
+looks it up), the same after `env NAME=VALUE`, or a script whose `#!` line runs
+Python, such as a virtualenv's `pytest`. It asks that interpreter, in the
+environment the test gets, for its site folders and import path, and looks
+there for `.pth` and `.egg-link` files, `__editable__` finders and links that
+resolve into the project, and for import-path entries inside the project
+(dependency folders inside the project are checked as described above).
+
+Any of these, and any of the cases in the previous section, stops the run with
+exit 2 and names the file. What works:
+
+- remove the product from that environment (`python3 -m pip uninstall
+  <package>`), or use a virtualenv that does not have it installed, and have the
+  test import the product from its working directory, which is the copy: for
+  example `python3 -m pytest` run from the project root (which puts the working
+  directory on the import path), or `env PYTHONPATH=src` before the test
+  command for a `src` layout;
+- for a `PATH` entry or test command inside the project, take project folders
+  off `PATH` and name the command by a relative path, so it runs from the copy.
+
+A regular, non-editable install (`pip install .`) does not help: the test then
+loads the installed copy from site-packages, which has no planted fault either.
+
+When ct-mutate finds the test interpreter but cannot ask it (running it with
+`-c` in the test's environment does not print its site folders), it cannot rule
+out an editable install there. The run goes ahead, a warning says so, and every
+result that would be `missed` is reported as `cannot_tell`, whatever the
+`python3` and `python` on `PATH` load: the test does not use them, so they are
+not asked instead. Name an interpreter that can be asked, or remove the
+product from that interpreter's environment as described above.
+
+When the command names no interpreter ct-mutate can follow (`uv run`, `npm
+test`, a shell script), ct-mutate asks the `python3` and `python` on `PATH`
+instead. If one of them loads code from the original project, the run goes
+ahead, a warning says so, and a result that would be `missed` is reported as
+`cannot_tell`. If neither does, results are reported as usual.
+
+`caught_means` in the JSON explains `cannot_tell` as well.
 
 The original project's fingerprint (`ct_core.identity`) and `flows.yaml` are
 compared before and after; if either changed, the run is reported as an error.
@@ -185,8 +231,10 @@ names the folder, and each run's `output.txt` is kept there.
   from its working directory, or `run.reset`/the test must boot it there. The
   check for code loaded from the original covers only the cases listed above:
   a test that changes directory, a `PYTHONPATH` or `NODE_PATH` set inside the
-  test, a loader configured elsewhere, or a dependency folder that is not at the
-  top level is not detected.
+  test, a loader configured elsewhere, a dependency folder that is not at the
+  top level, an interpreter started by a wrapper other than the `python3` or
+  `python` on `PATH`, and a regular (non-editable) install of the product in
+  the test interpreter are not detected.
 - With `--link-deps`, writes into linked folders reach the original. They are
   reported as a warning (by size and modification time), not undone and not
   treated as an error. Nested dependency folders (for example in a monorepo)

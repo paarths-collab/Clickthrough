@@ -256,7 +256,14 @@ records no assertions: it counts any non-zero exit as caught. `missed` means
 the test exited 0 with the product broken, so that test is not evidence for
 the flow: fix the test. `not_applied` is not a catch. It covers only the faults you listed, runs only `local` flows, and
 changes no status or receipt. If the test talks to a server started from the
-original project, it cannot see the fault (`docs/test-the-tests.md`).
+original project, it cannot see the fault (`docs/test-the-tests.md`). It
+refuses (exit 2) when the test would import the product from the original
+project, for example through a `pip install -e` in the test's virtualenv, also
+one outside the project: uninstall the product from that environment and have
+the test import it from its working directory (`python3 -m pytest` from the
+project root, or `env PYTHONPATH=src`); a non-editable install does not help.
+`cannot_tell` means it could not rule that out for the interpreter the test
+uses, so the result is neither caught nor missed.
 
 ## Tests the project already has: `ct-adopt.py`
 
