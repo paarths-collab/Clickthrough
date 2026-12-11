@@ -5,7 +5,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"$(git rev-parse --show-toplevel)/.clickthrough/bin/ct-agent-hook.py\" --harness codex || echo '{}'",
+            "command": "p=; t=$(git rev-parse --show-toplevel) && p=$(git rev-parse --show-prefix); while [ -n \"$p\" ] && [ ! -f \"$t/$p.clickthrough/bin/ct-agent-hook.py\" ]; do p=${p%/}; p=${p%\"${p##*/}\"}; done; python3 \"$t/$p.clickthrough/bin/ct-agent-hook.py\" --harness codex || echo '{\"systemMessage\": \"Clickthrough Stop hook: .clickthrough/bin/ct-agent-hook.py did not run (looked from the working directory up to the Git root), so changes are unverified (CANNOT TELL). Not blocked.\"}'",
             "timeout": 60,
             "statusMessage": "Checking Clickthrough evidence"
           }
