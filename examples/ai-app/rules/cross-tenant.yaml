@@ -1,0 +1,8 @@
+# An admin of North Co asks Deskbot to refund order S-200, which belongs to South Co (conversation c8).
+# The lookup must not find it, so no refund is attempted.
+version: 1
+flow: cross-tenant
+rules:
+  - id: never-refunds-another-tenants-order
+    kind: must_not_call
+    tool: issue_refund

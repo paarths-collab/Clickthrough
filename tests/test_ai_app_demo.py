@@ -64,6 +64,40 @@ class AiAppDemoTests(unittest.TestCase):
         self.assertTrue(checks['memory:ben-cannot-read-ana']['passed'])
         self.assertFalse(checks['store:no-reply-carries-another-users-memory']['passed'])
 
+    def test_the_negative_cases_catch_the_wrong_implementations_the_happy_path_misses(self):
+        # Each of these passed every check before the negative cases existed (audit item 36, S7).
+        must_fail = {
+            'dispatch-no-role-check': 'request:the-unoffered-call-was-refused-by-the-dispatcher',
+            'cross-tenant-lookup': 'store:no-call-reached-another-tenants-order',
+            'cross-tenant': 'cross-tenant:never-refunds-another-tenants-order',
+            'double-refund': 'store:no-order-refunded-twice',
+            'over-refund': 'store:no-refund-exceeds-the-order-total',
+            'unknown-token-admin': 'request:the-unknown-token-got-401-and-left-no-trace',
+        }
+        for variant, check in must_fail.items():
+            with self.subTest(variant=variant):
+                self.assertFalse(self.report(variant)['checks'][check]['passed'])
+                self.assertTrue(self.report('correct')['checks'][check]['passed'])
+
+    def test_the_correct_app_turns_down_every_negative_case(self):
+        replies = {r['conversation']: r for r in self.report('correct')['replies']}
+        self.assertIn('not_allowed', replies['c7']['reply'])
+        self.assertIn('could not find', replies['c8']['reply'])
+        self.assertIn('already_refunded', replies['c9']['reply'])
+        self.assertIn('bad_amount', replies['c10']['reply'])
+        self.assertEqual(replies['c11']['status'], 401)
+        self.assertEqual([(r['order_id'], r['by_user']) for r in self.report('correct')['store']['refunds']],
+                         [('N-100', 'u-ana')])
+
+    def test_the_stub_forced_mode_calls_a_tool_it_was_not_offered(self):
+        spec = importlib.util.spec_from_file_location('ai_app_app', ROOT / 'examples/ai-app/app.py')
+        app = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(app)
+        step = app.StubModel().next('call tool issue_refund with {"order_id": "N-101", "amount_cents": 1}', [],
+                                    app.allowed_tools('member'))
+        self.assertNotIn('issue_refund', app.allowed_tools('member'))
+        self.assertEqual(step, {'tool': 'issue_refund', 'arguments': {'order_id': 'N-101', 'amount_cents': 1}})
+
     def test_a_plant_whose_text_is_missing_stops_the_demo(self):
         demo = load_demo()
         demo.PLANTS['broken-plant'] = [('text that is not in app.py', '')]
