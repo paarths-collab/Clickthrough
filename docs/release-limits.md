@@ -1,9 +1,9 @@
 # Release limits: what Clickthrough does not guarantee
 
 Clickthrough checks evidence and refuses READY when that evidence is stale,
-missing or contradicted. It is not a security boundary. This page lists, in one
-place, the limits a release decision has to accept or cover by other means.
-Each guide repeats the limit that applies to it.
+missing or contradicted. It is not a security boundary. This page collects the
+known trust assumptions and narrowed claims a release decision has to accept or
+cover by other means. Each guide repeats the limit that applies to it.
 
 ## Evidence is a local attestation
 
@@ -13,6 +13,11 @@ Each guide repeats the limit that applies to it.
   evidence files, history ledger) and recomputes the hashes consistently is not
   detected. Receipts detect drift, not forgery ([runner](runner.md#what-binding-does-not-prove)).
   The history ledger counts the same unsigned receipts ([history](history.md)).
+- **Resume and recheck reuse unsigned receipts.** `ct.py resume`, `status` and
+  `recheck` skip a pass whose receipt still matches the product, and `recheck`
+  lists it under `reused_receipts` without rerunning it. That reuse trusts the
+  same unsigned receipt: a receipt rewritten consistently is reused like a real
+  one ([runner](runner.md#start-inspect-and-continue)).
 - **Agent-reported evidence is self-reported.** A pass written with `ct.py
   record` says what the agent claims it saw. It is labelled agent-reported and
   does not count under `--require-ready` unless a person passes
@@ -37,6 +42,16 @@ the output names the checked-out tree, but it cannot tell whether the checker
 really produced it: whoever holds the token can post READY without running the
 checker. A pinned GitHub App narrows who can post, not what the key's owner can
 post ([GitHub checks](github-checks.md)).
+
+## Posted verdicts ignore Clickthrough's own uncommitted files
+
+`ct-github.py` refuses to post when product files differ from HEAD, but
+Clickthrough's own folders (`.clickthrough/`, `clickthrough-tests/` and the
+others the product fingerprint leaves out) do not count as uncommitted changes.
+A success status can therefore describe approvals in an uncommitted
+`.clickthrough/approvals.yaml`, or tests in `clickthrough-tests/`, that are not
+in the commit it is posted on
+([GitHub checks](github-checks.md#the-verdict-must-belong-to-the-commit)).
 
 ## Env-only isolation is a hygiene filter, not a secret boundary
 
@@ -64,6 +79,13 @@ run ([parallel runs](parallel.md#resource-limits)).
 - **Reviewer independence is self-attested.** A fresh-review record carries the
   reviewer's own claim of harness, model and `fresh_session`; nothing verifies
   it ([fresh review](fresh-review.md)).
+- **Benchmark evaluator independence is self-attested.** `new-run.sh
+  --independent yes` writes `evaluator_independent: true` into `run.json`
+  because the caller said so; nothing checks that the evaluator was a separate
+  session ([runner](runner.md#start-inspect-and-continue)).
+- **A `submit_twice` pass shows one run's click timing.** The two clicks are
+  timed by the browser in that run, so a pass does not prove the product
+  handles every double-click interleaving ([quickstart](quickstart.md)).
 
 ## Handoffs between clones
 
@@ -78,8 +100,8 @@ These features do less than their names might suggest:
 
 - **Unstated-requirement review is mechanical.** `ct-intent.py` raises
   questions (built surfaces no requirement names), gaps (promised surfaces with
-  no flow) and textual conflicts, and `ct-approve.py` flags cases sourced as
-  `assumption`. It does not infer what a requirement left unsaid; a person or a
+  no flow) and textual conflicts, and `ct-approve.py` refuses to approve a
+  case with no expectation or with a `source` that is missing or `assumption`. It does not infer what a requirement left unsaid; a person or a
   reviewer session does that ([requirements check](requirements-check.md)).
 - **Environment discovery reports framework and dependency signals.**
   `ct-applicable.py` and `ct-inventory.py` find frameworks, dependencies and
@@ -93,6 +115,9 @@ These features do less than their names might suggest:
   [watch](watch.md)).
 - **AI checks cover tool calls, memory, handoffs and model messages.** Changes
   to the system prompt or instructions are not traced or checked
-  ([AI checks](ai-checks.md)).
+  ([AI checks](ai-checks.md)). Tool calls are covered only as far as the trace
+  records them: `ct-trace.py convert --from anthropic` converts `tool_use`
+  blocks and silently drops `mcp_tool_use`, `server_tool_use` and their result
+  blocks, so MCP and server-tool calls in a converted trace are not checked.
 - **Resource limits are concurrency, timeouts/deadlines and Docker quick-check
   resources**, as above.

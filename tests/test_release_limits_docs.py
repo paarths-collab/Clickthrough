@@ -33,6 +33,15 @@ LIMITS = {
     "Cursor stop hook": ["Cursor stop hook cannot surface CANNOT TELL to the user"],
     "cross-clone handoff": ["`.clickthrough/runs/` is git-ignored", "re-executes every flow"],
     "reviewer independence": ["Reviewer independence is self-attested"],
+    "resume and recheck reuse receipts": ["Resume and recheck reuse unsigned receipts", "`reused_receipts`"],
+    "ct-github ignores own uncommitted files (D4)": ["`.clickthrough/approvals.yaml`", "`clickthrough-tests/`",
+                                                     "that are not in the commit it is posted on"],
+    "benchmark independence (item 72)": ["Benchmark evaluator independence is self-attested",
+                                         "`evaluator_independent: true`"],
+    "submit_twice timing (item 27)": ["A `submit_twice` pass shows one run's click timing"],
+    "converter drops MCP and server tool blocks": ["`mcp_tool_use`", "`server_tool_use`",
+                                                   "MCP and server-tool calls in a converted trace are not checked"],
+    "ct-approve refuses assumption cases": ["`ct-approve.py` refuses to approve"],
     "item 6": ["Unstated-requirement review is mechanical"],
     "item 17": ["framework and dependency signals",
                 "Databases and services are identified by the agent", "not by a deterministic tool"],
@@ -45,14 +54,16 @@ LIMITS = {
 # Narrowed phrases in the guide that documents each feature (file -> phrases).
 NARROWED = {
     "docs/requirements-check.md": ["unstated-requirement review is mechanical",
-                                   "It does not infer a requirement the intent leaves unsaid"],
+                                   "It does not infer a requirement the intent leaves unsaid",
+                                   "`ct-approve.py` separately refuses to approve"],
     "docs/applicability.md": ["framework and dependency signals",
                               "Databases and services are identified by the agent skill",
                               "not by a deterministic tool"],
     "docs/change-aware.md": ["orders affected flows first; the release gate still reruns all"],
     "docs/watch.md": ["orders affected flows first; the release gate still reruns all"],
     "docs/ai-checks.md": ["covers tool calls, memory, handoffs and model messages",
-                          "does not cover system-prompt or instruction changes"],
+                          "does not cover system-prompt or instruction changes",
+                          "including `mcp_tool_use`, `server_tool_use` and their result blocks"],
     "docs/parallel.md": ["concurrency, timeouts/deadlines and Docker quick-check resources",
                          "no host CPU or memory limits"],
     "docs/isolation.md": ["hygiene filter, not a secret boundary", "/proc/<ppid>/environ",
@@ -69,7 +80,9 @@ NARROWED = {
 # Wordings that claimed more than is built; they must not come back.
 OVERSTATED = {
     "README.md": ["| Rerun affected flows while you edit", "| Gaps and mechanical conflicts between",
-                  "(not a sandbox on Linux)"],
+                  "(not a sandbox on Linux)", "lists every trust assumption"],
+    "docs/release-limits.md": ["`ct-approve.py` flags", "lists, in one place"],
+    "docs/requirements-check.md": ["`ct-approve.py` separately flags"],
 }
 
 

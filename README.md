@@ -136,8 +136,8 @@ rerun and passing, gives READY. Weakened tests are caught elsewhere: `ct-guard.p
 detect drift, not forgery: someone who rewrites every file consistently is not
 caught locally. The enforcement boundary is the guard run from the base revision
 in CI (the template's `protected-paths` job), with required reviewers on the
-protected paths. [Release limits](docs/release-limits.md) lists every trust
-assumption and narrowed claim a release decision has to accept.
+protected paths. [Release limits](docs/release-limits.md) lists the known trust
+assumptions and narrowed claims a release decision has to accept.
 
 ```bash
 python3 .clickthrough/bin/ct.py doctor
