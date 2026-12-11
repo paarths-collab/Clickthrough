@@ -36,6 +36,25 @@ class TestPaths(unittest.TestCase):
             "e2e/login.spec.ts": True,
             "src/features/x/x.service.ts": False,
             "src/pages/settings/index.tsx": False,
+            "Api/Edit.cs": False,
+            "Api/Deposit.cs": False,
+            "src/main/java/Audit.java": False,
+            "src/main/kotlin/Submit.kt": False,
+            "src/main/java/Contest.java": False,
+            "src/main/scala/Inspec.scala": False,
+            "Api/EditTests.CS": True,
+            "src/main/java/FooIT.java": True,
+            "src/main/java/V2IT.java": True,
+            "src/main/kotlin/FooSpec.kt": True,
+            "src/main/kotlin/foo_test.kt": True,
+            "pages/ab-test.tsx": False,
+            "pages/api/user-story.ts": False,
+            "src/app/lab/api_spec.tsx": False,
+            "app/routes/ab-test.tsx": False,
+            "app/models/user_test.rb": True,
+            "app/api/x.test.ts": True,
+            "pages/__tests__/ab-test.tsx": True,
+            "src/lib/button-test.js": True,
         }
         for path, expected in cases.items():
             with self.subTest(path=path):
@@ -142,6 +161,33 @@ def pages(items):
 
 def package(*deps):
     return json.dumps({"dependencies": {d: "1.0.0" for d in deps}})
+
+
+class TestDecoratorJobs(unittest.TestCase):
+    def test_a_job_declared_by_a_decorator_is_listed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "tasks.py"), "w") as handle:
+                handle.write("@shared_task\ndef a():\n    pass\n\n@app.task(bind=True)\ndef b(self):\n    pass\n"
+                             "@celery.task\ndef c():\n    pass\n@periodic_task(run_every=60)\ndef d():\n    pass\n")
+            with open(os.path.join(tmp, "Jobs.java"), "w") as handle:
+                handle.write("class Jobs {\n  @Scheduled(fixedRate = 1)\n  public void purge() {}\n}\n")
+            jobs = [i["where"] for i in run(tmp) if i["kind"] == "job"]
+        self.assertEqual(sorted(jobs), ["Jobs.java:2", "tasks.py:1", "tasks.py:11", "tasks.py:5", "tasks.py:8"])
+
+
+class TestNamesThatOnlyLookLikeTests(unittest.TestCase):
+    def test_their_entry_points_are_listed(self):
+        controller = ("[ApiController]\npublic class DController : ControllerBase {\n  [HttpPost(\"/%s\")]\n"
+                      "  public IActionResult Send() => Ok();\n}\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            for rel, text in (("Api/Edit.cs", controller % "edit"), ("Api/Deposit.cs", controller % "deposit"),
+                              ("pages/ab-test.tsx", "export default function P() {}\n")):
+                path = os.path.join(tmp, rel)
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with open(path, "w") as handle:
+                    handle.write(text)
+            what = sorted(i["what"] for i in run(tmp))
+        self.assertEqual(what, ["/ab-test", "POST /deposit", "POST /edit"])
 
 
 class TestClientRouters(unittest.TestCase):
