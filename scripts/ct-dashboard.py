@@ -846,7 +846,7 @@ def observed_changes(root, pairs):
     if rows:
         body += f"<table><tr><th>Flow</th><th>What the latest run observed differently</th></tr>{rows}</table>"
     if unknown:
-        body += ("<p>Not compared: " + "; ".join(f"{safe(fid)} ({esc(why)})" for fid, why in unknown) + ".</p>")
+        body += ("<p>Not compared: " + "; ".join(f"{safe(fid)} ({safe(why)})" for fid, why in unknown) + ".</p>")
     return body
 
 

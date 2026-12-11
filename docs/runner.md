@@ -847,11 +847,12 @@ so `--compare` also lists, under `assertion_changes`, every flow in both
 summaries whose receipt changed and whose run observed something different:
 assertions whose observed value, `passed` or `outcome` changed (`changed`, with
 `before` and `after`), assertions `added` or `removed` (matched by their
-`expected` text), and changed `steps` when both receipts are agent-reported
-walks. The text is redacted with `ct_core.redact`, as `export` does. A flow that
-cannot be compared is under `assertions_not_compared` with the reason: the
-previous summary names no receipt (it was saved by an older version), a receipt
-is gone (pruned) or unreadable, or its result.json no longer matches the
+`expected` text and, when several share it, by occurrence), and changed `steps`
+when both receipts are agent-reported walks. The text is redacted with
+`ct_core.redact`, as `export` does. A flow that cannot be compared is under
+`assertions_not_compared` with the reason: the previous summary names no
+receipt (it was saved by an older version), the flow has no receipt now, a
+receipt is gone (pruned) or unreadable, or its result.json no longer matches the
 assertions.json its run wrote. A flow that points to the same receipt in both
 summaries was not run again and is not listed.
 

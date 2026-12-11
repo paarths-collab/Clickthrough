@@ -127,11 +127,13 @@ From `ct-history.py` (imported, not re-implemented; see [history.md](history.md)
   every flow with a valid receipt in both runs, whatever its status did, the
   assertions whose observed value, `passed` or `outcome` changed (previous and
   latest observed value), assertions added or removed (matched by their
-  `expected` text), and, when both receipts are agent-reported walks, the steps
-  whose `do` or `saw` changed (by position). An executed receipt's assertions
-  are those in result.json, which ct-history only accepts when they match the
-  assertions.json its run wrote; an agent-reported receipt's come from its
-  observations.json. Flows whose assertions and steps did not change are
+  `expected` text and, when several share it, by occurrence), and, when both
+  receipts are agent-reported walks, the steps whose `do` or `saw` changed (by
+  position). An executed receipt's assertions are those in result.json, which
+  ct-history only accepts when they match the assertions.json its run wrote; an
+  agent-reported receipt's assertions and steps come from the observations.json
+  its receipt lists among its artifacts, or from result.json when it lists none.
+  Flows whose assertions and steps did not change are
   counted, not listed. A flow whose receipt is known from the ledger only, or
   cannot be read, is named with the reason and not compared. Flows with a
   receipt in only one of the two runs are counted as before. This text is
