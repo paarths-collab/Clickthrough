@@ -262,15 +262,17 @@ def ledger_problem(record):
     return None
 
 
-# A ledger line of this kind records each bug's severity and status as bugs.yaml said at a snapshot, so a
-# severity lowered later can be named (the gate's READY verdict does). It is not a receipt fact.
+# A ledger line of this kind records each bug's severity, status and how_known as bugs.yaml said at a
+# snapshot, so a severity lowered later can be named (the gate's READY verdict does), and a bug once recorded
+# as found by running is not closed as only traced or read. It is not a receipt fact. Snapshots written before
+# how_known was recorded lack it.
 BUGS_KIND = 'bugs'
+BUG_STATE_FIELDS = ('severity', 'status', 'how_known')
 
 
 def bug_states(bugs):
-    """{bug id: {'severity', 'status'}} for the bugs.yaml entries that have a string id."""
-    return {b['id']: {'severity': b.get('severity') if isinstance(b.get('severity'), str) else None,
-                      'status': b.get('status') if isinstance(b.get('status'), str) else None}
+    """{bug id: {'severity', 'status', 'how_known'}} for the bugs.yaml entries that have a string id."""
+    return {b['id']: {f: b.get(f) if isinstance(b.get(f), str) else None for f in BUG_STATE_FIELDS}
             for b in bugs if isinstance(b, dict) and isinstance(b.get('id'), str) and b['id']}
 
 
@@ -278,9 +280,9 @@ def bug_snapshot_problem(record):
     states = record.get('bugs')
     if not isinstance(states, dict) or not all(
             isinstance(k, str) and isinstance(v, dict) and all(v.get(f) is None or isinstance(v.get(f), str)
-                                                              for f in ('severity', 'status'))
+                                                              for f in BUG_STATE_FIELDS)
             for k, v in states.items()):
-        return 'bugs record: bugs is not {id: {severity, status}}'
+        return 'bugs record: bugs is not {id: {severity, status, how_known}}'
     if not isinstance(record.get('snapshot_at'), str) or parse_time(record['snapshot_at']) is None:
         return 'bugs record: snapshot_at is not a timezone-aware timestamp'
     return None
@@ -305,6 +307,13 @@ def read_bug_snapshots(root):
         if isinstance(record, dict) and record.get('kind') == BUGS_KIND and not bug_snapshot_problem(record):
             out.append({'snapshot_at': record['snapshot_at'], 'bugs': record['bugs']})
     return out
+
+
+def recorded_as_ran(root, bug_id):
+    """The snapshot_at of the last ledger snapshot that recorded the bug as found by running (how_known: ran), or
+    None. A bug relabelled traced or read later was still seen failing."""
+    earlier = [s for s in read_bug_snapshots(root) if (s['bugs'].get(bug_id) or {}).get('how_known') == 'ran']
+    return earlier[-1]['snapshot_at'] if earlier else None
 
 
 def severity_downgrades(root, bugs, blocking=('critical', 'high'), open_states=('open', 'wont_fix')):
@@ -739,8 +748,8 @@ def snapshot(root):
         lines = ''.join(json.dumps({'v': 1, **{k: f.get(k) for k in ('key', *FACT_FIELDS, *EXTRA_FIELDS)},
                                     'snapshot_at': now},
                                    sort_keys=True) + '\n' for f in new)
-        # Each bug's severity and status, whenever they differ from the last bug record: a severity lowered
-        # later is then named by the gate.
+        # Each bug's severity, status and how_known, whenever they differ from the last bug record: a
+        # severity lowered later is then named by the gate, and so is a bug found by running relabelled later.
         try:
             states = bug_states(read_bugs(root))
         except Invalid:

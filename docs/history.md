@@ -118,9 +118,11 @@ fix run itself are never "before the fix". Verdicts per flow, worst first:
 Agent-reported receipts are history and are shown, but they never make a fix
 `fix_verified`: nothing was executed by a test. `ct-check.py` closes a
 critical or high bug under `no_failing_run_before_fix` only when the bug was
-traced or read (`how_known`); for a bug found by running it needs an executed
-failing run before the fix or a person's `fix_without_failing_run` acceptance
-in `approvals.yaml`, which READY names (`docs/runner.md`). A bug naming several flows
+traced or read (`how_known`) and nothing says it was run: no `found_in.run`,
+no `proof` files, and no ledger snapshot that recorded it as `how_known: ran`.
+For a bug found by running it needs an executed failing run before the fix or
+a person's `fix_without_failing_run` acceptance in `approvals.yaml`, which
+READY names (`docs/runner.md`). A bug naming several flows
 takes the worst verdict of its flows, in the order above. Attribution is by flow, not by assertion: a failure in the flow counts
 for the bug even if a different assertion failed. The verdict does not depend
 on the bug's `status`; `ct-check.py` owns whether `status: fixed` is allowed.
@@ -206,11 +208,14 @@ receipts are never recorded. The ledger is only ever appended to; nothing in
 this tool edits or deletes a line.
 
 `snapshot` also appends one line with `"kind": "bugs"` holding each bug's
-`severity` and `status` from `bugs.yaml`, whenever they differ from the last
-such line (`bug_severities_recorded` in `--json`). It is not a receipt fact:
-`flows` and `bugs` ignore it, and the readiness gate reads it to name a bug
-whose severity was lowered below `high` since a snapshot recorded it as
-`critical` or `high` ([approved rules](approved-rules.md)).
+`severity`, `status` and `how_known` from `bugs.yaml`, whenever they differ
+from the last such line (`bug_severities_recorded` in `--json`). It is not a
+receipt fact: `flows` and `bugs` ignore it, and the readiness gate reads it to
+name a bug whose severity was lowered below `high` since a snapshot recorded it
+as `critical` or `high` ([approved rules](approved-rules.md)), and to treat a
+bug a snapshot recorded as `how_known: ran` as found by running even if
+`bugs.yaml` now says `traced` or `read` (fix proof, below). Lines written
+before `how_known` was recorded lack it.
 
 `flows` and `bugs` merge ledger and live receipts by key. Facts from the ledger
 only (the receipt is gone) are marked `ledger only` in text output and

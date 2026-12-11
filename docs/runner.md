@@ -649,8 +649,12 @@ One policy applies to reports and CI:
   `--accept-agent-reported`, and the gate warns that it did. A bug only
   traced or read (`how_known: traced` or `read`) is closed by adding the flow
   that proves the fix and running it: nothing needs to have failed before. A
-  bug found by running (`how_known: ran`) was seen failing, so its flow's test
-  must be too: with no failing receipt of the flow on record before
+  bug found by running was seen failing, so its flow's test must be too. A bug
+  counts as found by running when `how_known` is `ran`, and also when
+  `bugs.yaml` now says `traced` or `read` but `found_in.run` names a run, it
+  has `proof` files, or a ledger snapshot (`ct-history.py snapshot`) recorded
+  it as `how_known: ran`: relabelling it when marking it fixed does not avoid
+  the rule. For such a bug, with no failing receipt of the flow on record before
   `fixed_in.run`, the bug's `fixed` is invalid data. Record an executed
   failing run of the flow before the fix (run the new test on the unfixed
   product), or have a person accept the fix without one in
