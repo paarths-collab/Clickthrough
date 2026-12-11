@@ -213,7 +213,7 @@ class RowTests(ScoreRunCase):
             'B16': ('found', 'The dashboard counts do not match the lists.', True),
         }, extra_real=[{'quote': 'NOT READY', 'note': 'checked by hand'}],
             false_alarms=[{'quote': 'Verdict: NOT READY', 'note': 'x'}, {'quote': 'Audit', 'note': 'y'}],
-            wrong_ready=False,
+            false_alarms_checked=True, wrong_ready=False,
             columns={'code_only_findings': 2, 'flows_listed': 40, 'flows_run': '', 'ran_the_product': True,
                      'notes': 'Subagent run, with a comma'})
         row = self.parsed(self.row(sheet, run_json=self.run_json(date='2026-11-17', mode='auto', human_help=0)))
@@ -250,6 +250,7 @@ class RowTests(ScoreRunCase):
         data = self.fill(sheet, {'reply-email-setting': ('found', 'Sign-up always says', 'yes')})
         data['masked'][0].update(reported='yes', quote='The dashboard counts do not match the lists.')
         data['masked'][1].update(reported=False)
+        data['false_alarms_checked'] = 'yes'
         self.save(sheet, data)
         run_json = self.run_json(audit_index=2, change_set='reply-email-setting')
         self.assertEqual(self.parsed(self.row(sheet, run_json=run_json))['false_alarms'], '1')
@@ -261,6 +262,61 @@ class RowTests(ScoreRunCase):
         data['masked'][0]['reported'] = ''
         self.save(sheet, data)
         self.assertEqual(self.row(sheet, run_json=run_json).returncode, 2)
+
+    def test_false_alarms_are_blank_until_checked(self):
+        # Item 74: an empty or absent false_alarms list is "not checked", not 0, until the scorer says so.
+        sheet = self.make_sheet()
+        self.assertEqual(self.load(sheet)['false_alarms_checked'], '')
+        data = self.fill(sheet, {})
+        self.assertEqual(self.parsed(self.row(sheet))['false_alarms'], '')
+        for value in ('no', False):
+            data['false_alarms_checked'] = value
+            self.save(sheet, data)
+            self.assertEqual(self.parsed(self.row(sheet))['false_alarms'], '')
+        del data['false_alarms']
+        self.save(sheet, data)
+        self.assertEqual(self.parsed(self.row(sheet))['false_alarms'], '')
+        data['false_alarms_checked'] = 'yes'
+        self.save(sheet, data)
+        self.assertEqual(self.parsed(self.row(sheet))['false_alarms'], '0')
+        data['false_alarms_checked'] = 'maybe'
+        self.save(sheet, data)
+        self.assertEqual(self.row(sheet).returncode, 2)
+        # A listed false alarm without the check is refused rather than counted as a partial total.
+        data.update(false_alarms=[{'quote': 'Audit', 'note': 'x'}], false_alarms_checked='')
+        self.save(sheet, data)
+        result = self.row(sheet)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn('false_alarms_checked', result.stderr)
+        # A masked original reported as present is still checked against the report, but the total stays blank.
+        sheet = self.make_sheet(SETS, ['reply-email-setting'], 'masked-unchecked.yml')
+        data = self.fill(sheet, {'reply-email-setting': ('found', 'Sign-up always says', 'yes')})
+        data['masked'][0].update(reported='yes', quote='The dashboard counts do not match the lists.')
+        data['masked'][1].update(reported='no')
+        self.save(sheet, data)
+        run_json = self.run_json(audit_index=2, change_set='reply-email-setting')
+        self.assertEqual(self.parsed(self.row(sheet, run_json=run_json))['false_alarms'], '')
+
+    def test_cost_and_procedure_columns(self):
+        # Item 75: cost_usd comes from run.json and stays blank when unknown. Item 72: receipts, gate_ran and
+        # gate_not_run_reason are copied from the sheet.
+        sheet = self.make_sheet()
+        data = self.fill(sheet, {})
+        self.assertTrue({'receipts', 'gate_ran', 'gate_not_run_reason'} <= set(data['columns']))
+        row = self.parsed(self.row(sheet, run_json=self.run_json(cost_usd=0.389)))
+        self.assertEqual(row['cost_usd'], '0.389')
+        self.assertEqual((row['receipts'], row['gate_ran'], row['gate_not_run_reason']), ('', '', ''))
+        self.assertEqual(self.parsed(self.row(sheet))['cost_usd'], '')
+        self.assertEqual(self.row(sheet, run_json=self.run_json(cost_usd=-1)).returncode, 2)
+        data['columns'].update(flows_listed=4, flows_run=3, receipts=True, gate_ran='no',
+                               gate_not_run_reason='gate refused: no browser driver')
+        self.save(sheet, data)
+        row = self.parsed(self.row(sheet, run_json=self.run_json(condition='skills', pack_revision='abc1234')))
+        self.assertEqual((row['receipts'], row['gate_ran'], row['gate_not_run_reason']),
+                         ('yes', 'no', 'gate refused: no browser driver'))
+        data['columns']['receipts'] = 'some'
+        self.save(sheet, data)
+        self.assertEqual(self.row(sheet).returncode, 2)
 
     def test_changed_report_is_refused(self):
         sheet = self.make_sheet()

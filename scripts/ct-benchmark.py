@@ -11,6 +11,15 @@ report. Repeat-audit cohorts that are comparison-ready and use a held-out
 change set (per experiment/answer-key/change-sets.md) are also totalled per
 project, harness, model and pack revision; dev change sets are reported with
 measurement false and never pooled. Rows that contradict themselves exit 2.
+
+A skills run counts toward a comparison only when it shows the treatment ran the
+procedure: flows_listed and flows_run above 0, receipts yes, and gate_ran yes
+(ct-check.py --require-ready ran) or a gate_not_run_reason saying why it did
+not. Any other skills run is left out of the cohort's numbers and listed under
+excluded_runs with the reasons. A blank false_alarms means not checked: the
+run's precision and the false-alarm total stay unknown (null), never 0. Cost in
+dollars (cost_usd) is summarized beside tokens and minutes; a blank cost is
+unknown and makes a cost total null.
 """
 import argparse
 import csv
@@ -24,8 +33,11 @@ from statistics import median
 CHANGE_SETS = Path(__file__).resolve().parent.parent / 'experiment/answer-key/change-sets.md'
 KEY = ('project', 'commit', 'harness', 'model', 'audit_index')
 CONDITIONS = ('baseline', 'skills')
-MEDIANS = ('minutes', 'tokens', 'false_alarms', 'found_with_evidence', 'human_help')
-TOTALS = ('truth_total', 'found', 'missed', 'extra_real', 'false_alarms', 'human_help', 'minutes', 'tokens')
+MEDIANS = ('minutes', 'tokens', 'cost_usd', 'false_alarms', 'found_with_evidence', 'human_help')
+TOTALS = ('truth_total', 'found', 'missed', 'extra_real', 'human_help', 'minutes', 'tokens')
+# Totals that are unknown (null) when any run left them blank, rather than counting a blank as zero.
+KNOWN_TOTALS = ('false_alarms', 'cost_usd')
+YES_NO = ('receipts', 'gate_ran')
 MIN_RUNS = 2
 
 
@@ -86,27 +98,53 @@ def check_rows(rows):
                 fail(f'missed ({missed:g}) is not truth_total - found ({truth - found:g})')
         if evidence is not None and found is not None and evidence > found:
             fail(f'found_with_evidence ({evidence:g}) is more than found ({found:g})')
+        for column in YES_NO:
+            if (row.get(column) or '').strip().lower() not in ('', 'yes', 'no'):
+                fail(f'{column} must be yes, no or blank, not {row.get(column)!r}')
+        listed, ran = number(row, 'flows_listed'), number(row, 'flows_run')
+        if listed is not None and ran is not None and ran > listed:
+            fail(f'flows_run ({ran:g}) is more than flows_listed ({listed:g})')
+
+
+def compliance(row):
+    """Why a skills run does not show the procedure was run; [] when it does."""
+    reasons = []
+    for column in ('flows_listed', 'flows_run'):
+        value = number(row, column)
+        if value is None:
+            reasons.append(f'{column} not recorded')
+        elif value <= 0:
+            reasons.append(f'{column} is {value:g}')
+    receipts = (row.get('receipts') or '').strip().lower()
+    if receipts != 'yes':
+        reasons.append('no receipts' if receipts == 'no' else 'receipts not recorded')
+    gate = (row.get('gate_ran') or '').strip().lower()
+    if gate != 'yes' and not (row.get('gate_not_run_reason') or '').strip():
+        reasons.append(('ct-check --require-ready did not run' if gate == 'no' else
+                        'whether ct-check --require-ready ran is not recorded') + ', and no reason is given')
+    return reasons
 
 
 def run_metrics(row):
     """Per-run numbers; None where the row does not say."""
     out = {k: number(row, k) for k in MEDIANS}
     truth, found = number(row, 'truth_total'), number(row, 'found')
-    extra, alarms = number(row, 'extra_real') or 0, number(row, 'false_alarms') or 0
+    extra, alarms = number(row, 'extra_real') or 0, number(row, 'false_alarms')
     out['recall'] = found / truth if truth and found is not None else None
     confirmed = (found or 0) + extra
-    out['precision'] = confirmed / (confirmed + alarms) if confirmed + alarms else None
+    # Blank false_alarms means nobody checked the extra claims: precision is unknown, not 1.
+    out['precision'] = confirmed / (confirmed + alarms) if alarms is not None and confirmed + alarms else None
     out['wrong_ready'] = int((row.get('wrong_ready') or '').strip().lower() == 'yes')
     out['confirmed_issues'] = confirmed
-    out['tokens_per_confirmed_issue'] = out['tokens'] / confirmed if confirmed and out['tokens'] is not None else None
-    out['minutes_per_confirmed_issue'] = out['minutes'] / confirmed if confirmed and out['minutes'] is not None else None
+    for kind in ('tokens', 'minutes', 'cost_usd'):
+        out[f'{kind}_per_confirmed_issue'] = out[kind] / confirmed if confirmed and out[kind] is not None else None
     return out
 
 
 def summarize_condition(rows, repeat):
     runs = [run_metrics(r) for r in rows]
     medians = {}
-    for metric in runs[0]:
+    for metric in (runs[0] if runs else {}):
         values = [r[metric] for r in runs if r[metric] is not None]
         if values:
             medians[metric] = median(values)
@@ -119,7 +157,11 @@ def summarize_condition(rows, repeat):
 
 def totals(rows):
     sums = {k: sum(number(r, k) or 0 for r in rows) for k in TOTALS}
+    for column in KNOWN_TOTALS:
+        values = [number(r, column) for r in rows]
+        sums[column] = sum(values) if rows and None not in values else None
     caught = sums['found']
+    confirmed = caught + sums['extra_real']
     return {
         'runs': len(rows),
         'regressions_planted': sums['truth_total'],
@@ -131,17 +173,24 @@ def totals(rows):
         'human_help': sums['human_help'],
         'minutes': sums['minutes'],
         'tokens': sums['tokens'],
+        'cost_usd': sums['cost_usd'],
+        'cost_usd_per_confirmed_issue': sums['cost_usd'] / confirmed if confirmed and sums['cost_usd'] is not None else None,
         'tokens_per_confirmed_issue': sums['tokens'] / (caught + sums['extra_real']) if caught + sums['extra_real'] else None,
         'minutes_per_confirmed_issue': sums['minutes'] / (caught + sums['extra_real']) if caught + sums['extra_real'] else None,
     }
 
 
-def limitations(conditions, repeat, revision):
+def limitations(conditions, repeat, revision, excluded=()):
     problems = []
+    if excluded:
+        problems.append(f'{len(excluded)} skills run(s) left out because they do not show the procedure was run '
+                        '(flows listed and run, receipts, and the ct-check --require-ready gate or a reason it did '
+                        'not run): ' + '; '.join(f"{e['run_id']} ({', '.join(e['reasons'])})" for e in excluded) + '.')
     if any(len(conditions.get(c, [])) < MIN_RUNS for c in CONDITIONS):
         problems.append(f'Need at least {MIN_RUNS} runs per condition (baseline and skills) on the same product '
-                        'commit, harness, model and audit index.')
-    if conditions.get('skills') and not revision:
+                        'commit, harness, model and audit index' + (', counting only skills runs that followed the '
+                                                                    'procedure.' if excluded else '.'))
+    if (conditions.get('skills') or excluded) and not revision:
         problems.append('Skills runs have no recorded pack revision (pack revision unknown); '
                         'they cannot be compared or pooled.')
     rows = [r for c in CONDITIONS for r in conditions.get(c, [])]
@@ -186,13 +235,20 @@ def summarize(rows, split_of=None):
         cohort = dict(zip(KEY, key))
         cohort['pack_revision'] = key[5] or 'unknown'
         cohort['change_set'] = next(((r.get('change_set') or '').strip() for rs in conditions.values() for r in rs), '')
+        # Only skills runs that show the procedure was run count; the rest are listed, not summarized.
+        excluded = [{'run_id': (r.get('run_id') or '?').strip(), 'reasons': compliance(r)}
+                    for r in conditions.get('skills', []) if compliance(r)]
+        if 'skills' in conditions:
+            conditions = dict(conditions, skills=[r for r in conditions['skills'] if not compliance(r)])
         summary = {'audit': 'repeat' if repeat else 'first', 'cohort': cohort,
                    'conditions': {name: summarize_condition(rs, repeat) for name, rs in sorted(conditions.items())}}
+        if excluded:
+            summary['excluded_runs'] = excluded
         if repeat:
             split = split_of.get(cohort['change_set'], 'unknown')
             summary['change_set_split'] = split
             summary['measurement'] = split == 'held-out'
-        problems = limitations(conditions, repeat, key[5])
+        problems = limitations(conditions, repeat, key[5], excluded)
         summary['comparison_ready'] = not problems
         if problems:
             summary['limitation'] = ' '.join(problems)
