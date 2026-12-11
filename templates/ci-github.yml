@@ -140,7 +140,8 @@ jobs:
   # Flags a pull request that changes the things that judge it: the approvals
   # file, the gate and runner in .clickthrough/bin/, the flow tests and the
   # workflows. It reports; a person other than the author decides. Legitimate
-  # changes (a new test) are flagged too, on purpose.
+  # changes (a new test) are flagged too, on purpose. Committed rerun results in
+  # flows.yaml are not: see "Protected paths" in docs/pull-requests.md.
   protected-paths:
     name: clickthrough-protected-paths
     if: ${{ github.event_name == 'pull_request' }}
@@ -165,7 +166,8 @@ jobs:
           # Protected by default: .clickthrough/approvals.yaml, flows.yaml and bugs.yaml,
           # .clickthrough/bin, .clickthrough/baselines, clickthrough-tests, userflow-tests,
           # clickthrough.json and .github/workflows. .clickthrough/history.jsonl is append-only: new lines at its
-          # end pass; a deleted ledger or a removed or altered line is a change.
+          # end pass; a deleted ledger or a removed or altered line is a change. In flows.yaml the results
+          # a run records (status pass or fail, last_run, finding) pass; any other change is flagged.
           # Extra protected paths, one per line, literal and relative to the repository
           # root (for example docs/requirements). A path that exists nowhere fails.
           CT_GUARD_PATHS: ""
@@ -183,6 +185,11 @@ jobs:
           esac
           git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null \
             || not_verified "The base commit is not in this clone (the checkout needs fetch-depth 0), so nothing was compared."
+          # The guard reads flows.yaml with PyYAML to tell the results a run records there from
+          # policy changes. Checked and installed from $RUNNER_TEMP with -I, so no module in the
+          # checkout is imported. Without PyYAML the guard still runs and lists any flows.yaml change.
+          (cd "$RUNNER_TEMP" && { python3 -I -c 'import yaml' 2>/dev/null || python3 -I -m pip install --quiet 'PyYAML>=6.0,<7'; }) \
+            || echo "::warning title=PyYAML not installed::The guard will list every change to .clickthrough/flows.yaml, including recorded run results."
           # The guard as the base branch has it, not the pull request's copy. A base copy
           # from before the default protected set (no --only option) cannot do this check.
           if git show "$BASE_SHA:.clickthrough/bin/ct-guard.py" >"$guard" 2>/dev/null && grep -q -- "'--only'" "$guard"; then

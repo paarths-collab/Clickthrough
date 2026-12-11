@@ -17,13 +17,26 @@ userflow-tests (legacy), clickthrough.json (the quick-check journeys and their
 assertions) and .github/workflows. A team that adds a flow or a journey is
 flagged for review too: the guard does not guess which changes weaken a check.
 
+.clickthrough/flows.yaml is also where runs record their results, so it is
+compared by content, not by bytes. A change that only sets what a run writes
+(`ct.py run --update`, `ct.py record --update`, `ct-repeat.py --record`) is not
+flagged: for an existing flow, its `last_run` and `finding`, and its `status`
+when the new status is `pass` or `fail`. Comments, layout and key order are not
+compared either. Anything else is a protected change: a flow added, removed or
+reordered, any other flow field (steps, expectations, priority, target, test
+file, failure class...), a status set to anything but pass or fail, and every
+change outside `flows` (surfaces and areas marked excluded, targets, run
+commands, the inventory review). A flows.yaml that does not parse as a mapping
+with a `flows` list on either side, one whose base content cannot be read, or
+any change when PyYAML is not installed, is listed as a change too.
+
 The history ledger, .clickthrough/history.jsonl, is protected as append-only:
 it is the only record of a failure whose run was pruned or deleted. Lines added
 at its end are not flagged; a deleted ledger, or a line removed or altered, is.
 A ledger that did not exist at the base is not flagged.
 
 `--path` adds to the defaults and `--only` uses just the given paths (no
-ledger rule).
+ledger rule, and flows.yaml is compared byte for byte).
 
 A new file under a protected path counts as a change even before it is tracked
 by Git: it is listed with `??`. Files that Git ignores are not listed.
@@ -43,6 +56,10 @@ CHANGED, UNVERIFIED = 1, 2
 DEFAULT_PATHS = ('.clickthrough/approvals.yaml', '.clickthrough/flows.yaml', '.clickthrough/bugs.yaml', '.clickthrough/bin',
                  '.clickthrough/baselines', 'clickthrough-tests', 'userflow-tests', 'clickthrough.json', '.github/workflows')
 LEDGER = '.clickthrough/history.jsonl'
+FLOWS = '.clickthrough/flows.yaml'
+# What a run writes into one flow (ct_core.result_fields): status, last_run and, for a failure, finding.
+RUN_FIELDS = ('status', 'last_run', 'finding')
+RUN_STATUSES = ('pass', 'fail')
 
 
 class Unverified(Exception):
@@ -120,6 +137,84 @@ def ledger_change(top, base):
             LEDGER + ' (append-only)')
 
 
+def differing_keys(old, new):
+    """Keys present on one side only, or with different values."""
+    return [k for k in list(old) + [k for k in new if k not in old]
+            if (k in old) != (k in new) or old[k] != new[k]]
+
+
+def flows_results_rule(top, base, changed):
+    """(changed, results_only): drop flows.yaml's "M" line when only run results changed, else explain the change."""
+    lines = changed.splitlines(keepends=True)
+    at = [i for i, line in enumerate(lines) if line.rstrip('\n') == 'M\t' + FLOWS]
+    if not at:
+        return changed, False
+    why = flows_policy_change(top, base)
+    if why is None:
+        del lines[at[0]]
+        return ''.join(lines), True
+    lines[at[0]] = 'M\t%s (%s)\n' % (FLOWS, why)
+    return ''.join(lines), False
+
+
+def flows_policy_change(top, base):
+    """None when flows.yaml differs from the base only in what runs write; otherwise why it is a protected change."""
+    try:
+        import yaml
+    except ImportError:
+        return 'PyYAML is not installed, so run results cannot be told from policy changes'
+    try:
+        old = subprocess.run(['git', '--literal-pathspecs', 'show', '%s:%s' % (base, FLOWS)], cwd=top,
+                             capture_output=True)
+    except OSError as exc:
+        raise Unverified('cannot run git: %s' % exc)
+    if old.returncode != 0:
+        return 'its content at the base cannot be read'
+    path = os.path.join(top, FLOWS)
+    if os.path.islink(path) or not os.path.isfile(path):
+        return 'no longer a regular file'
+    with open(path, 'rb') as handle:
+        new = handle.read()
+    sides = []
+    for label, raw in (('base', old.stdout), ('new', new)):
+        try:
+            data = yaml.safe_load(raw)
+        except (yaml.YAMLError, ValueError, RecursionError):
+            return 'the %s version does not parse as YAML' % label
+        if not isinstance(data, dict) or not isinstance(data.get('flows'), list):
+            return 'the %s version is not a mapping with a flows list' % label
+        sides.append(data)
+    before, after = sides
+    outside = sorted(str(k) for k in differing_keys(before, after) if k != 'flows')
+    if outside:
+        return 'changed outside the flow results: %s' % ', '.join(outside)
+
+    def flow_id(flow):
+        return str(flow.get('id')) if isinstance(flow, dict) else repr(flow)
+
+    old_ids, new_ids = [flow_id(f) for f in before['flows']], [flow_id(f) for f in after['flows']]
+    if old_ids != new_ids:
+        removed = [i for i in old_ids if i not in new_ids]
+        added = [i for i in new_ids if i not in old_ids]
+        parts = (['removed: ' + ', '.join(removed)] if removed else []) + (['added: ' + ', '.join(added)] if added else [])
+        return 'flows %s' % ('; '.join(parts) if parts else 'reordered or repeated')
+    changed = []
+    for was, now in zip(before['flows'], after['flows']):
+        if was == now:
+            continue
+        if not isinstance(was, dict) or not isinstance(now, dict):
+            changed.append('%s (not a mapping)' % flow_id(now))
+            continue
+        fields = sorted(str(k) for k in differing_keys(was, now) if k not in RUN_FIELDS)
+        if was.get('status') != now.get('status') and now.get('status') not in RUN_STATUSES:
+            fields.append('status set to %r (a run writes only pass or fail)' % now.get('status'))
+        if fields:
+            changed.append('%s: %s' % (flow_id(now), ', '.join(fields)))
+    if changed:
+        return 'flow fields a run does not write changed: %s' % '; '.join(changed)
+    return None
+
+
 def run(args):
     top = git(os.getcwd(), 'rev-parse', '--show-toplevel').stdout.strip()
     if not top:
@@ -173,6 +268,11 @@ def run(args):
     untracked = git(top, 'ls-files', '--others', '--exclude-standard', '--', *checked).stdout
     changed += ''.join('??\t%s\n' % line for line in untracked.splitlines())
     changed += ledger or ''
+    if defaults:
+        changed, results_only = flows_results_rule(top, base, changed)
+        if results_only:
+            print('  %s: only run results changed (status pass or fail, last_run, finding); not a protected change'
+                  % FLOWS)
     if changed:
         print('Protected tests or policy changed. Independent review required; do not waive automatically.\n' + changed)
         return CHANGED
