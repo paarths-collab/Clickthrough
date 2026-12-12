@@ -1,0 +1,54 @@
+name: traffic archive
+
+# GitHub keeps clone and view counts for 14 days only. Once a day this saves
+# them, with the number of CI jobs started each day, to traffic.json on the
+# `traffic` branch, so the history keeps growing. Set up once:
+#
+#   1. Create a fine-grained personal access token limited to this repository,
+#      with "Administration: read" (traffic needs it; nothing else is required).
+#   2. Add it as a repository secret named TRAFFIC_TOKEN
+#      (Settings > Secrets and variables > Actions).
+#   3. Run this workflow once by hand (Actions > traffic archive > Run workflow).
+#
+# The push to `traffic` uses GITHUB_TOKEN, so it does not start other workflows.
+
+on:
+  schedule:
+    - cron: '41 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write  # push traffic.json to the traffic branch
+  actions: read    # count CI runs and jobs per day
+
+concurrency:
+  group: traffic-archive
+  cancel-in-progress: false
+
+jobs:
+  archive:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Check out the traffic branch (created on the first run)
+        run: |
+          set -eu
+          if git fetch --depth=1 origin traffic; then
+            git worktree add -B traffic archive FETCH_HEAD
+          else
+            git worktree add --orphan -b traffic archive
+          fi
+      - name: Fetch and merge traffic
+        env:
+          TRAFFIC_TOKEN: ${{ secrets.TRAFFIC_TOKEN }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/traffic-archive.py --repo "$GITHUB_REPOSITORY" --out archive/traffic.json
+      - name: Commit and push
+        working-directory: archive
+        run: |
+          set -eu
+          git add traffic.json
+          if git diff --cached --quiet; then echo "No change."; exit 0; fi
+          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+            commit -q -m "traffic: $(date -u +%F)"
+          git push origin HEAD:traffic
