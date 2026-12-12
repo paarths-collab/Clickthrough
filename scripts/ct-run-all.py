@@ -13,8 +13,9 @@ One command for CI, a self-hosted machine and a pre-push hook. It does, in order
   3. for each flow in flows.yaml that has a `test_file` and whose `target` is the
      one being run (default `local`): `ct-env.py reset` when `run.reset` is
      declared, then `ct.py run --update` with your command;
-  4. `ct-env.py down`, always, also after an error, Ctrl-C or SIGTERM. A stack
-     that was already up before this command started is left running.
+  4. `ct-env.py down`, always, also after an error, Ctrl-C, SIGTERM or a closed
+     terminal (SIGHUP, unless ignored as under nohup). A stack that was already
+     up before this command started is left running.
 
 A project that declares no stack (neither `run.boot` nor `run.base_url`, for
 example a command-line tool) has steps 1 and 4 skipped, and says so; `stack` is
@@ -66,7 +67,7 @@ import subprocess
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from ct_core import read_registry  # noqa: E402
+from ct_core import read_registry, write_or_drop  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
 NOTE = ('Schedule log, not evidence: each flow that ran has its own receipt from ct.py run. '
@@ -86,14 +87,22 @@ class Interrupted(Exception):
     pass
 
 
+# SIGHUP is a closed terminal. The children run in their own sessions, so it reaches only this process.
+STOP_SIGNALS = [getattr(signal, name) for name in ('SIGINT', 'SIGTERM', 'SIGHUP') if hasattr(signal, name)]
+
+
+def ignore_stop_signals():
+    for number in STOP_SIGNALS:
+        signal.signal(number, signal.SIG_IGN)
+
+
 def on_signal(signum, frame):
-    signal.signal(signal.SIGTERM, signal.SIG_IGN)   # one interrupt is enough; nothing may stop the cleanup
-    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    ignore_stop_signals()   # one interrupt is enough; nothing may stop the cleanup
     raise Interrupted()
 
 
 def say(text):
-    print('ct-run-all: ' + text, file=sys.stderr, flush=True)
+    write_or_drop(sys.stderr, 'ct-run-all: ' + text + '\n')
 
 
 class Children:
@@ -165,8 +174,7 @@ def env_step(children, env_tool, step, root):
     code, out, err = children.run(env_tool + [step], root, both=True)
     for text in (out, err):
         if text:
-            sys.stderr.write(text if text.endswith('\n') else text + '\n')
-    sys.stderr.flush()
+            write_or_drop(sys.stderr, text if text.endswith('\n') else text + '\n')
     own = [line[len(ENV_PREFIX):].strip() for line in err.splitlines() if line.startswith(ENV_PREFIX)]
     return code, (own[0] if own else '')
 
@@ -290,8 +298,10 @@ def main(argv=None):
     children = Children()
     env_tool = tool('ct-env.py') + ['--project', str(root), '--target', args.target]
     state_file = root / '.clickthrough/runs/env' / (args.target + '.json')
-    signal.signal(signal.SIGTERM, on_signal)
-    signal.signal(signal.SIGINT, on_signal)
+    for number in STOP_SIGNALS:
+        # A hang-up ignored on entry (nohup) stays ignored.
+        if number != getattr(signal, 'SIGHUP', None) or signal.getsignal(number) != signal.SIG_IGN:
+            signal.signal(number, on_signal)
     pending = list(chosen)
     try:
         if has_stack:
@@ -340,8 +350,7 @@ def main(argv=None):
         schedule['error'] = str(exc)
         say(str(exc))
     finally:
-        signal.signal(signal.SIGTERM, signal.SIG_IGN)   # nothing may stop the cleanup
-        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        ignore_stop_signals()   # nothing may stop the cleanup
         children.stop()
         why = 'interrupted before it ran' if schedule['interrupted'] else 'not reached: ' + str(schedule['error'])
         schedule['not_run'] += [{'id': f['id'], 'reason': why} for f in pending]
@@ -356,7 +365,7 @@ def main(argv=None):
                 say('the stack may still be running; run ct-env.py down')
     could_not_run = bool(schedule['error']) or bool(pending) or any(f['outcome'] == 'error' for f in schedule['flows'])
     schedule['exit_code'] = 130 if schedule['interrupted'] else (2 if could_not_run else 0)
-    print(json.dumps(schedule, indent=2))
+    write_or_drop(sys.stdout, json.dumps(schedule, indent=2) + '\n')
     return schedule['exit_code']
 
 

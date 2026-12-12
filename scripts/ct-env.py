@@ -35,7 +35,7 @@ import urllib.request
 from urllib.parse import parse_qsl, unquote, urljoin, urlsplit, urlparse
 import ipaddress
 import yaml
-from ct_core import atomic_json, redact
+from ct_core import atomic_json, redact, write_or_drop
 import ct_env_accounts
 import ct_env_clock
 import ct_env_prove
@@ -59,7 +59,7 @@ class EnvError(ValueError):
 
 
 def say(text):
-    print(text, flush=True)
+    write_or_drop(sys.stdout, text + '\n')
 
 
 # ---- registry and safety gate -------------------------------------------------
@@ -781,7 +781,26 @@ def main():
         lock.close()
 
 
+def interrupt_on_stop_signals():
+    """Make SIGTERM and a closed terminal (SIGHUP) stop the way Ctrl-C does: each step runs in its own
+    process group, so left to their defaults they would kill only ct-env and the step would run on. A
+    signal ignored on entry (nohup) stays ignored, and only the first one interrupts, so a second
+    cannot stop the cleanup."""
+    stopping = []
+
+    def stop(signum, frame):
+        if not stopping:
+            stopping.append(signum)
+            raise KeyboardInterrupt
+
+    for name in ('SIGINT', 'SIGTERM', 'SIGHUP'):
+        number = getattr(signal, name, None)
+        if number is not None and signal.getsignal(number) != signal.SIG_IGN:
+            signal.signal(number, stop)
+
+
 if __name__ == '__main__':
+    interrupt_on_stop_signals()
     try:
         sys.exit(main())
     except KeyboardInterrupt:
