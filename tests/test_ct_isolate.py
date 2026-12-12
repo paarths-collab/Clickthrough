@@ -510,7 +510,11 @@ class RunTest(unittest.TestCase):
             "ok = bool(own) and sys.pycache_prefix == own and own != os.environ.get('CT_FIXTURE_INHERITED')\n"
             "Path(os.environ['CT_ASSERTIONS_FILE']).write_text(json.dumps(\n"
             "    [{'expected': 'a bytecode cache of the run itself', 'observed': str(own), 'passed': ok}]))\n")
-        inherited = str(self.root / 'inherited-cache')
+        # Outside the project: the runner itself writes bytecode there, and files new in the project after
+        # ct-new-run make the run stale.
+        cache = tempfile.TemporaryDirectory()
+        self.addCleanup(cache.cleanup)
+        inherited = str(Path(cache.name) / 'inherited-cache')
         out = self.run_flow(run_id, env={'PYTHONPYCACHEPREFIX': inherited, 'CT_FIXTURE_INHERITED': inherited})
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
         self.assertEqual(self.receipt()[0]['status'], 'pass')
