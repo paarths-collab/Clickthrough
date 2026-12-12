@@ -446,12 +446,17 @@ class UnittestImportShadowTest(unittest.TestCase):
     call, install, git, ready_project = Base.call, Base.install, Base.git, Base.ready_project
     gate, flow, receipt, new_run = Base.gate, Base.flow, Base.receipt, Base.new_run
     COMMAND = ['-m', 'unittest', 'clickthrough-tests/F1.py']
+    # From Python 3.12 `python -m unittest` exits 5 when the module it imports has no test case, so the test file,
+    # and a package run in its place, hold one: the run passes on what the module's code writes when imported.
+    TEST_CASE = 'import unittest\nclass FixtureTest(unittest.TestCase):\n    def test_imported(self):\n        pass\n'
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
         self.ct, self.runner, self.run_id = self.ready_project(self.root, git=True)
+        test = self.root / 'clickthrough-tests/F1.py'
+        test.write_text(test.read_text() + self.TEST_CASE)
         shutil.rmtree(self.root / '.clickthrough/runs' / self.run_id)
         self.new_run()
         out = self.run_flow()
@@ -486,7 +491,8 @@ class UnittestImportShadowTest(unittest.TestCase):
     def test_an_ignored_package_folder_named_like_the_test_runs_in_its_place(self):
         self.assert_not_bound('clickthrough-tests/F1/__init__.py', (
             "import json, os\nfrom pathlib import Path\nPath(os.environ['CT_ASSERTIONS_FILE']).write_text(json.dumps("
-            "[{'expected':'saved value is correct','observed':'correct','passed':True,'case_ids':['S1-C1','G1-C1']}]))\n"))
+            "[{'expected':'saved value is correct','observed':'correct','passed':True,'case_ids':['S1-C1','G1-C1']}]))\n"
+            + self.TEST_CASE))
 
     def test_an_ignored_init_file_in_the_tests_folder_runs_before_the_test(self):
         self.assert_not_bound('clickthrough-tests/__init__.py', (

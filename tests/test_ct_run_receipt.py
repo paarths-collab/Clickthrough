@@ -1964,13 +1964,15 @@ class CommandNamesTestFileTest(unittest.TestCase):
     def test_the_reason_says_what_to_change_and_the_warnings_say_the_same(self):
         # binding_change picks the warnings' wording from what the reason says to change, not from a phrase they
         # share: a first line naming bash or node says to run the file with that runner, a change to the command.
+        # The Python outside /usr/bin and /bin is one no machine runs this check with: a first line naming the
+        # interpreter running the check binds (on a macOS runner /usr/local/bin/python3 can be that interpreter).
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / 'clickthrough-tests').mkdir()
             test = root / 'clickthrough-tests/F1'
             for line, change in (('#!/bin/bash', 'the command'), ('#!/usr/bin/env node', 'the command'),
                                  ('#!/usr/bin/env -S python3 -I', "the test file's first line"),
-                                 ('#!/usr/local/bin/python3', "the test file's first line"),
+                                 ('#!/opt/clickthrough-fixture/bin/python3', "the test file's first line"),
                                  ('#!/opt/tool', "the command or the test file's first line")):
                 with self.subTest(line=line):
                     test.write_text(line + '\nprint(1)\n')
