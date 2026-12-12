@@ -32,6 +32,9 @@ ERROR_STATUSES = (408, 429, 500, 502, 503, 504)
 MAX_FAULT_TIMES = 10
 ASSERTIONS = ('text', 'count', 'usable', 'accessibility', 'denied', 'focused', 'fits')
 ERROR_KINDS = ('pageerror', 'console', 'network', 'http')
+# How Chromium, the only browser this runner launches, reports a request it cancelled. A navigation that replaces the
+# document cancels that document's requests this way, but so does the app aborting a fetch itself.
+CANCELLED = 'net::ERR_ABORTED'
 # Optional on assertion steps: passed through to CT_ASSERTIONS_FILE so a receipt can cover cases and checks.
 ID_FIELDS = ('case_ids', 'check_ids')
 MAX_DELAY_MS = 10000
@@ -565,8 +568,10 @@ class Faults:
     declared in expect_errors while that fault was active. A fault limited by
     times stops being active for expect_errors once a request it would have
     matched reaches the server: what happens after the app recovered is not
-    explained by the fault. Everything else, including every HTTP error, stays
-    an unexpected error.
+    explained by the fault. A request the browser cancelled because a navigation
+    replaced the document that sent it is expected too, marked with that
+    navigation, not with a fault. Everything else, including every HTTP error,
+    stays an unexpected error.
     """
 
     def __init__(self):
@@ -574,14 +579,51 @@ class Faults:
         self.faults = []
         self.step = 0
         self._requests = {}
+        # Navigation bookkeeping, in the order the page reported it: when each request was sent, when each frame began
+        # a navigation (its navigation request) and when one committed, and the frames of each failed request.
+        self._order = 0
+        self._sent, self._navigations, self._commits, self._failed = {}, {}, {}, {}
         self._result = None
         self.responses = None   # a list while a GET denial collects same-origin responses: [(actor, response)]
 
-    def record(self, event, request=None):
+    def record(self, event, request=None, frames=()):
+        """frames: for a failed request, its own frame and its page's main frame (whose navigation replaces them all)."""
         event['step'] = self.step
         self.events.append(event)
         if request is not None:
             self._requests[id(event)] = request
+        if frames:
+            self._order += 1
+            self._failed[id(event)] = (frames, self._order)
+
+    def sent(self, request, frame, navigation):
+        """A request the page sent. A navigation request is its frame beginning a navigation."""
+        self._order += 1
+        if navigation:
+            self._navigations.setdefault(frame, []).append((self._order, self.step))
+        else:
+            self._sent[request] = self._order
+
+    def committed(self, frame):
+        """A frame committed a navigation: its document was replaced."""
+        self._order += 1
+        self._commits.setdefault(frame, []).append(self._order)
+
+    def _cancelled_by(self, event):
+        """The navigation that cancelled this failed request, or None. All of these must hold: the browser reported it
+        cancelled (net::ERR_ABORTED), it was sent before its frame or the page's main frame began a navigation, it
+        failed after that, and that navigation committed. An abort with no navigation in between, such as one the
+        app made itself, is not explained."""
+        request = self._requests.get(id(event))
+        if event.get('message') != CANCELLED or request is None or id(event) not in self._failed:
+            return None
+        sent = self._sent.get(request)
+        frames, failed = self._failed[id(event)]
+        for frame in (f for f in frames if f is not None):
+            for began, step in self._navigations.get(frame, []):
+                if sent is not None and sent < began < failed and any(c > began for c in self._commits.get(frame, [])):
+                    return f'navigation step {step}'
+        return None
 
     def declare(self, step):
         fault = {'id': len(self.faults) + 1, 'action': step['action'], 'start': self.step, 'end': None, 'hits': 0,
@@ -652,6 +694,9 @@ class Faults:
                 if caused:
                     event['expected_by'] = fault['id']
                     break
+            cancelled = None if 'expected_by' in event else self._cancelled_by(event)
+            if cancelled:
+                event['expected_by'] = cancelled
         # The response an error_response fault itself fulfilled, by request identity. Any other HTTP error, such as
         # a real 500 from the server while the fault is active, stays unexpected.
         for event in (e for e in errors if e['kind'] == 'http'):
@@ -1106,7 +1151,7 @@ def save_report(out, report):
         clock = flow.get('clock')
         clock = (f'<p>Clock. {esc(CLOCK_NOTE)}' + (f' Server time, as declared by the journey and not verified: {esc(clock["server_time_declared"])}' if clock.get('server_time_declared') else '') + '</p>') if clock else ''
         faults = ''.join(f'<li>{esc(describe_step(f))} (steps {f["from_step"]}–{esc(f["until_step"] or "end")}; triggered {f["hits"]}×)</li>' for f in flow.get('faults', []))
-        faults = f'<p>Injected faults, each recorded in events.json. Errors they caused are marked expected there; all other errors still fail the flow.</p><ul>{faults}</ul>' if faults else ''
+        faults = f'<p>Injected faults, each recorded in events.json. Errors they caused are marked expected there, as are requests a navigation cancelled; all other errors still fail the flow.</p><ul>{faults}</ul>' if faults else ''
         axe = ''.join(f'<li>Step {a["step"]}: {esc(axe_line(a))} (axe-core {esc(a["axe_version"])}; <a href="{esc(a["artifact"])}">details</a>)</li>' for a in flow.get('accessibility', []))
         axe = f'<p>Accessibility checks. {esc(AXE_NOTE)}</p><ul>{axe}</ul>' if axe else ''
         notes = ''.join(f'<p>{esc(n)}</p>' for n in flow.get('notes', []))
@@ -1178,7 +1223,16 @@ def open_actor(browser, flow, folder, name, faults, clocks, origin, state=None):
     page = holder['page'] = context.new_page()
     page.on('pageerror', lambda err: faults.record({'kind': 'pageerror', 'message': str(err), **tag}))
     page.on('console', lambda msg: faults.record({'kind': 'console', 'message': msg.text, 'url': msg.location.get('url', ''), **tag}) if msg.type == 'error' else None)
-    page.on('requestfailed', lambda req: faults.record({'kind': 'network', 'url': req.url, 'message': req.failure, **tag}, req))
+
+    def frame_of(request):
+        try:
+            return request.frame
+        except Exception:   # a request with no frame (from a service worker) is never explained by a navigation
+            return None
+    page.on('request', lambda req: faults.sent(req, frame_of(req), req.is_navigation_request()))
+    page.on('framenavigated', faults.committed)
+    page.on('requestfailed', lambda req: faults.record({'kind': 'network', 'url': req.url, 'message': req.failure, **tag}, req,
+                                                       (frame_of(req), page.main_frame)))
 
     def on_response(res):
         if res.status >= 400:

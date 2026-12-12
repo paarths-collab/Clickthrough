@@ -467,6 +467,108 @@ class FaultBookkeepingTests(unittest.TestCase):
         self.assertEqual(faults.summary()[0]['hits'], 0)
         self.assertEqual(faults.events[0]['fault'], 'delay_request')
 
+    def aborted(self, faults, request, frames, message='net::ERR_ABORTED'):
+        faults.record({'kind': 'network', 'url': self.URL, 'message': message}, request, frames)
+
+    def test_a_request_cancelled_by_a_reload_is_expected_and_kept(self):
+        # As Chromium reports a reload while a fetch is in flight: the navigation request, the fetch aborted, the commit.
+        faults, main, frame = quick.Faults(), object(), object()
+        fetch, inner = object(), object()
+        faults.step = 4
+        faults.sent(fetch, main, False)
+        faults.sent(inner, frame, False)                 # a request of an iframe on the page
+        faults.step = 5
+        faults.sent(object(), main, True)
+        self.aborted(faults, fetch, (main, main))
+        self.aborted(faults, inner, (frame, main))       # the main frame's navigation replaces its frames too
+        faults.committed(main)
+        self.assertEqual(faults.resolve(), ([], []))
+        self.assertEqual([(e['kind'], e['step'], e['expected_by']) for e in faults.events],
+                         [('network', 5, 'navigation step 5')] * 2)
+
+    def test_an_abort_without_a_navigation_of_its_document_is_still_an_error(self):
+        main, frame = object(), object()
+        cases = {}
+        # The app aborts its own fetch; a navigation that follows the failure does not explain it.
+        faults, fetch = quick.Faults(), object()
+        faults.sent(object(), main, True)
+        faults.committed(main)
+        faults.sent(fetch, main, False)
+        self.aborted(faults, fetch, (main, main))
+        faults.sent(object(), main, True)
+        faults.committed(main)
+        cases['no navigation between sending and failing'] = faults
+        # A navigation begins but never replaces the document (a download, a 204).
+        faults, fetch = quick.Faults(), object()
+        faults.sent(fetch, main, False)
+        faults.sent(object(), main, True)
+        self.aborted(faults, fetch, (main, main))
+        cases['navigation that never committed'] = faults
+        # Only an iframe navigates; a request of the main document is not its own.
+        faults, fetch = quick.Faults(), object()
+        faults.sent(fetch, main, False)
+        faults.sent(object(), frame, True)
+        self.aborted(faults, fetch, (main, main))
+        faults.committed(frame)
+        cases['another frame navigated'] = faults
+        # A request the page never reported sending, or one with no frame.
+        for name, frames in (('request never seen sent', (main, main)), ('no frame', (None, None))):
+            faults, fetch = quick.Faults(), object()
+            if name == 'no frame':
+                faults.sent(fetch, None, False)
+            faults.sent(object(), main, True)
+            self.aborted(faults, fetch, frames)
+            faults.committed(main)
+            cases[name] = faults
+        # A real network failure during a navigation is not a cancellation.
+        for message in ('net::ERR_FAILED', 'net::ERR_CONNECTION_REFUSED', 'net::ERR_CONNECTION_RESET'):
+            faults, fetch = quick.Faults(), object()
+            faults.sent(fetch, main, False)
+            faults.sent(object(), main, True)
+            self.aborted(faults, fetch, (main, main), message)
+            faults.committed(main)
+            cases[message] = faults
+        for name, faults in cases.items():
+            with self.subTest(name):
+                unexpected, _ = faults.resolve()
+                self.assertEqual([e['kind'] for e in unexpected], ['network'])
+                self.assertNotIn('expected_by', unexpected[0])
+
+    def test_the_actor_page_reports_navigation_cancellations_to_the_bookkeeping(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        app, faults = FakeApp(), quick.Faults()
+        _, page = quick.open_actor(FakeBrowser(app), {'id': 'F001', 'steps': []}, Path(tmp.name), 'user', faults,
+                                   quick.Clocks(), app.origin)
+        page.main_frame = object()
+
+        def request(url, navigation=False, failure=None):
+            return type('Request', (), {'url': url, 'failure': failure, 'frame': page.main_frame,
+                                        'is_navigation_request': lambda _: navigation})()
+
+        class Frameless:        # Playwright raises for the frame of a request from a service worker
+            url, failure = self.URL, 'net::ERR_ABORTED'
+            frame = property(lambda _: (_ for _ in ()).throw(RuntimeError('no frame')))
+
+            def is_navigation_request(self):
+                return False
+        faults.step = 5
+        fetch, aborted = request(self.URL, failure='net::ERR_ABORTED'), request(self.URL, failure='net::ERR_ABORTED')
+        page.handlers['request'](fetch)
+        page.handlers['request'](request(FakeApp.origin + '/', navigation=True))     # the flow reloads
+        page.handlers['requestfailed'](fetch)
+        page.handlers['framenavigated'](page.main_frame)
+        faults.step = 6
+        page.handlers['request'](aborted)                                           # the app aborts this one itself
+        page.handlers['requestfailed'](aborted)
+        workerless = Frameless()
+        page.handlers['request'](workerless)
+        page.handlers['requestfailed'](workerless)
+        unexpected, _ = faults.resolve()
+        self.assertEqual([(e['step'], e.get('expected_by')) for e in faults.events if e['kind'] == 'network'],
+                         [(5, 'navigation step 5'), (6, None), (6, None)])
+        self.assertEqual(len(unexpected), 2)
+
 
 class AccessibilityTests(unittest.TestCase):
     def test_impact_threshold(self):
