@@ -1,5 +1,12 @@
 # Benchmark results
 
+> **Preliminary.** The only cohort so far is a small pilot. Its agents did not
+> follow the complete Clickthrough verification procedure: they built no flow
+> list, wrote no per-flow tests, kept no receipts and never ran the
+> `ct-check.py` gate. So it measures loading the pack, not using it, and is no
+> evidence for or against the pack's main claim. See "The procedure was not
+> followed" below.
+
 No measured gain yet. This page reports every comparable cohort in
 `experiment/scorecard.csv`. So far there is one: a small pilot on the hard demo
 app. In it, the agent found almost every planted problem with or without the
