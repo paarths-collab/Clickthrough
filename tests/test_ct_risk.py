@@ -81,6 +81,44 @@ class RiskTest(Fixture):
         self.assertEqual((code, report["verdict"]), (0, "NO RULE MATCHED"))
         self.assertEqual(report["unmatched_files"], ["src/reports/page.js"])
 
+    def assert_p0(self, *paths):
+        code, report = self.classify()
+        self.assertEqual([m["file"] for m in report["matches"] if m["rule"] == "p0-surface"], sorted(paths), report)
+        self.assertEqual(code, 1 if report["matches"] else 0)
+        return report
+
+    def test_p0_surface_holds_when_ct_affected_cannot_narrow_the_file(self):
+        # main.js has no surface, and format.js is covered by more surfaces than ct-affected narrows
+        self.write("src/main.js", "import './projects/page';\n")
+        self.commit_base()
+        self.write("src/projects/page.js", "// edited\n", "a")
+        self.write("src/core/format.js", "// edited\n", "a")
+        report = self.assert_p0("src/core/format.js", "src/projects/page.js")
+        self.assertIn("F001", report["matches"][0]["why"])
+
+    def test_p0_surface_follows_the_importers_of_a_file_ct_affected_cannot_narrow(self):
+        # util is behind the P0 page and is also imported by an entry point no surface covers
+        self.write("src/main.js", "import './lib/util';\nimport './lib/other';\n")
+        self.write("src/lib/other.js", "export const o = 1;\n")
+        self.write("src/projects/page.js", "import { u } from '../lib/util';\n")
+        self.commit_base()
+        self.write("src/lib/util.js", "// edited\n", "a")
+        self.write("src/lib/other.js", "// edited\n", "a")  # behind no P0 flow
+        report = self.assert_p0("src/lib/util.js")
+        self.assertIn("src/projects/page.js", report["matches"][0]["why"])
+
+    def test_p0_surface_follows_a_computed_load_only_when_the_p0_code_makes_it(self):
+        self.write("src/plugin.js", "export const load = (p) => require(p);\n")
+        self.commit_base()
+        self.write("src/lib/util.js", "// edited\n", "a")
+        self.write("README.md", "# Fixture\n")
+        self.assert_p0()
+        self.write("src/projects/page.js", "export const load = (p) => require(p);\n")
+        self.commit_base()
+        self.write("src/lib/util.js", "// again\n", "a")
+        self.write("README.md", "again\n", "a")
+        self.assert_p0("src/lib/util.js")
+
     def test_a_readme_change_that_ct_affected_cannot_narrow_is_not_cannot_tell(self):
         self.write("README.md", "# Fixture\n")
         code, report = self.classify()
@@ -188,6 +226,35 @@ class RiskTest(Fixture):
             result = risk(self.dir, "--base", "base", env=dict(os.environ, PYTHONPATH=tmp))
         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
         self.assertIn("PyYAML", result.stderr)
+
+    def test_a_wrongly_typed_risk_file_is_cannot_tell_never_the_consequential_exit_code(self):
+        for body in ("disable: true", "rules: 5", "rules: false", "rules: ''", "disable: {}",
+                     "disable: [{rule: [ci-deploy], reason: r, by: b}]", "disable: [{rule: {a: 1}, reason: r, by: b}]"):
+            with self.subTest(body=body):
+                self.write(".clickthrough/risk.yaml", "version: 1\n%s\n" % body)
+                code, report = self.classify()
+                self.assertEqual((code, report["verdict"]), (2, "CANNOT TELL"))
+                self.assertIn("risk.yaml", report["reason"])
+                self.assertEqual(risk(self.dir, "rules").returncode, 2)
+        self.write(".clickthrough/risk.yaml", "version: 1\nrules:\ndisable:\n")  # empty keys are not wrong
+        self.assertEqual(self.classify()[1]["verdict"], "CONSEQUENTIAL")
+
+    def test_a_failure_of_ct_risk_itself_exits_2(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            shutil.copy2(SCRIPT, tmp)
+            Path(tmp, "ct-affected.py").write_text(  # answers as a command, then breaks when ct-risk loads it
+                "if __name__ != '__main__':\n    raise RuntimeError('broken tool')\nprint('{}')\n")
+            Path(tmp, "ct-check.py").write_text(STUB_CHECK)
+            script = os.path.join(tmp, "ct-risk.py")
+            for args in (["--base", "base"], ["gate", "--base", "base"]):
+                with self.subTest(args=args):
+                    result = risk(self.dir, *args, script=script)
+                    self.assertEqual(result.returncode, 2, result.stderr)
+                    self.assertIn("CANNOT TELL: ct-risk failed (RuntimeError: broken tool)", result.stderr)
+            Path(tmp, "yaml.py").write_text("raise ImportError('no yaml here')\n")
+            result = risk(self.dir, "--base", "base", env=dict(os.environ, PYTHONPATH=tmp))
+            self.assertEqual(result.returncode, 2, result.stderr)
+            self.assertIn("needs PyYAML", result.stderr)
 
     def test_bad_base_and_no_git_are_cannot_tell(self):
         code, report = self.classify(base="no-such-ref")
