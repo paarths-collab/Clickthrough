@@ -136,9 +136,10 @@ Protect makes changes to approved expectations and reviewed tests visible, and k
    explicit merge.
 5. **Gate.** `ct-check.py` reads files only and runs nothing. It re-reads every
    receipt (`evidence_errors`: product, test, run and artifact hashes, the
-   target, and the shared test helpers when a receipt records their hash; `ct.py
-   run` does not write that hash yet, so the gate warns) and reports drift, then applies the verdict
-   rules and prints one of three verdicts:
+   target, and the shared test helpers, whose hash `ct.py run` records: an
+   executed receipt without it is an error, as is one that no longer matches)
+   and reports drift, then applies the verdict rules and prints one of three
+   verdicts:
    - **READY**: every flow ran, every P0 flow passed on executed evidence,
      coverage checks passed, P0 expectations and the plan approved by a person,
      no open critical/high bug or review finding. A READY that rests on

@@ -354,8 +354,9 @@ Independent review still decides whether those assertions actually test the clai
 verdict even when the data also has errors (a fixed bug that came back).
 
 `ct.py record` keeps a walk made with your own browser or computer tools. It is
-labelled agent-reported, needs a screenshot or video saved inside the run
-folder, and does not count toward READY unless the gate is run with
+labelled agent-reported, needs `flow_step` on its steps and its own screenshot
+or video, saved inside the run folder, for each passing assertion (`capture`),
+and does not count toward READY unless the gate is run with
 `--accept-agent-reported` (`docs/native-evidence.md`). A critical or high
 finding from a fresh-session review (`ct-review.py`) blocks READY until it is
 resolved or a named person accepts it; without a current evidence review the

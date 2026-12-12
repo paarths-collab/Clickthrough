@@ -71,12 +71,13 @@ safely (see [parallel.md](parallel.md#how---update-edits-flowsyaml)).
 {
   "tool": "browser tool of the coding agent",
   "steps": [
-    {"do": "Open /items and add an item named Lamp", "saw": "Lamp appears in the list"},
-    {"do": "Reload the page", "saw": "Lamp is still listed"}
+    {"do": "Open /items and add an item named Lamp", "saw": "Lamp appears in the list", "flow_step": 1},
+    {"do": "Reload the page", "saw": "Lamp is still listed", "flow_step": 2}
   ],
   "assertions": [
     {"expected": "Created item survives reload", "observed": "Lamp listed after reload",
-     "passed": true, "case_ids": ["S001-C01"], "check_ids": ["Q01"]}
+     "passed": true, "capture": ".clickthrough/runs/RUN_ID/walk/F001-after-reload.png",
+     "case_ids": ["S001-C01"], "check_ids": ["Q01"]}
   ]
 }
 ```
@@ -86,9 +87,22 @@ safely (see [parallel.md](parallel.md#how---update-edits-flowsyaml)).
 `observed`, boolean `passed`, and optional `case_ids` and `check_ids`. The flow
 passes only if every assertion passed.
 
+A recorded pass also has to show the walk step by step:
+
+- `flow_step` on an observation step is the number of the flow's step it covers,
+  counting from 1. Every step of the flow in `flows.yaml` needs at least one
+  observation step naming it.
+- `capture` on each passing assertion is the project-relative path of the
+  screenshot or video that shows it (replace `RUN_ID` with the run's ID). Each
+  passing assertion needs its own file, with different content. An observation
+  step may name a `capture` too.
+
+A recorded failure needs neither.
+
 ## Captures
 
-A recorded pass needs at least one `--artifact` that shows the product: an image
+A recorded pass needs captures that show the product, named by `capture` or
+passed as `--artifact` (named files are kept in the receipt either way): an image
 (`.png`, `.jpg`, `.jpeg`, `.gif`) or a video (`.webm`, `.mp4`, `.mov`), saved under
 `.clickthrough/runs/RUN_ID/` for the run being recorded. The file's first bytes
 must match its extension, so a renamed note does not count. Text and JSON notes
