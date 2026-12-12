@@ -180,11 +180,11 @@ bound.
 | --- | --- | --- |
 | The test file itself | `FILE [args]` | anything after the file goes to the test; the `#!` first line must name Python (`/usr/bin/env python3`, a Python in `/usr/bin` or `/bin`, or the interpreter running `ct.py`) and may give only the options the Python row accepts, no script before the test file; `env` there may take only `-S`, set only what a leading `env` may, and the line may hold no `$` or `\` |
 | Python | `python3 FILE [args]` (any `python`/`pypy` name) | `-B -u -q -b -bb` before the file (not `-O` or `-OO`, which strip `assert` statements, and not `-E` or `-I`, which make Python ignore the run's own bytecode cache folder) |
-| pytest | `pytest FILE`, `python3 -m pytest FILE` | `-q -v -x -l` (also clustered, `-qx`), `--quiet --verbose --exitfirst --showlocals --no-header --strict-markers`, `--tb STYLE`, `--color yes/no/auto`, `--durations N`, `--timeout N`, `-n N`, `--numprocesses N`, `--maxfail N`, `--junitxml PATH`, and exactly `-p no:cacheprovider` |
+| pytest | `pytest FILE`, `python3 -m pytest FILE` | `-q -v -x -l` (also clustered, `-qx`), `--quiet --verbose --exitfirst --showlocals --no-header --strict-markers`, `--tb STYLE`, `--color yes/no/auto`, `--durations N`, `--timeout N`, `-n N`, `--numprocesses N`, `--maxfail N`, `--junitxml PATH`, `-c PATH` (its configuration file), and exactly `-p no:cacheprovider` |
 | unittest | `python3 -m unittest FILE` or its dotted module name (not when another file would be imported for it, or an ignored `__init__` file first: see below) | `-v -q -f -b --locals` and their long forms |
 | node | `node FILE [args]`, `node --test FILE` | `--no-warnings --enable-source-maps --trace-uncaught --trace-warnings`; with `--test`: `--test-reporter` (built-in), `--test-reporter-destination PATH`, `--test-timeout N`, `--test-concurrency N` |
-| Playwright | `playwright test FILE` | `--headed --quiet -x`, `--browser NAME`, `--project NAME`, `--workers N`/`-j N`, `--reporter` (built-in), `--timeout N`, `--max-failures N`, `--trace MODE`, `--output DIR`, `--config PATH` |
-| Jest | `jest FILE` | `--ci --verbose --silent --colors --runInBand -i --detectOpenHandles --forceExit --no-cache --json`, `--maxWorkers N`/`-w N`, `--testTimeout N`, `--reporters` (built-in), `--outputFile PATH`, `--config PATH` |
+| Playwright | `playwright test FILE` | `--headed --quiet -x`, `--browser NAME`, `--project NAME`, `--workers N`/`-j N`, `--reporter` (built-in), `--timeout N`, `--max-failures N`, `--trace MODE`, `--output DIR`, `--config PATH`/`-c PATH` |
+| Jest | `jest FILE` | `--ci --verbose --silent --colors --runInBand -i --detectOpenHandles --forceExit --no-cache --json`, `--maxWorkers N`/`-w N`, `--testTimeout N`, `--reporters` (built-in), `--outputFile PATH`, `--config PATH`/`-c PATH` |
 | Vitest | `vitest run FILE` | `--silent`, `--reporter` (built-in), `--testTimeout N`, `--maxWorkers N`, `--outputFile PATH`, `--config PATH` |
 | Mocha | `mocha FILE` | `--exit --colors --no-colors --bail -b --full-trace`, `--reporter`/`-R` (built-in), `--timeout N`, `--config PATH` |
 | Cypress | `cypress run --spec FILE` | `--headed --headless --quiet`, `--browser NAME`, `--reporter` (built-in), `--config-file PATH` |
@@ -253,7 +253,9 @@ only `CI`, `FORCE_COLOR`, `NO_COLOR`, `TZ`, `LANG` and `LC_*`. It may not set
 the `CT_*` variables: they would override what the runner tells the test, such
 as its target, its URL or where its assertions go.
 
-A runner's `--config PATH` (Cypress: `--config-file`) must be a file of the
+A runner's `--config PATH` (Cypress: `--config-file`; pytest, Jest and
+Playwright: also `-c PATH`, which `ct-adopt.py wrap` writes for a configuration
+outside the root) must be a file of the
 project whose content a receipt binds: product content (in the product
 fingerprint) or a shared test helper under `clickthrough-tests/` (in
 `test_support_sha256`). A configuration outside the project, or ignored by
@@ -537,13 +539,24 @@ included (test files, shared helpers and the product alike): a change that
 only converts line endings is a change, since it can change what runs (a shell
 reads a CR as part of a word, so `unset ok` followed by CRLF unsets nothing).
 A checkout whose line endings differ from the one that ran (`core.autocrlf`
-on another machine) reads as changed since the run, even when `git status` is
-clean: rerun it, and regenerate and reconcile the inventory there too, since
-the committed `inventory.json` pins the product fingerprint (the gate's
-"inventory is stale" error says so). A team that mixes CRLF checkouts
-(Windows with `core.autocrlf`) and LF ones (Linux CI) must normalise line
-endings with a `.gitattributes` rule such as `* text=auto eol=lf`; otherwise
-the committed inventory, and the receipts, match only one of them. Git-ignored runtime data is not part of the product fingerprint;
+on another machine, which Git for Windows turns on by default) reads as
+changed since the run, even when `git status` is clean, and the committed
+`inventory.json` pins the product fingerprint, so one inventory matches only
+one kind of line endings: regenerating it in each checkout does not help once
+both kinds are in use (the gate's "inventory is stale" error says so). Keep
+every checkout's line endings the same:
+
+```bash
+printf '* text=auto eol=lf\n' >> .gitattributes
+git add .gitattributes && git add --renormalize . && git commit -m "Keep LF line endings"
+git rm --cached -r -q . && git reset --hard   # with no uncommitted changes: checks every file out again
+```
+
+The last line matters: adding the rule does not rewrite files already checked
+out with CRLF. The rule is itself a product change, so then regenerate and
+reconcile the inventory once, commit it, and rerun the flows; the same
+inventory and a rerun then hold in a checkout with `core.autocrlf` and one
+without. Git-ignored runtime data is not part of the product fingerprint;
 describe the dataset, services and stubs in the environment. A run that times
 out, crashes or writes no valid assertions is recorded as a failure, and with
 `--update` it replaces any earlier pass.

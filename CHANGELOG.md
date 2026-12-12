@@ -302,6 +302,9 @@ no Python, and it runs one of a closed list of runners that are not Python
 programs (`npx`, `node`, `mocha`, `jest` ...). `pytest` and `py.test` count as
 Python words in any shell test, so a hand-written runner line that runs pytest
 no longer binds while a Git-ignored `conftest.py` decides the result.
+`-c PATH` is accepted for pytest, Jest and Playwright like `--config PATH`
+(a file the receipt hashes), so a wrapper `wrap` writes for a test whose
+configuration is in a subfolder (`-c web/jest.config.js`) binds again.
 A compiled file `ct.py run` leaves in a
 `__pycache__` folder Git tracks files in, which Python run with `-E` loads, is
 recorded in `test_imports` for each module the test imports, so for a flow
@@ -465,8 +468,10 @@ pinned test again where the gate asks. A checkout whose line endings differ
 from the one that ran (`core.autocrlf`) needs a rerun and a regenerated,
 reconciled inventory, even with a clean `git status`. A team mixing CRLF and LF
 checkouts must normalise them with a `.gitattributes` rule such as
-`* text=auto eol=lf`: the committed inventory can match only one of them. The
-gate's "inventory is stale" error now says this. The installer writes
+`* text=auto eol=lf` and check its files out again (`git add --renormalize .`,
+commit, then `git rm --cached -r -q . && git reset --hard`): the committed
+inventory can match only one of them, so regenerating it in each checkout does
+not help. The gate's "inventory is stale" error now gives these steps. The installer writes
 `.clickthrough/bin/.gitattributes` (`*.sh text eol=lf`), so `new-run.sh` and
 `collect-run.sh` still run in a checkout Git converts to CRLF, and `ct.py`
 names `python3 .clickthrough/bin/ct-new-run.py` when a run is missing.

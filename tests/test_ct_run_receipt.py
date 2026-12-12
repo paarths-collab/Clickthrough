@@ -961,6 +961,27 @@ class ImportedHelperOutsideTestsTest(unittest.TestCase):
         code, data = self.gate()
         self.assertEqual((code, data['verdict']), (0, 'READY'), data)
 
+    def test_a_coding_line_naming_utf8_in_another_spelling_binds(self):
+        # Python reads `utf8`, `UTF8`, `utf_8` and the alias `cp65001` as UTF-8, so a file whose coding line names one
+        # of them is read like any UTF-8 file; ascii and latin-1 stay refused (above and below).
+        from ct_core import command_binding, imports_text_problem, test_imports
+        helper = self.root / 'testutils/checks.py'
+        test = self.root / 'clickthrough-tests/F1.py'
+        original = test.read_text()
+        for line in ('# -*- coding: utf8 -*-\n', '# coding: UTF8\n', '# coding=utf_8\n', '# coding: cp65001\n',
+                     '# vim: set fileencoding=utf8 :\n'):
+            with self.subTest(line=line):
+                helper.write_text(line + self.STRICT)
+                test.write_text(line + original)
+                self.assertIsNone(imports_text_problem(test_imports(self.root, 'clickthrough-tests/F1.py')))
+                self.assertIsNone(command_binding(self.root, ['python3', 'clickthrough-tests/F1.py'],
+                                                  'clickthrough-tests/F1.py'))
+        for line, name in (('# -*- coding: latin-1 -*-\n', 'iso-8859-1'), ('# coding: ascii\n', 'ascii')):
+            with self.subTest(line=line):
+                test.write_text(line + original)
+                self.assertIn(f'names {name}', command_binding(self.root, ['python3', 'clickthrough-tests/F1.py'],
+                                                               'clickthrough-tests/F1.py') or '')
+
     def test_a_utf8_file_with_a_coding_line_naming_another_encoding_is_told_to_change_that_line(self):
         # The file is UTF-8 with LF already, so saving it again would change nothing: the reason names the coding
         # line (a vim modeline counts, as it does for Python) and says to change it.
@@ -1071,7 +1092,7 @@ class AdoptedWrapperBindingTest(unittest.TestCase):
     FAKE_PYTEST = ("import sys\nopen(sys.argv[sys.argv.index('--junitxml') + 1], 'w').write({report!r})\n")
     FAKE_NPX = '#!/bin/sh\nprintf %s {report} > "$PLAYWRIGHT_JUNIT_OUTPUT_FILE"\n'
 
-    def adopt(self, entry, case, git=False, bound=True, folder=False):
+    def adopt(self, entry, case, git=False, bound=True, folder=False, files=None):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
@@ -1097,6 +1118,9 @@ class AdoptedWrapperBindingTest(unittest.TestCase):
                 self.FAKE_PYTEST.format(report=self.REPORT.format(name=case['name'])))
         test = self.root / 'clickthrough-tests/F1-adopted.sh'
         test.write_text(script)
+        for name, text in (files or {}).items():
+            (self.root / name).parent.mkdir(parents=True, exist_ok=True)
+            (self.root / name).write_text(text)
         if folder:
             (self.root / entry['path']).mkdir(parents=True, exist_ok=True)
         else:
@@ -1343,6 +1367,47 @@ exit "$CONVERT"
         self.assertIn("holds 'pytest' on line 11", str(reason))
         receipt, data = self.run_wrapper(ready=False)
         self.assertIn("holds 'pytest' on line 11", receipt['binding_problem'])
+
+    def test_a_wrapper_with_its_config_in_a_subfolder_binds_when_the_config_is_hashed(self):
+        """wrap writes `-c CFG` for pytest, Jest and Playwright when the config is not in the root: the wrapper binds
+        as `RUNNER -c CFG FILE` does, so when CFG is a tracked file of the project, and not when Git ignores it."""
+        jest_report = json.dumps({'testResults': [{'assertionResults': [
+            {'fullName': 'adds an item', 'title': 'adds an item', 'status': 'passed'}]}]})
+        stand_ins = {'pytest': None,
+                     'jest': '#!/bin/sh\nwhile [ "$1" != --outputFile ]; do shift; done\n'
+                             f'printf %s {shlex.quote(jest_report)} > "$2"\n',
+                     'playwright': self.FAKE_NPX.format(report=shlex.quote(self.REPORT.format(name='adds an item')))}
+        for runner, config, path in (('pytest', 'backend/pytest.ini', 'backend/tests/test_cart.py'),
+                                     ('jest', 'web/jest.config.js', 'web/src/cart.test.js'),
+                                     ('playwright', 'e2e/playwright.config.ts', 'e2e/tests/cart.spec.ts')):
+            with self.subTest(runner=runner):
+                case = {'name': 'adds an item'}
+                script = self.adopt({'runner': runner, 'path': path, 'config': config}, case, git=True,
+                                    files={config: '# the runner configuration\n'})
+                self.assertIn(f' -c {config} ', script)
+                if stand_ins[runner]:
+                    self.runner_stand_in('npx', stand_ins[runner])
+                self.run_wrapper()
+                (self.root / '.gitignore').write_text(f'.clickthrough/runs/\n{config}\n')
+                reason = command_binding(self.root, ['bash', 'clickthrough-tests/F1-adopted.sh'],
+                                         'clickthrough-tests/F1-adopted.sh')
+                self.assertIn(f"-c {config}: neither product content nor a shared test helper", str(reason))
+                self.assertEqual(binding_change(reason), 'the test file')
+                self.run_wrapper(ready=False)
+        import importlib.util
+        spec = importlib.util.spec_from_file_location('ct_adopt_for_config', ROOT / 'scripts/ct-adopt.py')
+        adopt = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(adopt)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'project'
+            (root / 'clickthrough-tests').mkdir(parents=True)
+            (root / 'tests').mkdir()
+            (root / 'tests/test_a.py').write_text('def test_a():\n    assert True\n')
+            (Path(tmp) / 'outside.ini').write_text('[pytest]\n')
+            (root / 'clickthrough-tests/F1.sh').write_text(adopt.wrapper_script(
+                {'runner': 'pytest', 'path': 'tests/test_a.py', 'config': '../outside.ini'}, None, 'F1', ['S1-C1'], []))
+            reason = command_binding(root, ['bash', 'clickthrough-tests/F1.sh'], 'clickthrough-tests/F1.sh')
+            self.assertIn('-c ../outside.ini: not a file inside the project', str(reason))
 
     def test_a_wrapper_whose_test_path_is_an_option_does_not_bind(self):
         import importlib.util
@@ -1665,7 +1730,7 @@ class CommandNamesTestFileTest(unittest.TestCase):
                 (['pytest', T, O, '-k', 'trivial'], T, "'-k'"), (['pytest', T, O, '-o', 'python_functions=x'], T, "'-o'"),
                 (['pytest', '-qk', 'forged', T], T, "'-qk'"), (['pytest', '--collectonly', T], T, "'--collectonly'"),
                 (['pytest', '@args.txt', T], T, "'@args.txt'"), (['pytest', '-p', 'evilplug', T], T, "'-p'"),
-                (['pytest', '-s', T], T, "'-s'"), (['pytest', '--lf', T], T, "'--lf'"), (['pytest', '-c', 'x.ini', T], T, "'-c'"),
+                (['pytest', '-s', T], T, "'-s'"), (['pytest', '--lf', T], T, "'--lf'"), (['pytest', '-c', 'x.ini', T], T, '-c x.ini: not a file inside the project'),
                 (['python3', '-m', 'unittest', O, T, '-k', 'Trivial'], T, "'-k'"),
                 (['jest', T, '-t', 'nomatch'], T, "'-t'"), (['mocha', T, '--grep', 'x', '--invert'], T, "'--grep'"),
                 (['npx', 'playwright', 'test', T, '--grep', 'x'], T, "'--grep'"),
@@ -2567,6 +2632,61 @@ class CheckoutAndUpgradeTest(unittest.TestCase):
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
         code, data = self.gate()
         self.assertEqual((code, data['verdict']), (0, 'READY'), data)
+
+    def checkout_again(self, autocrlf):
+        # What the gate's advice says to run: check every file out again with the line endings Git now gives it.
+        self.git(self.root, 'config', 'core.autocrlf', autocrlf)
+        self.git(self.root, 'rm', '--cached', '-r', '-q', '.')
+        self.git(self.root, 'reset', '--hard', '-q')
+
+    def rerun(self):
+        out = self.call(self.root, sys.executable, str(self.ct / 'bin/ct-new-run.py'), '--project', str(self.root),
+                        '--mode', 'continue')
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.run_id = Path(out.stdout.strip()).name
+        self.assertEqual(self.run_flow().returncode, 0)
+        return self.gate()
+
+    def test_following_the_line_ending_advice_keeps_one_inventory_for_crlf_and_lf_checkouts(self):
+        # The stale inventory error says what to do in a CRLF checkout: add the .gitattributes rule, renormalise,
+        # check the files out again, regenerate and reconcile the inventory once (the rule is a product change),
+        # and rerun. Done literally, the one committed inventory then holds in a CRLF and in an LF checkout alike.
+        import shutil
+        shutil.rmtree(self.root / '.clickthrough/runs' / self.run_id)
+        (self.root / '.gitignore').write_text('.clickthrough/runs/\n')
+        self.git(self.root, 'add', '-A')
+        self.git(self.root, 'commit', '-qm', 'audit')
+        self.checkout_again('true')
+        self.assertIn(b'\r\n', (self.root / 'clickthrough-tests/F1.py').read_bytes())
+        code, data = self.rerun()
+        stale = [e for e in data['errors'] if 'inventory is stale' in e]
+        self.assertEqual(len(stale), 1, data['errors'])
+        self.assertNotIn('regenerate it in each', stale[0])
+        for step in ('* text=auto eol=lf', 'git add --renormalize .', 'git rm --cached -r -q .', 'git reset --hard'):
+            self.assertIn(step, stale[0])
+        (self.root / '.gitattributes').write_text('* text=auto eol=lf\n')
+        self.git(self.root, 'add', '.gitattributes')
+        self.git(self.root, 'add', '--renormalize', '.')
+        self.git(self.root, 'commit', '-qm', 'line endings')
+        self.checkout_again('true')
+        self.assertNotIn(b'\r\n', (self.root / 'clickthrough-tests/F1.py').read_bytes())
+        out = self.call(self.root, sys.executable, str(self.ct / 'bin/ct-inventory.py'), str(self.root), '--json',
+                        '--out', '.clickthrough/inventory.json')
+        self.assertEqual(out.returncode, 0, out.stderr)
+        out = self.call(self.root, sys.executable, str(self.ct / 'bin/ct-approve.py'), 'inventory', '--by', 'x',
+                        '--notes', 'same entry points, .gitattributes added')
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.git(self.root, 'add', '-A')
+        self.git(self.root, 'commit', '-qm', 'inventory')
+        code, data = self.rerun()
+        self.assertEqual((code, data['verdict']), (0, 'READY'), data)
+        for autocrlf in ('false', 'true'):
+            with self.subTest(autocrlf=autocrlf):
+                self.checkout_again(autocrlf)
+                status = subprocess.run(['git', 'status', '--porcelain'], cwd=self.root, capture_output=True, text=True)
+                self.assertEqual(status.stdout.strip(), '')
+                code, data = self.rerun()
+                self.assertEqual((code, data['verdict']), (0, 'READY'), data)
 
     def test_the_installed_shell_entry_points_keep_lf_line_endings_in_a_crlf_checkout(self):
         # Bash reads `pipefail\r` as an option name: the installer keeps .clickthrough/bin/*.sh at LF in any checkout.
