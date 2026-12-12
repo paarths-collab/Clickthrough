@@ -404,6 +404,25 @@ class SubmoduleTests(GuardTestCase):
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn('M\tclickthrough-tests/lib', result.stdout)
 
+    def test_gitmodules_ignore_all_cannot_hide_a_moved_or_added_submodule(self):
+        # The pull request controls .gitmodules, which is not a protected path.
+        self.installed_project()
+        sub = self.make_sub({'helpers.py': 'original\n'})
+        self.add_submodule(sub, 'clickthrough-tests/lib')
+        self.commit()
+        inner = self.root / 'clickthrough-tests/lib'
+        write(inner, 'helpers.py', 'weakened\n')
+        git(inner, 'commit', '-qam', 'weaken')
+        git(self.root, 'add', 'clickthrough-tests/lib')
+        self.add_submodule(sub, 'clickthrough-tests/extra')
+        for name in ('clickthrough-tests/lib', 'clickthrough-tests/extra'):
+            git(self.root, 'config', '-f', '.gitmodules', 'submodule.%s.ignore' % name, 'all')
+        self.commit()
+        result = self.guard('--base', 'HEAD~1')
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn('M\tclickthrough-tests/lib', result.stdout)
+        self.assertIn('A\tclickthrough-tests/extra', result.stdout)
+
 
 if __name__ == '__main__':
     unittest.main()

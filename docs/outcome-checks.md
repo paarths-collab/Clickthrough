@@ -17,8 +17,8 @@ each probe twice:
 | absent | present | `pass` | can pass |
 | present | present | `proved_nothing` | **fails**: stale data would pass this probe |
 | any | absent | `fail` | **fails** |
-| could not run | any | `error` | **fails**: stale data is not ruled out |
-| any | could not run | `error` | **fails** |
+| could not run or decide | any | `error` | **fails**: stale data is not ruled out |
+| any | could not run or decide | `error` | **fails** |
 | not run here | not run here | `skipped` | test result stands, but **not verified** for READY |
 
 A failing, erroring or proved-nothing probe fails the flow even when the test
@@ -146,13 +146,14 @@ would refuse is an error there too.
   target has `data: writable-test` and `confirmed_by`; on any other target it is
   `skipped`, not refused. The command gets the same minimal environment as
   `ct-env.py`: `PATH`, `HOME`, `USER`, `LANG`, `LC_ALL`, `TMPDIR`, `TERM`, the
-  names listed in `run.env`, and `CT_BASE_URL`. It runs in its own process
+  names listed in `run.env`, and `CT_BASE_URL` (the target's base URL on this
+  machine; unset when it has none). It runs in its own process
   group, which is killed at its timeout and after it exits.
 - **file**: a project-relative path that stays inside the project after links
   are resolved, and not inside `.clickthrough/`, `clickthrough-tests/` or `.git/`.
   A folder is listed in name order and the listing stops at 500 files; links to
   folders are not followed. A `contains` that finds nothing in a capped folder
-  says so.
+  is an `error` that says so.
 - **timeout** is an overall deadline for each kind: the whole HTTP request and
   body, the whole folder listing and file reads, the whole command. Past it the
   probe is an `error`.
@@ -161,6 +162,13 @@ would refuse is an error there too.
 - Output is redacted with the same helper as `ct.py export` and capped: 1 MB read
   per response, command output or file; 2,000 characters kept in the evidence;
   300 in an assertion.
+- A cut output never proves absence. When a response or stdout is longer than
+  1 MB, or a response ends before its `Content-Length`, text found in the part
+  read still counts, but text not found there is undecided: the probe is an
+  `error`, before or after the test, for `*_excludes` and `*_contains` alike.
+  Narrow the probe (a filtering query, a script that prints only the matches).
+  A `file` probe's `contains` is undecided in the same way when the text is not
+  found and a file was longer than 1 MB or the folder held more than 500 files.
 
 Runtime data a probe reads (a mail outbox folder, an upload folder, a SQLite
 file) must be ignored by Git. Otherwise it is product content, the product

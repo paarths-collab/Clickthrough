@@ -34,15 +34,18 @@ Give the command that runs one test file after `--`. `{test_file}` and
 file appended. `--runner "npx playwright test"` takes the same command as one
 string. Nothing from `flows.yaml` is run by a shell.
 `--suite-command` is passed to every `ct.py run`: give it when the command runs
-each flow's test without naming its `test_file` (only `{flow_id}`), so the
-passes count and the READY verdict says they rest on a suite command (see
-[runner.md](runner.md)).
+each flow's test without naming its `test_file` (only `{flow_id}`). Those
+passes count only when the gate is run with `--accept-suite-command`
+(`ct-summary.py --run --accept-suite-command` in the workflow), never for a flow
+with a failure on record or a fixed bug, and the READY verdict then says they
+rest on a suite command (see [runner.md](runner.md)). The template's
+`--runner` names each test file, so it needs neither flag.
 
 What it does, in order: `ct-env.py up`; `ct-env.py seed` when `run.seed` is
 declared; `ct-new-run.py --mode recheck`; for each flow with a `test_file` and
 `target: local` (the default), `ct-env.py reset` when `run.reset` is declared,
-then `ct.py run --update`; `ct-env.py down`, always, also after Ctrl-C or
-SIGTERM. A stack that was already up when the command started is used and left
+then `ct.py run --update`; `ct-env.py down`, always, also after Ctrl-C,
+SIGTERM or a closed terminal (SIGHUP, unless ignored as under `nohup`). A stack that was already up when the command started is used and left
 running. Flows for `staging` or `production` and flows without a `test_file`
 are listed as not run.
 
@@ -102,13 +105,75 @@ already have and is enough for branch protection.
 **`check`** refuses up front, without calling GitHub, when `CT_GITHUB_APP_TOKEN`
 is unset or does not start with `ghs_`: GitHub only lets GitHub Apps create check
 runs, so a personal access token or the `gh` CLI's token would just be refused.
-Creating the app, installing it and minting the installation token (it lasts one
-hour) is up to you; this script does not hold the app's private key.
+`ct-github.py` does not hold an App's private key. Creating your own App and
+posting with it is described in "Your own GitHub App" below.
 
 **`comment`** is off unless you ask for it. It first checks that the pull
 request's head is the commit the verdict is for, then looks for a comment by the
 same account that starts with `<!-- clickthrough:verdict -->` and edits it; if
 there is none it adds one. A marked comment by anyone else is never edited.
+
+## Your own GitHub App
+
+Clickthrough does not ship or operate a GitHub App. You create your own App on
+your account; its key stays on your machine. `ct-github-app.py` then makes the
+short-lived installation token for you, so `check` works without any JWT code
+of your own, and `status` is posted by the App rather than by a person.
+
+```bash
+python3 .clickthrough/bin/ct-github-app.py setup     # the settings to enter on GitHub; sends nothing
+export CT_GITHUB_APP_ID=123456 CT_GITHUB_APP_KEY_FILE="$HOME/.config/clickthrough/app.pem"
+python3 .clickthrough/bin/ct-github-app.py inspect   # which App and installation; posts nothing
+python3 .clickthrough/bin/ct-github-app.py post check          # dry run: no token made, nothing sent
+python3 .clickthrough/bin/ct-github-app.py post check --send   # or: post status --send
+```
+
+- **Permissions.** Checks: read and write; Commit statuses: read and write;
+  Metadata: read. Webhook off. Nothing else. `inspect` prints a WARNING for every
+  other permission the App or installation has, and one for a missing one.
+- **The key.** `CT_GITHUB_APP_KEY_FILE` must be an absolute path to a file that
+  is outside the project and outside every Git work tree, and readable only by
+  you (`chmod 600`). If your home folder is itself a Git work tree (dotfiles),
+  every key under it is refused; keep the key elsewhere. The key is read only by
+  the `openssl` command, which signs a ten-minute JWT; without `openssl` the
+  tool refuses.
+- **The token.** `post ... --send` asks GitHub for an installation token limited
+  to the one repository and to checks and statuses write, even if the App has
+  more. It runs only `ct-github.py status` or `check` from the same folder, with
+  your other arguments, and gives it the token in its environment under every
+  token name it reads; your own `GH_TOKEN`, `GITHUB_TOKEN` and Enterprise tokens
+  are removed. Because a token is always found there, `ct-github.py` never asks
+  `gh auth token` (which can return your own token from the system keyring even
+  when `gh` looks signed out). In a dry run those names hold a placeholder that
+  `ct-github.py` refuses, so a dry run cannot fall back to your token either.
+  Arguments that `ct-github.py` would read as `--send`, `--repo`, `--host` or
+  `--project`, abbreviations such as `--sen` included, are refused before
+  anything runs. The token is revoked when `ct-github.py` exits, also after a
+  failure, Ctrl-C or SIGTERM; if revocation fails it says so, and the token
+  expires by itself within an hour. Not covered: a kill that cannot be caught
+  (SIGKILL), or an interrupt while GitHub is still answering the request that
+  makes the token; then it also just expires. The token and the JWT are never
+  printed or written to disk.
+- **What is posted** is decided by `ct-github.py` as before: the same verdict
+  mapping, the same refusal to post a pass for another tree.
+
+**What the pin does and does not stop.** A status or check from this App is
+enforced only when branch protection pins this App as the expected source of
+the required check. That pin stops teammates who do not have the key. It does
+not stop anything that runs as the key's owner, including a coding agent on the
+same machine: it can sign its own JWT with `openssl` and post `success`. Keep
+the key under another OS user, or on a machine the agent does not run on.
+`inspect` cannot read branch protection with the App's permissions, so it does
+not say whether the pin is set.
+
+Not done by this tool: creating the App, installing it, changing branch
+protection (account settings you change yourself), posting pull-request
+comments as the App (`comment` needs a user account), webhooks, or posting by
+itself on push.
+
+Not run on GitHub: `ct-github-app.py` was tested against a local stand-in for
+the API. Nobody has yet created an App with it, posted with it, and checked
+that a pinned expected source refuses a status posted with a personal token.
 
 ## How the verdict maps
 
@@ -139,7 +204,8 @@ through. The CANNOT TELL choice for statuses:
 
 `--require-review` makes READY depend on a current independent evidence
 review. It is passed to the checker, which answers CANNOT TELL when none is on
-record, so the status is `failure` (or your `--cannot-tell-state`). With
+record, or when the only one was recorded by hand (unless
+`--accept-self-reported-review` is also given) or lists nothing examined, so the status is `failure` (or your `--cannot-tell-state`). With
 `--input`, a supplied READY without a current review is an ERROR, state `error`.
 
 ```bash
@@ -160,6 +226,8 @@ make the checker answer CANNOT TELL, because it cannot tell which build answered
 there. `--accept-deployed-target` is passed on to the checker, which then counts
 them toward a READY that names them; the status is then `success`. Use it only
 when you know the deployed target runs the commit you post on.
+`--accept-suite-command` is passed on the same way, for passes recorded with
+`ct.py run --suite-command`.
 
 ## Gate merges
 
@@ -204,11 +272,12 @@ Three setups, with what each one really enforces:
 3. **A developer machine or a box of your own, posting with
    `ct-github.py status`.** Require `clickthrough`. This is a team convention:
    it records who vouched for which commit, and it blocks merges that nobody
-   vouched for, but any writer can post `success`. It becomes enforced only if
-   the status comes from a GitHub App whose key lives on one machine and that
-   App is pinned as the expected source; then it is as trustworthy as that
-   machine and whoever can run commands on it. `ct-github.py check` takes such
-   an App's installation token.
+   vouched for, but any writer can post `success`. It becomes enforced against
+   people without the key only if the status comes from a GitHub App whose key
+   lives on one machine and that App is pinned as the expected source; then it
+   is as trustworthy as that machine and whoever can run commands on it,
+   including a coding agent running as the key's owner. "Your own GitHub App"
+   above shows how (`ct-github-app.py`).
 
 If you use setup 1 or 2, add `clickthrough` as a second required check only if
 you also want a person to vouch. Never rename one to match the other: if they
@@ -232,9 +301,17 @@ gate.
 A commit status lives on the commit, not on the pull request: a new push needs
 a new run.
 
+A newer push cancels the older run (the template's `concurrency` block): its
+gate step is skipped and its check shows as cancelled; the cleanup and artifact
+steps still run. The newer run starts from a fresh checkout and does not see the
+older run's receipts. On your own machine, `ct-watch.py` and `ct-parallel.py
+--stop-on-change` do the same for local batches ([watch](watch.md)).
+
 There is no service here that watches a repository and posts verdicts by
 itself. That needs a long-running process holding a token, which is hosted
-infrastructure and is kept out of this repository.
+infrastructure and is kept out of this repository. Clickthrough does not ship
+or operate a GitHub App. You create your own App on your account; its key stays
+on your machine.
 
 Not run on GitHub: these recipes follow GitHub's documentation, cited below.
 Nobody has yet configured a required `clickthrough-ci` check, an expected

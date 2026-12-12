@@ -548,6 +548,119 @@ class HonestPluginInstallTest(unittest.TestCase):
             self.assertIn('playwright==1.58.0', pins)
             self.assertIn('v1.58.0', (root / '.clickthrough/sandbox/Dockerfile').read_text())
 
+    def test_ct_env_modules_are_installed_beside_it(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.assertEqual(install(root, 'claude').returncode, 0)
+            for name in ('ct_env_run.py', 'ct_env_accounts.py', 'ct_env_clock.py', 'ct_env_snapshot.py', 'ct_env_prove.py'):
+                self.assertTrue((root / '.clickthrough/bin' / name).is_file(), name)
+            help_text = run(root, sys.executable, str(root / '.clickthrough/bin/ct-env.py'), '--help').stdout
+            self.assertIn('prove', help_text)
+
+    def test_risk_and_budget_files_are_installed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.assertEqual(install(root, 'claude').returncode, 0)
+            for name in ('ct-risk.py', 'ct-budget.py'):
+                self.assertTrue(os.access(root / '.clickthrough/bin' / name, os.X_OK), name)
+            self.assertTrue((root / '.clickthrough/bin/ct_usage.py').is_file())
+            self.assertIn('version: 1', (root / '.clickthrough/templates/risk.yaml').read_text())
+
+
+class IgnoredTestValuesTest(unittest.TestCase):
+    LINE = 'clickthrough-tests/stack/env.test'
+
+    def lines(self, root):
+        return (root / '.gitignore').read_text().splitlines()
+
+    def test_every_mode_ignores_the_local_test_values_file(self):
+        for mode in ('claude', 'codex', 'cursor', 'both', 'plugin'):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                out = install(root, mode)
+                self.assertEqual(out.returncode, 0, out.stderr)
+                self.assertEqual(self.lines(root).count(self.LINE), 1)
+
+    def test_reinstall_in_any_mode_does_not_add_the_line_again(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for mode in ('plugin', 'claude', 'claude', 'both'):
+                out = install(root, mode)
+                self.assertEqual(out.returncode, 0, out.stderr)
+            self.assertEqual(self.lines(root).count(self.LINE), 1)
+            self.assertIn('already has ' + self.LINE, out.stdout)
+
+    def test_a_crlf_ignore_file_that_already_has_the_lines_gets_no_copies(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / '.gitignore').write_bytes(f'{self.LINE}\r\n.clickthrough/runs/\r\n'.encode())
+            out = install(root, 'claude')
+            self.assertEqual(out.returncode, 0, out.stderr)
+            self.assertIn('already has ' + self.LINE, out.stdout)
+            self.assertEqual(self.lines(root).count(self.LINE), 1)
+            self.assertEqual(self.lines(root).count('.clickthrough/runs/'), 1)
+
+    def test_git_ignores_env_test_but_not_the_committed_example(self):
+        if shutil.which('git') is None:
+            self.skipTest('git is not installed')
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.assertEqual(run(root, 'git', 'init', '-q').returncode, 0)
+            self.assertEqual(install(root, 'claude').returncode, 0)
+            stack = root / 'clickthrough-tests/stack'
+            stack.mkdir(parents=True, exist_ok=True)
+            (stack / 'env.test').write_text('export CT_OWNER_PASSWORD=local-only\n')
+            (stack / 'env.test.example').write_text('export CT_OWNER_PASSWORD=\n')
+            ignored = run(root, 'git', 'check-ignore', '-q', 'clickthrough-tests/stack/env.test')
+            self.assertEqual(ignored.returncode, 0, ignored.stderr)
+            example = run(root, 'git', 'check-ignore', '-q', 'clickthrough-tests/stack/env.test.example')
+            self.assertEqual(example.returncode, 1, example.stderr)
+            self.assertEqual(run(root, 'git', 'check-ignore', '-q', 'clickthrough-tests/.results/auth/owner.json').returncode, 0)
+
+
+class IgnoredToolsTest(unittest.TestCase):
+    """A repo rule such as [Bb]in/ or vendor/ must not keep the installed tools out of the commit."""
+
+    def installed(self, tmp, rules):
+        if shutil.which('git') is None:
+            self.skipTest('git is not installed')
+        root = Path(tmp)
+        self.assertEqual(run(root, 'git', 'init', '-q').returncode, 0)
+        (root / '.gitignore').write_text(rules)
+        out = install(root)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        return root, out
+
+    def committable(self, root):
+        """What the printed `git add` stages."""
+        added = run(root, 'git', 'add', '.claude/skills', 'CLAUDE.md', '.agents/skills', 'AGENTS.md',
+                    '.clickthrough', '.gitignore')
+        self.assertEqual(added.returncode, 0, added.stderr)
+        return set(run(root, 'git', 'ls-files').stdout.splitlines())
+
+    def test_tools_hidden_by_a_bin_or_vendor_rule_are_kept(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, out = self.installed(tmp, '[Bb]in/\nvendor/')  # no final newline
+            self.assertNotIn('WARNING: git still ignores', out.stderr)
+            ignore = (root / '.gitignore').read_text()
+            self.assertIn('[Bb]in/\nvendor/\n', ignore)
+            self.assertEqual(install(root).returncode, 0)
+            self.assertEqual((root / '.gitignore').read_text(), ignore)
+            tracked = self.committable(root)
+            for name in ('ct.py', 'ct-check.py', 'vendor/axe.min.js'):
+                self.assertIn('.clickthrough/bin/' + name, tracked)
+
+    def test_a_tool_another_rule_hides_is_named_in_a_warning(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _, out = self.installed(tmp, '*.min.js\n')
+            self.assertIn('git still ignores 1 Clickthrough file(s), such as .clickthrough/bin/vendor/axe.min.js', out.stderr)
+
+    def test_a_rule_hiding_the_whole_folder_is_only_warned_about(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, out = self.installed(tmp, '.clickthrough/\n')
+            self.assertIn('WARNING: git still ignores', out.stderr)
+            self.assertNotIn('!.clickthrough', (root / '.gitignore').read_text())
+
 
 def example_stop_entries():
     return json.loads((ROOT / 'hooks/claude-code-stop-hook.example.json').read_text())['hooks']['Stop']

@@ -1,5 +1,6 @@
 """Agent-reported receipts (`ct.py record`) and how the gate keeps them apart from executed ones."""
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -85,6 +86,31 @@ class RecordTest(unittest.TestCase):
 
     def receipt_path(self, root):
         return root / self.flow(root)['last_run']['result']
+
+    def test_the_documented_observations_example_records_a_pass(self):
+        doc = (ROOT / 'docs/native-evidence.md').read_text()
+        example = doc.split('## Observations file')[1].split('```json\n')[1].split('```')[0]
+        shown = doc.split('python3 .clickthrough/bin/ct.py record')[1].split('```')[0].split('--artifact ')[1].split()[0]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            run_id = self.project(root)
+            observations = json.loads(example.replace('RUN_ID', run_id))
+            path = root / '.clickthrough/flows.yaml'
+            registry = yaml.safe_load(path.read_text())
+            registry['flows'][0]['steps'] = [{'do': s['do'], 'see': s['saw']} for s in observations['steps']]
+            path.write_text(yaml.safe_dump(registry))
+            shown = shown.replace('RUN_ID', run_id)
+            named = {x['capture'] for x in observations['steps'] + observations['assertions'] if 'capture' in x}
+            (root / shown).parent.mkdir()
+            for number, capture in enumerate(sorted(named | {shown})):
+                (root / capture).write_bytes(b'\x89PNG\r\n\x1a\nfixture capture %d' % number)
+            saw = root / shown.replace('F001-after-reload.png', 'F001.json')
+            saw.write_text(json.dumps(observations))
+            out = self.record(root, run_id, '--observations', str(saw.relative_to(root)), '--artifact', shown)
+            self.assertEqual(out.returncode, 0, out.stderr)
+            self.assertEqual(self.flow(root)['status'], 'pass')
+        for rel in ('skills/ct-evaluate/SKILL.md', 'skills/ct-ready-check/SKILL.md', 'templates/guide.md'):
+            self.assertIn('flow_step', (ROOT / rel).read_text(), rel)
 
     def test_recorded_pass_reaches_registry_with_label(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -194,8 +220,16 @@ class RecordTest(unittest.TestCase):
             code, result = self.gate(root, '--accept-agent-reported')
             self.assertEqual(code, 1, result)
             self.assertTrue(any('walk not bound: passing assertion 1' in e for e in result['errors']), result)
-            # A receipt from before the binding (no walk_binding) validates as before, with a warning.
+            # A receipt from before the binding (no walk_binding) validates as before, with a warning. ct.py
+            # record wrote its observations.json from the same observations, so the copy matches it too.
             del changed['walk_binding']
+            kept = path.parent / 'observations.json'
+            observations = json.loads(kept.read_text())
+            observations['assertions'] = changed['assertions']
+            kept.write_text(json.dumps(observations))
+            for artifact in changed['artifacts']:
+                if artifact['path'].endswith('/observations.json'):
+                    artifact['sha256'] = digest(kept)
             path.write_text(json.dumps(changed))
             code, result = self.gate(root, '--accept-agent-reported')
             self.assertEqual(code, 0, result)
@@ -227,6 +261,36 @@ class RecordTest(unittest.TestCase):
             code, result = self.gate(root, '--require-ready', '--accept-agent-reported')
             self.assertEqual(code, 0, result)
             self.assertTrue(result['verdict'].startswith('READY (1 of 1 passes agent-reported'), result['verdict'])
+
+    def test_failing_walk_edited_into_a_pass_contradicts_its_observations(self):
+        """result.json and flows.yaml edited to a pass while the hashed observations.json still records the failure:
+        invalid evidence, never READY, even with --accept-agent-reported."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            run_id = self.project(root)
+            self.assertEqual(self.record(root, run_id, *self.walk(root, run_id, passed=False)).returncode, 1)
+            path = self.receipt_path(root)
+            receipt = json.loads(path.read_text())
+            kept = root / os.path.dirname(self.flow(root)['last_run']['result']) / 'observations.json'
+            self.assertIs(json.loads(kept.read_text())['assertions'][0]['passed'], False)
+            for edit in ('assertions', 'status'):
+                edited = json.loads(json.dumps(receipt))
+                edited['status'] = 'pass'
+                if edit == 'assertions':
+                    for a in edited['assertions']:
+                        a.update(passed=True, observed='correct')
+                path.write_text(json.dumps(edited))
+                registry = yaml.safe_load((root / '.clickthrough/flows.yaml').read_text())
+                registry['flows'][0]['status'] = 'pass' if edit == 'assertions' else 'fail'
+                (root / '.clickthrough/flows.yaml').write_text(yaml.safe_dump(registry))
+                code, result = self.gate(root, '--require-ready', '--accept-agent-reported')
+                self.assertNotEqual(code, 0, result)
+                self.assertNotEqual(result['verdict'], 'READY')
+                self.assertTrue(any('observations.json' in e for e in result['errors']), result['errors'])
+            # An unedited receipt is not reported.
+            path.write_text(json.dumps(receipt))
+            code, result = self.gate(root, '--require-ready', '--accept-agent-reported')
+            self.assertFalse(any('observations.json' in e for e in result['errors']), result['errors'])
 
     def test_recorded_failure_is_kept_as_a_failure(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -442,7 +506,10 @@ class RecordTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             run_id = self.project(root, test_file=True)
-            (root / 'clickthrough-tests/F1.py').write_text(
+            # Only the installed quick check (ct.py check, bound to the flow's test file as its configuration) may
+            # say a step could not run. No browser here: a stand-in at the installed path reports what it reports.
+            (root / '.clickthrough/bin').mkdir()
+            (root / '.clickthrough/bin/ct.py').write_text(
                 "import json, os, sys\nfrom pathlib import Path\nevidence = Path(os.environ['CT_EVIDENCE_DIR'])\n"
                 "Path(os.environ['CT_ASSERTIONS_FILE']).write_text(json.dumps([{'expected': 'saved value is correct', "
                 "'observed': 'not run', 'passed': False, 'outcome': 'not_checked', 'case_ids': ['S1-C1', 'G1-C1']}]))\n"
@@ -450,7 +517,7 @@ class RecordTest(unittest.TestCase):
                 "{'status': 'not_checked'}))\nsys.exit(2)\n")
             out = self.call(root, sys.executable, RUNNER, '--project', str(root), 'run', '--flow', 'F1', '--run-id', run_id,
                             '--target', 'local', '--environment', 'local fixture v1', '--update', '--',
-                            sys.executable, 'clickthrough-tests/F1.py')
+                            sys.executable, '.clickthrough/bin/ct.py', 'check', '--config', 'clickthrough-tests/F1.py')
             self.assertEqual(out.returncode, 2, out.stdout + out.stderr)
             code, result = self.gate(root, '--require-ready', '--accept-agent-reported')
             self.assertEqual(list(result['not_checked']), ['F1'], result)
@@ -494,14 +561,18 @@ class RecordTest(unittest.TestCase):
             code, result = self.gate(root, '--require-ready')
             self.assertEqual((code, result['verdict']),
                              (2, 'CANNOT TELL (test changed since its flow failed, not approved by a person: '
-                                 'F1 clickthrough-tests/F1.py)'), result)
+                                 'F1 clickthrough-tests/F1.py; a person who reviewed the change approves it with '
+                                 'ct-approve.py test FLOW --by NAME)'), result)
             self.assertTrue(any('ct-approve.py test F1 --by WHO' in w and f'(last in run {run_id})' in w
                                 for w in result['warnings']), result['warnings'])
             out = self.call(root, sys.executable, str(ROOT / 'scripts/ct-approve.py'), 'test', 'F1',
                             '--by', 'fixture approver')
             self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
             code, result = self.gate(root, '--require-ready')
-            self.assertEqual((code, result['verdict']), (0, 'READY'), result)
+            # READY names the approval it rests on.
+            self.assertEqual(code, 0, result)
+            self.assertRegex(result['verdict'], r'^READY \(test of F1 \(clickthrough-tests/F1\.py\) changed after its '
+                                                r'flow failed approved by fixture approver on \d{4}-\d{2}-\d{2}\)$')
             self.assertTrue(any('passed after failing on the same product' in w and 'ct-repeat' in w
                                 for w in result['warnings']), result['warnings'])
 
@@ -573,7 +644,10 @@ class RecordTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             code, result = self.tampered_failure_then_walk(Path(tmp), rewrite, snapshot=True)
             self.assertEqual(code, 2, result)
-            self.assertTrue(any('no longer matches its ct-history ledger record' in w for w in result['warnings']),
+            # The rewrite disagrees with the assertions the test recorded next to it, so the receipt is invalid
+            # and still counts as the failure the ledger and its assertions.json record.
+            self.assertTrue(any('no longer validates (result.json does not match what its run recorded' in w
+                                and 'it still counts as a failure on this product' in w for w in result['warnings']),
                             result['warnings'])
 
     def test_changing_the_flow_definition_after_an_executed_failure_does_not_free_a_walked_pass(self):

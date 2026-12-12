@@ -1,5 +1,6 @@
 """The exit codes docs/runner.md lists for the runner, the gate and the review tool."""
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -7,6 +8,31 @@ import unittest
 
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS = ROOT / 'scripts'
+# Every text that tells a reader what ct-check.py exits with: with --require-ready, a NOT READY verdict exits 2
+# even when the data also has errors, so a paragraph that says invalid data exits 1 must say so too.
+TEXTS = ([ROOT / 'README.md'] + sorted((ROOT / 'docs').glob('*.md')) + sorted((ROOT / 'templates').glob('*.md'))
+         + sorted((ROOT / 'skills').glob('*/SKILL.md')))
+INVALID_EXITS_1 = re.compile(r'exits? 1 for invalid|1 when it is invalid|1 is (?:other )?invalid', re.I)
+
+
+def paragraphs_saying_invalid_data_exits_1(text):
+    return [p for p in re.split(r'\n\s*\n', text) if INVALID_EXITS_1.search(p) and 'ct-check' in p or
+            (INVALID_EXITS_1.search(p) and 'Exit 0 is READY' in p)]
+
+
+class ExitCodeDocsTest(unittest.TestCase):
+    def test_every_statement_of_the_invalid_data_exit_names_the_not_ready_exception(self):
+        found = 0
+        for path in TEXTS:
+            for paragraph in paragraphs_saying_invalid_data_exits_1(path.read_text(encoding='utf-8')):
+                found += 1
+                with self.subTest(path=str(path.relative_to(ROOT))):
+                    self.assertRegex(paragraph, r'NOT READY\s+verdict|verdict\s+is\s+NOT READY', paragraph)
+        self.assertGreaterEqual(found, 3)  # guide.md, the ct-ready-check skill and architecture.md at least
+
+    def test_a_paragraph_without_the_exception_is_caught(self):
+        stale = "`ct-check.py` exits 1 for invalid data, and 2 under `--require-ready` when the data is valid."
+        self.assertEqual(paragraphs_saying_invalid_data_exits_1(stale), [stale])
 
 
 def call(script, *args, cwd):

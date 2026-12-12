@@ -16,6 +16,7 @@ import yaml
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _support import pid_alive, read_ints, scaled, wait_for  # noqa: E402
 from ci_fixture import make_project  # noqa: E402
 
 RUN_ALL = ROOT / 'scripts' / 'ct-run-all.py'
@@ -457,6 +458,45 @@ class InterruptTests(RunAllTestCase):
         leftover = subprocess.run(['pgrep', '-f', str(root / 'clickthrough-tests/F1.py')], capture_output=True, text=True)
         self.assertEqual(leftover.stdout.strip(), '', 'the test process outlived the interrupt')
 
+
+    @unittest.skipUnless(hasattr(signal, 'SIGHUP'), 'no SIGHUP on this platform')
+    def test_closing_the_terminal_during_a_flow_stops_the_test_and_takes_the_stack_down(self):
+        root = self.project()
+        (root / 'clickthrough-tests/F1.py').write_text(
+            "import os, time\nfrom pathlib import Path\n"
+            "Path('.clickthrough/runs/started').write_text(str(os.getpid()))\ntime.sleep(120)\n")
+        master, slave = os.openpty()
+        proc = subprocess.Popen([sys.executable, str(RUN_ALL), '--project', str(root), '--', sys.executable, '{test_file}'],
+                                stdin=slave, stdout=slave, stderr=slave, env=self.clean_env(),
+                                preexec_fn=lambda: signal.signal(signal.SIGHUP, signal.SIG_DFL))
+        os.close(slave)
+        try:
+            os.set_blocking(master, False)
+            started = root / '.clickthrough/runs/started'
+
+            def drained():
+                try:
+                    os.read(master, 65536)   # a terminal nobody reads would block its writers
+                except OSError:
+                    pass
+                self.assertIsNone(proc.poll(), 'ct-run-all exited before the flow started')
+                return read_ints(started)
+            pid = wait_for(drained, 'the flow to start', 60)[0]
+            self.assertTrue(listening(self.port(root)))
+            os.close(master)             # the terminal is gone: every later write to it fails
+            master = None
+            proc.send_signal(signal.SIGHUP)
+            proc.wait(timeout=scaled(60))
+        finally:
+            if master is not None:
+                os.close(master)
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+        self.assertEqual(proc.returncode, 130)
+        self.assertFalse(listening(self.port(root)))                              # down ran
+        self.assertFalse((root / '.clickthrough/runs/env/local.json').exists())   # and cleared its record
+        wait_for(lambda: not pid_alive(pid), 'the test process to be gone', 5)
 
 if __name__ == '__main__':
     unittest.main()

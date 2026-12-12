@@ -351,7 +351,7 @@ class RequireReviewTests(Fixture):
         self.assertIn("Clickthrough: ERROR", err)
 
     def test_supplied_ready_with_a_current_review_still_passes(self):
-        current = dict(REVIEW_NONE, status="current", notice="")
+        current = dict(REVIEW_NONE, status="current", notice="", required_review_ids=["evidence-1"])
         code, out, err = self.run_main("status", "--require-review", extra={"reviews": current})
         self.assertEqual(code, 0, err)
         self.assertIn('"state": "success"', out)
@@ -419,6 +419,74 @@ class AcceptDeployedTargetTests(Fixture):
         self.assertIn('"state": "failure"', out)
         self.assertIn("Clickthrough: CANNOT TELL", err)
         code, out, err = status("--accept-deployed-target")
+        self.assertEqual(code, 0, err)
+        self.assertIn('"state": "success"', out)
+        self.assertIn("Clickthrough: READY", err)
+        self.assertEqual(self.api.requests, [])
+
+
+class AcceptSuiteCommandTests(Fixture):
+    def test_checker_run_gets_the_flag(self):
+        import sys
+        from pathlib import Path
+        sys.path.insert(0, os.path.join(ROOT, "tests"))
+        from ci_fixture import make_project, record_suite_command_pass
+        root = Path(self.tmp.name).resolve() / "suite"
+        root.mkdir()
+        make_project(root, "correct")
+        record_suite_command_pass(root)
+        project = str(root)
+        git(project, "init", "-q")
+        git(project, "add", "-A")
+        git(project, "commit", "-q", "-m", "fixture")
+        git(project, "remote", "add", "origin", "https://github.com/example-org/example-app.git")
+
+        def status(*flags):
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = GH.main(["status", "--project", project, *flags], _api_base=self.api.base)
+            return code, out.getvalue(), err.getvalue()
+
+        code, out, err = status()
+        self.assertEqual(code, 0, err)
+        self.assertIn('"state": "failure"', out)
+        self.assertIn("Clickthrough: CANNOT TELL", err)
+        code, out, err = status("--accept-suite-command")
+        self.assertEqual(code, 0, err)
+        self.assertIn('"state": "success"', out)
+        self.assertIn("Clickthrough: READY", err)
+        self.assertEqual(self.api.requests, [])
+
+
+class AcceptSelfReportedReviewTests(Fixture):
+    def test_checker_run_gets_the_flag(self):
+        import sys
+        from pathlib import Path
+        sys.path.insert(0, os.path.join(ROOT, "tests"))
+        from ci_fixture import make_project, record_local_pass
+        from test_ct_review_gate import EXAMINED, write_review
+        root = Path(self.tmp.name).resolve() / "hand-review"
+        root.mkdir()
+        make_project(root, "correct")
+        run = record_local_pass(root)
+        project = str(root)
+        git(project, "init", "-q")
+        git(project, "add", "-A")
+        git(project, "commit", "-q", "-m", "fixture")
+        git(project, "remote", "add", "origin", "https://github.com/example-org/example-app.git")
+        write_review(root, run=run, adapter=None, examined=EXAMINED)  # recorded by hand (ct-review.py record)
+
+        def status(*flags):
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = GH.main(["status", "--project", project, "--require-review", *flags], _api_base=self.api.base)
+            return code, out.getvalue(), err.getvalue()
+
+        code, out, err = status()
+        self.assertEqual(code, 0, err)
+        self.assertIn('"state": "failure"', out)
+        self.assertIn("was recorded by hand", out)
+        code, out, err = status("--accept-self-reported-review")
         self.assertEqual(code, 0, err)
         self.assertIn('"state": "success"', out)
         self.assertIn("Clickthrough: READY", err)
@@ -508,6 +576,61 @@ class TreeBindingTests(Fixture):
         self.assertEqual(code, 1)
         self.assertIn("uncommitted changes", err)
         self.assertEqual(out, "")
+
+    def test_a_moved_submodule_refuses_even_when_gitmodules_says_to_ignore_it(self):
+        source = os.path.join(self.tmp.name, "dep-source")
+        os.makedirs(source)
+        git(source, "init", "-q")
+        with open(os.path.join(source, "lib.txt"), "w") as handle:
+            handle.write("recorded\n")
+        git(source, "add", "-A")
+        git(source, "commit", "-q", "-m", "dep")
+        git(self.project, "-c", "protocol.file.allow=always", "submodule", "add", "-q", source, "dep")
+        git(self.project, "config", "-f", ".gitmodules", "submodule.dep.ignore", "all")
+        git(self.project, "add", "-A")
+        git(self.project, "commit", "-q", "-m", "add dep")
+        self.assertEqual(self.run_main("status")[0], 0)
+        # The tests ran against a submodule commit that the parent commit does not record.
+        dep = os.path.join(self.project, "dep")
+        with open(os.path.join(dep, "lib.txt"), "w") as handle:
+            handle.write("tested\n")
+        git(dep, "commit", "-q", "-a", "-m", "not recorded")
+        code, out, err = self.run_main("status")
+        self.assertEqual(code, 1, out)
+        self.assertIn("uncommitted changes (1 path, e.g. dep)", err)
+        self.assertEqual(out, "")
+
+    def test_a_moved_nested_submodule_refuses_when_the_middle_one_says_to_ignore_it(self):
+        # git looks inside a submodule with that submodule's own ignore settings.
+        def repo(name):
+            path = os.path.join(self.tmp.name, name)
+            os.makedirs(path)
+            git(path, "init", "-q")
+            with open(os.path.join(path, "lib.txt"), "w") as handle:
+                handle.write("recorded\n")
+            git(path, "add", "-A")
+            git(path, "commit", "-q", "-m", name)
+            return path
+
+        def add(where, source, at):
+            git(where, "-c", "protocol.file.allow=always", "submodule", "add", "-q", source, at)
+
+        leaf, middle = repo("leaf-source"), repo("middle-source")
+        add(middle, leaf, "leaf")
+        git(middle, "config", "-f", ".gitmodules", "submodule.leaf.ignore", "all")
+        git(middle, "add", "-A")
+        git(middle, "commit", "-q", "-m", "add leaf")
+        add(self.project, middle, "dep")
+        git(self.project, "-c", "protocol.file.allow=always", "submodule", "update", "--init", "--recursive", "-q")
+        git(self.project, "commit", "-q", "-m", "add dep")
+        self.assertEqual(self.run_main("status")[0], 0)
+        inner = os.path.join(self.project, "dep", "leaf")
+        with open(os.path.join(inner, "lib.txt"), "w") as handle:
+            handle.write("tested\n")
+        git(inner, "commit", "-q", "-a", "-m", "not recorded")
+        code, out, err = self.run_main("status")
+        self.assertEqual(code, 1, out)
+        self.assertIn("uncommitted changes (1 path, e.g. dep)", err)
 
     def test_untracked_product_file_refuses_but_clickthrough_files_do_not(self):
         os.makedirs(os.path.join(self.project, ".clickthrough", "runs"))

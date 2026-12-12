@@ -83,6 +83,7 @@ to the result they can see and that is still there when they come back.
 | `.clickthrough/coverage.yaml` | Quality checks (accessibility, devices, recovery and the rest) and which apply. The gate reads it. Commit it when authorized. |
 | `.clickthrough/approvals.yaml` | A person's approvals of expectations and of the plan, written only by `ct-approve.py`. Must be committed, or the approvals are gone in the next clone; it is in `ct-guard.py`'s default protected paths (`docs/approved-rules.md`). |
 | `.clickthrough/intent-sources.json` | Hashes of the intent documents, written by `ct-intent.py --record`. Commit it when authorized, or the next clone cannot tell which documents changed. |
+| `.clickthrough/requirements.yaml` | Requirement quotes and their links, written only by `ct-requirements.py`. An index, not an approval. Commit it when authorized. |
 | `clickthrough-tests/` | One test file per flow, plus `<surface-id>.cases.*` table tests. May be committed when authorized. |
 
 ## Tools
@@ -97,25 +98,38 @@ whole list. The guides are in the Clickthrough repository's `docs/` folder; only
 | `new-run.sh`, `collect-run.sh` | start a run folder; copy the session log into it | this file |
 | `ct-inventory.py` | map entry points in the code | `ct-discover` |
 | `ct-intent.py` | gaps, questions and conflicts between registry and intent; `--record` | `docs/requirements-check.md` |
+| `ct-requirements.py scan\|add\|link\|unlink\|dismiss\|requote\|check` | requirements as quotes checked against their source, each mapped to a flow or dismissed | `docs/requirements-import.md` |
 | `ct-pairs.py CARD [--all]` | combinations to test from a case card | `docs/pairwise.md` |
+| `ct-applicable.py` | which quality-check categories the repository shows signs of: "applies" with file and line, or "cannot tell" (never "does not apply"; a "likely does not apply" suggestion is for a person to confirm). Writes only `.clickthrough/applicability.yaml` | `docs/applicability.md` |
+| `ct-adopt.py scan\|propose\|wrap` | reuse the project's existing end-to-end tests as flow tests; proposes matches, never edits `flows.yaml` or marks a pass. An adopted test proves only what it asserts | `docs/existing-tests.md` |
 | `ct-approve.py cases\|plan --by WHO` | a person's approval of expectations or the plan | `docs/approved-rules.md` |
 | `ct-env.py up\|seed\|reset\|status\|personas\|down` | the local test stack from `run:` | `docs/environments.md` |
+| `ct-env.py prove\|accounts\|snapshot\|clock\|job` | check the recipe from stopped; test accounts per role; data snapshots; server test clock; run a job now | `docs/environments.md` |
 | `ct-double.py` | stand-in for outside services that records what the product sends | `docs/service-doubles.md` |
 | `ct-trace.py check\|convert` | rules over a recorded AI-agent trace | `docs/ai-checks.md` |
 | `ct.py doctor` | first-run check: Python, PyYAML, what to run next; works without PyYAML | `docs/runner.md` |
 | `ct.py run` / `ct.py record` | execute a flow's test / keep a walk made with your own tools (agent-reported) | `docs/runner.md`, `docs/native-evidence.md` |
 | `ct-parallel.py`, `ct-repeat.py` | many flows at once; one flow many times (flaky?) | `docs/parallel.md`, `docs/flaky.md` |
-| `ct-run-all.py` | every local flow with one command (boot, seed, run each, stop): CI, your own machine, a pre-push hook | `docs/github-checks.md` |
-| `ct-affected.py --since-receipts` or `--base REF` | flows a change could affect, to run first (the gate still requires every flow rerun on the changed product), or `CANNOT NARROW` (run everything) | `docs/change-aware.md` |
+| `ct-run-all.py` | every local flow with one command (boot, seed, run each, stop): CI, your own machine, a pre-push hook. It never gates: run `ct-check.py --require-ready` after it | `docs/github-checks.md` |
+| `ct-watch.py` | while you edit: what a change affects, or rerun it on the local stack; a foreground process, not a service | `docs/watch.md` |
+| `ct-affected.py --since-receipts` or `--base REF` | flows a change could affect, to run first: an ordering aid, not a verdict (the gate still requires every flow rerun on the changed product), or `CANNOT NARROW` (run everything) | `docs/change-aware.md` |
 | `ct-mutate.py` | does a flow's test notice a planted fault? | `docs/test-the-tests.md` |
 | `ct-review.py` | packets, findings and their resolution for a fresh-session review | `docs/fresh-review.md` |
 | `ct-check.py` | validate the registry; `--require-ready` is the release gate | `docs/runner.md` |
 | `ct-history.py flows\|bugs\|snapshot` | stability over time; were fixes seen to work | `docs/history.md` |
 | `ct-prune.py` | list or delete old runs (run `ct-history.py snapshot` first) | `docs/retention.md` |
+| `ct-complaint.py new\|check` | start a complaint record; check its outcome against the receipts (`ct-repro`) | `docs/complaints.md` |
 | `ct-dashboard.py`, `ct-summary.py` | one-page view; pull-request summary | `docs/dashboard.md`, `docs/pull-requests.md` |
+| `ct-github.py status\|check\|comment` | post the gate's verdict on a commit or pull request; prints the request unless `--send`, and refuses when product files differ from HEAD or a receipt is for another tree | `docs/github-checks.md` |
 | `ct.py init\|check\|verify` | configured browser journeys: faults, accessibility, several people, clock | `docs/quickstart.md`, `docs/multi-user.md` |
+| `ct-visual.py baseline\|compare` | journey screenshots against baselines a person approved; only "same" passes, and a "changed" step needs a person to judge | `docs/visual-checks.md` |
 | `ct-guard.py` | flag edits to reviewed test paths against a trusted base | `docs/quickstart.md` |
 | `ct-hook.py`, `ct-mcp.py` | opt-in Claude Code Stop hook; read-only MCP server | `docs/hooks.md`, `docs/mcp.md` |
+| `ct-agent-hook.py` | opt-in finish check for Cursor and Codex (the Stop hook's check in their hook formats) | `docs/integrations.md` |
+| `ct-github.py status\|check\|comment`, `ct-github-app.py post` | post the verdict to GitHub without Actions; run the dry run only, and add `--send` only when the person asks in this session | `docs/github-checks.md` |
+| `ct_isolate.py doctor [--target NAME]` | which isolation mechanisms this machine has, and whether a target's `isolation:` check passes here | `docs/isolation.md` |
+| `ct-budget.py set\|status\|hook` | a token or minute cap a person set, counted from the session log | `docs/budgets.md` |
+| `ct-risk.py`, `ct-risk.py gate` | which changed files are consequential; the gate that then requires a current independent review | `docs/risk.md` |
 
 A tool reports; it does not decide. Say "not verified" for anything a tool
 could not check, and name the tool's stated limit.
@@ -175,6 +189,24 @@ screen.
 
 Other platforms: pick the row whose allowance matches, or ask.
 
+A person can set a cap in tokens or minutes with `ct-budget.py set`; in Claude
+Code its optional hook stops new work at the cap and leaves room to write
+`next.md` (`docs/budgets.md`). The budget is a cooperative cap, not a security
+control: it stops an honest agent that keeps going by accident, not one that
+decides to remove it. Counts are tokens from the session log, not plan
+usage or money. Runtime is bounded by each runner's `--timeout`; nothing retries
+automatically (`ct-repeat.py` repeats on purpose).
+
+## Consequential changes
+
+`python3 .clickthrough/bin/ct-risk.py` lists changed files that match a risk
+rule (lockfiles, migrations, sign-in and billing paths, API contracts, CI, the
+audit's own files, P0 flows, and the project's own `.clickthrough/risk.yaml`).
+For such a change, gate with `ct-risk.py gate`: it adds `--require-review`, so
+READY needs a current independent evidence review. It only raises the bar, and
+only where it is called; no match is not a judgment of safety
+(`docs/risk.md`).
+
 ## Every finding is an evidence record
 
 Each finding, pass or fail, says:
@@ -220,6 +252,13 @@ to work out which steps a cheaper model can follow.
    yours.
 4. At the end run `.clickthrough/bin/collect-run.sh`. It copies the harness's
    own session log into `raw/`.
+
+`decisions.md` is a per-run work log, not project memory. Durable "why" lives
+in three places: intended behaviour in case cards (`expectation` with a
+`source`) approved with `ct-approve.py`; "this path needs more review" in
+`.clickthrough/risk.yaml` rules with a `why` (`docs/risk.md`); architectural
+decisions in the team's ADRs or `CLAUDE.md`, which the pack reads as context
+but cannot check.
 
 ## Statuses
 
@@ -311,16 +350,21 @@ release gate. Every pass/fail needs `last_run.result`: a receipt tied to the run
 current product content, test hash, observed assertions and hashed artifacts.
 Independent review still decides whether those assertions actually test the claim.
 `ct-check.py` exits 0 when the data is valid, 1 when it is invalid, and with
-`--require-ready` 2 when it is valid but not READY.
+`--require-ready` 2 when it is valid but not READY, and 2 for any NOT READY
+verdict even when the data also has errors (a fixed bug that came back).
 
 `ct.py record` keeps a walk made with your own browser or computer tools. It is
-labelled agent-reported, needs a screenshot or video saved inside the run
-folder, and does not count toward READY unless the gate is run with
+labelled agent-reported, needs `flow_step` on its steps and its own screenshot
+or video, saved inside the run folder, for each passing assertion (`capture`),
+and does not count toward READY unless the gate is run with
 `--accept-agent-reported` (`docs/native-evidence.md`). A critical or high
 finding from a fresh-session review (`ct-review.py`) blocks READY until it is
 resolved or a named person accepts it; without a current evidence review the
 gate prints "no current independent review on record", and `--require-review`
-makes that block READY. Say so next to any READY.
+makes that block READY. `--require-review` counts only a review that
+`ct-review.py launch --reviewer` recorded and that lists what it examined; one
+recorded by hand with `ct-review.py record` counts only with
+`--accept-self-reported-review`. Say so next to any READY.
 
 The gate also gives CANNOT TELL when a P0 flow was not checked (every
 unpassed assertion is `outcome: not_checked`), when a case or coverage check

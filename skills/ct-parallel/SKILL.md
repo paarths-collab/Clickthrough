@@ -126,6 +126,13 @@ had no result, 130 interrupted. Details: `docs/parallel.md`.
 This tool runs tests; it does not replace helpers writing them, the
 separate verifier, or per-batch data.
 
+**A watcher may already be running.** `ct-watch.py` reruns affected flows on
+the local stack while code is edited (`docs/watch.md`). Before starting a
+batch, read `.clickthrough/runs/watch/status.json`: while its `outcome` is
+`running`, do not start a second batch on the same stack; wait, or read its
+result. Its lines are a log, not evidence: the gate's verdict is only what
+`ct-check.py` says. It is never a substitute for rerunning every flow.
+
 ## A flow that passes only sometimes: `ct-repeat.py`
 
 A flow that passes only sometimes is a failing flow. Run it several times,
@@ -157,8 +164,8 @@ Keep starting batches until every flow is tested or blocked with a reason.
 Keep the full catalogue, but obey every spending/time cap. A
 smaller usage plan only means more sessions; the registry, the bug
 register and `next.md` carry the work from one session to the next.
-If this session cannot finish (time, context, cost), do not drop flows and
-do not end with "not covered" alone:
+If this session cannot finish (time, context, cost, or a tool call denied by
+the budget hook), do not drop flows and do not end with "not covered" alone:
 - save the registry, tests and `batches.md`; commit only when authorized;
 - write `.clickthrough/next.md`: what is done (X of Y), the next batches, and
   anything the next session needs to know;

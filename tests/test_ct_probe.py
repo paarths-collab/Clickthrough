@@ -10,6 +10,7 @@ import tempfile
 import threading
 import time
 import unittest
+import unittest.mock
 import yaml
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -85,6 +86,19 @@ def server(state, other=None):
             if self.path == '/slow':
                 time.sleep(3)
                 return self.reply(200, {})
+            if self.path in ('/big', '/short'):  # an unwanted row past the 1 MB cut, or never sent at all
+                data = b'row\n' * 300000 + b'DUPLICATE ROW\n' if self.path == '/big' else b'['
+                self.send_response(200)
+                self.send_header('Content-Length', str(len(data) if self.path == '/big' else 100))
+                self.end_headers()
+                try:
+                    self.wfile.write(data)
+                except OSError:
+                    pass  # the probe stops reading at its cap
+                return
+            if self.path == '/account':
+                return self.reply(200, {'user': {'password': 'fixture-pw-123', 'api_key': 'fixture-key-456',
+                                                 'keys': [{'token': 'fixture-tok-789'}]}})
             if self.path == '/boom':
                 return self.reply(500, {'error': 'internal'})
             if self.path == '/drip':  # each byte well inside a 1 s socket timeout, the whole body far past it
@@ -178,6 +192,22 @@ class ProbeRunTest(unittest.TestCase):
     def assert_valid_receipt(self):
         self.assertEqual(evidence_errors(self.root, self.flow(), identity(self.root)), [])
 
+    def test_a_target_url_naming_an_unset_variable_refuses_the_run_before_any_probe(self):
+        name = 'CT_PROBE_TEST_UNSET_HOST'
+        self.project(self.probes(), staging={'name': 'staging', 'url': f'http://${name}/', 'data': 'writable-test',
+                                             'confirmed_by': 'fixture'})
+        env = {k: v for k, v in os.environ.items() if k != name}
+        with unittest.mock.patch.dict(os.environ, env, clear=True):
+            out = self.run_ct(target='staging')
+        self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
+        self.assertIn('not set or is empty', out.stderr)
+        self.assertFalse((self.root / 'data/ran.marker').exists())
+        self.assertNotIn('last_run', self.flow())
+        # docs/environments.md must describe this as the refusal it is, not as probes being skipped.
+        doc = (ROOT / 'docs/environments.md').read_text()
+        row = next(line for line in doc.splitlines() if line.startswith('| Outcome probes'))
+        self.assertNotRegex(row, r'unset variable[^.]*skipped')
+
     # ---- outcomes ------------------------------------------------------------------
 
     def test_honest_test_passes_every_probe_kind_and_receipt_validates(self):
@@ -251,6 +281,16 @@ class ProbeRunTest(unittest.TestCase):
         self.project(probes)
         self.assertEqual(self.run_ct().returncode, 0)
         self.assertEqual(self.verdicts(), {'body': 'pass'})
+
+    def test_excluded_text_past_the_cut_does_not_pass_the_flow(self):
+        self.project([{'id': 'rows', 'kind': 'command', 'before': False, 'backs': 'item saved',
+                       'stdout_excludes': 'DUPLICATE',
+                       'run': [sys.executable, '-c', 'print("row\\n" * 300000 + "DUPLICATE ROW")']}])
+        out = self.run_ct()
+        self.assertEqual(out.returncode, 1, out.stderr)
+        self.assertEqual(self.verdicts(), {'rows': 'error'})
+        self.assertIn('stdout was cut at the 1 MB limit', json.dumps(self.receipt()['assertions']))
+        self.assertTrue(self.receipt()['outcome_checks']['probes'][0]['after']['truncated'])
 
     def test_unbacked_claims_are_listed_as_claimed_by_the_test_only(self):
         self.project(self.probes()[:1])
@@ -344,6 +384,15 @@ class ProbeRunTest(unittest.TestCase):
         self.assertEqual(self.state['hits'], 0)
         self.assertEqual(ct_probe.target_place(bare, {'base_url': self.base}), (None, None))
         self.assertEqual(ct_probe.target_place({'name': 'local'}, {'base_url': self.base})[1], None)
+
+    def test_a_command_probe_is_not_handed_a_base_url_its_target_does_not_have(self):
+        # A target with no url runs commands here, but run.base_url may be a remote app: never pass it on.
+        registry = {'run': {'base_url': 'https://prod.example.test'},
+                    'targets': [{'name': 'ci', 'data': 'writable-test', 'confirmed_by': 'fixture'}]}
+        flow = {'persisted': ['x'], 'probes': [{'kind': 'command', 'run': ['true'], 'backs': 'x'}]}
+        plan_ = ct_probe.plan(self.root, registry, flow, 'ci')
+        self.assertIsNone(plan_['probes'][0]['skip'])
+        self.assertNotIn('CT_BASE_URL', plan_['env'])
 
     def test_a_url_a_browser_reads_as_another_host_is_not_this_machine(self):
         for url in ('https://prod.example.com\\@127.0.0.1:8443/', 'http://prod.example.com\\@localhost',
@@ -497,6 +546,16 @@ class ProbeRunTest(unittest.TestCase):
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertEqual(self.verdicts(), {'env': 'pass'})
 
+    def test_a_python_command_probe_gets_the_runs_fresh_bytecode_cache(self):
+        # A probe is run in the minimal environment, but with the run's own empty PYTHONPYCACHEPREFIX, so a .pyc
+        # left in the project cannot change what the probe runs.
+        probes = [{'id': 'cache', 'kind': 'command', 'before': False, 'backs': 'item saved', 'stdout_contains': 'ct-pycache-',
+                   'run': [sys.executable, '-c', 'import os; print(os.path.basename(os.environ.get("PYTHONPYCACHEPREFIX", "unset")))']}]
+        self.project(probes)
+        out = self.run_ct()
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(self.verdicts(), {'cache': 'pass'})
+
     def test_output_is_redacted(self):
         probes = [{'id': 'r', 'kind': 'command', 'before': False, 'backs': 'item saved',
                    'run': [sys.executable, '-c', 'print("Authorization: Bearer abcdefghijklmnop")']}]
@@ -505,6 +564,19 @@ class ProbeRunTest(unittest.TestCase):
         text = json.dumps(self.receipt())
         self.assertNotIn('abcdefghijklmnop', text)
         self.assertIn('<redacted>', text)
+
+
+    def test_secrets_read_through_a_json_pointer_are_redacted(self):
+        probes = [{'id': 'r', 'kind': 'http', 'path': '/account', 'before': False, 'backs': 'item saved',
+                   'json': {'/user/password': 'fixture-pw-123', '/user/api_key': 'other', '/user/keys/0': {},
+                            '/user/keys': []}}]
+        self.project(probes)
+        self.assertEqual(self.run_ct().returncode, 1)
+        observed = json.dumps([self.receipt()['assertions'], self.receipt()['outcome_checks']['probes'][0]['after']])
+        for secret in ('fixture-key-456', 'fixture-tok-789'):
+            self.assertNotIn(secret, observed)
+        self.assertIn('json /user/password ok: <redacted>', observed)
+        self.assertIn('json /user/api_key no: <redacted>', observed)
 
 
 class PointerTest(unittest.TestCase):
@@ -556,6 +628,44 @@ class ProbeEvaluationTest(unittest.TestCase):
         self.assertEqual(record['probes'][0]['verdict'], 'error')
         self.assertFalse(assertions[0]['passed'])
 
+    def run_one(self, probe, env=None):
+        plan_ = {'probes': [{'id': 'p', 'backs': 'x', 'before': True, 'timeout': 20.0, **probe}], 'skipped': None,
+                 'env': env, 'claims': ['x'], 'probes_sha256': 'x'}
+        before = ct_probe.run_phase(self.root, plan_, 'before')
+        after = ct_probe.run_phase(self.root, plan_, 'after')
+        _, record = ct_probe.conclude(plan_, before, after)
+        return after['p'], record['probes'][0]['verdict']
+
+    def test_a_cut_command_output_proves_presence_but_not_absence(self):
+        (self.root / 'rows.txt').write_text('first row\n' + 'row\n' * 300000 + 'DUPLICATE ROW\n')
+        run = {'kind': 'command', 'run': [sys.executable, '-c', 'import sys; sys.stdout.write(open("rows.txt").read())'],
+               'exit_code': 0}
+        env = {k: os.environ[k] for k in ('PATH', 'HOME', 'SYSTEMROOT') if k in os.environ}
+        for extra, held, verdict in (({'stdout_excludes': 'DUPLICATE'}, None, 'error'),
+                                     ({'stdout_contains': 'DUPLICATE'}, None, 'error'),  # stale data not ruled out
+                                     ({'stdout_contains': 'first row'}, True, 'proved_nothing'),
+                                     ({'stdout_excludes': 'first row'}, False, 'fail'),
+                                     ({'stdout_excludes': 'DUPLICATE', 'exit_code': 3}, False, 'fail')):
+            with self.subTest(extra=extra):
+                after, got = self.run_one({**run, **extra}, env)
+                self.assertEqual((after['held'], got), (held, verdict), after['observed'])
+
+    def test_a_cut_or_short_response_does_not_prove_absence(self):
+        httpd, base = server({'items': set(), 'hits': 0})
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        for path, why in (('/big', 'cut at the 1 MB limit'), ('/short', 'ended before its Content-Length')):
+            probe = {'kind': 'http', 'path': path, 'url': base + path, 'origin': ct_probe._origin(base)}
+            for extra in ({'body_excludes': 'DUPLICATE'}, {'body_contains': 'DUPLICATE'}, {'json': {'/0': 'a'}}):
+                with self.subTest(path=path, extra=extra):
+                    after, verdict = self.run_one({**probe, **extra})
+                    self.assertEqual((after['held'], verdict), (None, 'error'), after['observed'])
+                    self.assertIn(why, after['error'])
+                    self.assertTrue(after['detail']['truncated'])
+            with self.subTest(path=path, wrong_status=True):  # what was seen still fails on its own
+                after, verdict = self.run_one({**probe, 'status': 404, 'body_excludes': 'DUPLICATE'})
+                self.assertEqual((after['held'], verdict), (False, 'fail'), after['observed'])
+
     def test_folder_walk_stops_at_the_file_cap(self):
         outbox = self.root / 'outbox'
         for n in range(ct_probe.MAX_FILES + 20):
@@ -564,7 +674,32 @@ class ProbeEvaluationTest(unittest.TestCase):
         held, observed, detail = ct_probe._file(self.root, self.file_probe(contains='nowhere'), {})
         self.assertEqual((detail['files_seen'], detail['capped']), (ct_probe.MAX_FILES, True))
         self.assertIn(f'only the first {ct_probe.MAX_FILES} files were read', observed)
-        self.assertFalse(held)
+        self.assertIsNone(held)  # the text may be in a file past the cap: neither found nor absent
+
+    def test_a_file_read_only_in_part_does_not_prove_text_was_absent_before(self):
+        (self.root / 'outbox').mkdir()
+        log = self.root / 'outbox/app.log'
+        log.write_text('row\n' * 300000 + 'Welcome from an earlier run\n')
+        plan_ = {'probes': [self.file_probe(contains='Welcome')], 'skipped': None, 'env': None, 'claims': ['mail'],
+                 'probes_sha256': 'x'}
+        before = ct_probe.run_phase(self.root, plan_, 'before')
+        self.assertIsNone(before['f']['held'])
+        log.write_text('Welcome from an earlier run\n')  # the test trims the log: only stale text, now in reach
+        after = ct_probe.run_phase(self.root, plan_, 'after')
+        self.assertTrue(after['f']['held'])
+        _, record = ct_probe.conclude(plan_, before, after)
+        self.assertEqual(record['probes'][0]['verdict'], 'error')
+
+    def test_off_limits_folders_are_refused_in_any_letter_case(self):
+        # macOS opens clickthrough-tests/ as Clickthrough-Tests/ too, so the spelling cannot decide.
+        for path in ('Clickthrough-Tests/F1.py', '.ClickThrough/flows.yaml', '.GIT/config'):
+            flow = {'persisted': ['x'], 'probes': [{'kind': 'file', 'path': path, 'exists': True, 'backs': 'x'}]}
+            with self.subTest(path=path), self.assertRaisesRegex(ct_probe.ProbeError, 'path is inside'):
+                ct_probe.validate(self.root, flow)
+        (self.root / 'outbox/Clickthrough-Tests').mkdir(parents=True)
+        (self.root / 'outbox/Clickthrough-Tests/note.txt').write_text('Welcome')
+        held, observed, detail = ct_probe._file(self.root, self.file_probe(contains='Welcome'), {})
+        self.assertEqual((held, detail['files_seen']), (False, 0), observed)
 
     def test_file_probe_keeps_its_timeout(self):
         outbox = self.root / 'outbox'

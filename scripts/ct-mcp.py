@@ -315,7 +315,7 @@ TOOLS = {
     'ct_check': (tool_check, 'Readiness check',
                  'Run the Clickthrough checker. Returns verdict, errors, warnings, blocking_reasons, coverage, per-flow status and '
                  'evidence_source, approvals (unapproved cases, plan state), reviews (open findings) and bug summaries. '
-                 'Set require_ready to apply the release gate (exit_code 2 means valid data that is not READY). '
+                 'Set require_ready to apply the release gate (exit_code 2 means not READY: valid data that is not READY, or a NOT READY verdict even when the data also has errors). '
                  'Only verdict READY (alone or with a parenthesised note) with no errors counts as ready.',
                  schema({'require_ready': {'type': 'boolean', 'description': 'Apply the release gate.'}})),
     'ct_flow': (tool_flow, 'One flow and its last receipt',

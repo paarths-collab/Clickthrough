@@ -114,6 +114,17 @@ exit 1 with no JSON. Without `--check`, the output is the same as before.
 A passing check says the recorded cases name values that cover every pair. It
 does not prove the tests actually exercise those values.
 
+## Feature flags
+
+A feature flag can be a dimension of a case card, so each flag value gets its
+own flow, test and receipt. This holds only when the test itself sets the flag
+for its own requests (a header, a cookie, a query parameter or a test-only
+switch) and checks on screen that the flag state took effect. A flag read when
+the server starts needs a separate `ct-run-all.py` run per value, and the
+receipt does not record which value was live: `run.env` in `flows.yaml` lists
+variable names for the whole stack, not a value per flow. Two flows "flag on"
+and "flag off" against one running stack would both pass with the same value.
+
 ## What pairwise does not guarantee
 
 Pairwise selection reduces the number of combinations, but it does not

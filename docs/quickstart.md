@@ -355,7 +355,8 @@ server, and the count shows exactly one item. The injected body is plain text
 that reads the error body or that header is not exercised by it.
 
 **Expected errors.** Any console error, uncaught page error, failed request or HTTP
-4xx/5xx still fails the flow, except errors that an injected fault caused. These
+4xx/5xx still fails the flow, except errors that an injected fault caused and
+requests a `goto`, `reload`, `back` or `forward` step cancelled (below). These
 are marked `expected_by` in `events.json`, never removed:
 
 - the exact request a `fail_request` or `drop_response` fault failed, and the
@@ -369,6 +370,30 @@ are marked `expected_by` in `events.json`, never removed:
 - console and page errors containing one of the `expect_errors` strings (each at
   least 6 characters, at most 5 strings), only while that fault is active and only
   if it fired. Use it for your own app's message, such as `Save failed`.
+
+A request the browser cancels because a `goto`, `reload`, `back` or `forward`
+step replaced the page that sent it is not a failure either: when such a step
+loads a new page while a fetch of the old page is still in flight, Chromium
+cancels the fetch and reports `net::ERR_ABORTED`. Such a request is kept in
+`events.json`, marked `expected_by` with that step (for example `reload step 8`),
+when all of these hold:
+
+- the failure is `net::ERR_ABORTED`;
+- the request was sent before the main frame of its page began a navigation, and
+  failed after that;
+- that navigation is the first one the page began while a `goto`, `reload`,
+  `back` or `forward` step was navigating that actor's page (a navigation the
+  new page then starts itself, before the step ends, is the page's own);
+- it loaded a new document (a same-document change such as `pushState` does not
+  count) before any other navigation of that page began.
+
+A `click` that navigates is deliberately not one of these steps: a followed link
+cannot be told apart from a click handler that sends a save and navigates away
+without waiting for it, which is the bug of a save lost on navigation. A request
+cancelled by a navigation during a `click`, or during any other step (an app
+redirect while a `text` or `fill` step runs), still fails the flow, as does a
+`net::ERR_ABORTED` with no such navigation in between, such as a fetch your app
+aborted itself, and every other network error during a navigation.
 
 No other HTTP 4xx/5xx response is ever expected: a real 500 from your server
 while an `error_response` fault is active still fails the flow. An error that
@@ -420,8 +445,8 @@ injects a single 503 and retries:
 CT_DEMO_MODE=docker CT_DEMO_IMAGE=clickthrough-browser:1.58.0 .venv/bin/python examples/bad-day/verify_demo.py
 ```
 
-Expected result: the four seeded defects fail, the three control flows pass (one
-of them operates the settings dialog from the keyboard alone), then all seven
+Expected result: the four seeded defects fail, the four control flows pass (one
+of them operates the settings dialog from the keyboard alone), then all eight
 pass in the corrected variant.
 
 ## Multi-user, permission, concurrency and time checks
@@ -442,6 +467,12 @@ assertion that follows a request made after the clock moved is flagged "browser
 clock only". See [multi-user.md](multi-user.md) for every field and limit.
 
 ## Container execution
+
+Only `ct.py check` runs in the container: its journeys, the browser and the app
+it starts. `ct.py run`, `ct-parallel.py`, `ct-repeat.py`, `ct-run-all.py`,
+`ct-mutate.py`, `ct-env.py` and outcome probes run on the host, with your shell's
+environment or a minimal one built from it, and the target checks in
+`docs/environments.md` ("Where the target rules are enforced") are their only guard.
 
 Build the browser image once from the Clickthrough repo:
 

@@ -44,6 +44,29 @@ def dirty_files(root):
             if not left_out(name)}
 
 
+DECISIONS_HEADER = ('# Decision log\n\n'
+                    'This is the run\'s work log: Git-ignored, pruned with the run, and not project\n'
+                    'memory. Durable "why" lives elsewhere (`.clickthrough/guide.md`, "Recording a run").\n')
+
+
+def decisions_template(root):
+    """The text a new run's decisions.md starts with: the project's installed template, else the pack's own.
+
+    The template holds the fixed entry format the guide asks for ("Recording a run"); without
+    either, a short header that says the file is a per-run work log."""
+    for path in (root / '.clickthrough/templates/decisions.md',
+                 Path(__file__).resolve().parent.parent / 'templates/decisions.md'):
+        if not path.is_file() or path.is_symlink():
+            continue
+        try:
+            text = path.read_text(encoding='utf-8')
+        except (OSError, UnicodeDecodeError):
+            continue
+        if text.strip():
+            return text
+    return DECISIONS_HEADER
+
+
 def find_project(start):
     """The nearest folder, from start upward, that contains .clickthrough/."""
     for folder in [start, *start.parents]:
@@ -60,6 +83,9 @@ def main():
     parser.add_argument('--mode', choices=MODES, default='review')
     parser.add_argument('--condition', choices=('skills', 'baseline'), default='skills')
     parser.add_argument('--independent', choices=('yes', 'no', 'true', 'false'))
+    parser.add_argument('--keep-current', action='store_true',
+                        help='leave .clickthrough/runs/CURRENT pointing at the run it names now (for tools that start '
+                             'runs in the background, so a person\'s current run does not change under them)')
     args = parser.parse_args()
     if args.project is None:
         root = find_project(Path.cwd().resolve())
@@ -82,10 +108,11 @@ def main():
         'harness': args.harness, 'model': args.model, 'mode': args.mode,
         'condition': args.condition, 'evaluator_independent': None if args.independent is None else args.independent in ('yes', 'true'),
         'started_at': now.isoformat(), 'ended_at': None, 'tokens': None, 'notes': ''})
-    (directory / 'decisions.md').write_text('# Decision log\n', encoding='utf-8')
-    temporary = directory.parent / ('.current-' + uuid.uuid4().hex)
-    temporary.write_text(run_id + '\n')
-    temporary.replace(directory.parent / 'CURRENT')
+    (directory / 'decisions.md').write_text(decisions_template(root), encoding='utf-8')
+    if not args.keep_current:
+        temporary = directory.parent / ('.current-' + uuid.uuid4().hex)
+        temporary.write_text(run_id + '\n')
+        temporary.replace(directory.parent / 'CURRENT')
     print(directory)
 
 

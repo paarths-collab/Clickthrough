@@ -51,7 +51,7 @@ class ShapeTests(unittest.TestCase):
         self.assertIn('git show "$BASE_SHA:.clickthrough/bin/ct-guard.py"', step['run'])
         self.assertNotIn('${{', step['run'])
         self.assertEqual(step['env']['BASE_SHA'], '${{ github.event.pull_request.base.sha }}')
-        self.assertEqual(step['env']['CT_GUARD_MODE'], 'warn')
+        self.assertEqual(step['env']['CT_GUARD_MODE'], 'fail')
         # The pull request's own copy is only ever the announced fallback, never run in place.
         self.assertNotIn('python3 .clickthrough/bin/ct-guard.py', step['run'])
 

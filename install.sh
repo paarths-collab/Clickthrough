@@ -77,6 +77,32 @@ keep_tracked() { # $1 = folder (.claude or .agents), $2 = path inside it to keep
   fi
 }
 
+# A rule such as [Bb]in/ or vendor/ matches a folder at any depth, so it hides
+# the tools too, and teammates, cloud sessions and CI never get them. Re-include
+# the folders it hides, then say how many files other rules still keep out.
+keep_tools() {
+  local ignore="$project/.gitignore" folder left count
+  git -C "$project" rev-parse --is-inside-work-tree >/dev/null 2>&1 || return 0
+  # A rule that hides all of .clickthrough/ cannot be undone from inside it: warn only.
+  if ! git -C "$project" check-ignore -q --no-index .clickthrough/ 2>/dev/null; then
+    for folder in bin bin/vendor templates sandbox; do
+      git -C "$project" check-ignore -q --no-index ".clickthrough/$folder/" 2>/dev/null || continue
+      if [ -s "$ignore" ] && [ -n "$(tail -c1 "$ignore")" ]; then printf '\n' >> "$ignore"; fi
+      printf '!.clickthrough/%s/\n' "$folder" >> "$ignore"
+      echo "ignore   -> a git ignore rule hid .clickthrough/$folder/; .gitignore now keeps it"
+      touch_path .gitignore
+    done
+  fi
+  # Only what was installed above: runs/ and proof/ are private, and ignored on purpose.
+  left=$(cd "$project" && git ls-files --others --ignored --exclude-standard -- \
+    .clickthrough/{bin,templates,sandbox,guide.md,browser-requirements.txt,flows.yaml,tool-gaps.md,bugs.yaml,coverage.yaml} 2>/dev/null |
+    grep -vE '/__pycache__/|\.pyc$|/\.DS_Store$' || true)
+  if [ -n "$left" ]; then
+    count=$(printf '%s\n' "$left" | wc -l | tr -d ' ')
+    echo "ignore   -> WARNING: git still ignores $count Clickthrough file(s), such as ${left%%$'\n'*}, so a commit leaves them out; see the rule with git check-ignore -v, and add them with git add -f" >&2
+  fi
+}
+
 install_skills() { # $1 = skills folder inside the project
   local dest="$project/$1" skill
   mkdir -p "$dest"
@@ -224,13 +250,21 @@ mkdir -p "$ct/bin" "$ct/templates" "$ct/runs" "$project/clickthrough-tests"
 cp "$pack/templates/guide.md" "$ct/guide.md"
 cp "$pack/docs/runner.md" "$pack/docs/service-doubles.md" "$pack/templates/case-card.yaml" "$pack/templates/assertions.json" "$pack/templates/report.md" "$pack/templates/decisions.md" "$pack/templates/ci-github.yml" "$pack/templates/tester-kit.md" "$pack/templates/complaint.yaml" "$ct/templates/"
 cp "$pack/scripts/ct.py" "$pack/scripts/ct_quick.py" "$pack/scripts/ct-guard.py" "$pack/scripts/ct_core.py" "$pack/scripts/ct-new-run.py" "$pack/scripts/new-run.sh" "$pack/scripts/collect-run.sh" "$pack/scripts/ct-check.py" "$pack/scripts/ct-inventory.py" "$pack/scripts/ct-double.py" "$ct/bin/"
-cp "$pack/scripts/ct_record.py" "$pack/scripts/ct_probe.py" "$pack/scripts/ct-approve.py" "$pack/scripts/ct-env.py" "$pack/scripts/ct-repeat.py" "$pack/scripts/ct-affected.py" "$pack/scripts/ct-prune.py" "$pack/scripts/ct-pairs.py" "$pack/scripts/ct-mutate.py" "$pack/scripts/ct-review.py" "$pack/scripts/ct-dashboard.py" "$pack/scripts/ct-mcp.py" "$pack/scripts/ct-hook.py" "$pack/scripts/ct-intent.py" "$pack/scripts/ct-history.py" "$pack/scripts/ct-trace.py" "$pack/scripts/ct-parallel.py" "$pack/scripts/ct-summary.py" "$pack/scripts/ct-github.py" "$pack/scripts/ct-applicable.py" "$pack/scripts/ct-adopt.py" "$pack/scripts/ct-visual.py" "$pack/scripts/ct-run-all.py" "$ct/bin/"
+cp "$pack/scripts/ct_record.py" "$pack/scripts/ct_probe.py" "$pack/scripts/ct-approve.py" "$pack/scripts/ct-env.py" "$pack/scripts/ct-repeat.py" "$pack/scripts/ct-affected.py" "$pack/scripts/ct-prune.py" "$pack/scripts/ct-pairs.py" "$pack/scripts/ct-mutate.py" "$pack/scripts/ct-review.py" "$pack/scripts/ct-dashboard.py" "$pack/scripts/ct-mcp.py" "$pack/scripts/ct-hook.py" "$pack/scripts/ct-agent-hook.py" "$pack/scripts/ct-intent.py" "$pack/scripts/ct-history.py" "$pack/scripts/ct-trace.py" "$pack/scripts/ct-parallel.py" "$pack/scripts/ct-summary.py" "$pack/scripts/ct-github.py" "$pack/scripts/ct-applicable.py" "$pack/scripts/ct-adopt.py" "$pack/scripts/ct-visual.py" "$pack/scripts/ct-run-all.py" "$pack/scripts/ct-github-app.py" "$pack/scripts/ct-watch.py" "$pack/scripts/ct_changes.py" "$pack/scripts/ct_env_run.py" "$pack/scripts/ct_env_accounts.py" "$pack/scripts/ct_env_clock.py" "$pack/scripts/ct_env_snapshot.py" "$pack/scripts/ct_env_prove.py" "$ct/bin/"
+cp "$pack/scripts/ct-requirements.py" "$pack/scripts/ct-complaint.py" "$ct/bin/"
+cp "$pack/scripts/ct_isolate.py" "$ct/bin/"
 mkdir -p "$ct/bin/vendor"
 cp "$pack"/scripts/vendor/* "$ct/bin/vendor/"
+# Bash reads a CR as part of a word, so a shell entry point checked out with CRLF (core.autocrlf) fails: keep LF.
+printf '# Clickthrough: its shell entry points keep LF line endings in every checkout (bash reads a CR as part of a word).\n*.sh text eol=lf\n' > "$ct/bin/.gitattributes"
 mkdir -p "$ct/sandbox"
 cp "$pack/sandbox/Dockerfile" "$ct/sandbox/Dockerfile"
 cp "$pack/templates/browser-requirements.txt" "$ct/browser-requirements.txt"
-chmod +x "$ct/bin/new-run.sh" "$ct/bin/collect-run.sh" "$ct/bin/ct-check.py" "$ct/bin/ct-inventory.py" "$ct/bin/ct-double.py" "$ct/bin/ct-approve.py" "$ct/bin/ct-env.py" "$ct/bin/ct-repeat.py" "$ct/bin/ct-affected.py" "$ct/bin/ct-prune.py" "$ct/bin/ct-pairs.py" "$ct/bin/ct-mutate.py" "$ct/bin/ct-review.py" "$ct/bin/ct-dashboard.py" "$ct/bin/ct-mcp.py" "$ct/bin/ct-hook.py" "$ct/bin/ct-intent.py" "$ct/bin/ct-history.py" "$ct/bin/ct-trace.py" "$ct/bin/ct-parallel.py" "$ct/bin/ct-summary.py" "$ct/bin/ct-github.py" "$ct/bin/ct-applicable.py" "$ct/bin/ct-adopt.py" "$ct/bin/ct-visual.py" "$ct/bin/ct-guard.py" "$ct/bin/ct-run-all.py"
+cp "$pack/scripts/ct-risk.py" "$ct/bin/"
+cp "$pack/templates/risk.yaml" "$ct/templates/"
+cp "$pack/scripts/ct-budget.py" "$pack/scripts/ct_usage.py" "$ct/bin/"
+chmod +x "$ct/bin/ct-budget.py" "$ct/bin/ct-risk.py" "$ct/bin/new-run.sh" "$ct/bin/collect-run.sh" "$ct/bin/ct-check.py" "$ct/bin/ct-inventory.py" "$ct/bin/ct-double.py" "$ct/bin/ct-approve.py" "$ct/bin/ct-env.py" "$ct/bin/ct-repeat.py" "$ct/bin/ct-affected.py" "$ct/bin/ct-prune.py" "$ct/bin/ct-pairs.py" "$ct/bin/ct-mutate.py" "$ct/bin/ct-review.py" "$ct/bin/ct-dashboard.py" "$ct/bin/ct-mcp.py" "$ct/bin/ct-hook.py" "$ct/bin/ct-agent-hook.py" "$ct/bin/ct-intent.py" "$ct/bin/ct-history.py" "$ct/bin/ct-trace.py" "$ct/bin/ct-parallel.py" "$ct/bin/ct-summary.py" "$ct/bin/ct-github.py" "$ct/bin/ct-applicable.py" "$ct/bin/ct-adopt.py" "$ct/bin/ct-visual.py" "$ct/bin/ct-guard.py" "$ct/bin/ct-run-all.py" "$ct/bin/ct-github-app.py" "$ct/bin/ct-watch.py"
+chmod +x "$ct/bin/ct-requirements.py" "$ct/bin/ct-complaint.py"
 echo "folder   -> .clickthrough/ (guide, templates, bin)"
 touch_path .clickthrough
 
@@ -244,9 +278,11 @@ for keep in flows.yaml tool-gaps.md bugs.yaml coverage.yaml; do
 done
 
 ignore="$project/.gitignore"
-# Run logs can contain secrets; .results/ is the test tool's scratch output.
-for line in '.clickthrough/runs/' '.clickthrough/proof/' '.clickthrough/complaints/' '.clickthrough-backups/' '.ct-install.lock' 'clickthrough-tests/.results/'; do
-  if [ -f "$ignore" ] && grep -qxF "$line" "$ignore"; then
+# Run logs can contain secrets; .results/ is the test tool's scratch output and saved sign-in
+# state; stack/env.test holds the local test values (its committed twin, env.test.example, holds names only).
+for line in '.clickthrough/runs/' '.clickthrough/proof/' '.clickthrough/complaints/' '.clickthrough-backups/' '.ct-install.lock' 'clickthrough-tests/.results/' 'clickthrough-tests/stack/env.test'; do
+  # A line may end in CRLF (git still applies it), so match it with or without the carriage return.
+  if [ -f "$ignore" ] && grep -qxF -e "$line" -e "$line"$'\r' "$ignore"; then
     echo "ignore   -> .gitignore already has $line"
   else
     if [ -s "$ignore" ] && [ -n "$(tail -c1 "$ignore")" ]; then printf '\n' >> "$ignore"; fi
@@ -255,6 +291,7 @@ for line in '.clickthrough/runs/' '.clickthrough/proof/' '.clickthrough/complain
     touch_path .gitignore
   fi
 done
+keep_tools
 
 # The runner needs Python 3.11 or newer, and every command we print (and the guide and
 # skills write) starts with python3. Check that python3; when it is too old, find a newer

@@ -599,7 +599,7 @@ class LedgerTest(HistoryTestCase):
         record = self.ledger()[0]
         self.assertEqual(set(record), {'v', 'key', 'flow_id', 'run_id', 'attempt', 'recorded_at', 'status', 'product_sha256',
                                        'test_sha256', 'evidence_source', 'commit', 'not_checked', 'test_support_sha256',
-                                       'snapshot_at'})
+                                       'test_imports_sha256', 'snapshot_at'})
         self.assertIs(record['not_checked'], False)
         self.assertTrue(record['test_support_sha256'] is None
                         or re.fullmatch(r'[0-9a-f]{64}', record['test_support_sha256']), record)

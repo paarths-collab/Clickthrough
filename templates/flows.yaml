@@ -23,6 +23,12 @@ run:
   services: []           # - {name: api, check: "GET /health", logs: "path or command"}
   stubs: []              # third-party services stubbed at the network edge, if any
   env: []                # names of environment variables ct-env.py may pass to these commands
+  # Optional, read only by ct-env.py (docs/environments.md); argument arrays only:
+  # dirty: [python3, clickthrough-tests/stack/dirty.py]             # changes seeded data, so `prove` can show reset_check notices it
+  # accounts: {P1: [python3, clickthrough-tests/stack/check_login.py, admin]}   # per persona: exit 0 = signs in with that role
+  # snapshot: {save: [...], restore: [...]}   # write to / load from $CT_SNAPSHOT_DIR
+  # clock: {now: "GET /__ct/now", set: [...], tolerance: 5s}   # a test-only time seam the product provides
+  # jobs: {expire-trials: [...]}             # scheduled jobs `ct-env.py job NAME` runs once
 
 # Where flows can run. Only add staging and production when the human named them.
 targets: []
@@ -31,6 +37,8 @@ targets: []
 #     accounts: {owner: CT_OWNER_EMAIL, member: CT_MEMBER_EMAIL}, inbox: CT_INBOX_API_KEY,
 #     confirmed_by: "human, in chat, <date>"}
 #   remote_dependencies: [] on a target lists run.env NAMES a human approved to point at a remote test sandbox
+#   isolation: {env: [CT_OWNER_EMAIL]} on a target gives the test only these variables (docs/isolation.md);
+#     add mechanism: sandbox-exec, network: loopback (macOS only) to also hide HOME and limit writes and network
 #  - {name: production, url: "https://...", data: read-only, confirmed_by: "human, in chat, <date>"}
 
 # Kinds of user. `auth` says how to become them (seeded account, sign-up, token).

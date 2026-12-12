@@ -73,6 +73,54 @@ class InventoryReviewTest(unittest.TestCase):
         self.assertNotEqual(added["items_sha256"], renamed["items_sha256"])
         self.assertEqual(renamed["items_count"], added["items_count"])
 
+    def labels(self, data, kind):
+        return sorted(i["what"] for i in data["items"] if i["kind"] == kind)
+
+    def test_digest_changes_when_a_decorated_item_is_added_or_renamed(self):
+        server = self.root / "server" / "tools.py"
+        one = ("from fastmcp import FastMCP\nweather = FastMCP()\n\n"
+               "@mcp.tool()\ndef read_one():\n    pass\n"
+               "@shared_task\ndef nightly():\n    pass\n"
+               "@app.command()\ndef sync():\n    pass\n")
+        server.write_text(one)
+        _, before = self.scan()
+        server.write_text(one + "@mcp.tool()\ndef delete_all_accounts():\n    pass\n"
+                          "@mcp.tool\ndef bare():\n    pass\n"
+                          "@weather.tool(\n    name='wipe',\n    description='x')\ndef _w():\n    pass\n"
+                          "@cli.command(help='Purge everything')\ndef purge():\n    pass\n"
+                          "@cli.group\ndef admin():\n    pass\n")
+        _, added = self.scan()
+        self.assertEqual(self.labels(added, "mcp_tool"), ["bare", "delete_all_accounts", "read_one", "wipe"])
+        self.assertEqual(self.labels(added, "cli"), ["admin", "purge", "sync"])
+        self.assertEqual(self.labels(added, "job"), ["@shared_task nightly"])
+        self.assertEqual(added["items_count"], before["items_count"] + 5)
+        server.write_text(one.replace("read_one", "drop_table").replace("nightly", "hourly"))
+        _, renamed = self.scan()
+        self.assertNotEqual(before["items_sha256"], renamed["items_sha256"])
+        self.assertEqual(before["items_count"], renamed["items_count"])
+
+    def test_digest_counts_entry_points_that_share_a_label_in_one_file(self):
+        jobs = self.root / "server" / "jobs.js"
+        one = "const app = express();\nsetInterval(poll, 5)\napp.get(PATHS.a, h)\n"
+        for more in ("setInterval(purge, 5)\n", "app.delete(PATHS.b, h)\n"):  # a generic label, a scan limit
+            with self.subTest(more=more):
+                jobs.write_text(one)
+                _, before = self.scan()
+                jobs.write_text(one + more)
+                _, added = self.scan()
+                self.assertNotEqual(before["items_sha256"], added["items_sha256"])
+        jobs.write_text("// moved\n\n" + one)
+        _, moved = self.scan()
+        jobs.write_text(one)
+        _, back = self.scan()
+        self.assertEqual(moved["items_sha256"], back["items_sha256"])
+
+    def test_a_decorated_java_method_is_named(self):
+        (self.root / "server" / "Jobs.java").write_text(
+            "class Jobs {\n  @Scheduled(fixedRate = 1)\n  public void purge() {}\n}\n")
+        _, data = self.scan()
+        self.assertEqual(self.labels(data, "job"), ["@Scheduled purge"])
+
     def test_approve_records_the_reviewed_entry_points_and_keeps_the_registry_text(self):
         self.save_inventory()
         result = self.approve("--notes", "scan limits and runtime routes reconciled")

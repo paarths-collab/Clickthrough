@@ -41,6 +41,16 @@ class DemoTableTests(unittest.TestCase):
                 for flow in ids(expected['broken'], 'fail').split(', '):
                     self.assertIn(flow + ' ', plants, f'{demo}: planted defect {flow} is not described')
 
+    def test_the_quickstart_states_the_bad_day_counts_verify_demo_enforces(self):
+        expected = expected_statuses('bad-day')
+        words = ('zero one two three four five six seven eight nine ten eleven twelve').split()
+        broken = list(expected['broken'].values())
+        text = ' '.join((ROOT / 'docs/quickstart.md').read_text(encoding='utf-8').split())
+        said = text.split('examples/bad-day/verify_demo.py')[-1].split('## ')[0]
+        self.assertIn(f'the {words[broken.count("fail")]} seeded defects fail', said)
+        self.assertIn(f'the {words[broken.count("pass")]} control flows pass', said)
+        self.assertIn(f'then all {words[len(expected["fixed"])]} pass in the corrected variant', said)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -130,6 +130,17 @@ write the same scenario in your own test tool.
 | signing in once, a password | top-level `sessions` and the flow's `signed_in`; `value_env` on `fill` | Never put a password in `value`. `value_env` names an environment variable (exit 2 if unset) and keeps the secret out of the steps, the report and the trace (the trace stops before that step), but a screenshot or video still shows a secret typed into a plain text field. |
 | data left by earlier journeys | `"isolation": "per_flow"` at the top of the configuration | Restarts the app with an empty `CT_DATA_DIR` for each journey. It resets only what the app keeps under `CT_DATA_DIR`; a database or service outside it is not reset. |
 
+**How the page looks: `ct-visual.py`.** These journeys save a screenshot of
+each step. `ct-visual.py compare --flow F --run RUN_ID` checks them against
+baselines a person approved and writes a diff image; only `same` passes, and
+it exits 4 on any change, missing baseline or step it cannot compare. It cannot
+tell a redesign from a broken layout: a person looks at the diff. Record a
+baseline only after a person in this conversation agreed the screenshot is
+right (`ct-visual.py baseline approve --flow F --step N --image PATH --by "<who, where>"`);
+never approve your own screenshot, and never `--replace` a baseline to make a
+comparison pass. Pixels only match on the same viewport, fonts and browser
+build (`docs/visual-checks.md`).
+
 Details: `docs/quickstart.md`, `docs/multi-user.md`. These journeys write their
 own output folder and no receipt, and never touch `flows.yaml`: a pass there
 does not make a flow `pass` or count toward READY, and passes no coverage check.
@@ -171,6 +182,43 @@ For flows whose surface is tagged `intent` (promised, not found), still
 write the test from the intent. It will fail. That is how a missing feature
 becomes visible instead of forgotten.
 
+## Where the test finds the product, the accounts and signed-in state
+
+- **The address: `CT_BASE_URL`.** `ct.py run` sets it to the target's `url`
+  (for the `local` target with no `url`, `run.base_url`), with `$NAME` read
+  from the shell. A `CT_BASE_URL` already in the shell is dropped first, so
+  the test never inherits one; when the target declares no URL it is unset,
+  and when the URL names an unset or empty variable nothing runs. Read the
+  address from `CT_BASE_URL` and fail when it is unset: never hard-code a
+  host or port, and never fall back to another address. `ct.py run` also sets
+  `CT_TARGET`, `CT_FLOW_ID`, `CT_ASSERTIONS_FILE`, `CT_EVIDENCE_DIR` and
+  `CT_RECORD=1`, and passes the rest of the shell's environment unchanged.
+- **Credentials: the persona's variables.** Each persona names the
+  variables that hold its sign-in (its `auth` hint, its `env` list or the
+  target's `accounts`; `ct-env.py personas` lists them). The test reads
+  those variables. Never write a credential into the test, a helper, a
+  fixture or `flows.yaml`, and never print it or put it in an assertion,
+  a log or `CT_EVIDENCE_DIR`. Local values live in the git-ignored
+  `clickthrough-tests/stack/env.test` (ct-env). A test that needs an
+  unset variable fails and names the variable, not a value.
+- **Server-side expiry, trials, renewals.** When `run.clock` and `run.jobs`
+  are declared: `ct-env.py clock advance 15d`, then `ct-env.py job NAME`,
+  then run the flow and assert the outcome the user sees. Install the browser
+  clock at the server time `clock advance` printed. `seam_reports_target`
+  only says the seam moved; the flow's outcome is the evidence. Move it back
+  with `ct-env.py clock real`.
+- **Saved sign-in state: `clickthrough-tests/.results/auth/`.** Cookies,
+  browser storage state or tokens a test saves to skip signing in again go
+  in that folder, one file per persona. The installer git-ignores
+  `clickthrough-tests/.results/`, and the runner leaves it out of the
+  test-helper hash, so writing there during a run does not stale receipts.
+  Never save it under `CT_EVIDENCE_DIR` (evidence is reviewed and shared)
+  or anywhere else under `clickthrough-tests/`.
+
+`ct-mutate.py` gives the test a minimal environment instead (`PATH`,
+`TMPDIR`, a fresh `HOME`, and its own `CT_*` paths): no `CT_BASE_URL` and no
+persona variables reach it (`docs/test-the-tests.md`).
+
 ## Evidence from the test
 
 Have each test save a screenshot of the final state, and of the page at the
@@ -209,6 +257,23 @@ the test exited 0 with the product broken, so that test is not evidence for
 the flow: fix the test. `not_applied` is not a catch. It covers only the faults you listed, runs only `local` flows, and
 changes no status or receipt. If the test talks to a server started from the
 original project, it cannot see the fault (`docs/test-the-tests.md`).
+
+## Tests the project already has: `ct-adopt.py`
+
+If the project already has end-to-end or integration tests, see whether they
+cover a flow before writing a new one. `ct-adopt.py scan` lists the test files,
+their runner and the command for one test (names found by pattern; tests made
+by loops or helpers are missed). `ct-adopt.py propose` matches them to flows
+without a `test_file` and writes `.clickthrough/adopt-proposals.yaml`; a match is
+a guess from names and routes, so read the test before you set
+`status: accepted`. `ct-adopt.py wrap --proposal ID` prints the steps: the
+command that saves the wrapper, the `test_file` to set in `flows.yaml`, and the
+`ct.py run` command; the wrapper turns the runner's report into assertions.
+`--script` prints only the wrapper. `wrap` never edits `flows.yaml` and never
+marks a flow passed. An adopted test proves
+only what that test asserts: what the flow says is saved or sent still needs
+probes (`docs/existing-tests.md`, `docs/outcome-checks.md`), and a builder's
+test that checks the wrong thing passes just the same.
 
 ## Order of work
 

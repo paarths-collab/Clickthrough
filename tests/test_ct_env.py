@@ -310,6 +310,20 @@ class EnvTest(unittest.TestCase):
         self.assertEqual(json.loads(self.ct('status').stdout)['data']['verified'], True)
         self.assertEqual(self.data_record()['step'], 'seed')
 
+    def test_the_shipped_empty_reset_check_counts_as_not_declared(self):
+        # templates/flows.yaml ships `reset_check: []` and calls it optional: seed and reset must run with it.
+        registry = yaml.safe_load((ROOT / 'templates/flows.yaml').read_text())
+        registry['run'].update({'seed': [sys.executable, 'seed.py'], 'reset': [sys.executable, 'seed.py'],
+                                'base_url': self.url})
+        registry['targets'] = [{'name': 'local', 'url': self.url, 'data': 'writable-test', 'confirmed_by': 'Test Fixture'}]
+        (self.root / '.clickthrough').mkdir()
+        (self.root / '.clickthrough/flows.yaml').write_text(yaml.safe_dump(registry))
+        for step in ('seed', 'reset'):
+            with self.subTest(step=step):
+                result = self.ct(step)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn('data state not verified', result.stdout)
+
     def test_reset_check_must_be_an_argument_array(self):
         self.write(run={'reset_check': 'check the rows'})
         result = self.ct('reset')
@@ -440,6 +454,42 @@ class EnvTest(unittest.TestCase):
         _, err = tool.communicate(timeout=scaled(30))
         self.assertEqual(tool.returncode, 130, err)
         self.wait_gone(pids)
+
+    @unittest.skipUnless(hasattr(signal, 'SIGHUP'), 'no SIGHUP on this platform')
+    def test_sigterm_or_a_hang_up_stops_the_running_step_too(self):
+        pidfile = self.root / 'pids.txt'
+        spawn = ('import os, subprocess, time; child = subprocess.Popen(["sleep", "60"]); '
+                 f'open({str(pidfile)!r}, "w").write(f"{{os.getpgrp()}} {{child.pid}}"); time.sleep(60)')
+        self.write(run={'seed': [sys.executable, '-c', spawn]})
+        for number in (signal.SIGTERM, signal.SIGHUP):
+            with self.subTest(signal=number.name):
+                pidfile.unlink(missing_ok=True)
+                tool = subprocess.Popen([sys.executable, SCRIPT, '--project', str(self.root), 'seed'],
+                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                        preexec_fn=lambda: signal.signal(signal.SIGHUP, signal.SIG_DFL))
+                self.extra.append(tool)
+                pids = wait_for(lambda: len(read_ints(pidfile) or []) == 2 and read_ints(pidfile), 'the seed step to start', 30)
+                tool.send_signal(number)
+                _, err = tool.communicate(timeout=scaled(30))
+                self.assertEqual(tool.returncode, 130, err)
+                self.wait_gone(pids)
+
+    @unittest.skipUnless(hasattr(signal, 'SIGHUP'), 'no SIGHUP on this platform')
+    def test_a_hang_up_that_nohup_ignores_does_not_stop_the_step(self):
+        started, release = self.root / 'started', self.root / 'release'
+        wait = ('import pathlib, time; pathlib.Path("started").write_text("x")\n'
+                'while not pathlib.Path("release").exists(): time.sleep(0.05)')
+        self.write(run={'seed': [sys.executable, '-c', wait]})
+        tool = subprocess.Popen([sys.executable, SCRIPT, '--project', str(self.root), 'seed'],
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                preexec_fn=lambda: signal.signal(signal.SIGHUP, signal.SIG_IGN))
+        self.extra.append(tool)
+        wait_for(started.exists, 'the seed step to start', 30)
+        tool.send_signal(signal.SIGHUP)
+        release.write_text('x')
+        out, err = tool.communicate(timeout=scaled(30))
+        self.assertEqual(tool.returncode, 0, err)
+        self.assertIn('seed: ok', out)
 
     def test_personas_print_names_never_values(self):
         secret = 'hunter2-very-secret'

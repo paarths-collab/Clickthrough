@@ -234,21 +234,30 @@ def interpret(text, exit_code=None, stderr="", require_review=False):
         if require_review and (not isinstance(result["reviews"], dict) or result["reviews"].get("status") != "current"):
             problems.append("The JSON says READY but a current independent review was required (--require-review) "
                             "and none is on record.")
+        elif require_review and not (isinstance(result["reviews"].get("required_review_ids"), list)
+                                     and result["reviews"]["required_review_ids"]):
+            problems.append("The JSON says READY but --require-review needs a current evidence review recorded by "
+                            "ct-review.py launch that lists what it examined, and none is on record.")
     if problems:
         return result
     result["kind"] = kind
     return result
 
 
-def run_checker(project, accept_agent_reported, require_review=False, accept_deployed_target=False):
+def run_checker(project, accept_agent_reported, require_review=False, accept_deployed_target=False,
+                accept_suite_command=False, accept_self_reported_review=False):
     checker = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ct-check.py")
     command = [sys.executable, checker, "--json", "--require-ready"]
     if accept_agent_reported:
         command.append("--accept-agent-reported")
+    if accept_suite_command:
+        command.append("--accept-suite-command")
     if accept_deployed_target:
         command.append("--accept-deployed-target")
     if require_review:
         command.append("--require-review")
+    if accept_self_reported_review:
+        command.append("--accept-self-reported-review")
     try:
         done = subprocess.run(command, cwd=project, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                               stderr=subprocess.PIPE, timeout=CHECK_TIMEOUT, universal_newlines=True,
@@ -274,7 +283,14 @@ def load_file(path, exit_code, require_review=False):
 
 # ---- derived facts -------------------------------------------------------------
 
+def not_checked(flow):
+    """A step could not run: the status says `fail`, but nothing was observed to fail (ct-check.py)."""
+    return flow.get("outcome") == "not_checked"
+
+
 def flow_evidence(flow):
+    if not_checked(flow):
+        return "not executed"
     source = flow.get("evidence_source")
     if source == "executed":
         return "executed"
@@ -286,6 +302,8 @@ def flow_evidence(flow):
 def flow_order(flow):
     """Problems first, then agent-reported passes, then executed passes."""
     status = flow.get("status")
+    if not_checked(flow):
+        return ORDER["unverified"]
     if status == "pass":
         return 6 if flow_evidence(flow) == "executed" else 5
     return ORDER.get(status, 4) if isinstance(status, str) else 4
@@ -305,7 +323,7 @@ def blocking_reasons(result):
 
 
 def problem_flows(result):
-    return [f for f in result["flows"] if f.get("status") == "fail"]
+    return [f for f in result["flows"] if f.get("status") == "fail" and not not_checked(f)]
 
 
 # ---- Markdown ---------------------------------------------------------------------
@@ -358,7 +376,7 @@ def render_markdown(result):
         out.append("| Flow | Status | Evidence | Finding |")
         out.append("| --- | --- | --- | --- |")
         for f in flows[:MAX_ROWS]:
-            status = md(f.get("status") if f.get("status") is not None else "untested")
+            status = md("not checked" if not_checked(f) else f.get("status") if f.get("status") is not None else "untested")
             out.append("| %s | %s | %s | %s |" % (md(f.get("id"), 80), status, flow_evidence(f), md(f.get("finding"), 160)))
         if len(flows) > MAX_ROWS:
             out.append("")
@@ -388,9 +406,16 @@ def render_markdown(result):
     if cov:
         counts = {str(k): v for k, v in cov.items() if k not in ("total", "executed", "agent_reported") and isinstance(v, int)}
         gaps = {k: v for k, v in counts.items() if k not in ("pass", "fail") and v}
+        executed = cov.get("executed", "?")
+        unchecked = sum(not_checked(f) for f in result["flows"])
+        if unchecked:  # the checker's count includes them
+            gaps["not checked"] = unchecked
+            if isinstance(executed, int):
+                executed = min(executed, sum(f.get("status") in TESTED and flow_evidence(f) == "executed"
+                                             for f in result["flows"]))
         out.append("### Coverage")
         out.append("")
-        out.append("- Executed by a test: %s of %s flows" % (md(cov.get("executed", "?")), md(cov.get("total", "?"))))
+        out.append("- Executed by a test: %s of %s flows" % (md(executed), md(cov.get("total", "?"))))
         if cov.get("agent_reported"):
             out.append("- Agent-reported, not executed: %s" % md(cov.get("agent_reported")))
         if gaps:
@@ -455,7 +480,7 @@ def render_junit(result):
     kind = result["kind"]
     cases = []  # (classname, name, outcome, type, message)
     for f in result["flows"] if kind != ERROR else []:
-        status, evidence = f.get("status"), flow_evidence(f)
+        status, evidence = "not checked" if not_checked(f) else f.get("status"), flow_evidence(f)
         name = clean(f.get("id"), 120) or "unnamed flow"
         if status == "pass" and evidence == "executed":
             cases.append(("clickthrough.flows", name, "pass", "", ""))
@@ -518,6 +543,10 @@ def main(argv=None):
     parser.add_argument("--project", default=".", help="project root for --run (default: current directory)")
     parser.add_argument("--exit-code", type=int, help="the checker's exit status, when you used --input")
     parser.add_argument("--accept-agent-reported", action="store_true", help="--run only: passed on to the checker")
+    parser.add_argument("--accept-suite-command", action="store_true",
+                        help="--run only: passed on to the checker, so passes recorded with ct.py run --suite-command "
+                             "can count toward a qualified READY (never for a flow with a failure on record or of a bug marked "
+                             "fixed)")
     parser.add_argument("--accept-deployed-target", action="store_true",
                         help="--run only: passed on to the checker, so passes against staging or production can count "
                              "toward a qualified READY (the checker does not check which build answered there)")
@@ -525,6 +554,9 @@ def main(argv=None):
                         help="a READY needs a current independent review: passed on to the checker with --run; with "
                              "--input, a READY without one is an ERROR. Review records live in the Git-ignored runs "
                              "folder, so use this on the machine that holds them, not in a fresh CI checkout")
+    parser.add_argument("--accept-self-reported-review", action="store_true",
+                        help="--run only: passed on to the checker, so with --require-review a review recorded by hand "
+                             "(ct-review.py record) counts too")
     parser.add_argument("--markdown", metavar="FILE",
                         help="write Markdown here ('-' for standard output); default $GITHUB_STEP_SUMMARY, else standard output")
     parser.add_argument("--annotations", action="store_true", help="print ::error and ::warning annotations to standard output")
@@ -534,7 +566,8 @@ def main(argv=None):
         parser.error("--exit-code goes with --input")
 
     if args.run:
-        result = run_checker(args.project, args.accept_agent_reported, args.require_review, args.accept_deployed_target)
+        result = run_checker(args.project, args.accept_agent_reported, args.require_review, args.accept_deployed_target,
+                             args.accept_suite_command, args.accept_self_reported_review)
     else:
         result = load_file(args.input, args.exit_code, args.require_review)
     code = EXIT[result["kind"]]

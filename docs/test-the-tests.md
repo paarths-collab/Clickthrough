@@ -85,7 +85,9 @@ stops: fault results would be meaningless. Then, for each fault and each selecte
 
 The child gets a minimal environment: `PATH`, `TMPDIR`, a fresh `HOME`, and
 `CT_FLOW_ID`, `CT_TEST_FILE`, `CT_ASSERTIONS_FILE`, `CT_EVIDENCE_DIR`,
-`CT_DATA_DIR` pointing into the temporary folder. Your shell's tokens and
+`CT_DATA_DIR` pointing into the temporary folder, `PYTHONDONTWRITEBYTECODE=1`
+and an empty `PYTHONPYCACHEPREFIX` there, so Python never loads compiled
+bytecode it did not compile from the copy's source. Your shell's tokens and
 settings are not passed on. The test cannot tell a control run from a fault run.
 
 Only flows with `target: local` run, and `flows.yaml` must declare a reviewed

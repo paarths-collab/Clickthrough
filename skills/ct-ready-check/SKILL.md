@@ -49,6 +49,11 @@ session with `ct-run`.
    one command: `ct-parallel.py --affected-since origin/main --new-run --gate --update --target local --environment '<stack, data>' -- python3 '{test_file}'`
    (or pipe `ct-affected.py --since-receipts --json` into `ct-parallel.py -`).
    Its result is a change check, not a release verdict.
+   Then run `python3 .clickthrough/bin/ct-risk.py` (add `--base REF` if the branch
+   did not start from the default branch). If it says
+   CONSEQUENTIAL or CANNOT TELL, say so first in your answer, and say that a
+   fresh-session evidence review is needed before READY (`ct-risk.py gate`).
+   Never record, launch or accept a review of your own work.
 3. **Walk each goal as the user.** Start where they start. Do what they
    do. Then check the result, not the message: come back later (refresh,
    rerun, relaunch), look from anyone else who should or must not see it,
@@ -66,8 +71,9 @@ session with `ct-run`.
    `clickthrough-tests/`, doing what you did through the same door. Use the
    project's own test runner if it can.
    If a test is not practical yet and the project has a run open, you may
-   keep the walk instead with `ct.py record`: your steps, what you saw, and a
-   screenshot or video of the product saved inside that run's folder
+   keep the walk instead with `ct.py record`: your steps (each with its
+   `flow_step`), what you saw, and a screenshot or video of the product saved
+   inside that run's folder, named as `capture` on the assertion it shows
    (`docs/native-evidence.md`). It is one observation, labelled
    agent-reported, not a rerunnable test, and it does not count toward READY
    unless the gate is run with `--accept-agent-reported`.
@@ -99,11 +105,14 @@ If you did not see it work, it is not verified.
 You may run `python3 .clickthrough/bin/ct-check.py --require-ready` and quote
 what it prints, exactly: `READY`, `NOT READY`, `CANNOT TELL (<reason>)` or
 `CANNOT TELL, likely NOT READY (<reason>)`. Exit 0 is READY, 2 is valid data
-that is not READY, 1 is invalid data. Under the verdict it prints an
+that is not READY or any NOT READY verdict (also when the data has errors),
+1 is other invalid data. Under the verdict it prints an
 `Independent review:` line; without a recorded evidence review of this exact
 product and registry (`ct-review.py`) it says "no current independent review
 on record". Repeat that line next to READY.
-`--require-review` turns a missing review into CANNOT TELL, and a READY that
+`--require-review` turns a missing review into CANNOT TELL, and so does a
+review recorded by hand (`ct-review.py record`) unless the gate is also given
+`--accept-self-reported-review`, or one that lists nothing in `examined`. A READY that
 counts "agent-reported" passes was run with `--accept-agent-reported`. Quoting
 the gate is not your verdict: the release verdict still comes from a fresh
 `ct-run` session.

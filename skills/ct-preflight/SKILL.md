@@ -30,6 +30,8 @@ Do them in order. Record the exact command and result for each.
    database, workers, MCP servers. If the registry has a `run:` block, use
    `python3 .clickthrough/bin/ct-env.py up` then `ct-env.py seed` (local,
    confirmed test data only); `ct-env.py status` says whether it is healthy.
+   If its `proof.current` is false or missing, say so in the report, and run
+   `ct-env.py prove` when the stack is down.
    Else if `clickthrough-tests/stack/` exists, use its `up` and `seed`. If the
    product will not start and nothing like it exists, load `ct-env` and build
    one before giving up. If there is no

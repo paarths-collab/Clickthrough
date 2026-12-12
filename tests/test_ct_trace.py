@@ -339,6 +339,50 @@ class TraceTest(unittest.TestCase):
         again = self.run_cli("convert", "--from", "anthropic", source, "--out", out)
         self.assertEqual(again.returncode, 1)
 
+    def convert(self, messages):
+        source, out = self.path("messages.json"), self.path("converted.jsonl")
+        with open(source, "w") as handle:
+            json.dump(messages, handle)
+        result = self.run_cli("convert", "--from", "anthropic", source, "--out", out)
+        if not os.path.exists(out):
+            return result, None
+        with open(out) as handle:
+            return result, [json.loads(line) for line in handle]
+
+    def test_convert_keeps_mcp_and_server_tool_calls(self):
+        result, events = self.convert([
+            {"role": "user", "content": "x"},
+            {"role": "assistant", "content": [
+                {"type": "thinking", "thinking": "hm", "signature": "s"},
+                {"type": "tool_use", "id": "t1", "name": "lookup_account", "input": {}},
+                {"type": "mcp_tool_use", "id": "m1", "name": "delete_account", "server_name": "crm", "input": {"id": 7}},
+                {"type": "mcp_tool_result", "tool_use_id": "m1", "is_error": True,
+                 "content": [{"type": "text", "text": "denied"}]},
+                {"type": "server_tool_use", "id": "s1", "name": "web_fetch", "input": {"url": "https://a.test"}},
+                {"type": "web_fetch_tool_result", "tool_use_id": "s1",
+                 "content": {"type": "web_fetch_tool_result_error", "error_code": "url_not_allowed"}},
+                {"type": "server_tool_use", "id": "s2", "name": "web_search", "input": {"query": "q"}},
+                {"type": "web_search_tool_result", "tool_use_id": "s2",
+                 "content": [{"type": "web_search_result", "url": "https://a.test"}]}]},
+        ])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        calls = {e["name"]: e for e in events if e["type"] == "tool_call"}
+        self.assertEqual(list(calls), ["lookup_account", "delete_account", "web_fetch", "web_search"])
+        self.assertEqual(calls["delete_account"]["arguments"], {"id": 7})
+        self.assertEqual(calls["delete_account"]["error"], "denied")
+        self.assertEqual(calls["web_fetch"]["error"], "url_not_allowed")
+        self.assertEqual(calls["web_search"]["result"][0]["url"], "https://a.test")
+        for name in ("delete_account", "web_fetch"):
+            self.assertEqual(self.outcome(events, {"kind": "must_not_call", "tool": name}), "fail")
+
+    def test_convert_refuses_a_block_it_does_not_know(self):
+        result, events = self.convert([{"role": "assistant", "content": [
+            {"type": "tool_use", "id": "t1", "name": "lookup", "input": {}},
+            {"type": "future_tool_use", "id": "f1", "name": "delete_account", "input": {}}]}])
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("future_tool_use", result.stderr)
+        self.assertIsNone(events)
+
     def test_convert_rejects_orphan_tool_result(self):
         source = self.path("messages.json")
         with open(source, "w") as handle:

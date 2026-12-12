@@ -109,6 +109,8 @@ class ReviewTest(unittest.TestCase):
         self.assertIn('Q01', manifest['ids'])
         self.assertIn('product_sha256', manifest['product'])
         self.assertIn('Which user journeys, roles or failure cases are missing', (packet / 'REVIEW.md').read_text())
+        # An empty `examined` never counts, so the instructions never suggest one.
+        self.assertNotIn('an empty list when you read only', (packet / 'REVIEW.md').read_text())
 
     def test_evidence_packet_redacts_and_lists_binaries(self):
         packet = self.packet('evidence')
@@ -257,6 +259,11 @@ class ReviewTest(unittest.TestCase):
             pem: 'plantedkeybody0123456789',
             'Cookie: sid=plantedsessionid42; theme=dark': 'plantedsessionid42',
             'Authorization: Basic cGxhbnRlZDpiYXNpY2F1dGg=': 'cGxhbnRlZDpiYXNpY2F1dGg',
+            '{"Authorization": "Basic cGxhbnRlZDpqc29u"}': 'cGxhbnRlZDpqc29u',
+            "{'Authorization': 'Basic cGxhbnRlZDpkaWN0'}": 'cGxhbnRlZDpkaWN0',
+            '{"cookie": "sid=plantedjsoncookie"}': 'plantedjsoncookie',
+            "headers: {'Set-Cookie': 'session=planteddictcookie'}": 'planteddictcookie',
+            'sent {\\"Cookie\\": \\"sid=plantedescapedcookie\\"}': 'plantedescapedcookie',
         }
         evidence = self.runs / 'r1/evidence/F1'
         (evidence / 'env.log').write_text('\n'.join(planted) + '\nstill readable line\n')

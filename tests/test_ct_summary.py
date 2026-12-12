@@ -419,9 +419,30 @@ class JUnitTests(unittest.TestCase):
             self.assertEqual(ET.parse(junit).getroot().find("testsuite").get("failures"), "0")
 
 
+class NotCheckedTests(unittest.TestCase):
+    def test_a_flow_the_gate_marks_not_checked_is_not_reported_as_failed(self):
+        # As ct-check.py writes it: the status stays `fail` and coverage still counts it.
+        flows = [flow("F001", "fail", finding="a step could not run"), flow("F002")]
+        flows[0]["outcome"] = "not_checked"
+        result = summarize(checker_json(
+            "CANNOT TELL (P0 flows not checked: F001)", flows,
+            coverage={"total": 2, "executed": 2, "agent_reported": 0, "fail": 1, "pass": 1}), 2)
+        markdown = CS.render_markdown(result)
+        self.assertIn("| F001 | not checked | not executed |", markdown)
+        self.assertIn("Executed by a test: 1 of 2 flows", markdown)
+        self.assertIn("Not verified: not checked 1", markdown)
+        self.assertNotIn("F001 failed", "\n".join(CS.render_annotations(result)))
+        suite = ET.fromstring(CS.render_junit(result).encode("utf-8")).find("testsuite")
+        case = next(c for c in suite.findall("testcase") if c.get("name") == "F001")
+        self.assertIsNone(case.find("failure"))
+        self.assertIn("not checked", case.find("skipped").get("message"))
+        self.assertEqual(suite.get("failures"), "1")        # the gate only
+
+
 REVIEW_NONE = {"status": "none", "notice": "no current independent review on record: no evidence review was recorded",
                "open_blocking": [], "open_other": []}
-REVIEW_CURRENT = {"status": "current", "notice": "", "open_blocking": [], "open_other": []}
+REVIEW_CURRENT = {"status": "current", "notice": "", "open_blocking": [], "open_other": [],
+                  "required_review_ids": ["evidence-1"]}
 
 
 class RequireReviewTests(unittest.TestCase):
@@ -437,6 +458,14 @@ class RequireReviewTests(unittest.TestCase):
     def test_ready_with_a_current_review_stays_ready(self):
         data = checker_json("READY", reviews=REVIEW_CURRENT)
         self.assertEqual(CS.interpret(json.dumps(data), 0, require_review=True)["kind"], CS.READY)
+
+    def test_ready_with_only_a_review_require_review_does_not_accept_is_an_error(self):
+        # Current, but recorded by hand or listing nothing examined: the checker lists no required_review_ids.
+        for reviews in (dict(REVIEW_CURRENT, required_review_ids=[]), {k: v for k, v in REVIEW_CURRENT.items()
+                                                                       if k != "required_review_ids"}):
+            result = CS.interpret(json.dumps(checker_json("READY", reviews=reviews)), 0, require_review=True)
+            self.assertEqual(result["kind"], CS.ERROR)
+            self.assertIn("ct-review.py launch", " ".join(result["problems"]))
 
     def test_other_verdicts_are_unchanged_by_the_flag(self):
         cannot = checker_json("CANNOT TELL (no current independent review on record)", reviews=REVIEW_NONE)
@@ -495,6 +524,46 @@ class AcceptDeployedTargetTests(unittest.TestCase):
             self.assertEqual(accepted.returncode, 0, accepted.stdout + accepted.stderr)
             self.assertTrue(accepted.stdout.startswith("## Clickthrough: READY"), accepted.stdout)
             self.assertIn("deployed target", accepted.stdout)
+
+
+class AcceptSuiteCommandTests(unittest.TestCase):
+    def test_run_passes_the_flag_to_the_checker(self):
+        sys.path.insert(0, os.path.join(ROOT, "tests"))
+        from ci_fixture import make_project, record_suite_command_pass
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve() / "project"
+            root.mkdir()
+            make_project(root, "correct")
+            record_suite_command_pass(root)
+            plain = cli("--run", "--project", str(root), "--markdown", "-")
+            self.assertEqual(plain.returncode, 2, plain.stdout + plain.stderr)
+            self.assertTrue(plain.stdout.startswith("## Clickthrough: CANNOT TELL"), plain.stdout)
+            self.assertIn("suite command", plain.stdout)
+            accepted = cli("--run", "--project", str(root), "--markdown", "-", "--accept-suite-command")
+            self.assertEqual(accepted.returncode, 0, accepted.stdout + accepted.stderr)
+            self.assertTrue(accepted.stdout.startswith("## Clickthrough: READY"), accepted.stdout)
+            self.assertIn("suite command", accepted.stdout)
+
+
+class AcceptSelfReportedReviewTests(unittest.TestCase):
+    def test_run_passes_the_flag_to_the_checker(self):
+        sys.path.insert(0, os.path.join(ROOT, "tests"))
+        from ci_fixture import make_project, record_local_pass
+        from test_ct_review_gate import EXAMINED, write_review
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve() / "project"
+            root.mkdir()
+            make_project(root, "correct")
+            run = record_local_pass(root)
+            write_review(root, run=run, adapter=None, examined=EXAMINED)  # recorded by hand (ct-review.py record)
+            plain = cli("--run", "--project", str(root), "--markdown", "-", "--require-review")
+            self.assertEqual(plain.returncode, 2, plain.stdout + plain.stderr)
+            self.assertIn("recorded by hand", plain.stdout)
+            accepted = cli("--run", "--project", str(root), "--markdown", "-", "--require-review",
+                           "--accept-self-reported-review")
+            self.assertEqual(accepted.returncode, 0, accepted.stdout + accepted.stderr)
+            self.assertTrue(accepted.stdout.startswith("## Clickthrough: READY"), accepted.stdout)
+            self.assertIn("accepted with \\-\\-accept\\-self\\-reported\\-review", accepted.stdout)
 
 
 class TemplateTests(unittest.TestCase):
