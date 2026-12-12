@@ -198,12 +198,14 @@ what was applied, by name and hash. The gate is unchanged. Linux, Docker and
 CPU or memory limits for `ct.py run` are not built; see docs/isolation.md.
 `ct.py check --mode docker` now reports an out-of-memory kill as a failure
 naming the 2g limit.
-`ct.py check` no longer fails a flow for a fetch the browser cancelled because
-the flow's `reload`, `goto` or other navigation replaced the page that sent it
-(`net::ERR_ABORTED` from a navigation of its frame that began after the request
-and committed). The request stays in `events.json`, marked `expected_by`
-`navigation step N`; any other abort still fails the flow. The bad-day and
-quickstart demos failed intermittently on this.
+`ct.py check` no longer fails a flow for a fetch the browser cancelled
+(`net::ERR_ABORTED`) because a `goto`, `reload`, `back` or `forward` step
+replaced the page that sent it: the request was sent before the navigation that
+step began, failed after it, and the navigation loaded a new document. The
+request stays in `events.json`, marked `expected_by` with that step, such as
+`reload step 8`. A navigation during a `click` still fails the flow, since a
+followed link cannot be told apart from a click handler that navigates away
+from its own unfinished save; so does any other abort.
 
 `ct-risk.py` marks a change consequential by path rules (built-in and `.clickthrough/risk.yaml`), and its `gate` adds `--require-review` to the readiness gate for such a change; it only raises the bar, only where it is called, and the review it asks for is self-reported as independent (docs/risk.md).
 `ct-budget.py` records a token or minute cap a person sets, counts it from the Claude Code session logs, and with its opt-in hook stops new work at the cap; the counts are not plan usage or money, and the budget is a cooperative cap, not a security control: it stops an honest agent that keeps going by accident, not one that decides to remove it (docs/budgets.md).
