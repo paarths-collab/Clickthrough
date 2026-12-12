@@ -25,7 +25,10 @@ not confirm the folder is ignored.
 ## What `check` reports
 
 Each complaint gets an outcome, a support label, its flow, run and bug, then
-problems and notes. It writes nothing.
+problems and notes. It writes nothing. `attempts`, `final` and `links` are
+top-level keys. A record from the first template, which indented them under
+`complaint:`, is read the same way; a block present in both places is a
+problem.
 
 | Support | Meaning |
 |---|---|

@@ -65,6 +65,7 @@ except ImportError:
 
 FOLDER = ".clickthrough/complaints"
 CID = re.compile(r"C\d{3,}")
+BLOCKS = ("attempts", "final", "links")
 OUTCOMES = ("", "reproduced", "not_reproduced", "cannot_tell")
 ATTEMPT_OUTCOMES = ("reproduced", "not_reproduced", "error")
 INTERMITTENT = re.compile(r"\b(sometimes|intermittent(?:ly)?|occasionally|randomly|once)\b", re.I)
@@ -157,6 +158,12 @@ def load_complaint(path):
     doc = load_yaml(path, path.name)
     if not isinstance(doc, dict):
         raise Invalid(f"{path.name} is not a YAML object")
+    # The first template indented these under `complaint:`; a record made from it is read the same way.
+    complaint = doc.get("complaint")
+    if isinstance(complaint, dict):
+        for key in BLOCKS:
+            if key in complaint and key not in doc:
+                doc[key] = complaint.pop(key)
     return doc
 
 
@@ -255,12 +262,13 @@ def shape_problems(doc, stem):
         found.append(problem("shape", "complaint.received must be a date, YYYY-MM-DD", "complaint.received"))
     elif received > date.today():
         found.append(problem("shape", "complaint.received is in the future", "complaint.received"))
-    # Records started from the template before it was corrected hold these under `complaint:`, where
-    # nothing reads them: a `reproduced` claim there would be checked against nothing.
-    for key in ("attempts", "final", "links"):
-        if key in complaint:
-            found.append(problem("shape", f"{key} must sit at the top level of the record, not under complaint",
-                                 f"complaint.{key}"))
+    for key in BLOCKS:
+        if key in complaint:  # left here by load_complaint only when the top level has it too
+            found.append(problem("shape", f"complaint.{key} is ignored because `{key}` is also at the top level; "
+                                 "keep one", f"complaint.{key}"))
+    for key in ("final", "links"):
+        if doc.get(key) is not None and not isinstance(doc[key], dict):
+            found.append(problem("shape", f"{key} must be an object", key))
     final = doc.get("final") if isinstance(doc.get("final"), dict) else {}
     if final.get("outcome", "") not in OUTCOMES:
         found.append(problem("shape", "final.outcome must be empty, reproduced, not_reproduced or cannot_tell",
