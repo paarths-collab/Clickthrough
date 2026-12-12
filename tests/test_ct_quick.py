@@ -532,6 +532,10 @@ class FaultBookkeepingTests(unittest.TestCase):
             # In a multi-user journey, bob's goto does not explain a navigation of alice's page.
             "another actor's navigation step": [('send',), ('step', 2, 'goto', ['bob']), ('navigate',), ('abort',), ('load',)],
             'request never seen sent': [('step', 2, 'reload'), ('navigate',), ('abort',), ('load',)],
+            # The goto's page sends a save and redirects itself while the step still waits for it to load: that
+            # second navigation is the page's own, so the lost save stays an error.
+            "the new page's own navigation during the goto step": [
+                ('step', 2, 'goto'), ('navigate',), ('load',), ('send',), ('navigate',), ('abort',), ('load',)],
         }
         # A real network failure during a reload is not a cancellation.
         for message in ('net::ERR_FAILED', 'net::ERR_CONNECTION_REFUSED', 'net::ERR_CONNECTION_RESET'):

@@ -201,7 +201,8 @@ naming the 2g limit.
 `ct.py check` no longer fails a flow for a fetch the browser cancelled
 (`net::ERR_ABORTED`) because a `goto`, `reload`, `back` or `forward` step
 replaced the page that sent it: the request was sent before the navigation that
-step began, failed after it, and the navigation loaded a new document. The
+step began (the first the page began during the step, not one the new page
+then started itself), failed after it, and the navigation loaded a new document. The
 request stays in `events.json`, marked `expected_by` with that step, such as
 `reload step 8`. A navigation during a `click` still fails the flow, since a
 followed link cannot be told apart from a click handler that navigates away

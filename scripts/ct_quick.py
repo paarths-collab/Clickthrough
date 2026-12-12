@@ -615,8 +615,13 @@ class Faults:
             if redirected_from is not None and any(r is redirected_from for r in nav['requests']):
                 nav['requests'].append(request)
                 return
+        by_step = actor in self.navigating
         navigations.append({'began': self._order, 'step': self.step, 'action': self.action,
-                            'by_step': actor in self.navigating, 'requests': [request], 'loaded': None})
+                            'by_step': by_step, 'requests': [request], 'loaded': None})
+        if by_step:
+            # Only the step's own navigation is the first the page begins: one the new page then starts itself,
+            # while the step still waits for it to load, is the page's, not the step's.
+            self.navigating = tuple(a for a in self.navigating if a != actor)
 
     def loaded(self, actor):
         """A new document loaded in the actor's main frame (DOMContentLoaded; a same-document navigation such as

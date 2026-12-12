@@ -381,8 +381,9 @@ when all of these hold:
 - the failure is `net::ERR_ABORTED`;
 - the request was sent before the main frame of its page began a navigation, and
   failed after that;
-- that navigation began while a `goto`, `reload`, `back` or `forward` step was
-  navigating that actor's page;
+- that navigation is the first one the page began while a `goto`, `reload`,
+  `back` or `forward` step was navigating that actor's page (a navigation the
+  new page then starts itself, before the step ends, is the page's own);
 - it loaded a new document (a same-document change such as `pushState` does not
   count) before any other navigation of that page began.
 
