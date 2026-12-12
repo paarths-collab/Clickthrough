@@ -31,7 +31,7 @@ import time
 import urllib.error
 import urllib.request
 from urllib.parse import urljoin, urlparse
-from ct_core import redact, target_url
+from ct_core import SECRET_KEY, redact, target_url
 
 HERE = Path(__file__).resolve().parent
 RUNNER = 'runner'           # `source` of every assertion this module writes
@@ -87,6 +87,12 @@ def probes_sha256(probes):
 def declared_ids(probes):
     """The id of each declared probe, with the same default `plan` uses."""
     return [p.get('id', f'probe-{n}') if isinstance(p, dict) else f'probe-{n}' for n, p in enumerate(probes or [], 1)]
+
+
+def _off_limits(root, path):
+    """Is the resolved path, inside root, in one of OFF_LIMITS? Without regard to letter case: macOS and
+    Windows open .git as .GIT too, and resolve() keeps the spelling it was given."""
+    return any(part.casefold() in OFF_LIMITS for part in path.relative_to(root).parts)
 
 
 # ---- validation: everything is refused before anything runs ---------------------
@@ -229,7 +235,10 @@ def plan(root, registry, flow, target_name):
         summary = f'{len(skipped)} of {len(out)} probes not run: ' + '; '.join(sorted({p["skip"] for p in skipped}))
     env = None
     if any(p['kind'] == 'command' and not p['skip'] for p in out):
-        env, _, _ = _ct_env().child_env(run, base or str(run.get('base_url') or ''))
+        # Only this machine's base URL, as the test gets it from ct.py: run.base_url is not borrowed.
+        env, _, _ = _ct_env().child_env(run, base or '')
+        if not base:
+            del env['CT_BASE_URL']
     return {'probes': out, 'claims': claims(flow), 'skipped': summary, 'env': env,
             'probes_sha256': probes_sha256(probes if probes is not None else [])}
 
@@ -272,7 +281,7 @@ def _file_plan(where, probe, root):
     path = (root / relative).resolve()
     if not path.is_relative_to(root) or path == root:
         raise ProbeError(f'{where}: path escapes the project')
-    if set(path.relative_to(root).parts) & OFF_LIMITS:
+    if _off_limits(root, path):
         raise ProbeError(f'{where}: path is inside {", ".join(sorted(OFF_LIMITS))}, which the audit or the test writes')
     if 'exists' in probe and type(probe['exists']) is not bool:
         raise ProbeError(f'{where}: exists must be true or false')
@@ -292,7 +301,9 @@ def run_phase(root, plan_, phase):
             continue
         try:
             held, observed, detail = RUN[probe['kind']](Path(root).resolve(), probe, plan_)
-            results[probe['id']] = {'held': held, 'observed': observed, 'detail': detail, 'error': None}
+            # held None: the part that was read cannot answer, which is no more an observation than a timeout.
+            results[probe['id']] = {'held': held, 'observed': observed, 'detail': detail,
+                                    'error': observed if held is None else None}
         except ProbeFailure as exc:
             results[probe['id']] = {'held': None, 'observed': str(exc), 'detail': {}, 'error': str(exc)}
         except Exception as exc:  # noqa: BLE001 - a probe must never abort the run after the test ran
@@ -311,9 +322,21 @@ def _clip(text, limit):
 
 
 def _checks(pairs):
-    """pairs: (name, ok, observed) for each declared assertion. Returns (held, observed text)."""
-    held = all(ok for _, ok, _ in pairs)
-    return held, '; '.join(f'{name} {"ok" if ok else "no"}: {seen}' for name, ok, seen in pairs)
+    """pairs: (name, ok, observed) for each declared assertion; ok is None when it cannot be decided.
+    Returns (held, observed text): held is False if any assertion failed, else None if any is undecided."""
+    oks = [ok for _, ok, _ in pairs]
+    held = False if False in oks else None if None in oks else True
+    marks = {True: 'ok', False: 'no', None: 'unknown'}
+    return held, '; '.join(f'{name} {marks[ok]}: {seen}' for name, ok, seen in pairs)
+
+
+def _text_check(name, needle, text, cut):
+    """A `*_contains` or `*_excludes` assertion. cut says why `text` is only part of the output (else None).
+    Text found in a part is there; text not found in a part proves nothing, in either phase."""
+    found = needle in text
+    if cut and not found:
+        return name, None, f'{needle!r} not found, but {cut}'
+    return name, found != name.endswith('excludes'), f'{needle!r} {"found" if found else "not found"}'
 
 
 class _SameOrigin(urllib.request.HTTPRedirectHandler):
@@ -404,42 +427,46 @@ def _fetch(probe):
     try:
         status = response.status if hasattr(response, 'status') and response.status else response.code
         raw = response.read(MAX_BODY + 1)
+        short = bool(getattr(response, 'length', None))  # Content-Length bytes that never arrived
     except (OSError, ValueError) as exc:
         raise ProbeFailure(f'GET {probe["path"]} failed while reading: {exc}')
     finally:
         response.close()
-    return status, raw
+    return status, raw, short
 
 
 def _http(root, probe, plan_):
-    status, raw = _deadline(lambda: _fetch(probe), probe['timeout'], f'GET {probe["path"]}')
+    status, raw, short = _deadline(lambda: _fetch(probe), probe['timeout'], f'GET {probe["path"]}')
     body = raw[:MAX_BODY].decode('utf-8', errors='replace')
+    cut = ('the response was cut at the 1 MB limit' if len(raw) > MAX_BODY
+           else 'the response ended before its Content-Length' if short else None)
     pairs = []
     if 'status' in probe:
         pairs.append(('status', status == probe['status'], f'HTTP {status}'))
     else:
         # An error page is not the saved state: without a declared status, only a 2xx counts.
         pairs.append(('status 2xx', 200 <= status < 300, f'HTTP {status}'))
-    if 'body_contains' in probe:
-        pairs.append(('body_contains', probe['body_contains'] in body, f'{probe["body_contains"]!r} {"found" if probe["body_contains"] in body else "not found"}'))
-    if 'body_excludes' in probe:
-        pairs.append(('body_excludes', probe['body_excludes'] not in body, f'{probe["body_excludes"]!r} {"found" if probe["body_excludes"] in body else "not found"}'))
+    for key in ('body_contains', 'body_excludes'):
+        if key in probe:
+            pairs.append(_text_check(key, probe[key], body, cut))
     if 'json' in probe:
         try:
             document = json.loads(body)
         except ValueError:
             document = None
-            pairs.append(('json', False, 'body is not JSON' + (' (cut at the size limit)' if len(raw) > MAX_BODY else '')))
+            pairs.append(('json', None if cut else False, 'body is not JSON' + (f': {cut}' if cut else '')))
         if document is not None or body.strip() == 'null':
             for path, expected in probe['json'].items():
                 try:
                     got = pointer(document, path)
-                    pairs.append((f'json {path}', same_json(got, expected), _text(got)[:OBSERVED]))
+                    # Redacted by key before it is text: "ok: value" no longer looks like `password: value`.
+                    shown = '<redacted>' if SECRET_KEY.search(path) else _text(redact(got))[:OBSERVED]
+                    pairs.append((f'json {path}', same_json(got, expected), shown))
                 except KeyError:
                     pairs.append((f'json {path}', False, 'absent'))
     held, observed = _checks(pairs)
     return held, _clip(f'GET {probe["path"]}: {observed}', OBSERVED), {
-        'status': status, 'body_excerpt': _clip(body, EXCERPT), 'truncated': len(raw) > MAX_BODY}
+        'status': status, 'body_excerpt': _clip(body, EXCERPT), 'truncated': cut is not None}
 
 
 def _stop_group(process):
@@ -475,10 +502,9 @@ def _command(root, probe, plan_):
         stdout, cut = _read(out)
         stderr, _ = _read(err)
     pairs = [('exit_code', code == probe['exit_code'], f'exit {code}')]
-    for key, want in (('stdout_contains', True), ('stdout_excludes', False)):
+    for key in ('stdout_contains', 'stdout_excludes'):
         if key in probe:
-            found = probe[key] in stdout
-            pairs.append((key, found == want, f'{probe[key]!r} {"found" if found else "not found"}'))
+            pairs.append(_text_check(key, probe[key], stdout, 'stdout was cut at the 1 MB limit' if cut else None))
     held, observed = _checks(pairs)
     return held, _clip(observed, OBSERVED), {'exit_code': code, 'stdout_excerpt': _clip(stdout, EXCERPT),
                                             'stderr_excerpt': _clip(stderr, EXCERPT), 'truncated': cut}
@@ -506,7 +532,7 @@ def _walk(root, folder, deadline, label):
                 elif entry.is_file():
                     path = Path(entry.path)
                     resolved = path.resolve()
-                    if resolved.is_relative_to(root) and not set(resolved.relative_to(root).parts) & OFF_LIMITS:
+                    if resolved.is_relative_to(root) and not _off_limits(root, resolved):
                         files.append(path)
                         if len(files) >= MAX_FILES:
                             return files, True
@@ -521,7 +547,7 @@ def _file(root, probe, plan_):
     path = Path(probe['resolved'])
     # Re-resolve: a link created since validation must not lead outside the project.
     real = path.resolve()
-    if not real.is_relative_to(root) or set(real.relative_to(root).parts) & OFF_LIMITS:
+    if not real.is_relative_to(root) or _off_limits(root, real):
         raise ProbeFailure(f'{probe["path"]} now resolves outside the allowed project folders')
     capped = False
     if real.is_dir():
@@ -531,17 +557,22 @@ def _file(root, probe, plan_):
     exists = bool(files)
     pairs = [('exists', exists == probe['exists'], 'present' if exists else 'absent')]
     if 'contains' in probe:
-        hit = None
+        hit, cut = None, False
         for f in files:
             if time.monotonic() > deadline:
                 raise ProbeFailure(f'{probe["path"]}: exceeded its timeout while reading files')
             with open(f, 'rb') as stream:
-                if probe['contains'] in stream.read(MAX_BODY).decode('utf-8', errors='replace'):
-                    hit = f
-                    break
-        pairs.append(('contains', hit is not None,
+                raw = stream.read(MAX_BODY + 1)
+            cut = cut or len(raw) > MAX_BODY
+            if probe['contains'] in raw[:MAX_BODY].decode('utf-8', errors='replace'):
+                hit = f
+                break
+        # Not found in only part of the files, or of a file, is undecided: it may be in the rest.
+        unread = [why for why, partial in ((f'only the first {MAX_FILES} files were read', capped),
+                                           ('a file was cut at the 1 MB limit', cut)) if partial and not hit]
+        pairs.append(('contains', True if hit else None if unread else False,
                       f'{probe["contains"]!r} ' + (f'found in {hit.relative_to(root)}' if hit else 'not found')
-                      + (f' (only the first {MAX_FILES} files were read)' if capped and not hit else '')))
+                      + (f' ({", ".join(unread)})' if unread else '')))
     held, observed = _checks(pairs)
     return held, _clip(f'{probe["path"]}: {observed}', OBSERVED), {'files_seen': len(files), 'capped': capped}
 
@@ -556,7 +587,7 @@ def conclude(plan_, before, after):
 
     pass           absent before (or before-check turned off), present after
     proved_nothing present before AND after: stale data would pass it, so it is a failure
-    fail / error   not present after, or the probe could not run
+    fail / error   not present after, or the probe could not run or could not decide
     skipped        not run against this target (`reason` says why). It adds no assertion,
                    so the test's own result stands, and the release gate does not count
                    the flow as verified."""
@@ -568,9 +599,9 @@ def conclude(plan_, before, after):
             continue
         b, a = before.get(probe['id']), after.get(probe['id'])
         if a is None or a['error']:
-            verdict, why = 'error', 'after the test the probe could not run: ' + (a['observed'] if a else 'not run')
+            verdict, why = 'error', 'after the test the probe gave no answer: ' + (a['observed'] if a else 'not run')
         elif probe['before'] and (b is None or b['error']):
-            verdict, why = 'error', ('before the test the probe could not run, so stale data is not ruled out: '
+            verdict, why = 'error', ('before the test the probe gave no answer, so stale data is not ruled out: '
                                      + (b['observed'] if b else 'not run'))
         elif not a['held']:
             verdict, why = 'fail', 'after the test: ' + a['observed']
