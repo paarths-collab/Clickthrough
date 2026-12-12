@@ -146,8 +146,9 @@ python3 .clickthrough/bin/ct-check.py --json --require-ready
 
 See [the runner and upgrade guide](docs/runner.md),
 [service-double failure scenarios](docs/service-doubles.md), and
-[behavioral evaluations and benchmarks](docs/evaluations.md), and
-[benchmark results](docs/benchmark-results.md).
+[behavioral evaluations and benchmarks](docs/evaluations.md),
+[benchmark results](docs/benchmark-results.md), and
+[work left out of the 2026-12-12 baseline](docs/unmerged-work.md).
 
 ### More tools
 
