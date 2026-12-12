@@ -467,107 +467,141 @@ class FaultBookkeepingTests(unittest.TestCase):
         self.assertEqual(faults.summary()[0]['hits'], 0)
         self.assertEqual(faults.events[0]['fault'], 'delay_request')
 
-    def aborted(self, faults, request, frames, message='net::ERR_ABORTED'):
-        faults.record({'kind': 'network', 'url': self.URL, 'message': message}, request, frames)
+    def step(self, faults, index, action, actors=('user',)):
+        """As run_flow sets it while a step runs: the step, its action, and the actors a navigation step navigates."""
+        faults.step, faults.action = index, action
+        faults.navigating = tuple(actors) if action in quick.NAVIGATIONS else ()
 
-    def test_a_request_cancelled_by_a_reload_is_expected_and_kept(self):
-        # As Chromium reports a reload while a fetch is in flight: the navigation request, the fetch aborted, the commit.
-        faults, main, frame = quick.Faults(), object(), object()
-        fetch, inner = object(), object()
-        faults.step = 4
-        faults.sent(fetch, main, False)
-        faults.sent(inner, frame, False)                 # a request of an iframe on the page
-        faults.step = 5
-        faults.sent(object(), main, True)
-        self.aborted(faults, fetch, (main, main))
-        self.aborted(faults, inner, (frame, main))       # the main frame's navigation replaces its frames too
-        faults.committed(main)
+    def aborted(self, faults, request, actor='user', message='net::ERR_ABORTED'):
+        faults.record({'kind': 'network', 'url': self.URL, 'message': message}, request, actor)
+
+    def test_a_request_cancelled_by_a_reload_goto_back_or_forward_step_is_expected_and_kept(self):
+        for action in quick.NAVIGATIONS:
+            with self.subTest(action):
+                # As Chromium reports it: the navigation request, the old page's fetch aborted, the new document loaded.
+                faults, fetch = quick.Faults(), object()
+                self.step(faults, 4, 'click')
+                faults.sent(fetch, 'user')
+                self.step(faults, 5, action)
+                faults.sent(object(), 'user', navigation=True)
+                self.aborted(faults, fetch)
+                faults.loaded('user')
+                self.assertEqual(faults.resolve(), ([], []))
+                self.assertEqual([(e['kind'], e['step'], e['expected_by']) for e in faults.events],
+                                 [('network', 5, f'{action} step 5')])
+        # A redirect of the goto is the same navigation, not a second one that would leave the first unloaded.
+        faults, fetch, first = quick.Faults(), object(), object()
+        faults.sent(fetch, 'user')
+        self.step(faults, 3, 'goto')
+        faults.sent(first, 'user', navigation=True)
+        faults.sent(object(), 'user', navigation=True, redirected_from=first)
+        self.aborted(faults, fetch)
+        faults.loaded('user')
         self.assertEqual(faults.resolve(), ([], []))
-        self.assertEqual([(e['kind'], e['step'], e['expected_by']) for e in faults.events],
-                         [('network', 5, 'navigation step 5')] * 2)
 
-    def test_an_abort_without_a_navigation_of_its_document_is_still_an_error(self):
-        main, frame = object(), object()
-        cases = {}
-        # The app aborts its own fetch; a navigation that follows the failure does not explain it.
-        faults, fetch = quick.Faults(), object()
-        faults.sent(object(), main, True)
-        faults.committed(main)
-        faults.sent(fetch, main, False)
-        self.aborted(faults, fetch, (main, main))
-        faults.sent(object(), main, True)
-        faults.committed(main)
-        cases['no navigation between sending and failing'] = faults
-        # A navigation begins but never replaces the document (a download, a 204).
-        faults, fetch = quick.Faults(), object()
-        faults.sent(fetch, main, False)
-        faults.sent(object(), main, True)
-        self.aborted(faults, fetch, (main, main))
-        cases['navigation that never committed'] = faults
-        # Only an iframe navigates; a request of the main document is not its own.
-        faults, fetch = quick.Faults(), object()
-        faults.sent(fetch, main, False)
-        faults.sent(object(), frame, True)
-        self.aborted(faults, fetch, (main, main))
-        faults.committed(frame)
-        cases['another frame navigated'] = faults
-        # A request the page never reported sending, or one with no frame.
-        for name, frames in (('request never seen sent', (main, main)), ('no frame', (None, None))):
+    def test_an_abort_not_explained_by_a_navigation_step_is_still_an_error(self):
+        def scenario(steps):
             faults, fetch = quick.Faults(), object()
-            if name == 'no frame':
-                faults.sent(fetch, None, False)
-            faults.sent(object(), main, True)
-            self.aborted(faults, fetch, frames)
-            faults.committed(main)
-            cases[name] = faults
-        # A real network failure during a navigation is not a cancellation.
+            self.step(faults, 1, 'text')
+            for kind, *arg in steps:
+                if kind == 'step':
+                    self.step(faults, *arg)
+                elif kind == 'send':
+                    faults.sent(fetch, 'user')
+                elif kind == 'navigate':
+                    faults.sent(object(), *(arg or ['user']), navigation=True)
+                elif kind == 'abort':
+                    self.aborted(faults, fetch, *arg)
+                elif kind == 'load':
+                    faults.loaded(*(arg or ['user']))
+            return faults
+        cases = {
+            # The app aborts its own fetch; a reload after the failure does not explain it.
+            'no navigation between sending and failing': [('send',), ('abort',), ('step', 2, 'reload'), ('navigate',), ('load',)],
+            # The lost-save bug: a click handler sends a save and navigates away without waiting for it.
+            'navigation during a click step': [('step', 2, 'click'), ('send',), ('navigate',), ('abort',), ('load',)],
+            # The app redirects on its own while the flow only reads the page.
+            'page-started navigation during a text step': [('send',), ('step', 2, 'text'), ('navigate',), ('abort',), ('load',)],
+            'page-started navigation during a fill step': [('send',), ('step', 2, 'fill'), ('navigate',), ('abort',), ('load',)],
+            # The reload never loads a new document (a 204, a download, or a same-document change such as pushState).
+            'navigation that never loaded a document': [('send',), ('step', 2, 'reload'), ('navigate',), ('abort',)],
+            # It never loaded, and a later navigation by the page did: that document is not the reload's.
+            'unloaded navigation followed by another that loaded': [
+                ('send',), ('step', 2, 'reload'), ('navigate',), ('abort',), ('step', 3, 'text'), ('navigate',), ('load',)],
+            'navigation begun before the request was sent': [('step', 2, 'goto'), ('navigate',), ('send',), ('abort',), ('load',)],
+            # In a multi-user journey, bob's goto does not explain a navigation of alice's page.
+            "another actor's navigation step": [('send',), ('step', 2, 'goto', ['bob']), ('navigate',), ('abort',), ('load',)],
+            'request never seen sent': [('step', 2, 'reload'), ('navigate',), ('abort',), ('load',)],
+        }
+        # A real network failure during a reload is not a cancellation.
         for message in ('net::ERR_FAILED', 'net::ERR_CONNECTION_REFUSED', 'net::ERR_CONNECTION_RESET'):
-            faults, fetch = quick.Faults(), object()
-            faults.sent(fetch, main, False)
-            faults.sent(object(), main, True)
-            self.aborted(faults, fetch, (main, main), message)
-            faults.committed(main)
-            cases[message] = faults
-        for name, faults in cases.items():
+            cases[message] = [('send',), ('step', 2, 'reload'), ('navigate',), ('abort', 'user', message), ('load',)]
+        for name, steps in cases.items():
             with self.subTest(name):
-                unexpected, _ = faults.resolve()
+                unexpected, _ = scenario(steps).resolve()
                 self.assertEqual([e['kind'] for e in unexpected], ['network'])
                 self.assertNotIn('expected_by', unexpected[0])
 
-    def test_the_actor_page_reports_navigation_cancellations_to_the_bookkeeping(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        app, faults = FakeApp(), quick.Faults()
-        _, page = quick.open_actor(FakeBrowser(app), {'id': 'F001', 'steps': []}, Path(tmp.name), 'user', faults,
-                                   quick.Clocks(), app.origin)
-        page.main_frame = object()
+    def test_a_fault_explains_its_own_request_before_a_navigation_does(self):
+        faults, (fault,) = self.faults_with({'action': 'fail_request', 'method': 'GET', 'path': '/items'})
+        request = object()
+        faults.sent(request, 'user')
+        faults.hit(fault, self.URL, request)
+        self.step(faults, 3, 'reload')
+        faults.sent(object(), 'user', navigation=True)
+        self.aborted(faults, request)
+        faults.loaded('user')
+        self.assertEqual(faults.resolve(), ([], []))
+        self.assertEqual([e['expected_by'] for e in faults.events if e['kind'] == 'network'], [1])
 
-        def request(url, navigation=False, failure=None):
-            return type('Request', (), {'url': url, 'failure': failure, 'frame': page.main_frame,
-                                        'is_navigation_request': lambda _: navigation})()
-
-        class Frameless:        # Playwright raises for the frame of a request from a service worker
-            url, failure = self.URL, 'net::ERR_ABORTED'
-            frame = property(lambda _: (_ for _ in ()).throw(RuntimeError('no frame')))
+    def test_a_flow_passes_a_reload_that_cancels_a_fetch_but_not_a_click_that_does(self):
+        """Through run_flow and the real page handlers: the step that runs decides, not the page events alone."""
+        class Request:
+            def __init__(self, page, url, navigation=False, failure=None):
+                self.url, self.frame, self.failure, self._navigation = url, page.main_frame, failure, navigation
+                self.redirected_from = None
 
             def is_navigation_request(self):
-                return False
-        faults.step = 5
-        fetch, aborted = request(self.URL, failure='net::ERR_ABORTED'), request(self.URL, failure='net::ERR_ABORTED')
-        page.handlers['request'](fetch)
-        page.handlers['request'](request(FakeApp.origin + '/', navigation=True))     # the flow reloads
-        page.handlers['requestfailed'](fetch)
-        page.handlers['framenavigated'](page.main_frame)
-        faults.step = 6
-        page.handlers['request'](aborted)                                           # the app aborts this one itself
-        page.handlers['requestfailed'](aborted)
-        workerless = Frameless()
-        page.handlers['request'](workerless)
-        page.handlers['requestfailed'](workerless)
-        unexpected, _ = faults.resolve()
-        self.assertEqual([(e['step'], e.get('expected_by')) for e in faults.events if e['kind'] == 'network'],
-                         [(5, 'navigation step 5'), (6, None), (6, None)])
-        self.assertEqual(len(unexpected), 2)
+                return self._navigation
+
+        def cancel_in_flight_fetch(page):
+            fetch = Request(page, FakeApp.origin + '/items', failure='net::ERR_ABORTED')
+            page.handlers['request'](fetch)
+            page.handlers['request'](Request(page, page.url, navigation=True))
+            page.handlers['requestfailed'](fetch)
+            page.handlers['domcontentloaded'](page)
+        original_reload, original_click = FakePage.reload, FakeLocator.click
+
+        def reload(page):
+            cancel_in_flight_fetch(page)
+            return original_reload(page)
+
+        def click(locator, trial=False):
+            original_click(locator, trial)
+            if not trial:       # a link, or a click handler that sends a save and navigates away
+                cancel_in_flight_fetch(locator.page)
+        for name, value in (('reload', reload), ('main_frame', property(lambda p: p.__dict__.setdefault('_main', object())))):
+            setattr(FakePage, name, value)
+        FakeLocator.click = click
+        self.addCleanup(setattr, FakePage, 'reload', original_reload)
+        self.addCleanup(delattr, FakePage, 'main_frame')
+        self.addCleanup(setattr, FakeLocator, 'click', original_click)
+        app = FakeApp({'/': (200, '/', {'h1': 'Notes'})})
+        flow, out, _, tmp = run_fake({'id': 'F001', 'title': 't', 'steps': [
+            {'action': 'goto', 'path': '/'}, {'action': 'reload'}, {'action': 'text', 'selector': 'h1', 'value': 'Notes'}]}, app)
+        self.addCleanup(tmp.cleanup)
+        self.assertEqual(flow['status'], 'pass', flow.get('error'))
+        events = json.loads((out / 'F001/events.json').read_text())
+        self.assertEqual([(e['kind'], e['step'], e['expected_by']) for e in events if e['kind'] == 'network'],
+                         [('network', 2, 'reload step 2')])
+        flow, out, _, tmp = run_fake({'id': 'F001', 'title': 't', 'steps': [
+            {'action': 'goto', 'path': '/'}, {'action': 'click', 'selector': 'a'},
+            {'action': 'text', 'selector': 'h1', 'value': 'Notes'}]}, app)
+        self.addCleanup(tmp.cleanup)
+        self.assertEqual(flow['status'], 'fail')
+        self.assertIn('Step 3: Browser errors were observed (1 not caused by an injected fault)', flow['error'])
+        events = json.loads((out / 'F001/events.json').read_text())
+        self.assertEqual([(e['step'], e.get('expected_by')) for e in events if e['kind'] == 'network'], [(2, None)])
 
 
 class AccessibilityTests(unittest.TestCase):
