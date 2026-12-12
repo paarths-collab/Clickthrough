@@ -60,10 +60,12 @@ python3 .clickthrough/bin/ct-parallel.py --run-id RUN_ID --target local \
   runs each flow's test without naming its `test_file` (for example
   `-- npm test -- --grep '{flow_id}'`). Without it such a pass is recorded but
   never counts toward READY, because nothing shows the flow's own test ran;
-  with it the receipt records `suite_command: true` and the gate counts the
-  pass while stating in the READY verdict that it rests on a suite command
-  (see [runner.md](runner.md)). A command that does name each test file does
-  not need it.
+  with it the receipt records `suite_command: true`, and the gate counts the
+  pass only when `ct-check.py --accept-suite-command` (or `ct-parallel.py
+  --gate --accept-suite-command`, which passes it on) is given, never for a
+  flow with a failure on record or a fixed bug, and says in the READY verdict
+  that it rests on a suite command (see [runner.md](runner.md)). A command that
+  does name each test file does not need it.
 - `--deployed-revision REV` is passed to every `ct.py run`: what a staging or
   production `--target` runs, as you state it. The receipt records it and the
   gate repeats it as stated, not verified. A local run refuses it.
@@ -104,6 +106,48 @@ python3 .clickthrough/bin/ct-parallel.py --affected-since main --new-run --gate 
   changed product; `--needs-run` reruns the rest.
 - `--gate` does not change the exit code. Add `--require-ready` to exit at least
   2 when the gate verdict is not READY.
+
+## Stopping a batch the code has moved past: `--stop-on-change`
+
+```bash
+python3 .clickthrough/bin/ct-parallel.py --needs-run --new-run --gate --update --stop-on-change \
+  --target local --environment 'local stack v1' -- python3 '{test_file}'
+```
+
+With `--stop-on-change`, ct-parallel records the product fingerprint and the
+audit inputs (each flow's definition, test files, case cards, shared helpers)
+when it starts, and checks them every `--change-interval` seconds (default 2).
+When either changes, it stops the batch as for Ctrl-C:
+
+- running flows become `error` with reason "superseded: product files changed
+  while it ran (an edit, or the test writing into the project): PATHS";
+- flows not yet started become `not_run` ("superseded: not started");
+- the summary gains `superseded: true` and `superseded_by: {product_changed,
+  audit_changed, paths}`, and the exit code is 2. With `--gate`, the gate still
+  runs and its verdict is copied.
+
+Why stop: a flow running across the change would have its result refused by
+`ct.py run` anyway (it rechecks the product after the test). Flows not yet
+started would have tested the new code validly; they are stopped because the
+selection was made for the earlier state, not because their results would be
+wrong. Flows that finished before the change keep their receipts, and the gate
+judges them as always (stale against the new product).
+
+It only stops: it never records, removes or rewrites a receipt, and it stops
+only its own batch, never another process. A flow's `status`, `last_run` and
+`finding` (what `--update` writes), files under `.clickthrough/runs/` and
+Git-ignored files do not count as changes. It cannot tell an edit from a test
+writing into the project, and says so. Without the option nothing changes and
+the summary has no `superseded` key. In CI the checkout does not change during
+a job, so there it never fires; the CI template's `concurrency` block cancels
+older runs instead ([GitHub checks](github-checks.md)).
+
+`--keep-current` (with `--new-run`) creates the run without moving
+`.clickthrough/runs/CURRENT`, which `ct-review.py` reads by default.
+
+When `ct-watch.py` runs on the project, a batch you start yourself prints a
+warning and adds `watch_running: {pid}` to its summary: the two batches would
+share one stack. See [watch](watch.md).
 
 ## One stack, shared data
 
@@ -231,3 +275,25 @@ It refuses, leaving flows.yaml untouched and the receipt in place, when:
   fields changed.
 
 The message names the receipt so the result can be merged by hand.
+
+## Resource limits
+
+What Clickthrough enforces:
+
+- **Concurrency:** `ct-parallel.py --jobs N` runs at most N flows at once;
+  `ct-mcp.py` answers at most 4 requests at a time.
+- **Time:** `ct.py run --timeout` stops the test's whole process group;
+  `ct-parallel.py --timeout` passes it to each run, and `--deadline` stops the
+  batch.
+- **Memory, CPU and processes, in the Docker quick check only:**
+  `ct.py check --mode docker` runs the browser check with `--memory=2g
+  --memory-swap=2g --cpus=2 --pids-limit=256` (no swap on top of the 2g). When Docker reports the container was killed
+  for running out of memory, the result is a failure that says "stopped by the
+  2g memory limit", instead of an unexplained exit 137. When Docker cannot say,
+  the result is judged as before.
+
+What it does not do: Clickthrough does not cap CPU or memory for tests run on
+the host, including every `ct.py run` and `ct-parallel.py` run. It does not
+measure how much memory a test used, and it does not pick `--jobs` for you.
+An `isolation:` block that asks for `limits` is refused
+([isolation](isolation.md)).

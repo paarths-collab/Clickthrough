@@ -267,11 +267,13 @@ def apply_fault(fault, copy, faults_dir):
 
 def child_env(work, flow):
     env = {k: os.environ[k] for k in ('PATH', 'SYSTEMROOT', 'TMPDIR') if k in os.environ}
-    for name in ('home', 'data', 'evidence'):
+    for name in ('home', 'data', 'evidence', 'pycache'):
         (work / name).mkdir(exist_ok=True)
     env.update(HOME=str(work / 'home'), CT_DATA_DIR=str(work / 'data'), CT_EVIDENCE_DIR=str(work / 'evidence'),
                CT_ASSERTIONS_FILE=str(work / 'assertions.json'), CT_FLOW_ID=flow['id'],
-               CT_TEST_FILE=flow['test_file'], PYTHONDONTWRITEBYTECODE='1')
+               CT_TEST_FILE=flow['test_file'], PYTHONDONTWRITEBYTECODE='1',
+               # An empty bytecode cache of its own: a .pyc copied in a __pycache__ folder is never loaded.
+               PYTHONPYCACHEPREFIX=str(work / 'pycache'))
     return env
 
 

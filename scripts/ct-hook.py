@@ -8,7 +8,12 @@ fingerprint plus the registry, case cards, coverage, flow test files and the
 receipts they point to). Otherwise runs `ct-check.py --json` (no model calls,
 bounded by a timeout), finds stale flows from its errors and the gate's receipt
 test, and blocks at most once per state, naming the one command that reruns them
-(`ct-parallel.py --needs-run --new-run --gate`). When the check cannot
+(`ct-parallel.py --needs-run --new-run --gate`). When nothing is stale or failing
+but the gate waits for a person to approve a test (or files it imports) that
+changed after its flow failed, it blocks once and tells the agent to ask the
+user for that approval, not to give it. It also blocks once when passes come
+from a command not bound to the flow's test file or from a suite command,
+which the gate does not count toward READY by default. When the check cannot
 run it allows, says the result is unverified, and does not remember that
 outcome, so the next stop checks again. It only reads and reports: it never
 edits the product, the registry or settings, and never runs the project's
@@ -231,6 +236,44 @@ def evaluate(root, here):
     errors = [e for e in report.get('errors') or [] if isinstance(e, str)]
     stale = stale_ids(root, here, report)
     failing = flow_ids(report, FAILING)
+    held = [c for c in report.get('regression_tests_changed') or []
+            if isinstance(c, dict) and not c.get('approved_by') and isinstance(c.get('flow'), str)]
+    if not stale and not failing and held and not errors:
+        # Only a person can clear this: the agent must say so, not approve it itself.
+        listing = '; '.join(f"{c['flow']} {c.get('test_file')}" + (
+            ' imports ' + ', '.join(str(p) for p in c['imports_changed_files'][:3])
+            if c.get('status') == 'imports_changed' and c.get('imports_changed_files') else '') for c in held[:5])
+        return 'blocked', ('Clickthrough: do not report this as verified yet. The gate answers CANNOT TELL until a '
+                           'person approves tests that changed after their flow failed (or files they import): '
+                           f'{listing}. The gate cannot judge whether the change keeps the check sound. Tell the user '
+                           'which files changed and ask them to read the diff and run `' + tool(root, here, 'ct-approve.py')
+                           + ' test FLOW --by "THEIR NAME"`; do not approve it yourself.')
+    suite = [str(i) for i in report.get('suite_command_passes') or [] if isinstance(i, str)]
+    unbound = sorted(str(i) for i in (report.get('command_not_running_test_file') or {}) if isinstance(i, str)) \
+        if isinstance(report.get('command_not_running_test_file'), dict) else []
+    # Bound commands run with an inherited variable that loads code: the next step is to unset it, not to change
+    # the command.
+    by_env = report.get('environment_unbound') if isinstance(report.get('environment_unbound'), dict) else {}
+    env_unbound = [i for i in unbound if i in by_env]
+    unbound = [i for i in unbound if i not in by_env]
+    if not stale and not failing and not errors and (suite or unbound or env_unbound):
+        # Passes the gate does not count toward READY by default: say so once, before the agent reports done.
+        parts = []
+        if unbound:
+            parts.append('passes from a command that is not bound to the flow\'s test file: ' + short(unbound)
+                         + ' (run `' + tool(root, here, 'ct-check.py') + '` for the reason; change what it says to change '
+                         '(the command, the test file\'s first line, the test file, the files it names, or the Python '
+                         'running Clickthrough) and rerun them)')
+        if env_unbound:
+            parts.append('passes run in an environment that sets a variable that can load other code before the '
+                         'test: ' + short(env_unbound) + ' (run `' + tool(root, here, 'ct-check.py') + '` for the '
+                         'variable; rerun them with the variables it names unset, with the same command)')
+        if suite:
+            parts.append('passes from a suite command: ' + short(suite) + ' (rerun them with the test file in the '
+                         'command; only the user can decide to accept them with --accept-suite-command, which never '
+                         'covers a flow with a failure on record or a fixed bug)')
+        return 'blocked', ('Clickthrough: do not report this as verified yet. The gate answers CANNOT TELL for '
+                           + '; '.join(parts) + '.')
     if not stale and not failing:
         if errors:
             return 'unverified', (f'Clickthrough audit data has {len(errors)} error(s), so changes are unverified. '

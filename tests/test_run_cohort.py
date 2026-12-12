@@ -187,6 +187,32 @@ class CohortTest(unittest.TestCase):
                 self.assertFalse((self.dir / label).exists())
         self.assertEqual(self.requests(), [])
 
+    def test_budget_refusal_shows_the_arithmetic_and_the_numbers_that_fit(self):
+        code, err = self.cohort(cap='8', budget='30', out='round-caps')
+        self.assertEqual(code, 2)
+        self.assertIn('4 runs x 8 = 32 is more than 30', err)
+        self.assertIn('--max-run-usd 7.5 or less', err)
+        self.assertIn('--budget-usd 32 or more', err)
+        # A cap that does not divide evenly is rounded down to the cent, so it fits.
+        code, err = self.cohort(cap='7', budget='20', out='uneven')
+        self.assertEqual(code, 2)
+        self.assertIn('--max-run-usd 5 or less', err)
+        self.assertEqual(self.requests(), [])
+
+    def test_the_numbers_a_budget_refusal_suggests_are_accepted(self):
+        # A cap with many digits: the suggested budget is rounded up to the cent, so it is not refused again,
+        # and the sum is shown with enough digits to see why it does not fit.
+        code, err = self.cohort(cap='7.3333333', budget='29.3333', out='digits')
+        self.assertEqual(code, 2)
+        self.assertIn('4 runs x 7.3333333 = 29.3333332 is more than 29.3333', err)
+        self.assertIn('--budget-usd 29.34 or more', err)
+        self.assertEqual(self.cohort(cap='7.3333333', budget='29.34', out='digits-fit')[0], 0)
+        # Under a cent per run there is no cap to suggest, only the budget.
+        code, err = self.cohort(cap='0.01', budget='0.03', out='cents')
+        self.assertEqual(code, 2)
+        self.assertNotIn('--max-run-usd 0 ', err)
+        self.assertIn('--budget-usd 0.04 or more', err)
+
     def test_dirty_pack_is_refused_or_recorded_as_unknown(self):
         with mock.patch.object(COHORT.BUILDER, 'revision_of', return_value=('a' * 40, True)):
             code, err = self.cohort(runs=1)

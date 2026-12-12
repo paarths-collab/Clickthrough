@@ -56,6 +56,26 @@ What the runner records in each case:
 Try it on the example: `examples/ai-trace/` has `rules.yaml`, a passing
 `pass.jsonl` and a failing `fail.jsonl`.
 
+`examples/ai-app/` runs the whole loop on a small running application:
+
+```bash
+python3 examples/ai-app/verify_demo.py
+```
+
+Its dispatcher (tool routing, a per-role tool list, a memory store and
+side effects in SQLite) writes the trace itself while three users of two
+tenants talk to it over HTTP. The model is a deterministic local stub, so no
+model account or paid call is involved; the demo therefore shows what the
+checks do with a real dispatcher, not how a live model behaves. The script
+checks the captured trace with `ct-trace.py`, then opens the database
+read-only to check refunds, memory ownership and what each user was told, and
+reconciles every traced side effect with a stored row and back. It plants
+four defects in copies of the app (a memory leak between users, the same leak
+recorded under the owner's scope, members offered the admin-only refund tool,
+and memory writes missing from the trace) and requires each to be caught. The
+leak recorded under the owner's scope passes the trace rule and is caught
+only by the store check: trace rules see only what the product records.
+
 ## Trace format
 
 JSON lines, one event per line, in the order they happened. Blank lines are

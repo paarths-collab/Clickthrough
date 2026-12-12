@@ -7,6 +7,10 @@
   down      stop what `up` started, and nothing else
   status    JSON: is it up and healthy
   personas  persona ids and how to become them (environment-variable NAMES only)
+  accounts  init: generate test values for persona variables; check: each role signs in, and not with a wrong password
+  snapshot  save, list, restore or delete a test data snapshot through run.snapshot
+  clock     read, move or restore the server test clock through run.clock; job: run a run.jobs entry once
+  prove     run the recipe from stopped and record which of its promises held
 
 Only a local target with `confirmed_by` and `data: writable-test` is operated on.
 Children get a minimal environment plus the names listed in `run.env`.
@@ -32,6 +36,12 @@ from urllib.parse import parse_qsl, unquote, urljoin, urlsplit, urlparse
 import ipaddress
 import yaml
 from ct_core import atomic_json, redact
+import ct_env_accounts
+import ct_env_clock
+import ct_env_prove
+import ct_env_snapshot
+
+EXTENSIONS = (ct_env_accounts, ct_env_snapshot, ct_env_clock, ct_env_prove)
 
 LOOPBACK = ('localhost', '127.0.0.1', '::1')
 BASE_ENV = ('PATH', 'HOME', 'USER', 'LANG', 'LC_ALL', 'TMPDIR', 'TERM')
@@ -576,6 +586,7 @@ def wait_healthy(stack, proc, wait):
 
 
 def cmd_down(stack, args):
+    ct_env_clock.down_note(sys.modules[__name__], stack)
     state = stack.read_state()
     if not state:
         say(f'nothing to stop: ct-env has not started anything for target {stack.name}')
@@ -614,6 +625,8 @@ def cmd_down(stack, args):
 
 def cmd_status(stack, args):
     result = stack.status()
+    for ext in EXTENSIONS:
+        result.update(ext.status(sys.modules[__name__], stack) if hasattr(ext, 'status') else {})
     say(json.dumps(result, indent=2))
     return 0 if result['healthy'] else 1
 
@@ -660,20 +673,12 @@ def names_in(text):
     return list(dict.fromkeys(found))
 
 
-def cmd_personas(root, name, check=False):
-    registry = read_registry(root)
-    run = registry.get('run') if isinstance(registry.get('run'), dict) else {}
-    passed = [n for n in run.get('env') or [] if isinstance(n, str)] if isinstance(run.get('env'), list) else []
-    problems = []
+def persona_names(registry, name):
+    """[(persona, variable NAMES)] for each persona: names in its env list, its auth hint and the target's accounts."""
     target = next((t for t in registry.get('targets') or [] if isinstance(t, dict) and t.get('name') == name), {})
     accounts = target.get('accounts') if isinstance(target.get('accounts'), dict) else {}
-    personas = registry.get('personas') or []
-    if not personas:
-        say('no personas declared in flows.yaml')
-        return 0
-    say('Environment variable NAMES only; values are never printed. "set" means present in this shell with a value; '
-        '"empty" counts as not set.')
-    for p in personas:
+    out = []
+    for p in registry.get('personas') or []:
         if not isinstance(p, dict):
             continue
         hint = str(p.get('auth') or '')
@@ -682,7 +687,23 @@ def cmd_personas(root, name, check=False):
         for role in (str(p.get('name', '')).lower(), str(p.get('id', '')).lower()):
             if role in accounts and isinstance(accounts[role], str) and VAR.fullmatch(accounts[role]):
                 names.append(accounts[role])
-        names = [n for n in dict.fromkeys(names) if isinstance(n, str) and VAR.fullmatch(n)]
+        out.append((p, [n for n in dict.fromkeys(names) if isinstance(n, str) and VAR.fullmatch(n)]))
+    return out
+
+
+def cmd_personas(root, name, check=False):
+    registry = read_registry(root)
+    run = registry.get('run') if isinstance(registry.get('run'), dict) else {}
+    passed = [n for n in run.get('env') or [] if isinstance(n, str)] if isinstance(run.get('env'), list) else []
+    problems = []
+    personas = registry.get('personas') or []
+    if not personas:
+        say('no personas declared in flows.yaml')
+        return 0
+    say('Environment variable NAMES only; values are never printed. "set" means present in this shell with a value; '
+        '"empty" counts as not set.')
+    for p, names in persona_names(registry, name):
+        hint = str(p.get('auth') or '')
         say(f'{p.get("id")}  {p.get("name", "")}  goal: {p.get("goal", "")}')
         say('    auth: ' + hint_text(hint, names + passed))
         if names:
@@ -733,16 +754,26 @@ def main():
     personas = subs.add_parser('personas')
     personas.add_argument('--check', action='store_true',
                           help='exit 1 if a persona names no variable, or a named variable is unset or not in run.env')
+    for ext in EXTENSIONS:
+        ext.register(subs)
     args = parser.parse_args()
     if (args.timeout is not None and args.timeout <= 0) or (args.action == 'up' and args.wait <= 0):
         raise EnvError('timeouts must be positive')
     root = Path(args.project).resolve()
     if args.action == 'personas':
         return cmd_personas(root, args.target, args.check)
+    # accounts, snapshot, clock, job, prove: the lock is taken here only, never again inside them.
+    ext = next((e for e in EXTENSIONS if args.action in e.COMMANDS), None)
+    if ext and ext.mode(args) == 'no-stack':
+        return ext.handle(sys.modules[__name__], root, None, args)
     stack = Stack(root, args.target)
     if args.action == 'status':
         return cmd_status(stack, args)
+    if ext and ext.mode(args) == 'no-lock':
+        return ext.handle(sys.modules[__name__], root, stack, args)
     handlers = {'up': cmd_up, 'down': cmd_down, 'seed': cmd_step('seed'), 'reset': cmd_step('reset')}
+    if ext:
+        handlers[args.action] = lambda stack, args: ext.handle(sys.modules[__name__], root, stack, args)
     lock = stack.lock()
     try:
         return handlers[args.action](stack, args)

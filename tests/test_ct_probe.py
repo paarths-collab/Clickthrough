@@ -10,6 +10,7 @@ import tempfile
 import threading
 import time
 import unittest
+import unittest.mock
 import yaml
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -177,6 +178,22 @@ class ProbeRunTest(unittest.TestCase):
 
     def assert_valid_receipt(self):
         self.assertEqual(evidence_errors(self.root, self.flow(), identity(self.root)), [])
+
+    def test_a_target_url_naming_an_unset_variable_refuses_the_run_before_any_probe(self):
+        name = 'CT_PROBE_TEST_UNSET_HOST'
+        self.project(self.probes(), staging={'name': 'staging', 'url': f'http://${name}/', 'data': 'writable-test',
+                                             'confirmed_by': 'fixture'})
+        env = {k: v for k, v in os.environ.items() if k != name}
+        with unittest.mock.patch.dict(os.environ, env, clear=True):
+            out = self.run_ct(target='staging')
+        self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
+        self.assertIn('not set or is empty', out.stderr)
+        self.assertFalse((self.root / 'data/ran.marker').exists())
+        self.assertNotIn('last_run', self.flow())
+        # docs/environments.md must describe this as the refusal it is, not as probes being skipped.
+        doc = (ROOT / 'docs/environments.md').read_text()
+        row = next(line for line in doc.splitlines() if line.startswith('| Outcome probes'))
+        self.assertNotRegex(row, r'unset variable[^.]*skipped')
 
     # ---- outcomes ------------------------------------------------------------------
 
@@ -496,6 +513,16 @@ class ProbeRunTest(unittest.TestCase):
                               sys.executable, 'clickthrough-tests/F1.py'], cwd=self.root, env=env, text=True, capture_output=True)
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertEqual(self.verdicts(), {'env': 'pass'})
+
+    def test_a_python_command_probe_gets_the_runs_fresh_bytecode_cache(self):
+        # A probe is run in the minimal environment, but with the run's own empty PYTHONPYCACHEPREFIX, so a .pyc
+        # left in the project cannot change what the probe runs.
+        probes = [{'id': 'cache', 'kind': 'command', 'before': False, 'backs': 'item saved', 'stdout_contains': 'ct-pycache-',
+                   'run': [sys.executable, '-c', 'import os; print(os.path.basename(os.environ.get("PYTHONPYCACHEPREFIX", "unset")))']}]
+        self.project(probes)
+        out = self.run_ct()
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(self.verdicts(), {'cache': 'pass'})
 
     def test_output_is_redacted(self):
         probes = [{'id': 'r', 'kind': 'command', 'before': False, 'backs': 'item saved',

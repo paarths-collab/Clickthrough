@@ -372,13 +372,15 @@ def instructions(kind, manifest):
                   'not, or is missing, as `unsupported_pass`.',
                   '', 'List in `examined` each of those flows with the sha256 of every capture you opened. '
                   'A review with no findings that does not list them all does not count as a current review.']
+    lines += ['', 'List in `examined` every flow whose evidence you checked, with the sha256 of each artifact you '
+              'opened for it (`"captures": []` for a flow whose JSON files only you read; list the flow all the same). '
+              'A review whose `examined` is empty does not satisfy `ct-check.py --require-review`.']
     lines += ['', '## Findings file', '',
               'Write one JSON (or YAML) file:', '', '```json',
               json.dumps({'harness': 'your harness', 'model': 'your model id', 'fresh_session': True,
                           'packet_sha256': manifest['packet_sha256'],
-                          **({'examined': [{'flow': walked[0]['flow'],
-                                            'captures': ['sha256 of each capture of this flow you opened']}]}
-                             if walked else {}),
+                          'examined': [{'flow': walked[0]['flow'] if walked else 'one flow id you checked',
+                                        'captures': ['sha256 of each artifact of this flow you opened']}],
                           'findings': [{'id': 'R1', 'target': 'one id from manifest.json ids',
                                         'kind': KINDS[kind][0], 'statement': 'what is wrong and why, in one or two sentences',
                                         'severity': 'high'}]}, indent=2), '```', '',

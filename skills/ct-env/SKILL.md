@@ -27,6 +27,10 @@ save it, and reuse it. Commit only when the user authorized it.
   (step 2), not started or reset by this tool.
 - **Respect the project's rules.** If containers are not allowed, use
   native packages (system package manager, nix, language toolchains).
+- **The test gets the whole shell by default.** `run.env` is for the stack, not
+  the test. If the shell holds production or cloud credentials, propose an
+  `isolation:` block on the target (`docs/isolation.md`) to the human. Never
+  remove or widen it without their approval.
 
 ## What to build, in `clickthrough-tests/stack/`, and save in `run:`
 
@@ -37,21 +41,29 @@ in a README or in your head: put it in the registry, then prove it with the tool
 | Where | What |
 |---|---|
 | `run.install`, `run.boot` | Install once; start everything in the foreground (`docker compose up`, not `up -d`). `ct-env.py up` runs it as a managed background process group, waits for each check in `run.services`, and records pid and log under `.clickthrough/runs/env/`. |
-| `run.seed` | Load the test data: at least one account per role, two tenants if the product has tenants, an empty account for first-visit flows. |
+| `run.seed` | Load the test data: at least one account per role, two tenants if the product has tenants, an empty account for first-visit flows. Create accounts through the product's own sign-up or model code, so passwords are hashed the product's way. Use fixed values (fixed ids, dates relative to a fixed start) so a reset, a snapshot and a clock move give the same data every time. `run.reset_check` checks one thing per persona and per tenant the flows rely on. |
+| `run.dirty` | An argument array that changes seeded data the way a flow would, so `ct-env.py prove` can show `reset_check` notices it and `reset` restores it. |
 | `run.reset` | Back to the seeded state in seconds, between flows. Required: `ct-env.py reset` fails if it is missing. |
 | `run.stop`, `run.services`, `run.base_url` | A stop command only if `boot` leaves daemons behind (the tool already stops the process group it started), written as an argument array such as `[docker, compose, down]`: a string is treated as a description and never run; one `{name, check: "GET /health"}` or `{name, check: "TCP localhost:PORT"}` per part; the local URL. |
-| `run.env` | The NAMES of the shell variables the product needs, for example `[DATABASE_URL, CT_OWNER_PASSWORD]`. Only these reach the product, plus a minimal base. Local values go in your shell or a git-ignored file, never in the registry. |
-| `personas` | Each kind of user, with an `auth` hint that names the variables holding the credentials, never the credentials. `ct-env.py personas` lists them. |
+| `run.env` | The NAMES of the shell variables the product needs, for example `[DATABASE_URL, CT_OWNER_PASSWORD]`. Only these reach the product, plus a minimal base. Local values go in your shell or the git-ignored `clickthrough-tests/stack/env.test`, never in the registry. |
+| `personas` | Each kind of user, with an `auth` hint that names the variables holding the credentials, never the credentials. `ct-env.py personas` lists them. Run `ct-env.py accounts init` before writing the seed (it writes generated values into the git-ignored `env.test`, never on screen), declare `run.accounts` (persona id: a sign-in check), then `ct-env.py accounts check`. That check is stack-level; flow tests and configured `sessions` stay the user-flow evidence. |
+| `run.snapshot`, `run.clock`, `run.jobs` | Optional. `snapshot`: save and restore commands that copy the data store through `$CT_SNAPSHOT_DIR` (SQLite file copy, `pg_dump`/`pg_restore`, a folder copy). `clock`: a test-only time seam in the product, read only when a flag passed through `run.env` is set, with `now` (read it back) and `set`. A seam or time endpoint that answers without that flag is a security finding. `jobs`: scheduled jobs to run on demand. |
 | `targets` | A `local` entry with `data: writable-test` and `confirmed_by`. The tool refuses anything else and any non-loopback `base_url`. |
 
 Commands are argument arrays (preferred) or strings; a string runs through
 `bash -c`, except `run.stop`, which runs only as an array: a string there is
 a description and `down` skips it. Put the real work in scripts under `clickthrough-tests/stack/`
 (`seed`, `reset`, optional `up`/`down` wrappers for CI) and point `run:` at them.
-Keep beside them: `env.test` (variable names and local-only values for people
-to export), `accounts.md` (each test account: role, tenant, how to sign in) and
+Keep beside them: `env.test.example` (committed: one `export NAME=` line per
+variable in `run.env` and per persona variable, names only, no values),
+`accounts.md` (each test account: role, tenant, how to sign in) and
 `README.md` (what runs, every stand-in and what it does not cover, what a fresh
-machine needs). Global options (`--project`, `--target`, `--timeout`) go before the
+machine needs). Local values go in `clickthrough-tests/stack/env.test`, a copy
+of the example with the values filled in, which people load with
+`. clickthrough-tests/stack/env.test`. The installer adds that path to
+`.gitignore` (on an older install, check that `git check-ignore` reports it
+before you create the file): never commit it, and never print its values.
+Global options (`--project`, `--target`, `--timeout`) go before the
 subcommand; `up` also takes `--wait SECONDS` and `--reinstall`. `status` prints
 JSON and exits 0 only when everything is up and healthy. Full reference:
 `docs/environments.md`.
@@ -103,12 +115,15 @@ runs are predictable.
    `personas`, and add to `.clickthrough/tool-gaps.md` anything the stack still
    cannot do.
 5. **Prove it from scratch with the tool, not by hand:**
-   `python3 .clickthrough/bin/ct-env.py down`, then `up` and `seed`; `status`
-   says healthy; `personas` lists every role and each variable is set; sign in
-   as each role; send one email and read it from the inbox; change some data,
-   `reset`, and check it is back; `down` leaves nothing running (the tool
-   reports a port that still answers). If `up` refuses because the port is in
-   use, something else owns it: find out what, do not kill it.
+   `python3 .clickthrough/bin/ct-env.py down`, then `ct-env.py prove`. It runs
+   up, seed, `run.dirty` (the check must then fail), reset (it must pass again),
+   `accounts check`, a clock move and back, and down, and records each result in
+   `.clickthrough/runs/env/<target>-proof.json`. If `recipe_checks_passed` is not
+   true, fix the recipe and run it again. It does not show that `reset_check`
+   covers the data the flows rely on, or that the recipe works on another
+   machine; do not call the data "verified" because of it. Then, by hand: send
+   one email and read it from the inbox. If `prove` refuses because the port is
+   in use, something else owns it: find out what, do not kill it.
 6. **Offer CI.** The template `.clickthrough/templates/ci-github.yml` runs the
    stack and the flow tests on every pull request (it calls
    `clickthrough-tests/stack/up`, `seed` and `down`: make those thin wrappers

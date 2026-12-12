@@ -18,6 +18,7 @@ Discover finds what a user can reach and turns it into flows. The inventory is a
 | `scripts/ct-intent.py` | Reports gaps, questions and conflicts between the registry and the intent sources it names. Never writes `flows.yaml`; `--record` writes the source hashes. |
 | `scripts/ct-applicable.py` | Proposes which check categories apply to a repository, with the file and line of each signal it found. |
 | `scripts/ct-adopt.py` | Scans a project's existing end-to-end tests and wraps one as a flow test (`scan`, `propose`, `wrap`, among others). |
+| `scripts/ct-requirements.py` | Records stated requirements as verbatim quotes from intent files or ticket exports, maps each to flows, and reports quotes that are gone, unmapped or new. Writes only `.clickthrough/requirements.yaml`; not part of the gate. |
 | `skills/ct-discover/SKILL.md` | Maps pages, forms, endpoints, tools, jobs and roles. |
 | `skills/ct-flows/SKILL.md` | Turns the surface map into flows, with variants and routes to each goal. |
 | `skills/ct-cases/SKILL.md` | Lists every case and path for one component or workflow. |
@@ -26,6 +27,13 @@ Discover finds what a user can reach and turns it into flows. The inventory is a
 
 Memory holds the state that later runs and the gate read.
 
+Durable "why" has no register of its own. Intended behaviour lives in case cards
+(`expectation` and `source`) pinned by `ct-approve.py`, and the flows that run it
+check it. Paths that need more review live in `.clickthrough/risk.yaml` rules with
+a `why` (`scripts/ct-risk.py`). Architectural decisions live in the team's ADRs or
+`CLAUDE.md`, which the pack reads as context but cannot check. A run's
+`decisions.md` is a work log, pruned with the run.
+
 | File | What it does |
 |---|---|
 | `templates/flows.yaml` | Template for the flow registry, copied to `.clickthrough/flows.yaml`. |
@@ -33,6 +41,7 @@ Memory holds the state that later runs and the gate read.
 | `templates/coverage.yaml`, `templates/bugs.yaml` | Templates for the coverage file and the bug register, copied to `.clickthrough/`. |
 | `scripts/ct-history.py` | Per-flow stability and bug-fix verification from receipts (`flows`, `bugs`); `snapshot` appends what it saw to the ledger `.clickthrough/history.jsonl`, so facts survive pruning. |
 | `scripts/ct-new-run.py` | Creates a private run folder with `run.json` recording the product identity. `scripts/new-run.sh` wraps it. |
+| `scripts/ct-complaint.py` | Starts complaint records (`new`) and checks each one's outcome against validated receipts, the registry and the bug register (`check`). Prints no complaint text; not part of the gate. |
 | `scripts/ct-prune.py` | Lists old run folders, and removes them only with `--delete`. A run named by the registry or the bug register, the `CURRENT` run and a run with an open review record are kept; receipts must be in the ledger first. |
 | `scripts/ct_core.py` | Shared helpers: atomic JSON writes, registry reads, flow digests and the locked registry update. |
 
@@ -45,14 +54,19 @@ writes receipts and does not decide readiness.
 |---|---|
 | `scripts/ct.py` (`run`, `record`) | Runs one registered flow's command under a timeout, or writes an agent-reported receipt. Refuses a `--target` other than the flow's declared `target:`. |
 | `scripts/ct_probe.py` | Runs a flow's declared `probes` (HTTP, command, file) before and after its test, independently of the test. |
+| `scripts/ct_isolate.py` | Applies a target's `isolation:` to the test command `ct.py run` starts: listed variables only, and on macOS a `sandbox-exec` profile checked before each test. |
 | `scripts/ct-run-all.py` | The one-command run: starts the stack, seeds it, runs every local flow with a `test_file` through `ct.py run --update`, and stops the stack. Never gates. |
 | `scripts/ct-parallel.py` | Runs several registered flows at once, each through `ct.py run`; flows in one `serial_group` never overlap. |
+| `scripts/ct-watch.py` | Foreground watcher: when the tree settles after a change, reports what `ct-affected.py --since-receipts` selects, or reruns it through `ct-parallel.py --stop-on-change` on the local target. Not an OS service. |
+| `scripts/ct_changes.py` | Cheap scan of the working tree and the exact product and audit state, for `ct-watch.py` and `ct-parallel.py --stop-on-change`. Writes nothing. |
 | `scripts/ct_record.py` | Writes the `agent_reported` receipt for `ct.py record`. Executes nothing. |
 | `scripts/ct_quick.py` | Runs configured browser checks. `ct.py init`, `check` and `verify` forward here. Results are scoped checks. |
 | `scripts/ct-env.py` | Starts, seeds, resets and stops the local environment declared in the registry's `run:` block. |
+| `scripts/ct_env_accounts.py`, `ct_env_snapshot.py`, `ct_env_clock.py`, `ct_env_prove.py`, `ct_env_run.py` | ct-env's `accounts`, `snapshot`, `clock`/`job` and `prove` subcommands, and their shared helpers. Their records under `runs/env/` are informational; no gate reads them. |
 | `scripts/ct-double.py` | Local stand-in for outside services (email, LLM and webhook presets) that records every request. |
 | `scripts/ct-trace.py` | Checks a recorded AI-agent trace against per-flow rules and appends one assertion per rule (`check`); converts a provider transcript to a trace (`convert`). |
 | `skills/ct-test/SKILL.md` | Writes one end-to-end test per flow against the running product. |
+| `scripts/ct-budget.py`, `scripts/ct_usage.py` | A token or minute cap a person sets, counted from the Claude Code session logs; `hook` stops new work at the cap. Changes no flow status. |
 
 ## Verify
 
@@ -67,13 +81,15 @@ Verify decides whether stored evidence still supports a verdict.
 | `scripts/ct-visual.py` | Compares journey screenshots with baseline images a person approved (`baseline approve`, `compare`). |
 | `scripts/ct-review.py` | Builds a packet for a separate reviewer session (plan or evidence) and tracks its findings. |
 | `scripts/ct-hook.py` | Opt-in Claude Code Stop hook. Runs `ct-check.py --json` and blocks once per product fingerprint if evidence does not support "done". |
+| `scripts/ct-agent-hook.py` | Opt-in finish check for Cursor and Codex. Runs `ct-hook.py` and answers in each harness's stop-hook format; says CANNOT TELL when the check cannot run. |
 | `scripts/ct-evals.py`, `scripts/ct-benchmark.py` | Run skill behaviour evals through separate adapters, and summarise repeated cohorts. `install.sh` does not copy them. |
 | `skills/ct-evaluate/SKILL.md` | Writes the per-flow report and verdict after the flows have run. |
 | `skills/ct-ready-check/SKILL.md` | Quick check by the session that built a change, before it says "done". |
+| `scripts/ct-risk.py` | Marks a change consequential by path rules (built-in and `.clickthrough/risk.yaml`); `gate` runs `ct-check.py --require-ready` and adds `--require-review` for such a change. Only raises the bar, and only where it is called. |
 
 ## Protect
 
-Protect makes changes to approved expectations and reviewed tests visible, and keeps secrets out of shared output. The gate itself does not judge test strength: a weakened test that was rerun and passes still counts.
+Protect makes changes to approved expectations and reviewed tests visible, and keeps secrets out of shared output. The gate itself does not judge test strength: a changed test of a flow that failed before, or of a fixed bug, needs a person's approval, but a weakened test of a flow that never failed, rerun and passing, still counts.
 
 | File | What it does |
 |---|---|
@@ -93,6 +109,7 @@ Protect makes changes to approved expectations and reviewed tests visible, and k
 | `scripts/ct.py` (`doctor`, `status`, `resume`, `recheck`) | First-run check, and audit state, optionally saving a summary or comparing with an earlier one. |
 | `scripts/ct-summary.py` | Presents the gate's JSON on a pull request: job summary, annotations, JUnit XML. Posts nothing. |
 | `scripts/ct-github.py` | Publishes the verdict as a commit status, check run or comment, with a token the caller supplies. |
+| `scripts/ct-github-app.py` | Runs `ct-github.py status` or `check` with a short-lived token from the user's own GitHub App, then revokes it. Ships no App. |
 | `templates/ci-github.yml` | GitHub Actions template: runs `ct-run-all.py`, then `ct-summary.py --run`, which runs the gate and presents it; a separate job runs the protected-path guard. |
 | `scripts/collect-run.sh` | Copies a harness session log into a run folder. Copies only. |
 | `skills/ct-score/SKILL.md` | Scores an audit against known problems and adds a scorecard row. |
@@ -153,7 +170,8 @@ gate answers CANNOT TELL instead of reporting a product failure
 The CI template calls it.
 
 `ct-check.py` exits 1 for invalid data, and 2 under `--require-ready` when the
-data is valid but the verdict is not READY. Exit 0 without the flag means the
+data is valid but the verdict is not READY, or when the verdict is NOT READY
+whatever else is wrong (a fixed bug that came back). Exit 0 without the flag means the
 data validated, not that the product is ready.
 
 ## Where state lives
@@ -164,17 +182,21 @@ data validated, not that the product is ready.
 | `.clickthrough/cases/<id>.yaml`, `.clickthrough/approvals.yaml` | Case cards, and the pins written by `ct-approve.py` (plus a person's `flaky:` excuses). |
 | `.clickthrough/intent-sources.json`, `.clickthrough/history.jsonl` | Intent-source hashes from `ct-intent.py --record`; the history ledger from `ct-history.py snapshot`. |
 | `.clickthrough/baselines/` | Approved screenshot baselines for `ct-visual.py`. |
+| `.clickthrough/requirements.yaml` | Requirement quotes and their links, written by `ct-requirements.py`. Holds no approval. |
 | `.clickthrough/inventory.json` | Output of `ct-inventory.py`. |
 | `.clickthrough/runs/<run-id>/` | `run.json`, `decisions.md`, `raw/`, `evidence/<attempt>/` (receipts and captures). `runs/CURRENT` points to the latest run. |
 | `.clickthrough/runs/dashboard.html`, `runs/<run-id>/summary.json` | Dashboard, and a summary saved with `ct.py status --save`. |
 | `.clickthrough/runs/hook-state.json`, `runs/env/<target>.json` | Stop-hook state and `ct-env` process records. |
+| `.clickthrough/runs/watch/` | `ct-watch.py`'s lock (`watch.lock`, holding its pid), its last cycle (`status.json`) and the last batch's output. |
+| `.clickthrough/runs/budget.json`, `runs/budget-state.json` | The cap a person set (with its history), and the budget hook's counters and the session logs it read. |
 | `.clickthrough/proof/<bug-id>/`, `.clickthrough/complaints/`, `.clickthrough/next.md` | Bug recordings, complaint records and the note for a long audit. |
 | `.clickthrough/bin/`, `.clickthrough/templates/`, `.clickthrough/guide.md` | Installed scripts, templates and guide. |
 | `clickthrough-tests/` | Flow test files. |
 | `.clickthrough-backups/` | Files the installer replaced. |
 
 `install.sh` adds Git ignore rules for `runs/`, `proof/`, `complaints/`,
-`.clickthrough-backups/`, the installer lock and `clickthrough-tests/.results/`.
+`.clickthrough-backups/`, the installer lock, `clickthrough-tests/.results/` and
+`clickthrough-tests/stack/env.test`, in every mode.
 
 ## Trust boundaries stated in the code and docs
 
@@ -188,7 +210,10 @@ data validated, not that the product is ready.
   Git-ignored runtime data is outside `product_sha256` (`scripts/ct_core.py`).
 - **Local is a label.** "A local hostname is not proof of local data"
   (`scripts/ct_core.py`). Target checks are procedural guards, not network
-  isolation. Local mode runs project code with no OS network isolation
+  isolation. Without `isolation:` on the target the test command runs with the
+  user's environment, files and network; with `sandbox-exec` (macOS) it runs
+  under a profile checked before the test (`docs/isolation.md`). The quick
+  check's local mode runs project code with no OS network isolation
   (`docs/runner.md`, `scripts/ct_quick.py`).
 - **Approvals are text.** `ct-approve.py --by` requires a non-empty string and
   records it as given. It does not check who the name refers to. The pin makes
@@ -198,13 +223,16 @@ data validated, not that the product is ready.
   flag. It cannot prove a separate session (`docs/fresh-review.md`). Its "seal"
   is a list of SHA-256 hashes, not a signature, and a deleted review file is not
   detected.
-- **Weakened tests are not the gate's job.** The gate answers CANNOT TELL for a
-  test edited and not rerun, or deleted (stale or missing evidence), but READY
-  for a weakened test that was rerun and passes. A weakened test is caught by
-  `ct-guard.py` (changes under protected paths against a base revision), by
-  `ct-history.py bugs --fail-on test_changed` (the regression test of a fixed
-  bug) and by `ct-mutate.py` (the faults someone listed). A receipt forged with
-  every file made consistent is not detected locally.
+- **The gate judges test changes by history, not test strength.** It answers
+  CANNOT TELL for a test edited and not rerun, or deleted (stale or missing
+  evidence), and for a changed test (or shared helper) of a flow with a failure
+  on record or of a fixed bug, rerun or not, until a person approves the new
+  content (`ct-approve.py test`; docs/approved-rules.md, "Regression test
+  changes"). A weakened test of a flow that never failed, rerun and passing,
+  still gives READY. Those are caught by `ct-guard.py` (changes under protected
+  paths against a base revision) and by `ct-mutate.py` (the faults someone
+  listed). A receipt forged with every file made consistent is not detected
+  locally.
 - **Guard needs a trusted base.** `ct-guard.py` compares against `--base`. Run it
   from a trusted checkout (`docs/approved-rules.md`). The enforcement boundary is
   the guard run from the base revision in CI (the template's `protected-paths`
@@ -215,6 +243,8 @@ data validated, not that the product is ready.
 - **Doubles prove call shape only.** `ct-double.py` shows the product calls a
   service correctly, not that the real service behaves the same.
 - **Redaction is best effort** (`docs/runner.md`). Review exports before sharing.
+- **Budget counts are plain token counts from the harness log.** They are not plan usage or money, and the budget is a cooperative cap, not a security control: it stops an honest agent that keeps going by accident, not one that decides to remove it (`docs/budgets.md`).
+- **Risk rules are path patterns.** A match is a reason for more review; no match is not a judgment of safety. `ct-risk.py gate` raises the bar only where it is called, and the review it requires is self-reported as independent (`docs/risk.md`).
 
 ## Deliberately not built
 
@@ -227,9 +257,14 @@ data validated, not that the product is ready.
   writes a file, and no network transport.
 - **No hosted service.** Nothing is posted anywhere unless asked: `ct-summary.py`
   writes files and standard output, the dashboard is one static page with no
-  JavaScript, and only `ct-github.py` calls an API, with a token the caller gives.
-- **No isolation of the product.** Local mode runs project code with the
-  user's permissions and network; target checks are procedural guards.
+  JavaScript, and only `ct-github.py` and `ct-github-app.py` call an API, with a
+  key or token the caller gives.
+- **No isolation of the product.** The app `ct-env` boots and the outcome
+  probes run on the host with the user's permissions and network; only the
+  test command can be isolated (`docs/isolation.md`).
+- **No OS service.** `ct-watch.py` runs only while someone keeps it running:
+  it does not detach, install a login item or service unit, or start from the
+  installer or a hook.
 
 ## Running the tests
 

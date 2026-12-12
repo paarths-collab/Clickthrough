@@ -69,8 +69,7 @@ By hand: merge the contents of `hooks/claude-code-stop-hook.example.json` into
         "hooks": [
           {
             "type": "command",
-            "command": "python3",
-            "args": ["${CLAUDE_PROJECT_DIR}/.clickthrough/bin/ct-hook.py"],
+            "command": "python3 \"$CLAUDE_PROJECT_DIR/.clickthrough/bin/ct-hook.py\" || echo '{\"systemMessage\": \"Clickthrough Stop hook: .clickthrough/bin/ct-hook.py did not run, so changes are unverified (cannot tell). Not blocked.\"}'",
             "timeout": 60
           }
         ]
@@ -80,8 +79,22 @@ By hand: merge the contents of `hooks/claude-code-stop-hook.example.json` into
 }
 ```
 
-`args` makes this the documented "exec form" (no shell, no quoting problems
-with the project path). `timeout` is in seconds.
+The command runs through a shell so that it can fail open. Claude Code treats
+exit code 2 from a `Stop` hook as a block and feeds standard error to the
+agent (hooks reference, exit code 2 behavior), and `python3` itself exits 2
+when it cannot open a script. So without the guard, a missing or deleted
+`ct-hook.py` (a clone where the pack is not installed, a removed
+`.clickthrough/bin/`) would send the agent back with python's "can't open
+file" error. With `|| echo ...`, any failure to run the script answers with a
+`systemMessage` that says the changes are unverified (cannot tell) and does not
+block. The hook itself always exits 0, so a real block still reaches the agent.
+The Cursor and Codex examples use the same guard
+([integrations.md](integrations.md)). The project path is quoted for the shell.
+`timeout` is in seconds.
+
+An entry that an earlier version of the installer wrote (`"command": "python3"`
+with `"args"`) is left as it is: the installer adds nothing when a `Stop` hook
+already names `ct-hook.py`. Replace it with the entry above by hand.
 
 ## Which project it checks
 
@@ -108,6 +121,18 @@ input fields). So the root is resolved in this order:
    `${CLAUDE_PROJECT_DIR}`;
 3. otherwise the same search from the hook process's own working directory.
 
+Seen live (Claude Code 2.1.337, December 2026): when a chained command such as
+`cd <worktree> && <edit> && <something that fails>` exits non-zero, the edit is
+made in the worktree but the worktree change is not checked. In the live run
+the hook allowed the stop and wrote no state file in the worktree: Claude Code
+had not moved the session's working directory after the failed command, so the
+`Stop` event's `cwd` still named the main checkout, and the hook checked that.
+The same command with a clean `cd` and no failure was checked in the worktree
+and blocked. This comes from when Claude Code lets the working directory follow
+a `cd`; the hook cannot see the edit.
+Check the worktree yourself after a failed chained command, or `cd` into it in
+a command of its own.
+
 If none has a registry, the hook allows. It fingerprints that project, writes
 `.clickthrough/runs/hook-state.json` there and nowhere else, and runs that
 project's own `.clickthrough/bin/ct-check.py` when it exists, so a worktree on a
@@ -128,7 +153,9 @@ On every `Stop` event it reads the hook JSON from stdin and decides:
 | State changed; a flow is stale or failing (see below) | block once: the agent gets the flow IDs and the one command that reruns them (below) |
 | `ct-check.py --json` timed out, crashed or printed non-JSON | allow, and a message says the changes are **unverified**; not remembered, so the next stop checks again |
 | State changed; nothing stale or failing, but the checker reports errors (invalid audit data) | allow, and a message says the changes are **unverified** with the first error; not remembered |
-| State changed; nothing stale or failing | allow |
+| State changed; nothing stale or failing, no errors, but the gate waits for a person to approve a test (or files it imports) that changed after its flow failed (`regression_tests_changed` without an approver) | block once: the agent gets the flows and files and is told to ask the user to review and run `ct-approve.py test`, not to approve it itself |
+| State changed; nothing stale or failing, no errors, no test waiting for approval, but passes come from a command not bound to the flow's test file (`command_not_running_test_file`) or from a suite command (`suite_command_passes`), which the gate does not count toward READY by default | block once: the agent gets the flows, is told to change what the gate says to change (the command, the test file's first line, the test file, the files it names, or the Python running Clickthrough) and rerun them, or, for a pass left unbound only by an inherited variable that loads code (`environment_unbound`), to rerun the same command with that variable unset, and that only the user can decide to accept suite-command passes with `--accept-suite-command` |
+| State changed; nothing stale or failing, and none of the above | allow |
 
 How it tells stale from failing. Failing flows are those the checker reports as
 `fail` or `likely_broken`. A flow is stale when either holds:
@@ -177,6 +204,13 @@ hooks reference documents for `Stop`.
 
 Guarantees:
 
+- What the user sees. A block is the documented `Stop` output, but Claude Code
+  labels it as a stop hook problem. Seen live (Claude
+  Code 2.1.337, `claude -p --output-format stream-json`, December 2026): each
+  intended block also produced a `system` notification with the key
+  `stop-hook-error` and the text "stop hook problem · ctrl+o to see". It is
+  the hook working as intended, not a fault: the agent received the reason as
+  "Stop hook feedback" and carried on. Expand it (ctrl+o) to read the reason.
 - It never blocks twice for the same state, and never blocks when
   `stop_hook_active` is true. Claude Code also limits stop hooks on its own:
   the hooks reference (`Stop` input) says "Claude Code applies an
@@ -185,7 +219,7 @@ Guarantees:
   blocks. The unverified message is returned as `systemMessage`, which Claude
   Code shows to the user only; the agent does not see it. Only a block
   (`reason`) reaches the agent. Untested flows and an incomplete registry do not block either; only
-  stale or failing flows do.
+  stale or failing flows, and a changed test waiting for a person's approval, do.
 - It makes no model calls, never runs the project's tests, and never edits the
   product, the registry or settings. Its only write is the state file.
 - Not a release verdict. It does not run `--require-ready`.
@@ -274,11 +308,12 @@ Cost: one check, as for `Stop`, per session start or compaction.
 
 ## Other agents
 
-This is a Claude Code mechanism only. Codex, Cursor and other harnesses have
-their own (or no) hook systems; Clickthrough does not provide one for them. For
-those, the rules block and `ct-ready-check` remain the instruction, and
-`python3 .clickthrough/bin/ct-check.py --json --require-ready` in CI or a
-pre-commit step is the enforcement.
+This page covers Claude Code. For Cursor and the Codex CLI,
+`ct-agent-hook.py` runs this same check behind each harness's own stop hook;
+see [Cursor and Codex integrations](integrations.md). It is opt-in in the same
+way. For other harnesses, the rules block and `ct-ready-check` remain the
+instruction, and `python3 .clickthrough/bin/ct-check.py --json --require-ready`
+in CI or a pre-commit step is the enforcement.
 
 ## Shipping it as an option (maintainers)
 

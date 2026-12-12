@@ -258,6 +258,12 @@ The flag is then replaced by the declaration in the report and in `clock`
 (`server_time_declared`). Clickthrough records the declaration and does not run
 or verify it; it does not control server clocks.
 
+If the product has a test-only time seam, `ct-env.py clock advance` can move the
+server's clock and read it back, and `ct-env.py job NAME` runs a scheduled job
+on demand (`docs/environments.md`, "Server time and scheduled jobs"). The
+journey's flag stays "browser clock only" or "declared": `ct.py check` does not
+read the clock record.
+
 Playwright facts this relies on (Playwright 1.58, Python): the clock API was added
 in 1.45; `browser_context.clock` installs the clock for the whole context, so all
 of that actor's pages share it; `install(time=...)` must come before other clock

@@ -16,7 +16,7 @@ The installer is `install.sh` in the root of the Clickthrough pack.
   directory: `<base directory>/../../install.sh`. `${CLAUDE_PLUGIN_ROOT}`
   points to the same pack root if it is set.
 - **Not found:** fetch the pack (it is public):
-  `git clone --depth 1 https://github.com/paarths-collab/Clickthrough.git <a temp folder>`
+  `git clone --depth 1 --branch main https://github.com/paarths-collab/Clickthrough.git <a temp folder>`
   and use `<that folder>/install.sh`. Never clone it inside the project.
 
 ## 2. Pick the mode
@@ -47,7 +47,8 @@ The files only reach cloud sessions once committed and pushed. Ask before
 committing. The files to add are whatever the installer printed as
 created or changed (typically `.clickthrough/`, `CLAUDE.md` or `AGENTS.md`,
 `.gitignore`, and `.claude/settings.json` or the skills folder).
-`.clickthrough/runs/` is ignored on purpose: run logs can hold secrets.
+`.clickthrough/runs/` is ignored on purpose: run logs can hold secrets. So is
+`clickthrough-tests/stack/env.test`, which holds local test values.
 
 ## 5. Next
 

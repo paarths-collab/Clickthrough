@@ -91,5 +91,80 @@ class NewRunDirtyTest(unittest.TestCase):
             self.assertEqual(list(json.load(handle)["dirty"]), ["src/a.js"])
 
 
+class NewRunDecisionsTest(unittest.TestCase):
+    """The run folder's decisions.md starts as templates/decisions.md: the header, the fixed entry format."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir)
+        with open(os.path.join(ROOT, "templates", "decisions.md"), encoding="utf-8") as handle:
+            self.template = handle.read()
+        self.assertIn("- Judgment:", self.template)
+
+    def decisions(self, run_folder):
+        with open(os.path.join(run_folder, "decisions.md"), encoding="utf-8") as handle:
+            return handle.read()
+
+    def test_installed_new_run_copies_the_template(self):
+        subprocess.run(["git", "init", "-q", self.dir], check=True, env=ENV)
+        install = subprocess.run(["bash", os.path.join(ROOT, "install.sh"), "both", self.dir],
+                                 capture_output=True, text=True, env=ENV)
+        self.assertEqual(install.returncode, 0, install.stderr)
+        out = subprocess.run(["bash", ".clickthrough/bin/new-run.sh", "--mode", "auto"], cwd=self.dir,
+                             capture_output=True, text=True, env=ENV)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(self.decisions(out.stdout.strip().splitlines()[-1]), self.template)
+
+    def test_the_project_template_wins_and_the_pack_template_is_the_fallback(self):
+        os.makedirs(os.path.join(self.dir, ".clickthrough"))
+        out = subprocess.run([sys.executable, SCRIPT, "--project", self.dir], capture_output=True, text=True,
+                             check=True, env=ENV)
+        self.assertEqual(self.decisions(out.stdout.strip()), self.template)
+        own = os.path.join(self.dir, ".clickthrough", "templates")
+        os.makedirs(own)
+        with open(os.path.join(own, "decisions.md"), "w", encoding="utf-8") as handle:
+            handle.write("# Decision log\n\nThis project's own format.\n")
+        out = subprocess.run([sys.executable, SCRIPT, "--project", self.dir], capture_output=True, text=True,
+                             check=True, env=ENV)
+        self.assertEqual(self.decisions(out.stdout.strip()), "# Decision log\n\nThis project's own format.\n")
+
+
+class NewRunDecisionLogTest(unittest.TestCase):
+    """decisions.md starts from the template, which says it is a per-run work log and not project memory."""
+    LINE = "not project\nmemory"
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir)
+        os.makedirs(os.path.join(self.dir, ".clickthrough"))
+
+    def decisions(self, script=SCRIPT):
+        out = subprocess.run([sys.executable, script, "--project", self.dir], capture_output=True, text=True,
+                             check=True)
+        with open(os.path.join(out.stdout.strip(), "decisions.md"), encoding="utf-8") as handle:
+            return handle.read()
+
+    def test_pack_template_is_written_when_the_project_has_none(self):
+        with open(os.path.join(ROOT, "templates", "decisions.md"), encoding="utf-8") as handle:
+            template = handle.read()
+        self.assertIn(self.LINE, template)
+        self.assertEqual(self.decisions(), template)
+
+    def test_installed_project_template_is_used(self):
+        os.makedirs(os.path.join(self.dir, ".clickthrough", "templates"))
+        with open(os.path.join(self.dir, ".clickthrough", "templates", "decisions.md"), "w", encoding="utf-8") as handle:
+            handle.write("# Decision log\n\nProject copy.\n")
+        self.assertEqual(self.decisions(), "# Decision log\n\nProject copy.\n")
+
+    def test_missing_template_still_writes_the_work_log_line(self):
+        bin_dir = os.path.join(self.dir, "elsewhere", "bin")
+        os.makedirs(bin_dir)
+        for name in ("ct-new-run.py", "ct_core.py"):
+            shutil.copy(os.path.join(ROOT, "scripts", name), bin_dir)
+        text = self.decisions(os.path.join(bin_dir, "ct-new-run.py"))
+        self.assertTrue(text.startswith("# Decision log\n"))
+        self.assertIn("work log: Git-ignored, pruned with the run, and " + self.LINE, text)
+
+
 if __name__ == "__main__":
     unittest.main()

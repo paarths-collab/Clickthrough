@@ -733,12 +733,64 @@ def python_call_load(call, full):
     return (level.value if level is not None else 0), name, names
 
 
-def python_loads(text):
-    """([(level, module, names)], problem) for a Python file.
+# Why the imports of a Python file python_text refuses are not read, and what to do (python_loads, and the
+# binding problem ct_core.imports_text_problem gives for it): bytes that are not UTF-8, or a CR not followed by LF.
+PY_NOT_PLAIN_TEXT = ("is not UTF-8 text with LF or CRLF line endings, so what it imports is not read; save it as "
+                     "UTF-8 with LF or CRLF line endings")
+# What to do about a coding line (PEP 263) naming another encoding than UTF-8, or one Python does not know: the
+# file itself may well be UTF-8 already, so the line is what to change (py_coding_problem).
+PY_CODING_FIX = "change that coding line to utf-8 or remove it"
+
+
+PY_CODING_LINE = "has a coding line that names "
+
+
+def py_coding_problem(name):
+    """Why a Python file whose coding line names `name` (None: an encoding Python does not know) is not read."""
+    name = name or "an encoding Python refuses there (one it does not know, or another after a UTF-8 byte order mark)"
+    return f"{PY_CODING_LINE}{name}, so what it imports is not read; {PY_CODING_FIX}"
+
+
+def python_text_problem(data):
+    """(text, None) for Python source bytes in the one shape Python is known to read the same way as this reading:
+    UTF-8 (a byte order mark is dropped) with LF or CRLF line endings; else (None, why it is not read). A CR not
+    followed by LF (Python ends a line there, so a coding line could be the first line to one reading and the third
+    to the other) or bytes that are not UTF-8 give PY_NOT_PLAIN_TEXT. A coding line that Python takes for one
+    (tokenize.detect_encoding, Python's own reading of PEP 263: a comment in the first line, or in the second after
+    a blank or comment first line) and that names another encoding than UTF-8, or one Python does not know, gives
+    py_coding_problem: `# coding: utf-7`, where `+AAo-` is a line break, and `# vim: fileencoding=ascii` alike. The
+    words `coding:` anywhere else (a docstring, code) are not a coding line and change nothing."""
+    import io
+    import tokenize
+    if re.search(rb"\r(?!\n)", data):
+        return None, PY_NOT_PLAIN_TEXT
+    try:
+        text = data.decode("utf-8-sig")  # drops the byte order mark
+    except UnicodeError:
+        return None, PY_NOT_PLAIN_TEXT
+    try:
+        encoding, _ = tokenize.detect_encoding(io.BytesIO(data).readline)
+    except SyntaxError:  # an encoding Python does not know, or one that disagrees with the byte order mark
+        return None, py_coding_problem(None)
+    if encoding not in ("utf-8", "utf-8-sig"):
+        return None, py_coding_problem(encoding)
+    return text, None
+
+
+def python_text(data):
+    """Python source bytes as text (python_text_problem), or None when they are not read."""
+    return python_text_problem(data)[0]
+
+
+def python_loads(text, unread=None):
+    """([(level, module, names)], problem) for a Python file's text (python_text; None when it
+    is not read, `unread` then saying why).
 
     Static imports at any depth are read with `ast`. A file this Python cannot parse, or that
     loads code through importlib, runpy, imp, pkgutil, zipimport or __import__ in any way other
     than import_module / __import__ with a literal name, is opaque: problem says why."""
+    if text is None:
+        return [], unread or PY_NOT_PLAIN_TEXT
     try:
         tree = ast.parse(text)
     except (SyntaxError, ValueError, RecursionError, MemoryError):
@@ -823,7 +875,7 @@ class ImportGraph:
     recorded so that the caller widens instead of narrowing.
     """
 
-    def __init__(self, project, changed, is_test_path, test_files=(), names=None):
+    def __init__(self, project, changed, is_test_path, test_files=(), names=None, read_all=True):
         self.project = project
         self.files = (listed_files(project) if names is None else names) | {
             p for p in changed if not p.startswith("../")}
@@ -843,8 +895,13 @@ class ImportGraph:
         self.dynamic_py = []    # opaque product Python files
         self.wild_js, self.wild_py = set(), set()  # opaque test files: they may load any file
         self.read = set()
+        # Folders a standard-library module name may be found in ahead of the standard library (imported_files):
+        # None reads a name like `json` as any project file of that name, which is safe for selection.
+        self.stdlib_roots = None
         self.packages, self.dependencies, self.alias_files = {}, set(), []
         self.read_config()
+        if not read_all:
+            return  # the caller reads the files it reaches (imported_files)
         for path in sorted(self.files):
             if set(PurePosixPath(path).parts) & (OWN - TEST_DIRS) and path not in self.test_files \
                     and not in_scope(path, self.scopes):
@@ -870,24 +927,38 @@ class ImportGraph:
             return ""
         return text[1:] if text.startswith("\ufeff") else text
 
+    def py_text(self, path):
+        """(text, why it is not read) for a Python file as Python decodes it (python_text_problem): "" for anything
+        that is not a regular file of a readable size, None with the reason when Python would not decode it the
+        way this reading does."""
+        full = self.project / path
+        try:
+            if not full.is_file() or full.stat().st_size > MAX_SOURCE:
+                return "", None
+            return python_text_problem(full.read_bytes())
+        except OSError:
+            return "", None
+
     def product(self, path):
         return not (own_path(path) or self.is_test_path(path))
 
-    def read_file(self, path):
+    def read_file(self, path, python=False):
+        """Read what `path` loads, by its extension; with python=True as Python whatever its name (a test file
+        Python runs, such as one without an extension)."""
         self.read.add(path)
+        python = python or path.endswith(".py")
         try:
             large = (self.project / path).is_file() and (self.project / path).stat().st_size > MAX_SOURCE
         except OSError:
             large = False
-        if large and path.endswith(JS_HOSTS + STYLES + (".py",)):
-            self.mark_opaque(path, f"is larger than {MAX_SOURCE // 1_000_000} MB, so it is not read",
-                             python=path.endswith(".py"))
+        if large and (python or path.endswith(JS_HOSTS + STYLES)):
+            self.mark_opaque(path, f"is larger than {MAX_SOURCE // 1_000_000} MB, so it is not read", python=python)
+        elif python:
+            self.read_py(path)
         elif path.endswith(JS_HOSTS):
             self.read_js(path)
         elif path.endswith(STYLES):
             self.read_css(path)
-        elif path.endswith(".py"):
-            self.read_py(path)
 
     def mark_opaque(self, path, reason, python=False):
         self.opaque[path] = reason
@@ -991,7 +1062,7 @@ class ImportGraph:
         return bool(hits)
 
     def read_py(self, path):
-        found, problem = python_loads(self.text(path))
+        found, problem = python_loads(*self.py_text(path))
         if problem:
             self.mark_opaque(path, problem, python=True)
         for level, module, names in found:
@@ -1017,21 +1088,33 @@ class ImportGraph:
                     if parts and name != "*":
                         self.add(self.by_name, ".".join(parts + [name]), path)
 
-    def importers(self, node):
+    def importers(self, node, wild=True):
+        """Files that may import `node`. With wild=False, only those whose import of it was read: not the
+        opaque test files that may load any file."""
         found = set(self.by_path.get(node, ()))
         if node.endswith(JS_IMPORTABLE):
             found |= self.by_stem.get(stem_of(node), set()) | self.by_stem.get(node, set())
         if node.endswith(".py"):
             for name in python_dotted_suffixes(node):
+                if self.stdlib_roots is not None and name.split(".")[0] in sys.stdlib_module_names \
+                        and not self.stdlib_rooted(node, name):
+                    continue  # `import json` loads the standard library's json, not app/json.py
                 found |= self.by_name.get(name, set())
-            found |= self.wild_py
-        else:
+            if wild:
+                found |= self.wild_py
+        elif wild:
             found |= self.wild_js
         for folder, importers in self.by_dir.items():
             if folder in ("", ".") or node.startswith(folder + "/"):
                 found |= importers
         found.discard(node)
         return found
+
+    def stdlib_rooted(self, node, name):
+        """Whether `node` is the file module `name` names when looked up from one of stdlib_roots."""
+        rel = name.replace(".", "/")
+        return any(node in (posixpath.join(r, rel + ".py"), posixpath.join(r, rel, "__init__.py"))
+                   for r in self.stdlib_roots)
 
     def known_package(self, spec):
         package = package_name(spec)
@@ -1057,6 +1140,44 @@ class ImportGraph:
         if loaders:
             return f"may be loaded by {loaders[0]}, which {self.opaque[loaders[0]]}"
         return None
+
+
+def imported_files(project, test_file, names=None, modules=None, python=False):
+    """(sorted project files `test_file` imports, directly or through other files, {file: why what it loads
+    cannot be followed}) by the same static reading ImportGraph does for `ct-affected.py`. Nothing is executed.
+    With python=True the test file is read as Python whatever its name (one without an extension).
+
+    A name that may mean several files (a Python module name, a path without its extension) counts as all of
+    them. What a file loads by a computed name, and imports in other languages, are not followed: the files
+    that do so are returned with the reason."""
+    project = Path(project)
+    graph = ImportGraph(project, set(), lambda path: False, (test_file,), names=names, read_all=False)
+    # A project file named like a standard-library module is loaded instead of it only from a folder ahead of
+    # the standard library: the test's own folder (a script's) or the project root (`-m`, pytest).
+    graph.stdlib_roots = {"", posixpath.dirname(test_file)}
+    if test_file not in graph.files:
+        graph.files.add(test_file)
+    graph.read_file(test_file, python=python)
+    reached = {test_file}
+    while True:
+        new = sorted(f for f in graph.files - reached if graph.importers(f, wild=False) & reached)
+        if not new:
+            break
+        for path in new:
+            reached.add(path)
+            graph.read_file(path)
+    if modules is not None:
+        # Where each module the reached files import could be found, without an extension: a dotted name from
+        # the test's folder, the root and every reached file's folder; a relative import as the path it names.
+        folders = {"", posixpath.dirname(test_file)} | {posixpath.dirname(p) for p in reached}
+        for name, importers in graph.by_name.items():
+            if importers & reached:
+                modules.update(posixpath.join(f, name.replace(".", "/")) for f in folders)
+        for path, importers in graph.by_path.items():
+            if importers & reached and path.endswith(".py"):
+                modules.add(posixpath.dirname(path) if path.endswith("/__init__.py") or path == "__init__.py"
+                            else path[:-3])
+    return sorted(reached - {test_file}), {p: r for p, r in graph.opaque.items() if p in reached}
 
 
 def imported_by(chain, opaque=None):

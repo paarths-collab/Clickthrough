@@ -76,6 +76,11 @@ def write_json(path, data):
     os.replace(temporary, path)
 
 
+def usd(value):
+    """An amount with the digits it needs (up to 12), so the sum shows why it does not fit."""
+    return f'{value:.12g}'
+
+
 def check_plan(args):
     """Everything that can be refused is refused here, before a workspace is built or a call is made."""
     if args.runs < 1:
@@ -86,8 +91,20 @@ def check_plan(args):
     needed = 2 * args.runs * args.max_run_usd
     if needed > args.budget_usd + 1e-9:
         # Refuse a cohort the budget cannot finish at the cap: a stop half way leaves unequal conditions.
-        raise Refused(f'--budget-usd {args.budget_usd:g} cannot cover {2 * args.runs} runs at '
-                      f'--max-run-usd {args.max_run_usd:g} ({needed:g} needed)')
+        # Say the arithmetic and the numbers that would fit: the cap rounded down to the cent and the budget
+        # rounded up to it, each checked against the same test, so neither suggestion is refused again.
+        runs = 2 * args.runs
+        fits = math.floor(args.budget_usd / runs * 100 + 1e-6) / 100
+        while fits > 0 and runs * fits > args.budget_usd + 1e-9:
+            fits = round(fits - 0.01, 2)
+        enough = math.ceil(needed * 100 - 1e-6) / 100
+        while runs * args.max_run_usd > enough + 1e-9:
+            enough = round(enough + 0.01, 2)
+        give = (f'Give --max-run-usd {usd(fits)} or less, or --budget-usd {usd(enough)} or more' if fits > 0 else
+                f'The budget is under a cent per run; give --budget-usd {usd(enough)} or more')
+        raise Refused(f'--budget-usd {usd(args.budget_usd)} cannot cover {runs} runs at --max-run-usd '
+                      f'{usd(args.max_run_usd)}: {runs} runs x {usd(args.max_run_usd)} = {usd(needed)} is more '
+                      f'than {usd(args.budget_usd)}. {give}')
     if not shlex.split(args.runner):
         raise Refused('--runner is empty')
     if os.path.lexists(args.out):

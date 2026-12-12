@@ -199,15 +199,23 @@ class ListTest(unittest.TestCase):
     def test_a_pin_the_gate_still_honours_is_current(self):
         helper = b"def total():\r\n    return 90\r\n"
         self.approve_test_file(helper)
-        # Written before hashes were line endings normalised: the gate still accepts the byte for byte hashes.
+        registry = yaml.safe_load((self.root / ".clickthrough" / "flows.yaml").read_text())
+        # Hashes are byte for byte: the pin ct-approve.py wrote holds the bytes, CRLF line endings included.
         raw_test = __import__("hashlib").sha256(self.test_file.read_bytes()).hexdigest()
-        raw_support = support_digest(self.root, yaml.safe_load((self.root / ".clickthrough" / "flows.yaml").read_text()),
-                                     raw=True)
-        self.assertNotEqual(raw_test, content_digest(self.test_file))
-        self.edit_pin(lambda pin: pin.update(test_sha256=raw_test, test_support_sha256=raw_support))
+        self.assertEqual(raw_test, content_digest(self.test_file))
+        self.edit_pin(lambda pin: pin.update(test_sha256=raw_test, test_support_sha256=support_digest(self.root, registry)))
         self.assertEqual(self.pin_status(), "current")
         # An older pin that recorded no helper hash: honoured while the helpers match what ran.
         self.edit_pin(lambda pin: pin.pop("test_support_sha256"))
+        self.assertEqual(self.pin_status(), "current")
+
+    def test_a_pin_of_the_same_text_with_other_line_endings_is_not_current(self):
+        # Earlier versions hashed text with CRLF read as LF; a test whose line endings changed since is a changed test.
+        self.approve_test_file()
+        old_style = __import__("hashlib").sha256(self.test_file.read_bytes().replace(b"\r\n", b"\n")).hexdigest()
+        self.edit_pin(lambda pin: pin.update(test_sha256=old_style))
+        self.assertEqual(self.pin_status(), "test_changed")
+        self.test_file.write_bytes(self.test_file.read_bytes().replace(b"\r\n", b"\n"))
         self.assertEqual(self.pin_status(), "current")
 
     def test_a_blank_or_missing_approver_is_not_current(self):
@@ -229,6 +237,18 @@ class ListTest(unittest.TestCase):
         data = self.listing()
         self.assertEqual(data["tests_waiting"], ["F1"])
         self.assertEqual(data["tests"][0]["status"], "helpers_changed")
+
+    def test_a_changed_file_the_test_imports_makes_the_approval_not_current(self):
+        # The test imports app/store.py, outside the helper folders: the approval records its hash, and the gate
+        # stops counting the approval when it changes, so list must say so too.
+        self.approve_test_file()
+        (self.root / "app").mkdir()
+        (self.root / "app" / "store.py").write_text("TOTAL = 90\n")
+        self.test_file.write_text("from app.store import TOTAL\nassert TOTAL == 90\n")
+        self.approve_test_file_again()
+        self.assertEqual(self.pin_status(), "current")
+        (self.root / "app" / "store.py").write_text("TOTAL = 91\n")
+        self.assertEqual(self.pin_status(), "imports_changed")
 
     def test_hashes_that_are_not_strings_are_changed_not_a_traceback(self):
         self.approve_test_file(b"def total():\n    return 90\n")

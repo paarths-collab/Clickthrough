@@ -17,13 +17,17 @@ updated registry. Read `.clickthrough/guide.md` first.
 - **No production.** Same rule as the audit: local or test data only.
 - Anything that changes access rules, data deletion, billing, or a
   migration on shared data: describe the change and get a yes first.
+- A fix that would contradict an approved case expectation
+  (`ct-approve.py list`) stops and asks the human; the expectation is not
+  edited to fit the fix.
 
 ## For each finding, in order
 
 1. **Reproduce.** Run the flow's test (or walk it) and watch it fail. Run it
    through `ct.py run` so a failing receipt is on record: `ct-history.py bugs` cannot verify a fix it
    never saw fail. A report from a user, not an audit, goes through `ct-repro`
-   first. For a
+   first. If a snapshot was saved before the failing run (`ct-env.py
+   snapshot list`), run `ct-env.py snapshot restore NAME` before each rerun. For a
    `likely_broken` flow with no test, write the test first from the flow's
    steps. If it does not fail, the finding may be wrong: mark it
    `pass` with evidence, or note why it cannot be reproduced, and move on.
@@ -43,6 +47,9 @@ updated registry. Read `.clickthrough/guide.md` first.
    (on `CANNOT NARROW` it refuses: use `ct-parallel.py --needs-run` instead).
    Its `change_check` is a change check, not a release verdict. A test
    that passes only sometimes is not a fix: `ct-repeat.py` (see `ct-parallel`).
+   If `python3 .clickthrough/bin/ct-risk.py` calls the change consequential, the
+   finding is fixed only after `ct-risk.py gate` passes, which needs a current
+   independent review.
 5. **Keep the test.** The flow test stays in `clickthrough-tests/` so the bug
    cannot come back silently. Add a unit test too if the project has the
    pattern.
@@ -59,6 +66,17 @@ updated registry. Read `.clickthrough/guide.md` first.
    agent-reported pass never verifies. Exit 3 means a fixed bug is not
    verified or its regression test changed since the fix (`docs/history.md`). In `decisions.md`: what was wrong, what you
    changed, how you proved it.
+   If the flow's test imports code from outside `clickthrough-tests/` (a
+   `testutils/` helper, or product modules a test loads in process), a change
+   to any of those files after the failure, your fix included, gives `CANNOT
+   TELL (files a regression test imports changed since its flow failed ...)`
+   naming the files. The gate cannot tell a fix from a weakened helper there:
+   report it and ask a person to read the diff and run
+   `ct-approve.py test FLOW --by WHO`; do not approve it yourself. A test that
+   drives the product from outside (subprocess, HTTP, browser) is not held.
+   Keep a regression test's expected values in the test or under
+   `clickthrough-tests/`: a data file it reads from elsewhere is in no test
+   hash, so a change there is not held (docs/approved-rules.md).
 7. **Commit one fix per finding**, with the flow id in the message.
 
 Stop and report instead of guessing when a fix needs a product decision

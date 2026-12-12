@@ -548,6 +548,75 @@ class HonestPluginInstallTest(unittest.TestCase):
             self.assertIn('playwright==1.58.0', pins)
             self.assertIn('v1.58.0', (root / '.clickthrough/sandbox/Dockerfile').read_text())
 
+    def test_ct_env_modules_are_installed_beside_it(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.assertEqual(install(root, 'claude').returncode, 0)
+            for name in ('ct_env_run.py', 'ct_env_accounts.py', 'ct_env_clock.py', 'ct_env_snapshot.py', 'ct_env_prove.py'):
+                self.assertTrue((root / '.clickthrough/bin' / name).is_file(), name)
+            help_text = run(root, sys.executable, str(root / '.clickthrough/bin/ct-env.py'), '--help').stdout
+            self.assertIn('prove', help_text)
+
+    def test_risk_and_budget_files_are_installed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.assertEqual(install(root, 'claude').returncode, 0)
+            for name in ('ct-risk.py', 'ct-budget.py'):
+                self.assertTrue(os.access(root / '.clickthrough/bin' / name, os.X_OK), name)
+            self.assertTrue((root / '.clickthrough/bin/ct_usage.py').is_file())
+            self.assertIn('version: 1', (root / '.clickthrough/templates/risk.yaml').read_text())
+
+
+class IgnoredTestValuesTest(unittest.TestCase):
+    LINE = 'clickthrough-tests/stack/env.test'
+
+    def lines(self, root):
+        return (root / '.gitignore').read_text().splitlines()
+
+    def test_every_mode_ignores_the_local_test_values_file(self):
+        for mode in ('claude', 'codex', 'cursor', 'both', 'plugin'):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                out = install(root, mode)
+                self.assertEqual(out.returncode, 0, out.stderr)
+                self.assertEqual(self.lines(root).count(self.LINE), 1)
+
+    def test_reinstall_in_any_mode_does_not_add_the_line_again(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for mode in ('plugin', 'claude', 'claude', 'both'):
+                out = install(root, mode)
+                self.assertEqual(out.returncode, 0, out.stderr)
+            self.assertEqual(self.lines(root).count(self.LINE), 1)
+            self.assertIn('already has ' + self.LINE, out.stdout)
+
+    def test_a_crlf_ignore_file_that_already_has_the_lines_gets_no_copies(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / '.gitignore').write_bytes(f'{self.LINE}\r\n.clickthrough/runs/\r\n'.encode())
+            out = install(root, 'claude')
+            self.assertEqual(out.returncode, 0, out.stderr)
+            self.assertIn('already has ' + self.LINE, out.stdout)
+            self.assertEqual(self.lines(root).count(self.LINE), 1)
+            self.assertEqual(self.lines(root).count('.clickthrough/runs/'), 1)
+
+    def test_git_ignores_env_test_but_not_the_committed_example(self):
+        if shutil.which('git') is None:
+            self.skipTest('git is not installed')
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.assertEqual(run(root, 'git', 'init', '-q').returncode, 0)
+            self.assertEqual(install(root, 'claude').returncode, 0)
+            stack = root / 'clickthrough-tests/stack'
+            stack.mkdir(parents=True, exist_ok=True)
+            (stack / 'env.test').write_text('export CT_OWNER_PASSWORD=local-only\n')
+            (stack / 'env.test.example').write_text('export CT_OWNER_PASSWORD=\n')
+            ignored = run(root, 'git', 'check-ignore', '-q', 'clickthrough-tests/stack/env.test')
+            self.assertEqual(ignored.returncode, 0, ignored.stderr)
+            example = run(root, 'git', 'check-ignore', '-q', 'clickthrough-tests/stack/env.test.example')
+            self.assertEqual(example.returncode, 1, example.stderr)
+            self.assertEqual(run(root, 'git', 'check-ignore', '-q', 'clickthrough-tests/.results/auth/owner.json').returncode, 0)
+
 
 def example_stop_entries():
     return json.loads((ROOT / 'hooks/claude-code-stop-hook.example.json').read_text())['hooks']['Stop']

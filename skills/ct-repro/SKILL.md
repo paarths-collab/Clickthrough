@@ -8,8 +8,9 @@ description: Turn a user complaint or bug report into a reproduced bug and a kep
 A complaint claims the product failed in some state. Find that state again,
 watch the product fail or not, and keep a test that shows which. Read
 `.clickthrough/guide.md` first. Keep the record in
-`.clickthrough/complaints/<id>.yaml`, copied from
-`.clickthrough/templates/complaint.yaml`.
+`.clickthrough/complaints/<id>.yaml`. Start it with
+`python3 .clickthrough/bin/ct-complaint.py new`, which copies
+`.clickthrough/templates/complaint.yaml` with the next free id.
 
 ## Steps
 
@@ -32,7 +33,10 @@ watch the product fail or not, and keep a test that shows which. Read
 
 4. **Rebuild that state locally.** Use `ct-env` (`ct-env.py up`, `seed`,
    `reset`; `ct-env.py personas` lists the roles you can sign in as) to seed
-   the role, data and settings. Record each step so the next run can repeat it. Never reproduce
+   the role, data and settings. Record each step so the next run can repeat it. When `run.snapshot`
+   is declared, save the precondition before the attempt (`ct-env.py snapshot save NAME --before-flow F`)
+   and keep it if the attempt fails; a snapshot saved after the run holds what the run left, not the
+   condition. The receipt of a new run, not the snapshot, is the evidence. Never reproduce
    against production, a shared staging tenant or real customer data. If the
    state cannot be built locally, the outcome is `cannot_tell`.
 
@@ -70,8 +74,11 @@ watch the product fail or not, and keep a test that shows which. Read
      when the test changed, moved or went missing since the run that proved
      the fix.
 
-8. **Report.** Give the outcome, the evidence path or missing items, and the
-   ids created. Say which parts ran and which were only traced in code.
+8. **Report.** Run `python3 .clickthrough/bin/ct-complaint.py check <id>` and
+   report its support line. Fix every problem it lists before reporting
+   `reproduced`; it checks the outcome against the run's receipts, not your
+   word. Give the outcome, the evidence path or missing items, and the ids
+   created. Say which parts ran and which were only traced in code.
 
 ## What this does not do
 

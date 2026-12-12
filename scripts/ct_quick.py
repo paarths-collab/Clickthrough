@@ -1609,12 +1609,30 @@ def image_id(image):
     return result.stdout.strip()
 
 
+MEMORY_LIMIT = '2g'
+OUT_OF_MEMORY = f'stopped by the {MEMORY_LIMIT} memory limit: Docker killed a process in the container for running out of memory'
+
+
+def out_of_memory(name):
+    """True when Docker reports the named container was killed for running out of memory. False when it says not,
+    or cannot say (the run is then judged by its results alone, as before)."""
+    try:
+        result = subprocess.run(['docker', 'inspect', '--format', '{{.State.OOMKilled}}', name],
+                                capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return result.returncode == 0 and result.stdout.strip() == 'true'
+
+
 def docker_command(root, config, out, image, env_names=()):
     """env_names: variables read by value_env steps. Only the names go on the command line; docker reads each value
     from this process's environment, so a credential never appears in the argument list."""
     passed = [arg for name in env_names for arg in ('-e', name)]
-    return ['docker', 'run', '--rm', '--init', '--network=none', '--read-only', '--cap-drop=ALL',
-            '--security-opt=no-new-privileges', '--pids-limit=256', '--memory=2g', '--cpus=2',
+    # --memory-swap equal to --memory: no swap on top, so the stated limit is the real one.
+    # No --rm: the caller reads OOMKilled from the stopped container, then removes it with docker rm -f on every path.
+    return ['docker', 'run', '--init', '--network=none', '--read-only', '--cap-drop=ALL',
+            '--security-opt=no-new-privileges', '--pids-limit=256', f'--memory={MEMORY_LIMIT}',
+            f'--memory-swap={MEMORY_LIMIT}', '--cpus=2',
             '--shm-size=256m', '--tmpfs=/tmp:rw,nosuid,size=512m', f'--user={os.getuid()}:{os.getgid()}', '-e', 'HOME=/tmp', *passed,
             '-v', f'{root}:/project:ro', '-v', f'{out}:/evidence:rw', '-w', '/project', image,
             'python', f'/project/{RUNNER_DIR}/ct_quick.py', 'check', '--config', '/project/' + str(config.relative_to(root)),
@@ -1721,6 +1739,9 @@ def flow_assertions(report, flow_id):
                         'observed': 'not run: no result was recorded for this viewport'})
     if report.get('status') == 'error':
         out.append({'expected': 'the configured run completes', 'observed': 'error: ' + str(report.get('error')), 'passed': False})
+    if report.get('stopped_by'):
+        out.append({'expected': f'the check runs within the {MEMORY_LIMIT} memory limit', 'observed': report['stopped_by'],
+                    'passed': False})
     return out
 
 
@@ -1858,16 +1879,24 @@ def run(argv=None):
         command = docker_command(stage, stage / path.relative_to(root), out, args.image, secret_names(config))
         if args.flow:
             command += ['--flow', args.flow]
-        name = 'ct-' + uuid.uuid4().hex
+        name = 'ct-quick-' + uuid.uuid4().hex
         command[2:2] = ['--name', name]
         try:
             image = image_id(args.image)
             result = subprocess.run(command, timeout=600)
-            if not (out / 'summary.json').exists():
+            killed = out_of_memory(name)
+            if not killed and not (out / 'summary.json').exists():
                 raise ValueError(f'the sandbox produced no results; check that Docker is running and the image is current: {BUILD_HINT}')
-            report = json.loads((out / 'summary.json').read_text())
+            if (out / 'summary.json').exists():
+                report = json.loads((out / 'summary.json').read_text())
             report.update(mode='docker', image=args.image, image_id=image)
-            if report.get('runner_sha256') != staged:
+            if killed:
+                # Observed by this runner, not the run inside: a memory kill is a failure with its cause named.
+                report.update(status='fail', error=OUT_OF_MEMORY, stopped_by=OUT_OF_MEMORY)
+                if (out / 'summary.json').exists() and report.get('runner_sha256') != staged:
+                    report['error'] += ('; the results also came from another runner (expected runner_sha256 '
+                                        f'{staged}, the results say {report.get("runner_sha256")})')
+            elif report.get('runner_sha256') != staged:
                 # Results from any other runner, such as a copy baked into the image, are not this pack's results.
                 report.update(status='error', error='the sandbox did not run the runner that started it '
                               f'(expected runner_sha256 {staged}, the results say {report.get("runner_sha256")})')
