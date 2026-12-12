@@ -575,7 +575,8 @@ def main():
     parser.add_argument("--all-changed", action="store_true",
                         help="test: every flow whose test or shared helpers changed and are not approved")
     parser.add_argument("--file", default=".clickthrough/flows.yaml")
-    args = parser.parse_args()
+    # Intermixed: Python 3.11 otherwise refuses ids written after --by, the documented order.
+    args = parser.parse_intermixed_args()
     by = (args.by or "").strip()
     if not by and args.what != "list":
         parser.error("--by must name who approved")
