@@ -26,8 +26,8 @@ labelled preliminary.
 
 | Branch | What it holds | Why it is not on main |
 |---|---|---|
-| `feature/agent-integrations` | A first version of the Cursor and Codex integrations, 355 commits behind main. | The integrations landed in another form through `feature/cursor-codex`. |
-| `feature/gate-integration` tip `5b63032` | A second merge of `feature/gate-final` into `feature/integration-final`. | The same merge reached the baseline through `feature/trial-merge`, and this one differs only in comment wording. |
+| `feature/agent-integrations` | A first version of the Cursor and Codex integrations, far behind the 2026-12-12 baseline. | The integrations landed in another form through `feature/cursor-codex`. |
+| `feature/gate-integration` tip `5b63032` | A second merge of `feature/gate-final` into `feature/integration-final`. | It merges an older `feature/gate-final` that lacks the fix refusing a wrapper whose path is a folder, `.` or a missing file. The baseline has the newer `feature/gate-final` through `feature/trial-merge` and a later merge. |
 | `claude/gate-integration-47f330` | A copy of an earlier `feature/gate-integration` state. | All of its commits are in the baseline. |
 
 ## Unfinished work saved for review

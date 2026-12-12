@@ -673,7 +673,7 @@ runner, which waited for ever in that case, is replaced by it, and the protocol
 says how a headless run differs from an interactive session.
 The first comparable benchmark cohort, a headless pilot on the hard demo with
 two runs per condition, is in `experiment/scorecard.csv` and
-`docs/benchmark-results.md`. It is preliminary: its agents did not follow the
+`docs/benchmark-results.md`. It is preliminary: its skills runs did not follow the
 complete Clickthrough verification procedure, so it measured loading the pack,
 not using it. It shows no measured gain: both conditions found 24 or 25 of 25
 planted problems, and the pack cost about three times the tokens.
