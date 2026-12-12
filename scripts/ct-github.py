@@ -116,6 +116,26 @@ def tree_of(project, sha):
 
 # ---- does the verdict belong to this commit? -----------------------------------------
 
+def dirty_submodules(folder, under=""):
+    """Initialized submodules, at any depth, that differ from what their parent records. git looks inside a
+    submodule with that submodule's own ignore settings, so the project's own status misses a nested one."""
+    code, listed = git(folder, "ls-files", "--stage", "-z")
+    if code != 0:
+        raise Refusal("`git ls-files` failed, so it is unknown whether the tree matches HEAD.")
+    found = []
+    for entry in listed.split("\0"):
+        info, _, name = entry.partition("\t")
+        inner = os.path.join(folder, name)
+        if info.startswith("160000 ") and os.path.exists(os.path.join(inner, ".git")):
+            code, status = git(inner, "status", "--porcelain=v1", "--untracked-files=all", "--ignore-submodules=none")
+            if code != 0:
+                raise Refusal("`git status` failed in a submodule, so it is unknown whether the tree matches HEAD.")
+            if status:
+                found.append(under + name)
+            found += dirty_submodules(inner, under + name + "/")
+    return found
+
+
 def uncommitted_product_changes(project):
     """Paths that differ from HEAD (staged, unstaged or untracked, not ignored) inside the project, relative
     to it, leaving out what the product fingerprint leaves out (ct_core.left_out_of_product): Clickthrough's
@@ -133,7 +153,8 @@ def uncommitted_product_changes(project):
     prefix = prefix[:-1] if prefix.endswith("\n") else prefix   # only the line ending: a name may start with a space
     code, ignorecase = git(project, "config", "--bool", "core.ignorecase")
     ignorecase = code == 0 and ignorecase.strip() == "true"
-    code, out = git(project, "status", "--porcelain=v1", "-z", "--untracked-files=all")
+    # --ignore-submodules=none: .gitmodules or local config must not hide a submodule HEAD does not record.
+    code, out = git(project, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=none")
     if code != 0:
         raise Refusal("`git status` failed, so it is unknown whether the tree matches HEAD.")
     entries, paths, left_out = out.split("\0"), [], left_out_of_product(project)
@@ -169,7 +190,7 @@ def uncommitted_product_changes(project):
         product = [rel for rel in mine if rel is not None and not left_out(rel)]
         if product or crosses:
             paths.append(product[0] if product else next(rel for rel in mine if rel is not None))
-    return paths
+    return paths + [path for path in dirty_submodules(project) if path not in paths and not left_out(path)]
 
 
 def receipt_fingerprints(project):
