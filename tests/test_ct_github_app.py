@@ -10,6 +10,7 @@ import io
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -278,6 +279,11 @@ class PostTests(Fixture):
         self.assertIn("the token was revoked", err)
 
     def test_revoked_after_an_interrupt(self):
+        # The stand-in sends SIGINT to this process, as Ctrl-C would. A suite started as a background job
+        # (`... &` in a shell without job control) inherits SIGINT ignored, Python then installs no
+        # KeyboardInterrupt handler, and the interrupt never arrives: the child sleeps on and exits 0.
+        # Give this process the handler a terminal gives Python, as _support.default_sigint does for tools.
+        self.addCleanup(signal.signal, signal.SIGINT, signal.signal(signal.SIGINT, signal.default_int_handler))
         os.environ["CT_TEST_MODE"] = "sigint"
         code, _, err = self.post("--send")
         self.assertEqual(code, 130)
