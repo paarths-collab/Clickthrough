@@ -70,8 +70,11 @@ closely each was reproduced:
 - **`pack tests`, Python 3.11 and 3.15, ubuntu-latest and macos-latest.**
   - `scripts/verify` was run with `CI=true`: shell syntax, frontmatter, unit
     tests, installer smoke test and lint (ruff 0.17.6).
-  - Linux: Docker `python:3.11` and `python:3.15`, as a non-root user like the
-    hosted runner. These are Debian images, not Ubuntu.
+  - Linux: Docker `python:3.11` and `python:3.15` (3.15.3), as a non-root user
+    named `runner` with `--init`, like the hosted runner. These are Debian
+    images, not Ubuntu. Without an init process, killed test processes stay as
+    zombies and the process-stopping tests time out. With a home folder other
+    than `/home/runner`, one export test can fail too (see below).
   - macOS: Python 3.11.16 from uv. The only macOS Python 3.15 available was
     3.15.0rc1, while the hosted runner used 3.15.2.
 - **`pack tests`, protected-paths job.** It runs only on pull requests and
@@ -79,9 +82,20 @@ closely each was reproduced:
   changes protected paths (`tests/`, `.github/workflows`), so the
   independent review stood in for it.
 - **`browser evidence demo`.** Run in `mcr.microsoft.com/playwright/python:v1.58.0-noble`
-  with Python 3.13 from uv, and on macOS. The Docker-mode steps used the
-  sandbox image built from `sandbox/Dockerfile`.
+  with Python 3.13 from uv, and on macOS. The Docker-mode steps ran on macOS
+  only, with the sandbox image built from `sandbox/Dockerfile` as the workflow
+  builds it; Docker-in-Docker on Linux was not reproduced.
 - **`benchmark answer keys`.** Run in `mcr.microsoft.com/playwright:v1.58.0-noble`
   (Ubuntu 24.04, Node 24.13) with Playwright's own Chromium.
 - **`behavior evaluations`.** Not run. It is manual or scheduled, needs
   repository variables and an API key, and makes paid model calls.
+
+### A gap found while reproducing CI
+
+`ct.py export --from-browser-run` hides local paths, but a path inside the
+running user's own home folder whose file name has a space is shown as
+`<home>/out/Final Report.pdf`, keeping the folder and file name. The test
+`test_long_spaced_names_spaced_file_names_and_paths_after_an_option_are_not_shared`
+uses `/home/ci/...` as its example, so it fails only where the home folder is
+`/home/ci`. It fails the same way on the commit before the baseline, so the
+baseline did not cause it; it is left for a separate fix.
