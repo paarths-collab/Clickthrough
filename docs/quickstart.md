@@ -355,8 +355,9 @@ server, and the count shows exactly one item. The injected body is plain text
 that reads the error body or that header is not exercised by it.
 
 **Expected errors.** Any console error, uncaught page error, failed request or HTTP
-4xx/5xx still fails the flow, except errors that an injected fault caused. These
-are marked `expected_by` in `events.json`, never removed:
+4xx/5xx still fails the flow, except errors that an injected fault caused and
+requests a navigation cancelled (below). These are marked `expected_by` in
+`events.json`, never removed:
 
 - the exact request a `fail_request` or `drop_response` fault failed, and the
   browser's own "Failed to load resource: net::ERR_..." console message for it,
@@ -369,6 +370,17 @@ are marked `expected_by` in `events.json`, never removed:
 - console and page errors containing one of the `expect_errors` strings (each at
   least 6 characters, at most 5 strings), only while that fault is active and only
   if it fired. Use it for your own app's message, such as `Save failed`.
+
+A request the browser cancels because a navigation replaced the page that sent
+it is not a failure either. When a `goto`, `reload`, `back`, `forward` or a
+clicked link loads a new page while a fetch of the old page is still in flight,
+Chromium cancels the fetch and reports `net::ERR_ABORTED`. Such a request is kept
+in `events.json`, marked `expected_by` `navigation step N` (the step in which the
+navigation began), when all of these hold: the failure is `net::ERR_ABORTED`, the
+request was sent before its frame or the page's main frame began the navigation,
+it failed after that, and the navigation committed. Any other `net::ERR_ABORTED`,
+such as a fetch your app aborted itself with no navigation in between, still
+fails the flow, and so does every other network error during a navigation.
 
 No other HTTP 4xx/5xx response is ever expected: a real 500 from your server
 while an `error_response` fault is active still fails the flow. An error that
