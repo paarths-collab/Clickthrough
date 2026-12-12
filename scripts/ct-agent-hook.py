@@ -83,7 +83,10 @@ def cursor_event(event):
     roots += [r for r in (os.environ.get('CURSOR_PROJECT_DIR'),) if r]
     if not roots:
         return None, 'the stop event names no workspace root'
-    root = next((r for r in roots if (Path(r) / '.clickthrough/flows.yaml').is_file()), roots[0])
+    # In a multi-root workspace each project's hook runs its own copy of this file: that project goes first.
+    own = Path(__file__).resolve().parents[2]
+    root = next((r for r in sorted(roots, key=lambda r: Path(r).resolve() != own)
+                 if (Path(r) / '.clickthrough/flows.yaml').is_file()), roots[0])
     return {'hook_event_name': 'Stop', 'cwd': root, 'stop_hook_active': False}, None
 
 

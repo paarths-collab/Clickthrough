@@ -51,7 +51,9 @@ Both hook examples run `.clickthrough/bin/ct-agent-hook.py`, with
 the event `ct-hook.py` reads, runs `ct-hook.py`, and writes the answer in the
 harness's format. The checking, the "at most once per product state" memory and
 the state file are the Claude Code hook's own ([hooks](hooks.md), "What it
-checks"); the adapter adds no check.
+checks"); the adapter adds no check. In a multi-root Cursor workspace it checks
+the project whose copy of the script is running, when that is one of the roots,
+and otherwise the first root with a registry.
 
 | Situation | Cursor answer | Codex answer |
 | :- | :- | :- |
@@ -82,8 +84,9 @@ Guarantees:
 - **It always exits 0.** Both harnesses treat exit code 2 from a stop hook as
   "continue": Codex uses standard error as the continuation prompt, and Cursor
   documents exit 2 as a block. `python3` itself exits 2 when it cannot open a
-  script, so both example commands end in `|| echo '{}'`: a missing or deleted
-  script still answers `{}` with exit 0.
+  script, so both example commands end in `|| echo ...`: a missing or deleted
+  script still answers JSON with exit 0, `{}` for Cursor and for Codex a
+  `systemMessage` saying the check did not run.
 - Its only write is `ct-hook.py`'s `.clickthrough/runs/hook-state.json`. It
   makes no model calls and never runs the project's tests.
 
@@ -156,10 +159,14 @@ Switch it on:
    absolute path there is specific to one machine.
 3. Finish check: add the `Stop` entry from
    `integrations/codex/hooks.example.json` to the project's `.codex/hooks.json`
-   (trusted projects only) or to `~/.codex/hooks.json`. The command finds the
-   project with `git rev-parse --show-toplevel`, so it needs a Git checkout;
-   outside one it answers `{}`. Start Codex, open `/hooks`, and review and
-   trust the new hook.
+   (trusted projects only) or to `~/.codex/hooks.json`. The command looks for
+   `.clickthrough/bin/ct-agent-hook.py` from the session's working directory up
+   to the Git root (`git rev-parse`) and no higher, so an install in a subfolder
+   of a repository works when Codex runs in that folder or below it. When it
+   finds none (Codex runs above the install, outside a Git checkout, or in a
+   project without Clickthrough, which a `~/.codex/hooks.json` entry also
+   covers) it answers with a `systemMessage` saying the check did not run.
+   Start Codex, open `/hooks`, and review and trust the new hook.
 
 Turn it off from `/hooks`, or delete the entry and the `[mcp_servers.clickthrough]`
 table.

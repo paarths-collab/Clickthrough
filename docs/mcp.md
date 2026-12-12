@@ -185,9 +185,11 @@ Running a flow is a CLI action (`ct.py run`) so a person can see it.
 ### Notes on results
 
 - Each result carries the JSON as `structuredContent` and the same JSON as text.
-- `ready` is true only when the verdict is exactly `READY`, there are no errors
-  and the checker exited 0. Anything else, including a checker that reports
-  invalid data, is not ready.
+- `ready` is true only when the verdict is `READY`, alone or followed by a
+  parenthesised note, there are no errors and the checker exited 0. Read the
+  note: it can name failing lower-priority flows, so `ready` does not mean every
+  flow passed. Anything else, including a checker that reports invalid data, is
+  not ready.
 - A receipt summary is what was recorded. It does not say whether the receipt is
   still current; the checker does (`ct_check`, or `checker_view` in `ct_flow`).
 - Results are bounded: strings over 2000 characters, lists over 100 items and
