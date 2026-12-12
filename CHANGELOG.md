@@ -23,6 +23,11 @@ run-time route tables are reported as "could not determine" (full list in the
 `ct-inventory.py` docstring). Existing audits will see new uncovered pages, which
 is intended.
 
+The inventory names a decorated tool, command or job after its function, and an
+inventory review now sees one more entry point or scan limit of the same name in
+a file. A recorded inventory review can read as stale once for that reason:
+review the new list and record it again.
+
 Service doubles support required fields, route overrides, response sequences,
 delays, disconnections and recursive credential redaction. CI includes Linux and
 macOS lifecycle/regression coverage. Optional behavioral evaluations use separate
