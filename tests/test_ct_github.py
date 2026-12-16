@@ -1016,6 +1016,95 @@ class TreeBindingTests(Fixture):
         self.assertEqual(GH.uncommitted_product_changes(self.project), [])
         self.assertEqual(self.run_main("status")[0], 0)
 
+    def test_a_named_path_that_leaves_the_project_and_comes_back_is_checked_where_it_lands(self):
+        # N6 final repair, blocking 1: `../app/.claude/t.spec.js` (app is the project folder) is read by ct.py run
+        # and ct-check as .claude/t.spec.js; a text clean-up dropped it, so an edit there was posted as a pass.
+        registry = ("flows:\n- id: F001\n  test_file: ../app/.claude/t.spec.js\n  status: pass\n"
+                    "surfaces:\n- id: S1\n  cases: ../app/.claude/S1.yaml\n")
+        self.write(".clickthrough/flows.yaml", registry)
+        self.write(".claude/t.spec.js", "// test\n")
+        self.write(".claude/S1.yaml", "cases:\n- id: C1\n")
+        self.commit_all()
+        self.assertEqual(self.run_main("status")[0], 0)   # honest and committed: posted
+        for rel in (".claude/t.spec.js", ".claude/S1.yaml"):
+            with self.subTest(edited=rel):
+                self.write(rel, "// weakened\n")
+                self.assertIn(rel, GH.uncommitted_product_changes(self.project))
+                self.assert_policy_refusal(rel)
+                self.reset()
+        with self.subTest("an untracked test"):
+            git(self.project, "rm", "-q", "--cached", ".claude/t.spec.js")
+            git(self.project, "commit", "-q", "-m", "test not committed")
+            self.assertIn(".claude/t.spec.js", GH.uncommitted_product_changes(self.project))
+            self.assert_policy_refusal(".claude/t.spec.js")
+
+    def test_a_committed_link_is_followed_before_a_later_dotdot(self):
+        # N6 final repair, blocking 2: the kernel (and so the checker and the tests) follows a link before the
+        # '..' after it; a text clean-up removed `x/..` and compared another file, or none.
+        cases = (
+            ("a card through a link in .clickthrough",
+             "surfaces:\n- id: S1\n  cases: .clickthrough/x/../S1.yaml\nflows: []\n",
+             ".clickthrough/x", "../.claude/deep/inner", ".claude/deep/S1.yaml"),
+            ("a test through a link in .claude",
+             "flows:\n- id: F001\n  test_file: .claude/a/../t.spec.js\n  status: pass\n",
+             ".claude/a", "b/c", ".claude/b/t.spec.js"),
+            ("a test through a link in the tests folder",
+             "flows:\n- id: F001\n  test_file: clickthrough-tests/a/../t.spec.js\n  status: pass\n",
+             "clickthrough-tests/a", "../.claude/b/c", ".claude/b/t.spec.js"),
+        )
+        for label, registry, link, target, real in cases:
+            with self.subTest(label):
+                self.write(".clickthrough/flows.yaml", registry)
+                self.write(real, "cases:\n- id: C1\n")
+                self.write(os.path.join(os.path.normpath(os.path.join(os.path.dirname(link), target)), "keep"), "")
+                self.link(link, target)
+                self.commit_all()
+                self.assertEqual(GH.uncommitted_product_changes(self.project), [])
+                self.assertEqual(self.run_main("status")[0], 0)   # honest and committed: posted
+                self.write(real, "cases: []\n")
+                self.assertIn(real, GH.uncommitted_product_changes(self.project))
+                self.assert_policy_refusal(real)
+                self.reset()
+                git(self.project, "rm", "-q", "--cached", real)
+                git(self.project, "commit", "-q", "-m", "real file not committed")
+                self.assert_policy_refusal(real)   # left untracked
+                self.reset()
+                self.write(real, "cases:\n- id: C1\n")
+                git(self.project, "add", "-A")
+                git(self.project, "commit", "-q", "--allow-empty", "-m", "real file committed again")
+                with self.subTest(label + ", the link retargeted: the same file is read through an uncommitted link"):
+                    self.write(os.path.join(os.path.dirname(real), "other", "keep"), "")
+                    git(self.project, "add", "-A")
+                    git(self.project, "commit", "-q", "--allow-empty", "-m", "a sibling folder")
+                    self.link(link, os.path.dirname(target) + "/other")
+                    self.assert_policy_refusal(link)
+                    self.reset()
+
+    def test_a_named_path_that_cannot_be_resolved_is_never_posted_as_a_pass(self):
+        # N6 final repair, fail closed: a name that cannot be read inside the project, or only through a link
+        # outside it, cannot be shown to rest on committed files.
+        self.write(".claude/t.spec.js", "// test\n")
+        self.link(".claude/loop", "loop")
+        os.symlink(self.project, os.path.join(self.tmp.name, "linkout"))
+        outside = os.path.join(self.tmp.name, "outside.spec.js")
+        with open(outside, "w") as handle:
+            handle.write("// outside\n")
+        for name, reason in ((".claude/nope/../t.spec.js", "after a missing folder"),
+                             ("../linkout/.claude/t.spec.js", "link outside the project"),
+                             ("../outside.spec.js", "outside the project"),
+                             (outside, "project-relative"),
+                             (".claude/loop/t.spec.js", "too many links")):
+            with self.subTest(name):
+                self.write(".clickthrough/flows.yaml",
+                           "flows:\n- id: F001\n  test_file: %s\n  status: pass\n" % name)
+                self.commit_all()
+                code, out, err = self.run_main("status")
+                self.assertEqual(code, 1, err)
+                self.assertIn("cannot be checked against this commit", err)
+                self.assertIn(reason, err)
+                code, out, err = self.run_main("status", "--allow-mismatch")
+                self.assertNotIn('"state": "success"', out)
+
     def test_case_cards_wherever_the_registry_keeps_them(self):
         # N6 round 2, gap: ct-check reads the card a surface or goal names, at any path.
         for card in (".clickthrough/cards/S01.yaml", ".claude/cases/S01.yaml"):

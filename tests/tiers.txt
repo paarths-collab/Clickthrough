@@ -26,6 +26,7 @@ fast test_ct_new_run
 fast test_ct_pairs
 fast test_ct_prune
 fast test_ct_quick
+fast test_named_paths
 fast test_ct_receipt_binding
 fast test_ct_run_quick_binding
 fast test_ct_signals

@@ -33,7 +33,7 @@ import urllib.request
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 from ct_core import (GENERATED, SUPPORT_DIRS, SUPPORT_SKIPPED, identity, left_out_of_product, local_file,  # noqa: E402
-                     pycache_name, read_registry, redact)
+                     pycache_name, read_registry, redact, resolve_named)
 
 _spec = importlib.util.spec_from_file_location("ct_summary", os.path.join(HERE, "ct-summary.py"))
 CS = importlib.util.module_from_spec(_spec)
@@ -194,20 +194,18 @@ def registry_policy_changed(project):
     return current != committed and registry_policy(current) != registry_policy(committed)
 
 
-def project_path(name):
-    """A project-relative path in Git's spelling, or None for one that is not inside the project."""
-    if not isinstance(name, str) or not name or os.path.isabs(name):
-        return None
-    name = os.path.normpath(name).replace(os.sep, "/")
-    return None if name in (".", "..") or name.startswith("../") else name
+def named_paths(project):
+    """(files, problems) for the paths the registry names a verdict on: each flow's `test_file` and each
+    surface's or goal's case card (`cases`), in HEAD's registry and in the one checked out (wherever it is
+    kept), and each file in the project that a receipt says the flow's test reached (`test_imports`: a helper
+    kept in .clickthrough/ or .claude/, an ignored one in the tests folders, or one in run output there,
+    .results/ or test-results/, which is otherwise skipped).
 
-
-def named_policy_files(project):
-    """The files the registry names a verdict on: each flow's `test_file` and each surface's or goal's case card
-    (`cases`), in HEAD's registry and in the one checked out (wherever it is kept), and each file in the
-    project that a receipt says the flow's test reached (`test_imports`: a helper kept in .clickthrough/ or
-    .claude/, an ignored one in the tests folders, or one in run output there, .results/ or test-results/, which
-    is otherwise skipped)."""
+    Each name is read with ct_core.resolve_named, as ct.py run and ct-check.py read it, so `files` holds the
+    project-relative file the gate reads (a link followed before a later '..', a path that leaves the project
+    and comes back mapped to where it lands) and every link followed on the way, which must be committed as it
+    is (differs_from_head). `problems` lists, as "name (reason)", each name that cannot be resolved inside the
+    project: a verdict cannot be shown to rest on committed files, so none is posted as a pass (mismatches)."""
     try:
         import yaml
     except ImportError:
@@ -221,7 +219,23 @@ def named_policy_files(project):
             texts.append(handle.read())
     except (OSError, UnicodeDecodeError):
         pass
-    found = set()
+    found, problems = set(), []
+
+    def add(name, helper=False):
+        if name is None or name == "":
+            return   # nothing named: the checker reports a flow without a test
+        try:
+            where = resolve_named(project, name)
+        except ValueError as exc:
+            problem = "%s (%s)" % (name, exc)
+            if problem not in problems:
+                problems.append(problem)
+            return
+        if helper and ".git" in where.rel.split("/"):
+            return
+        found.add(where.rel)
+        found.update(where.links)
+
     for i, text in enumerate(texts):
         try:
             data = yaml.safe_load(text)
@@ -231,12 +245,12 @@ def named_policy_files(project):
             entities = data.get(key) if isinstance(data, dict) else None
             for entity in entities if isinstance(entities, list) else ():
                 if isinstance(entity, dict):
-                    found.add(project_path(entity.get("cases")))
+                    add(entity.get("cases"))
         flows = data.get("flows") if isinstance(data, dict) else None
         for flow in flows if isinstance(flows, list) else ():
             if not isinstance(flow, dict):
                 continue
-            found.add(project_path(flow.get("test_file")))
+            add(flow.get("test_file"))
             result = (flow.get("last_run") or {}).get("result") if isinstance(flow.get("last_run"), dict) else None
             if i != len(texts) - 1 or not result:
                 continue   # receipts are read from the registry checked out only
@@ -245,10 +259,13 @@ def named_policy_files(project):
             except (OSError, ValueError, TypeError, AttributeError):
                 continue
             for name in imports if isinstance(imports, dict) else ():
-                name = project_path(name)
-                if name and ".git" not in name.split("/"):
-                    found.add(name)
-    return found - {None}
+                add(name, helper=True)
+    return found, problems
+
+
+def named_policy_files(project):
+    """The project-relative files (and links on the way to them) the registry names a verdict on: named_paths."""
+    return named_paths(project)[0]
 
 
 OUTSIDE = object()
@@ -513,6 +530,10 @@ def mismatches(project, sha, before, after, reported=None):
     """Reasons the verdict is not for this commit. `reported` is the --input JSON object, whose
     product_sha256 must name the current tree; None when the checker ran here."""
     reasons = []
+    unresolved = named_paths(project)[1]
+    if unresolved:
+        reasons.append("the registry names %d path%s that cannot be checked against this commit, e.g. %s"
+                       % (len(unresolved), "" if len(unresolved) == 1 else "s", CS.clean(unresolved[0], 120)))
     changed = uncommitted_product_changes(project)
     if changed:
         in_policy = audit_policy(project)

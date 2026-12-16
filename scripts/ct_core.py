@@ -7,6 +7,7 @@ import os
 from pathlib import Path, PurePosixPath
 import posixpath
 import re
+import stat
 import subprocess
 import tempfile
 
@@ -90,11 +91,116 @@ def atomic_json(path, data):
             os.unlink(tmp)
 
 
-def local_file(root, relative, nonempty=True):
-    if not isinstance(relative, str) or not relative or Path(relative).is_absolute():
+MAX_LINKS = 40   # links followed in one path before it counts as a loop (Linux's own limit)
+
+
+class NamedPath(tuple):
+    """Where a project-relative path the audit names leads (resolve_named): `path` the absolute real path,
+    `rel` the same relative to the project in Git's spelling ('/'), `links` the project-relative links followed
+    on the way (in order), `exists` whether the file system has something there."""
+    __slots__ = ()
+
+    def __new__(cls, path, rel, links, exists):
+        return tuple.__new__(cls, (path, rel, tuple(links), exists))
+
+    path = property(lambda self: self[0])
+    rel = property(lambda self: self[1])
+    links = property(lambda self: self[2])
+    exists = property(lambda self: self[3])
+
+
+def _within(base, path):
+    """`path` (absolute, real) relative to `base` in Git's spelling, '.' for base itself, None when outside."""
+    if path == base:
+        return '.'
+    head = base if base.endswith(os.sep) else base + os.sep
+    return path[len(head):].replace(os.sep, '/') if path.startswith(head) else None
+
+
+def resolve_named(root, relative):
+    """The one way a path the audit names (a flow's test_file, a case card, a receipt, a helper a receipt
+    records) is read: ct.py run, ct-check.py and ct-github.py all go through it, so the file a verdict is
+    checked against is the file the gate reads. Each part is taken in turn as the kernel takes it: a link is
+    followed before a later '..' applies to where it leads. Returns a NamedPath.
+
+    Raises ValueError, with the reason, for a path that is not a project-relative string, that ends outside
+    the project (or at the project folder itself), that passes through a link outside the project, that has a
+    '..' after a missing part or a file (the kernel refuses it; a text clean-up would not), or that follows
+    more than MAX_LINKS links (a loop). A path that leaves the project and comes back in without a link is
+    accepted, as the kernel reads it. A missing final part, or missing folders without a later '..', give
+    exists=False."""
+    if not isinstance(relative, str) or not relative or '\0' in relative or Path(relative).is_absolute() \
+            or os.path.isabs(relative):
         raise ValueError('expected a project-relative file path')
-    path = (Path(root) / relative).resolve()
-    if not path.is_relative_to(Path(root).resolve()) or not path.is_file():
+    base = os.path.realpath(root)
+    current, pending, links, hops, broken = base, relative.split('/')[::-1], [], 0, False
+    if os.sep != '/':
+        pending = [q for p in pending for q in p.split(os.sep)[::-1]]
+    while pending:
+        part = pending.pop()
+        if part in ('', '.'):
+            continue
+        if part == '..':
+            if broken:
+                raise ValueError(f"'..' after a missing folder or a file: {relative}")
+            current = os.path.dirname(current)
+            continue
+        candidate = os.path.join(current, part)
+        if broken:
+            current = candidate
+            continue
+        try:
+            mode = os.lstat(candidate).st_mode
+        except (FileNotFoundError, NotADirectoryError):
+            current, broken = candidate, True
+            continue
+        except (OSError, ValueError) as exc:
+            raise ValueError(f'cannot read {relative}: {exc}')
+        if stat.S_ISLNK(mode):
+            hops += 1
+            where = _within(base, candidate)
+            if hops > MAX_LINKS:
+                raise ValueError(f'too many links (a loop?): {relative}')
+            if where is None:
+                raise ValueError(f'passes through a link outside the project: {relative}')
+            try:
+                target = os.readlink(candidate)
+            except OSError as exc:
+                raise ValueError(f'cannot read the link {where}: {exc}')
+            links.append(where)
+            if os.path.isabs(target):
+                current = os.path.abspath(os.sep) if os.sep == '/' else os.path.splitdrive(target)[0] + os.sep
+            pending += [q for p in target.split('/') for q in p.split(os.sep)][::-1]
+            continue
+        current, broken = candidate, not stat.S_ISDIR(mode) and any(p not in ('', '.') for p in pending)
+    rel = _within(base, current)
+    if rel is None:
+        raise ValueError(f'outside the project: {relative}')
+    if rel == '.':
+        raise ValueError(f'names the project folder itself: {relative}')
+    return NamedPath(current, rel, links, not broken and os.path.lexists(current))
+
+
+def named_problem(root, relative):
+    """None when a named path leads to something in the project (resolve_named), else why not: 'missing' when
+    nothing is there, otherwise the reason it cannot be resolved."""
+    try:
+        found = resolve_named(root, relative)
+    except ValueError as exc:
+        return str(exc)
+    return None if found.exists and os.path.exists(found.path) else 'missing'
+
+
+def local_file(root, relative, nonempty=True):
+    """The file a project-relative name leads to (resolve_named), as a Path. Raises ValueError when it cannot
+    be resolved, is missing, is not a file, or (with nonempty) is empty."""
+    try:
+        path = Path(resolve_named(root, relative).path)
+    except ValueError as exc:
+        if str(exc) == 'expected a project-relative file path':
+            raise
+        raise ValueError(f'file missing or outside project: {relative} ({exc})')
+    if not path.is_file():
         raise ValueError(f'file missing or outside project: {relative}')
     if nonempty and not path.stat().st_size:
         raise ValueError(f'empty file: {relative}')

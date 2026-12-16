@@ -52,7 +52,7 @@ try:
 except ImportError:  # doctor and --help must still run, to say that PyYAML is missing
     yaml = None
 try:
-    from ct_core import (atomic_json, digest, identity, flow_digest, local_file, redact, SECRET_TEXT, ARTIFACT_TYPES,
+    from ct_core import (atomic_json, digest, identity, flow_digest, local_file, redact, resolve_named, SECRET_TEXT, ARTIFACT_TYPES,
                          EXECUTED, evidence_errors, read_registry, run_guard, assertion_problem, hash_artifacts, run_inputs, result_fields,
                          registry_lock, interrupts_held, unblock_interrupts, stop_process_group, save_result_in_place, support_digest, NOT_CHECKED,
                          clear_bytecode_caches, command_binding, binding_change, command_names_file, interpreter_word, content_digest, code_loading_env, test_imports, imports_text_problem, registry_shape_problem, BINDING_DOC, ENV_UNBOUND, target_url, TRACE_RULES, trace_rules_problem, run_trace_rules)
@@ -799,10 +799,16 @@ def other_test_file(root, registry, flow, command):
             return (root / value).resolve() if isinstance(value, str) and value else None
         except (OSError, RuntimeError, ValueError):
             return None
-    own = resolved(flow.get('test_file'))
+
+    def named(value):   # a registry name: read as every other part of the audit reads it (resolve_named)
+        try:
+            return Path(resolve_named(root, value).path)
+        except ValueError:
+            return None
+    own = named(flow.get('test_file'))
     others = {}
     for item in registry.get('flows') or []:
-        path = resolved(item.get('test_file')) if isinstance(item, dict) else None
+        path = named(item.get('test_file')) if isinstance(item, dict) else None
         if path is not None and path != own and path.is_file():
             others[path] = item['test_file']
     for arg in command:
