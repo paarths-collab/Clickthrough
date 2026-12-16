@@ -105,6 +105,34 @@ class NotChecked(AssertionError):
     """A step could not run, so nothing about the product was observed. Never a pass, and never a found defect."""
 
 
+class Stopped(KeyboardInterrupt):
+    """SIGTERM or SIGHUP, raised the way Ctrl-C raises KeyboardInterrupt. Left to their default, those signals end
+    this process at once and the app, which runs in its own session, would outlive the run."""
+
+
+def raise_stopped(signum, frame):
+    raise Stopped(signal.Signals(signum).name)
+
+
+def stop_on_signals():
+    """Make SIGTERM and SIGHUP unwind like Ctrl-C, so the app's process group is stopped (and a sandbox container
+    removed) on the way out. Returns the previous handlers for restore_signals."""
+    import threading
+    if threading.current_thread() is not threading.main_thread():
+        return {}
+    names = [name for name in ('SIGTERM', 'SIGHUP') if hasattr(signal, name)]
+    return {name: signal.signal(getattr(signal, name), raise_stopped) for name in names}
+
+
+def interrupted(exc):
+    return f'stopped by {str(exc) or "SIGINT"} before the run finished; the app was stopped and the run is not a result'
+
+
+def restore_signals(previous):
+    for name, handler in previous.items():
+        signal.signal(getattr(signal, name), handler)
+
+
 def local_path(value):
     return isinstance(value, str) and value.startswith('/') and not value.startswith('//') and '\\' not in value \
         and len(value) <= 500 and not any(c.isspace() for c in value)
@@ -527,6 +555,9 @@ def read_config(path):
         fid = flow.get('id', '')
         if not re.fullmatch(r'[A-Za-z0-9_-]+', fid) or fid in ids:
             raise ValueError('flow IDs must be unique safe filenames')
+        if fid.lower() == 'data':
+            raise ValueError('flow ID "data" is reserved: the run folder keeps the app\'s CT_DATA_DIR under data/; '
+                             'choose another ID')
         ids.add(fid)
         if not flow.get('steps') or not any(s.get('action') in ASSERTIONS for s in flow['steps']):
             raise ValueError(f'{fid}: needs steps and an outcome assertion')
@@ -574,6 +605,7 @@ class Faults:
         self.faults = []
         self.step = 0
         self._requests = {}
+        self._sent = {}         # id(request): (request, the step during which the browser sent it)
         self._result = None
         self.responses = None   # a list while a GET denial collects same-origin responses: [(actor, response)]
 
@@ -582,6 +614,14 @@ class Faults:
         self.events.append(event)
         if request is not None:
             self._requests[id(event)] = request
+
+    def sent(self, request):
+        """Note the step during which the browser sent this request (the request is kept, so its id stays its own)."""
+        self._sent.setdefault(id(request), (request, self.step))
+
+    def sent_at(self, request):
+        entry = self._sent.get(id(request))
+        return entry[1] if entry and entry[0] is request else None
 
     def declare(self, step):
         fault = {'id': len(self.faults) + 1, 'action': step['action'], 'start': self.step, 'end': None, 'hits': 0,
@@ -888,15 +928,35 @@ def write_denial_warnings(flow):
 def expect_status_events(events, step, status, limit=1, later=False, label=None, url=None):
     """Mark HTTP errors with an expected status, and the browser's console message for each, as expected.
 
-    At most limit of each are marked, in order. Only events of that step count, or with later=True of that step and
-    after (responses to released clicks can arrive while the next step runs). With url, only an HTTP error for that
-    URL is marked. Everything else stays unexpected.
+    At most limit of each are marked, in order. Only events of that step count. With later=True (submit_twice,
+    together) the answer may arrive while a later step runs, so the HTTP error counts by the request it answers:
+    only a request the browser sent during that step (sent_at_step), never one a later step sent. A console
+    message then counts only for one of those marked errors (the same URL, when the message has one), arriving at
+    that step or after. With url, only an HTTP error for that URL is marked. Everything else stays unexpected.
     """
     label = label or f'step {step}'
     counts = {'http': 0, 'console': 0}
     console = f'Failed to load resource: the server responded with a status of {status}'
+    if later:
+        marked = []
+        for event in events:
+            if 'expected_by' not in event and event['kind'] == 'http' and event.get('sent_at_step') == step \
+                    and event.get('step', 0) >= step and event.get('status') == status and counts['http'] < limit \
+                    and url in (None, event.get('url')):
+                event['expected_by'] = label
+                counts['http'] += 1
+                marked.append(event.get('url'))
+        for event in events:
+            if 'expected_by' not in event and event['kind'] == 'console' and event.get('step', 0) >= step \
+                    and str(event.get('message', '')).startswith(console) and counts['console'] < counts['http'] \
+                    and (not event.get('url') or event['url'] in marked):
+                if event.get('url'):
+                    marked.remove(event['url'])
+                event['expected_by'] = label
+                counts['console'] += 1
+        return counts['http']
     for event in events:
-        if 'expected_by' in event or (event.get('step') != step and not (later and event.get('step', 0) >= step)):
+        if 'expected_by' in event or event.get('step') != step:
             continue
         kind = event['kind']
         if kind == 'http' and event.get('status') == status and counts['http'] < limit and url in (None, event.get('url')):
@@ -998,14 +1058,43 @@ def axe_line(entry):
     return text + (f', on {entry["page_url"]}' if entry.get('page_url') else '')
 
 
-def stop(process):
-    if process and process.poll() is None:
-        os.killpg(process.pid, signal.SIGTERM)
+STOP_SECONDS = 3
+
+
+def group_alive(process):
+    """Whether any process is left in the app's process group (the start command leads its own session). The
+    leader is reaped first, so an exited leader does not count as a member."""
+    process.poll()
+    try:
+        os.killpg(process.pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def stop(process, seconds=STOP_SECONDS):
+    """Stop the app's whole process group, not only the command that leads it: a wrapper such as npm or sh can exit
+    on SIGTERM while the server it started is still shutting down, or ignores SIGTERM, and still holds the port.
+    SIGTERM first, then SIGKILL for whatever is left after seconds, each time waiting until the group is empty."""
+    if process is None:
+        return
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        if not group_alive(process):
+            return
         try:
-            process.wait(timeout=3)
-        except subprocess.TimeoutExpired:
-            os.killpg(process.pid, signal.SIGKILL)
-            process.wait()
+            os.killpg(process.pid, sig)
+        except ProcessLookupError:
+            return
+        deadline = time.monotonic() + seconds
+        while group_alive(process):
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(.05)
+        else:
+            return
+    process.wait()
 
 
 def compare(current, previous):
@@ -1147,6 +1236,7 @@ def open_actor(browser, flow, folder, name, faults, clocks, origin, state=None):
     def route_request(route):
         # Browser routing is defense in depth, not host network isolation.
         request = route.request
+        faults.sent(request)
         if not request.url.startswith(origin + '/'):
             return route.abort()
         clocks.request(name, faults.step)
@@ -1196,7 +1286,10 @@ def open_actor(browser, flow, folder, name, faults, clocks, origin, state=None):
 
     def on_response(res):
         if res.status >= 400:
-            faults.record({'kind': 'http', 'url': res.url, 'status': res.status, **tag}, getattr(res, 'request', None))
+            request = getattr(res, 'request', None)
+            sent = faults.sent_at(request) if request is not None else None
+            faults.record({'kind': 'http', 'url': res.url, 'status': res.status, **tag,
+                           **({'sent_at_step': sent} if sent is not None else {})}, request)
         if faults.responses is not None and res.url.startswith(origin + '/'):
             faults.responses.append((name, res))
     page.on('response', on_response)
@@ -1362,12 +1455,18 @@ def run_step(step, index, flow, actors, origin, expect, faults, clocks, folder, 
         clocks.assertion(actor, index)
 
 
+SETUP_FAILED = 'not checked: the journey could not be set up, so none of its steps ran'
+
+
 def run_flow(browser, expect, flow, origin, out, report, axe_source, states=None, results=None, capture=None, root=None):
     """Run one journey. states: {session name: storage state} of the sessions signed in for this app process.
     results: the list the result joins (the report's flows unless this is a session sign-in). capture: called with
     the storage state after a sign-in whose every step passed."""
     multi = 'actors' in flow
-    result = {'id': flow['id'], 'title': flow.get('title', flow['id']), 'status': 'pass', 'steps': flow['steps']}
+    # Recorded before anything runs, so it must not read as a pass: it becomes one only once the journey is set up
+    # and its steps are about to run. A crash in the setup leaves it not checked.
+    result = {'id': flow['id'], 'title': flow.get('title', flow['id']), 'status': 'not_checked', 'steps': flow['steps'],
+              'error': SETUP_FAILED}
     if multi:
         result['actors'] = flow_actors(flow)
     if 'variant' in flow:
@@ -1384,7 +1483,6 @@ def run_flow(browser, expect, flow, origin, out, report, axe_source, states=None
             save_report(out, report)
             return
     folder = out / flow['id']
-    folder.mkdir()
     faults = Faults()
     clocks = Clocks(flow.get('server_time'))
     result['accessibility'] = []
@@ -1392,13 +1490,18 @@ def run_flow(browser, expect, flow, origin, out, report, axe_source, states=None
     actors, expected = {}, []
     memory = {'root': root or Path.cwd(), 'secrets': {}, 'trace_cut': {}, 'trace_path': trace_path}
     try:
+        folder.mkdir()
         for name in flow_actors(flow):
             actors[name] = open_actor(browser, flow, folder, name, faults, clocks, origin,
                                       states[signed_in[name]] if name in signed_in else None)
-    except Exception:
+    except Exception as exc:
         for context, _ in actors.values():
             context.close()
+        result.update(step_log=step_log(flow, 0), artifacts={}, faults=[], error=f'{SETUP_FAILED}: {exc}')
+        save_report(out, report)
         raise
+    result['status'] = 'pass'
+    del result['error']
     index = done = 0
     failed_at = None
     try:
@@ -1420,6 +1523,12 @@ def run_flow(browser, expect, flow, origin, out, report, axe_source, states=None
                 capture(actors[DEFAULT_ACTOR][0].storage_state())    # kept in memory, never written to the run folder
             except Exception as exc:
                 raise NotChecked(f'not checked: the signed-in state could not be read from the browser: {exc}')
+    except KeyboardInterrupt as exc:
+        # Ctrl-C or SIGTERM in the middle of the journey: what it did not reach was not checked.
+        result['status'] = 'not_checked'
+        failed_at = index if index > done else None
+        result['error'] = f'Step {index}: not checked: ' + interrupted(exc)
+        raise
     except Exception as exc:
         result['status'] = 'fail'
         if isinstance(exc, NotChecked):
@@ -1788,6 +1897,7 @@ def main(argv=None):
     """Exit status. 0: ok. 1: a finding (a journey failed; verify found a run that did not pass or evidence that is
     missing or altered). 2: could not run or bad input (setup and configuration errors, a refused command, a step
     that could not run, an infrastructure error). docs/quickstart.md has the table; a test keeps it true."""
+    previous = stop_on_signals()
     try:
         return run(argv)
     except Finding as exc:
@@ -1797,6 +1907,12 @@ def main(argv=None):
         # A typo in clickthrough.json is not a failing product: setup errors are never exit 1.
         print('Clickthrough: ' + str(exc), file=sys.stderr)
         return 2
+    except KeyboardInterrupt as exc:
+        # Ctrl-C, SIGTERM or SIGHUP: the app was stopped on the way out; the run did not finish.
+        print('Clickthrough: ' + interrupted(exc), file=sys.stderr)
+        return 2
+    finally:
+        restore_signals(previous)
 
 
 def run(argv=None):
@@ -1918,6 +2034,10 @@ def run(argv=None):
                 report.update(status='error', error='sandbox exited unsuccessfully')
         except (OSError, subprocess.TimeoutExpired, ValueError) as exc:
             report.update(status='error', error=str(exc))
+        except KeyboardInterrupt as exc:
+            report.update(status='error', error=interrupted(exc))
+            save_report(out, report)
+            raise
         finally:
             try:
                 subprocess.run(['docker', 'rm', '-f', name], capture_output=True, timeout=15)
@@ -1931,6 +2051,11 @@ def run(argv=None):
             report['status'] = run_status(report['flows'] + report.get('sessions', []))
         except Exception as exc:
             report.update(status='error', error=str(exc))
+        except KeyboardInterrupt as exc:
+            # run_browser stopped the app's process group on the way out.
+            report.update(status='error', error=interrupted(exc))
+            save_report(out, report)
+            raise
     report['duration_seconds'] = round(time.monotonic() - started, 2)
     for name, digest in source_files.items():
         file = root / name

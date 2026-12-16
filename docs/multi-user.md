@@ -233,8 +233,10 @@ first save wins (as above: exactly one new revision, each actor sees a result),
 last save wins (the second actor's text is what everyone sees after reload), or
 a conflict message. Prefer assertions that hold whichever save arrived first. If
 the refused save answers with an HTTP error, set `expect_status` (default none;
-for example 409): at most n - 1 such responses, and their console messages, are
-marked expected, because at least one save must be allowed to win.
+for example 409): at most n - 1 such responses to the requests the released clicks
+sent, and their console messages, are marked expected, because at least one save
+must be allowed to win. A response may arrive while a later step runs, but an
+error that answers a request a later step sent is never marked expected.
 
 ## Time: `clock_install` and `clock_advance`
 

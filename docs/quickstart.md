@@ -58,11 +58,16 @@ these exit 2.
 `init` refuses to overwrite a file. Configure `start` as an argument array,
 `base_url` as an unused `http://127.0.0.1:PORT`, and a `/health` endpoint returning
 200. The runner starts a fresh process, rejects an occupied port, and terminates
-the process group afterward. Use `CT_DATA_DIR` for disposable runtime storage.
+the process group afterward: SIGTERM, then SIGKILL for anything still running
+after 3 seconds, and it waits until the whole group has exited, so a server
+started by a wrapper such as `npm run` or `sh -c` is stopped too. The same
+happens when the run is stopped with Ctrl-C, SIGTERM or SIGHUP; the run is then
+recorded as `error`, not as a result. Use `CT_DATA_DIR` for disposable runtime storage.
 The app receives a minimal environment, without inherited API/database credentials.
 Local mode still has host filesystem/network access: use only trusted code.
 
-Each flow has a unique `id`, a `title`, an optional `viewport` (or `viewports`,
+Each flow has a unique `id` (letters, digits, `-` and `_`; `data` is reserved for
+the app's data folder), a `title`, an optional `viewport` (or `viewports`,
 see [breakpoints](#breakpoints-and-sideways-scrolling)), and `steps`:
 
 | Action | Fields | What it does |
@@ -213,7 +218,9 @@ does nothing, as for a person. The step itself never decides the result: follow
 it with a `count` or `text` check, such as "exactly one note exists" after a
 reload. Without one the flow gets a warning. If your server refuses the second
 request, declare its status with `expect_status` (for example `409`): one such
-response and its console message are then expected, and a second one is not.
+response to a request sent during this step, and its console message, are then
+expected, and a second one is not. The answer may arrive while a later step runs;
+an error that answers a request a later step sent is still an error.
 The timing of the two clicks is whatever the browser does in that run, so a
 pass shows this run only.
 
@@ -814,6 +821,7 @@ product. Messages for 1 and 2 go to standard error and start with `Clickthrough:
 | `check` | the `--output` folder is not empty | 2 |
 | `check` | under `ct.py run` without `--flow`, or with another flow's ID | 2 |
 | `check` | unknown option | 2 |
+| `check` | stopped by Ctrl-C, SIGTERM or SIGHUP before it finished | 2 |
 | `init` | the file was created | 0 |
 | `init` | the file already exists | 2 |
 | `verify` | the run passed and every artifact matches its hash | 0 |
