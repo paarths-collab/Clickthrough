@@ -918,28 +918,43 @@ def trace_rules_problem(flow):
     name = spec.get('file') if isinstance(spec, dict) else None
     if not isinstance(spec, dict) or set(spec) - {'rules', 'file'} or not isinstance(spec.get('rules'), str) \
             or not spec['rules'].strip() or not isinstance(name, str) or not name.strip() \
-            or '/' in name or '\\' in name or name in ('.', '..'):
+            or '/' in name or '\\' in name or name in ('.', '..', TRACE_RULES_COPY):
         return (f"flow {flow.get('id')}: trace_rules must be {{rules: <ct-trace rules file in the project>, "
-                "file: <name of the trace file the test writes in CT_EVIDENCE_DIR>}")
+                f"file: <name of the trace file the test writes in CT_EVIDENCE_DIR, not {TRACE_RULES_COPY}>}}")
     return None
 
 
-def run_trace_rules(root, spec, evidence_dir, rules_sha256):
+# ct.py run keeps the rules file it checked in the attempt folder under this name (a .txt, so hashed among the
+# artifacts), and a receipt's trace-rule results are recomputed from that copy: editing or deleting the rules file
+# in the project afterwards does not stop the comparison.
+TRACE_RULES_COPY = 'runner-trace-rules.txt'
+
+
+def run_trace_rules(root, spec, evidence_dir, rules_sha256, rules_path=None, keep_copy=True):
     """Check a flow's trace rules against the trace its test wrote. Returns (assertions, trace_checks).
 
     The assertions carry source "runner". A missing or invalid trace or rules file, or a rules file
-    that changed while the test ran (rules_sha256 is its hash from before), is one failed assertion."""
+    that changed while the test ran (rules_sha256 is its hash from before), is one failed assertion.
+    With keep_copy, the rules checked are kept as evidence_dir/TRACE_RULES_COPY (removed when they cannot be
+    read). rules_path, when given, is read instead of the project's rules file (a kept copy)."""
     import importlib.util
     spec_ = importlib.util.spec_from_file_location('ct_trace', Path(__file__).resolve().parent / 'ct-trace.py')
     tool = importlib.util.module_from_spec(spec_)
     spec_.loader.exec_module(tool)
     expected = (f"[trace rules {spec['rules']}] the test writes the trace {spec['file']} to CT_EVIDENCE_DIR "
                 'and every rule is checked')
+    copy = Path(evidence_dir) / TRACE_RULES_COPY
     try:
-        rules_path = local_file(root, spec['rules'])
-        if digest(rules_path) != rules_sha256:
+        if keep_copy and os.path.lexists(copy):
+            copy.unlink()  # a file of this name the test wrote is not the runner's copy
+        source = Path(rules_path) if rules_path is not None else local_file(root, spec['rules'])
+        data = source.read_bytes()
+        if hashlib.sha256(data).hexdigest() != rules_sha256:
             raise tool.InputError('the rules file changed while the test ran')
-        results = tool.evaluate(tool.load_rules(str(rules_path)), tool.load_trace(str(Path(evidence_dir) / spec['file'])))
+        if keep_copy:
+            copy.write_bytes(data)
+        results = tool.evaluate(tool.load_rules(str(copy if keep_copy else source)),
+                                tool.load_trace(str(Path(evidence_dir) / spec['file'])))
     except (tool.InputError, ValueError, OSError) as exc:
         results = [{'expected': expected, 'observed': f'{exc}; no trace rule was checked', 'passed': False}]
     assertions = [{**r, 'source': 'runner'} for r in results]
@@ -2229,16 +2244,27 @@ def _trace_checks_problem(root, receipt, folder, trace):
     if len(trace) == 1 and set(trace[0]) == {'expected', 'observed', 'passed', 'source'} \
             and trace[0]['passed'] is False and str(trace[0]['observed']).endswith(UNCHECKED_TRACE):
         return None
-    try:
-        if digest(local_file(root, checks['rules'])) != checks['rules_sha256']:
-            # The rules changed since the run: reported as stale (trace_rules_outcome, product hash). The hash in
-            # trace_checks is the one output.txt records when it records one (checked above), so editing it in
-            # result.json cannot reach this and skip the recompute.
-            return None
-    except (OSError, ValueError):
+    # Recomputed from the copy of the rules ct.py run kept in the receipt folder, whatever happened to the project's
+    # rules file since; the copy must have the hash trace_checks names, which is the one output.txt records when it
+    # records one (checked above). Receipts recorded before the copy was kept fall back to the project's rules file.
+    rules_path = None
+    for candidate in (os.path.join(folder, TRACE_RULES_COPY), checks['rules']):
+        try:
+            path = local_file(root, candidate)
+            if digest(path) == checks['rules_sha256']:
+                rules_path = path
+                break
+        except (OSError, ValueError):
+            continue
+    if rules_path is None:
+        # Nothing to recompute from. Failed results cannot make anything pass, but a passing result is not taken
+        # on result.json's word: the receipt is invalid (it is stale for its trace rules anyway).
+        if checks['passed'] is not False:  # it equals whether every trace result passed (checked above)
+            return (f'its runner trace-rule results cannot be recomputed: neither {TRACE_RULES_COPY} in the receipt '
+                    f'folder nor {checks["rules"]} has the rules hash they were checked with')
         return None
     recomputed, _ = run_trace_rules(root, {'rules': checks['rules'], 'file': checks['file']}, Path(root) / folder,
-                                    checks['rules_sha256'])
+                                    checks['rules_sha256'], rules_path=rules_path, keep_copy=False)
     if recomputed != trace:
         return (f'its runner trace-rule results are not what the rules in {checks["rules"]} give for the trace '
                 f'{trace_file}')

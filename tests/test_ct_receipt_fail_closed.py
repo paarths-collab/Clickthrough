@@ -21,7 +21,7 @@ import yaml  # noqa: E402
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'scripts'))
 from ct_core import (evidence_errors, identity, not_checked_reasons, recorded_assertions_problem,  # noqa: E402
-                     trace_rules_outcome)
+                     trace_rules_outcome, trace_rules_problem, TRACE_RULES_COPY)
 
 HISTORY = Path(__file__).resolve().parent.parent / 'scripts' / 'ct-history.py'
 
@@ -421,6 +421,71 @@ class TraceReceiptForgeryTest(unittest.TestCase):
         (self.root / self.flow()['last_run']['result']).write_text(json.dumps(receipt))
         errors = self.errors()
         self.assertTrue(any('runner trace-rule results are not what the rules' in e for e in errors), errors)
+
+    def forge_trace_pass(self, receipt):
+        for a in receipt['assertions']:
+            if a.get('source') == 'runner':
+                a.update(passed=True, outcome='pass')
+        receipt['trace_checks']['passed'] = True
+        receipt['status'] = 'pass'
+        result = self.flow()['last_run']['result']
+        (self.root / result).write_text(json.dumps(receipt))
+        mark_pass(self.root)
+        return result
+
+    def test_a_trace_rule_flipped_stays_invalid_after_the_rules_file_changes(self):
+        # sweep N01: a no-op edit (or deletion) of the rules file must not skip the recompute and let the forged
+        # failure count as a valid pass in history; the runner's kept copy of the rules is recomputed from.
+        for change in ('touch', 'delete'):
+            with self.subTest(change=change):
+                self.setUp()
+                out, receipt = self.run_flow('search,delete_all')
+                self.assertEqual(out.returncode, 1, out.stderr)
+                result = self.forge_trace_pass(receipt)
+                rules = self.root / 'trace-rules/F1.yaml'
+                if change == 'touch':
+                    rules.write_text(rules.read_text() + '# reviewed\n')
+                else:
+                    rules.unlink()
+                self.assertIn('runner trace-rule results are not what the rules',
+                              recorded_assertions_problem(self.root, receipt, result) or '')
+                self.assertEqual(history_flow(self.root), (0, 0))
+
+    def test_ct_run_keeps_the_rules_it_checked_hashed_with_the_receipt(self):
+        out, receipt = self.run_flow('search')
+        self.assertEqual(out.returncode, 0, out.stderr)
+        folder = os.path.dirname(self.flow()['last_run']['result'])
+        copy = os.path.join(folder, TRACE_RULES_COPY)
+        self.assertEqual((self.root / copy).read_bytes(), (self.root / 'trace-rules/F1.yaml').read_bytes())
+        self.assertIn(copy, [a['path'] for a in receipt['artifacts']])
+
+    def test_a_forged_trace_pass_with_nothing_to_recompute_from_is_invalid(self):
+        # sweep N01: with the kept copy gone (and unlisted) and the project's rules changed, a passing trace result
+        # is not taken on result.json's word.
+        out, receipt = self.run_flow('search,delete_all')
+        self.assertEqual(out.returncode, 1, out.stderr)
+        folder = os.path.dirname(self.flow()['last_run']['result'])
+        (self.root / folder / TRACE_RULES_COPY).unlink()
+        receipt['artifacts'] = [a for a in receipt['artifacts'] if not a['path'].endswith(TRACE_RULES_COPY)]
+        result = self.forge_trace_pass(receipt)
+        rules = self.root / 'trace-rules/F1.yaml'
+        rules.write_text(rules.read_text() + '# reviewed\n')
+        self.assertIn('runner trace-rule results cannot be recomputed',
+                      recorded_assertions_problem(self.root, receipt, result) or '')
+        self.assertEqual(history_flow(self.root), (0, 0))
+
+    def test_honest_trace_receipts_stay_valid_after_the_rules_file_changes(self):
+        for calls, passes in (('search', 1), ('search,delete_all', 0)):
+            with self.subTest(calls=calls):
+                self.setUp()
+                self.run_flow(calls)
+                rules = self.root / 'trace-rules/F1.yaml'
+                rules.write_text(rules.read_text() + '# reviewed\n')
+                self.assertEqual(history_flow(self.root), (1, passes))
+
+    def test_the_rules_copy_name_is_reserved(self):
+        self.assertIn(TRACE_RULES_COPY, trace_rules_problem(
+            {'id': 'F1', 'trace_rules': {'rules': 'r.yaml', 'file': TRACE_RULES_COPY}}) or '')
 
 
 if __name__ == '__main__':

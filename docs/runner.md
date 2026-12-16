@@ -603,9 +603,15 @@ writes anything: one line with the trace rules file, trace file and rules hash
 when the flow declares `trace_rules`, and one line when probes run. Those
 results must then be in `result.json`: a receipt whose `trace_checks` were
 dropped or name another rules hash, or whose probe results were dropped with
-`probes.json` deleted and unlisted too, is invalid evidence. So a forged rules
-hash cannot pass as a rules file that changed since the run, which is the one
-case where trace-rule results are not recomputed. The exit code is compared before anything
+`probes.json` deleted and unlisted too, is invalid evidence. Trace-rule results
+are recomputed from the copy of the rules file `ct.py run` keeps in the receipt
+folder (`runner-trace-rules.txt`, hashed among the artifacts) when it has the
+recorded rules hash, so editing or deleting the project's rules file after the
+run does not skip the comparison. A receipt without such a copy (recorded before
+it was kept, or with the copy removed) is recomputed from the project's rules
+file while that still has the recorded hash; otherwise passing trace-rule
+results cannot be recomputed and the receipt is invalid evidence (failing ones
+stay as recorded). The exit code is compared before anything
 else, and must be the whole number `ct.py run` records: `0.0` or `false` is an
 edited receipt, not exit 0. A receipt with no `evidence_source` is invalid
 rather than read as executed: rerun the flow. Agent-reported walks are compared
@@ -615,9 +621,7 @@ it is compared with (`assertions.json`, `output.txt`, `probes.json`, the trace)
 are rewritten together with recomputed hashes, which only the ledger, review
 and the guard catch; an edit of the trace file when its name has an extension
 the runner does not hash (it is listed among the artifacts only as `.json`,
-`.jsonl`, `.txt`, `.log` and the other artifact types); the trace-rule
-results of a receipt whose rules file changed since the run, which are not
-recomputed (that receipt is stale for its trace rules anyway); and, in receipts
+`.jsonl`, `.txt`, `.log` and the other artifact types); and, in receipts
 recorded before `output.txt` named the runner's own checks, trace-rule results
 dropped together with `trace_checks`, a forged rules hash, and probe results
 dropped together with `probes.json` and its listing, which only the gate's
@@ -644,7 +648,9 @@ checks the rules against that trace itself and adds one assertion per rule with
 `source: "runner"`, so a test that stops calling `ct-trace.py check` cannot drop
 them. A missing or invalid trace, a rules file that changed while the test ran,
 or a rule not exercised is a failed assertion. The receipt records
-`trace_checks` with the hash of the rules file, and `trace_rules` is part of the
+`trace_checks` with the hash of the rules file, the rules checked are kept as
+`runner-trace-rules.txt` in the receipt folder (so the trace file may not have
+that name), and `trace_rules` is part of the
 flow digest (only when declared). (`trace` is a different field: the note on a
 flow traced in code.)
 
