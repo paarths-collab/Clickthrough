@@ -307,6 +307,30 @@ class BrowserRunExportTest(unittest.TestCase):
             self.assertIn('<home>/x.txt', text)
             self.assertIn('- slow; profile in <local path>', text)
 
+    def test_a_sibling_whose_name_goes_on_with_any_character_is_not_shared_as_the_home_or_project(self):
+        # Sweep N102: the whole-folder guard stopped only at letters, digits, . and -, so a sibling named
+        # "<project> copy", "<project> (1)", "al+work" or "al@corp" was shared as <project> copy/secret-client/... and
+        # the absolute path scrub no longer saw the private folders under it.
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as users:
+            home = Path(users).resolve() / 'al'
+            home.mkdir()
+            project = Path(tmp).resolve()
+            siblings = [f'{project} copy', f'{project} (1)', f'{project}+old', f'{home}+work', f'{home}@corp',
+                        f'{home}~old', f'{home}=x', f'{home},bak', f'{home}(1)', f"{home}'s", f'{home} my old copy']
+            data = summary(tmp)
+            data['flows'][0]['error'] = 'h1 not found; ' + '; '.join(
+                f'see {s}/secret-client-{n}/contract.txt' for n, s in enumerate(siblings))
+            data['flows'][0]['warnings'] = [f'slow; in {home}/x.txt, ({project}), "{home}" and {project}.']
+            folder = self.project(tmp, data)
+            out = export(tmp, '--from-browser-run', folder, '--out', 'a.md', home=str(home))
+            self.assertEqual(out.returncode, 0, out.stderr)
+            text = (Path(tmp) / 'a.md').read_text()
+            self.assertNotIn('secret-client', text)
+            self.assertNotIn(users, text)
+            self.assertNotIn(str(project), text)
+            self.assertNotIn('contract', text)
+            self.assertIn('- slow; in <home>/x.txt, (<project>), "<home>" and <project>.', text)
+
     @unittest.skipUnless(os.path.isdir(str(Path(tempfile.gettempdir()).resolve()).swapcase()),
                          'needs a case-insensitive disk (macOS, Windows)')
     def test_a_sibling_of_the_home_in_another_letter_case_is_not_shared(self):

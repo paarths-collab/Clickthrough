@@ -897,8 +897,9 @@ note that only configured checks ran, and for each journey its status, error,
 warnings, steps and accessibility counts, plus the comparison when there is
 one. Captures are counted as withheld and never named or linked. Text typed
 into the page is shown as `<entered text>`, the project and home folders as
-`<project>` and `<home>` (whole folders only: a sibling such as `/home/alice` of
-the home `/home/al` is not one, and a home of `/` is not replaced), a `file:` URL
+`<project>` and `<home>` (whole folders only: a sibling such as `/home/alice`,
+`/home/al+work` or `/home/al copy` of the home `/home/al` is not one and is
+scrubbed with the rest of its path, and a home of `/` is not replaced), a `file:` URL
 and any other absolute path in error and warning text (one starting with a folder
 named so at this machine's root, in any letter case that opens it on a
 case-insensitive disk, or with a usual one such as `/tmp`, `/var` or `/work`, also after a colon

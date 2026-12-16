@@ -837,6 +837,23 @@ URL_WITH_HOST = re.compile(r'[A-Za-z][\w+.-]*://[^/\s]+')
 # What follows a scrubbed path and still belongs to it: an attached remainder after a bracket or comma
 # (<local path>[tenant]/page.tsx), or spaced words that go on with a / ((acme-merger)/client/app.js).
 PATH_TAIL = re.compile(r'<local path>(\S*/\S*)?((?:\s+(?!\S*://)[^\s/]\S*/\S*)*)')
+# Punctuation that may end a folder named in text (/home/al, or "/home/al") without being part of its name.
+_CLOSERS = frozenset(')]}>\'"`.,;:!?')
+
+
+def folder_ends(text, end):
+    """Whether a folder named in text ends at end rather than going on as a longer name (/home/al in /home/alice,
+    /home/al+work/x, /home/al (1)/x or /home/al copy/x): at a /, at the end of the text, at closing punctuation
+    that is all that is left of its word (/home/al), or "/home/al".), or at a space when the following spaced words
+    do not go on with a /."""
+    rest = text[end:]
+    if not rest or rest[0] == '/':
+        return True
+    if rest[0].isspace():
+        return not (re.match(rf'(?:\s+{_PATH_WORD})+/', rest) or re.match(r'\s+(?!\S*://)[^\s/]\S*/', rest))
+    return all(c in _CLOSERS for c in rest.split(None, 1)[0])
+
+
 CAPTURE_KINDS = (('screenshot', ('.png', '.jpg', '.jpeg')), ('recording', ('.webm', '.mp4')), ('trace', ('.zip', '.har')))
 
 
@@ -894,14 +911,16 @@ def export_browser_run(root, args):
                 kept[token], text = route, replaced
         for name in captures:
             text = text.replace(name, '<private capture>').replace(Path(name).name, '<private capture>')
-        # Only a whole folder: /home/al is not the start of its sibling /home/alice, which is left to the absolute
-        # path scrub rather than shared as <home>ice.
+        # Only a whole folder: /home/al is not the start of its sibling /home/alice, /home/al+work or /home/al copy,
+        # which are left to the absolute path scrub rather than shared as <home>ice or <home> copy/secret/...
+        def whole(label):
+            return lambda m: label if folder_ends(m.string, m.end()) else m.group(0)
         for place, label in places:
             for spelling in (place, place[len('/private'):]) if place.startswith('/private/') else (place,):
-                text = re.sub(re.escape(spelling) + r'(?![\w.-])', lambda m: label, text)
+                text = re.sub(re.escape(spelling), whole(label), text)
         for place, label in places:
             # A case-insensitive disk lets a tool report the home or project in another letter case.
-            text = re.sub(re.escape(place) + r'(?![\w.-])', lambda m: label, text, flags=re.I)
+            text = re.sub(re.escape(place), whole(label), text, flags=re.I)
         text = FILE_URL.sub('<local path>', text)
         if paths:
             # Any other absolute path (a temporary --output folder, a CI or container work folder): one whose first
