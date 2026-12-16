@@ -256,9 +256,14 @@ recompute, make the receipt invalid in the history as well as at the gate.
 Runner trace-rule or probe results (with `trace_checks`, `outcome_checks` or a
 runner `probes.json`) in a receipt whose `output.txt` does not record that the
 runner checked them are invalid too, so appending them to a flow without
-`trace_rules` or probes no longer adds `case_ids` nobody observed. Receipts
-recorded before `output.txt` carried those lines and that hold runner results
-are therefore invalid evidence: rerun those flows.
+`trace_rules` or probes no longer adds `case_ids` nobody observed. Those
+lines end with one `ct.py run` always writes, `Clickthrough: the test output
+follows`, and count only before it, so a test that prints a runner line itself
+does not back appended runner results; and the gate refuses runner trace-rule
+or probe results for a flow that declares no `trace_rules`, or no probes or
+claims, even with `output.txt` rewritten and rehashed. Receipts recorded before
+`output.txt` carried those lines and that hold runner results are therefore
+invalid evidence: rerun those flows.
 
 An outcome `not_checked` (a step that could not run) is honoured only when the
 recorded command is the installed quick check bound as the flow's test. A

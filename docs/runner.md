@@ -600,8 +600,12 @@ folder is compared whatever `result.json` says, so a test should not write a
 file of that name and shape itself. `ct.py run` also writes what it checks
 itself into `output.txt`, right after the `Command:` line and before the test
 writes anything: one line with the trace rules file, trace file and rules hash
-when the flow declares `trace_rules`, and one line when probes run. Those
-results must then be in `result.json`: a receipt whose `trace_checks` were
+when the flow declares `trace_rules`, one line when probes run, and always a
+last line, `Clickthrough: the test output follows`, after which the test's own
+output starts. Runner lines count only when that last line follows them, so a
+test that prints a runner line itself (its output comes after the end line)
+does not make its run look checked. Those results must then be in
+`result.json`: a receipt whose `trace_checks` were
 dropped or name another rules hash, or whose probe results were dropped with
 `probes.json` deleted and unlisted too, is invalid evidence. Runner results
 need those lines as well: runner trace-rule results or `trace_checks` in a
@@ -610,7 +614,12 @@ receipt whose `output.txt` names no trace rules, or runner probe results,
 probes, are invalid evidence, whatever rules, trace or `probes.json` sit in
 the receipt folder (listed among the artifacts or not). So a flow without
 `trace_rules` or probes cannot gain runner results, or the `case_ids` they
-carry, after the run. Trace-rule results
+carry, after the run. The gate also checks them against the flow the receipt is
+bound to (`flow_sha256` pins `trace_rules`, `probes`, `persisted` and
+`side_effects`): runner trace-rule results or `trace_checks` for a flow without
+`trace_rules`, or for other rules or trace files than it declares, and runner
+probe results or `outcome_checks` for a flow with no probes or claims, are
+invalid evidence even with `output.txt` rewritten and rehashed to match. Trace-rule results
 are recomputed from the copy of the rules file `ct.py run` keeps in the receipt
 folder (`runner-trace-rules.txt`, hashed among the artifacts) when it has the
 recorded rules hash, so editing or deleting the project's rules file after the
@@ -626,10 +635,16 @@ with their `observations.json` instead (`docs/native-evidence.md`).
 What is not detected: a consistent forgery, where `result.json` and the files
 it is compared with (`assertions.json`, `output.txt`, `probes.json`, the trace)
 are rewritten together with recomputed hashes, which only the ledger, review
-and the guard catch; an edit of the trace file when its name has an extension
+and the guard catch (the gate still refuses runner results of a kind the flow
+does not declare, as above, but `ct-history.py` and the run comparison (`ct.py status --compare`)
+read receipts without the flow they ran against and do not); a genuine
+`output.txt` from another run of the same flow put in place of the receipt's
+own, with its rules copy and trace, and rehashed (nothing compares its
+`Command:` line with the receipt's `command`); an edit of the trace file when its name has an extension
 the runner does not hash (it is listed among the artifacts only as `.json`,
 `.jsonl`, `.txt`, `.log` and the other artifact types); and, in receipts
-recorded before `output.txt` named the runner's own checks, trace-rule results
+recorded before `output.txt` named the runner's own checks (and ended them
+with the end line), trace-rule results
 dropped together with `trace_checks`, and probe results dropped together with
 `probes.json` and its listing, which only the gate's `trace_rules` and
 `probes` checks of the flow's current receipt refuse. Such a receipt whose

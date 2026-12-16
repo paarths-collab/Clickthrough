@@ -970,6 +970,9 @@ def run_trace_rules(root, spec, evidence_dir, rules_sha256, rules_path=None, kee
 # Receipts recorded before this have no such lines, so runner results in them are not taken as evidence.
 TRACE_HEADER = 'Clickthrough: the runner checks trace rules '
 PROBES_HEADER = 'Clickthrough: the runner checks probes and keeps their results in probes.json'
+# Always the last runner line, even when the runner checks nothing itself: the test's output starts after it, so a
+# test that prints TRACE_HEADER or PROBES_HEADER cannot pass its line off as the runner's (runner_checks_declared).
+RUNNER_END = 'Clickthrough: the test output follows'
 
 
 def runner_probes_planned(probes):
@@ -983,13 +986,15 @@ def runner_checks_header(trace_spec, rules_sha256, probes):
                                             'rules_sha256': rules_sha256}, sort_keys=True) + '\n'
     if runner_probes_planned(probes):
         lines += PROBES_HEADER + '\n'
-    return lines
+    return lines + RUNNER_END + '\n'
 
 
 def runner_checks_declared(text):
     """(trace, probes) from the lines ct.py run wrote after the Command line of output.txt: trace is the
-    {rules, file, rules_sha256} it checked (None when none), probes whether it ran probes."""
-    lines = text.split('\n')[1:3]
+    {rules, file, rules_sha256} it checked (None when none), probes whether it ran probes. Those lines count only
+    when RUNNER_END follows them: without it (a receipt from before it, or lines the test printed itself) the
+    runner recorded no checks, so (None, False)."""
+    lines = text.split('\n')[1:4]
     trace = None
     if lines and lines[0].startswith(TRACE_HEADER):
         try:
@@ -998,7 +1003,37 @@ def runner_checks_declared(text):
             trace = {}
         if not isinstance(trace, dict):
             trace = {}
-    return trace, bool(lines) and lines[0] == PROBES_HEADER
+    probes = bool(lines) and lines[0] == PROBES_HEADER
+    if probes:
+        lines.pop(0)
+    if not lines or lines[0] != RUNNER_END:
+        return None, False
+    return trace, probes
+
+
+def runner_results_flow_problem(flow, receipt):
+    """Why an executed receipt's runner results are not ones its flow makes ct.py run check, or None.
+
+    The gate has already pinned the flow as the run saw it (flow_sha256 covers trace_rules, probes, persisted and
+    side_effects). ct.py run checks trace rules only for a flow that declares trace_rules, with that rules file and
+    trace file, and runs probes only for a flow with probes or claims, so runner results of a kind the flow does not
+    declare were added after the run."""
+    if not isinstance(receipt, dict) or receipt.get('evidence_source') != EXECUTED:
+        return None
+    assertions = receipt.get('assertions') if isinstance(receipt.get('assertions'), list) else []
+    runner = [a for a in assertions if isinstance(a, dict) and a.get('source') == 'runner']
+    spec = flow.get(TRACE_RULES)
+    if any('probe_id' not in a for a in runner) or receipt.get('trace_checks') is not None:
+        if not isinstance(spec, dict):
+            return 'it has runner trace-rule results, but the flow declares no trace_rules for ct.py run to check'
+        checks = receipt.get('trace_checks')
+        if not isinstance(checks, dict) or (checks.get('rules'), checks.get('file')) != (spec.get('rules'), spec.get('file')):
+            return "its trace_checks are not the flow's trace_rules (rules file and trace file)"
+    if any('probe_id' in a for a in runner) or receipt.get('outcome_checks') is not None:
+        # ct_probe.plan: the flow's probes, and its persisted and side_effects claims.
+        if not any(flow.get(k) for k in ('probes', 'persisted', 'side_effects')):
+            return 'it has runner probe results, but the flow declares no probes or claims for ct.py run to check'
+    return None
 
 
 def trace_rules_outcome(root, flow, receipt):
@@ -2916,7 +2951,8 @@ def evidence_errors(root, flow, current, registry=None, support=None):
             errors.append(f'{fid}: passing result contains failed assertions or command')
         if flow['status'] == 'fail' and all(a['passed'] for a in assertions):
             errors.append(f'{fid}: failed result needs a failed assertion')
-        changed = recorded_assertions_problem(root, receipt, last.get('result'))
+        changed = recorded_assertions_problem(root, receipt, last.get('result')) \
+            or runner_results_flow_problem(flow, receipt)
         if changed:
             errors.append(f'{fid}: result.json does not match what its run recorded ({changed}); a receipt edited after '
                           'the run is invalid evidence, rerun the flow')

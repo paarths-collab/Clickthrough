@@ -15,7 +15,7 @@ from pathlib import Path
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CHECK = os.path.join(ROOT, "scripts", "ct-check.py")
 sys.path.insert(0, os.path.join(ROOT, "scripts"))
-from ct_core import CATEGORIES, identity, digest, flow_digest, atomic_json, support_digest, PROBES_HEADER
+from ct_core import CATEGORIES, identity, digest, flow_digest, atomic_json, support_digest, PROBES_HEADER, RUNNER_END
 _spec = importlib.util.spec_from_file_location("ct_check", CHECK)
 CT = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(CT)
@@ -876,7 +876,7 @@ def outcome(verdicts, probes=PROBES, **extra):
 def set_outcome(record):
     """Give the F1 receipt the probe results `record`, the way ct.py run writes them: outcome_checks, the same
     record in probes.json (hashed among the artifacts), one runner assertion per probe that ran, and the line in
-    output.txt, after the Command line, that says the runner ran probes."""
+    output.txt, after the Command line, that says the runner ran probes (with the runner's end line)."""
     def mutate(root):
         path = root / ".clickthrough/runs/r1/evidence/F1/result.json"
         receipt = json.loads(path.read_text())
@@ -885,7 +885,7 @@ def set_outcome(record):
         else:
             receipt["outcome_checks"] = record
             output = path.parent / "output.txt"
-            output.write_text(f"Command: {json.dumps(receipt['command'])}\n{PROBES_HEADER}\n" + output.read_text())
+            output.write_text(f"Command: {json.dumps(receipt['command'])}\n{PROBES_HEADER}\n{RUNNER_END}\n" + output.read_text())
             for entry in receipt["artifacts"]:
                 if Path(entry["path"]).name == "output.txt":
                     entry["sha256"] = digest(output)

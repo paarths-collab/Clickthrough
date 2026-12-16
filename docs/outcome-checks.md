@@ -122,8 +122,12 @@ recorded before that line existed are refused for this only by the gate's
 check of the flow's current receipt). Without that line no probe result counts:
 probe assertions, `outcome_checks` or a runner `probes.json` added to a receipt
 whose `output.txt` does not record that probes ran make it invalid evidence,
-even when the added `probes.json` is listed with its hash. Rewriting
-`probes.json` and its hash as well is not detected here.
+even when the added `probes.json` is listed with its hash. The line counts only
+when the runner's end line (`Clickthrough: the test output follows`) follows
+it, so a test that prints it itself does not count. The gate also refuses
+probe results for a flow that declares no probes or claims, even with
+`output.txt` rewritten and rehashed. Rewriting `probes.json` and its hash as
+well, for a flow that has probes, is not detected here.
 
 A test that writes an assertion with `"source": "runner"` is refused: its run is
 recorded as a failure.

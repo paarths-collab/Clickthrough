@@ -323,6 +323,118 @@ class FailClosedReceiptTest(unittest.TestCase):
         self.assert_forgery_refused(result, receipt, 'output.txt records no probes the runner ran')
 
 
+    def forge_on_a_test_printed_header(self, header):
+        """F1 covers S1-C1 only and prints `header` as its first line, where ct.py run writes its own header lines
+        for a flow that declares them; this flow declares no trace_rules or probes."""
+        test = self.root / 'clickthrough-tests/F1.py'
+        test.write_text(f'print({header!r}, flush=True)\n' + test.read_text())
+        result = self.cover_only_s1()
+        self.assertIn(header, (self.root / os.path.dirname(result) / 'output.txt').read_text())
+        return result, self.root / os.path.dirname(result)
+
+    def test_a_trace_header_printed_by_the_test_does_not_back_appended_trace_results(self):
+        # sweep N01 (append): output.txt's line after Command was the test's own first line when the flow declared
+        # no trace_rules, so a test printing TRACE_HEADER let runner trace results appended after the run pass.
+        from ct_core import run_trace_rules, TRACE_HEADER
+        rules = yaml.safe_dump({'rules': [{'id': 'X', 'kind': 'must_not_call', 'tool': 'nothing_ever',
+                                           'case_ids': ['G1-C1']}]}).encode()
+        sha = hashlib.sha256(rules).hexdigest()
+        result, folder = self.forge_on_a_test_printed_header(
+            TRACE_HEADER + json.dumps({'rules': 'FORGEDRULES', 'file': 't.jsonl', 'rules_sha256': sha}, sort_keys=True))
+        rel = os.path.dirname(result)
+        (folder / 'forged-rules.txt').write_bytes(rules)
+        (folder / 't.jsonl').write_text(json.dumps({'type': 'tool_call', 'name': 'search'}) + '\n')
+        added, checks = run_trace_rules(self.root, {'rules': os.path.join(rel, 'forged-rules.txt'), 'file': 't.jsonl'},
+                                        folder, sha)
+        checks['rules'] = 'FORGEDRULES'
+
+        def change(r):
+            r['assertions'] += added
+            r['trace_checks'] = checks
+            for name in ('forged-rules.txt', TRACE_RULES_COPY, 't.jsonl'):
+                if (folder / name).exists():
+                    r['artifacts'].append({'path': os.path.join(rel, name),
+                                           'sha256': hashlib.sha256((folder / name).read_bytes()).hexdigest()})
+        receipt = self.edit_receipt(change)
+        self.assert_forgery_refused(result, receipt, 'output.txt records no trace rules the runner checked')
+
+    def test_a_probes_header_printed_by_the_test_does_not_back_appended_probe_results(self):
+        # sweep N01 (append): the same with PROBES_HEADER and a probes.json added to the folder.
+        from ct_core import PROBES_HEADER
+        result, folder = self.forge_on_a_test_printed_header(PROBES_HEADER)
+        record = {'checked_by': 'runner', 'probes_sha256': '0' * 64, 'claimed_by_test_only': [],
+                  'probes': [{'id': 'p', 'kind': 'file', 'backs': 'G1-C1', 'verdict': 'pass', 'before': None,
+                              'after': {'held': True, 'observed': 'y', 'error': None}}]}
+        (folder / 'probes.json').write_text(json.dumps(record))
+
+        def change(r):
+            r['assertions'].append({'expected': 'runner probe p (file) backs: G1-C1', 'observed': 'pass: y',
+                                    'passed': True, 'source': 'runner', 'probe_id': 'p'})
+            r['outcome_checks'] = record
+            r['artifacts'].append({'path': os.path.join(os.path.dirname(result), 'probes.json'),
+                                   'sha256': hashlib.sha256((folder / 'probes.json').read_bytes()).hexdigest()})
+        receipt = self.edit_receipt(change)
+        self.assert_forgery_refused(result, receipt, 'output.txt records no probes the runner ran')
+
+    def test_runner_results_need_a_flow_that_declares_them_even_with_output_txt_rehashed(self):
+        # sweep N01 (append): with output.txt itself rewritten to carry runner header lines and rehashed, the gate
+        # still refuses runner trace or probe results for a flow (pinned by flow_sha256) that declares no
+        # trace_rules or probes: ct.py run never checks those for it.
+        from ct_core import run_trace_rules, runner_checks_header
+        result = self.cover_only_s1()
+        rel = os.path.dirname(result)
+        folder = self.root / rel
+        output = folder / 'output.txt'
+        original, transcript = self.receipt(), output.read_text()
+        rules = yaml.safe_dump({'rules': [{'id': 'X', 'kind': 'must_not_call', 'tool': 'nothing_ever',
+                                           'case_ids': ['G1-C1']}]}).encode()
+        sha = hashlib.sha256(rules).hexdigest()
+        (folder / 'forged-rules.txt').write_bytes(rules)
+        (folder / 't.jsonl').write_text(json.dumps({'type': 'tool_call', 'name': 'search'}) + '\n')
+        spec = {'rules': os.path.join(rel, 'forged-rules.txt'), 'file': 't.jsonl'}
+        added, checks = run_trace_rules(self.root, spec, folder, sha)
+        command, rest = transcript.split('\n', 1)
+        rest = rest.split('\n', 1)[1]  # past the runner's own end line
+        output.write_text(command + '\n' + runner_checks_header(spec, sha, None) + rest)
+
+        def change(r):
+            r['assertions'] += added
+            r['trace_checks'] = checks
+            r['artifacts'] = [a for a in r['artifacts'] if os.path.normpath(a['path']) != os.path.join(rel, 'output.txt')]
+            for name in ('output.txt', 'forged-rules.txt', TRACE_RULES_COPY, 't.jsonl'):
+                if (folder / name).exists():
+                    r['artifacts'].append({'path': os.path.join(rel, name),
+                                           'sha256': hashlib.sha256((folder / name).read_bytes()).hexdigest()})
+        receipt = self.edit_receipt(change)
+        # A consistent forgery for the receipt folder alone (docs/runner.md, not detected) ...
+        self.assertIsNone(recorded_assertions_problem(self.root, receipt, result))
+        # ... that the flow it is bound to still refuses.
+        code, data = self.gate()
+        self.assertNotEqual(code, 0, data)
+        self.assertTrue(data['verdict'].startswith(('CANNOT TELL', 'NOT READY')), data['verdict'])
+        self.assertTrue(any('the flow declares no trace_rules' in e for e in data['errors']), data['errors'])
+        output.write_text(transcript)
+        (self.root / result).write_text(json.dumps(original))
+        code, data = self.gate()
+        self.assertFalse(any('the flow declares' in e for e in data['errors']), data['errors'])
+
+    def test_runner_probe_results_need_a_flow_that_declares_probes(self):
+        # sweep N01 (append): the flow-side check for probe results, on a receipt alone.
+        from ct_core import runner_results_flow_problem
+        receipt = {'evidence_source': 'executed', 'assertions': [
+            {'expected': 'x', 'observed': 'pass: y', 'passed': True, 'source': 'runner', 'probe_id': 'p'}]}
+        self.assertIn('declares no probes or claims', runner_results_flow_problem({}, receipt))
+        self.assertIsNone(runner_results_flow_problem({'probes': [{'id': 'p'}]}, receipt))
+        self.assertIsNone(runner_results_flow_problem({'side_effects': ['x']}, receipt))
+        self.assertIn('declares no probes', runner_results_flow_problem({}, {'evidence_source': 'executed',
+                                                                            'assertions': [], 'outcome_checks': {}}))
+        trace = {'evidence_source': 'executed', 'assertions': [], 'trace_checks': {'rules': 'r', 'file': 'f'}}
+        self.assertIn('declares no trace_rules', runner_results_flow_problem({}, trace))
+        self.assertIn("not the flow's trace_rules",
+                      runner_results_flow_problem({'trace_rules': {'rules': 'r', 'file': 'g'}}, trace))
+        self.assertIsNone(runner_results_flow_problem({'trace_rules': {'rules': 'r', 'file': 'f'}}, trace))
+
+
 class ProbeReceiptForgeryTest(unittest.TestCase):
     """A run that failed only on the runner's probes cannot be edited into a pass in result.json alone."""
     Probe = test_ct_probe.ProbeRunTest
