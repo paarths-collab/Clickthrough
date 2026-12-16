@@ -589,8 +589,8 @@ records no result. The runner sends SIGTERM to the test's whole process group
 first, so a test can stop what it started (the quick check stops its app),
 and SIGKILL to whatever is left after 10 seconds. `--timeout` stops the test
 the same way; the receipt then records exit 124 and a failing assertion "test
-command completes within --timeout". Every process the test starts carries
-this run's token in `CT_OWNER_TOKENS`, also one in a session of its own (the
+command completes within --timeout" with `source: "runner"`. Every process
+the test starts carries this run's token in `CT_OWNER_TOKENS`, also one in a session of its own (the
 quick check's app, a daemon): when the test ends or is stopped, whatever still
 carries the token gets SIGTERM, then SIGKILL after 3 seconds, and `output.txt`
 says how many were stopped. A process that does not carry the token, such as

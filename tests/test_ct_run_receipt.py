@@ -19,7 +19,8 @@ import test_ct_lifecycle  # noqa: E402  (its ready_project installs a project an
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / 'scripts'))
-from ct_core import binding_change, command_binding, command_runs_test_file, identity, read_registry, support_digest  # noqa: E402
+from ct_core import (binding_change, command_binding, command_runs_test_file, evidence_errors, identity,  # noqa: E402
+                     read_registry, recorded_assertions_problem, support_digest)
 
 
 class RealReceiptTest(unittest.TestCase):
@@ -345,6 +346,64 @@ class RealReceiptTest(unittest.TestCase):
         self.assertEqual(code, 1, data)
         self.assertTrue(any('result.json records exit code 0, output.txt records 1' in e for e in data['errors']),
                         data['errors'])
+
+    def test_a_timed_out_run_is_a_valid_failed_receipt_not_an_edited_one(self):
+        # The timeout assertion is the runner's own: the gate, status and the history read the receipt as an
+        # honest failure, whether the test wrote its assertions before it hung or wrote none.
+        test = self.root / 'clickthrough-tests/F1.py'
+        test.write_text(test.read_text() + "if os.environ.get('CT_FIXTURE_HANG_AFTER'): time.sleep(60)\n")
+        timeout = {'expected': 'test command completes within --timeout 2 s',
+                   'observed': 'timed out; the command was stopped', 'passed': False, 'source': 'runner'}
+        for label, env in (('wrote assertions, then hung', {'CT_FIXTURE_HANG_AFTER': '1'}),
+                           ('hung before writing any', {'CT_FIXTURE_HANG': '1'})):
+            with self.subTest(label):
+                out = self.run_flow('local', '--timeout', '2', env=env)
+                self.assertEqual(out.returncode, 124, out.stdout + out.stderr)
+                receipt = self.receipt()
+                self.assertEqual((receipt['status'], receipt['exit_code']), ('fail', 124))
+                self.assertIsNone(recorded_assertions_problem(self.root, receipt, self.flow()['last_run']['result']))
+                self.assertEqual(evidence_errors(self.root, self.flow(), identity(self.root)), [])
+                _, data = self.gate()
+                self.assertFalse([e for e in data['errors'] if 'does not match what its run recorded' in e],
+                                 data['errors'])
+                self.assertEqual(data['failing_flows'], ['F1'], data)
+                status = self.call(self.root, sys.executable, self.runner, 'status')
+                self.assertNotIn('does not match what its run recorded', status.stdout + status.stderr)
+                history = self.call(self.root, sys.executable, str(self.ct / 'bin/ct-history.py'), 'flows', '--json')
+                self.assertEqual(history.returncode, 0, history.stderr)
+                self.assertNotIn('does not match what its run recorded', history.stdout + history.stderr)
+                self.assertIn(timeout, receipt['assertions'])
+
+    def test_a_timeout_still_records_not_checked_from_another_test_as_a_failure(self):
+        # Only the quick check may say "could not run"; a timeout does not change that for any other test.
+        test = self.root / 'clickthrough-tests/F1.py'
+        test.write_text("import json, os, time\n"
+                        "open(os.environ['CT_ASSERTIONS_FILE'], 'w').write(json.dumps([{'expected': 'saved value is "
+                        "correct', 'observed': 'not reached', 'passed': False, 'outcome': 'not_checked'}]))\n"
+                        "time.sleep(60)\n")
+        out = self.run_flow('local', '--timeout', '2')
+        self.assertEqual(out.returncode, 124, out.stdout + out.stderr)
+        self.assertIn('the test marked assertions outcome "not_checked"', out.stderr)
+        receipt = self.receipt()
+        self.assertEqual(receipt['status'], 'fail')
+        self.assertFalse([a for a in receipt['assertions'] if 'outcome' in a], receipt['assertions'])
+        self.assertIsNone(recorded_assertions_problem(self.root, receipt, self.flow()['last_run']['result']))
+
+    def test_an_empty_file_the_test_left_is_not_an_artifact_but_a_named_one_must_have_content(self):
+        test = self.root / 'clickthrough-tests/F1.py'
+        test.write_text(test.read_text() + "Path(os.environ['CT_EVIDENCE_DIR'], 'server.log').write_text('')\n")
+        out = self.run_flow()
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        receipt = self.receipt()
+        self.assertEqual(receipt['status'], 'pass')
+        self.assertFalse([a for a in receipt['artifacts'] if a['path'].endswith('/server.log')], receipt['artifacts'])
+        self.assertEqual(self.gate()[0], 0)
+        # A file named with --artifact is still refused when empty.
+        empty = f'.clickthrough/runs/{self.run_id}/empty.log'
+        (self.root / empty).write_text('')
+        out = self.run_flow('local', '--artifact', empty)
+        self.assertNotEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertIn('empty file: ' + empty, out.stderr)
 
     def test_stubs_recorded_by_a_real_run_are_compared(self):
         self.edit_registry(lambda d: d['run'].update(stubs=[{'name': 'payments', 'port': 4010}]))

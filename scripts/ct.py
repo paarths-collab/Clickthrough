@@ -697,11 +697,7 @@ def main():
         problem = 'test assertions may not claim source "runner"; only the runner writes those'
     if problem:
         assertions = [{'expected': 'test records its observed assertions', 'observed': f'{problem}; exit {code}', 'passed': False}]
-    if code == 124 and timed_out:
-        # Named as what happened, whatever the stopped test wrote before it was stopped.
-        assertions = assertions + [{'expected': f'test command completes within --timeout {args.timeout:g} s',
-                                    'observed': 'timed out; the command was stopped', 'passed': False}]
-    elif any(a.get('outcome') == NOT_CHECKED for a in assertions) and not (
+    if any(a.get('outcome') == NOT_CHECKED for a in assertions) and not (
             names_test and binding_kind.get('quick_check') is True and quick_check_not_checked(attempt, code)):
         # "Could not run" takes a failure out of the verdict and needs no bug, so only the browser quick
         # check's own not-checked result may say it, and only when the bound command is that quick check;
@@ -711,6 +707,12 @@ def main():
               'not run (exit 2 and status not_checked in CT_EVIDENCE_DIR/browser/summary.json); they are recorded as '
               'failures', file=sys.stderr)
         assertions = [{k: v for k, v in a.items() if not (k == 'outcome' and v == NOT_CHECKED)} for a in assertions]
+    if code == 124 and timed_out:
+        # Named as what happened, whatever the stopped test wrote before it was stopped. The runner observed it,
+        # so it carries source "runner" like the other assertions the runner appends.
+        assertions = assertions + [{'expected': f'test command completes within --timeout {args.timeout:g} s',
+                                    'observed': 'timed out; the command was stopped', 'passed': False,
+                                    'source': 'runner'}]
     trace_checks = None
     if trace_spec is not None:
         checked, trace_checks = run_trace_rules(root, trace_spec, attempt, rules_hash)

@@ -234,7 +234,8 @@ class StopLeavesNoAppTest(LifecycleCase):
         receipt = json.loads((attempt / 'result.json').read_text())
         self.assertEqual((receipt['status'], receipt['exit_code']), ('fail', 124))
         self.assertIn({'expected': 'test command completes within --timeout 20 s',
-                       'observed': 'timed out; the command was stopped', 'passed': False}, receipt['assertions'])
+                       'observed': 'timed out; the command was stopped', 'passed': False, 'source': 'runner'},
+                      receipt['assertions'])
         self.assertIn('command exceeded timeout (20 s)', (attempt / 'output.txt').read_text())
         self.assertEqual(json.loads(out)['status'], 'fail')
 
