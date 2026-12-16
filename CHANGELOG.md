@@ -29,6 +29,14 @@ file names under them, in errors, kept URLs or configured step text. Routes
 such as `/dashboard` stay readable. A JSON export masks credential, card,
 form and environment values by their key, also in HAR-style name/value pairs,
 and counts them in its list of what was removed.
+The words in front of a path go with it back to a common word such as `wrote`
+or `see`, so a relative folder name with spaces, brackets or quotes
+(`Acme Merger Plan/...`, `Client (Jane Doe)/...`) is not shown in part. A
+URL's `#` fragment, a path encoded twice (`%252F`), matrix parameters
+(`;jsessionid=`), reset and verify tokens in a URL path, a HAR's
+`queryString`, every value of a submitted form, card numbers, and credentials
+written with a space (`--password VALUE`, `X-Api-Key VALUE`, `curl -u
+user:pass`) are removed too.
 `--private` keeps the full local evidence for the owner. Export never
 overwrites an existing file, in either mode.
 

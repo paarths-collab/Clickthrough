@@ -868,7 +868,11 @@ names with spaces, brackets, quotes or any letters, and `file:`, `~/` and
 Windows paths), the local user name, machine name and project folder name,
 environment variable values (`NAME=value`, and the values set in the
 environment export runs in), `Authorization` headers, cookies, API keys,
-session tokens, passwords and other credential fields, text the project's quick
+session tokens, passwords and other credential fields (also written with a
+space, as in `--password VALUE`, `api_key VALUE`, `X-Api-Key VALUE` or
+`password is VALUE` when the value holds a digit, `curl -u user:pass` and
+`-pVALUE`), payment card numbers (digits that pass the card checksum), text the
+project's quick
 check journeys type or choose (from `clickthrough.json`) and values echoed by
 `fill(...)` and similar calls, URL user names and passwords and every URL
 parameter value except paging and sorting (`page`, `limit`, `sort`, ...), email
@@ -877,13 +881,21 @@ addresses, and inline `data:` images. It prints what it removed, by class, with
 In a JSON or JSONL file the value of every key that names a credential
 (`password`, `pass`, `token`, `secret`, `authorization`, `cookie`, `api_key`,
 `auth`, `session`, `sessionid`, `sid`, `csrf`, `jwt`, `credentials`,
-`private_key`), a card or one-time code field (`card_number`, `cvv`, `otp`,
-`pin`), or an environment variable (`NAME_WITH_UNDERSCORE`, or any value under
-`env` or `environment`) is masked whole, as is the `value` of a
-`{"name": ..., "value": ...}` pair that names one (how a HAR stores headers),
-and the text and field values of a submitted form (`postData`); a form body
-in text (`email=...&card=...`) keeps only its paging and sorting values. Every
-masked value is counted in the list of what was removed.
+`private_key`, `bearer`), a card, identity or one-time code field (`card`,
+`card_number`, `cc_number`, `cvv`, `cvc`, `ssn`, `otp`, `pin`), or an
+environment variable (`NAME_WITH_UNDERSCORE`, or any value under `env` or
+`environment`) is masked whole, as is the `value` of a
+`{"name": ..., "value": ...}` pair that names one (how a HAR stores headers).
+Every value of a submitted form (under `form`, `formData`, `postData`,
+`submitted` and similar keys) is masked, at any depth, except its fields'
+names and its media type; a form body in text (`email=...&card=...`, also
+`name=Jane Doe&card=...`) keeps only its paging and sorting values. URL
+parameters stored apart from their URL (a HAR's `queryString`, `params` or
+`query`) keep only paging and sorting values, like the URL itself. Every masked
+value is counted in the list of what was removed. Keys and values are
+otherwise cleaned as text, so a personal detail under an ordinary key (a
+`name` in a response body) is not recognised: that is what the human review is
+for.
 **`--private`** keeps the full local evidence as recorded (only your own
 `--redact-key` and `--redact-pattern` are applied); it is for the owner, not for
 sharing. In either mode export never overwrites a file: the destination must
@@ -940,7 +952,17 @@ a request path right after an HTTP method (`GET /api/users/42`), and plain
 words such as `text/html` or `2/3`. Any other word with a `/` (an absolute or
 relative path, a `file:` URL, `-I/opt/...`), a percent-encoded path
 (`%2F`), or a Windows path, is replaced together with the rest of its clause
-by `<local path>`. A clause ends at a kept URL or at the end of the text, and
+by `<local path>`, and so are the words in front of it back to the last word
+that says what happened to it (`wrote`, `see`, `saved to`, `Error:`, an HTTP
+method): a relative folder name may hold spaces, brackets or quotes, so
+`Error: wrote Acme Merger Plan/Final Report.pdf` and
+`could not read Client (Jane Doe)/notes.txt` become `Error: wrote <local path>`
+and `could not read <local path>`. Only a short list of such common words,
+labels ending in `:`, error codes and `.class` or `#id` selectors stay in front
+of a path; any other word there goes with it. A word without a `/` or `\`
+anywhere else is shown as it is, so a bare file name with no folder
+(`wrote Final Report.pdf`) is not recognised as private. A clause ends at a
+kept URL or at the end of the text, and
 at `; ` or ` | ` only where the path's name visibly ended: its last word looks
 like a file name (`x.txt`) and the words after it are not the rest of one. So
 `wrote /home/al/out/Final Report.pdf; retry at http://127.0.0.1:4318/login`
@@ -951,14 +973,22 @@ error can lose more than the private detail; the home and project are not
 shown as `<home>` or `<project>` either, since the file names under them are
 private too. A journey's route is kept only as a word of its own, never inside
 or after a path (`Projects (2024)/settings backup.json` goes whole). A path or
-route that matches the home or project folder is never kept; with the home at
-the root (`HOME=/`), a one-segment word that ends like a file name, or is
-followed by one (`/Final Report.pdf`, `/secrets.env`), is not taken for a
-route; and a request path under the folder that holds the home (`POST
-/Users/alice/...` when the home is `/Users/al`) is not kept. A kept URL is
-shown without the home or project path (`http://localhost:8000/<local path>`)
-and without the user or machine name, even inside a word
-(`http://<user>-laptop.local:3000`). A configured step's text keeps its
+route that matches the home or project folder is never kept; a one-segment
+word that ends like a file name, or is followed by one (`/Final Report.pdf`,
+`/secrets.env`), is not taken for a route; a path or request path that starts
+like a machine folder (`/home/NAME/...`, `/Users/NAME/...`, `/root/`, `/tmp/`,
+`/Volumes/`, `/mnt/`, a drive) or under the folder that holds the home (`POST
+/Users/alice/...` when the home is `/Users/al`) is not kept; and with the home
+at the root (`HOME=/`) a request path that ends like a file or starts with a
+home folder (`GET /Documents/taxes.pdf`) is not kept either. A kept URL is
+shown without the user or machine name, even inside a word
+(`http://<user>-laptop.local:3000`), without matrix parameter values
+(`;jsessionid=<redacted>`) and without a one-time token after a reset, verify
+or invite step (`/reset/<redacted>`). When its path or `#` fragment is the home
+or project, starts like a machine folder (`/#/home/NAME/...`) or is a path
+encoded twice (`%252F`), the URL is shown as `http://localhost:8000/<local path>`
+and the rest of its clause goes with it. The user name is also replaced where
+it is joined to another word (`bob-laptop`, `bob_backup`). A configured step's text keeps its
 routes (`/home/dashboard`) but not the home or project, nor a `~/`, drive or
 `file:` path. The
 report ends with what it removed, by class, and a reminder that a person must

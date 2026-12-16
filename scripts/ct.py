@@ -837,7 +837,8 @@ def other_test_file(root, registry, flow, command):
 # recognise as safe: words without a /, http(s) URLs with their parameter values, local names and local paths
 # removed, the routes a journey's steps open, and single /route words such as /dashboard. Anything else holding a /
 # (an absolute or relative path, a file: URL, a percent-encoded or Windows path) is replaced, together with the rest
-# of its clause, by <local path>: every word after a path may still be part of its name. A clause ends at a kept URL
+# of its clause, by <local path>: every word after a path may still be part of its name, and so may every word in
+# front of it back to a word that says what happened to it (wrote, see, saved to; Shareable._said). A clause ends at a kept URL
 # or the end of the text, and at "; " or " | " only where the path visibly ended there: its last word has a file
 # extension and what follows is not the rest of a file name (see Shareable._ended).
 CAPTURE_KINDS = (('screenshot', ('.png', '.jpg', '.jpeg')), ('recording', ('.webm', '.mp4')), ('trace', ('.zip', '.har')))
@@ -880,12 +881,57 @@ _SECRET_FIELD = re.compile(rf'''(?i)(?<![\w-])({_SECRET_NAME})'''
                            r'''(["'`]?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;&'"`)\]}]+)''')
 # A JSON key (or the name of a name/value pair, as a HAR or network log stores headers and form fields) whose value is
 # a credential or a submitted secret: masked whole in a shareable export.
-_SECRET_KEY_NAME = re.compile(rf'(?i){_SECRET_NAME}|(?:proxy-)?authorization|(?:set-)?cookie|.*api[-_]?key.*|pass')
+_SECRET_KEY_NAME = re.compile(rf'(?i){_SECRET_NAME}|(?:proxy-)?authorization|(?:set-)?cookie|.*api[-_]?key.*|pass|bearer|card')
+# A credential written with a space instead of ':' or '=': an option (--password hunter2, --token abc, -u user:pass),
+# a name followed by a value that holds a digit (api_key abc123, X-Api-Key abc123, password is hunter2x) and a
+# password joined to -p (mysql -phunter2x).
+_SECRET_OPTION = re.compile(rf'''(?i)(?<![\w-])(--?(?:{_SECRET_NAME})|-u|--user)(\s+|=)(?!-)[^\s\x00-\x02]+''')
+_SECRET_SPACED = re.compile(rf'''(?i)(?<![\w-])({_SECRET_NAME})(\s+(?:(?:is|was|of|for)\s+)?)'''
+                            r'''(?=[^\s,;\x00-\x02]*\d)[^\s,;'"`)\]}\x00-\x02]{4,}''')
+_JOINED_PASSWORD = re.compile(r'(?<![\w-])-p(?=[^\s]*[A-Za-z])(?=[^\s]*\d)[^\s\x00-\x02]{4,}')
+# A payment card number (13 to 19 digits, spaces or dashes allowed between them) that passes the Luhn check.
+_CARD = re.compile(r'(?<![\w-])\d(?:[ -]?\d){12,18}(?![\w-])')
+# A submitted form body whose first value has spaces: name=Jane Doe&card=4111.
+_SPACED_FORM = re.compile(r'(?<![\w%])[\w.%\[\]+-]+=[^\s&=]*(?: [^\s&=]+){1,3}(?:&[\w.%\[\]+-]+=[^\s&]*)+(?!\S)')
+# A URL path segment after a reset, verify or invite step: a one-time token, however short (/reset/k9Xq2Lm7Pz).
+_TOKEN_SEGMENT = re.compile(r'(?i)(/(?:reset|reset[-_]password|password[-_]reset|verify|verification|confirm|'
+                            r'confirmation|invite|invitation|activate|activation|magic|magic[-_]link|token|tokens|'
+                            r'unsubscribe|share|s|t)/)([^/?#;]*\d[^/?#;]*)')
+# The start of a URL path or fragment that is a machine's folder, not a page: a home (/home/bob/..., /Users/bob/...),
+# /root, a temporary or mounted folder or a drive.
+_MACHINE_PATH = re.compile(r'^/*(?:home/[^/]+/.|Users/[^/]+/.|root/.|tmp/.|private/(?:var|tmp)/|var/folders/|'
+                           r'Volumes/[^/]+/.|mnt/[^/]+/.|media/[^/]+/.|[A-Za-z]:[\\/])')
+# Folders a home holds: with the home at the file system root, /Documents/... is the home's, not a page.
+_HOME_FOLDERS = {'documents', 'desktop', 'downloads', 'pictures', 'music', 'movies', 'videos', 'library', 'dropbox',
+                 'onedrive', 'public', 'templates', '.ssh', '.aws', '.config', '.gnupg', '.kube', '.local', '.cache'}
+# Words that may stay in front of a path in its clause: they say what happened to the path, and are no part of a
+# private name. Any other word between them and the path (Acme, (Jane, [draft]) may be the start of a folder name
+# with spaces, and goes with the path.
+_CLAUSE_WORDS = set('''a an the to from in into at on of for with by via as is was were be been being are not no and or
+but then while when after before during could couldn't cannot can't can did didn't does doesn't do don't will would
+should unable failed fail fails failure error errors warning warn info debug note fatal exception traceback wrote
+write writes writing written read reads reading save saved saves saving load loaded loads loading open opened opens
+opening see seen check checked checking file files folder directory dir path paths copy copied copying move moved
+delete deleted remove removed create created creating found missing exists exist output input upload uploaded
+uploading download downloaded downloading sent send sending request response got returned import imported export
+exported run running ran step line flow attempt here there it this that its which source destination target log
+logs logged stored storing kept skipped ignored such enoent eacces eperm eisdir enotdir eexist lstat stat mkdir
+rm cp mv cat cd ls cc gcc clang node python python3 npm npx yarn pnpm git curl wget tar zip unzip mysql psql
+compile compiling compiled build building built test tests testing access denied permission permissions retry
+retried redirected redirect answered requested fetch fetched get post put patch head options delete
+module cannot couldn't resolve resolved resolving require required import imports confirm confirms display displays
+displayed show shows shown contains contain enter entered click clicked choose chose select selected expect expected
+page profile slow url link title text value trace screenshot recording video report cache config settings data
+project dev server local temp browser using used use timeout timed out also only now still again'''.split())
 # A JSON key whose values are environment variables, and an environment variable's own name (NAME_WITH_UNDERSCORE).
 _ENV_PARENT = re.compile(r'(?i)env|environ(?:ment)?(?:[-_]?var(?:iable)?s)?|env[-_]?vars')
 _ENV_NAME = re.compile(r'[A-Z][A-Z0-9]*_[A-Z0-9_]+')
-# A JSON key holding a submitted form (a HAR's postData): its text and its fields' values are entered text.
-_FORM_PARENT = re.compile(r'(?i)post[-_]?data|form[-_]?data|form')
+# A JSON key holding a submitted form (a HAR's postData): every value under it is entered text, except a field's
+# name and the form's media type.
+_FORM_PARENT = re.compile(r'(?i)post[-_]?data|forms?|form[-_]?(?:data|values|fields|body)|submitted|submission')
+_FORM_KEPT = {'name', 'mimetype', 'mime_type', 'mime-type', 'content-type', 'content_type', 'contenttype', 'encoding'}
+# A JSON key holding URL parameters (a HAR's queryString): their values go, except paging and sorting.
+_QUERY_PARENT = re.compile(r'(?i)query[-_]?string|query[-_]?params|query|params|parameters|search[-_]?params')
 _SECRET_SHAPES = re.compile(
     r'\beyJ[\w-]{6,}\.[\w-]{6,}\.[\w-]*|'                                  # JSON web token
     r'\b(?:sk|pk|rk)_(?:live|test)_[\w]{8,}|\bsk-[\w-]{16,}|\bgithub_pat_\w{20,}|\bglpat-[\w-]{16,}|'
@@ -909,6 +955,24 @@ SHAREABLE_CLASSES = (
     ('parameter', 'URL user names, passwords and parameter values (other than paging and sorting)'),
     ('email', 'email addresses'),
     ('capture', 'screenshots, recordings, traces and inline images (counted, never named, linked or included)'))
+
+
+def _decoded(text):
+    """Text with its percent-encoding undone as often as it was applied (%252F is a / encoded twice)."""
+    for _ in range(8):
+        plain = unquote(text)
+        if plain == text:
+            break
+        text = plain
+    return text
+
+
+def _luhn(digits):
+    total = 0
+    for n, d in enumerate(reversed(digits)):
+        d = int(d) * (2 if n % 2 else 1)
+        total += d - 9 if d > 9 else d
+    return total % 10 == 0
 
 
 class Shareable:
@@ -946,7 +1010,8 @@ class Shareable:
         names.add(('<project>', Path(root).resolve().name))
         kept = sorted({(label, n) for label, n in names if len(n) >= 2 and n.lower() not in _COMMON_ACCOUNTS},
                       key=lambda item: len(item[1]), reverse=True)
-        self.names = [(label, re.compile(rf'(?i)(?<![\w.-]){re.escape(n)}(?![\w-])')) for label, n in kept]
+        # A name ends at any letter or digit: bob-laptop and bob_backup hold the user name bob.
+        self.names = [(label, re.compile(rf'(?i)(?<![A-Za-z0-9]){re.escape(n)}(?![A-Za-z0-9])')) for label, n in kept]
         # In a URL a name ends at any letter or digit: bob-laptop.local, /users/bob/, %2Fbob.
         self.url_names = [(label, re.compile(rf'(?i)(?:(?<=%2[Ff])|(?<![A-Za-z0-9])){re.escape(n)}(?![A-Za-z0-9])'))
                           for label, n in kept]
@@ -989,10 +1054,13 @@ class Shareable:
 
     def _in_place(self, text):
         """Whether text holds the home or project folder (or a folder whose name goes on from one), in any case."""
-        folded = text.lower()
+        folded = _decoded(text).lower()
         return any(place.lower() in folded for place in self.places)
 
     def _url(self, m, held):
+        """A web address: its host and the page path stay; user, password, parameter values, one-time tokens and
+        the user or machine name go. A path or fragment that is a local folder (a dev server showing a file, a
+        percent-encoded path) becomes <local path>, held with mark \\x02 so the rest of its clause goes with it."""
         url = m.group(0)
         trail = ''
         while url and url[-1] in _CLOSERS:
@@ -1005,22 +1073,40 @@ class Shareable:
         tail = sep + tail
         path, _, fragment = tail.partition('#')
         path, has_query, query = path.partition('?')
+        for label, pattern in self.url_names:  # the user or machine name in a host (bob-laptop.local)
+            host = self._sub(pattern, held, 'name', label, host)
         if '/@fs/' in path:  # a dev server serving a file from the disk: the path after /@fs is local
             self._count('path')
-            path = path[:path.index('/@fs/') + 4] + '<local path>'
-        elif self._in_place(unquote(path)):  # a local server showing the home or project's files
+            return self._hold(held, f'{scheme}://{host}{path[:path.index("/@fs/") + 4]}<local path>', '\x02') + trail
+        if any(self._local_part(part) for part in (path, fragment)):  # a local server showing a local file
             self._count('path')
-            path = '/<local path>'
-        for label, pattern in self.url_names:  # the user or machine name in a host (bob-laptop.local) or a path
-            host = self._sub(pattern, held, 'name', label, host)
-            path = self._sub(pattern, held, 'name', label, path)
-        path = _SECRET_SHAPES.sub(lambda s: (self._count('credential'), '<redacted>')[1], path)
-        path = _EMAIL.sub(lambda s: (self._count('email'), '<email>')[1], path)
+            return self._hold(held, f'{scheme}://{host}/<local path>', '\x02') + trail
+        path = self._page(path, held)
         shown = f'{scheme}://{host}{path}' + (f'?{self._query(query, held)}' if has_query else '')
         if fragment:
-            shown += '#' + (self._query(fragment, held) if '=' in fragment else
-                            _SECRET_SHAPES.sub(lambda s: (self._count('credential'), '<redacted>')[1], fragment))
+            route, has_query, query = fragment.partition('?')
+            if '=' in route:
+                route, has_query, query = '', '', fragment
+            shown += '#' + self._page(route, held) + (f'?{self._query(query, held)}' if has_query or query else '')
         return self._hold(held, shown, '\x01') + trail
+
+    def _local_part(self, part):
+        """Whether a URL path or fragment is a local folder: the home or project, a machine folder (/home/bob/...,
+        /Users/bob/..., C:/...) or a path encoded twice (%252F), in any spelling."""
+        if re.search(r'(?i)%25', part):
+            return True
+        plain = _decoded(part)
+        return self._in_place(plain) or bool(_MACHINE_PATH.match(plain.replace('\\', '/')))
+
+    def _page(self, path, held):
+        """A page path of a URL (or a fragment route): matrix parameters (;jsessionid=...), one-time tokens after a
+        reset or verify step, the user or machine name, secrets and email addresses removed."""
+        path = re.sub(r';([^/]*)', lambda p: ';' + self._query(p.group(1), held), path)
+        path = _TOKEN_SEGMENT.sub(lambda t: (self._count('credential'), t.group(1) + '<redacted>')[1], path)
+        for label, pattern in self.url_names:
+            path = self._sub(pattern, held, 'name', label, path)
+        path = _SECRET_SHAPES.sub(lambda t: (self._count('credential'), '<redacted>')[1], path)
+        return _EMAIL.sub(lambda t: (self._count('email'), '<email>')[1], path)
 
     def _words(self, text, held, steps=False):
         """Words with a /: kept routes and plain words stay; from the first word of a clause that holds a path, the
@@ -1060,7 +1146,7 @@ class Shareable:
         return spans
 
     def _slashy(self, word):
-        return ('/' in word or bool(re.match(r'''[(\[{<"'`=]*(?:[A-Za-z]:\\|\\\\|~\\)''', word))
+        return ('/' in word or '\x02' in word or bool(re.search(r'(?i)%25(?:25)*(?:2f|5c)', word)) or bool(re.match(r'''[(\[{<"'`=]*(?:[A-Za-z]:\\|\\\\|~\\)''', word))
                 or bool(re.search(r'\\[^\\\s"]+\\', word)) or bool(re.search(r'(?i)%(?:2f|5c)', word)))
 
     def _paths(self, clause, steps=False):
@@ -1082,7 +1168,9 @@ class Shareable:
         core = word.lstrip(_OPENERS)
         while core and core[-1] in _CLOSERS:
             core = core[:-1]
-        core = unquote(core)
+        if '\x02' in core or re.search(r'(?i)%25', core):  # a URL showing a local file; a path encoded twice
+            return False
+        core = _decoded(core)
         if _PLAIN_SLASH.fullmatch(core):
             return True
         if steps:
@@ -1092,14 +1180,17 @@ class Shareable:
         path = core.split('?')[0]
         if any(path == place or path.startswith(place.rstrip('/') + '/') for place in self.places):
             return False
-        if request:
-            if any(path.startswith(folder + '/') for folder in self.homes):
-                return False
-            return bool(_REQUEST_PATH.fullmatch(core))
+        if _MACHINE_PATH.match(path) or any(path.startswith(folder + '/') for folder in self.homes):
+            return False  # a home (this one's sibling or any /home/x/...), /root, /tmp or a drive
+        # With the home at the root, /Final Report.pdf, /secrets.env and /Documents/... are the home's files.
+        in_home = self.home_root and path != '/' and (
+            any(_FILE_END.search(w) for w in (path, *rest)) or path.strip('/').split('/')[0].lower() in _HOME_FOLDERS)
+        if request:  # a request path, unless a spaced file name goes on after it (GET /Final Report.pdf)
+            return bool(_REQUEST_PATH.fullmatch(core)) and not in_home and not (rest and _FILE_END.search(rest[0]))
         if not _ROUTE_WORD.fullmatch(core):
             return False
-        # With the home at the root, /Final Report.pdf or /secrets.env is a file in the home, not a page.
-        return not (self.home_root and path != '/' and any(_FILE_END.search(w) for w in (path, *rest)))
+        # /secrets.env and "/Final Report.pdf" end like a file name: a file at the root, not a page.
+        return not (in_home or (path != '/' and _FILE_END.search(path)) or (rest and _FILE_END.search(rest[0])))
 
     def _clause(self, clause, held, steps=False):
         found = self._paths(clause, steps)
@@ -1114,13 +1205,42 @@ class Shareable:
             return clause
         first = found[0]
         word = first.group(0)
+        stop = len(clause.rstrip())
+        if '\x02' in word:  # a URL showing a local file: shown as host/<local path>; the rest of the clause goes
+            return clause[:first.start()] + word[:word.rindex('\x02') + 1] + clause[stop:]
+        # The words in front of a path back to the last word that says what happened to it (wrote, see, saved to)
+        # may be the start of a folder name with spaces (Acme Merger Plan/..., Client (Jane Doe)/...): they go too.
+        cut = None
+        words = list(re.finditer(r'\S+', clause[:first.start()]))
+        for n, w in enumerate(words):
+            if not self._said(w.group(0), words[n - 1].group(0) if n else ''):
+                cut = w.start()
+                break
+        if cut is not None:
+            self._count('path')
+            return clause[:cut] + self._hold(held, '<local path>') + clause[stop:]
         begin = _PATH_START.search(word)
         prefix = _PATH_PREFIX.match(word[:begin.start()] if begin else '').group(0) if begin else ''
         if begin is None or len(prefix) != begin.start():
             prefix = word[:len(word) - len(word.lstrip(_OPENERS))]
-        stop = len(clause.rstrip())
         self._count('path')
         return clause[:first.start() + len(prefix)] + self._hold(held, '<local path>') + clause[stop:]
+
+    @staticmethod
+    def _said(word, before):
+        """Whether a word in front of a path is safe to show: a common word of a message (see _CLAUSE_WORDS), an
+        HTTP method, a text already decided (a kept URL, <redacted>), a label such as Error: or F001:, or the number
+        of a step or line."""
+        if re.fullmatch(r'[\x00\x01]\d+[\x00\x01][,:;]?', word):
+            return True
+        if re.fullmatch(r'[\w.:-]*[A-Za-z][\w.-]*:', word):  # a label: Error:, page.goto:, denied:, to:
+            return True
+        if re.fullmatch(r'(?:\w+::)?[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+:?|[.#][A-Za-z][\w-]*', word):
+            return True  # an error code (net::ERR_FILE_NOT_FOUND) or a configured selector (.toast, #password)
+        core = word.lstrip('"\'`\u201c\u2018').rstrip(':,')
+        if core.lower() in _CLAUSE_WORDS or _HTTP_METHOD.fullmatch(core) or re.fullmatch(r'F\d{3,}', core):
+            return True
+        return bool(re.fullmatch(r'\d+', core)) and before.rstrip(':,').lower() in ('step', 'line', 'attempt', 'flow')
 
     def text(self, value, paths=True, keep=(), collapse=True):
         """Shareable text. paths=False is for a configured step, whose /route is a page of the product
@@ -1138,9 +1258,15 @@ class Shareable:
         text = self._sub(_HEADER, held, 'credential', lambda m: (m.group(1) or m.group(3)) + (m.group(2) or m.group(4))
                          + '<redacted>', text)
         text = _FORM_BODY.sub(lambda m: self._hold(held, self._query(m.group(0), held, 'entered')), text)
+        text = _SPACED_FORM.sub(lambda m: self._hold(held, self._query(m.group(0), held, 'entered')), text)
         text = self._sub(_SECRET_FIELD, held, 'credential', lambda m: m.group(1) + m.group(2) + '<redacted>', text)
         text = self._sub(SECRET_TEXT, held, 'credential', '<redacted>', text)
         text = self._sub(_SECRET_SHAPES, held, 'credential', '<redacted>', text)
+        text = self._sub(_SECRET_OPTION, held, 'credential', lambda m: m.group(1) + m.group(2) + '<redacted>', text)
+        text = self._sub(_SECRET_SPACED, held, 'credential', lambda m: m.group(1) + m.group(2) + '<redacted>', text)
+        text = self._sub(_JOINED_PASSWORD, held, 'credential', '-p<redacted>', text)
+        text = _CARD.sub(lambda m: (self._count('entered'), self._hold(held, '<entered text>'))[1]
+                         if _luhn(re.sub(r'\D', '', m.group(0))) else m.group(0), text)
         text = self._sub(_ENV_ASSIGNMENT, held, 'env', lambda m: m.group(1) + '<redacted>', text)
         text = _WEB_URL.sub(lambda m: self._url(m, held), text)
         text = self._sub(_EMAIL, held, 'email', '<email>', text)
@@ -1154,45 +1280,60 @@ class Shareable:
             text = self._sub(pattern, held, 'name', label, text)
         text = redact(text, self.keys, self.patterns)
         for _ in range(3):  # a held text may itself hold another
-            text = re.sub(r'([\x00\x01])(\d+)\1', lambda m: held[int(m.group(2))], text)
-        return text.replace('\x00', '').replace('\x01', '')
+            text = re.sub(r'([\x00-\x02])(\d+)\1', lambda m: held[int(m.group(2))], text)
+        return re.sub(r'[\x00-\x02]', '', text)
 
     def _secret_key(self, name):
         return bool(SECRET_KEY.search(name) or _SECRET_KEY_NAME.fullmatch(name) or name.lower() in self.keys)
 
-    def value(self, value, env=False, form=False):
+    def value(self, value, env=False, form=False, query=False):
         """A JSON value for a shareable export: the value of a credential key (or of a name/value pair naming one, as
-        a HAR stores headers and form fields), of an environment variable and of a submitted form masked whole, and
-        every other string and key cleaned as text. What it masks is counted like the text it removes."""
+        a HAR stores headers and form fields), of an environment variable, every value of a submitted form (but its
+        fields' names) and of URL parameters (but paging and sorting) masked whole, and every other string and key
+        cleaned as text. What it masks is counted like the text it removes."""
+        scalar = not isinstance(value, (dict, list, bool, type(None)))
         if isinstance(value, dict):
             lowered = {str(k).lower(): k for k in value}
             name = value.get(lowered.get('name'))
-            pair = lowered.get('value') if isinstance(name, str) and self._secret_key(name) else None
+            pair = lowered.get('value') if isinstance(name, str) else None
+            secret_pair = pair if pair is not None and self._secret_key(name) else None
+            # A URL parameter given as a name/value pair: its value goes unless it pages or sorts.
+            query_pair = pair if query and pair is not None and not (
+                name.lower() in _PLAIN_PARAMS and re.fullmatch(r'[\w.,:+-]*', str(value.get(pair)))) else None
             out = {}
             for k, v in value.items():
                 key = k if isinstance(k, str) else str(k)
-                if k == pair or self._secret_key(key):
+                leaf = not isinstance(v, (dict, list, bool, type(None)))
+                if k == secret_pair or self._secret_key(key):
                     self._count('credential')
                     shown = '<redacted>'
-                elif form and key.lower() in ('text', 'value') and not isinstance(v, (dict, list)):
+                elif form and leaf and key.lower() not in _FORM_KEPT:
                     self._count('entered')
                     shown = '<entered text>'
-                elif (env or _ENV_NAME.fullmatch(key)) and not isinstance(v, (dict, list)):
+                elif (env or _ENV_NAME.fullmatch(key)) and leaf:
                     self._count('env')
+                    shown = '<redacted>'
+                elif query and leaf and (k == query_pair or (pair is None and not (
+                        key.lower() in _PLAIN_PARAMS and re.fullmatch(r'[\w.,:+-]*', str(v))))):
+                    self._count('parameter')
                     shown = '<redacted>'
                 else:
                     shown = self.value(v, env or bool(_ENV_PARENT.fullmatch(key)),
-                                       form or bool(_FORM_PARENT.fullmatch(key)))
-                name = self.text(k, collapse=False) if isinstance(k, str) else k
-                while name in out:
-                    name = f'{name} (again)'
-                out[name] = shown
+                                       (form and key.lower() not in _FORM_KEPT) or bool(_FORM_PARENT.fullmatch(key)),
+                                       not form and bool(_QUERY_PARENT.fullmatch(key)))
+                name_shown = self.text(k, collapse=False) if isinstance(k, str) else k
+                while name_shown in out:
+                    name_shown = f'{name_shown} (again)'
+                out[name_shown] = shown
             return out
         if isinstance(value, list):
-            return [self.value(v, env, form) for v in value]
-        if env and not isinstance(value, (bool, type(None))):
+            return [self.value(v, env, form, query) for v in value]
+        if env and scalar:
             self._count('env')
             return '<redacted>'
+        if form and scalar:
+            self._count('entered')
+            return '<entered text>'
         return self.text(value, collapse=False) if isinstance(value, str) else value
 
     def summary(self):

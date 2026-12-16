@@ -756,5 +756,122 @@ class ShareableExportRepairTest(unittest.TestCase):
             self.assertIn('GET /api/users/42 answered 200', made)
 
 
+
+class ShareableExportRepair2Test(unittest.TestCase):
+    """Bypasses of the shareable export found in review (sweep N102 repair round 2)."""
+
+    project = ShareableExportPolicyTest.project
+    run_export = ShareableExportPolicyTest.run_export
+    file_export = ShareableExportRepairTest.file_export
+    browser_export = ShareableExportRepairTest.browser_export
+
+    def test_a_relative_folder_name_with_spaces_brackets_or_quotes_goes_whole(self):
+        # The path check replaced from the word holding the / and kept the spaced words in front of it:
+        # "wrote Acme Merger Plan/Final Report.pdf" came out as "wrote Acme Merger <local path>".
+        lines = ['Error: wrote Acme Merger Plan/Final Report.pdf', 'could not read Client (Jane Doe)/notes.txt',
+                 'saved to Q3 Budget [draft]/x.xlsx', 'see Client Files\\Acme\\x.pdf', 'wrote  [x] "y"/Final Report.pdf',
+                 "copied to Ann's \"Tax\" Box/a.pdf", 'GET /home/a lice/Final Report.pdf']
+        with tempfile.TemporaryDirectory() as users:
+            for home in ('/', str(Path(users).resolve() / 'home' / 'bob')):
+                with self.subTest(home=home), tempfile.TemporaryDirectory() as tmp:
+                    text = self.browser_export(tmp, '; '.join(lines), home=home)
+                    made, _ = self.file_export(tmp, 'r.log', '\n'.join(lines) + '\n', home=home)
+                    for where, out in (('report', text), ('log', made)):
+                        for private in ('Acme', 'Merger', 'Jane', 'Client', 'Q3', 'Budget', 'draft', '[x]', '"y"',
+                                        'Tax', "Ann's", 'Final', 'Report', 'a lice', '/home/a', 'notes.txt'):
+                            self.assertNotIn(private, out, (where, private))
+                    for kept in ('Error: wrote <local path>', 'could not read <local path>', 'saved to <local path>',
+                                 'see <local path>', 'wrote <local path>', 'copied to <local path>', 'GET <local path>'):
+                        self.assertIn(kept, made)
+
+    def test_a_url_fragment_or_twice_encoded_path_never_shows_a_local_path(self):
+        # A fragment was only checked for secret shapes, and %252F (a / encoded twice) hid the home from the check.
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as users:
+            home = Path(users).resolve() / 'home' / 'alfred'
+            home.mkdir(parents=True)
+            env = {'USER': 'alfred', 'LOGNAME': 'alfred', 'USERNAME': 'alfred'}
+            lines = [f'open http://localhost:3000/#{home}/out/Final Report.pdf',
+                     'open http://localhost:3000/#/home/carol/out/Final Report.pdf',
+                     'open http://localhost:3000/view#/Users/carol/Secret Plans/x.pdf',
+                     'open http://localhost:3000/%252Fhome%252Fcarol%252FFinal%2520Report.pdf',
+                     f'open http://localhost:3000/{str(home).replace("/", "%252F")}%252Fx.pdf',
+                     'open http://localhost:3000/#/settings/profile']
+            made, printed = self.file_export(tmp, 'u.log', '\n'.join(lines) + '\n', home=str(home), extra_env=env)
+            for private in ('alfred', 'carol', 'Final', 'Report', 'Secret', 'Plans', 'x.pdf', '%252F', users):
+                self.assertNotIn(private, made)
+            self.assertEqual(made.count('open http://localhost:3000/<local path>\n'), 5, made)
+            self.assertIn('open http://localhost:3000/#/settings/profile', made)
+
+    def test_url_path_parameters_one_time_tokens_and_har_query_strings_are_removed(self):
+        har = {'log': {'entries': [{'request': {
+            'url': 'https://app.example.test/cb?code=<redacted>&page=2',
+            'queryString': [{'name': 'code', 'value': 'oauthcode123'}, {'name': 'state', 'value': 'harstate-77'},
+                            {'name': 'page', 'value': '2'}],
+            'params': {'invite': 'harinvite-31', 'sort': 'name'}}}]}}
+        with tempfile.TemporaryDirectory() as tmp:
+            made, _ = self.file_export(tmp, 'q.json', json.dumps(har))
+            for secret in ('oauthcode123', 'harstate-77', 'harinvite-31'):
+                self.assertNotIn(secret, made)
+            for kept in ('"page"', '"2"', '"sort": "name"', '"code"'):
+                self.assertIn(kept, made)
+            made, _ = self.file_export(tmp, 'm.log', 'open http://localhost:3000/view;jsessionid=ABCDEF123456 failed\n'
+                                                     'open https://app.example.test/reset/k9Xq2Lm7Pz expired\n')
+            for secret in ('ABCDEF123456', 'k9Xq2Lm7Pz'):
+                self.assertNotIn(secret, made)
+            self.assertIn('http://localhost:3000/view;jsessionid=<redacted>', made)
+            self.assertIn('https://app.example.test/reset/<redacted>', made)
+
+    def test_submitted_form_values_and_card_numbers_are_removed(self):
+        # Under a form key only "text" and "value" were masked, and a card number in digits matched no pattern.
+        record = {'form': {'full_name': 'Jane Q Customer', 'card': '4111111111111111', 'address': {'city': 'Formtown'},
+                           'ids': [5555555555554444]},
+                  'formData': [{'name': 'nickname', 'value': 'formnick-9'}],
+                  'payment': {'card': 4012888888881881}, 'note': 'paid with 4000 0566 5566 5556 today'}
+        with tempfile.TemporaryDirectory() as tmp:
+            made, _ = self.file_export(tmp, 'f.json', json.dumps(record))
+            for secret in ('Jane', 'Customer', '4111111111111111', 'Formtown', '5555555555554444', 'formnick-9',
+                           '4012888888881881', '4000 0566'):
+                self.assertNotIn(secret, made)
+            for kept in ('"full_name"', '"nickname"', 'paid with'):
+                self.assertIn(kept, made)
+            made, _ = self.file_export(tmp, 'f.log', 'submitted name=Jane Doe&card=4111111111111111\n'
+                                                     'body {"card":"4111 1111 1111 1111"} sent\n')
+            for secret in ('Jane', 'Doe', '4111'):
+                self.assertNotIn(secret, made)
+
+    def test_credentials_after_a_space_or_in_a_command_option_are_removed(self):
+        lines = ['mysql --password hunter2xyz failed', 'login --token abcdef1234 refused', 'api_key abc123def rejected',
+                 'X-Api-Key abc123ghi rejected', 'curl -u alfred2:hunter2pw https://api.example.test/v1',
+                 'token abc123def456ghi expired', 'password is hunter2qrs', 'mysql -phunter2tuv']
+        with tempfile.TemporaryDirectory() as tmp:
+            made, _ = self.file_export(tmp, 'c.log', '\n'.join(lines) + '\n')
+            for secret in ('hunter2', 'abcdef1234', 'abc123', 'alfred2'):
+                self.assertNotIn(secret, made)
+            for kept in ('mysql --password <redacted> failed', 'X-Api-Key <redacted> rejected',
+                         'curl -u <redacted> https://api.example.test/v1'):
+                self.assertIn(kept, made)
+
+    def test_a_request_path_in_a_home_at_the_root_is_not_a_page(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            made, _ = self.file_export(tmp, 'g.log', 'GET /Final Report.pdf answered 404\nGET /Documents/taxes.pdf\n'
+                                                     'GET /api/users/42 answered 200\nsee /secrets.env\n', home='/')
+            for private in ('Final', 'Report', 'Documents', 'taxes', 'secrets.env'):
+                self.assertNotIn(private, made)
+            self.assertIn('GET /api/users/42 answered 200', made)
+            # A file at the root is no page whatever the home: "/Final Report.pdf" ends like a file name.
+            made, _ = self.file_export(tmp, 'h.log', 'wrote /Final Report.pdf\nsee /secrets.env\nopen /dashboard\n')
+            for private in ('Final', 'Report', 'secrets.env'):
+                self.assertNotIn(private, made)
+            self.assertIn('open /dashboard', made)
+
+    def test_the_user_name_joined_to_another_word_is_removed(self):
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as users:
+            home = Path(users).resolve() / 'bob'
+            home.mkdir()
+            env = {'USER': 'bob', 'LOGNAME': 'bob', 'USERNAME': 'bob'}
+            made, _ = self.file_export(tmp, 'n.log', 'built on bob-laptop from bob_backup\n', home=str(home),
+                                       extra_env=env)
+            self.assertEqual(made, 'built on <user>-laptop from <user>_backup\n')
+
 if __name__ == '__main__':
     unittest.main()
