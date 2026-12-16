@@ -4,6 +4,7 @@ ct-github compares with HEAD is the file the gate reads. Each tricky path below 
 the kernel, and they must agree."""
 import importlib.util
 import os
+import posixpath
 import sys
 import tempfile
 import unittest
@@ -147,6 +148,35 @@ class ResolverAgreementTests(unittest.TestCase):
                     self.assertEqual(problems, [])
                     self.assertIn(found.rel, files)
                     self.assertTrue(set(found.links) <= files)
+
+    def test_what_a_test_imports_is_read_from_the_file_the_resolver_names(self):
+        # N6 final repair 2, blocking 2: ct.py run and ct-check record a test's helpers with test_imports, which
+        # read a text clean-up of the name (`.claude/a/../t.spec.js` as .claude/t.spec.js) while the test run is
+        # the file resolve_named names. Each test requires a helper next to it; the helper recorded must be the
+        # one next to the file the resolver names, and a name it refuses is recorded as not followed.
+        for name, expected in self.table.items():
+            with self.subTest(name=name):
+                try:
+                    found = ct_core.resolve_named(self.project, name)
+                except ValueError:
+                    found = None
+                if found is not None and found.exists and found.rel.endswith(".js"):
+                    with open(found.path, "w") as handle:
+                        handle.write("require('./h.js');\n")
+                    helper = posixpath.join(posixpath.dirname(found.rel), "h.js")
+                    self.write(helper, "module.exports = 1;\n")
+                    self.assertEqual(list(ct_core.test_imports(self.project, name)["files"]), [helper])
+                    os.remove(os.path.join(self.project, helper))
+                elif isinstance(expected, tuple):
+                    imports = ct_core.test_imports(self.project, name)
+                    self.assertEqual(imports["files"], {})
+                    self.assertEqual([u["path"] for u in imports["unresolved"]], [name])
+
+    def test_a_wrapped_test_reached_through_a_link_and_dotdot_does_not_bind(self):
+        # The test an adopted wrapper runs is checked where the kernel finds it: a text clean-up of
+        # `.claude/a/../t.spec.js` named another file than the one that runs.
+        problem = ct_core._wrapped_file_problem(self.project, ["node", ".claude/a/../t.spec.js"], ".claude/a/../t.spec.js")
+        self.assertIn("reached through a link", problem)
 
     def test_links_on_the_way_are_listed(self):
         self.assertEqual(ct_core.resolve_named(self.project, ".clickthrough/x/../S1.yaml").links, (".clickthrough/x",))

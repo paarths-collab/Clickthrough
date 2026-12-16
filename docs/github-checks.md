@@ -411,6 +411,8 @@ posted on. The script refuses (exit 1, nothing sent) when:
     `.clickthrough/` or `.claude/`, for example, or one a test requires from
     run output such as `clickthrough-tests/.results/` or `test-results/`,
     which is otherwise skipped below);
+  - each flow's trace rules file (`trace_rules: {rules: ...}`), wherever it is
+    kept: `ct.py run` hashes and applies it, and the checker reads it again;
   - anything under `clickthrough-tests/` (or `userflow-tests/`), tracked,
     untracked or ignored, except run output Git does not track (caches such as
     `__pycache__/` and `.pytest_cache/`, and `.results/`, `test-results/`,
@@ -433,16 +435,23 @@ posted on. The script refuses (exit 1, nothing sent) when:
     `.clickthrough/runs/`, always counts: what it leads to is not in the
     commit. A linked `flows.yaml` always counts.
 
-  A path the registry names (a `test_file`, a `cases:` card, a helper a
-  receipt records) is read the way `ct.py run` and `ct-check.py` read it, with
-  the same resolver: each link on the way is followed before a later `..`
-  applies, and a path that leaves the project and comes back in (such as
-  `../app/tests/t.spec.js` in a folder named `app`) is the file it lands on. That
+  A path the registry names (a `test_file`, a `cases:` card, a trace rules
+  file, a helper a receipt records) is read the way `ct.py run` and
+  `ct-check.py` read it, with the same resolver: each link on the way is
+  followed before a later `..` applies, and a path that leaves the project and
+  comes back in (such as `../app/tests/t.spec.js` in a folder named `app`) is
+  the file it lands on. What a test imports is read from that same file, so
+  the helpers a receipt records are the ones next to the test that runs. That
   file counts as above, and so does every link followed on the way when it is
-  not committed as it is. A named path that cannot be resolved inside the
+  not committed as it is, and every path on the way that HEAD records as a
+  link (one since removed or replaced by a folder changes which file the
+  commit's registry names). A named path that cannot be resolved inside the
   project (it ends outside it, is absolute, passes through a link outside it,
-  has a `..` after a missing folder or a file, or loops) stops the post as well,
-  with the reason;
+  has a `..` after a missing folder or a file, or loops), or that leads into
+  `.git` (no commit holds what is there), stops the post as well, with the
+  reason. A test runner given a link followed by `..` may resolve the `..` as
+  text and run another file than the one the receipt binds; name test files
+  without a `..` after a link;
 
   Commit these with the code they judge. Run output (`.clickthrough/runs/` and
   other files under `.clickthrough/`) still does not count, nor do

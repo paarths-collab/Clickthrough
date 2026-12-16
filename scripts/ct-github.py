@@ -195,17 +195,19 @@ def registry_policy_changed(project):
 
 
 def named_paths(project):
-    """(files, problems) for the paths the registry names a verdict on: each flow's `test_file` and each
-    surface's or goal's case card (`cases`), in HEAD's registry and in the one checked out (wherever it is
-    kept), and each file in the project that a receipt says the flow's test reached (`test_imports`: a helper
+    """(files, problems) for the paths the registry names a verdict on: each flow's `test_file`, its trace
+    rules file (`trace_rules.rules`) and each surface's or goal's case card (`cases`), in HEAD's registry and
+    in the one checked out (wherever it is kept), and each file in the project that a receipt says the flow's test reached (`test_imports`: a helper
     kept in .clickthrough/ or .claude/, an ignored one in the tests folders, or one in run output there,
     .results/ or test-results/, which is otherwise skipped).
 
     Each name is read with ct_core.resolve_named, as ct.py run and ct-check.py read it, so `files` holds the
     project-relative file the gate reads (a link followed before a later '..', a path that leaves the project
-    and comes back mapped to where it lands) and every link followed on the way, which must be committed as it
-    is (differs_from_head). `problems` lists, as "name (reason)", each name that cannot be resolved inside the
-    project: a verdict cannot be shown to rest on committed files, so none is posted as a pass (mismatches)."""
+    and comes back mapped to where it lands), every link followed on the way, and every path on the way that
+    HEAD records as a link (committed_links: one since removed or replaced by a folder), which must all be
+    committed as they are (differs_from_head). `problems` lists, as "name (reason)", each name that cannot be
+    resolved inside the project, or that leads into .git: a verdict cannot be shown to rest on committed files,
+    so none is posted as a pass (mismatches)."""
     try:
         import yaml
     except ImportError:
@@ -219,22 +221,29 @@ def named_paths(project):
             texts.append(handle.read())
     except (OSError, UnicodeDecodeError):
         pass
-    found, problems = set(), []
+    found, problems, steps = set(), [], set()
 
-    def add(name, helper=False):
+    def refuse(name, reason):
+        problem = "%s (%s)" % (name, reason)
+        if problem not in problems:
+            problems.append(problem)
+
+    def add(name):
         if name is None or name == "":
             return   # nothing named: the checker reports a flow without a test
         try:
             where = resolve_named(project, name)
         except ValueError as exc:
-            problem = "%s (%s)" % (name, exc)
-            if problem not in problems:
-                problems.append(problem)
+            refuse(name, exc)
             return
-        if helper and ".git" in where.rel.split("/"):
+        found.update(where.links)
+        steps.update(where.steps)
+        if ".git" in where.rel.split("/"):
+            # Git's own folder is in no commit, so a file there (reached through a committed link, say) can
+            # never be shown to be the committed one.
+            refuse(name, "leads into .git, which no commit holds: %s" % where.rel)
             return
         found.add(where.rel)
-        found.update(where.links)
 
     for i, text in enumerate(texts):
         try:
@@ -251,6 +260,9 @@ def named_paths(project):
             if not isinstance(flow, dict):
                 continue
             add(flow.get("test_file"))
+            rules = flow.get("trace_rules")
+            if isinstance(rules, dict):   # the trace rules file ct.py run hashes and applies after the test
+                add(rules.get("rules"))
             result = (flow.get("last_run") or {}).get("result") if isinstance(flow.get("last_run"), dict) else None
             if i != len(texts) - 1 or not result:
                 continue   # receipts are read from the registry checked out only
@@ -259,8 +271,24 @@ def named_paths(project):
             except (OSError, ValueError, TypeError, AttributeError):
                 continue
             for name in imports if isinstance(imports, dict) else ():
-                add(name, helper=True)
-    return found, problems
+                add(name)
+    return found | committed_links(project, steps - found), problems
+
+
+def committed_links(project, names):
+    """Which of `names` (project-relative paths a named path's walk went through) HEAD records as links. Each
+    is compared with HEAD like a named file: a committed link on the way that was since removed or replaced by
+    a folder changes which file the commit's registry names, though `git status` shows it only as a deletion
+    in a folder the product leaves out."""
+    if not names:
+        return set()
+    code, listed = git(project, "ls-tree", "-z", "HEAD", "--", *sorted(names))
+    if code != 0:
+        code, _ = git(project, "rev-parse", "--verify", "-q", "HEAD")
+        if code == 0:
+            raise Refusal("`git ls-tree` failed, so it is unknown whether the tree matches HEAD.")
+        return set()   # no commit yet: every named file present differs anyway (differs_from_head)
+    return {entry.partition("\t")[2] for entry in listed.split("\0") if entry.startswith("120000 ")}
 
 
 def named_policy_files(project):

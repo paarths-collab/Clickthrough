@@ -6,6 +6,7 @@ import importlib.util
 import io
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 import threading
@@ -1079,6 +1080,101 @@ class TreeBindingTests(Fixture):
                     self.link(link, os.path.dirname(target) + "/other")
                     self.assert_policy_refusal(link)
                     self.reset()
+
+    def test_a_committed_link_on_the_way_replaced_by_a_folder_refuses(self):
+        # N6 final repair 2, blocking 1: at HEAD `.claude/a/../t.spec.js` means .claude/b/t.spec.js (the link is
+        # followed first). With the link replaced by a folder the gate reads .claude/t.spec.js, committed as it
+        # is; `git status` shows the link's deletion only in a folder the product leaves out.
+        self.write(".clickthrough/flows.yaml", "flows:\n- id: F001\n  test_file: .claude/a/../t.spec.js\n  status: pass\n")
+        self.write(".claude/b/t.spec.js", "// the committed registry's test\n")
+        self.write(".claude/b/c/keep", "")
+        self.write(".claude/t.spec.js", "// another test\n")
+        self.link(".claude/a", "b/c")
+        self.commit_all()
+        self.assertEqual(self.run_main("status")[0], 0)   # honest and committed: posted
+        os.unlink(os.path.join(self.project, ".claude/a"))
+        self.write(".claude/a/keep", "")
+        self.assertIn(".claude/a", GH.uncommitted_product_changes(self.project))
+        code, _, err = self.run_main("status")
+        self.assertEqual(code, 1, err)
+        self.assertIn("uncommitted changes", err)
+        self.reset()
+        os.unlink(os.path.join(self.project, ".claude/a"))   # removed: the '..' then has nothing to leave
+        code, _, err = self.run_main("status")
+        self.assertEqual(code, 1, err)
+        self.assertIn("cannot be checked against this commit", err)
+
+    def test_a_named_path_that_leads_into_git_is_never_posted_as_a_pass(self):
+        # N6 final repair 2, blocking 1 (helpers): a committed link into .git leads to a file no commit holds.
+        import ct_core
+        self.write(".clickthrough/flows.yaml", "flows:\n- id: F001\n  test_file: clickthrough-tests/f001.spec.js\n"
+                   "  status: pass\n  last_run: {result: .clickthrough/runs/r1/receipt.json}\n")
+        self.write(".gitignore", ".clickthrough/runs/\n")
+        self.write("clickthrough-tests/f001.spec.js", "const h = require('../.claude/h.js');\ntest('x', () => h());\n")
+        self.link(".claude/h.js", "../.git/h.js")
+        with open(os.path.join(self.project, ".git", "h.js"), "w") as handle:
+            handle.write("module.exports = () => true;\n")
+        self.commit_all()
+        imports = ct_core.test_imports(self.project, "clickthrough-tests/f001.spec.js")
+        self.assertIn(".claude/h.js", imports["files"])   # what ct.py run records in the receipt
+        self.write(".clickthrough/runs/r1/receipt.json", json.dumps({"test_imports": imports["files"]}))
+        self.assertIn("leads into .git", " ".join(GH.named_paths(self.project)[1]))
+        code, _, err = self.run_main("status")
+        self.assertEqual(code, 1, err)
+        self.assertIn("cannot be checked against this commit", err)
+        # A test file there is refused the same way.
+        self.write(".clickthrough/flows.yaml", "flows:\n- id: F001\n  test_file: .claude/h.js\n  status: pass\n")
+        self.commit_all()
+        self.assertEqual(self.run_main("status")[0], 1)
+
+    def test_helpers_of_a_test_named_through_a_link_and_dotdot_are_the_real_tests(self):
+        # N6 final repair 2, blocking 2: what the test imports is read from the file ct.py run hashes and runs
+        # (resolve_named), not from a text clean-up of its name, so an untracked helper next to it is seen.
+        import ct_core
+        for name, decoy in ((".claude/b/t.spec.js", False), (".claude/a/../t.spec.js", True),
+                            (".claude/a/../t.spec.js", False), ("../app/.claude/b/t.spec.js", False)):
+            with self.subTest(name=name, decoy=decoy):
+                self.write(".gitignore", ".clickthrough/runs/\n")
+                self.write(".clickthrough/flows.yaml", "flows:\n- id: F001\n  test_file: %s\n  status: pass\n"
+                           "  last_run: {result: .clickthrough/runs/r1/receipt.json}\n" % name)
+                self.write(".claude/b/t.spec.js", "const h = require('./h.js');\ntest('x', () => h());\n")
+                if decoy:
+                    self.write(".claude/t.spec.js", "test('x', () => {});\n")
+                self.write(".claude/b/c/keep", "")
+                self.link(".claude/a", "b/c")
+                self.commit_all()
+                self.write(".claude/b/h.js", "module.exports = () => true; // never committed\n")
+                imports = ct_core.test_imports(self.project, name)
+                self.assertEqual(list(imports["files"]), [".claude/b/h.js"])
+                self.write(".clickthrough/runs/r1/receipt.json", json.dumps({"test_imports": imports["files"]}))
+                self.assertIn(".claude/b/h.js", GH.uncommitted_product_changes(self.project))
+                self.assertEqual(self.run_main("status")[0], 1)
+                self.reset()
+                git(self.project, "rm", "-rq", "--cached", ".")
+                for entry in os.listdir(self.project):
+                    if entry != ".git":
+                        path = os.path.join(self.project, entry)
+                        (os.remove if os.path.islink(path) or not os.path.isdir(path) else shutil.rmtree)(path)
+                git(self.project, "commit", "-q", "-m", "empty")
+
+    def test_the_trace_rules_file_a_flow_names_is_policy(self):
+        # N6 final repair 2, blocking 3: ct.py run hashes and applies a flow's trace rules file, and ct-check
+        # reads it again; it must be committed as it is, wherever it is kept.
+        for rules in (".clickthrough/trace-rules.yaml", ".claude/trace-rules.yaml"):
+            with self.subTest(rules):
+                self.write(".clickthrough/flows.yaml", "flows:\n- id: F001\n  test_file: clickthrough-tests/f001.spec.js\n"
+                           "  status: pass\n  trace_rules: {rules: %s, file: trace.json}\n" % rules)
+                self.write("clickthrough-tests/f001.spec.js", "// test\n")
+                self.write(rules, "rules: [strict]\n")
+                self.commit_all()
+                self.assertEqual(self.run_main("status")[0], 0)   # honest and committed: posted
+                self.write(rules, "rules: []\n")
+                self.assert_policy_refusal(rules)
+                self.reset()
+                git(self.project, "rm", "-q", "--cached", rules)
+                git(self.project, "commit", "-q", "-m", "rules not committed")
+                self.assert_policy_refusal(rules)   # left untracked
+                self.reset()
 
     def test_a_named_path_that_cannot_be_resolved_is_never_posted_as_a_pass(self):
         # N6 final repair, fail closed: a name that cannot be read inside the project, or only through a link

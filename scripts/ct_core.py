@@ -97,16 +97,19 @@ MAX_LINKS = 40   # links followed in one path before it counts as a loop (Linux'
 class NamedPath(tuple):
     """Where a project-relative path the audit names leads (resolve_named): `path` the absolute real path,
     `rel` the same relative to the project in Git's spelling ('/'), `links` the project-relative links followed
-    on the way (in order), `exists` whether the file system has something there."""
+    on the way (in order), `exists` whether the file system has something there, `steps` every project-relative
+    path the walk looked at on the way (folders, links, missing parts), so a caller can tell whether one of them
+    was a link in an earlier tree (ct-github: a committed link since replaced by a folder)."""
     __slots__ = ()
 
-    def __new__(cls, path, rel, links, exists):
-        return tuple.__new__(cls, (path, rel, tuple(links), exists))
+    def __new__(cls, path, rel, links, exists, steps=()):
+        return tuple.__new__(cls, (path, rel, tuple(links), exists, tuple(steps)))
 
     path = property(lambda self: self[0])
     rel = property(lambda self: self[1])
     links = property(lambda self: self[2])
     exists = property(lambda self: self[3])
+    steps = property(lambda self: self[4])
 
 
 def _within(base, path):
@@ -134,6 +137,12 @@ def resolve_named(root, relative):
         raise ValueError('expected a project-relative file path')
     base = os.path.realpath(root)
     current, pending, links, hops, broken = base, relative.split('/')[::-1], [], 0, False
+    steps = []
+
+    def step(path):
+        where = _within(base, path)
+        if where not in (None, '.') and where not in steps:
+            steps.append(where)
     if os.sep != '/':
         pending = [q for p in pending for q in p.split(os.sep)[::-1]]
     while pending:
@@ -146,6 +155,7 @@ def resolve_named(root, relative):
             current = os.path.dirname(current)
             continue
         candidate = os.path.join(current, part)
+        step(candidate)
         if broken:
             current = candidate
             continue
@@ -178,17 +188,27 @@ def resolve_named(root, relative):
         raise ValueError(f'outside the project: {relative}')
     if rel == '.':
         raise ValueError(f'names the project folder itself: {relative}')
-    return NamedPath(current, rel, links, not broken and os.path.lexists(current))
+    return NamedPath(current, rel, links, not broken and os.path.lexists(current), steps)
 
 
-def named_problem(root, relative):
+def named_problem(root, relative, need_file=False):
     """None when a named path leads to something in the project (resolve_named), else why not: 'missing' when
-    nothing is there, otherwise the reason it cannot be resolved."""
+    nothing is there (with need_file, also when what is there is not a file: a folder), otherwise the reason it
+    cannot be resolved."""
     try:
         found = resolve_named(root, relative)
     except ValueError as exc:
         return str(exc)
-    return None if found.exists and os.path.exists(found.path) else 'missing'
+    if not found.exists or not os.path.exists(found.path) or need_file and not os.path.isfile(found.path):
+        return 'missing'
+    return None
+
+
+def named_rel(root, relative):
+    """The project-relative name (Git's spelling) of the file a named path leads to: resolve_named's `rel`, so
+    what a test imports is read from the file ct.py run hashes and runs, not from a text clean-up of its name.
+    Raises ValueError as resolve_named does."""
+    return resolve_named(root, relative).rel
 
 
 def local_file(root, relative, nonempty=True):
@@ -410,10 +430,14 @@ def test_imports(root, test_file, names=None):
     if not wrapped:
         return found
     argv, wrapped_file = wrapped
-    name = os.path.normpath(wrapped_file)
-    if os.path.isabs(name) or name == '..' or name.startswith('..' + os.sep):
-        return found  # outside the project: the wrapper does not bind (_wrapped_file_problem)
     files, unresolved = dict(found['files']), list(found['unresolved'])
+    try:
+        name = named_rel(root, wrapped_file)
+    except ValueError as exc:
+        # Outside the project, or not readable there: the wrapper does not bind (_wrapped_file_problem), and what
+        # the test it runs imports cannot be followed.
+        unresolved.append({'path': str(wrapped_file), 'reason': f'the test the wrapper runs cannot be read: {exc}'})
+        return dict(found, unresolved=sorted(unresolved, key=lambda u: (u['path'], u['reason'])))
     support = set(support_files(root))
     if argv[:2] == ['go', 'test']:
         folder = os.path.dirname(name)
@@ -447,7 +471,12 @@ def _test_imports(root, test_file, names=None):
     outside clickthrough-tests/ that changed after a flow failed is noticed like a changed shared helper."""
     root = Path(root)
     affected = _affected()
-    test_file = Path(os.path.normpath(test_file)).as_posix()
+    try:
+        # The file ct.py run hashes and runs (a link followed before a later '..'), not a text clean-up of the name.
+        test_file = named_rel(root, test_file)
+    except ValueError as exc:
+        return {'files': {}, 'sha256': hashlib.sha256(json.dumps({}).encode()).hexdigest(),
+                'unresolved': [{'path': str(test_file), 'reason': f'the test file cannot be read: {exc}'}]}
     if names is None:
         # The product files (a plain walk outside Git) and the flow test folders' own files, through which a
         # test may reach a file outside them. A linked folder is read through the link, as Python would.
@@ -1689,6 +1718,14 @@ def _wrapped_file_problem(root, argv, wrapped_file):
     fix = 'keep the test inside the project, let Git track it, and wrap it again'
     if os.path.isabs(name) or name == '..' or name.startswith('..' + os.sep):
         return f'{wrapped_file}, {WRAPPED_UNHASHED}: it is outside the project; {fix}'
+    try:
+        found = resolve_named(root, wrapped_file)
+    except ValueError as exc:
+        return f'{wrapped_file}, {WRAPPED_UNHASHED}: it cannot be read inside the project ({exc}); {fix}'
+    if found.links:
+        # A link on the way, a later '..' included: the text clean-up below would check another file than the
+        # one the kernel opens.
+        return f'{wrapped_file}, {WRAPPED_UNHASHED}: it is reached through a link; {fix}'
     if argv[:2] == ['go', 'test']:
         folder = os.path.dirname(name)
         path = root / folder if folder else root

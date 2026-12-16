@@ -963,13 +963,13 @@ def main():
             if sid not in p0_surfaces or s.get("type") not in deep_types or s.get("excluded"):
                 continue
             path = s.get("cases")
+            unreadable = named_problem(root, path) if path else None
             if not path:
                 shallow.append(sid)
-            elif named_problem(root, path):
+            elif unreadable:
                 shallow.append(sid)
-                problem = named_problem(root, path)
-                warn(f"{sid}: cases file does not exist: {path}" if problem == "missing"
-                     else f"{sid}: cases file cannot be read inside the project: {problem}")
+                warn(f"{sid}: cases file does not exist: {path}" if unreadable == "missing"
+                     else f"{sid}: cases file cannot be read inside the project: {unreadable}")
         if shallow:
             listing = ", ".join(str(x) for x in shallow[:20]) + (" ..." if len(shallow) > 20 else "")
             warn(f"{len(shallow)} P0 components have no `cases` file yet (ct-cases): {listing}")
@@ -982,12 +982,12 @@ def main():
                 continue  # partial audits may be reported but cannot pass the release gate
             if not test_file and f.get("status") in ("pass", "fail") and receipt_source(root, f) == AGENT_REPORTED:
                 continue  # a recorded walk has no test; its receipt is checked below
+            unreadable = named_problem(root, test_file) if test_file else None
             if not test_file:
                 err(f"{f.get('id')}: {f.get('status')} but no test_file")
-            elif named_problem(root, test_file):
-                problem = named_problem(root, test_file)
-                err(f"{f.get('id')}: test file does not exist: {test_file}" if problem == "missing"
-                    else f"{f.get('id')}: test file cannot be read inside the project: {problem}")
+            elif unreadable:
+                err(f"{f.get('id')}: test file does not exist: {test_file}" if unreadable == "missing"
+                    else f"{f.get('id')}: test file cannot be read inside the project: {unreadable}")
 
     # ---- results ----------------------------------------------------------
     sources = {}  # flow id -> executed | agent_reported, for flows with a receipt
@@ -1337,12 +1337,13 @@ def main():
                     kept = [by_flow[fid] for fid in b.get("flows") or [] if fid in by_flow]
                     gaps = [] if b.get("flows") else ["it lists no flow"]
                     for f in kept:
+                        # A fixed bug's test must be a file (a folder is a gap), read as the gate reads it.
+                        unreadable = named_problem(root, f["test_file"], need_file=True) if f.get("test_file") else None
                         if not f.get("test_file"):
                             gaps.append(f"{f.get('id')} has no test_file")
-                        elif named_problem(root, f["test_file"]):
-                            problem = named_problem(root, f["test_file"])
-                            gaps.append(f"{f.get('id')} test file does not exist: {f['test_file']}" if problem == "missing"
-                                        else f"{f.get('id')} test file cannot be read inside the project: {problem}")
+                        elif unreadable:
+                            gaps.append(f"{f.get('id')} test file does not exist: {f['test_file']}" if unreadable == "missing"
+                                        else f"{f.get('id')} test file cannot be read inside the project: {unreadable}")
                     if gaps and not (b.get("severity") in ("critical", "high") and not b.get("flows")):
                         # A bug only read or traced had no test before the fix, so there it is a warning.
                         (err if b.get("how_known") == "ran" else warn)(
@@ -1484,13 +1485,13 @@ def main():
             if gid not in p0_goal_ids:
                 continue
             card = g.get("cases")
+            unreadable = named_problem(root, card) if card else None
             if not card:
                 err(f"goal {gid} ({g.get('title')}): P0 workflow has no workflow card; map it "
                     "(ct-catalog section 3) before testing")
-            elif named_problem(root, card):
-                problem = named_problem(root, card)
-                err(f"goal {gid}: workflow card does not exist: {card}" if problem == "missing"
-                    else f"goal {gid}: workflow card cannot be read inside the project: {problem}")
+            elif unreadable:
+                err(f"goal {gid}: workflow card does not exist: {card}" if unreadable == "missing"
+                    else f"goal {gid}: workflow card cannot be read inside the project: {unreadable}")
 
     # ---- coverage against the code map ----------------------------------
     uncovered = []
