@@ -81,6 +81,19 @@ class AssertionsFileError(InputError):
     """CT_ASSERTIONS_FILE itself is unusable, so no failing assertion can be recorded in it."""
 
 
+class UsageError(InputError):
+    """The command line itself is invalid: exit 1 like any invalid input, never argparse's 2."""
+    def __init__(self, message, parser):
+        super().__init__(message)
+        self.parser = parser
+
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        self.print_usage(sys.stderr)
+        raise UsageError(f'{self.prog}: {message}', self)
+
+
 class CannotCompare(Exception):
     pass
 
@@ -411,10 +424,16 @@ def sha256(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def record_hash(entry):
-    """Pin over everything a person approved, so a hand edit to the index is visible too."""
-    fields = {k: entry[k] for k in ('flow', 'step', 'viewport', 'file', 'sha256', 'width', 'height',
-                                    'approved_by', 'approved_on', 'ignore')}
+PINNED = ('flow', 'step', 'viewport', 'file', 'sha256', 'width', 'height', 'approved_by', 'approved_on', 'ignore')
+
+
+def record_hash(entry, legacy=False):
+    """Pin over everything a person approved, so a hand edit to the index is visible too: every recorded
+    field, `source` included when present. legacy=True is the older hash that left `source` out; it is only
+    used to explain a mismatch, never to accept an entry."""
+    fields = {k: entry[k] for k in PINNED}
+    if 'source' in entry and not legacy:
+        fields['source'] = entry['source']
     return sha256(json.dumps(fields, sort_keys=True).encode())
 
 
@@ -444,11 +463,17 @@ def load_index(root):
         where = f'baseline index entry {n}'
         need = {'flow', 'step', 'viewport', 'file', 'sha256', 'width', 'height', 'approved_by', 'approved_on',
                 'ignore', 'record_sha256'}
-        if not isinstance(e, dict) or not need <= set(e):
-            raise InputError(f'{where}: missing fields ({", ".join(sorted(need - set(e or {})))})')
+        if not isinstance(e, dict):
+            raise InputError(f'{where}: must be a mapping of fields, not {type(e).__name__}')
+        if not need <= set(e):
+            raise InputError(f'{where}: missing fields ({", ".join(sorted(need - set(e)))})')
         if not all(isinstance(e[k], str) for k in ('flow', 'step', 'viewport', 'file', 'sha256', 'approved_by',
                                                     'approved_on', 'record_sha256')):
             raise InputError(f'{where}: flow, step, viewport, file, hashes, approver and date must be strings')
+        if any(type(e[k]) is not int or e[k] <= 0 for k in ('width', 'height')):
+            raise InputError(f'{where}: width and height must be positive integers')
+        if 'source' in e and not isinstance(e['source'], str):
+            raise InputError(f'{where}: source must be a string')
         if not valid_flow(e['flow']) or not STEP.match(e['step']) or not VIEWPORT.match(e['viewport']):
             raise InputError(f'{where}: invalid flow, step or viewport')
         if e['file'] != baseline_file(e['flow'], e['step'], e['viewport']):
@@ -541,6 +566,13 @@ def approve(root, args):
         relative = baseline_file(args.flow, args.step, viewport)
         target = folder / relative
         existing = [e for e in entries if (e['flow'], e['step'], e['viewport']) == (args.flow, args.step, viewport)]
+        clash = [e for e in entries if e not in existing and e['file'].casefold() == relative.casefold()]
+        if clash:
+            # On a case-insensitive filesystem (macOS and Windows by default) both would be one file, and
+            # approving one would silently replace the other's image.
+            raise InputError(f'flow {args.flow} step {args.step} differs only in letter case from the baseline for '
+                             f'flow {clash[0]["flow"]} step {clash[0]["step"]} ({BASELINES / clash[0]["file"]}); '
+                             'on a case-insensitive filesystem they would share one file. Use the same spelling')
         if (existing or target.exists()) and not args.replace:
             raise InputError(f'a baseline already exists for flow {args.flow} step {args.step} at {viewport} '
                              f'({BASELINES / relative}); approving a new one needs --replace')
@@ -573,6 +605,9 @@ def step_key(step):
 
 def load_baseline(root, entry, max_ignored):
     if record_hash(entry) != entry['record_sha256']:
+        if 'source' in entry and record_hash(entry, legacy=True) == entry['record_sha256']:
+            raise CannotCompare('baseline index entry was approved before record_sha256 covered its source field; '
+                                'have a person re-approve it with --replace')
         raise CannotCompare('baseline index entry was edited after approval (record hash mismatch); '
                             'restore it or have a person re-approve with --replace')
     path = root / BASELINES / entry['file']
@@ -610,7 +645,8 @@ def compare(root, args):
     for step in args.step or []:
         if not STEP.match(step):
             raise InputError(f'--step {step}: must be a step number, optionally with an actor')
-    entries = {e['step']: e for e in load_index(root) if e['flow'] == args.flow and e['viewport'] == viewport}
+    index = load_index(root)
+    entries = {e['step']: e for e in index if e['flow'] == args.flow and e['viewport'] == viewport}
     shots, supplied = {}, set()
     flow_dir = run / args.flow
     if flow_dir.is_dir():
@@ -623,10 +659,10 @@ def compare(root, args):
         if not sep or not STEP.match(step) or not path:
             raise InputError('--image must look like STEP=PATH, e.g. 3=shots/step-3.png')
         shot = Path(path)
-        if shot.resolve().is_relative_to((root / BASELINES).resolve()):
+        if is_baseline(root, shot, index):
             # Comparing a baseline with itself proves nothing about the run.
-            raise InputError(f'--image {step}={path}: that is an approved baseline under {BASELINES}, not a '
-                             'screenshot of this run')
+            raise InputError(f'--image {step}={path}: that is an approved baseline under {BASELINES} (by this or '
+                             'another path to the same file), not a screenshot of this run')
         shots[step] = shot
         supplied.add(step)
     steps = sorted(set(shots) | set(entries), key=step_key)
@@ -738,6 +774,46 @@ def compare(root, args):
             'steps': results, 'assertions': [assertion(args.flow, r, args) for r in results]}
 
 
+def is_baseline(root, shot, index):
+    """Whether shot is a file in the baselines folder or an approved baseline image, by any path: also
+    through another letter case on a case-insensitive filesystem, a bind mount or a hard link, which a
+    path comparison alone misses."""
+    folder = root / BASELINES
+    try:
+        resolved = shot.resolve()
+        if resolved.is_relative_to(folder.resolve()):
+            return True
+        if folder.is_dir():
+            here = folder.stat()
+            for parent in resolved.parents:
+                try:
+                    if os.path.samestat(parent.stat(), here):
+                        return True
+                except OSError:
+                    continue
+        mine = resolved.stat()
+    except OSError:
+        return False   # no such file: reported as a screenshot that cannot be read
+    for e in index:
+        try:
+            if os.path.samestat(mine, (folder / e['file']).stat()):
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def record_failure(target, expected, observed, outcome, exc):
+    """Append one failing assertion so a test that ignores the exit code cannot pass; a file that cannot
+    take it turns into an InputError that names both problems."""
+    try:
+        append_assertions(target, [{'expected': expected, 'observed': observed, 'passed': False, 'outcome': outcome}])
+    except InputError as also:
+        raise InputError(f'{exc}; and {also}')
+    except OSError as also:
+        raise InputError(f'{exc}; and {unwritable(target, also)}')
+
+
 def write_diff(root, out_dir, step, width, height, diff, item):
     """Write the diff PNG and name it in item; a folder that cannot be written is reported, not fatal,
     so the verdict and its assertion are still recorded."""
@@ -816,7 +892,7 @@ def unwritable(target, exc):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser = Parser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--root', default='.', help='project root (default: current folder)')
     sub = parser.add_subparsers(dest='command', required=True)
     base = sub.add_parser('baseline', help='manage approved baselines')
@@ -848,27 +924,36 @@ def main(argv=None):
                       help=f'cannot compare when ignore regions cover more than this fraction (default '
                            f'{DEFAULT_MAX_IGNORED}); a step that is "same" only because of a higher value is labelled loosened')
     cmp_.add_argument('--max-regions', type=int, default=20, help='changed regions listed per step (default 20)')
-    args = parser.parse_args(argv)
-    root = Path(args.root).resolve()
-    target = os.environ.get('CT_ASSERTIONS_FILE') if args.command == 'compare' else None
     try:
+        try:
+            args = parser.parse_args(argv)
+        except UsageError as exc:
+            # A bad command line is invalid input too: exit 1, and for anything but `baseline` (a compare,
+            # or no command at all) record it, so a test that ignores the exit code cannot pass.
+            target = os.environ.get('CT_ASSERTIONS_FILE')
+            if target and exc.parser not in (base, ok):
+                record_failure(target, '[visual] ct-visual.py compare is given a valid command line',
+                               f'INVALID INPUT: {exc}; no screenshot was compared', 'invalid_input', exc)
+            raise
+        root = Path(args.root).resolve()
+        target = os.environ.get('CT_ASSERTIONS_FILE') if args.command == 'compare' else None
         if args.command == 'baseline':
             print(json.dumps(approve(root, args), indent=2))
             return 0
+        expected = f'[visual {args.flow}] run {args.run} can be compared with approved baselines'
         try:
             report = compare(root, args)
         except InputError as exc:
             # Record the failure too, so a test that ignores this exit code cannot pass.
             if target:
-                try:
-                    append_assertions(target, [{
-                        'expected': f'[visual {args.flow}] run {args.run} can be compared with approved baselines',
-                        'observed': f'INVALID INPUT: {exc}; no screenshot was compared',
-                        'passed': False, 'outcome': 'invalid_input'}])
-                except InputError as also:
-                    raise InputError(f'{exc}; and {also}')
-                except OSError as also:
-                    raise InputError(f'{exc}; and {unwritable(target, also)}')
+                record_failure(target, expected, f'INVALID INPUT: {exc}; no screenshot was compared',
+                               'invalid_input', exc)
+            raise
+        except Exception as exc:
+            # An unexpected crash is still a recorded failure, never a missing one; the traceback follows.
+            if target:
+                record_failure(target, expected, f'ERROR: {type(exc).__name__}: {exc}; no screenshot was compared',
+                               'error', exc)
             raise
     except InputError as exc:
         print(json.dumps({'error': str(exc)}), file=sys.stderr)

@@ -56,7 +56,7 @@ records in `.clickthrough/baselines/index.yaml`:
 | `approved_by`, `approved_on` | Who approved it, and the date. |
 | `ignore` | Rectangles excluded from comparison, each with a reason. |
 | `source` | Where the image came from, only when it is inside the project. |
-| `record_sha256` | A SHA-256 over all of the above. |
+| `record_sha256` | A SHA-256 over all of the above, `source` included when it is recorded. |
 
 Rules:
 
@@ -67,6 +67,10 @@ Rules:
   run) must lie inside the image and carry a reason. Ignore regions covering
   more than 25% of the image are refused (`--max-ignored`).
 - To change ignore regions, approve again with `--replace`.
+- A flow, step or actor name that differs from an existing baseline's only in
+  letter case (`Checkout` and `checkout`) is refused: on a case-insensitive
+  filesystem (macOS and Windows by default) both would be one file, and
+  approving one would replace the other's image.
 
 A flow that declares `viewports` runs once per viewport, and each run is a
 flow of its own with the id `JOURNEY@NAME` (screenshots in
@@ -114,7 +118,8 @@ The index also makes a hand edit visible without CI:
 | Image replaced outside `ct-visual.py` (hash differs from `sha256`) | **cannot compare**, naming the file |
 | Index entry edited (ignore regions, approver, hash...) | **cannot compare**: record hash mismatch |
 | Approved image deleted | **cannot compare** |
-| Index not valid YAML or wrong shape | invalid input, exit 1 |
+| Entry with `source` approved before `record_sha256` covered `source` | **cannot compare**: a person re-approves it with `--replace` |
+| Index not valid YAML or wrong shape (an entry that is not a mapping, a `width` or `height` that is not a positive integer...) | invalid input, exit 1, recorded as a failing assertion |
 
 Anyone can recompute a SHA-256, so the hashes catch accidents and careless
 edits, not a deliberate swap. Only review of the protected folder stops that.
@@ -152,7 +157,10 @@ recorded assertion carries `image_supplied` (the path compared), says in its
 observed text that the image replaced the run's own screenshot and, when it
 passes, has `"flag": "screenshot supplied by --image"` (`loosened settings`
 when it is also loosened). A path inside `.clickthrough/baselines/` is refused
-as invalid input: comparing a baseline with itself proves nothing.
+as invalid input: comparing a baseline with itself proves nothing. So is any
+other path to the same file: another letter case on a case-insensitive
+filesystem, a bind mount, or a hard link to an approved baseline image (a
+copy is a different file and is not detected).
 Only `same` passes: a step with no baseline is never reported as a pass.
 
 Options and defaults:
@@ -231,7 +239,10 @@ The output includes runner assertions:
 When `CT_ASSERTIONS_FILE` is set, they are appended to it under a lock with an
 atomic write, as `ct-trace.py` does. A file that is not a valid list of
 assertions is never overwritten (exit 1). Invalid input is also appended as a
-failing assertion, so a test that ignores the exit code cannot pass. When the
+failing assertion (outcome `invalid_input`), so a test that ignores the exit
+code cannot pass: that includes an invalid command line (an unknown option,
+`--tolerance abc`), which exits 1, not argparse's usual 2. An unexpected crash
+during `compare` is appended too (outcome `error`) before the traceback. When the
 file cannot be written at all (its folder is missing or read-only), the report
 with every verdict is still printed, stderr says
 `cannot write CT_ASSERTIONS_FILE ...; the verdicts above were not recorded`,
