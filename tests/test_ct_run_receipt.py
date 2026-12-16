@@ -374,6 +374,38 @@ class RealReceiptTest(unittest.TestCase):
                 self.assertNotIn('does not match what its run recorded', history.stdout + history.stderr)
                 self.assertIn(timeout, receipt['assertions'])
 
+    def test_an_empty_assertions_file_left_by_a_stopped_or_crashed_test_is_a_failure_not_an_edit(self):
+        # The test opened CT_ASSERTIONS_FILE and then hung or crashed before writing it. The run is an honest failure:
+        # the receipt lists assertions.json among its hashed artifacts, so the gate does not read it as edited.
+        test = self.root / 'clickthrough-tests/F1.py'
+        for label, body, extra, code in (
+                ('hung after opening it', "open(os.environ['CT_ASSERTIONS_FILE'], 'w').close(); time.sleep(60)\n",
+                 ('--timeout', '2'), 124),
+                ('crashed before writing it', "json.dump(object(), open(os.environ['CT_ASSERTIONS_FILE'], 'w'))\n",
+                 (), 1)):
+            with self.subTest(label):
+                test.write_text('import json, os, time\n' + body)
+                out = self.run_flow('local', *extra)
+                self.assertEqual(out.returncode, code, out.stdout + out.stderr)
+                self.assertNotIn('empty file', out.stderr)
+                receipt = self.receipt()
+                self.assertEqual((receipt['status'], receipt['exit_code']), ('fail', code))
+                self.assertEqual(receipt['assertions'][0]['expected'], 'test records its observed assertions')
+                self.assertIn('assertions file is not valid JSON', receipt['assertions'][0]['observed'])
+                folder = Path(self.flow()['last_run']['result']).parent
+                listed = [a['path'] for a in receipt['artifacts']]
+                self.assertIn(str(folder / 'assertions.json'), listed)
+                self.assertIn('left this file empty', (self.root / folder / 'assertions.json').read_text())
+                self.assertIsNone(recorded_assertions_problem(self.root, receipt, self.flow()['last_run']['result']))
+                self.assertEqual(evidence_errors(self.root, self.flow(), identity(self.root)), [])
+                _, data = self.gate()
+                self.assertFalse([e for e in data['errors'] if 'does not match what its run recorded' in e
+                                  or 'artifact' in e], data['errors'])
+                self.assertEqual(data['failing_flows'], ['F1'], data)
+                history = self.call(self.root, sys.executable, str(self.ct / 'bin/ct-history.py'), 'flows', '--json')
+                self.assertEqual(history.returncode, 0, history.stderr)
+                self.assertNotIn('does not match what its run recorded', history.stdout + history.stderr)
+
     def test_a_timeout_still_records_not_checked_from_another_test_as_a_failure(self):
         # Only the quick check may say "could not run"; a timeout does not change that for any other test.
         test = self.root / 'clickthrough-tests/F1.py'

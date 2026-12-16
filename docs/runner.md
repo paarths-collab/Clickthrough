@@ -596,7 +596,8 @@ carries the token gets SIGTERM, then SIGKILL after 3 seconds, and `output.txt`
 says how many were stopped. A process that does not carry the token, such as
 one another run or the user started, is never signalled. The attempt folder
 keeps what the test wrote so far; empty files in it are not listed as
-artifacts. Once the receipt is being written,
+artifacts, except an empty `assertions.json`: the runner writes into it a
+line saying the test left it empty, records that as a failure, and lists it. Once the receipt is being written,
 all three are held until the registry is updated and the result printed, so
 a run that wrote a receipt always reports it.
 These records detect drift and missing evidence; they cannot certify the truth

@@ -150,10 +150,14 @@ class LifecycleCase(unittest.TestCase):
         config['start'] = [sys.executable, str(self.side / 'app.py'), str(self.port), str(self.pid_file)]
         (self.root / 'clickthrough.json').write_text(json.dumps(config))
         self.run_id = new_run(self.root)      # after the last edit: a run binds the project as it is
+        self.app_pids = set()
         self.addCleanup(self.kill_app)
 
     def kill_app(self):
-        for pid in read_ints(self.pid_file) or []:
+        """Kill every app server a subtest of this test started and that is still up (only when the code under test
+        failed to stop it), so it cannot hold the port for the next subtest or outlive the test run."""
+        self.app_pids.update(read_ints(self.pid_file) or [])
+        for pid in sorted(self.app_pids):
             if running(pid):
                 os.kill(pid, signal.SIGKILL)
 
@@ -162,6 +166,7 @@ class LifecycleCase(unittest.TestCase):
                 str(self.pid_file), str(self.test_pid)]
 
     def start(self, command, *options, env=None):
+        self.kill_app()      # a server an earlier subtest left (already reported there) must not take the port
         for path in (self.pid_file, self.launched, self.test_pid):
             path.unlink(missing_ok=True)
         environment = {k: v for k, v in os.environ.items() if not k.startswith('CT_')}

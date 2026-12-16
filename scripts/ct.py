@@ -726,9 +726,15 @@ def main():
     status = 'pass' if code == 0 and all(a['passed'] for a in assertions) else 'fail'
     if status == 'fail' and all(a['passed'] for a in assertions):
         assertions.append({'expected': 'test command completes successfully', 'observed': f'exit {code}', 'passed': False})
+    if assertion_path.is_file() and not assertion_path.is_symlink() and not assertion_path.stat().st_size:
+        # A test stopped or crashed after creating its assertions file but before writing it. The receipt records
+        # that as the runner's failure above; the file is still listed and hashed (the gate reads a receipt folder
+        # whose assertions.json is not among its artifacts as edited), so it says what happened instead of nothing.
+        assertion_path.write_text('Clickthrough: the test left this file empty; the run recorded that as a '
+                                  'failure.\n', encoding='utf-8')
     paths = {str(output.relative_to(root)), *args.artifact}
     # An empty file the test left (a quiet app's server.log) holds nothing to hash and must not stop the receipt;
-    # a file named with --artifact still has to have content.
+    # a file named with --artifact still has to have content. An empty assertions.json was replaced above.
     paths.update(str(p.relative_to(root)) for p in attempt.rglob('*')
                  if p.is_file() and p.suffix.lower() in ARTIFACT_TYPES and p.stat().st_size)
     artifacts = hash_artifacts(root, paths)

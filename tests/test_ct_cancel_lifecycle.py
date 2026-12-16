@@ -55,6 +55,7 @@ class BatchCase(unittest.TestCase):
         self.state = self.side / 'state'
         self.state.mkdir()
         self.project = Path(project.name)
+        self.app_pids = set()
         self.addCleanup(self.kill_left)
 
     def make(self, flows):
@@ -78,10 +79,13 @@ class BatchCase(unittest.TestCase):
         return test_pid, port, app_pid
 
     def kill_left(self):
+        """Kill every server a subtest of this test started and that is still up (only when the code under test failed
+        to stop it). The pids are kept across subtests, which delete the state files."""
         for path in self.state.glob('*.app'):
-            for pid in read_ints(path) or []:
-                if running(pid):
-                    os.kill(pid, signal.SIGKILL)
+            self.app_pids.update(read_ints(path) or [])
+        for pid in sorted(self.app_pids):
+            if running(pid):
+                os.kill(pid, signal.SIGKILL)
 
     def assert_all_stopped(self, flows, others):
         for test_pid, port, app_pid in flows:
@@ -98,6 +102,7 @@ class ParallelCancelTest(BatchCase):
         for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
             with self.subTest(signal=number.name):
                 others = [unrelated(self), unrelated(self, {'CT_OWNER_TOKENS': 'ct-another-run'})]
+                self.kill_left()
                 for path in self.state.iterdir():
                     path.unlink()
                 process = subprocess.Popen(
