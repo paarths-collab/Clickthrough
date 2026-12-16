@@ -118,8 +118,10 @@ fix run itself are never "before the fix". Verdicts per flow, worst first:
 Agent-reported receipts are history and are shown, but they never make a fix
 `fix_verified`: nothing was executed by a test. `ct-check.py` closes a
 critical or high bug under `no_failing_run_before_fix` only when the bug was
-traced or read (`how_known`) and nothing says it was run: no `found_in.run`,
-no `proof` files, and no ledger snapshot that recorded it as `how_known: ran`.
+traced or read (`how_known`) and nothing says it was run: no `found_in.run`
+(a `found_in` that is not a mapping counts as naming a run), no `proof` files,
+no ledger snapshot that recorded it as `how_known: ran`, and no `how_known:
+ran` for it in the last commit's `bugs.yaml`.
 For a bug found by running it needs an executed failing run before the fix or
 a person's `fix_without_failing_run` acceptance in `approvals.yaml`, which
 READY names (`docs/runner.md`). A bug naming several flows
@@ -212,7 +214,8 @@ this tool edits or deletes a line.
 from the last such line (`bug_severities_recorded` in `--json`). It is not a
 receipt fact: `flows` and `bugs` ignore it, and the readiness gate reads it to
 name a bug whose severity was lowered below `high` since a snapshot recorded it
-as `critical` or `high` ([approved rules](approved-rules.md)), and to treat a
+as `critical` or `high`, whatever its status now, and to judge a bug marked
+`fixed` or `duplicate` at that recorded severity ([approved rules](approved-rules.md)), and to treat a
 bug a snapshot recorded as `how_known: ran` as found by running even if
 `bugs.yaml` now says `traced` or `read` (fix proof, below). Lines written
 before `how_known` was recorded lack it.

@@ -2373,6 +2373,15 @@ class HistoryKeyedRegressionTest(unittest.TestCase):
             with self.subTest(name):
                 code, out = self.check(fixed_bug(), failed_before_fix, snapshot, later_run(content=self.WEAKENED),
                                        edit_bug(change))
+                if name == "flows emptied, read, low":
+                    # Sweep N09: a snapshot recorded it as high, so marked fixed it is judged as high, and a high
+                    # bug marked fixed with no flow is an error before the changed test is reached.
+                    self.assertEqual(code, 1, out)
+                    self.assertIn("ERROR bug B001: a high bug marked fixed lists no flow", out)
+                    self.assertEqual(self.verdict(out), "CANNOT TELL (fix the errors above first)")
+                    self.assertIn(f"WARN  test {TEST} of flow F1 differs from the test that ran in run r1, and a "
+                                  "failure of F1 is on record", out)  # the changed-test rule is still on
+                    continue
                 self.assertEqual(code, 2, out)
                 self.assertRegex(self.verdict(out), r"^CANNOT TELL \((regression )?test changed .*F1 "
                                  + TEST.replace(".", r"\.") + r"; a person who reviewed the change approves it with "
@@ -2972,3 +2981,209 @@ class ProtectedVerdictWordingTest(unittest.TestCase):
                          "CANNOT TELL (files a regression test imports changed since its flow failed, not approved by a "
                          "person: B002 F2 clickthrough-tests/F2.py imports store.py; a person who reviewed the change "
                          "approves it with ct-approve.py test FLOW --by NAME)")
+
+
+def commit_all(root):
+    """Commit everything in root as a fresh Git repository (a fixture identity, no signing)."""
+    env = {**os.environ, "GIT_AUTHOR_NAME": "Test Fixture", "GIT_AUTHOR_EMAIL": "fixture@example.com",
+           "GIT_COMMITTER_NAME": "Test Fixture", "GIT_COMMITTER_EMAIL": "fixture@example.com"}
+    for args in (["init", "-q"], ["add", "-A"], ["-c", "commit.gpgsign=false", "commit", "-q", "-m", "base"]):
+        subprocess.run(["git", *args], cwd=root, check=True, capture_output=True, env=env)
+
+
+class GitRefusalLedgerTest(unittest.TestCase):
+    """Sweep N07: a committed ledger is compared with the last commit; when git refuses to answer in a repository,
+    the gate cannot tell, instead of reading the refusal as "no ledger in the last commit"."""
+    run_check, verdict = CheckTest.run_check, CheckTest.verdict
+    LINES = LedgerHistoryTest.LINES
+
+    def emptied_after_commit(self, refuse):
+        def mutate(root):
+            (root / ".clickthrough/history.jsonl").write_text("\n".join(self.LINES) + "\n")
+            commit_all(root)
+            (root / ".clickthrough/history.jsonl").write_text("")
+            refuse(root)
+        return mutate
+
+    def test_a_git_refusal_is_not_read_as_no_committed_ledger(self):
+        def damaged_head(root):
+            (root / ".git/HEAD").write_text("not a ref\n")
+        code, out = self.run_check(BASE, mutate=self.emptied_after_commit(damaged_head), extra_args=("--require-ready",))
+        self.assertNotEqual(code, 0, out)
+        self.assertIn("ERROR .clickthrough/history.jsonl cannot be compared with the last commit: git refused", out)
+        self.assertEqual(self.verdict(out), "CANNOT TELL (fix the errors above first)")
+
+    @unittest.skipUnless(hasattr(os, "geteuid") and os.geteuid() == 0 and shutil.which("chown"),
+                         "needs root to give the checkout another owner")
+    def test_a_checkout_git_does_not_trust_is_not_read_as_no_committed_ledger(self):
+        def other_owner(root):
+            subprocess.run(["chown", "-R", "65534:65534", str(root)], check=True)
+        code, out = self.run_check(BASE, mutate=self.emptied_after_commit(other_owner), extra_args=("--require-ready",))
+        self.assertNotEqual(code, 0, out)
+        self.assertIn("cannot be compared with the last commit: git refused", out)
+        self.assertIn("safe.directory", out)
+
+    def test_no_commit_yet_or_no_committed_ledger_is_fine(self):
+        def no_commit(root):
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True, capture_output=True)
+            (root / ".clickthrough/history.jsonl").write_text(self.LINES[0] + "\n")
+
+        def ledger_added_after_commit(root):
+            commit_all(root)
+            (root / ".clickthrough/history.jsonl").write_text(self.LINES[0] + "\n")
+        for hook in (no_commit, ledger_added_after_commit):
+            with self.subTest(hook.__name__):
+                code, out = self.run_check(BASE, mutate=hook)
+                self.assertNotIn("ERROR .clickthrough/history.jsonl", out)
+
+
+class ObservedFailureFirstTest(unittest.TestCase):
+    """Sweep N08: a failing P0 flow a run observed is NOT READY, also when an open critical/high bug only read in
+    code is listed; that bug is named next to the verdict."""
+    run_check, verdict = CheckTest.run_check, CheckTest.verdict
+    RAN = {"id": "B7", "title": "blank home", "severity": "medium", "status": "open", "how_known": "ran",
+           "proof": ["README.md"], "flows": ["F1"]}
+    READ = {"id": "B8", "title": "admin export unauthenticated", "severity": "high", "status": "open",
+            "how_known": "read", "where": "app.py:10", "confidence": "low", "flows": []}
+
+    def test_a_bug_only_read_does_not_mask_a_failing_p0_flow(self):
+        reg = copy.deepcopy(BASE)
+        reg["flows"][0].update(status="fail", failure_class="SOFTWARE_BUG", finding="home is blank", bug="B7")
+        code, out = self.run_check(reg, bugs=[self.RAN, self.READ], extra_args=("--require-ready",))
+        self.assertEqual((code, self.verdict(out)), (2, "NOT READY"), out)
+        self.assertIn("Not ready because: failing P0 flow F1", out)
+        self.assertIn("Also open, not confirmed by a run: open high bug B8 (how_known: read)", out)
+        code, out = self.run_check(reg, bugs=[self.RAN, self.READ], extra_args=("--json",))
+        data = json.loads(out)
+        self.assertEqual((data["verdict"], data["not_ready_reasons"]), ("NOT READY", ["failing P0 flow F1"]), data)
+        self.assertEqual(data["unconfirmed_serious_bugs"], ["open high bug B8 (how_known: read)"])
+
+    def test_with_no_observed_failure_a_bug_only_read_still_keeps_the_verdict_from_ready(self):
+        code, out = self.run_check(BASE, bugs=[self.READ], extra_args=("--require-ready",))
+        self.assertEqual(self.verdict(out), "CANNOT TELL, likely NOT READY (unresolved critical/high findings)")
+
+
+class SeverityLoweredWithStatusTest(unittest.TestCase):
+    """Sweep N09: lowering a snapshotted critical/high bug's severity in the same edit that marks it fixed or
+    duplicate neither skips its fix proof nor leaves READY silent: it is judged at the recorded severity."""
+    run_check, verdict = CheckTest.run_check, CheckTest.verdict
+    BUG = {"id": "B7", "title": "admin export leaks other tenants", "severity": "critical", "status": "open",
+           "how_known": "read", "where": "app.py:10", "confidence": "high", "flows": []}
+    LOW = {"id": "B8", "title": "typo in footer", "severity": "low", "status": "open", "how_known": "read",
+           "where": "footer.html:1", "confidence": "high", "flows": []}
+
+    def snapshot_then(self, change):
+        def mutate(root):
+            snapshot(root)
+            edit_bug(lambda data: data["bugs"][0].update(change))(root)
+        return mutate
+
+    def test_lowered_and_marked_fixed_still_needs_its_fix_proof(self):
+        change = {"severity": "low", "status": "fixed", "fixed_in": {"commit": "abc1234", "run": "nope"}}
+        code, out = self.run_check(BASE, bugs=[self.BUG], mutate=self.snapshot_then(change),
+                                   extra_args=("--json", "--require-ready"))
+        data = json.loads(out)
+        self.assertNotEqual(code, 0, data)
+        self.assertTrue(data["verdict"].startswith("CANNOT TELL"), data)
+        self.assertIn("bug B7: a critical bug marked fixed lists no flow", " ".join(data["errors"]))
+        self.assertIn("bug B7: fixed_in.run 'nope' is not a run on record", " ".join(data["errors"]))
+        self.assertEqual([(d["bug"], d["from"], d["to"], d["status"]) for d in data["severity_lowered"]],
+                         [("B7", "critical", "low", "fixed")])
+        self.assertTrue(any("marked fixed, it is judged as critical" in w for w in data["warnings"]), data["warnings"])
+        # With no snapshot that recorded it as critical, there is nothing on record: the bug is judged as it reads.
+        code, out = self.run_check(BASE, bugs=[dict(self.BUG, **change)], extra_args=("--json",))
+        data = json.loads(out)
+        self.assertEqual(data["severity_lowered"], [])
+        self.assertNotIn("bug B7: a critical bug", " ".join(data["errors"]))
+
+    def test_lowered_and_marked_duplicate_of_a_less_severe_bug_is_an_error(self):
+        change = {"severity": "low", "status": "duplicate", "duplicate_of": "B8"}
+        code, out = self.run_check(BASE, bugs=[self.BUG, self.LOW], mutate=self.snapshot_then(change),
+                                   extra_args=("--json", "--require-ready"))
+        data = json.loads(out)
+        self.assertNotEqual(code, 0, data)
+        self.assertIn("bug B7: a critical bug cannot be a duplicate of low bug B8; raise the severity of B8 instead "
+                      "(a ledger snapshot recorded B7 as critical; it is low in bugs.yaml)", data["errors"])
+        self.assertEqual([d["bug"] for d in data["severity_lowered"]], ["B7"])
+
+
+def walked_failure_of_f1(root):
+    """r0, on an older product, holds only an agent-reported failure of F1; r1 holds the executed pass."""
+    ct = root / ".clickthrough/runs"
+    atomic_json(ct / "r0/run.json", dict(json.loads((ct / "r1/run.json").read_text()), run_id="r0",
+                                         product_sha256="0" * 64))
+    receipt = json.loads((ct / "r1/evidence/F1/result.json").read_text())
+    for key in ("command", "exit_code", "test_file", "test_sha256"):
+        receipt.pop(key, None)
+    receipt.update(run_id="r0", product_sha256="0" * 64, status="fail", evidence_source="agent_reported",
+                   recorded_at="2025-12-31T00:00:00Z", steps=[{"do": "x", "saw": "an error"}],
+                   assertions=copy.deepcopy(FAILED_ASSERTIONS))
+    atomic_json(ct / "r0/evidence/a1/result.json", receipt)
+
+
+class FoundByRunningRecordsTest(unittest.TestCase):
+    """N8 follow-up: a bug found by running stays found by running when found_in has another shape, when its
+    ledger lines were dropped or rewritten, and a fix proven only against a walked failure is named in READY."""
+    run_check, verdict = CheckTest.run_check, CheckTest.verdict
+    check = FixProofHowKnownTest.check
+    assert_still_found_by_running = FixProofHowKnownTest.assert_still_found_by_running
+
+    def test_found_in_in_another_shape_is_read_as_naming_a_run(self):
+        for found_in, because in (({"run": 20251231}, "found_in.run names run '20251231'"),
+                                  ([{"run": "r0"}], "found_in is not a mapping"),
+                                  ("r0", "found_in is not a mapping")):
+            with self.subTest(found_in=found_in):
+                code, out = self.check(fixed_bug(how_known="traced", found_in=found_in))
+                self.assert_still_found_by_running(out, code, re.escape("how_known says traced, but " + because) + ".*")
+        # An empty found_in names no run.
+        code, out = self.check(fixed_bug(how_known="traced", found_in={"run": None}))
+        self.assertEqual((code, self.verdict(out)), (0, "READY"), out)
+
+    def snapshot_relabel(self, tamper, commit=None):
+        def mutate(root):
+            if commit == "before":
+                commit_all(root)
+            snapshot(root)
+            if commit == "after":
+                commit_all(root)
+            ledger = root / ".clickthrough/history.jsonl"
+            tamper(ledger)
+            edit_bug(lambda data: [data["bugs"][0].update(how_known="traced"), data["bugs"][0].pop("proof")])(root)
+        return mutate
+
+    @staticmethod
+    def drop_bug_lines(ledger):
+        ledger.write_text("".join(line + "\n" for line in ledger.read_text().splitlines() if '"bugs"' not in line))
+
+    @staticmethod
+    def rewrite_how_known(ledger):
+        ledger.write_text(ledger.read_text().replace('"how_known": "ran"', '"how_known": "traced"'))
+
+    def test_a_tampered_committed_ledger_is_caught(self):
+        for tamper in (self.drop_bug_lines, self.rewrite_how_known):
+            with self.subTest(tamper.__name__):
+                code, out = self.check(fixed_bug(), self.snapshot_relabel(tamper, commit="after"))
+                self.assertEqual(code, 1, out)
+                self.assertIn("ERROR .clickthrough/history.jsonl lost entries", out)
+
+    def test_the_committed_bugs_yaml_is_a_record_too(self):
+        # The ledger was never committed, so dropping its line leaves no trace there; the last commit's bugs.yaml
+        # still says how_known: ran.
+        for tamper in (self.drop_bug_lines, self.rewrite_how_known):
+            with self.subTest(tamper.__name__):
+                code, out = self.check(fixed_bug(), self.snapshot_relabel(tamper, commit="before"))
+                self.assert_still_found_by_running(out, code, re.escape(
+                    "how_known says traced, but the last commit's bugs.yaml records how_known: ran"))
+
+    def test_a_fix_proven_only_against_a_walked_failure_is_named_in_ready(self):
+        code, out = self.check(fixed_bug(), walked_failure_of_f1, extra=("--json", "--accept-agent-reported"))
+        data = json.loads(out)
+        self.assertEqual(code, 0, data)
+        self.assertIn("1 bug(s) found by running closed with only an agent-reported failure before the fix, no "
+                      "executed test seen failing, accepted with --accept-agent-reported: B001", data["verdict"])
+        self.assertEqual([(w["bug"], w["run"]) for w in data["fixed_against_agent_reported_failure"]], [("B001", "r1")])
+        # A bug traced or read needs no failing run at all, so its walked failure adds nothing to say.
+        code, out = self.check(fixed_bug(how_known="traced"), walked_failure_of_f1,
+                               extra=("--json", "--accept-agent-reported"))
+        data = json.loads(out)
+        self.assertEqual(data["fixed_against_agent_reported_failure"], [], data)

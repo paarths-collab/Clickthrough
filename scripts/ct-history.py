@@ -316,19 +316,20 @@ def recorded_as_ran(root, bug_id):
     return earlier[-1]['snapshot_at'] if earlier else None
 
 
-def severity_downgrades(root, bugs, blocking=('critical', 'high'), open_states=('open', 'wont_fix')):
-    """Bugs that still block when serious (open, wont_fix) whose severity bugs.yaml now gives below blocking,
-    while a ledger snapshot recorded it as blocking: [{bug, from, to, recorded_at}] (the last such snapshot)."""
+def severity_downgrades(root, bugs, blocking=('critical', 'high')):
+    """Bugs whose severity bugs.yaml now gives below blocking, whatever their status, while a ledger snapshot
+    recorded it as blocking: [{bug, from, to, status, recorded_at}] (the last such snapshot). A bug lowered in the
+    same edit that marks it fixed or duplicate is named too, and the gate judges it at the recorded severity."""
     snapshots = read_bug_snapshots(root)
     out = []
     for bug_id, now in sorted(bug_states(bugs).items()):
-        if now['status'] not in open_states or now['severity'] in blocking:
+        if now['severity'] in blocking:
             continue
         earlier = [s for s in snapshots if (s['bugs'].get(bug_id) or {}).get('severity') in blocking]
         if earlier:
             last = earlier[-1]
             out.append({'bug': bug_id, 'from': last['bugs'][bug_id]['severity'], 'to': now['severity'],
-                        'recorded_at': last['snapshot_at']})
+                        'status': now['status'], 'recorded_at': last['snapshot_at']})
     return out
 
 

@@ -387,14 +387,17 @@ write that excuse yourself. Report the gate's reason as it prints it.
 A critical/high bug found by running (`how_known: ran`) counts as fixed only
 when its flow's test failed on record before `fixed_in.run`: run the new test
 on the unfixed product first. Changing `how_known` to `traced` or `read`
-does not avoid this: a bug with `found_in.run`, `proof` files, or a ledger
-snapshot that recorded it as `ran` still counts as found by running. Without that failure only a person's acceptance
+does not avoid this: a bug with `found_in.run`, `proof` files, a ledger
+snapshot that recorded it as `ran`, or `ran` in the last commit's `bugs.yaml`
+still counts as found by running. Lowering its severity in the same edit does
+not either: a severity a snapshot recorded as critical/high is the one judged. Without that failure only a person's acceptance
 under `fix_without_failing_run:` in `.clickthrough/approvals.yaml`
 (`accepted_by`, `reason`, and the bug's `fixed_in.run` in `run`) closes it,
 and READY names it. Never write that acceptance yourself.
 
 Critical/high open or wont-fix confirmed bugs block READY regardless of priority;
-unconfirmed serious findings mean CANNOT TELL, likely NOT READY. Every catalogued
+unconfirmed serious findings mean CANNOT TELL, likely NOT READY (a failing P0
+flow is NOT READY whatever else is open). Every catalogued
 flow must run. Blocked and traced flows never count as executed. P0 case cards
 are structured YAML, and coverage.yaml records every applicable quality dimension.
 Missing/stale evidence, unreconciled inventory or unresolved coverage prevents READY.
