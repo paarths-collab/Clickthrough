@@ -313,13 +313,14 @@ def _plain_map(text):
     return ''.join(out), src
 
 
-def _v1_hidden(text, plain, src, strict=False):
+def _v1_hidden(text, plain, src, strict=False, extra=()):
     """What v1's rules (V1_PATTERNS; with `strict` V1_STRICT_PATTERNS first) remove from `text`, read on the
     raw text as v1 read it (a control or zero-width character before a token is a word boundary there, and
     U+2028 is not a line end), as a bytearray over `plain` (_plain_map: 1 = hidden), or None when they remove
-    nothing. A part where v1 only took an earlier replacement does not count."""
+    nothing. A part where v1 only took an earlier replacement does not count. `extra`: the caller's own rules
+    (_caller_rules), run after them on the raw text as v1's redact() ran them."""
     _, v1_origin = _replace_tracked([(p, r) for _, p, r in (V1_STRICT_PATTERNS + V1_PATTERNS if strict
-                                                            else V1_PATTERNS)], text)
+                                                            else V1_PATTERNS)] + list(extra), text)
     if v1_origin is None:
         return None
     raw = bytearray(b'\x01') * len(text)
@@ -333,10 +334,10 @@ def _v1_hidden(text, plain, src, strict=False):
     return hidden
 
 
-def _v1_spans(text, strict=False):
+def _v1_spans(text, strict=False, extra=()):
     """_v1_hidden as (start, end) parts of plain_text(text)."""
     plain, src = _plain_map(text)
-    hidden = _v1_hidden(text, plain, src, strict)
+    hidden = _v1_hidden(text, plain, src, strict, extra)
     return [m.span() for m in re.finditer(rb'\x01+', bytes(hidden))] if hidden else []
 
 
@@ -369,19 +370,32 @@ def _replace_tracked(rules, text):
     return cur, origin
 
 
-def redact_text(text, personal=False, strict=False):
+def _caller_rules(extra_keys=(), patterns=()):
+    """(compiled pattern, replacement) for redact()'s `extra_keys` (the caller's own field in plain text:
+    `key: value` or `key=value`, quoted or not; an unquoted value has no known end, so the rest of the line
+    goes, and after `=` it stops at `&` or at the next `name=`) and the caller's own `patterns` (replaced
+    whole), in that order."""
+    rules = [(re.compile(rf'''(?i)((?<![\w-]){re.escape(key)}(?![\w-])[\\"'`*]*\s*(?:(=)|:)\s*)'''
+                         r'''(?:(?:"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*')(?=[ \t]*(?:[,;&)}\]\r\n]|$))'''
+                         r'''|(?(2)(?:(?!&|[ \t]+[\w.-]+=)[^\r\n])+|[^\r\n]+))'''), r'\1<redacted>') for key in extra_keys]
+    return rules + [(re.compile(pattern), '<redacted>') for pattern in patterns]
+
+
+def redact_text(text, personal=False, strict=False, extra=()):
     """`text` with every SECRET_PATTERNS match replaced (_redact_once), again until nothing changes (at most
-    four times), so what is left of a value next to a replacement ('abc'REST) is not read as a secret."""
+    four times), so what is left of a value next to a replacement ('abc'REST) is not read as a secret.
+    `extra`: the caller's own rules (_caller_rules), replaced after the others in the first round only (an
+    unquoted value runs to the end of the line, so read again it would take what follows a quoted value)."""
     out = text
-    for _ in range(4):
-        new = _redact_once(out, personal, strict)
+    for n in range(4):
+        new = _redact_once(out, personal, strict, () if n else extra)
         if new == out:
             break
         out = new
     return out
 
 
-def _redact_once(text, personal=False, strict=False):
+def _redact_once(text, personal=False, strict=False, extra=()):
     """`text` with every SECRET_PATTERNS match replaced; also STRICT_PATTERNS and PERSONAL_PATTERNS when asked.
     Text with nothing to replace comes back as it was; otherwise as plain_text() with the matches replaced.
     The patterns replace in turn; then whatever is still there of
@@ -389,12 +403,14 @@ def _redact_once(text, personal=False, strict=False):
       replacement cannot stop a later pattern short (password=<redacted> then the rest of the value) and
       where two patterns overlap the larger part goes, and
     - a part v1's rules remove (V1_PATTERNS in turn, with `strict` V1_STRICT_PATTERNS before them, as the
-      first version's redact() and review packet did), so nothing the first version hid comes through,
+      first version's redact() and review packet did, then the caller's `extra` rules, read on the raw text
+      as v1 read them: there U+2028 or a no-break space does not end a value), so nothing the first version
+      hid comes through,
     goes as well: next to a replacement it joins it, anywhere else it becomes <redacted>."""
     plain, src = _plain_map(text)
     cur, origin = _replace_tracked([(p, r) for _, p, r in SECRET_PATTERNS + (STRICT_PATTERNS if strict else ())
-                                    + (PERSONAL_PATTERNS if personal else ())], plain)
-    v1_hidden = _v1_hidden(text, plain, src, strict)
+                                    + (PERSONAL_PATTERNS if personal else ())] + list(extra), plain)
+    v1_hidden = _v1_hidden(text, plain, src, strict, extra)
     if origin is None and v1_hidden is None:
         return text
     hidden = bytearray(len(plain)) if v1_hidden is None else v1_hidden
@@ -582,6 +598,28 @@ def _masked(text, spans):
     return ''.join(out) + text[end:]
 
 
+def _masked_raw(text, spans):
+    """`text` with each of `spans` (parts of plain_text(text)) replaced by <redacted> where they lie in `text`,
+    so what is left keeps its own characters (a U+2028 that the caller's own key reads as part of a value)."""
+    plain, src = _plain_map(text)
+    if src is None:
+        return _masked(text, spans)
+    return _masked(text, [(src[a], src[b - 1] + 1) for a, b in spans if a < b])
+
+
+def _lines_spans(strings, joiner='\n', personal=False, strict=False, patterns=()):
+    """{string index: spans} for redact_across."""
+    plains, found = _across_spans(strings, joiner, personal, strict, patterns)
+    return {i: spans + _v1_spans(strings[i], strict) for i, spans in found.items()}
+
+
+def _stream_spans(strings, personal=False, strict=False, patterns=()):
+    """{string index: spans} for redact_stream."""
+    plains, found = _across_spans(strings, '', False, strict, patterns)
+    return {i: spans + _own_spans(plains[i], personal, strict, patterns) + _v1_spans(strings[i], strict)
+            for i, spans in found.items()}
+
+
 def redact_across(strings, joiner='\n', personal=False, strict=False, patterns=()):
     """`strings` with every secret that spans two or more of them replaced: a private key printed one line
     per JSON value, a token split between two terminal output events. The strings are read joined by
@@ -589,9 +627,8 @@ def redact_across(strings, joiner='\n', personal=False, strict=False, patterns=(
     covers becomes <redacted>. A match inside one string is left to redact(). A key whose BEGIN line has no
     END line after it takes everything after it, as in one text."""
     strings = list(strings)
-    plains, found = _across_spans(strings, joiner, personal, strict, patterns)
-    for i, spans in found.items():
-        strings[i] = _masked(plains[i], spans + _v1_spans(strings[i], strict))
+    for i, spans in _lines_spans(strings, joiner, personal, strict, patterns).items():
+        strings[i] = _masked_raw(strings[i], spans)
     return strings
 
 
@@ -603,10 +640,8 @@ def redact_stream(strings, personal=False, strict=False, patterns=()):
     Personal data is not looked for across them (a file name ending one string and a word starting the next
     read as an email address), only in each string's own text."""
     strings = list(strings)
-    plains, found = _across_spans(strings, '', False, strict, patterns)
-    for i, spans in found.items():
-        strings[i] = _masked(plains[i], spans + _own_spans(plains[i], personal, strict, patterns)
-                             + _v1_spans(strings[i], strict))
+    for i, spans in _stream_spans(strings, personal, strict, patterns).items():
+        strings[i] = _masked_raw(strings[i], spans)
     return strings
 
 
@@ -640,15 +675,30 @@ def leaf_streams(value):
 def redact_document(value, extra_keys=(), patterns=(), personal=False, strict=False, joiner='\n'):
     """redact() for a whole document (parsed JSON, or a list of JSON Lines records), also catching a secret
     split across its strings (redact_across): all of them read as lines, and the strings under one path
-    (leaf_streams) read as one text cut anywhere, so a token cut mid-token between two records or two list
-    items is caught."""
+    (leaf_streams) read as one text cut anywhere and as lines on their own, so a token cut mid-token between
+    two records or two list items is caught, and so is a header whose value is in the next record."""
     # The streams are read twice. Raw first (redact_stream), so a token whose first piece is long enough to
     # match by itself is masked in every piece; and again once each string's own secrets are replaced, so a
     # piece that ends next to a replacement (a Bearer token cut after the word Bearer) is read with it.
+    # The strings under one path are also read as lines on their own: read with the other fields' strings
+    # between them ({"type": "log", "text": "Cookie: "}), a header name and its value in the next record are
+    # apart. Both readings are of the strings as they were, and so is what the caller's own keys and patterns
+    # take of each string as v1 read it (a part masked first could hold the key's name); every part any of
+    # them finds goes.
     leaves = list(text_leaves(value))
+    found = {}
+    rules = _caller_rules(extra_keys, patterns)
+    for i, text in enumerate(leaves) if rules else ():
+        found[i] = _v1_spans(text, strict, rules)
     for group in leaf_streams(value):
-        for i, text in zip(group, redact_stream([leaves[i] for i in group], personal, strict, patterns)):
-            leaves[i] = text
+        texts = [leaves[i] for i in group]
+        for spans in (_stream_spans(texts, personal, strict, patterns),
+                      _lines_spans(texts, joiner, personal, strict, patterns)):
+            for k, parts in spans.items():
+                found.setdefault(group[k], []).extend(parts)
+    for i, spans in found.items():
+        if spans:
+            leaves[i] = _masked_raw(leaves[i], spans)
     value = _put_leaves(value, iter(leaves))
     value = _put_leaves(value, iter(redact_across(text_leaves(value), joiner, personal, strict, patterns)))
     value = redact(value, extra_keys, patterns, personal, strict)
@@ -662,14 +712,16 @@ def redact_document(value, extra_keys=(), patterns=(), personal=False, strict=Fa
 
 
 def document_unredacted(value, personal=False):
-    """Whether a redacted document still holds a secret: in a string, across its strings read as lines or
-    (secrets only) as streams (leaf_streams), or a private key whose lines are dict keys (as base did, the key block read
+    """Whether a redacted document still holds a secret: in a string, across its strings read as lines,
+    the strings under one path (leaf_streams) read as lines or (secrets only) as streams, or a private key whose lines are dict keys (as base did, the key block read
     with the keys in place)."""
     leaves = list(text_leaves(value))
     if any(unredacted(text, personal) for text in leaves) or unredacted('\n'.join(leaves), personal):
         return True
-    if any(stream_secret_found([leaves[i] for i in group]) for group in leaf_streams(value)):
-        return True
+    for group in leaf_streams(value):
+        texts = [leaves[i] for i in group]
+        if stream_secret_found(texts) or unredacted('\n'.join(texts), personal):
+            return True
     keyed = '\n'.join(_all_strings(value))
     return any(name == 'private key' and pattern.search(plain_text(keyed)) for name, pattern, _ in SECRET_PATTERNS)
 
@@ -1507,15 +1559,9 @@ def redact(value, extra_keys=(), patterns=(), personal=False, strict=False):
                 out[i + 1] = '<redacted>'
         return out
     if isinstance(value, str):
-        value = redact_text(value, personal, strict)
-        for key in extra_keys:
-            # The caller's own field in plain text: `key: value` or `key=value`, quoted or not. An unquoted value
-            # has no known end, so the rest of the line goes; after `=` it stops at `&` or at the next `name=`.
-            value = re.sub(rf'''(?i)((?<![\w-]){re.escape(key)}(?![\w-])[\\"'`*]*\s*(?:(=)|:)\s*)'''
-                           r'''(?:(?:"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*')(?=[ \t]*(?:[,;&)}\]\r\n]|$))'''
-                           r'''|(?(2)(?:(?!&|[ \t]+[\w.-]+=)[^\r\n])+|[^\r\n]+))''', r'\1<redacted>', value)
-        for pattern in patterns:
-            value = re.sub(pattern, '<redacted>', value)
+        # The caller's own keys and patterns run with the others (redact_text), on the raw text as well as on
+        # the plain text, so a value that runs on past U+2028 or a no-break space is hidden as v1 hid it.
+        value = redact_text(value, personal, strict, _caller_rules(extra_keys, patterns))
     return value
 
 

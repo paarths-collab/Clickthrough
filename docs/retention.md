@@ -171,7 +171,11 @@ characters other than tabs and line breaks are dropped, and other spaces (a
 no-break space, for example) count as plain spaces, so `Bea<zero-width
 space>rer <token>` is a bearer token. Text in which nothing is found is left
 exactly as it was; text in which something is masked comes out without those
-characters. `ct-summary.py` redacts the text as it came, then also joins each
+characters (a string in a JSON file in which only a secret split across strings
+is masked keeps them). The caller's own `--redact-key` and `--redact-pattern`
+(and a service double's `redact_keys` and `redact_patterns`) are read on the
+text as it came as well, so a value that runs on past a U+2028 or a no-break
+space is masked whole. `ct-summary.py` redacts the text as it came, then also joins each
 line and redacts it again before it shortens it, so nothing it removes afterwards can rejoin a secret, and the
 dashboard redacts a label before it shortens it.
 
@@ -181,7 +185,10 @@ strings of a file together, one per line, so a private key printed one line per
 JSON value or a `Bearer` and its token in two values are masked. The strings
 under one key (the `text` of every JSON Lines record, the items of one list)
 are also read as one stream with nothing between them, because a terminal or a
-logger cuts text anywhere, so a token cut mid-token between two records is
+logger cuts text anywhere, and as lines on their own (without the other keys'
+strings between them, so `Cookie: ` in one record's `text` and its value in the
+next record's `text` are read as one line even when each record also has a
+`type`), so a token cut mid-token between two records is
 masked, also when its first piece is long enough to match by itself or the
 piece before it ends in a letter or digit (`build ok` then `ghp_...`: a token
 without spaces is also looked for from the start of each piece); personal
@@ -189,7 +196,8 @@ data is not looked for this way; packets read the output events of an
 asciinema recording (`.cast`) as one stream too, and read the events without
 their codes (`o`, `i`), so a match never replaces a code. A long run without
 spaces cut into many records is read in linear time. A stream is read as it was
-and again after each string's own secrets are replaced. Where a match crosses
+and again after each string's own secrets are replaced. Whatever any of these
+readings of the strings as they came finds goes. Where a match crosses
 strings, the part in each is replaced, and a string a match runs into also
 loses every secret of its own text, so a match that takes the word `Bearer`
 from the start of one string cannot leave its token. `ct.py export` refuses a JSON

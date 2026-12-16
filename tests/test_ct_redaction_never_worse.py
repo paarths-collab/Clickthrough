@@ -6,7 +6,9 @@ goes through both; whatever V1 hid, the current redaction must hide too, in reda
 dashboard), ct-summary, the review packet (.txt, .json, .jsonl, .cast) and ct.py export. The other tests
 hold what a review of the fourth version got past: a token cut where the piece before ends in a letter or
 digit, a value holding '#', '%', an apostrophe or '}', a value that looks like a header, and a private key
-written in lower case.
+written in lower case; and what a review of the sixth version got past: the caller's own keys and patterns
+(ct.py export --redact-key / --redact-pattern) read on rewritten text, and a header split across JSON Lines
+records that have another field.
 """
 import importlib.util
 import json
@@ -19,7 +21,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / 'scripts'))
-from ct_core import SECRET_KEY, redact, redact_document, secret_found, unredacted  # noqa: E402
+from ct_core import SECRET_KEY, document_unredacted, redact, redact_document, secret_found, unredacted  # noqa: E402
 
 CT = str(ROOT / 'scripts/ct.py')
 
@@ -55,6 +57,18 @@ def v1_redact(value):
         value = V1_SECRET_TEXT.sub('<redacted>', value)
         value = re.sub(r'''(?i)((?:["']?)(?:password|passwd|secret|token|api[_-]?key)(?:["']?)\s*:\s*)(?:"[^"]*"|'[^']*'|[^,\s}]+)''', r'\1"<redacted>"', value)
         value = re.sub(r'(?i)((?:password|secret|token|api[_-]?key)=)[^&\s"<>]+', r'\1<redacted>', value)
+    return value
+
+
+def v1_redact_caller(value, extra_keys=(), patterns=()):
+    """The first version's redact(value, extra_keys, patterns) on a string, word for word."""
+    value = v1_redact(value)
+    for key in extra_keys:
+        value = re.sub(rf'''(?i)((?<![\w-]){re.escape(key)}(?![\w-])[\\"'`*]*\s*(?:(=)|:)\s*)'''
+                       r'''(?:(?:"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*')(?=[ \t]*(?:[,;&)}\]\r\n]|$))'''
+                       r'''|(?(2)(?:(?!&|[ \t]+[\w.-]+=)[^\r\n])+|[^\r\n]+))''', r'\1<redacted>', value)
+    for pattern in patterns:
+        value = re.sub(pattern, '<redacted>', value)
     return value
 
 
@@ -359,6 +373,111 @@ class Round6Test(unittest.TestCase):
                 events = [json.loads(line) for line in out.splitlines()[1:]]
                 self.assertEqual([e[1] for e in events], ['o'] * len(parts))
                 self.assertNotIn('LEAK', out)
+
+
+# The caller's own key or pattern, its value running on over a character plain_text() rewrites (U+2028,
+# U+2029, a no-break space), with a second secret in the same string so the string is rewritten.
+CALLER_CASES = [
+    ('pin: abc\u2028LEAKA token=xyz123', ('pin',), (), 'LEAKA'),
+    ('pin=abc\u2029LEAKB token=xyz123', ('pin',), (), 'LEAKB'),
+    ('pin: "a\u2028LEAKE" token=xyz123', ('pin',), (), 'LEAKE'),
+    ('note: q\u2028LEAKC password=hunter2', (), ('note:.*',), 'LEAKC'),
+    ('pin=abc\u00a0LEAKN=1 token=xyz123', ('pin',), (), 'LEAKN'),
+]
+
+
+def caller_corpus():
+    """[(text, extra_keys, patterns, sentinel)]: caller keys and patterns, every separator and second secret."""
+    cases, n = [], 0
+    for sep in ('\u2028', '\u2029', '\u00a0', '\u0085', '\u200b', '\u3000', '\u202f', '\x0b', '\x0c'):
+        for second in ('token=xyz123', 'password: hunter2', 'Bearer abc.def', 'ghp_' + 'Q' * 36, ''):
+            for head, keys, patterns in (('pin: abc{}', ('pin',), ()), ('pin=abc{}', ('pin',), ()),
+                                         ('pin: "a{}"', ('pin',), ()), ("pin='a{}'", ('pin',), ()),
+                                         ('"pin": "a{}"', ('pin',), ()), ('note: q{}', (), ('note:.*',)),
+                                         ('ref=AB-{}', (), (r'AB-\S+',)), ('user_pin=x{}', ('user_pin',), ())):
+                for tail in ('LK{}Z', 'LK{}Z=1', 'LK{}Z"', 'LK{}Z&q=1'):
+                    n += 1
+                    sentinel = f'LK{n:04d}Z'
+                    value = head.format(sep + tail.format(f'{n:04d}'))
+                    for text in (value + ' ' + second, second + ' ' + value, value + ', ' + second):
+                        cases.append((text, keys, patterns, sentinel))
+    return cases
+
+
+# A header name in one record and its value in the next, the records holding another field and the record
+# before ending in a letter or digit.
+SPLIT_RECORDS = [
+    (['listening on 3000', 'Cookie: ', 'session=Qx7abcLEAKa'], 'LEAKa'),
+    (['listening on 3000', 'Authorization: ', 'token Qx7abcdLEAKc'], 'LEAKc'),
+    (['listening on 3000', 'Authorization: ', 'Qx7abcdLEAKd'], 'LEAKd'),
+    (['ready', 'Set-Cookie: ', 'sid=Qx7abcLEAKe; Path=/'], 'LEAKe'),
+    (['step 2', 'Proxy-Authorization:', 'Qx7 LEAKf'], 'LEAKf'),
+]
+
+
+class Round7Test(unittest.TestCase):
+    """What a review of the sixth version got past."""
+
+    def test_caller_keys_and_patterns_run_on_the_raw_text(self):
+        for text, keys, patterns, leak in CALLER_CASES:
+            with self.subTest(text):
+                self.assertNotIn(leak, v1_redact_caller(text, keys, patterns))
+                self.assertNotIn(leak, redact(text, keys, patterns))
+                self.assertNotIn(leak, json.dumps(redact_document([{'text': text}], keys, patterns)))
+
+    def test_caller_corpus_never_worse_than_v1(self):
+        cases = caller_corpus()
+        self.assertGreater(len(cases), 4000)
+        leaks, hid = [], 0
+        for text, keys, patterns, sentinel in cases:
+            if sentinel in v1_redact_caller(text, keys, patterns):
+                continue
+            hid += 1
+            for where, shown in (('redact', redact(text, keys, patterns)),
+                                 ('redact personal', redact(text, keys, patterns, personal=True)),
+                                 ('export document', json.dumps(redact_document([{'text': text}], keys, patterns)))):
+                if sentinel in shown:
+                    leaks.append((where, text, keys, patterns, shown))
+        self.assertGreater(hid, 3000)
+        self.assertEqual(leaks[:20], [], f'{len(leaks)} secrets V1 hid come through')
+
+    def test_ct_export_with_redact_key_and_pattern_hides_what_v1_hid(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            texts = [text for text, _, _, _ in CALLER_CASES]
+            (Path(tmp) / 'c.log').write_text(''.join(t + '\n' for t in texts), encoding='utf-8')
+            (Path(tmp) / 'c.jsonl').write_text(''.join(json.dumps({'text': t}) + '\n' for t in texts))
+            for name in ('c.log', 'c.jsonl'):
+                out = subprocess.run([sys.executable, CT, '--project', tmp, 'export', name, '--out', 'o-' + name,
+                                      '--redact-key', 'pin', '--redact-pattern', 'note:.*'],
+                                     cwd=tmp, text=True, capture_output=True, timeout=60)
+                self.assertEqual(out.returncode, 0, out.stderr)
+                made = (Path(tmp) / ('o-' + name)).read_text(encoding='utf-8')
+                for _, _, _, leak in CALLER_CASES:
+                    self.assertNotIn(leak, made, name)
+
+    def test_a_header_split_across_records_with_another_field(self):
+        for parts, leak in SPLIT_RECORDS:
+            records = [{'type': 'log', 'text': p} for p in parts]
+            with self.subTest(parts):
+                out = redact_document(records)
+                self.assertNotIn(leak, json.dumps(out))
+                self.assertEqual([r['type'] for r in out], ['log'] * len(parts))
+                self.assertFalse(document_unredacted(out))
+                packet = CR.scrub_text(''.join(json.dumps(r) + '\n' for r in records), '.jsonl')
+                self.assertNotIn(leak, packet)
+                # the check sees one left in place
+                self.assertTrue(document_unredacted(records))
+
+    def test_ct_export_of_split_header_records(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            records = [{'type': 'log', 'text': p} for parts, _ in SPLIT_RECORDS for p in parts]
+            (Path(tmp) / 'c.jsonl').write_text(''.join(json.dumps(r) + '\n' for r in records))
+            out = subprocess.run([sys.executable, CT, '--project', tmp, 'export', 'c.jsonl', '--out', 'o.jsonl'],
+                                 cwd=tmp, text=True, capture_output=True, timeout=60)
+            self.assertEqual(out.returncode, 0, out.stderr)
+            made = (Path(tmp) / 'o.jsonl').read_text()
+            for _, leak in SPLIT_RECORDS:
+                self.assertNotIn(leak, made)
 
 
 if __name__ == '__main__':
