@@ -178,8 +178,18 @@ address with or without brackets (`2001:db8::1`, `::ffff:10.0.0.5`) is checked.
 An address may be written in any form the system resolver accepts: an
 all-digit host (`postgres://u@167772165/app` is 10.0.0.5), hex or octal parts,
 and an IPv4-mapped IPv6 address are read as the IPv4 address they stand for.
-A value that has the shape of a connection (`://`, `tcp(`, `jdbc:`, `@//`,
-`host=`) but in which no host can be read is refused as well. An `@` in the path, query or fragment never stands in
+Without a scheme, an all-digit host is read when a port follows it
+(`167772165:6379`, `u@167772165:5432/app`) and it is at least 16777216, so a
+port map such as `3000:3000` is not a host; a hex address is read with or
+without a port (`0xa000005`). A web URL with a missing or malformed authority
+(`http:///api.example.com/x`, `http:/api.example.com/x`) is read the way curl
+reads it, and a JSON object is read for keys that name a host or URL
+(`{"host": "db.example.com"}`, `{"db_url": "postgres://..."}`). A value that has
+the shape of a connection (`://`, `tcp(`, `jdbc:`, `@//`, `host=`) but in which
+no host can be read, such as a curl range glob in a host
+(`http://[a-c]pi.example.com`), is refused as well. Embedded and in-memory JDBC
+databases name no host and are allowed (`jdbc:h2:mem:testdb`,
+`jdbc:sqlite:app.db`, `jdbc:hsqldb:mem:test`, `jdbc:derby:memory:demo`). An `@` in the path, query or fragment never stands in
 for the host. A bare dotted value is treated as a host even when it is a file
 name such as `app.db`; write a file path with a slash (`./app.db`). These are allowed: `localhost`,
 `127.0.0.0/8`, `::1`, Unix socket paths, single-label names (compose services
@@ -219,7 +229,9 @@ A string command runs through bash, so it is read the way bash reads it: quotes
 and backslashes are removed (`https://api"".example.com` is
 `https://api.example.com`), `$'...'` escapes are decoded, `$NAME` and `${NAME}`
 count as empty and `${NAME:-default}` as its default, comments are skipped, and
-a redirection's file is not an operand. A `$(...)`, `` `...` `` or `<(...)` is
+a redirection's file is not an operand, except bash's `/dev/tcp/HOST/PORT` and
+`/dev/udp/HOST/PORT`, whose host is read (`> /dev/tcp/10.0.0.5/6379`,
+`exec 3<>/dev/tcp/...`; an empty host counts as not local). A `$(...)`, `` `...` `` or `<(...)` is
 read as a command of its own, and the host around it cannot be read, so it
 counts as not local (`https://$(cat host)/x`); so does a brace list or a glob
 in a host. An argument array is read element by element, with variables
@@ -229,7 +241,8 @@ expanded the same way. In each simple command these hosts are read:
   quoted text with spaces, such as an SQL statement that stores a link, is
   data and is not read, and neither is the request body or header of a network
   client (`curl -d '{"url":"https://..."}'`, `--json`, `-F`, `-H`, an httpie
-  request item `url=https://...`);
+  request item `url=https://...`, with or without httpie's `--form`, `-f` or
+  `--json` flags);
 - in any word of any program, and in the value of any option: an IP address
   (`./seed --target 10.0.0.5`, `2001:db8::1`), an address or dotted name with a
   port (`--url=db.example.com:5432`, `db.example.com:5432/app`), Go's
@@ -239,10 +252,16 @@ expanded the same way. In each simple command these hosts are read:
   `--database`, `--url`, `--uri`, `--target`, `--endpoint`, `--addr`,
   `--address`, `--dsn`, `--broker`, `--hosts`, `--servers`, `--cluster`,
   `--connection` and similar), when it is a URL or DSN or looks like a host
-  (`npm run seed -- --db db.example.com`);
+  (`npm run seed -- --db db.example.com`), an integer or hex address included
+  (`--db 167772165`, `--db 0x0a000005`, `--url 167772165:5432`, `--target=10.1`;
+  a number below 16777216, such as a database index `--db 3`, is not an
+  address);
 - an inline assignment `NAME=value` (`REDIS_URL=10.0.0.5:6379 ./seed`) is read
-  the same way as a `run.env` value, so the two checks agree, except that a
-  dotted value ending in a file extension is a file (`FIXTURES=seed.json`) and
+  the same way as a `run.env` value, so the two checks agree (a JSON value with
+  spaces included), except that a dotted value ending in a file extension is a
+  file (`FIXTURES=seed.json`), unless the extension is also a top-level domain
+  (`.pl`, `.sh`, `.py`, `.md`, `.zip`) and the value has three parts or more
+  (`DB=db.acme.pl` is a host, `SEED=seed.py` a file), and
   a variable named `LANG`, `LC_*`, `TZ` or ending in `_MODULE`, `_FILE`,
   `_PATH`, `_DIR` or `PATH` is read only for the address forms of the item
   above (`DJANGO_SETTINGS_MODULE=app.settings.local` is a module, not a host);
@@ -257,14 +276,20 @@ expanded the same way. In each simple command these hosts are read:
 - the short host option of database clients, spaced or attached: `-h` for
   `mysql`, `mariadb`, `psql`, `pg_dump`, `pg_restore`, `redis-cli`,
   `mongorestore`, `clickhouse-client` and similar (`mysql -hdb.example.com`),
-  `-S` for `sqlcmd` and `bcp`. For any other program, `-h VALUE` counts only when
+  also at the end of a cluster of short options (`psql -Xh db.example.com`,
+  `mysql -Bhdb.example.com`, read when the value looks like a host) and as an
+  abbreviated long option (`--ho=`, `--hos`), and `-S` for `sqlcmd` and `bcp`. For any other program, `-h VALUE` counts only when
   the value looks like an address or a dotted name that does not end in a file
   extension, so `sort -h sizes.txt` and `du -h data.json` read no host;
-- the operands of network clients, with or without a scheme: `curl`, `wget`,
-  `httpie`/`xh` (the method in any case: `xh post ...`), `aria2c`, `websocat`
-  (every operand), `nc` (a number after `nc -l` is a port), `telnet`,
-  `mongosh`, `cqlsh`, `grpcurl`, `ftp` (the first operand), their proxy options,
-  and `socat` addresses (`TCP:db.example.com:5432`);
+- the operands of network clients, with or without a scheme and with or
+  without a user and password (`curl admin:secret@api.example.com/reset`):
+  `curl`, `wget`, `aria2c`, `websocat` (every operand), `httpie`/`xh` (the URL;
+  the method in any case: `xh post ...`), `nc` (a number after `nc -l` is a
+  port), `telnet`, `mongosh`, `cqlsh`, `grpcurl`, `ftp` (the first operand, and
+  for all but `grpcurl` any later operand written as an address or a dotted
+  name, so a value option missing from the tool's table, as in
+  `nc -P user db.example.com 6379`, cannot hide the host), their proxy
+  options, and `socat` addresses (`TCP:db.example.com:5432`);
 - where `ssh`, `scp`, `sftp`, `rsync` and `mosh` connect: the host operand,
   `-o HostName=`, `-o ProxyJump=`, `-J`, and `-o ProxyCommand=` and `rsync -e`
   read as commands. These must be loopback (`localhost`, `127.0.0.1`, `::1`):
@@ -272,6 +297,9 @@ expanded the same way. In each simple command these hosts are read:
 - the script given to `bash -c` (and `sh`, `su -c`, `flock -c`), `eval`,
   `env -S`, ssh's remote command, a here-document read by a shell, and a
   quoted command handed to another program as one word (`watch 'curl ...'`).
+  A here-document counts as read by a shell when a shell is any word of its
+  command (`bash <<EOF`, `sudo -u app bash <<EOF`, `timeout 60 bash <<EOF`) or
+  of a command its output is piped into (`cat <<EOF | bash`).
   A here-document read by any other program (`psql <<SQL`) is data: only
   connection strings in it are read, and psql's `\c dbname user host`
   (also in `psql -c`).
@@ -299,7 +327,14 @@ checked as above, and other variables are not passed to the step.
 command text. In a positional operand or in the value of an option that does
 not say it is a destination, a dotted name without a port
 (`./seed db.example.com`) and an all-digit address (`./seed 167772165`) are not
-read; a name only a resolver or tool config knows (a TNS alias such as
+read. An all-digit address without a port is not read in a `run.env` value or
+an inline assignment either (`REDIS_HOST=167772165` is, as a host variable), as
+it reads the same as a count or a size, and neither is a short dotted form
+(`10.1`) outside a destination option, as it reads the same as a version. In a
+JSON value only a string under a key that names a host or URL is read, not an
+array (`{"hosts": ["db.example.com"]}`). A here-document whose command names a
+shell anywhere among its words (`./seed bash <<EOF`) is read as a script, so it
+may be refused for a URL that is only data. A name only a resolver or tool config knows (a TNS alias such as
 `scott/tiger@orcl`, an ssh alias, a `pg_service.conf` service), cloud CLIs
 (`heroku pg:reset`, `supabase db reset --linked`) and an environment picked by
 a setting not listed above (`rails runner -e production`) are not seen either.

@@ -103,6 +103,13 @@ TCP_ADDRESS = re.compile(r'(?i)(?:^|[^a-z0-9_])(?:tcp|tcp4|tcp6|udp|udp4|udp6)\(
 ORACLE = re.compile(r'(?i)\bjdbc:oracle:[a-z0-9]+:[^@\s]*@(?://)?(\[[^\]\s]*\]|[^:/?\s,;()\'"]*)|@//(\[[^\]\s]*\]|[^:/?\s,;()\'"]*)')
 # Text that names a connection; when nothing in it parses as a host, the value is refused, not taken for local.
 HOST_SHAPED = re.compile(r'(?i)://|(?:^|[^a-z0-9_])(?:tcp|tcp4|tcp6|udp|udp4|udp6)\(|\bjdbc:|@//|(?:^|[\s;(])(?:host|hostaddr|server|data source)\s*=\s*[^\s;()]')
+# Embedded and in-memory JDBC databases name no host: jdbc:h2:mem:x, jdbc:sqlite:app.db, jdbc:derby:memory:x.
+EMBEDDED_JDBC = re.compile(r'(?i)jdbc:(?:sqlite|duckdb|h2:(?!tcp:|ssl:)|hsqldb:(?:mem|file|res):|derby:(?!//|net:))[^@]*')
+# A web URL whose authority is missing or malformed (http:///host/x, http:/host/x, http:host): curl still connects to host.
+WEB_ODD_URL = re.compile(r'(?i)(?:https?|wss?|ftps?|tftp|telnet|dict|gopher|ldaps?|mqtts?|rtsp|imaps?|pop3s?|smtps?):(?!//[^/])/*')
+# A JSON object that names where to connect: {"host": "db.example.com"}, {"db_url": "postgres://..."}.
+JSON_HOST = re.compile(r'(?i)"[a-z0-9_-]*(?:host|hostname|hostaddr|server|address|addr|url|uri|endpoint|dsn|'
+                       r'connection_?string)"\s*:\s*"((?:[^"\\]|\\.)*)"')
 LOCALE = re.compile(r'(?:[a-z]{2,3}(?:_[A-Z]{2})?|C|POSIX)\.[A-Za-z0-9-]+(?:@[A-Za-z]+)?')  # en_US.UTF-8, C.UTF-8
 CANNOT_READ = '\x00unreadable'  # a value that names a connection this check cannot read; never local
 
@@ -131,13 +138,35 @@ def ipv6_literal(text):
     return text.lower()
 
 
+def numeric_ipv4(host, loose=False):
+    """True when host is an IPv4 address in a form the system resolver reads but that is not a plain dotted quad: an
+    integer (167772165 is 10.0.0.5), hex or octal (0xa000005, 0x0a.0.0.5). A decimal integer counts only from 2**24,
+    since a smaller number is a port, a count or a database index (3000:3000, --db 3). A short dotted form of decimals
+    (10.1 is 10.0.0.1) reads as a version (1.2.3) and counts only when loose (the value of a destination option)."""
+    if not re.fullmatch(r'(?i)(?:0x[0-9a-f]+|[0-9]+)(?:\.(?:0x[0-9a-f]+|[0-9]+)){0,3}', host or ''):
+        return False
+    try:
+        socket.inet_aton(host)
+    except OSError:
+        return False
+    parts = host.split('.')
+    if all(p.isdigit() for p in parts):
+        if len(parts) == 1:
+            return int(host) >= 2 ** 24
+        return len(parts) == 4 or loose
+    return True
+
+
 def bare_host(part):
     """The host of one bare entry: a dotted name or address with an optional port, an IPv6 address with or without
-    brackets, or [user@]host:port[/path]; None for other text. 1.2.3 is a version, not a host: a dotted name needs a
-    letter in its last label or four numeric parts."""
+    brackets, a hex address (0xa000005), or [user@]host:port[/path] (also with an integer address, 167772165:6379);
+    None for other text. 1.2.3 is a version, not a host: a dotted name needs a letter in its last label or four
+    numeric parts."""
     part = part.strip()
     if ipv6_literal(part):
         return part.lower()
+    if numeric_ipv4(part) and not part.isdigit():
+        return part
     match = BARE_HOST.fullmatch(part)
     if match and not LOCALE.fullmatch(part):
         host = match.group(1)
@@ -145,7 +174,7 @@ def bare_host(part):
         if host.startswith('[') or re.search('[a-z]', labels[-1], re.I) or (len(labels) == 4 and all(x.isdigit() for x in labels)):
             return part
     match = HOST_PORT.fullmatch(part)
-    if match and not match.group(1).isdigit() and not LOCALE.fullmatch(match.group(1)):
+    if match and (not match.group(1).isdigit() or numeric_ipv4(match.group(1))) and not LOCALE.fullmatch(match.group(1)):
         return f'{match.group(1)}:{match.group(2)}'
     return None
 
@@ -161,12 +190,21 @@ def value_hosts(value):
     names none. A value that has the shape of a connection but yields no host gives CANNOT_READ."""
     value = value.strip()
     found, ports_allowed = [], []
+    for match in JSON_HOST.finditer(value):
+        inner = match.group(1).replace('\\"', '"')
+        found += value_hosts(inner) or [inner]
     for element in URL_LIST.split(value):
         element = element.strip(' \t\r\n,')
         match = URL_START.match(element)
-        if match:
+        odd = WEB_ODD_URL.match(element)
+        if odd:  # http:///api.example.com/x: curl reads api.example.com; nothing at all is not local either
+            found += [h or CANNOT_READ for h in url_authorities(element[odd.end():])]
+        elif match:
             found += url_authorities(element[match.end():])
-            found += [v for k, v in parse_qsl(urlsplit(element[match.end() - 2:]).query) if k.lower() in ('host', 'hostaddr')]
+            try:
+                found += [v for k, v in parse_qsl(urlsplit(element[match.end() - 2:]).query) if k.lower() in ('host', 'hostaddr')]
+            except ValueError:  # a bracket that is not an IPv6 address: a curl range glob such as http://[a-c]pi.example.com
+                found.append(CANNOT_READ)
         else:
             dsn = [m.group(2) for m in DSN_HOST.finditer(element)]
             ports_allowed += dsn  # Server=tcp:db,1433: the number after the comma is a port
@@ -186,7 +224,7 @@ def value_hosts(value):
                 hosts.append(part)
             elif not (part.isdigit() and index and item in ports_allowed):
                 hosts.append(re.sub(r':\d*$', '', part).rstrip('.'))
-    if not any(hosts) and HOST_SHAPED.search(value) and not re.fullmatch(r'(?:[a-z][a-z0-9+.-]*:)+//(?:[^@/?#]*@)?(?:[/?#].*)?',
+    if not any(hosts) and HOST_SHAPED.search(value) and not EMBEDDED_JDBC.fullmatch(value) and not re.fullmatch(r'(?:[a-z][a-z0-9+.-]*:)+//(?:[^@/?#]*@)?(?:[/?#].*)?',
                                                                          value, re.I | re.S):
         return [CANNOT_READ]
     return hosts
@@ -354,7 +392,10 @@ SOCAT_ADDRESS = re.compile(r'(?i)(tcp[46]?|tcp[46]?-connect|openssl|openssl-conn
 # name that does not end in a file extension (du -h data.json, sort -h sizes.txt read no host).
 FILE_EXTENSIONS = frozenset(('txt json csv tsv sql log yaml yml xml gz tgz zip tar bz2 xz zst dump db sqlite sqlite3 sh py '
                              'js mjs cjs ts rb pl php md html htm css conf cfg ini env toml lock out err bak tmp dat bin '
-                             'parquet pdf png jpg jpeg gif svg').split())
+                             'parquet pdf png jpg jpeg gif svg cql').split())
+# Extensions that are also top-level domains: in an inline assignment, db.acme.pl (three parts or more) is a host,
+# as it is in run.env, and seed.py (two parts) is a file.
+TLD_EXTENSIONS = frozenset('pl sh py md zip'.split())
 
 
 def _closing(text, i, opener, closer):
@@ -451,14 +492,27 @@ def _shell_read(text, nested, data):
     read by a shell go to nested; other here-document bodies go to data."""
     commands, words, word, in_word = [], [], [], False
     heredocs, drop_next, i, n = [], False, 0, len(text)
+    piped = set()  # indexes of commands whose output a | sends to the next command
 
     def end_word():
         nonlocal word, in_word, drop_next
         if in_word:
-            if not drop_next:
-                words.append(''.join(word))
+            text_word = ''.join(word)
+            if not drop_next or text_word.startswith(('/dev/tcp/', '/dev/udp/')):
+                words.append(text_word)  # bash's > /dev/tcp/host/port connects: kept to be read
             drop_next = False
         word, in_word = [], False
+
+    def shell_reads(index):
+        """A here-document of commands[index] is a script when a shell is any word of that command (bash <<EOF,
+        sudo -u app bash <<EOF, timeout 60 bash <<EOF) or of a command its output is piped into (cat <<EOF | bash)."""
+        while index < len(commands):
+            if any(os.path.basename(w) in SHELLS for w in commands[index]):
+                return True
+            if index not in piped:
+                return False
+            index += 1
+        return False
 
     def end_command():
         end_word()
@@ -501,7 +555,8 @@ def _shell_read(text, nested, data):
         elif c == '\n':
             end_command()
             i += 1
-            for delimiter, strip, to_shell in heredocs:
+            for delimiter, strip, index in heredocs:
+                to_shell = shell_reads(index)
                 lines = []
                 while i < n:
                     j = text.find('\n', i)
@@ -533,8 +588,7 @@ def _shell_read(text, nested, data):
                 while j < n and text[j] not in ' \t\n;&|()<>':
                     j += 1
                 delimiter = re.sub(r'[\'"\\]', '', text[i:j])
-                to_shell = bool(words) and os.path.basename(words[0]) in SHELLS
-                heredocs.append((delimiter, strip, to_shell))
+                heredocs.append((delimiter, strip, len(commands)))  # read once the line ends
                 i = j
             else:
                 i += 1
@@ -542,7 +596,10 @@ def _shell_read(text, nested, data):
                     i += 1
                 drop_next = True  # the redirection's file is not an operand
         elif c in ';&|()':
+            pipe = c == '|' and text[i + 1:i + 2] not in ('|',) and text[i - 1:i] != '|'
             end_command()
+            if pipe and commands:
+                piped.add(len(commands) - 1)
             i += 1
         else:
             word.append(c)
@@ -588,12 +645,16 @@ def option_hosts(value):
     return out
 
 
-def _host_like(value):
-    """For a program not known to take a host: an address, or a dotted name that does not end in a file extension."""
+def _host_like(value, destination=False):
+    """For a program not known to take a host: an address, or a dotted name that does not end in a file extension.
+    destination: the value of an option whose name says it is a destination, where an integer, hex or short dotted
+    address (--db 167772165, --target=10.1) counts too."""
     host = option_hosts(value)
     if not host or not host[0] or re.search(r'\s', host[0]):
         return False
     if re.search(r'[{}*?`' + UNREADABLE + ']', host[0]):
+        return True
+    if numeric_ipv4(host[0], loose=destination):
         return True
     labels = host[0].strip('[]').split('.')
     if ':' in host[0].strip('[]') or (len(labels) == 4 and all(x.isdigit() for x in labels)):
@@ -602,14 +663,19 @@ def _host_like(value):
 
 
 def _address(word, port_only=False):
-    """The host of an operand of a network client: scheme://host/..., [user@]host[:port][/path], or none.
-    port_only: a bare number is a port here (nc -l 8080), not an integer address."""
-    if URL_START.match(word):
+    """The host of an operand of a network client: scheme://host/... (also with a malformed authority such as
+    http:///host/x), [user[:password]@]host[:port][/path], or none. port_only: a bare number is a port here
+    (nc -l 8080, nc host 6379), not an integer address."""
+    if URL_START.match(word) or WEB_ODD_URL.match(word):
         return value_hosts(word)
-    if word.startswith('@') or word == '-' or '=' in word or re.match(r'[A-Za-z0-9_-]+:(?!\d)', word):
-        return []  # a file (@data.json), stdin, a request item (name=value, Header:value)
+    if re.match(r'(?i)file:', word):
+        return []  # a local file
+    if word.startswith('@') or word == '-':
+        return []  # a file (@data.json), stdin
     spec = re.split(r'[/?#]', word, maxsplit=1)[0].rpartition('@')[2]
-    if not spec or (spec.isdigit() and port_only):
+    if spec.startswith(':') and re.fullmatch(r':\d*', spec):
+        return ['localhost']  # httpie's :3000/path
+    if not spec or (spec.isdigit() and port_only and not numeric_ipv4(spec)):
         return []  # a port
     if ipv6_literal(word):
         return [word.lower()]
@@ -656,9 +722,15 @@ def _network_hosts(tool, words, found):
             continue
         if tool in ('http', 'https', 'xh', 'xhs', 'httpie') and seen == 0 and word.upper() in HTTP_METHODS:
             continue  # the method, in any case (xh post ...)
-        if operands != 'all' and seen:
-            continue
+        if operands == 'httpie' and seen:
+            continue  # request items (name=value, Header:value) after the URL
         seen += 1
+        if operands == 'first' and seen > 1:
+            # Later operands of nc, telnet, mongosh and the like: an option missing from the table above can shift
+            # the host along (nc -P user host 6379), so a later operand that is written as a host counts too.
+            if tool not in ('grpcurl',):
+                found += [(h, False) for h in _address(word, port_only=True) if _dotted_host(h) or numeric_ipv4(h)]
+            continue
         found += [(h, False) for h in _address(word, port_only=listen)]
 
 
@@ -761,7 +833,7 @@ def _literal_hosts(text):
             continue
         match = HOST_PORT.fullmatch(part)
         host = match.group(1) if match else part
-        if (match or re.fullmatch(r'[0-9.]+', part)) and _dotted_host(host):
+        if (match or re.fullmatch(r'[0-9.]+', part)) and (_dotted_host(host) or match and numeric_ipv4(host)):
             out.append(host)
     hosts = []
     for host in out:
@@ -794,15 +866,22 @@ def _data_words(words):
         if tool not in NETWORK_TOOLS:
             continue
         operand = None
+        httpie = tool in ('http', 'https', 'xh', 'xhs', 'httpie')
         for j in range(i + 1, len(words)):
             other = words[j]
+            if httpie and other.startswith('-'):
+                if other == '--raw':  # httpie's --form, -f, --json and -j are flags, not options with a body
+                    data.add(j + 1)
+                elif other.startswith('--raw='):
+                    data.add(j)
+                continue
             if other in DATA_OPTIONS:
                 data.add(j + 1)
             elif other.startswith('--') and other.partition('=')[0] in DATA_OPTIONS:
                 data.add(j)
             elif other[:2] in DATA_OPTIONS and len(other) > 2 and not other.startswith('--'):
                 data.add(j)
-            elif tool in ('http', 'https', 'xh', 'xhs', 'httpie') and not other.startswith('-') and j - 1 not in data:
+            elif httpie and j - 1 not in data:
                 if operand is None and other.upper() not in HTTP_METHODS:
                     operand = j
                 elif operand is not None and re.match(r'[^/]*?(?::=|==|=|:|@)', other):
@@ -817,6 +896,8 @@ def _scan_words(words, found, depth):
         nxt = words[i + 1] if i + 1 < len(words) else None
         spaced = bool(re.search(r'\s', word))
         found += [(h, False) for h in _psql_connect(word)]
+        for match in re.finditer(r'/dev/(?:tcp|udp)/([^/\s]*)', word):  # bash's > /dev/tcp/host/port
+            found.append((match.group(1).lower() or CANNOT_READ, False))
         name, eq, rest = word.partition('=')
         option = word if word.startswith('-') and not eq else (name if name.startswith('-') else None)
         if (eq and VAR.fullmatch(name) and SETTING_NAME.fullmatch(name) or option and SETTING_OPTION.fullmatch(option)) \
@@ -829,16 +910,18 @@ def _scan_words(words, found, depth):
                 # NAME=value: read as run.env values are, except that a file name is a file (FIXTURES=seed.json)
                 # and names that hold a module, path or locale (DJANGO_SETTINGS_MODULE, LANG) read only literal hosts.
                 if NOT_HOST_NAME.fullmatch(name) or (re.fullmatch(r'[A-Za-z0-9_.-]+', rest)
-                                                     and rest.rpartition('.')[2].lower() in FILE_EXTENSIONS):
+                                                     and rest.rpartition('.')[2].lower() in FILE_EXTENSIONS
+                                                     and not (rest.rpartition('.')[2].lower() in TLD_EXTENSIONS
+                                                              and rest.count('.') > 1)):
                     found += [(h, False) for h in _literal_hosts(rest)]
                 else:
                     found += [(h, False) for h in value_hosts(rest)]
             elif eq and option and HINT_OPTION.fullmatch(option):
-                found += [(h, False) for h in value_hosts(rest) or (option_hosts(rest) if _host_like(rest) else [])]
+                found += [(h, False) for h in value_hosts(rest) or (option_hosts(rest) if _host_like(rest, True) else [])]
             else:
                 found += [(h, False) for h in _literal_hosts(rest if eq and option else word)]
         if not eq and option and HINT_OPTION.fullmatch(option) and nxt is not None and i + 1 not in data:
-            found += [(h, False) for h in value_hosts(nxt) or (option_hosts(nxt) if _host_like(nxt) else [])]
+            found += [(h, False) for h in value_hosts(nxt) or (option_hosts(nxt) if _host_like(nxt, True) else [])]
         # A URL anywhere in a word, unless the word is prose or SQL with spaces and the URL is only inside it.
         if not spaced:
             for match in URL_START.finditer(word):
@@ -849,6 +932,8 @@ def _scan_words(words, found, depth):
                 found += [(h, False) for h in value_hosts(word[lead:])]
         found += [(h, False) for m in DSN_IN_TEXT.finditer(word) for h in option_hosts(m.group(1))]
         name, eq, rest = word.partition('=')
+        if spaced and eq and VAR.fullmatch(name) and JSON_HOST.search(rest):  # CONFIG='{"host": "db.example.com"}'
+            found += [(h, False) for h in value_hosts(rest)]
         if eq and (HOST_FLAG.fullmatch(name) or HOST_NAME.fullmatch(name)):
             found += [(h, False) for h in option_hosts(rest)]
         elif HOST_FLAG.fullmatch(word) and word != '-h' and nxt is not None:
@@ -862,10 +947,25 @@ def _scan_words(words, found, depth):
         if program in SHORT_HOST_OPTION:
             flag = SHORT_HOST_OPTION[program]
             for j, other in enumerate(later):
-                if other == flag and j + 1 < len(later):
-                    found += [(h, False) for h in option_hosts(later[j + 1])]
+                nxt_word = later[j + 1] if j + 1 < len(later) else None
+                if other == flag and nxt_word is not None:
+                    found += [(h, False) for h in option_hosts(nxt_word)]
                 elif other.startswith(flag) and len(other) > 2:
                     found += [(h, False) for h in option_hosts(other[2:])]
+                elif flag == '-h' and re.fullmatch(r'-[A-Za-z0-9]*?h.*', other, re.S):
+                    # getopt clusters: psql -Xh db.example.com, mysql -Bhdb.example.com. A letter before h may take
+                    # a value instead (psql -vschema=public), so the value counts when it looks like a host; a
+                    # single-label name is local either way.
+                    value = other[other.index('h') + 1:] or nxt_word
+                    if value is not None and _host_like(value, True):
+                        found += [(h, False) for h in option_hosts(value)]
+                elif re.fullmatch(r'--ho(?:s(?:t)?)?(?:=.*)?', other, re.S):
+                    # getopt_long takes an unambiguous prefix: psql --ho=db.example.com, --hos db.example.com
+                    name, eq, value = other.partition('=')
+                    if eq:
+                        found += [(h, False) for h in option_hosts(value)]
+                    elif nxt_word is not None:
+                        found += [(h, False) for h in option_hosts(nxt_word)]
         if program in NETWORK_TOOLS:
             _network_hosts(program, later, found)
         if program in REMOTE_SHELLS:
