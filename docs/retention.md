@@ -178,10 +178,15 @@ dashboard redacts a label before it shortens it.
 A secret can also be split across several strings. `ct.py export` (`.json`,
 `.jsonl`) and review packets (`.json`, `.har`, `.jsonl`, `.cast`) also read the
 strings of a file together, one per line, so a private key printed one line per
-JSON value or a `Bearer` and its token in two values are masked; packets read
-the output events of an asciinema recording (`.cast`) as one stream, because a
-terminal cuts text anywhere. Where a match crosses strings, the part in each is
-replaced. A key whose `BEGIN` line has no `END` line after it takes the rest of
+JSON value or a `Bearer` and its token in two values are masked. The strings
+under one key (the `text` of every JSON Lines record, the items of one list)
+are also read as one stream with nothing between them, because a terminal or a
+logger cuts text anywhere, so a token cut mid-token between two records is
+masked (personal data is not looked for this way); packets read the output
+events of an asciinema recording (`.cast`) as one stream too. Where a match
+crosses strings, the part in each is replaced. `ct.py export` refuses a JSON
+file in which a secret shape is still found in a string, across its strings,
+or as a private key whose lines are dict keys. A key whose `BEGIN` line has no `END` line after it takes the rest of
 the file. In a JSON list, the item after a header name (`["Cookie",
 "..."]`, as Node's `rawHeaders` and `[[name, value]]` lists print them) is
 replaced.
@@ -204,8 +209,9 @@ The secret shapes:
 - a header whose name is quoted, as a dict (`"Authorization": "..."`,
   `'Cookie': '...'`) or as a tuple (`('cookie', '...')`, as httpx and requests
   print headers), and HAR-style pairs (`{"name": "Cookie", "value": "..."}`,
-  with the value first too, as text, as escaped JSON text, single-quoted as a
-  Python repr prints them, or as JSON);
+  with the value first too, as text, as escaped JSON text, quoted as a Python
+  repr prints them (each string single- or double-quoted on its own), or as
+  JSON);
 - passwords in URLs, the user name kept (`postgres://user:<redacted>@host`,
   `redis://:<redacted>@cache`), also when the password holds a `/` or an `@`
   (up to the last `@`), with JSON-escaped slashes (`https:\/\/...`) and in a
@@ -226,11 +232,12 @@ The secret shapes:
 - JSON Web Tokens (three base64url segments starting `eyJ`, an empty payload
   `e30` included);
 - key shapes, also when glued to a word by an underscore (`key_sk_live_...`):
-  `sk-…` (with a digit or capital, or one unbroken run, so the CSS class
-  `sk-spinner-double-bounce` stays), Stripe `sk_live_`/`sk_test_`/`rk_live_`/
+  `sk-` and 16 or more word characters or dashes, whatever they look like (as
+  in baf4a28, so the CSS class `sk-spinner-double-bounce` is masked too), Stripe `sk_live_`/`sk_test_`/`rk_live_`/
   `rk_test_` and `whsec_`, Slack `xoxb-`/`xoxp-`/`xoxa-`/`xoxe-` (and `xoxo-`,
   `xoxr-`, `xoxs-`, `xoxe.xoxp-`), GitHub `ghp_`, `gho_`, `ghu_`, `ghs_`, `ghr_`
-  and `github_pat_`, AWS `AKIA`/`ASIA` access key ids (capitals only);
+  and `github_pat_`, AWS `AKIA`/`ASIA` access key ids (`sk-`, the GitHub
+  prefixes and `AKIA` in any case, as in baf4a28; `ASIA` in capitals only);
 - private key blocks, the body included (also one cut off inside its `BEGIN`
   line), and the tail of one whose `BEGIN` line was cut off (base64 lines up
   to `-----END ... PRIVATE KEY-----`);

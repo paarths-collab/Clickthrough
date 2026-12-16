@@ -13,7 +13,7 @@ import subprocess
 import sys
 import time
 import urllib.request
-from urllib.parse import urljoin, urlparse
+from urllib.parse import quote, quote_plus, urljoin, urlparse
 import uuid
 import tempfile
 import shutil
@@ -456,12 +456,15 @@ def secret_names(config):
 
 
 def redact(value, secrets):
-    """value with every secret string replaced, through lists and dicts. secrets: {env name: value}. The
-    longest value goes first, so a shorter one inside it cannot leave the rest of it in clear."""
+    """value with every secret string replaced, through lists and dicts. secrets: {env name: value}. Each
+    value is also replaced as a URL encodes it (a form sent with GET puts 'Pa ss@w0rd!' in the address as
+    'Pa+ss%40w0rd%21'). The longest text goes first, so a shorter one inside it cannot leave the rest of it
+    in clear."""
     if isinstance(value, str):
-        for name, secret in sorted(secrets.items(), key=lambda item: -len(item[1] or '')):
-            if secret:
-                value = value.replace(secret, f'<value of {name}>')
+        forms = {(form, name) for name, secret in secrets.items() if secret
+                 for form in (secret, quote_plus(secret, safe=''), quote(secret, safe=''), quote(secret))}
+        for form, name in sorted(forms, key=lambda item: (-len(item[0]), item)):
+            value = value.replace(form, f'<value of {name}>')
         return value
     if isinstance(value, list):
         return [redact(v, secrets) for v in value]

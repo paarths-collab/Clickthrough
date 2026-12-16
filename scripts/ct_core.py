@@ -128,13 +128,23 @@ def _header_lines():
 
 def _quoted_pairs():
     """Headers and HAR pairs printed as data: {"Cookie": "..."}, ('cookie', '...') tuples (httpx,
-    requests), {"name": "Cookie", "value": "..."} in either order, also single-quoted (a Python repr) (at most 256 characters apart, so a
-    long text costs linear time), also inside escaped JSON."""
-    for quote, body in _QUOTED:
-        q = quote
-        other = r'[^' + quote[-1] + r'\\\r\n]*'
-        name = q + r'name' + q + r'\s*:\s*' + q + other + _PAIR_WORDS + other + q
-        value = q + r'value' + q + r'\s*:\s*' + q
+    requests), {"name": "Cookie", "value": "..."} in either order (at most 256 characters apart, so a long
+    text costs linear time), also inside escaped JSON. In a Python repr each string picks its own quotes (a
+    value holding an apostrophe is printed in double quotes), so there the name, the keys and the value
+    may each be quoted either way."""
+    def either(word):
+        return r'(?:"' + word + r'"|\'' + word + r"')"
+    def named(quote):
+        inner = r'(?:[^' + quote + r'\\\r\n]|\\.)*'
+        return quote + inner + _PAIR_WORDS + inner + quote
+    plain = r'(?:' + named('"') + '|' + named("'") + ')'
+    pairs = [(quote, body, either('name') + r'\s*:\s*' + plain, either('value') + r'\s*:\s*' + quote)
+             for quote, body in _QUOTED[:2]]
+    q, body = _QUOTED[2]
+    other = r'[^"\\\r\n]*'
+    pairs.append((q, body, q + r'name' + q + r'\s*:\s*' + q + other + _PAIR_WORDS + other + q,
+                  q + r'value' + q + r'\s*:\s*' + q))
+    for q, body, name, value in pairs:
         yield 'header pair', r'(?i:(' + name + r'[^{}]{0,256}?' + value + r'))(?!<redacted)' + body, r'\1<redacted>'
         yield ('header pair', r'(?i:(' + value + r'))(?!<redacted)' + body + r'(?=(?i:' + q + r'[^{}]{0,256}?' + name + r'))',
                r'\1<redacted>')
@@ -180,16 +190,17 @@ SECRET_PATTERNS = tuple((name, re.compile(pattern), replacement) for name, patte
      r'\1<redacted>'),
     # A JSON Web Token: three base64url segments, the first a JSON header.
     ('jwt', r'(?<![A-Za-z0-9])eyJ[\w-]{6,}\.[\w-]{2,}\.[\w-]*', '<redacted>'),
-    # Vendor key shapes (case as issued): OpenAI/Anthropic, Stripe, Slack, GitHub, AWS. A key may be glued
-    # to a word by an underscore (key_sk_live_...), so only a letter or digit before it stops a match. An
-    # `sk-` key has a digit or capital, or is one unbroken run: "sk-spinner-double-bounce" is a CSS class.
-    ('vendor key', r'(?<![A-Za-z0-9])(?:sk-(?:(?=[\w-]*[0-9A-Z])[\w-]{16,}|[A-Za-z0-9]{20,})|[sr]k_(?:live|test)_\w{8,}|'
+    # Vendor key shapes: OpenAI/Anthropic, Stripe, Slack, GitHub, AWS. A key may be glued to a word by an
+    # underscore (key_sk_live_...), so only a letter or digit before it stops a match. `sk-`, the GitHub
+    # prefixes and AKIA match in any case and `sk-` with any 16 or more word characters or dashes, as in
+    # baf4a28 (so the CSS class sk-spinner-double-bounce is redacted too).
+    ('vendor key', r'(?<![A-Za-z0-9])(?:(?i:sk-[\w-]{16,}|gh[pousr]_\w{20,}|AKIA[A-Z0-9]{16})|[sr]k_(?:live|test)_\w{8,}|'
                    r'whsec_[A-Za-z0-9]{16,}|xox[abeposr]-[A-Za-z0-9-]{8,}|xoxe\.xox[a-z]-[A-Za-z0-9-]{8,}|'
-                   r'gh[pousr]_[A-Za-z0-9]{20,}|github_pat_\w{20,}|(?:AKIA|ASIA)[A-Z0-9]{16})(?![A-Za-z0-9])',
+                   r'github_pat_\w{20,}|ASIA[A-Z0-9]{16})(?![A-Za-z0-9])',
      '<redacted>'),
     # NAME: value and NAME=value where the name says it is a secret ("password": "...", token=...).
     ('secret assignment', r'''(?i:((?:["']?)(?:password|passwd|secret|token|api[_-]?key)(?:["']?)\s*:\s*))'''
-                          r'''(?!"?<redacted)(?:"[^"]+"|'[^']+'|[^,\s}"']+)''', r'\1"<redacted>"'),
+                          r'''(?!\\*"?<redacted)(?:"[^"]+"|'[^']+'|[^,\s}]+)''', r'\1"<redacted>"'),
     ('secret assignment', r'(?i:((?:password|secret|token|api[_-]?key)=))(?!<redacted)[^&\s"<>]+', r'\1<redacted>'),
     # The same where the name only holds the word as a part (AWS_SECRET_ACCESS_KEY=..., access_token = ...,
     # "client_secret": ...), spaces allowed around the sign. A number alone (max_tokens=500) is not a secret,
@@ -199,7 +210,7 @@ SECRET_PATTERNS = tuple((name, re.compile(pattern), replacement) for name, patte
                           r'''(?<![_.-]type)(?<![_.-]count)(?<![_.-]hint)(?<![_.-]url)(?<![_.-]uri)(?<![_.-]endpoint)'''
                           r'''(?<![_.-]expires)(?<![_.-]expires_in)(?<![_.-]name)(?<![_.-]length)(?<![_.-]limit)'''
                           r'''["']?[ \t]*[=:][ \t]*))'''
-                          r'''(?!["']?<redacted)(?![-+]?\d+(?:\.\d+)?(?![\w.~+/=-]))(?:"[^"\r\n]+"|'[^'\r\n]+'|[^&\s,;}"'<>]+)''',
+                          r'''(?!\\*["']?<redacted)(?![-+]?\d+(?:\.\d+)?(?![\w.~+/=-]))(?:"[^"\r\n]+"|'[^'\r\n]+'|[^&\s,;}"'<>]+)''',
      r'\1<redacted>'),
 ))
 SECRET_TEXT = re.compile('|'.join(f'(?:{pattern.pattern})' for _, pattern, _ in SECRET_PATTERNS))
@@ -227,6 +238,9 @@ PERSONAL_TEXT = re.compile('|'.join(f'(?:{pattern.pattern})' for _, pattern, _ i
 # Authorization or Cookie value whatever its shape (the rest of the line; the name may be quoted), and
 # NAME=value / NAME: value where the name says it is a secret (AWS_SECRET_ACCESS_KEY=...).
 STRICT_PATTERNS = tuple((name, re.compile(pattern), replacement) for name, pattern, replacement in (
+    # scheme://user:password@host with any password up to the '@' (a '?', '#' or quote included), as the
+    # packet's own pass did before the shared patterns.
+    ('url password', r'(?i:\b([a-z][a-z0-9+.\-]*://[^/\s:@]+:))(?!<redacted)[^/\s@]+@', r'\1<redacted>@'),
     ('any header value', r'(?im:\b((?:proxy-)?authorization|(?:set-)?cookie)((?:\\*["\'])?\s*:\s*)[^\r\n]+)',
      r'\1\2<redacted>'),
     ('secret name', r'(?i:(?<![\w.\-])([\w.\-]{0,64}(?:secret|token|passw(?:or)?d|api[_\-]?key|access[_\-]?key|private[_\-]?key|'
@@ -338,11 +352,76 @@ def redact_across(strings, joiner='\n', personal=False, strict=False, patterns=(
     return strings
 
 
+def _leaf_paths(value, path=()):
+    """(path, string) for each string in `value`, as text_leaves() orders them. The path is the dict keys on
+    the way down; a list position counts only in a list that mixes strings with other scalars (a record
+    such as an asciinema event [time, code, data]), so the items of a list of strings or of records share
+    a path."""
+    if isinstance(value, str):
+        yield path, value
+    elif isinstance(value, dict):
+        for k, v in value.items():
+            yield from _leaf_paths(v, path + (k,))
+    elif isinstance(value, list):
+        scalars = [v for v in value if not isinstance(v, (dict, list))]
+        mixed = any(isinstance(v, str) for v in scalars) and not all(isinstance(v, str) for v in scalars)
+        for i, v in enumerate(value):
+            yield from _leaf_paths(v, path + ((i,) if mixed else ('[]',)))
+
+
+def leaf_streams(value):
+    """The strings of `value` grouped by _leaf_paths() path: [[index into text_leaves(value), ...], ...].
+    Strings under one path, such as the `text` of every JSON Lines record or the items of one list, may be
+    one text cut into pieces anywhere."""
+    groups = {}
+    for i, (path, _) in enumerate(_leaf_paths(value)):
+        groups.setdefault(json.dumps(path, default=str), []).append(i)
+    return [g for g in groups.values() if len(g) > 1]
+
+
 def redact_document(value, extra_keys=(), patterns=(), personal=False, strict=False, joiner='\n'):
     """redact() for a whole document (parsed JSON, or a list of JSON Lines records), also catching a secret
-    split across its strings (redact_across)."""
+    split across its strings (redact_across): all of them read as lines, and the strings under one path
+    (leaf_streams) read as one text cut anywhere, so a token cut mid-token between two records or two list
+    items is caught."""
     value = _put_leaves(value, iter(redact_across(text_leaves(value), joiner, personal, strict, patterns)))
-    return redact(value, extra_keys, patterns, personal, strict)
+    value = redact(value, extra_keys, patterns, personal, strict)
+    # The streams are read once each string's own secrets are replaced: read raw, a match running on from
+    # the string before (a key glued to the next record's first word) could take the start of a secret's
+    # own text, such as the word Bearer, and leave its token. Personal data is not looked for across them:
+    # read with nothing between, a file name ending one string and a word starting the next look like an
+    # email address (icon@3x.avif + http...).
+    leaves = list(text_leaves(value))
+    for group in leaf_streams(value):
+        for i, text in zip(group, redact_across([leaves[i] for i in group], '', False, strict, patterns)):
+            leaves[i] = text
+    return _put_leaves(value, iter(leaves))
+
+
+def document_unredacted(value, personal=False):
+    """Whether a redacted document still holds a secret: in a string, across its strings read as lines or
+    (secrets only) as streams (leaf_streams), or a private key whose lines are dict keys (as base did, the key block read
+    with the keys in place)."""
+    leaves = list(text_leaves(value))
+    if any(unredacted(text, personal) for text in leaves) or unredacted('\n'.join(leaves), personal):
+        return True
+    if any(secret_found(''.join(leaves[i] for i in group)) for group in leaf_streams(value)):
+        return True
+    keyed = '\n'.join(_all_strings(value))
+    return any(name == 'private key' and pattern.search(plain_text(keyed)) for name, pattern, _ in SECRET_PATTERNS)
+
+
+def _all_strings(value):
+    """Every string in `value`, dict keys included, in document order."""
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for k, v in value.items():
+            yield from _all_strings(k)
+            yield from _all_strings(v)
+    elif isinstance(value, list):
+        for v in value:
+            yield from _all_strings(v)
 
 
 def atomic_json(path, data):

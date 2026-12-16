@@ -53,7 +53,7 @@ except ImportError:  # doctor and --help must still run, to say that PyYAML is m
     yaml = None
 try:
     from ct_core import (atomic_json, digest, identity, flow_digest, local_file, redact, redact_document,
-                         text_leaves, unredacted, ARTIFACT_TYPES,
+                         document_unredacted, unredacted, ARTIFACT_TYPES,
                          EXECUTED, evidence_errors, read_registry, run_guard, assertion_problem, hash_artifacts, run_inputs, result_fields,
                          registry_lock, interrupts_held, unblock_interrupts, stop_process_group, save_result_in_place, support_digest, NOT_CHECKED,
                          clear_bytecode_caches, command_binding, binding_change, command_names_file, interpreter_word, content_digest, code_loading_env, test_imports, imports_text_problem, registry_shape_problem, BINDING_DOC, ENV_UNBOUND, target_url, TRACE_RULES, trace_rules_problem, run_trace_rules)
@@ -487,8 +487,9 @@ def main():
             output = '\n'.join(json.dumps(record) for record in data)
         else:
             data, output = None, redact(original, keys, args.redact_pattern, personal)
-        # Searched again as written and, for JSON, with its strings read as lines (a key split across values).
-        if unredacted(output, personal) or (data is not None and unredacted('\n'.join(text_leaves(data)), personal)):
+        # Searched again as written and, for JSON, with its strings read together (a key split across values,
+        # a token cut between records, a private key whose lines are dict keys).
+        if unredacted(output, personal) or (data is not None and document_unredacted(data, personal)):
             raise ValueError('secret signature remains after redaction')
         destination.parent.mkdir(parents=True, exist_ok=True)
         with destination.open('x', encoding='utf-8') as stream:

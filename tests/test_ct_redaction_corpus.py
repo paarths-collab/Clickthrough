@@ -147,7 +147,25 @@ BYPASSES_2 = [
     ('spaced token assignment', 'access_token = acc3ssspaced42', 'acc3ssspaced42'),
     ('compound secret name', 'GITHUB_TOKEN=gh4ctionsplanted', 'gh4ctionsplanted'),
 ]
-BYPASSES += BYPASSES_2
+# What a review of the third version got past or let through where baf4a28 caught it: a Python repr quotes
+# each string on its own, so a HAR pair can mix quotes; `sk-` keys of any shape and vendor prefixes in any
+# case, as baf4a28 matched them; a `password:` value holding a quote.
+BYPASSES_3 = [
+    ('har repr value holding an apostrophe', repr({'name': 'Cookie', 'value': "sid=S3cr3tVALUEzz9; it's"}),
+     'S3cr3tVALUEzz9'),
+    ('har repr name holding an apostrophe', repr({'name': "O'Cookie", 'value': 'sid=apostr0phename42'}),
+     'apostr0phename42'),
+    ('har repr value first holding an apostrophe', repr({'value': "sid=r3versedap0s; it's", 'name': 'Cookie'}),
+     'r3versedap0s'),
+    ('sk key of lower-case letters', 'key sk-lowercaseonlyplanted', 'lowercaseonlyplanted'),
+    ('sk project key with dashes', 'key sk-proj-plan-tedd-ashe-skey', 'proj-plan-tedd'),
+    ('upper-case sk key', 'KEY SK-UPPERCASEPLANTEDKEY', 'UPPERCASEPLANTED'),
+    ('upper-case github prefix', 'GHP_' + 'UPPERPLANTED' * 3, 'UPPERPLANTEDUPPER'),
+    ('lower-case aws key id', 'key akia' + 'lowerplanted4242', 'lowerplanted4242'),
+    ('github key with an underscore tail', 'ghp_' + 'Und3rsc0re' * 2 + '_t4ilplanted', 't4ilplanted'),
+    ('password value holding a quote', 'password: abc"qu0tetail', 'qu0tetail'),
+]
+BYPASSES += BYPASSES_2 + BYPASSES_3
 SECRETS += BYPASSES
 PERSONAL = [
     ('email', 'contact jane.planted@example.com today', 'jane.planted'),
@@ -182,7 +200,6 @@ KEEP = [
     'Basic Authentication1 test',
     'flow digest sha256=abc123def',
     'the digest algorithm=sha256',
-    'class sk-spinner-double-bounce',
     'team AsiaPacificSalesTeam',
     'see /items?state=empty and /list#state=closed and /q?key=value',
     'vite served http://localhost:5173/@fs/app/main.ts',
@@ -200,9 +217,10 @@ KEEP = [
     'token_type=bearer&expires_in=3600',
     'max_tokens=500 temperature=0.7',
 ]
-# Prose the patterns redact on purpose: the word Bearer is followed by its token, and an Authorization
-# header's value is a credential whatever it looks like.
-REDACTED_PROSE = ['The bearer of bad news', 'Authorization: only admins can delete']
+# Prose the patterns redact on purpose: the word Bearer is followed by its token, an Authorization
+# header's value is a credential whatever it looks like, and an `sk-` name of 16 or more characters is a
+# key whatever it looks like (as in baf4a28), a CSS class too.
+REDACTED_PROSE = ['The bearer of bad news', 'Authorization: only admins can delete', 'class sk-spinner-double-bounce']
 
 
 def plain_markdown(text):
@@ -398,6 +416,14 @@ class ReviewPacketTest(unittest.TestCase):
         out = CR.scrub_text(json.dumps({'https://app.test/cb?code=k3yc0de42xyz': 1, 'Bearer k3yb3arer42x': 2}), '.json')
         self.assertNotIn('k3yc0de42xyz', out)
         self.assertNotIn('k3yb3arer42x', out)
+
+    def test_url_password_with_a_query_or_quote_character(self):
+        # The packet's own pass took any password up to the '@'; the shared pattern stops at '?', '#' and quotes.
+        for password in ('pa?ss', 'pa#ss', 'abc"def', "ab'cd"):
+            for host in ('localhost', 'db.example.com'):
+                with self.subTest(password=password, host=host):
+                    out = CR.scrub_text(f'https://user:{password}@{host}/x', '.log')
+                    self.assertEqual(out, f'https://user:<redacted>@{host}/x')
 
     def test_ordinary_text_is_kept(self):
         # The packet's stricter pass takes any Cookie value and any value of a name holding 'token', so
@@ -624,6 +650,41 @@ class SplitTextTest(unittest.TestCase):
         out = redact_document({'a': ['Authorization:', 'Bearer', 'spl1tbearer42'], 'b': 'kept'})
         self.assertNotIn('spl1tbearer42', json.dumps(out))
         self.assertEqual(out['b'], 'kept')
+
+    def test_token_cut_mid_token_between_records_or_list_items_is_exported_redacted(self):
+        # A terminal or a logger cuts text anywhere: the two halves of one key in two JSON Lines records, or
+        # in two items of one list, were each too short to match and both were exported.
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / 'chunks.jsonl').write_text(
+                json.dumps({'type': 'stdout', 'text': 'ghp_aBcDeFgHiJ'}) + '\n'
+                + json.dumps({'type': 'stdout', 'text': 'kLmNoPqRsTuVwXyZ0123456789'}) + '\n')
+            (Path(tmp) / 'out.json').write_text(json.dumps({'out': ['export KEY=sk_live_', 'S3cr3tVALUEzz9xyz'],
+                                                            'rc': 0}))
+            for name, leaks in (('chunks.jsonl', ('aBcDeFgHiJ', 'kLmNoPqRsTuVwXyZ')), ('out.json', ('S3cr3tVALUEzz9',))):
+                with self.subTest(name):
+                    out = self.export(tmp, name, '--out', 'out-' + name)
+                    self.assertEqual(out.returncode, 0, out.stderr)
+                    made = (Path(tmp) / ('out-' + name)).read_text()
+                    for leak in leaks:
+                        self.assertNotIn(leak, made)
+            self.assertEqual([json.loads(line)['type'] for line in (Path(tmp) / 'out-chunks.jsonl').read_text().splitlines()],
+                             ['stdout', 'stdout'])
+
+    def test_review_packet_reads_a_token_cut_between_json_values(self):
+        jsonl = json.dumps({'text': 'ghp_aBcDeFgHiJ'}) + '\n' + json.dumps({'text': 'kLmNoPqRsTuVwXyZ0123456789'}) + '\n'
+        self.assertNotIn('kLmNoPqRsTuVwXyZ', CR.scrub_text(jsonl, '.jsonl'))
+        out = CR.scrub_text(json.dumps({'out': ['export KEY=sk_live_', 'S3cr3tVALUEzz9xyz']}), '.json')
+        self.assertNotIn('S3cr3tVALUEzz9', out)
+
+    def test_private_key_lines_as_dict_keys_are_refused(self):
+        # baf4a28 refused this export ('secret signature remains'); redacting each key on its own hid the
+        # BEGIN line only and the body went out in clear.
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / 'keys.json').write_text(json.dumps({line: 1 for line in PEM_LINES}))
+            out = self.export(tmp, 'keys.json', '--out', 'out.json')
+            self.assertNotEqual(out.returncode, 0)
+            self.assertIn('secret signature remains', out.stderr)
+            self.assertFalse((Path(tmp) / 'out.json').exists())
 
     def test_key_cut_inside_its_begin_line(self):
         text = '-----BEGIN PRIVATE KEY\nMIIEcutheaderpem42abcdef'
