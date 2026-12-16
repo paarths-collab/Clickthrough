@@ -31,6 +31,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import struct
 import sys
 import tempfile
@@ -63,6 +64,14 @@ CELL = 16                    # changed pixels are clustered on a 16 px grid
 # were bit-identical, so this is only room for rounding; a difference a person could see is counted.
 DEFAULT_TOLERANCE = 2
 DEFAULT_MAX_IGNORED = 0.25
+# Hard ceiling for --max-ignored: with more than half of the image ignored, a "same" says little about the page
+# (and with all of it ignored, nothing at all), so no option can raise the limit above this.
+MAX_IGNORED_CEILING = 0.5
+MAX_APPROVER = 200           # characters in approved_by / --by
+HEX64 = re.compile(r'^[0-9a-f]{64}$')
+ISO_DATE = re.compile(r'^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
+ENTRY_FIELDS = ('flow', 'step', 'viewport', 'file', 'sha256', 'width', 'height', 'approved_by', 'approved_on',
+                'ignore', 'record_sha256')
 # LOOSENED_FLAG goes on a passing assertion reached only with loosened settings, as ct_quick.py flags
 # "browser clock only"; IMAGE_FLAG on one whose screenshot was given with --image instead of taken from the
 # run folder. Both are defined in ct_core.py, which the readiness gate reads them from.
@@ -189,7 +198,10 @@ def _to_rgba(row, color, width, palette):
 
 
 def read_capped(path):
-    """Read a PNG file, refusing one larger than MAX_FILE_BYTES before loading it into memory."""
+    """Read a PNG file, refusing one larger than MAX_FILE_BYTES before loading it into memory, and anything
+    that is not a regular file (a FIFO would block the read forever)."""
+    if not stat.S_ISREG(os.stat(str(path)).st_mode):
+        raise CannotCompare('not a regular file')
     with open(str(path), 'rb') as stream:
         size = os.fstat(stream.fileno()).st_size
         if size > MAX_FILE_BYTES:
@@ -446,46 +458,98 @@ def check_rect(r, where):
         raise InputError(f'{where}: ignore region needs a reason')
 
 
+def approver_problem(by):
+    """Why `by` cannot name an approver, or None: it is one line of visible text."""
+    if not isinstance(by, str) or not by.strip():
+        return 'must name who approved'
+    if by != by.strip():
+        return 'must not start or end with spaces'
+    if len(by) > MAX_APPROVER:
+        return f'is longer than {MAX_APPROVER} characters'
+    if any(ord(c) < 32 or 0x7f <= ord(c) < 0xa0 for c in by):
+        return 'must be one line without control characters'
+    return None
+
+
+def check_entry(e, where):
+    """Every field of one index entry, before anything is compared against it."""
+    if not isinstance(e, dict):
+        raise InputError(f'{where}: must be a mapping of fields, not {type(e).__name__}')
+    if not all(isinstance(k, str) for k in e):
+        raise InputError(f'{where}: field names must be strings')
+    if not set(ENTRY_FIELDS) <= set(e):
+        raise InputError(f'{where}: missing fields ({", ".join(sorted(set(ENTRY_FIELDS) - set(e)))})')
+    extra = set(e) - set(ENTRY_FIELDS) - {'source'}
+    if extra:
+        # record_sha256 does not cover an unknown field, so it could change the meaning unseen.
+        raise InputError(f'{where}: unknown fields ({", ".join(sorted(extra))})')
+    if not all(isinstance(e[k], str) for k in ('flow', 'step', 'viewport', 'file', 'sha256', 'approved_by',
+                                                'approved_on', 'record_sha256')):
+        raise InputError(f'{where}: flow, step, viewport, file, hashes, approver and date must be strings')
+    if not valid_flow(e['flow']) or not STEP.match(e['step']) or not VIEWPORT.match(e['viewport']):
+        raise InputError(f'{where}: invalid flow, step or viewport')
+    if e['file'] != baseline_file(e['flow'], e['step'], e['viewport']):
+        raise InputError(f'{where}: file must be {baseline_file(e["flow"], e["step"], e["viewport"])}')
+    if not HEX64.match(e['sha256']) or not HEX64.match(e['record_sha256']):
+        raise InputError(f'{where}: sha256 and record_sha256 must be 64 lowercase hex digits')
+    if any(type(e[k]) is not int or e[k] <= 0 for k in ('width', 'height')):
+        raise InputError(f'{where}: width and height must be positive integers')
+    if e['width'] > MAX_SIDE or e['height'] > MAX_SIDE or e['width'] * e['height'] > MAX_PIXELS:
+        raise InputError(f'{where}: {e["width"]}x{e["height"]} is above the image size limit '
+                         f'({MAX_SIDE} pixels per side, {MAX_PIXELS} in total)')
+    problem = approver_problem(e['approved_by'])
+    if problem:
+        raise InputError(f'{where}: approved_by {problem}')
+    try:
+        day = datetime.date.fromisoformat(e['approved_on']) if ISO_DATE.match(e['approved_on']) else None
+    except ValueError:
+        day = None
+    if day is None:
+        raise InputError(f'{where}: approved_on must be a date written YYYY-MM-DD')
+    if day > datetime.date.today() + datetime.timedelta(days=1):   # one day of slack for time zones
+        raise InputError(f'{where}: approved_on {day} is in the future')
+    if 'source' in e:
+        src = e['source']
+        if (not isinstance(src, str) or not src or src.startswith(('/', '\\')) or '\\' in src
+                or '..' in src.split('/') or any(ord(c) < 32 for c in src)):
+            raise InputError(f'{where}: source must be a path relative to the project, without ..')
+    if not isinstance(e['ignore'], list):
+        raise InputError(f'{where}: ignore must be a list')
+    for r in e['ignore']:
+        check_rect(r, where)
+        if r['x'] + r['width'] > e['width'] or r['y'] + r['height'] > e['height']:
+            raise InputError(f'{where}: ignore region {r["x"]},{r["y"]},{r["width"]},{r["height"]} extends outside '
+                             f'the {e["width"]}x{e["height"]} image')
+
+
 def load_index(root):
     path = root / BASELINES / 'index.yaml'
     if not path.exists():
         return []
     try:
         data = yaml.safe_load(path.read_text(encoding='utf-8'))
-    except (OSError, UnicodeDecodeError, yaml.YAMLError):
+    except (OSError, UnicodeDecodeError, yaml.YAMLError, ValueError, TypeError, OverflowError, RecursionError):
+        # ValueError: an impossible date (2026-13-45) fails in PyYAML's constructor, not its parser.
         raise InputError('baseline index cannot be read as YAML: ' + str(BASELINES / 'index.yaml'))
     if data is None:
         return []
-    if not isinstance(data, dict) or data.get('version') != 1 or not isinstance(data.get('baselines'), list):
+    if (not isinstance(data, dict) or type(data.get('version')) is not int or data['version'] != 1
+            or not isinstance(data.get('baselines'), list)):
         raise InputError('baseline index must be a mapping with version: 1 and a baselines list')
-    seen = set()
+    seen, files = set(), {}
     for n, e in enumerate(data['baselines'], 1):
         where = f'baseline index entry {n}'
-        need = {'flow', 'step', 'viewport', 'file', 'sha256', 'width', 'height', 'approved_by', 'approved_on',
-                'ignore', 'record_sha256'}
-        if not isinstance(e, dict):
-            raise InputError(f'{where}: must be a mapping of fields, not {type(e).__name__}')
-        if not need <= set(e):
-            raise InputError(f'{where}: missing fields ({", ".join(sorted(need - set(e)))})')
-        if not all(isinstance(e[k], str) for k in ('flow', 'step', 'viewport', 'file', 'sha256', 'approved_by',
-                                                    'approved_on', 'record_sha256')):
-            raise InputError(f'{where}: flow, step, viewport, file, hashes, approver and date must be strings')
-        if any(type(e[k]) is not int or e[k] <= 0 for k in ('width', 'height')):
-            raise InputError(f'{where}: width and height must be positive integers')
-        if 'source' in e and not isinstance(e['source'], str):
-            raise InputError(f'{where}: source must be a string')
-        if not valid_flow(e['flow']) or not STEP.match(e['step']) or not VIEWPORT.match(e['viewport']):
-            raise InputError(f'{where}: invalid flow, step or viewport')
-        if e['file'] != baseline_file(e['flow'], e['step'], e['viewport']):
-            raise InputError(f'{where}: file must be {baseline_file(e["flow"], e["step"], e["viewport"])}')
-        if not isinstance(e['ignore'], list):
-            raise InputError(f'{where}: ignore must be a list')
-        for r in e['ignore']:
-            check_rect(r, where)
+        check_entry(e, where)
         key = (e['flow'], e['step'], e['viewport'])
         if key in seen:
             raise InputError(f'{where}: duplicate baseline for flow {key[0]} step {key[1]} at {key[2]}')
         seen.add(key)
+        folded = e['file'].casefold()
+        if folded in files:
+            # On a case-insensitive filesystem both entries name one image: approve refuses this.
+            raise InputError(f'{where}: {e["file"]} differs only in letter case from entry {files[folded]}; '
+                             'on a case-insensitive filesystem they would share one file')
+        files[folded] = n
     return data['baselines']
 
 
@@ -531,6 +595,11 @@ def approve(root, args):
     by = (args.by or '').strip()
     if not by:
         raise InputError('--by must name who approved, e.g. "product owner, in chat"')
+    problem = approver_problem(by)
+    if problem:
+        raise InputError(f'--by {problem}')
+    if not 0 <= args.max_ignored <= MAX_IGNORED_CEILING:
+        raise InputError(f'--max-ignored must be a fraction between 0 and {MAX_IGNORED_CEILING}')
     try:
         data = read_capped(args.image)
     except OSError as exc:
@@ -584,6 +653,8 @@ def approve(root, args):
             entry['source'] = str(source.relative_to(root))
         entry['record_sha256'] = record_hash(entry)
         target.parent.mkdir(parents=True, exist_ok=True)
+        if target.parent.resolve() != folder.resolve() / args.flow:
+            raise InputError(f'{BASELINES / args.flow} is a link out of {BASELINES}; refusing to write through it')
         fd, tmp = tempfile.mkstemp(dir=target.parent, prefix='.ct-')
         try:
             with os.fdopen(fd, 'wb') as stream:
@@ -611,10 +682,16 @@ def load_baseline(root, entry, max_ignored):
         raise CannotCompare('baseline index entry was edited after approval (record hash mismatch); '
                             'restore it or have a person re-approve with --replace')
     path = root / BASELINES / entry['file']
+    if os.path.lexists(path) and path.resolve() != (root / BASELINES).resolve() / entry['file']:
+        # A link (of the image or its flow folder) would compare against an image nobody approved here.
+        raise CannotCompare(f'approved baseline image {BASELINES / entry["file"]} is a link, not a file inside '
+                            f'{BASELINES}; restore the file or have a person re-approve with --replace')
     try:
         data = read_capped(path)
     except OSError:
         raise CannotCompare(f'approved baseline image is missing: {BASELINES / entry["file"]}')
+    except CannotCompare as exc:
+        raise CannotCompare(f'approved baseline image {BASELINES / entry["file"]}: {exc}')
     if sha256(data) != entry['sha256']:
         raise CannotCompare(f'baseline image {BASELINES / entry["file"]} does not match its approved SHA-256; '
                             'it was replaced outside ct-visual.py. Restore it or have a person re-approve with --replace')
@@ -637,8 +714,11 @@ def compare(root, args):
     viewport = parse_viewport(args.viewport)
     if not 0 <= args.tolerance <= 255:
         raise InputError('--tolerance must be between 0 and 255')
-    if not 0 <= args.max_changed <= 1 or not 0 <= args.max_ignored <= 1:
-        raise InputError('--max-changed and --max-ignored are fractions between 0 and 1')
+    if not 0 <= args.max_changed <= 1:
+        raise InputError('--max-changed is a fraction between 0 and 1')
+    if not 0 <= args.max_ignored <= MAX_IGNORED_CEILING:
+        raise InputError(f'--max-ignored is a fraction between 0 and {MAX_IGNORED_CEILING}: with more of the '
+                         'image ignored the comparison means little')
     run = root / RUNS / args.run
     if not run.is_dir():
         raise InputError(f'run folder not found: {RUNS / args.run}')
@@ -906,7 +986,8 @@ def main(argv=None):
     ok.add_argument('--ignore', action='append', metavar='"X,Y,W,H reason"',
                     help='rectangle excluded from comparison (clock, avatar, ad); repeatable')
     ok.add_argument('--max-ignored', type=float, default=0.25,
-                    help='refuse ignore regions covering more than this fraction of the image (default 0.25)')
+                    help='refuse ignore regions covering more than this fraction of the image (default 0.25, '
+                         f'at most {MAX_IGNORED_CEILING})')
     ok.add_argument('--replace', action='store_true', help='replace an existing baseline')
     cmp_ = sub.add_parser('compare', help='compare a run\'s screenshots with their baselines')
     cmp_.add_argument('--flow', required=True)
@@ -922,7 +1003,8 @@ def main(argv=None):
                            'a step that is "same" only because of it is labelled loosened')
     cmp_.add_argument('--max-ignored', type=float, default=DEFAULT_MAX_IGNORED,
                       help=f'cannot compare when ignore regions cover more than this fraction (default '
-                           f'{DEFAULT_MAX_IGNORED}); a step that is "same" only because of a higher value is labelled loosened')
+                           f'{DEFAULT_MAX_IGNORED}, at most {MAX_IGNORED_CEILING}); a step that is "same" only because of a '
+                           'higher value is labelled loosened')
     cmp_.add_argument('--max-regions', type=int, default=20, help='changed regions listed per step (default 20)')
     try:
         try:

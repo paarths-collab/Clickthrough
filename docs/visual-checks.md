@@ -63,9 +63,12 @@ Rules:
 - An existing baseline is never overwritten without `--replace`. A stray image
   at the baseline path without an index entry also needs `--replace`.
 - The image must be a PNG the tool can decode; otherwise nothing is recorded.
+- `--by` is one line of visible text, at most 200 characters.
 - Ignore regions (for clocks, avatars, ads, anything that differs on every
   run) must lie inside the image and carry a reason. Ignore regions covering
-  more than 25% of the image are refused (`--max-ignored`).
+  more than 25% of the image are refused (`--max-ignored`). `--max-ignored`
+  can be raised to at most 0.5: with more than half of the image ignored, a
+  comparison says little about the page, and with all of it ignored, nothing.
 - To change ignore regions, approve again with `--replace`.
 - A flow, step or actor name that differs from an existing baseline's only in
   letter case (`Checkout` and `checkout`) is refused: on a case-insensitive
@@ -118,8 +121,31 @@ The index also makes a hand edit visible without CI:
 | Image replaced outside `ct-visual.py` (hash differs from `sha256`) | **cannot compare**, naming the file |
 | Index entry edited (ignore regions, approver, hash...) | **cannot compare**: record hash mismatch |
 | Approved image deleted | **cannot compare** |
+| Approved image, or its flow folder, is a link (even to a copy with the approved hash) | **cannot compare**: it is not a file inside the baselines folder |
+| Approved image is not a regular file (a folder, a FIFO) | **cannot compare** |
 | Entry with `source` approved before `record_sha256` covered `source` | **cannot compare**: a person re-approves it with `--replace` |
-| Index not valid YAML or wrong shape (an entry that is not a mapping, a `width` or `height` that is not a positive integer...) | invalid input, exit 1, recorded as a failing assertion |
+| Index not valid YAML or wrong shape, or any entry (of any flow) fails validation | invalid input, exit 1, recorded as a failing assertion |
+
+Every entry is validated before anything is compared, whichever flow it
+belongs to:
+
+- `version` is the integer 1 and `baselines` a list of mappings with exactly
+  the fields above (`source` optional). An unknown field is refused:
+  `record_sha256` does not cover it.
+- `flow`, `step` and `viewport` follow the command-line rules, and `file` is
+  exactly `<flow>/<step>-<viewport>.png`, so it cannot point outside the folder.
+- `sha256` and `record_sha256` are 64 lowercase hex digits.
+- `width` and `height` are positive integers within the decoder's limits
+  (16384 per side, 16,777,216 pixels).
+- `approved_by` is one line of visible text, at most 200 characters, without
+  leading or trailing spaces.
+- `approved_on` is a real date written `YYYY-MM-DD`, not later than tomorrow
+  (one day of slack for time zones).
+- `source`, when present, is a project-relative path without `..`.
+- Each ignore region has non-negative integer `x`, `y`, a nonzero `width` and
+  `height`, a reason, and lies inside `width` x `height`.
+- No two entries share a flow, step and viewport, or a `file` that differs
+  only in letter case.
 
 Anyone can recompute a SHA-256, so the hashes catch accidents and careless
 edits, not a deliberate swap. Only review of the protected folder stops that.
@@ -170,7 +196,7 @@ Options and defaults:
 | `--viewport` | `1280x800` | Which baselines to use. |
 | `--tolerance` | `2` | Per-channel difference (0-255) not counted as a change. |
 | `--max-changed` | `0` | Fraction of compared pixels allowed to change and still be `same`. The verdict is decided on the exact pixel counts (`changed_pixels > max_changed x compared_pixels`), so with the default one changed pixel in any size of image is `changed`. |
-| `--max-ignored` | `0.25` | Above this ignored fraction the step cannot be compared. |
+| `--max-ignored` | `0.25` | Above this ignored fraction the step cannot be compared. At most `0.5`; a higher value is invalid input. |
 | `--max-regions` | `20` | Changed regions listed per step; the total is always reported. |
 
 Every compared step reports the `tolerance` it was compared with and
@@ -191,9 +217,9 @@ Loosening is allowed but never silent. A step is loosened when it is `same`
 only because of a `--tolerance` above 2 or a nonzero `--max-changed` (it would
 be `changed` with the defaults; the check always recounts at tolerance 2, so a
 stricter `--tolerance` with `--max-changed` is not loosened when the defaults
-would also say `same`), or because a `--max-ignored` above 0.25 let
-ignore regions cover more than a quarter of the image (with the defaults it
-cannot be compared; with everything ignored, nothing was compared at all). The
+would also say `same`), or because a `--max-ignored` above 0.25 (at most
+0.5) let ignore regions cover more than a quarter of the image (with the
+defaults it cannot be compared). The
 step then carries `"loosened": true`, `loosened_by` (the options responsible)
 and, for the first case, `changed_pixels_at_defaults`; the report lists it in
 `loosened_steps` with a `notice`, printed to stderr too. The recorded

@@ -471,14 +471,16 @@ class LoosenedAndUnwritableTests(Project):
         self.assertNotIn("flag", recorded[0])
 
     def test_a_pass_only_because_max_ignored_was_raised_is_loosened(self):
+        # Half the image ignored: above the 25% default, at the 50% ceiling --max-ignored can be raised to.
         self.approve(1, self.write("shots/base.png", encode(64, 48, page(64, 48))),
-                     "--ignore", "0,0,64,48 everything", "--max-ignored", "1")
-        self.shot(1, [bytes(64 * 4)] * 48)   # a completely different page
+                     "--ignore", "0,0,64,24 top half", "--max-ignored", "0.5")
+        self.shot(1, [bytes(64 * 4)] * 24 + page(64, 48)[24:])   # the ignored half is a different page
         code, report, _ = self.compare()
         self.assertEqual((code, report["steps"][0]["verdict"]), (4, "cannot compare"))
-        code, report, err, recorded = self.recorded("--max-ignored", "1")
+        code, report, err, recorded = self.recorded("--max-ignored", "0.5")
         step = report["steps"][0]
-        self.assertEqual((code, step["verdict"], step["loosened"], step["compared_pixels"]), (0, "same", True, 0))
+        self.assertEqual((code, step["verdict"], step["loosened"], step["compared_pixels"]),
+                         (0, "same", True, 64 * 24))
         self.assertEqual(step["loosened_by"], ["--max-ignored"])
         self.assertEqual(recorded[0]["flag"], "loosened settings")
         self.assertTrue(recorded[0]["observed"].startswith("SAME ONLY WITH LOOSENED SETTINGS"), recorded[0]["observed"])
@@ -500,13 +502,22 @@ class LoosenedAndUnwritableTests(Project):
 
     def test_a_size_change_whose_shared_area_is_all_ignored_says_so(self):
         self.approve(1, self.write("shots/base.png", encode(64, 48, page(64, 48))),
-                     "--ignore", "0,0,64,48 everything", "--max-ignored", "1")
-        self.shot(1, page(64, 60), height=60)
-        code, report, _ = self.compare("--max-ignored", "1")
+                     "--ignore", "0,0,64,24 top half", "--max-ignored", "0.5")
+        self.shot(1, page(64, 24), height=24)   # only the ignored half is in both images
+        code, report, _ = self.compare("--max-ignored", "0.5")
         step = report["steps"][0]
         self.assertEqual((code, step["verdict"]), (4, "changed"))
         self.assertNotIn("is the same", step["reason"])
-        self.assertIn("nothing in the 64x48 area both cover was compared", step["reason"])
+        self.assertIn("nothing in the 64x24 area both cover was compared", step["reason"])
+
+    def test_a_baseline_spelled_in_another_letter_case_is_still_refused(self):
+        self.approve(1, self.write("shots/base.png", encode(64, 48, page(64, 48))))
+        other = Path(self.root, ".clickthrough/Baselines/checkout/1-1280x800.png")
+        if not other.is_file():
+            self.skipTest("this filesystem is case-sensitive: that spelling names no file")
+        code, report, err = self.compare("--image", f"1={other}")
+        self.assertEqual((code, report), (1, None), err)
+        self.assertIn("approved baseline", json.loads(err)["error"])
 
     @unittest.skipIf(hasattr(os, "geteuid") and os.geteuid() == 0, "root can write anywhere")
     def test_an_unwritable_run_folder_still_records_the_failure(self):
@@ -813,6 +824,30 @@ class BaselineTests(Project):
         self.assertEqual(Path(self.root, ".clickthrough/baselines/checkout/1-alice-1280x800.png").read_bytes(),
                          Path(first).read_bytes())
 
+    def test_a_hand_damaged_index_is_invalid_input_with_a_failing_assertion(self):
+        self.approve(1, self.write("shots/base.png", encode(64, 48, page(64, 48))))
+        self.shot(1, page(64, 48))
+        index = Path(self.root, ".clickthrough/baselines/index.yaml")
+        good = yaml.safe_load(index.read_text())["baselines"][0]
+        today = good["approved_on"]
+        cases = {"entry is a number": "version: 1\nbaselines: [5]\n",
+                 "impossible date": index.read_text().replace(f"'{today}'", "2026-13-45"),
+                 "width is a date": index.read_text().replace("width: 64", "width: 2026-01-01"),
+                 "height is a string": index.read_text().replace("height: 48", "height: '48'")}
+        target = Path(self.root, "assertions.json")
+        for name, text in cases.items():
+            with self.subTest(name):
+                self.assertNotEqual(text, index.read_text())
+                index.with_suffix(".good").write_bytes(index.read_bytes())
+                index.write_text(text)
+                target.unlink(missing_ok=True)
+                code, report, err = self.compare(env={"CT_ASSERTIONS_FILE": str(target)})
+                index.write_bytes(index.with_suffix(".good").read_bytes())
+                self.assertEqual((code, report), (1, None), err)
+                self.assertIn("baseline index", json.loads(err)["error"])
+                recorded = json.loads(target.read_text())
+                self.assertEqual((recorded[0]["passed"], recorded[0]["outcome"]), (False, "invalid_input"))
+
     def test_undecodable_image_cannot_be_approved(self):
         bad = self.write("shots/bad.png", encode(3, 3, [bytes(9)] * 3, color=2, interlace=1))
         code, _, err = self.approve(1, bad)
@@ -860,6 +895,355 @@ class AssertionFileTests(Project):
         self.assertEqual(code, 1)
         data = json.loads(Path(self.target).read_text())
         self.assertEqual((data[0]["passed"], data[0]["outcome"]), (False, "invalid_input"))
+
+
+class BaselineEntryValidationTests(Project):
+    """Every index entry is validated field by field before anything is compared against it: malformed
+    baseline data is invalid input (exit 1, a failing invalid_input assertion), never a pass, a
+    traceback, or a comparison against an image nobody approved."""
+    INDEX = ".clickthrough/baselines/index.yaml"
+
+    def setUp(self):
+        super().setUp()
+        self.approve(1, self.shot(1, page(64, 48)))
+        self.index = Path(self.root, self.INDEX)
+        self.good = yaml.safe_load(self.index.read_text())
+        self.target = Path(self.root, "assertions.json")
+
+    def entry(self, **changes):
+        e = dict(self.good["baselines"][0], **changes)
+        for k in [k for k, v in changes.items() if v is self]:
+            del e[k]
+        return e
+
+    def write_index(self, entries, rehash=True, version=1):
+        # rehash: a hand edit that also recomputes record_sha256, so only validation can refuse the entry
+        out = []
+        for e in entries:
+            e = dict(e)
+            if rehash:
+                try:
+                    e["record_sha256"] = visual.record_hash(e)
+                except (KeyError, TypeError):
+                    pass
+            out.append(e)
+        self.index.write_text(yaml.safe_dump({"version": version, "baselines": out}))
+
+    def assert_invalid(self, text_in_error="baseline index"):
+        self.target.unlink(missing_ok=True)
+        code, report, err = self.compare(env={"CT_ASSERTIONS_FILE": str(self.target)})
+        self.assertEqual((code, report), (1, None), err)
+        self.assertNotIn("Traceback", err)
+        self.assertIn(text_in_error, json.loads(err.strip().splitlines()[-1])["error"])
+        recorded = json.loads(self.target.read_text())
+        self.assertEqual((recorded[-1]["passed"], recorded[-1]["outcome"]), (False, "invalid_input"))
+
+    def test_each_field_of_an_entry_is_validated_before_comparison(self):
+        bad = {
+            "flow with a slash": dict(flow="a/b"),
+            "flow with ..": dict(flow="a..b", file="a..b/1-1280x800.png"),
+            "step not a number": dict(step="one"),
+            "viewport": dict(viewport="0x800"),
+            "file outside the folder": dict(file="../../outside.png"),
+            "sha256 not hex": dict(sha256="not-a-hash"),
+            "sha256 upper case": dict(sha256="A" * 64),
+            "record_sha256 short": "record",
+            "width a bool": dict(width=True),
+            "width a float": dict(width=64.0),
+            "width negative": dict(width=-64),
+            "width above the side limit": dict(width=visual.MAX_SIDE + 1),
+            "pixels above the total limit": dict(width=visual.MAX_SIDE, height=visual.MAX_PIXELS // visual.MAX_SIDE + 1),
+            "date impossible": dict(approved_on="2026-02-30"),
+            "date not ISO": dict(approved_on="16/12/2026"),
+            "date unpadded": dict(approved_on="2026-1-5"),
+            "date in the future": dict(approved_on="2999-01-01"),
+            "approver empty": dict(approved_by=""),
+            "approver blank": dict(approved_by="   "),
+            "approver padded": dict(approved_by=" owner "),
+            "approver two lines": dict(approved_by="owner\nreviewed: yes"),
+            "approver control char": dict(approved_by="owner\x1b[2J"),
+            "approver too long": dict(approved_by="x" * 201),
+            "ignore outside the image": dict(ignore=[{"x": 60, "y": 0, "width": 10, "height": 4, "reason": "r"}]),
+            "ignore below the image": dict(ignore=[{"x": 0, "y": 40, "width": 4, "height": 9, "reason": "r"}]),
+            "ignore negative": dict(ignore=[{"x": -1, "y": 0, "width": 4, "height": 4, "reason": "r"}]),
+            "ignore empty": dict(ignore=[{"x": 0, "y": 0, "width": 0, "height": 4, "reason": "r"}]),
+            "ignore without reason": dict(ignore=[{"x": 0, "y": 0, "width": 4, "height": 4, "reason": " "}]),
+            "ignore not a list": dict(ignore={"x": 0}),
+            "unknown field": dict(tolerance=255),
+            "non-string field name": {1: "x"},
+            "source escapes": dict(source="../elsewhere/step-1.png"),
+            "source absolute": dict(source="/etc/passwd"),
+            "missing approver": dict(approved_by=self),
+        }
+        for name, change in bad.items():
+            with self.subTest(name):
+                if change == "record":
+                    e = self.entry()
+                    self.write_index([dict(e, record_sha256="abc")], rehash=False)
+                else:
+                    self.write_index([{**self.entry(), **change} if 1 in change else self.entry(**change)])
+                self.assert_invalid("baseline index entry 1")
+        self.index.write_text(yaml.safe_dump(self.good))
+        self.assertEqual(self.compare()[0], 0)   # the untouched entry still compares
+
+    def test_an_entry_in_another_flow_is_validated_too(self):
+        other = self.entry(flow="signup", file="signup/1-1280x800.png", approved_on="2026-02-30")
+        self.write_index([self.entry(), other])
+        self.assert_invalid("baseline index entry 2")
+
+    def test_duplicates_and_version_are_checked(self):
+        cases = {"exact duplicate": ([self.entry(), self.entry()], 1, "duplicate"),
+                 "letter-case duplicate": ([self.entry(), self.entry(flow="Checkout", file="Checkout/1-1280x800.png")],
+                                           1, "letter case"),
+                 "version true": ([self.entry()], True, "version: 1"),
+                 "version 1.0": ([self.entry()], 1.0, "version: 1")}
+        for name, (entries, version, text) in cases.items():
+            with self.subTest(name):
+                self.write_index(entries, version=version)
+                self.assert_invalid(text)
+
+    def test_unparseable_yaml_values_are_invalid_input_not_a_crash(self):
+        text = self.index.read_text()
+        today = self.good["baselines"][0]["approved_on"]
+        for name, bad in {"impossible unquoted date": text.replace(f"'{today}'", "2026-13-45"),
+                          "year zero": text.replace(f"'{today}'", "0000-01-01"),
+                          "deep nesting": "version: 1\nbaselines: " + "[" * 5000 + "]" * 5000 + "\n"}.items():
+            with self.subTest(name):
+                self.assertNotEqual(bad, text)
+                self.index.write_text(bad)
+                self.assert_invalid()
+
+    def test_an_unknown_field_cannot_ride_along_with_an_intact_record_hash(self):
+        # record_sha256 does not cover fields it does not know, so the hash stays intact: only validation refuses it.
+        self.write_index([self.entry(note="approved by nobody")], rehash=False)
+        self.assert_invalid("unknown fields")
+
+    def test_a_baseline_image_linked_out_of_the_folder_is_not_compared(self):
+        baseline = Path(self.root, ".clickthrough/baselines/checkout/1-1280x800.png")
+        outside = Path(self.root, "outside")
+        outside.mkdir()
+        copy = outside / "1-1280x800.png"
+        copy.write_bytes(baseline.read_bytes())   # same bytes: the SHA-256 alone would accept it
+        for how in ("image", "flow folder"):
+            with self.subTest(how):
+                if how == "image":
+                    baseline.unlink()
+                    baseline.symlink_to(copy)
+                else:
+                    baseline.unlink()
+                    baseline.parent.rmdir()
+                    baseline.parent.symlink_to(outside, target_is_directory=True)
+                code, report, _ = self.compare()
+                step = report["steps"][0]
+                self.assertEqual((code, step["verdict"]), (4, "cannot compare"))
+                self.assertIn("is a link", step["reason"])
+
+    def test_approve_does_not_write_through_a_linked_flow_folder(self):
+        folder = Path(self.root, ".clickthrough/baselines/signup")
+        outside = Path(self.root, "outside")
+        outside.mkdir()
+        folder.symlink_to(outside, target_is_directory=True)
+        code, _, err = run(["baseline", "approve", "--flow", "signup", "--step", "1", "--image",
+                            self.write("shots/s.png", encode(64, 48, page(64, 48))), "--by", "owner"], self.root)
+        self.assertEqual(code, 1, err)
+        self.assertIn("link", err)
+        self.assertEqual(list(outside.iterdir()), [])
+
+    def test_a_baseline_that_is_not_a_regular_file_does_not_hang(self):
+        baseline = Path(self.root, ".clickthrough/baselines/checkout/1-1280x800.png")
+        baseline.unlink()
+        os.mkfifo(baseline)
+        full = dict(os.environ)
+        full.pop("CT_ASSERTIONS_FILE", None)
+        p = subprocess.run([sys.executable, SCRIPT, "--root", self.root, "compare", "--flow", "checkout",
+                            "--run", "browser-1"], capture_output=True, text=True, env=full, timeout=60)
+        step = json.loads(p.stdout)["steps"][0]
+        self.assertEqual((p.returncode, step["verdict"]), (4, "cannot compare"))
+        self.assertIn("not a regular file", step["reason"])
+
+    def test_approver_must_be_one_short_line(self):
+        image = self.write("shots/s.png", encode(64, 48, page(64, 48)))
+        for by in ("owner\nreviewed: yes", "x" * 201):
+            with self.subTest(by=by[:20]):
+                code, _, err = run(["baseline", "approve", "--flow", "signup", "--step", "1", "--image", image,
+                                    "--by", by], self.root)
+                self.assertEqual(code, 1, err)
+                self.assertIn("--by", err)
+
+
+class IgnoredAreaCeilingTests(Project):
+    def test_max_ignored_above_the_ceiling_is_refused(self):
+        self.approve(1, self.shot(1, page(64, 48)))
+        target = Path(self.root, "assertions.json")
+        for value in ("0.51", "1", "nan"):
+            with self.subTest(value=value):
+                target.unlink(missing_ok=True)
+                code, report, err = self.compare("--max-ignored", value, env={"CT_ASSERTIONS_FILE": str(target)})
+                self.assertEqual((code, report), (1, None), err)
+                self.assertIn("--max-ignored", err)
+                self.assertEqual(json.loads(target.read_text())[0]["outcome"], "invalid_input")
+                code, _, err = self.approve(2, self.shot(2, page(64, 48)), "--ignore", "0,0,64,48 all",
+                                            "--max-ignored", value)
+                self.assertEqual(code, 1, err)
+                self.assertIn("--max-ignored", err)
+
+    def test_an_entry_ignoring_everything_cannot_be_compared_with_any_setting(self):
+        self.approve(1, self.shot(1, page(64, 48)))
+        index = Path(self.root, ".clickthrough/baselines/index.yaml")
+        data = yaml.safe_load(index.read_text())
+        e = data["baselines"][0]
+        e["ignore"] = [{"x": 0, "y": 0, "width": 64, "height": 48, "reason": "everything"}]
+        e["record_sha256"] = visual.record_hash(e)
+        index.write_text(yaml.safe_dump(data))
+        self.shot(1, [bytes(64 * 4)] * 48)   # a completely different page
+        for extra in ((), ("--max-ignored", "0.5")):
+            with self.subTest(extra=extra):
+                code, report, _ = self.compare(*extra)
+                self.assertEqual((code, report["steps"][0]["verdict"]), (4, "cannot compare"))
+                self.assertIn("nothing meaningful would be compared", report["steps"][0]["reason"])
+
+
+class AcceptanceTests(Project):
+    """The owner's acceptance list, each end to end through the command line."""
+
+    def test_identical_passes_and_a_meaningful_change_fails_with_evidence(self):
+        self.approve(1, self.shot(1, page(64, 48)))
+        code, report, _ = self.compare()
+        self.assertEqual((code, report["steps"][0]["verdict"]), (0, "same"))
+        self.shot(1, page(64, 48, block=(10, 10, 8, 8)))
+        code, report, _ = self.compare()
+        step = report["steps"][0]
+        self.assertEqual((code, step["verdict"], step["changed_pixels"]), (4, "changed", 64))
+        self.assertEqual(step["regions"][0], {"x": 10, "y": 10, "width": 8, "height": 8})
+        self.assertTrue(Path(self.root, step["diff"]).is_file())
+        self.assertIn("CHANGED: 64 of 3072", report["assertions"][0]["observed"])
+
+    def test_missing_baseline_is_explicitly_unavailable(self):
+        self.shot(1, page(64, 48))
+        code, report, _ = self.compare()
+        self.assertEqual((code, report["steps"][0]["verdict"], report["assertions"][0]["passed"]),
+                         (4, "no baseline", False))
+        self.assertTrue(report["assertions"][0]["observed"].startswith("NO BASELINE"))
+
+    def test_a_corrupted_baseline_image_is_a_structured_refusal(self):
+        self.approve(1, self.shot(1, page(64, 48)))
+        index = Path(self.root, ".clickthrough/baselines/index.yaml")
+        data = yaml.safe_load(index.read_text())
+        image = Path(self.root, ".clickthrough/baselines/checkout/1-1280x800.png")
+        image.write_bytes(image.read_bytes()[:60])   # truncated; hashes recomputed so only decoding can catch it
+        e = data["baselines"][0]
+        e["sha256"] = visual.sha256(image.read_bytes())
+        e["record_sha256"] = visual.record_hash(e)
+        index.write_text(yaml.safe_dump(data))
+        code, report, err = self.compare()
+        self.assertNotIn("Traceback", err)
+        self.assertEqual((code, report["steps"][0]["verdict"]), (4, "cannot compare"))
+        self.assertEqual(report["assertions"][0]["outcome"], "cannot_compare")
+
+    def test_a_modified_approved_image_needs_renewed_approval(self):
+        self.approve(1, self.shot(1, page(64, 48)))
+        changed = encode(64, 48, page(64, 48, block=(0, 0, 4, 4)))
+        self.write(".clickthrough/baselines/checkout/1-1280x800.png", changed)
+        self.write(".clickthrough/runs/browser-1/checkout/step-1.png", changed)
+        code, report, _ = self.compare()
+        self.assertEqual((code, report["steps"][0]["verdict"]), (4, "cannot compare"))
+        self.assertIn("re-approve with --replace", report["steps"][0]["reason"])
+        self.assertEqual(self.approve(1, self.shot(1, page(64, 48, block=(0, 0, 4, 4))), "--replace")[0], 0)
+        self.assertEqual(self.compare()[0], 0)
+
+    def test_a_baseline_compared_with_itself_is_refused_by_any_path(self):
+        # Another letter case on a case-insensitive filesystem cannot be made here (Linux is case-sensitive;
+        # test_a_baseline_spelled_in_another_letter_case_is_still_refused runs where it can). The check is by
+        # file identity, which a hard link exercises the same way.
+        self.approve(1, self.shot(1, page(64, 48)))
+        baseline = Path(self.root, ".clickthrough/baselines/checkout/1-1280x800.png")
+        Path(self.root, "linked").symlink_to(baseline.parent.parent, target_is_directory=True)
+        Path(self.root, "alias.png").symlink_to(baseline)
+        os.link(baseline, Path(self.root, "hard.png"))
+        for path in (baseline, Path(self.root, ".clickthrough/runs/../baselines/checkout/1-1280x800.png"),
+                     Path(self.root, "linked/checkout/1-1280x800.png"), Path(self.root, "alias.png"),
+                     Path(self.root, "hard.png")):
+            with self.subTest(path=str(path)):
+                code, out, err = run(["compare", "--flow", "checkout", "--run", "browser-1", "--image",
+                                      f"1={path}"], self.root)
+                self.assertEqual((code, out), (1, ""), err)
+                self.assertIn("approved baseline", err)
+
+
+class IndexFuzzTests(Project):
+    """No index content, however malformed, ends in a traceback or a pass it did not earn."""
+
+    def test_random_index_shapes(self):
+        self.approve(1, self.shot(1, page(64, 48)))
+        index = Path(self.root, ".clickthrough/baselines/index.yaml")
+        good_text = index.read_text()
+        good = yaml.safe_load(good_text)
+        rng = random.Random(20261216)
+        fields = list(good["baselines"][0]) + ["source", "extra"]
+
+        def value(depth=0):
+            kind = rng.randrange(12 if depth < 3 else 9)
+            if kind == 9:
+                return [value(depth + 1) for _ in range(rng.randrange(4))]
+            if kind == 10:
+                return {rng.choice(fields + [1, None]): value(depth + 1) for _ in range(rng.randrange(5))}
+            if kind == 11:
+                return dict(good["baselines"][0], **{rng.choice(fields): value(depth + 1)})
+            return [None, True, 0, -1, 2 ** 70, 1.5, float("nan"), "",
+                    rng.choice(["x", "../x", "2026-13-45", "a" * 300])][kind]
+
+        def make():
+            shape = rng.randrange(6)
+            if shape == 0:
+                return yaml.safe_dump(value())
+            if shape == 1:
+                return json.dumps({"version": value(), "baselines": value()}, default=str)
+            if shape == 2:
+                e = dict(good["baselines"][0])
+                for _ in range(rng.randrange(1, 4)):
+                    k = rng.choice(fields)
+                    if rng.random() < 0.3:
+                        e.pop(k, None)
+                    else:
+                        e[k] = value(1)
+                return yaml.safe_dump({"version": 1, "baselines": [e]})
+            if shape == 3:
+                text = list(good_text)
+                for _ in range(rng.randrange(1, 6)):
+                    text[rng.randrange(len(text))] = rng.choice(":-[]{}'\"!&*#%@`|>\n\t 0a")
+                return "".join(text)
+            if shape == 4:
+                return bytes(rng.randrange(256) for _ in range(rng.randrange(1, 200))).decode("latin-1")
+            return yaml.safe_dump({"version": 1, "baselines": [value(1) for _ in range(rng.randrange(3))]})
+
+        target = Path(self.root, "assertions.json")
+        old = os.environ.get("CT_ASSERTIONS_FILE")
+        os.environ["CT_ASSERTIONS_FILE"] = str(target)
+        self.addCleanup(lambda: os.environ.pop("CT_ASSERTIONS_FILE") if old is None
+                        else os.environ.__setitem__("CT_ASSERTIONS_FILE", old))
+        import contextlib
+        import io
+        codes = {}
+        for n in range(400):
+            text = make()
+            index.write_text(text, encoding="utf-8", errors="surrogateescape")
+            target.unlink(missing_ok=True)
+            out, err = io.StringIO(), io.StringIO()
+            with self.subTest(n=n, text=text[:200]):
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    code = visual.main(["--root", self.root, "compare", "--flow", "checkout", "--run", "browser-1"])
+                self.assertIn(code, (0, 1, 4))
+                codes[code] = codes.get(code, 0) + 1
+                recorded = json.loads(target.read_text())
+                if code == 1:
+                    self.assertIn("error", json.loads(err.getvalue().strip().splitlines()[-1]))
+                    self.assertEqual(recorded[-1]["outcome"], "invalid_input")
+                if code == 0:
+                    self.assertEqual(yaml.safe_load(text), good)   # only the approved entry itself passes
+                else:
+                    self.assertFalse(any(r["passed"] for r in recorded))
+        self.assertGreater(codes.get(1, 0), 200, codes)   # most shapes are refused as invalid input
+        self.assertGreater(codes.get(4, 0), 0, codes)     # and some kept their shape but broke the record hash
 
 
 class LargePageTests(unittest.TestCase):

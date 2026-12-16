@@ -150,6 +150,10 @@ for another tree, and `ct-check.py --json` adds `product_sha256` and `commit`.
 `ct-visual.py` decides on pixel counts, `ct-applicable.py` says "cannot tell"
 unless it can positively classify a repository as having no interface, and
 `ct-adopt.py` records failures outside test cases.
+`ct-visual.py` validates every baseline index entry before comparing (hashes,
+dimensions, date, approver, ignore regions inside the image, no unknown fields
+or letter-case duplicates) and refuses a baseline image linked out of the
+baselines folder; `--max-ignored` can no longer be raised above 0.5.
 
 The installer recovers from a stale lock, follows a symlinked rules file inside
 the project, rewrites old test paths during migration, and stops when both old
