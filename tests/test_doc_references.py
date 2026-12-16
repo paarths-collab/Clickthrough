@@ -39,7 +39,7 @@ def installed_templates():
     text = (ROOT / "install.sh").read_text(encoding="utf-8")
     names = set()
     for line in text.splitlines():
-        if line.startswith("cp ") and line.rstrip().endswith('"$ct/templates/"'):
+        if line.startswith("put .clickthrough/templates/ "):
             names.update(re.findall(r'"\$pack/(?:docs|templates)/([\w.-]+)"', line))
     return names
 

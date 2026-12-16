@@ -10,6 +10,7 @@ from pathlib import Path, PurePosixPath
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import uuid
@@ -343,8 +344,9 @@ def migrate_registry_paths(root, registry, renamed):
 
 def run_transaction(pack, target, root):
     """Run install.sh in its own process group, so an interrupt stops all of it before rollback."""
+    # install.sh copies through this script (put), with the interpreter running it now.
     process = subprocess.Popen(['bash', str(pack / 'install.sh'), target, str(root), '--transaction'],
-                               start_new_session=True)
+                               start_new_session=True, env={**os.environ, 'CT_INSTALL_PYTHON': sys.executable})
     try:
         return process.wait()
     except BaseException:
@@ -371,6 +373,158 @@ def rollback(root, backup, paths, existed, migrations):
             shutil.copytree(src, dst, symlinks=True) if src.is_dir() else shutil.copy2(src, dst)
 
 
+# Folders install.sh fills: every file in them may be written, so none of them may hold a symlink.
+WRITTEN_TREES = ['.clickthrough/bin', '.clickthrough/templates', '.clickthrough/sandbox']
+# Other paths install.sh, or this script, creates, writes or appends to.
+WRITTEN_PATHS = ['.clickthrough/runs/.registry.lock', '.clickthrough/browser-requirements.txt',
+                 '.clickthrough/guide.md', '.clickthrough/flows.yaml', '.clickthrough/tool-gaps.md',
+                 '.clickthrough/bugs.yaml', '.clickthrough/coverage.yaml', 'clickthrough-tests/.gitattributes',
+                 '.clickthrough-backups', '.gitignore', '.gitignore.ct-tmp']
+
+
+def refuse_link(name, why):
+    raise ValueError('refusing to install: %s %s. The installer never writes through a symlink, so it cannot change '
+                     'a file outside the project; replace the link with a regular file or folder, or remove it, '
+                     'then rerun. No files changed' % (name, why))
+
+
+def check_destinations(root, pack, target, rule_files):
+    """Refuse, before any change, when a path the install writes has a symlink in it or resolves outside root.
+
+    Sweep N03: cp, mkdir -p and >> follow links, so a link at bin/<tool>.py, sandbox/, a skill file or any
+    folder above them would make the install overwrite files outside the project."""
+    names = list(WRITTEN_PATHS)
+    trees = list(WRITTEN_TREES)
+    for mode, directory in [('claude', '.claude/skills'), ('codex', '.agents/skills')]:
+        if target == 'both' or target == mode or (target == 'cursor' and mode == 'codex'):
+            trees.extend('%s/%s' % (directory, skill.name) for skill in (pack / 'skills').iterdir() if skill.is_dir())
+    names.extend(name + '.ct-tmp' for name in rule_files)
+    names.extend(trees)
+    # A folder from before the rename becomes the new one: its contents are written too.
+    for old, new in RENAMES:
+        names.extend(old + name[len(new):] for name in list(names) if name.startswith(new + '/'))
+        trees.extend(old + name[len(new):] for name in list(trees) if name.startswith(new + '/'))
+    for name in names:
+        path = root / name
+        for part in [*reversed(path.relative_to(root).parents), path.relative_to(root)]:
+            if part != Path('.') and (root / part).is_symlink():
+                refuse_link(part.as_posix(), 'is a symlink, and the install writes %s' % name)
+        if os.path.lexists(path) and not Path(os.path.realpath(path)).is_relative_to(root):
+            refuse_link(name, 'resolves outside the project')
+    for name in trees:
+        top = root / name
+        if not top.is_dir():
+            continue
+        for directory, dirs, files in os.walk(top):
+            for entry in dirs + files:
+                if os.path.islink(os.path.join(directory, entry)):
+                    found = Path(directory, entry).relative_to(root).as_posix()
+                    refuse_link(found, 'is a symlink inside %s/, which the install fills' % name)
+
+
+def put(project, destination, sources):
+    """Copy sources into the project without following a symlink anywhere on the way.
+
+    `destination` is relative to `project`. Ending in `/` it is a folder (created as needed) that receives
+    each source under its own name, folders recursively and merged like `cp -R`; otherwise it is the one
+    file to write. Each file goes to a new temporary file in its folder and is renamed over the old one,
+    which keeps a regular file's mode; a symlink or folder in the way is refused."""
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    umask = os.umask(0)
+    os.umask(umask)
+
+    def open_folder(fd, parts, shown):
+        """The folder parts[] below fd, created as needed; the caller closes the result unless it is fd."""
+        start = fd
+        for part in parts:
+            try:
+                os.mkdir(part, 0o777, dir_fd=fd)
+            except FileExistsError:
+                pass
+            try:
+                child = os.open(part, flags, dir_fd=fd)
+            except OSError as exc:
+                if fd != start:
+                    os.close(fd)
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR, errno.EMLINK):
+                    raise ValueError('refusing to write %s: %s is a symlink or not a folder' % (destination, shown + part))
+                raise
+            if fd != start:
+                os.close(fd)
+            fd, shown = child, shown + part + '/'
+        return fd, shown
+
+    def put_file(fd, name, source, shown):
+        try:
+            current = os.stat(name, dir_fd=fd, follow_symlinks=False)
+        except FileNotFoundError:
+            current = None
+        if current is not None and not stat.S_ISREG(current.st_mode):
+            raise ValueError('refusing to write %s%s: it is a %s' % (
+                shown, name, 'symlink' if stat.S_ISLNK(current.st_mode) else 'folder or special file'))
+        if current is None:  # A new file gets the source's mode, as cp gives it; a pipe's text gets 0666.
+            source_mode = os.stat(source).st_mode
+            mode = (source_mode if stat.S_ISREG(source_mode) else 0o666) & ~umask
+        else:
+            mode = current.st_mode
+        tmp = '.%s.ct-%s' % (name, uuid.uuid4().hex)
+        out = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=fd)
+        try:
+            with open(source, 'rb') as stream, os.fdopen(out, 'wb') as target:
+                shutil.copyfileobj(stream, target)
+                os.fchmod(target.fileno(), stat.S_IMODE(mode))
+            os.replace(tmp, name, src_dir_fd=fd, dst_dir_fd=fd)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp, dir_fd=fd)
+            raise
+
+    def put_tree(fd, source, shown):
+        for entry in sorted(os.listdir(source)):
+            path = os.path.join(source, entry)
+            if os.path.isdir(path) and not os.path.islink(path):
+                child, child_shown = open_folder(fd, [entry], shown)
+                try:
+                    put_tree(child, path, child_shown)
+                finally:
+                    os.close(child)
+            else:
+                put_file(fd, entry, path, shown)
+
+    top = os.open(project, flags)
+    try:
+        parts = [p for p in destination.split('/') if p and p != '.']
+        if '..' in parts:
+            raise ValueError('refusing to write %s: it leaves the project' % destination)
+        if destination.endswith('/'):
+            fd, shown = open_folder(top, parts, '')
+            try:
+                for source in sources:
+                    name = os.path.basename(source.rstrip('/'))
+                    if os.path.isdir(source):
+                        child, child_shown = open_folder(fd, [name], shown)
+                        try:
+                            put_tree(child, source, child_shown)
+                        finally:
+                            os.close(child)
+                    else:
+                        put_file(fd, name, source, shown)
+            finally:
+                if fd != top:
+                    os.close(fd)
+        else:
+            if len(sources) != 1 or not parts:
+                raise ValueError('put: one source for a file destination')
+            fd, shown = open_folder(top, parts[:-1], '')
+            try:
+                put_file(fd, parts[-1], sources[0], shown)
+            finally:
+                if fd != top:
+                    os.close(fd)
+    finally:
+        os.close(top)
+
+
 def install(target, root, pack, with_hook=False, with_mcp=False):
     paths = ['.gitignore', '.clickthrough/bin', '.clickthrough/templates', '.clickthrough/guide.md',
              '.clickthrough/flows.yaml', '.clickthrough/bugs.yaml', '.clickthrough/tool-gaps.md', '.clickthrough/coverage.yaml']
@@ -391,7 +545,8 @@ def install(target, root, pack, with_hook=False, with_mcp=False):
     for name in paths:
         path = root / name
         if any(p.is_symlink() for p in [path, *path.parents] if p != root and p.is_relative_to(root)):
-            raise ValueError(f'refusing symlink in managed path: {name}')
+            raise ValueError(f'refusing symlink in managed path: {name}. No files changed')
+    check_destinations(root, pack, target, rule_files)
     for name in rule_files:
         path = root / name
         if not path.exists():
@@ -475,6 +630,12 @@ def install(target, root, pack, with_hook=False, with_mcp=False):
 
 
 if __name__ == '__main__':
+    if sys.argv[1:2] == ['--put']:  # install.sh's copy step: --put PROJECT DESTINATION SOURCE...
+        try:
+            put(sys.argv[2], sys.argv[3], sys.argv[4:])
+        except (ValueError, OSError, IndexError) as exc:
+            sys.exit('Install error: ' + str(exc))
+        sys.exit(0)
     signal.signal(signal.SIGTERM, stop)
     try:
         main()

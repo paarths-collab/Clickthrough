@@ -20,6 +20,14 @@ inside the project, the installer edits (and backs up) that file and leaves the
 link as it is; a link that points outside the project or at nothing is refused
 before anything changes.
 
+Any other symlink on a path the installer writes is refused before anything
+changes: inside `.clickthrough/bin/`, `templates/` or `sandbox/`, inside an
+installed skill folder, at `browser-requirements.txt`, `guide.md`, `runs/`,
+`clickthrough-tests/`, `.clickthrough-backups/` or `.gitignore`, or at any
+folder above them. Every file is copied to a temporary file and renamed into
+place, so a link is replaced or refused, never written through, and the
+installer cannot change a file outside the project.
+
 `new-run.sh` and `ct-new-run.py` start the run in the nearest folder, from the
 current one upward, that contains `.clickthrough/`. Pass `--project` to choose
 another.
