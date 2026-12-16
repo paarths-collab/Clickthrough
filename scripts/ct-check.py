@@ -713,9 +713,25 @@ def ledger_rewritten(root):
                 "git config --global --add safe.directory PATH) and check again")
     head = git("rev-parse", "--verify", "--quiet", "HEAD^{commit}")
     if head.returncode:
-        if not in_repo or (head.returncode == 1 and not head.stderr.strip()):
-            return None  # not a repository, or no commit yet
-        return refused(head)
+        if not in_repo:
+            return None  # not a repository
+        if head.returncode != 1 or head.stderr.strip():
+            return refused(head)
+        # git answers a silent "no" both for a repository with no commit yet and for a damaged one (a branch ref
+        # holding garbage or zeros, a lost object store). Only a HEAD naming a branch in a repository where no ref
+        # names any commit is "no commit yet".
+        branch = git("symbolic-ref", "-q", "HEAD")
+        if branch.returncode:
+            return refused(branch)
+        commits = git("rev-list", "-n1", "--all")
+        if commits.returncode or commits.stderr.strip():
+            return refused(commits)
+        if commits.stdout.strip():
+            return (f"{LEDGER} cannot be compared with the last commit: HEAD names "
+                    f"{branch.stdout.decode('utf-8', 'replace').strip()}, which has no commit, while the repository "
+                    "has commits, so a removed or changed committed line would not be seen. Check out the branch "
+                    "whose ledger this is and check again")
+        return None  # no commit yet
     listed = git("ls-tree", "--name-only", "HEAD", "--", LEDGER)
     if listed.returncode:
         return refused(listed)

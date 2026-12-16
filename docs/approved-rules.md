@@ -277,9 +277,12 @@ flows, that record stands in for them and the gate only warns. When
 the last commit holds the ledger, the ledger on disk must be that file plus new
 lines, compared line by line (so a CRLF checkout reads the same), whatever the
 Git index says. Inside a Git repository git must answer: when it refuses (a
-checkout owned by another user that git does not trust, a damaged repository)
-the ledger cannot be compared, which is an error and CANNOT TELL, not a pass;
-outside a repository, or before the first commit, nothing is compared. A
+checkout owned by another user that git does not trust, a damaged repository
+such as a branch ref holding garbage or a lost object store), or when HEAD is a
+branch with no commit while other refs have commits (an orphan branch), the
+ledger cannot be compared, which is an error and CANNOT TELL, not a pass;
+outside a repository, or before the first commit (no ref names any commit),
+nothing is compared. A
 rewrite that was itself committed is
 caught only by `ct-guard.py` against a trusted base. The guard keeps
 `.clickthrough/history.jsonl` append-only by default (new lines at its end pass,

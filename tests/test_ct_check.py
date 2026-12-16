@@ -3013,6 +3013,35 @@ class GitRefusalLedgerTest(unittest.TestCase):
         self.assertIn("ERROR .clickthrough/history.jsonl cannot be compared with the last commit: git refused", out)
         self.assertEqual(self.verdict(out), "CANNOT TELL (fix the errors above first)")
 
+    def test_a_damaged_repository_answering_silently_is_not_read_as_no_commit_yet(self):
+        """git answers `rev-parse --verify --quiet HEAD` with a silent exit 1 both before the first commit and when
+        the branch ref holds garbage or zeros or the object store is gone; an orphan branch has no commit either."""
+        def branch_ref(root):
+            name = subprocess.run(["git", "symbolic-ref", "HEAD"], cwd=root, capture_output=True, text=True,
+                                  check=True).stdout.strip()
+            return root / ".git" / name
+
+        def garbage_ref(root):
+            branch_ref(root).write_text("zzz\n")
+
+        def zero_ref(root):
+            branch_ref(root).write_text("0" * 40 + "\n")
+
+        def no_objects(root):
+            for folder in (root / ".git/objects").iterdir():
+                if len(folder.name) == 2:
+                    shutil.rmtree(folder)
+
+        def orphan(root):
+            subprocess.run(["git", "checkout", "-q", "--orphan", "other"], cwd=root, check=True)
+        for hook in (garbage_ref, zero_ref, no_objects, orphan):
+            with self.subTest(hook.__name__):
+                code, out = self.run_check(BASE, mutate=self.emptied_after_commit(hook),
+                                           extra_args=("--require-ready",))
+                self.assertNotEqual(code, 0, out)
+                self.assertIn("ERROR .clickthrough/history.jsonl cannot be compared with the last commit", out)
+                self.assertEqual(self.verdict(out), "CANNOT TELL (fix the errors above first)")
+
     @unittest.skipUnless(hasattr(os, "geteuid") and os.geteuid() == 0 and shutil.which("chown"),
                          "needs root to give the checkout another owner")
     def test_a_checkout_git_does_not_trust_is_not_read_as_no_committed_ledger(self):
