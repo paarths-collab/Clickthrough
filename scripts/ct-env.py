@@ -259,7 +259,7 @@ def value_hosts(value):
             elif ipv6_literal(part):
                 hosts.append(part)
             elif not (part.isdigit() and index and item in ports_allowed):
-                hosts.append(re.sub(r':\d*$', '', part).rstrip('.'))
+                hosts.append(re.sub(r':[^:]*$' if part.count(':') == 1 else r':\d*$', '', part).rstrip('.'))
     embedded = EMBEDDED_JDBC.fullmatch(value) and not re.search(r'(?i)://|@|\b' + DSN_KEYS + r'\s*=', value)
     if not any(hosts) and HOST_SHAPED.search(value) and not embedded and not re.fullmatch(r'(?:[a-z][a-z0-9+.-]*:)+//(?:[^@/?#]*@)?(?:[/?#].*)?',
                                                                          value, re.I | re.S):
@@ -349,6 +349,20 @@ def loopback_host(host):
 # names. Hosts it reaches through a script in another language, a file it reads or a variable it expands are not seen.
 
 UNREADABLE = '\x00'  # stands for text only the shell knows: a command substitution
+UNRESOLVED = UNREADABLE + 'unresolved '  # an expansion whose value this check cannot know: never local
+SPLIT = '\x01'  # where bash splits the unquoted value of a known variable into words
+# Shell parameters whose value cannot name a host (numbers, flags, bash's own version and counters, the working
+# directory), with a value of the same kind. $1..$9, $@ and $* are not among them: they are never resolved.
+SHELL_KNOWN = {'?': '0', '#': '0', '$': '0', '!': '0', '-': 'hB', '0': 'bash', 'BASH_VERSION': '5.2.0(1)-release',
+               'BASHPID': '0', 'PPID': '0', 'UID': '0', 'EUID': '0', 'RANDOM': '0', 'SECONDS': '0', 'LINENO': '0',
+               'SHLVL': '1', 'PWD': '/project', 'OLDPWD': '/project'}
+# Variables ct-env itself gives some data commands, with a value of the same kind (a local folder, a time, an id).
+STEP_KNOWN = {'CT_SNAPSHOT_DIR': '/project/.clickthrough/snapshots/x/data', 'CT_CLOCK_TO': '2030-01-01T00:00:00Z',
+              'CT_PERSONA': 'persona'}
+# How $NAME is read during one scan: known maps a name to its value in the step's environment (None: unset there);
+# unresolved collects the expansions whose value is not known, or is None when they are read as empty instead
+# (the second reading of an argument array, which no shell expands).
+_EXPANSION = {'known': {}, 'unresolved': None}
 SHELLS = frozenset({'sh', 'bash', 'zsh', 'dash', 'ksh', 'mksh', 'ash', 'fish', 'su', 'runuser', 'flock'})
 # Client programs whose own short option names the server: mysql -h db, mysql -hdb, sqlcmd -S db.
 SHORT_HOST_OPTION = {
@@ -421,8 +435,12 @@ SSH_VALUE_OPTIONS = frozenset('bcDEeFiJLlmOoPpQRSWwBI')  # ssh, scp, sftp: the o
 HOST_FLAG = re.compile(r'(?i)--?[a-z0-9_-]*(?:host|hostname|hostaddr|server)')  # long forms; -H is often a header
 HOST_NAME = re.compile(r'(?i)[A-Za-z_][A-Za-z0-9_]*(?:host|hostname|hostaddr|server|_addr)')
 SIMPLE_HOST = re.compile(r'(?i)\[[0-9a-f:.%]+\](?::\d+)?|[a-z0-9_.-]+(?::\d+)?')
+# A value may be quoted, as libpq and ADO.NET allow: host='db.example.com', Server="db.example.com".
 DSN_IN_TEXT = re.compile(r'(?i)(?:^|[\s;\'"(,=])' + DSN_KEYS +
-                         r'\s*=\s*([^;\'"\s]*)')
+                         r'\s*=\s*(?:\'((?:[^\'\\]|\\.)*)\'|"([^"]*)"|([^;\'"\s]*))')
+# A URL whose scheme is missing (://api.example.com/x, :/api.example.com/x): what a scheme from an empty variable
+# leaves. curl still connects to the host after it.
+NO_SCHEME = re.compile(r'(?:-{0,2}[A-Za-z_][A-Za-z0-9_-]*\+?=)?:/+')
 SOCAT_ADDRESS = re.compile(r'(?i)(tcp[46]?|tcp[46]?-connect|openssl|openssl-connect|ssl|udp[46]?|udp[46]?-connect|'
                            r'udp[46]?-sendto|sctp[46]?|sctp[46]?-connect|proxy|proxy-connect|socks4a?|socks5|'
                            r'exec|system):(.*)', re.S)
@@ -468,8 +486,26 @@ def _ansi_c(text):
         return UNREADABLE
 
 
+def _unresolved(token):
+    """What an expansion whose value is not known stands for: recorded and never local, or empty when read as such."""
+    if _EXPANSION['unresolved'] is None:
+        return ''
+    _EXPANSION['unresolved'].append(token)
+    return UNREADABLE
+
+
+def _parameter(name):
+    """(known, value) of a shell parameter in the step's environment; value None when it is unset there."""
+    if name in SHELL_KNOWN:
+        return True, SHELL_KNOWN[name]
+    known = _EXPANSION['known']
+    return (True, known[name]) if name in known else (False, None)
+
+
 def _dollar(text, i, nested):
-    """(index after the expansion at text[i] == '$', what it stands for here)."""
+    """(index after the expansion at text[i] == '$', what it stands for here). A variable is replaced by its value
+    when the step's environment fixes it (a run.env name, ct-env's own CT_ names, the base names, bash's counters);
+    any other variable, a positional parameter, $(...) and $((...)) are unresolved (see _unresolved)."""
     n = len(text)
     nxt = text[i + 1:i + 2]
     if nxt == "'":  # $'...' with C escapes
@@ -480,23 +516,32 @@ def _dollar(text, i, nested):
     if nxt == '"':
         return _double_quoted(text, i + 2, nested)
     if text.startswith('$((', i):
-        return min(_closing(text, i + 3, '(', ')') + 2, n), '0'
+        return min(_closing(text, i + 3, '(', ')') + 2, n), _unresolved('$((...))')
     if nxt == '(':
         j = _closing(text, i + 2, '(', ')')
         nested.append(text[i + 2:j])
-        return j + 1, UNREADABLE
+        return j + 1, _unresolved('$(...)')
     if nxt == '{':
         j = _closing(text, i + 2, '{', '}')
         body = text[i + 2:j]
-        match = re.match(r'#?(?:[A-Za-z_][A-Za-z0-9_]*|[0-9]+|[@*#?$!-])(?:\[[^]]*\])?', body)
-        rest = body[match.end():] if match else body
-        op = re.match(r':?[-=+]', rest)
-        if op:  # ${NAME:-default}, ${NAME:=default}, ${NAME:+alternate}: taken as used
-            return j + 1, ' '.join(w for cmd in _shell_read(rest[op.end():], nested, [])[0] for w in cmd)
-        return j + 1, ''
+        match = re.fullmatch(r'([A-Za-z_][A-Za-z0-9_]*|[0-9]+|[@*#?$!-])(?:(:?)([-+])(.*))?', body, re.S)
+        if not match:  # ${#NAME}, ${!NAME}, ${NAME/x/y}, ${NAME:=x}, ${NAME[0]}: not worked out here
+            name = re.match(r'[#!]?([A-Za-z_][A-Za-z0-9_]*|[0-9]+|[@*#?$!-])?', body).group(1)
+            return j + 1, _unresolved('$' + name if name else '${...}')
+        name, colon, kind, word = match.groups()
+        known, value = _parameter(name)
+        if not known:
+            return j + 1, _unresolved('$' + name)
+        if kind is None:
+            return j + 1, value or ''
+        empty = value is None or (colon == ':' and value == '')
+        if (kind == '-') == empty:  # ${NAME:-default} when empty, ${NAME:+alternate} when set
+            return j + 1, ' '.join(w for cmd in _shell_read(word, nested, [])[0] for w in cmd)
+        return j + 1, value if kind == '-' else ''
     match = re.match(r'[A-Za-z_][A-Za-z0-9_]*|[0-9@*#?$!-]', text[i + 1:])
     if match:
-        return i + 1 + match.end(), ''
+        known, value = _parameter(match.group())
+        return i + 1 + match.end(), (value or '') if known else _unresolved('$' + match.group())
     return i + 1, '$'
 
 
@@ -517,7 +562,7 @@ def _double_quoted(text, i, nested):
             j = text.find('`', i + 1)
             j = n if j < 0 else j
             nested.append(text[i + 1:j])
-            out.append(UNREADABLE)
+            out.append(_unresolved('`...`'))
             i = j + 1
         else:
             out.append(c)
@@ -528,18 +573,24 @@ def _double_quoted(text, i, nested):
 def _shell_read(text, nested, data):
     """Simple commands of a bash script as lists of words. Scripts inside $(...), `...`, <(...) and here-documents
     read by a shell go to nested; other here-document bodies go to data."""
-    commands, words, word, in_word = [], [], [], False
+    commands, words, word, in_word, literal = [], [], [], False, False
     heredocs, drop_next, i, n = [], False, 0, len(text)
     piped = set()  # indexes of commands whose output a | sends to the next command
 
     def end_word():
-        nonlocal word, in_word, drop_next
+        nonlocal word, in_word, drop_next, literal
         if in_word:
             text_word = ''.join(word)
-            if not drop_next or text_word.startswith(('/dev/tcp/', '/dev/udp/')):
-                words.append(text_word)  # bash's > /dev/tcp/host/port connects: kept to be read
+            # An unquoted expansion is split into words at whitespace, and one that leaves nothing, unquoted,
+            # is no word at all: mysql -h $EMPTY db.example.com is mysql -h db.example.com.
+            pieces = [p for p in text_word.split(SPLIT) if p] if SPLIT in text_word else [text_word]
+            if text_word == '' and not literal:
+                pieces = []
+            for k, piece in enumerate(pieces):
+                if k or not drop_next or piece.startswith(('/dev/tcp/', '/dev/udp/')):
+                    words.append(piece)  # bash's > /dev/tcp/host/port connects: kept to be read
             drop_next = False
-        word, in_word = [], False
+        word, in_word, literal = [], False, False
 
     def shell_reads(index):
         """A here-document of commands[index] is a script when a shell is any word of that command (bash <<EOF,
@@ -563,26 +614,28 @@ def _shell_read(text, nested, data):
         if c == '\\':
             if text[i + 1:i + 2] != '\n':
                 word.append(text[i + 1:i + 2])
-                in_word = True
+                in_word = literal = True
             i += 2
         elif c == "'":
             j = text.find("'", i + 1)
             j = n if j < 0 else j
             word.append(text[i + 1:j])
-            in_word, i = True, j + 1
+            in_word, literal, i = True, True, j + 1
         elif c == '"':
             i, part = _double_quoted(text, i + 1, nested)
             word.append(part)
-            in_word = True
+            in_word = literal = True
         elif c == '$':
+            quoted = text[i + 1:i + 2] in ('"', "'")
             i, part = _dollar(text, i, nested)
-            word.append(part)
+            word.append(part if quoted or part == '$' else re.sub(r'[ \t\n]+', SPLIT, part))
             in_word = True
+            literal = literal or quoted or part == '$'
         elif c == '`':
             j = text.find('`', i + 1)
             j = n if j < 0 else j
             nested.append(text[i + 1:j])
-            word.append(UNREADABLE)
+            word.append(_unresolved('`...`'))
             in_word, i = True, j + 1
         elif c == '#' and not in_word:
             j = text.find('\n', i)
@@ -641,7 +694,7 @@ def _shell_read(text, nested, data):
             i += 1
         else:
             word.append(c)
-            in_word = True
+            in_word = literal = True
             i += 1
     end_command()
     return commands, nested, data
@@ -700,19 +753,24 @@ def _host_like(value, destination=False):
     return len(labels) > 1 and labels[-1].isalpha() and labels[-1].lower() not in FILE_EXTENSIONS
 
 
-def _address(word, port_only=False):
+def _address(word, port_only=False, httpie=False):
     """The host of an operand of a network client: scheme://host/... (also with a malformed authority such as
-    http:///host/x), [user[:password]@]host[:port][/path], or none. port_only: a bare number is a port here
-    (nc -l 8080, nc host 6379), not an integer address."""
+    http:///host/x, or no scheme at all, ://host/x), [user[:password]@]host[:port][/path] (an empty user too:
+    @host/x), or none. port_only: a bare number is a port here (nc -l 8080, nc host 6379), not an integer address.
+    httpie: :3000/path is httpie's shorthand for localhost."""
     if URL_START.match(word) or WEB_ODD_URL.match(word):
         return value_hosts(word)
     if re.match(r'(?i)file:', word):
         return []  # a local file
-    if word.startswith('@') or word == '-':
-        return []  # a file (@data.json), stdin
+    if word == '-':
+        return []  # stdin
     spec = re.split(r'[/?#]', word, maxsplit=1)[0].rpartition('@')[2]
-    if spec.startswith(':') and re.fullmatch(r':\d*', spec):
+    if httpie and re.fullmatch(r':\d*', spec) and not re.match(r':/', word):
         return ['localhost']  # httpie's :3000/path
+    if re.match(r':/', word):
+        return value_hosts('http://' + word.lstrip(':/')) or [CANNOT_READ]
+    if spec.startswith(':'):
+        return [CANNOT_READ]  # :3000/x for any other client: no host this check can read
     if not spec or (spec.isdigit() and port_only and not numeric_ipv4(spec)):
         return []  # a port
     if ipv6_literal(word):
@@ -774,7 +832,7 @@ def _network_hosts(tool, words, found):
             if tool not in ('grpcurl',):
                 found += [(h, False) for h in _address(word, port_only=True) if _dotted_host(h) or numeric_ipv4(h)]
             continue
-        found += [(h, False) for h in _address(word, port_only=listen)]
+        found += [(h, False) for h in _address(word, port_only=listen, httpie=operands == 'httpie')]
 
 
 def _ssh_option(option, found, depth):
@@ -893,6 +951,11 @@ def _literal_hosts(text):
     return hosts
 
 
+def _dsn_values(text):
+    """The host values of the key=value connection strings in text, quoted or not."""
+    return [next(g for g in m.groups() if g is not None) for m in DSN_IN_TEXT.finditer(text)]
+
+
 def _psql_connect(text):
     """Hosts of psql's \\c (\\connect) meta-command: \\c dbname user host port, or \\c with a connection string."""
     hosts = []
@@ -986,11 +1049,14 @@ def _scan_words(words, found, depth):
         if not spaced:
             for match in URL_START.finditer(word):
                 found += [(h, False) for h in value_hosts(word[match.start():])]
+            match = NO_SCHEME.match(word)
+            if match:  # ./seed ://db.example.com:5432/x, --url=://...: a scheme that was an empty variable
+                found += [(h, False) for h in value_hosts('http://' + word[match.end():]) or [CANNOT_READ]]
         else:
             lead = re.match(r'(?:-{0,2}[A-Za-z_][A-Za-z0-9_-]*\+?=)?', word).end()
             if URL_START.match(word, lead) or re.match(r'(?i)jdbc:', word[lead:]):
                 found += [(h, False) for h in value_hosts(word[lead:])]
-        found += [(h, False) for m in DSN_IN_TEXT.finditer(word) for h in option_hosts(m.group(1))]
+        found += [(h, False) for value in _dsn_values(word) for h in option_hosts(value)]
         if eq and (HOST_FLAG.fullmatch(name) or HOST_NAME.fullmatch(name)):
             found += [(h, False) for h in option_hosts(rest)]
         elif HOST_FLAG.fullmatch(word) and word != '-h' and nxt is not None:
@@ -1070,13 +1136,13 @@ def _scan_script(text, found, depth=0):
     for script in nested:
         _scan_script(script, found, depth + 1)
     for body in data:  # a here-document a client reads (psql <<SQL): only connection strings and \c in it count
-        found += [(h, False) for m in DSN_IN_TEXT.finditer(body) for h in option_hosts(m.group(1))]
+        found += [(h, False) for value in _dsn_values(body) for h in option_hosts(value)]
         found += [(h, False) for h in _psql_connect(body)]
 
 
 def _expand_variables(word):
-    """An argument-array element with $NAME, ${NAME} and ${NAME:-default} expanded as a shell would: the array is
-    run without a shell, but the same text must not hide a host either way."""
+    """An argument-array element with $NAME, ${NAME} and ${NAME:-default} expanded as a shell would, an unknown
+    variable as empty: the array is run without a shell, but the same text must not hide a host either way."""
     out, i, nested = [], 0, []
     while i < len(word):
         if word[i] == '$':
@@ -1088,18 +1154,55 @@ def _expand_variables(word):
     return ''.join(out)
 
 
-def command_hosts(value):
-    """[(host, loopback_only)] a run: command names. loopback_only marks where ssh and its family connect."""
-    found = []
-    if isinstance(value, str):
-        _scan_script(value, found)
-    elif isinstance(value, list):
-        _scan_words([_expand_variables(x) if '$' in x else x for x in value if isinstance(x, str)], found, 0)
+def step_variables(run, env):
+    """The values a data step's environment gives variables: ct-env's own CT_ names, and the child environment
+    (the base names and the run.env names); a base or run.env name that is not set there is unset (None)."""
+    names = [n for n in (run.get('env') if isinstance(run.get('env'), list) else []) if isinstance(n, str)]
+    return {**STEP_KNOWN, **dict.fromkeys(BASE_ENV + tuple(names)), **(env or {})}
+
+
+def command_hosts(value, known=None):
+    """[(host, loopback_only)] a run: command names. loopback_only marks where ssh and its family connect.
+    known: variable values as in step_variables. A string runs through bash, so every expansion in it whose value
+    is not known (a variable not in known, $1, $@, $(...), `...`, $((...))) is an entry UNRESOLVED + the expansion,
+    never local. An argument array is not expanded by anything: it is read as written, and again with known
+    variables expanded and unknown ones empty; a script in it handed to a shell (sh -c '...') is read as a string."""
+    found, unresolved, saved = [], [], dict(_EXPANSION)
+    text = value if isinstance(value, str) else ' '.join(x for x in value if isinstance(x, str)) if isinstance(value, list) else ''
+    # A known name that the command itself may set (H=..., read H, for H in, export H+=...) is not known: any word
+    # naming it, other than an expansion of it, makes its value unknown.
+    known = {k: v for k, v in (known or {}).items() if not re.search(r'(?<![$\w{])' + re.escape(k) + r'(?!\w)', text)}
+    _EXPANSION.update(known=known, unresolved=unresolved)
+    try:
+        if isinstance(value, str):
+            _scan_script(value, found)
+        elif isinstance(value, list):
+            words = [x for x in value if isinstance(x, str)]
+            _scan_words(words, found, 0)
+            if any('$' in x for x in words):
+                _EXPANSION['unresolved'] = None
+                _scan_words([_expand_variables(x) if '$' in x else x for x in words], found, 0)
+    finally:
+        _EXPANSION.update(saved)
+    found += [(UNRESOLVED + token, False) for token in dict.fromkeys(unresolved)]
     return [(re.sub(r':\d*$', '', h) if not h.startswith('[') and h.count(':') == 1 else h, strict) for h, strict in found]
 
 
-def command_is_local(value):
-    return all(UNREADABLE not in h and (loopback_host(h) if strict else local_host(h)) for h, strict in command_hosts(value))
+def unresolved_expansions(value, known=None):
+    """The expansions in a data command whose value this check cannot know, such as $NAME or $(...), in order."""
+    return [h[len(UNRESOLVED):] for h, _ in command_hosts(value, known) if h.startswith(UNRESOLVED)]
+
+
+def command_is_local(value, known=None):
+    return all(UNREADABLE not in h and (loopback_host(h) if strict else local_host(h))
+               for h, strict in command_hosts(value, known))
+
+
+def env_value_hosts(name, value):
+    """Hosts of a run.env value, read the same way as the inline assignment NAME=value in a data command: a
+    host variable (NAME ends in HOST, HOSTNAME, HOSTADDR, SERVER or _ADDR) as the value of a host option, so an
+    integer or short dotted address (PGHOST=167772165, PGHOST=10.1) is read there too; any other as value_hosts."""
+    return option_hosts(value) if HOST_NAME.fullmatch(name) else value_hosts(value)
 
 
 def data_commands(run, args):
@@ -1133,17 +1236,27 @@ def check_data_step(entry, name, run, args, env=None, passed=()):
     if entry.get('read_only') not in (None, False):
         raise EnvError(f'refusing {what}: target {name} is marked read_only, and {what} changes data')
     commands = [(label, value) for label, value in commands if value not in (None, '', [])]
-    production = [label for label, value in commands if any(h == PRODUCTION_SETTING for h, _ in command_hosts(value))]
+    known = step_variables(run, env)
+    production = [label for label, value in commands if any(h == PRODUCTION_SETTING for h, _ in command_hosts(value, known))]
     if production:
         raise EnvError(f'refusing {what}: {", ".join(production)} selects an environment whose name reads as production '
                        'or staging (such as RAILS_ENV=production, --env=production or --context prod-cluster). '
                        'Run data steps with the local test settings')
-    remote = [label for label, value in commands if not command_is_local(value)]
+    for label, value in commands:
+        tokens = list(dict.fromkeys(unresolved_expansions(value, known)))
+        if tokens:
+            raise EnvError(
+                f'refusing {what}: {label} names a host or a value this check cannot read: it expands '
+                f'{", ".join(tokens)}, whose value is not known before the command runs, so the check cannot prove that '
+                'every host the command reaches is this machine or a local container. Write the value into the '
+                'command, or, for a variable, list its name under run.env: ct-env then passes it to the step and checks the value it has (a host off this machine is still refused). '
+                'A variable set inside the command, $1, $@, $(...), `...` and $((...)) are never resolved')
+    remote = [label for label, value in commands if not command_is_local(value, known)]
     if remote:
         raise EnvError(f'refusing {what}: {", ".join(remote)} names a host that is not this machine or a local container, '
                        'or a connection this check cannot read. ct-env changes data only through local services, and no target field (confirmed_by, '
                        'remote_dependencies) makes a host written into a command local. Point the command at a local service')
-    remote = [var for var in passed if not all(local_host(h) for h in value_hosts(env[var]))]
+    remote = [var for var in passed if not all(local_host(h) for h in env_value_hosts(var, env[var]))]
     if remote:
         raise EnvError(f'refusing {what}: {", ".join(remote)} (from run.env) points at a host that is not this machine or '
                        f'a local container (or at one this check cannot read), and {what} changes data. remote_dependencies lets up use a remote sandbox '
@@ -1157,7 +1270,7 @@ def check_destinations(entry, name, env, passed):
         raise EnvError(f'target {name} remote_dependencies must be a list of environment variable NAMES')
     refused, production = [], []
     for var in passed:
-        hosts = value_hosts(env[var])
+        hosts = env_value_hosts(var, env[var])
         if all(local_host(h) for h in hosts):
             continue
         if any(production_word(h) for h in hosts):

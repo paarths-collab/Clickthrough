@@ -226,8 +226,8 @@ class ProdGuardTest(unittest.TestCase):
             with self.subTest(tail=tail):
                 self.assert_seed_refused(f'{PY} mark.py seed && {tail}')
         self.assert_seed_refused(['mysql', '-h', 'db.example.com${EMPTY}', 'app'])
-        # A host that is only a variable cannot be read, as the docs say.
-        self.assert_seed_runs(f'H= ; {PY} mark.py seed -h "$H"')
+        # A host that is only a variable set inside the command is not known, so it is refused (fail closed, N5).
+        self.assert_seed_refused(f'H= ; {PY} mark.py seed -h "$H"', 'expands $H')
 
     def test_bypass_ssh_options_that_name_the_host(self):
         for tail in ('ssh -o HostName=db.example.com localhost ./reset', 'ssh -oHostName=db.example.com localhost ./reset',
@@ -607,6 +607,151 @@ class ProdGuardTest(unittest.TestCase):
         for command in ('http --pretty all POST localhost:3000/reset', 'http POST localhost:3000/reset name=x Accept:json'):
             with self.subTest(command=command):
                 self.assertTrue(env.command_is_local(command))
+
+    # Round 5 (N5): fail closed. A data command runs only when every host it could reach is proven local; an
+    # expansion whose value is not known is refused, naming it, and run.env host values read like inline ones.
+
+    def seed_with(self, command, names=(), env=None):
+        """ct-env seed with command as run.seed and names added to run.env (set to env's values)."""
+        self.clear()
+        self.write(run={'seed': command, 'env': ['DATABASE_URL', *names]},
+                   target={'confirmed_by': 'human approved seeding this host'})
+        return self.ct('seed', env=env)
+
+    def assert_hidden(self, result):
+        for hidden in ('example.com', '10.0.0.5', SECRET):
+            self.assertNotIn(hidden, result.stdout + result.stderr)
+
+    def test_round5_an_empty_variable_before_a_literal_host_is_refused(self):
+        for tail in ('mysql -h $H db.example.com -e "delete from t"', 'psql -h $H db.example.com -c "delete from t"',
+                     'redis-cli -h $H db.example.com flushall'):
+            with self.subTest(tail=tail, H='not in run.env'):
+                result = self.seed_with(f'{PY} mark.py seed && {tail}')
+                self.refused(result, 'run.seed names a host', 'expands $H', 'run.env')
+                self.assert_hidden(result)
+            with self.subTest(tail=tail, H='empty in run.env'):  # bash drops the empty word: -h db.example.com
+                result = self.seed_with(f'{PY} mark.py seed && {tail}', ['H'], {'H': ''})
+                self.refused(result, 'run.seed names a host')
+                self.assert_hidden(result)
+        env = load_env()
+        self.assertFalse(env.command_is_local('mysql -h $H db.example.com', {'H': ''}))
+        self.assertFalse(env.command_is_local(['sh', '-c', 'mysql -h $H db.example.com'], {'H': ''}))
+        self.assertTrue(env.command_is_local('mysql -h $H app', {'H': 'localhost'}))
+
+    def test_round5_a_scheme_from_a_variable_does_not_hide_a_literal_host(self):
+        for tail in ('curl -X POST $S://api.example.com/reset', 'S=https; curl -X POST $S://api.example.com/reset',
+                     'mongosh $S://db.example.com/x', 'psql "$S://u@db.example.com/app"', 'redis-cli -u $S://db.example.com',
+                     f'{PY} mark.py seed2 $S://db.example.com:5432/x'):
+            with self.subTest(tail=tail, S='unknown'):
+                result = self.seed_with(f'{PY} mark.py seed && {tail}')
+                self.refused(result, 'run.seed names a host', 'expands $S')
+                self.assert_hidden(result)
+            with self.subTest(tail=tail, S='in run.env'):
+                scheme = 'postgres' if 'psql' in tail else 'https'
+                result = self.seed_with(f'{PY} mark.py seed && {tail}', ['S'], {'S': scheme})
+                self.refused(result, 'run.seed names a host')
+                self.assert_hidden(result)
+        env = load_env()
+        for command in ('curl ://api.example.com/x', 'curl :/api.example.com/x', 'mongosh ://db.example.com/x',
+                        './seed ://db.example.com:5432/x', './seed --url=://db.example.com/x', 'curl :3000/x',
+                        ['curl', '-X', 'POST', '$S://api.example.com/reset']):
+            with self.subTest(command=command):
+                self.assertFalse(env.command_is_local(command))
+        self.assertTrue(env.command_is_local('http :3000/reset'))  # httpie's shorthand for localhost
+
+    def test_round5_an_empty_userinfo_does_not_hide_the_host(self):
+        for tail, names, values in (('curl -X POST $U@api.example.com/reset', (), None),
+                                    ('curl -X POST $U@api.example.com/reset', ['U'], {'U': ''}),
+                                    ('curl -X POST @api.example.com/reset', (), None)):
+            with self.subTest(tail=tail, names=names):
+                result = self.seed_with(f'{PY} mark.py seed && {tail}', names, values)
+                self.refused(result, 'run.seed names a host')
+                self.assert_hidden(result)
+        env = load_env()
+        self.assertFalse(env.command_is_local('curl -X POST @api.example.com/reset'))
+        self.assertFalse(env.command_is_local(['curl', '-X', 'POST', '$U@api.example.com/reset']))
+        self.assertTrue(env.command_is_local('curl -X POST @localhost:3000/reset'))
+
+    def test_round5_quoted_host_values_in_connection_strings_are_read(self):
+        values = ("host='db.example.com' dbname=app", "hostaddr='10.0.0.5'", 'host="db.example.com"',
+                  'Server="db.example.com";Database=x', 'Data Source="db.example.com";Initial Catalog=x',
+                  "Server='db.example.com';Database=x", "host = 'db.example.com' dbname=app")
+        for value in values:
+            with self.subTest(value=value, form='string'):
+                quoted = "'" + value.replace("'", "'\\''") + "'"
+                result = self.seed_with(f'{PY} mark.py seed {quoted}')
+                self.refused(result, 'run.seed names a host')
+                self.assert_hidden(result)
+            with self.subTest(value=value, form='array'):
+                result = self.seed_with(self.cmd('seed', value))
+                self.refused(result, 'run.seed names a host')
+        env = load_env()
+        for command in ("psql \"host='db.example.com' dbname=app\" -f seed.sql",
+                        "psql -d \"host='db.example.com'\"", "psql --dbname=\"host='db.example.com'\"",
+                        "sqlcmd -C 'Server=\"db.example.com\";Database=x'",
+                        ['psql', "host='db.example.com' dbname=app", '-f', 'seed.sql']):
+            with self.subTest(command=command):
+                self.assertFalse(env.command_is_local(command))
+        for command in ("psql \"host='localhost' dbname=app\"", "sqlcmd -C 'Server=\"(local)\";Database=x'",
+                        "psql \"host='/var/run/postgresql' dbname=app\""):
+            with self.subTest(command=command):
+                self.assertTrue(env.command_is_local(command))
+        # run.env already read these quoted values; the two checks now agree.
+        for value in values:
+            with self.subTest(value=value, form='run.env'):
+                self.assertFalse(all(env.local_host(h) for h in env.value_hosts(value)))
+
+    def test_round5_run_env_host_variables_read_integer_and_short_addresses_like_inline_ones(self):
+        for name, value in (('PGHOST', '167772165'), ('REDIS_HOST', '167772165'), ('PGHOST', '10.1'),
+                            ('DB_HOST', '0xa000005'), ('MYSQL_SERVER', '10.1')):
+            with self.subTest(name=name, value=value, where='run.env'):
+                result = self.seed_with(self.cmd('seed'), [name], {name: value})
+                self.refused(result, f'{name} (from run.env)')
+                self.assertNotIn(value, result.stdout + result.stderr)
+            with self.subTest(name=name, value=value, where='inline'):
+                self.refused(self.seed_with(f'{name}={value} {PY} mark.py seed'), 'run.seed names a host')
+        for name, value in (('PGHOST', 'localhost'), ('PGHOST', '127.1'), ('PGHOST', '/var/run/postgresql'),
+                            ('REDIS_HOST', 'redis'), ('DB_HOST', '::1'), ('DB_PORT', '167772165')):
+            with self.subTest(name=name, value=value, where='both run'):
+                for command in (self.cmd('seed'), f'{name}={value} {PY} mark.py seed'):
+                    result = self.seed_with(command, [name], {name: value})
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertIn('ran-seed', self.ran())
+
+    def test_round5_any_unresolved_expansion_is_refused_and_named(self):
+        cases = {'$(...)': f'{PY} mark.py seed --url "http://$(cat host)/x"',
+                 '`...`': f'{PY} mark.py seed --count `nproc`',
+                 '$1': f'{PY} mark.py seed -h "$1"', '$@': f'{PY} mark.py seed "$@"',
+                 '$((...))': f'{PY} mark.py seed --port $((5000+432))',
+                 '$NOT_LISTED': f'{PY} mark.py seed --db "${{NOT_LISTED:-localhost}}"',
+                 '$H': f"bash -c '{PY} mark.py seed -h \"$H\"'",
+                 '$DATABASE_URL': f'read DATABASE_URL < url.txt; {PY} mark.py seed "$DATABASE_URL"'}
+        for token, command in cases.items():
+            with self.subTest(token=token):
+                result = self.seed_with(command)
+                self.refused(result, f'expands {token}', 'list its name under run.env')
+        self.refused(self.seed_with(['sh', '-c', f'{PY} mark.py seed -h "$H"']), 'expands $H')
+        for key, action in (('reset', ('reset',)), ('dirty', ('prove',))):
+            with self.subTest(key=key):
+                self.clear()
+                self.write(run={key: f'{PY} mark.py {key} -h "$H"'})
+                self.refused(self.ct(*action), 'expands $H')
+
+    def test_round5_honest_local_commands_still_run(self):
+        for command in (f'{PY} mark.py seed "$DATABASE_URL"', f'{PY} mark.py seed -h localhost',
+                        f'{PY} mark.py seed -h 127.0.0.1', f'{PY} mark.py seed -h ::1',
+                        f'{PY} mark.py seed -h /var/run/postgresql', f'{PY} mark.py seed --host=db',
+                        f"{PY} mark.py seed \"host='localhost' dbname=app\"", f'{PY} mark.py seed "$HOME/x" $$',
+                        f'{PY} mark.py seed "$CT_BASE_URL/__seed" "${{DATABASE_URL:-x}}"',
+                        f'{PY} mark.py seed -h "$H" "$PGHOST"', self.cmd('seed', 'http://localhost:$PORT/seed')):
+            with self.subTest(command=command):
+                result = self.seed_with(command, ['H', 'PGHOST'], {'H': 'localhost', 'PGHOST': 'db'})
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn('ran-seed', self.ran())
+        env = load_env()
+        known = env.step_variables({'env': ['DATABASE_URL']}, {'DATABASE_URL': 'postgres://u@127.0.0.1/app'})
+        self.assertTrue(env.command_is_local(['sh', '-c', 'pg_dump -Fc "$DATABASE_URL" > "$CT_SNAPSHOT_DIR/db.dump"'],
+                                             known))
 
     def test_repeat_reset_between_refuses_before_any_attempt(self):
         spec = importlib.util.spec_from_file_location('ct_repeat_under_test', ROOT / 'scripts' / 'ct-repeat.py')

@@ -29,7 +29,10 @@ save it, and reuse it. Commit only when the user authorized it.
   `run.env` values name a host off this machine (or a connection it cannot
   read), or that selects a production environment (`RAILS_ENV=production`,
   `--context prod-cluster`); neither `confirmed_by` nor
-  `remote_dependencies` overrides that. It never adopts or stops a process it did not start.
+  `remote_dependencies` overrides that. The check fails closed: a data
+  command that expands a variable ct-env cannot resolve, `$1`, `$(...)` or
+  `$((...))` is refused with the expansion named. Write the value into the
+  command, or list the variable under `run.env` so its value is checked. It never adopts or stops a process it did not start.
   A sandbox service (step 2) can be a dependency of the local stack for `up`
   through `remote_dependencies`, never one whose host reads as staging or
   production, and no data step runs while it is in use; ct-env never starts or

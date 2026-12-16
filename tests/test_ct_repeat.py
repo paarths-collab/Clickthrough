@@ -236,8 +236,11 @@ class RepeatTest(unittest.TestCase):
 
     def test_string_reset_runs_under_bash_with_only_listed_variables(self):
         log = self.outside / 'env.log'
-        self.write_registry(reset=f"echo \"bash=${{BASH_VERSION:+yes}} listed=$CT_LISTED_VAR other=$CT_OTHER_VAR\" >> '{log}'",
-                            env=['CT_LISTED_VAR'])
+        # The variables are expanded by a script the string runs: ct-env refuses a data command that itself expands
+        # a variable it cannot resolve (CT_OTHER_VAR is not in run.env), see test_ct_env_prod_guard (N5).
+        script = self.outside / 'reset.sh'
+        script.write_text(f"echo \"bash=${{BASH_VERSION:+yes}} listed=$CT_LISTED_VAR other=$CT_OTHER_VAR\" >> '{log}'\n")
+        self.write_registry(reset=f"bash '{script}'", env=['CT_LISTED_VAR'])
         command = [sys.executable, REPEAT, '--project', str(self.root), '--times', '2', '--flow', 'F1',
                    '--run-id', self.run_id, '--target', 'local', '--environment', 'local fixture', '--timeout', '30',
                    '--reset-between', '--', sys.executable, str(self.outside / 'seq_test.py'),
@@ -319,7 +322,9 @@ class RepeatTest(unittest.TestCase):
     def test_pass_fail_then_failing_reset_is_flaky_with_the_error_attached(self):
         counter = self.outside / 'reset-count.txt'
         # First reset succeeds, every later one fails.
-        self.write_registry(reset=f"n=$(cat '{counter}' 2>/dev/null || echo 0); echo $((n+1)) > '{counter}'; [ $n -lt 1 ]")
+        script = self.outside / 'reset.sh'  # in a script: a data command may not expand $(...) or $n itself (N5)
+        script.write_text(f"n=$(cat '{counter}' 2>/dev/null || echo 0); echo $((n+1)) > '{counter}'; [ $n -lt 1 ]\n")
+        self.write_registry(reset=f"bash '{script}'")
         out, report = self.repeat(5, 'PF', extra=['--reset-between'])
         self.assertEqual(out.returncode, 3, out.stderr)
         self.assertEqual(report['verdict'], 'flaky')

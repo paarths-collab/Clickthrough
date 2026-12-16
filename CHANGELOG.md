@@ -151,6 +151,22 @@ for another tree, and `ct-check.py --json` adds `product_sha256` and `commit`.
 unless it can positively classify a repository as having no interface, and
 `ct-adopt.py` records failures outside test cases.
 
+`ct-env.py`'s check of data commands (seed, reset, prove, job, clock moves,
+snapshot restore) now fails closed. A command runs only when every host it could
+reach is proven local. A string command that expands a variable ct-env cannot
+resolve (one not listed in `run.env`, or one the command sets itself), `$1`,
+`$@`, `$(...)`, `` `...` `` or `$((...))` is refused, and the error names the
+expansion. To allow it, write the value into the command, or list the variable
+under `run.env` so ct-env passes it and checks its value. Variables listed in
+`run.env` are read with their values, so `mysql -h $H db.example.com` with an
+empty `H` is read as bash runs it. Quoted values in libpq and ADO.NET connection
+strings (`host='db.example.com'`), a URL with a missing scheme
+(`curl ://api.example.com/x`) and an empty user (`curl @api.example.com/x`) are
+read. A `run.env` host variable (`PGHOST`, `REDIS_HOST`, `*_SERVER`) is read like
+the same inline assignment, so an integer or short dotted address
+(`PGHOST=167772165`, `PGHOST=10.1`) is refused in both. A seed or reset written
+as a shell one-liner with its own variables may now be refused.
+
 The installer recovers from a stale lock, follows a symlinked rules file inside
 the project, rewrites old test paths during migration, and stops when both old
 and new audit folders exist.

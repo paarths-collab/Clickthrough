@@ -186,7 +186,13 @@ or without brackets (`2001:db8::1`, `::ffff:10.0.0.5`) is checked.
 An address may be written in any form the system resolver accepts: an
 all-digit host (`postgres://u@167772165/app` is 10.0.0.5), hex or octal parts,
 and an IPv4-mapped IPv6 address are read as the IPv4 address they stand for.
-Without a scheme, an all-digit host is read when a port follows it
+A host variable, one whose name ends in `HOST`, `HOSTNAME`, `HOSTADDR`, `SERVER`
+or `_ADDR` (`PGHOST`, `REDIS_HOST`, `DB_SERVER`), is read as the value of a host
+option, the same way as the inline assignment `PGHOST=... ./seed` in a data
+command, so an all-digit or short dotted address in it is refused in both places
+(`PGHOST=167772165` is 10.0.0.5, `PGHOST=10.1` is 10.0.0.1, `PGHOST=127.1` is
+loopback and allowed). In other variables,
+without a scheme, an all-digit host is read when a port follows it
 (`167772165:6379`, `u@167772165:5432/app`) and it is at least 16777216, so a
 port map such as `3000:3000` is not a host; a hex address is read with or
 without a port (`0xa000005`). A web URL with a missing or malformed authority
@@ -236,17 +242,37 @@ and `run.reset_check` for `seed`; `run.reset` and `run.reset_check` for `reset`;
 `prove`; `run.clock.set` for `clock set`, `advance` and `real`; `run.jobs.NAME`
 for `job NAME`; `run.snapshot.restore` for `snapshot restore`.
 
-A string command runs through bash, so it is read the way bash reads it: quotes
-and backslashes are removed (`https://api"".example.com` is
-`https://api.example.com`), `$'...'` escapes are decoded, `$NAME` and `${NAME}`
-count as empty and `${NAME:-default}` as its default, comments are skipped, and
-a redirection's file is not an operand, except bash's `/dev/tcp/HOST/PORT` and
+A data command runs only when every host it could reach is proven to be this
+machine or a local container; whatever the check cannot read is refused, not
+taken for local. A string command runs through bash, so it is read the way bash
+reads it: quotes and backslashes are removed (`https://api"".example.com` is
+`https://api.example.com`), `$'...'` escapes are decoded, comments are skipped,
+and a variable is replaced by the value it has when the step runs, when ct-env
+knows that value: a name listed in `run.env` (its value in your shell, or unset),
+`CT_BASE_URL`, `CT_SNAPSHOT_DIR` and `CT_CLOCK_TO`, the base names ct-env passes
+(`HOME`, `PATH`, `USER`, ...), and bash's own `$?`, `$$`, `$#`, `$PWD` and
+counters. `${NAME:-default}` and `${NAME:+alternate}` are worked out from that
+value, and an unquoted value is split into words as bash splits it, so an empty
+one is no word at all (`mysql -h $H db.example.com` with an empty `H` is
+`mysql -h db.example.com`). Any other expansion is refused wherever it is in the
+command, with an error that names it: a variable not listed in `run.env`, one the
+command sets itself (`S=https; curl $S://...`, `read H < file`; a listed name
+counts as set when any word of the command names it outside an expansion),
+`$1`, `$@`, `$(...)`, `` `...` ``, `$((...))` and forms such as `${#NAME}` or
+`${NAME/x/y}`. To allow it, write the value into the command, or list the
+variable under `run.env` so ct-env passes it to the step and checks its value
+(it must point at a local service, as above). A here-document read by a program
+other than a shell is data (see below), and its expansions are not refused.
+A redirection's file is not an operand, except bash's `/dev/tcp/HOST/PORT` and
 `/dev/udp/HOST/PORT`, whose host is read (`> /dev/tcp/10.0.0.5/6379`,
-`exec 3<>/dev/tcp/...`; an empty host counts as not local). A `$(...)`, `` `...` `` or `<(...)` is
-read as a command of its own, and the host around it cannot be read, so it
-counts as not local (`https://$(cat host)/x`); so does a brace list or a glob
-in a host. An argument array is read element by element, with variables
-expanded the same way. In each simple command these hosts are read:
+`exec 3<>/dev/tcp/...`; an empty host counts as not local). The script inside a
+`$(...)`, `` `...` `` or `<(...)` is read as a command of its own as well; a brace
+list or a glob in a host counts as not local. An argument array runs without a
+shell, so nothing in it is expanded: each element is read as written
+(`http://localhost:$PORT/seed` names `localhost`), and again with known
+variables replaced and other ones empty, and a script in it given to a shell
+(`[sh, -c, '...']`) is read as a string command, refusals included. In each
+simple command these hosts are read:
 
 - a URL in a word (`postgres://...`, `--url=https://...`); a URL inside a
   quoted text with spaces, such as an SQL statement that stores a link, is
@@ -284,7 +310,9 @@ expanded the same way. In each simple command these hosts are read:
 - a key/value connection string (`host=`, `hostaddr=`, `server=`,
   `servername=`, `data source=`, `datasource=`, `address=`, `addr=`,
   `network address=`), also as an option value (`psql --dbname=host=...`,
-  `--dbname='host=10.0.0.5 port=5432'`), including SQL Server forms such as
+  `--dbname='host=10.0.0.5 port=5432'`), with a quoted value as libpq and
+  ADO.NET read it (`psql "host='db.example.com' dbname=app"`,
+  `sqlcmd -C 'Server="db.example.com";Database=x'`), including SQL Server forms such as
   `Server=tcp:db.example.com,1433` and `db\INSTANCE`;
 - the value of `--host`, `--db-host` or any `--...host`/`--...server` option, and
   of a `NAME_HOST=`, `NAME_SERVER=` or `NAME_ADDR=` assignment, including a
@@ -300,7 +328,11 @@ expanded the same way. In each simple command these hosts are read:
   the value looks like an address or a dotted name that does not end in a file
   extension, so `sort -h sizes.txt` and `du -h data.json` read no host;
 - the operands of network clients, with or without a scheme and with or
-  without a user and password (`curl admin:secret@api.example.com/reset`):
+  without a user and password (`curl admin:secret@api.example.com/reset`, an
+  empty user too: `curl @api.example.com/reset`), and a URL whose scheme is
+  missing (`curl ://api.example.com/x`, `curl :/api.example.com/x`, in any word:
+  `./seed ://db.example.com/x`; `:3000/x` means localhost to httpie and `xh`
+  only):
   `curl`, `wget`, `aria2c`, `websocat` (every operand), `httpie`/`xh` (the URL;
   the method in any case: `xh post ...`; a later word that is no request item
   and is written as a host, so an option missing from the table, as in
@@ -341,8 +373,10 @@ and nothing on the target overrides it: not `confirmed_by`, not
 refused too; fetch them in `run.install` or commit them. Limits: a host the
 command reaches through a script in another language (`python3 -c`, an SQL
 statement, `mongosh --eval`), a file it reads, a config file, or a shell
-variable it expands (`psql -h "$H"`) is not seen; `run.env` variables are
-checked as above, and other variables are not passed to the step.
+variable is not seen. A `run.env` value is checked as above and stands for the
+variable when the command expands it, but a script that sets it from a file
+(`source .env`, `. ./vars.sh`) is not seen; other variables are not passed to
+the step, and expanding one is refused.
 `run.install` and `run.boot` are not scanned. The scan is a heuristic over the
 command text. In a positional operand or in the value of an option that does
 not say it is a destination, a dotted name without a port
@@ -355,9 +389,10 @@ curl`), or a script written to a file and then run. Server-side and client
 shell escapes (redis `MIGRATE`, psql `\!`, mysql `system`),
 `openssl s_client -connect host` without a port, and YAML or JS objects
 (`{host: db.example.com}`) are not read either. An all-digit address without a port is not read in a `run.env` value or
-an inline assignment either (`REDIS_HOST=167772165` is, as a host variable), as
-it reads the same as a count or a size, and neither is a short dotted form
-(`10.1`) outside a destination option, as it reads the same as a version. In a
+an inline assignment either, except in a host variable (`REDIS_HOST=167772165`
+is refused in both), as it reads the same as a count or a size, and neither is
+a short dotted form (`10.1`) outside a destination option or a host variable, as
+it reads the same as a version. In a
 JSON value only a string under a key that names a host or URL is read, not an
 array (`{"hosts": ["db.example.com"]}`). A here-document whose command names a
 shell anywhere among its words (`./seed bash <<EOF`) is read as a script, so it
@@ -383,7 +418,7 @@ before it does.
 | Tool | What it checks | What it does not check |
 |---|---|---|
 | `ct-env.py` `up`, `seed`, `reset`, `down`, `status` | The target is listed in `targets:` with `confirmed_by` and `data: writable-test`; a target whose name reads as production or staging (any case, as a word part) is refused; `run.base_url` and the target's `url` are on this machine and use the same port. `up` also refuses a `run.env` value that points at another host, unless the target lists it under `remote_dependencies` and the host does not read as production or staging; `seed` and `reset` refuse every such value, declared or not. `seed` and `reset` refuse a `read_only: true` target and a command that names a host off this machine, whatever the target declares. `up`, `seed`, `reset` and `down` take the target's lock exclusively. | `personas` only lists names and reads no target rule. Single-label host names are trusted to be local containers. |
-| `ct-env.py` `prove`, `accounts check`, `snapshot save`/`restore`/`delete`, `clock set`/`advance`/`real`, `job` | The same target rules as `up`, and each takes the target's lock exclusively. All but `snapshot delete` (which runs no command and only removes the local snapshot folder) also refuse `run.env` values that point at another host; `prove`, `snapshot restore`, `clock set`/`advance`/`real` and `job` refuse them even when listed under `remote_dependencies`. `prove`, `snapshot restore`, `clock set`/`advance`/`real` and `job` refuse a `read_only: true` target and a data command that names a host off this machine (see [Where data commands point](#where-data-commands-point)). Their commands run only as argument arrays. | `accounts init` and `snapshot list` read no target rule (`init` writes only a git-ignored file); `clock now` and `status` read the clock without holding the lock; an argument-array `run.clock.now` runs only when the lock is free, and only after the same `run.env` host check. Hosts a job or `run.clock.set` reaches through a script, file or shell variable are not seen. |
+| `ct-env.py` `prove`, `accounts check`, `snapshot save`/`restore`/`delete`, `clock set`/`advance`/`real`, `job` | The same target rules as `up`, and each takes the target's lock exclusively. All but `snapshot delete` (which runs no command and only removes the local snapshot folder) also refuse `run.env` values that point at another host; `prove`, `snapshot restore`, `clock set`/`advance`/`real` and `job` refuse them even when listed under `remote_dependencies`. `prove`, `snapshot restore`, `clock set`/`advance`/`real` and `job` refuse a `read_only: true` target and a data command that names a host off this machine (see [Where data commands point](#where-data-commands-point)). Their commands run only as argument arrays. | `accounts init` and `snapshot list` read no target rule (`init` writes only a git-ignored file); `clock now` and `status` read the clock without holding the lock; an argument-array `run.clock.now` runs only when the lock is free, and only after the same `run.env` host check. Hosts a job or `run.clock.set` reaches through a script or file are not seen; a variable the command itself expands is resolved from `run.env` or refused. |
 | `ct.py run`, `ct.py record` (and so every `ct-parallel.py`, `ct-repeat.py` and `ct-run-all.py` attempt) | The target is listed with `confirmed_by` and a `data` of `writable-test` or `read-only`; a flow declared for another `target:` is refused; a `read-only` target, and any target named `production`, needs `read_only: true` on the flow (and `production` needs `data: read-only`); the target named `local` must have a loopback URL; `abuse` and `not_allowed` flows run on `local` only. `ct.py run` also refuses a target URL that names an unset variable, and gives the test that URL as `CT_BASE_URL`. | The URL of a target not named `local` is not checked against this machine. Without `isolation:` on the target, the test gets the whole shell environment; with it, only `ct-env`'s base names, the listed names, the runner's `CT_*` variables and the run's own `PYTHONPYCACHEPREFIX` ([isolation](isolation.md)). |
 | `isolation:` on a target (`ct_isolate.py`, inside `ct.py run`) | The test command only: `env` limits its variables on any OS; `sandbox-exec` (macOS) also hides HOME, limits writes and the network, denies the keychain, clipboard and app-launch services, and is checked before each test. | The app, seed and reset steps and outcome probes. With `env-only`, files and network. With `network: unrestricted`, Unix sockets such as SSH agents. |
 | `ct-parallel.py` | The above for each flow, plus a shared lock on the target for the whole batch, so `ct-env` cannot boot, seed, reset or stop it mid-batch. | Data isolation between flows that run together: that rests on `serial_group` and each flow's own data. |
