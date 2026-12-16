@@ -110,11 +110,13 @@ protected byte for byte. `flows.yaml` is protected too, by content:
 existing flow, its `last_run` and `finding`, and its `status` when the new
 status is `pass` or `fail`), so a pull request that commits rerun results
 passes the guard. Values are compared by type as well as content (`true` is
-not `1`, `0` is not `false`). Any other change is a protected change: a flow added,
+not `1`, `0` is not `false`, a list is not a `!!pairs` or `!!omap` entry). Any other change is a protected change: a flow added,
 removed or reordered, a step, expectation, priority, target or any other flow
 field, a status set by hand to anything but `pass` or `fail`, an excluded
 surface or area, and everything else outside `flows`. A `flows.yaml` the guard
-cannot parse is a protected change as well. See "Protected paths" in
+cannot parse is a protected change as well, and one it cannot read through
+(a recursive YAML alias, aliases that expand to more than a million values,
+nesting too deep to parse) is "cannot verify", exit 2. See "Protected paths" in
 [pull requests](pull-requests.md).
 
 | Situation | Result |
@@ -325,8 +327,9 @@ Any change to the file then needs independent review. An edit to an
 approved case (its expectation, source or flow) or to the approved scope
 (flow ids and priorities, coverage checks, skips and exclusions) shows up as
 a pin mismatch or a stale plan. That does not make the other files safe to
-leave unreviewed. `flows.yaml` changes on every run, so it cannot be a
-protected path, and not everything in it is pinned: which surfaces a flow
+leave unreviewed. `flows.yaml` changes on every run, so the guard protects it
+by content, not byte for byte (run results pass, every other change is
+flagged), and not everything in it is pinned: which surfaces a flow
 touches, which card a surface or goal points to, and which goal a flow
 serves all change which cases count as P0, and none of them is in a pin.
 Review changes to `flows.yaml` in the pull request like code. Nothing here

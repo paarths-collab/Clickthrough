@@ -24,13 +24,17 @@ flagged: for an existing flow, its `last_run` and `finding`, and its `status`
 when the new status is `pass` or `fail`. Comments, layout and key order are not
 compared either. Values are compared by type as well as content, as
 Clickthrough reads them: `true` and `1`, `0` and `false`, or `2` and `2.0` are
-different values, so turning a probe's expected `true` into `1` is flagged. Anything else is a protected change: a flow added, removed or
-reordered, any other flow field (steps, expectations, priority, target, test
-file, failure class...), a status set to anything but pass or fail, and every
+different values, and so are a list and a `!!pairs` or `!!omap` entry, so
+turning a probe's expected `true` into `1` is flagged. Anything else is a
+protected change: a flow added, removed or reordered, any other flow field
+(steps, expectations, priority, target, test file, failure class...), a status set to anything but pass or fail, and every
 change outside `flows` (surfaces and areas marked excluded, targets, run
 commands, the inventory review). A flows.yaml that does not parse as a mapping
 with a `flows` list on either side, one whose base content cannot be read, or
-any change when PyYAML is not installed, is listed as a change too.
+any change when PyYAML is not installed, is listed as a change too. A
+flows.yaml the guard cannot read through (a value that contains itself through
+a YAML alias, aliases that expand to more than a million values, or nesting too
+deep to parse) is exit 2, with the reason.
 
 The history ledger, .clickthrough/history.jsonl, is protected as append-only:
 it is the only record of a failure whose run was pruned or deleted. Lines added
@@ -49,6 +53,7 @@ that cannot be computed is exit 2. A protected path that is, or lies inside, a
 submodule cannot be compared from the superproject: that is exit 2 as well.
 """
 import argparse
+import hashlib
 import os
 import posixpath
 import subprocess
@@ -139,30 +144,73 @@ def ledger_change(top, base):
             LEDGER + ' (append-only)')
 
 
-def canonical(value):
-    """A type-strict, comparable form of parsed YAML.
-
-    Python's == treats 1, 1.0 and True as equal (and 0 as False), and NaN as unequal to itself. Clickthrough's
-    readers do not: ct_probe.same_json and `read_only is not True` tell true from 1, and ct_core.flow_digest
-    changes. So two values are the same only when their types and contents are."""
-    if isinstance(value, dict):
-        return ('map', tuple(sorted((canonical(k), canonical(v)) for k, v in value.items())))
-    if isinstance(value, (list, tuple)):
-        return ('seq', tuple(canonical(v) for v in value))
-    return (type(value).__name__, repr(value))
+# A flows.yaml that expands to more values than this (YAML aliases repeat a value without copying it,
+# so a few lines can stand for billions) is not compared: the readers would expand it too.
+MAX_VALUES = 1000000
 
 
-def same(a, b):
-    return canonical(a) == canonical(b)
+class Canonical:
+    """A type-strict, comparable form of parsed YAML: a digest per value.
+
+    Python's == treats 1, 1.0 and True as equal (and 0 as False), a list as unlike a tuple only sometimes, and
+    NaN as unequal to itself. Clickthrough's readers do not: ct_probe.same_json and `read_only is not True` tell
+    true from 1, and ct_core.flow_digest changes. So two values are the same only when their types and contents
+    are: a mapping, a list, a tuple (!!pairs, !!omap) and a set each have their own form, and a scalar is its
+    type and repr. Digests are cached per object, so a value shared through YAML aliases is read once. A
+    recursive alias, a value that expands beyond MAX_VALUES, or nesting too deep to walk is Unverified: the
+    guard cannot say what such a file holds, and neither can the readers."""
+
+    def __init__(self):
+        self.memo, self.active = {}, set()
+
+    def __call__(self, value):
+        try:
+            return self.digest(value)[0]
+        except RecursionError:
+            raise Unverified('%s is nested too deeply to compare' % FLOWS)
+
+    def digest(self, value):
+        if isinstance(value, dict):
+            tag = 'map'
+        elif isinstance(value, list):
+            tag = 'seq'
+        elif isinstance(value, tuple):
+            tag = 'tuple'
+        elif isinstance(value, (set, frozenset)):
+            tag = 'set'
+        else:
+            return hashlib.sha256(('%s:%r' % (type(value).__name__, value)).encode('utf-8', 'surrogatepass')).hexdigest(), 1
+        key = id(value)
+        if key in self.memo:
+            return self.memo[key]
+        if key in self.active:
+            raise Unverified('%s holds a value that contains itself (a recursive YAML alias)' % FLOWS)
+        self.active.add(key)
+        if tag == 'map':
+            pairs = [(self.digest(k), self.digest(v)) for k, v in value.items()]
+            parts = sorted(k[0] + '=' + v[0] for k, v in pairs)
+            size = 1 + sum(k[1] + v[1] for k, v in pairs)
+        else:
+            items = [self.digest(v) for v in value]
+            parts = [d for d, _ in items]
+            if tag == 'set':
+                parts.sort()
+            size = 1 + sum(n for _, n in items)
+        self.active.discard(key)
+        if size > MAX_VALUES:
+            raise Unverified('%s expands to more than %d values (YAML aliases repeating a value?)' % (FLOWS, MAX_VALUES))
+        # The cached object stays referenced by the parsed data, so its id is not reused while we compare.
+        self.memo[key] = result = (hashlib.sha256((tag + '(' + ','.join(parts) + ')').encode()).hexdigest(), size)
+        return result
 
 
-def differing_keys(old, new):
+def differing_keys(old, new, canonical):
     """Keys present on one side only, or with different values (compared type-strictly)."""
     olds = {canonical(k): (k, v) for k, v in old.items()}
     news = {canonical(k): (k, v) for k, v in new.items()}
     order = list(olds) + [c for c in news if c not in olds]
     return [(olds.get(c) or news[c])[0] for c in order
-            if (c in olds) != (c in news) or not same(olds[c][1], news[c][1])]
+            if (c in olds) != (c in news) or canonical(olds[c][1]) != canonical(news[c][1])]
 
 
 def flows_results_rule(top, base, changed):
@@ -201,13 +249,18 @@ def flows_policy_change(top, base):
     for label, raw in (('base', old.stdout), ('new', new)):
         try:
             data = yaml.safe_load(raw)
-        except (yaml.YAMLError, ValueError, RecursionError):
+        except RecursionError:
+            raise Unverified('the %s version of %s is nested too deeply to parse' % (label, FLOWS))
+        except (yaml.YAMLError, ValueError):
             return 'the %s version does not parse as YAML' % label
         if not isinstance(data, dict) or not isinstance(data.get('flows'), list):
             return 'the %s version is not a mapping with a flows list' % label
         sides.append(data)
     before, after = sides
-    outside = sorted(str(k) for k in differing_keys(before, after) if k != 'flows')
+    canonical = Canonical()
+    # Walk both sides whole first: a recursive or oversized value anywhere is "cannot check", never "unchanged".
+    canonical(before), canonical(after)
+    outside = sorted(str(k) for k in differing_keys(before, after, canonical) if k != 'flows')
     if outside:
         return 'changed outside the flow results: %s' % ', '.join(outside)
 
@@ -222,13 +275,13 @@ def flows_policy_change(top, base):
         return 'flows %s' % ('; '.join(parts) if parts else 'reordered or repeated')
     changed = []
     for was, now in zip(before['flows'], after['flows']):
-        if same(was, now):
+        if canonical(was) == canonical(now):
             continue
         if not isinstance(was, dict) or not isinstance(now, dict):
             changed.append('%s (not a mapping)' % flow_id(now))
             continue
-        fields = sorted(str(k) for k in differing_keys(was, now) if k not in RUN_FIELDS)
-        if not same(was.get('status'), now.get('status')) and now.get('status') not in RUN_STATUSES:
+        fields = sorted(str(k) for k in differing_keys(was, now, canonical) if k not in RUN_FIELDS)
+        if canonical(was.get('status')) != canonical(now.get('status')) and now.get('status') not in RUN_STATUSES:
             fields.append('status set to %r (a run writes only pass or fail)' % now.get('status'))
         if fields:
             changed.append('%s: %s' % (flow_id(now), ', '.join(fields)))

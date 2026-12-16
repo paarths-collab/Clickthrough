@@ -162,7 +162,7 @@ What it does:
    content, the way the probes and the runner read them: `true` and `1`, `0`
    and `false`, or `2` and `2.0` are different, so an expected JSON value
    changed from `true` to `1`, or `read_only: 1` changed to `read_only: true`,
-   is a change. Everything else is listed as a change of
+   is a change, and so is a list rewritten as a `!!pairs` or `!!omap` entry. Everything else is listed as a change of
    `flows.yaml`, with the reason: a flow added, removed or reordered; any other
    flow field (steps and what each should show, `persisted`, priority, target,
    test file, probes, failure class); a status set by hand to `untested`,
@@ -171,7 +171,10 @@ What it does:
    commands, `inventory_review`). A `flows.yaml` that does not parse as a
    mapping with a `flows` list, at the base or in the pull request, is listed
    as a change too, and so is every `flows.yaml` change when PyYAML is not
-   installed (the job installs it).
+   installed (the job installs it). A `flows.yaml` the guard cannot read
+   through, on either side (a value that contains itself through a YAML
+   alias, aliases that expand to more than a million values, or nesting too
+   deep to parse), is "could not verify", with the reason.
 
 `CT_GUARD_MODE` in the step's `env:` picks what a change does:
 

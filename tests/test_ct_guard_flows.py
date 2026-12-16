@@ -219,6 +219,68 @@ class FlowsGuardTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn('only run results changed', result.stdout)
 
+    def test_a_list_is_not_a_yaml_pairs_or_omap_tuple(self):
+        # !!pairs and !!omap load as a list of tuples; ct_probe.same_json tells a tuple from a list.
+        text = REGISTRY.replace('persisted: ["tasks row with this title"]', 'persisted: [[a, b]]')
+        self.write(FLOWS, text)
+        self.git('commit', '-qam', 'pairs base')
+        for tag in ('!!pairs', '!!omap'):
+            with self.subTest(tag=tag):
+                edited = text.replace('persisted: [[a, b]]', 'persisted: %s [{a: b}]' % tag)
+                self.assertEqual(yaml.safe_load(edited)['flows'][0]['persisted'], [('a', 'b')])
+                self.write(FLOWS, edit_flow_text(edited, 'F001', run_update('pass', 'r2')))
+                self.assert_flagged(self.guard(), 'F001: persisted')
+
+    def assert_unverified(self, result, *words):
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertNotIn('Traceback', result.stderr)
+        self.assertIn('Cannot verify protected paths: ', result.stderr)
+        self.assertNotIn('Protected paths match', result.stdout)
+        for word in words:
+            self.assertIn(word, result.stderr)
+
+    def test_a_recursive_alias_cannot_be_checked(self):
+        # A value that contains itself, in a field a run writes and in policy, on either side: exit 2 with a reason.
+        for where in ('new run field', 'new policy', 'base'):
+            with self.subTest(where=where):
+                self.git('checkout', '-q', '--', FLOWS)
+                self.git('reset', '-q', '--hard', self.git('rev-list', '--max-parents=0', 'HEAD').strip())
+                if where == 'base':
+                    self.write(FLOWS, REGISTRY.replace('inventory_review: {}', 'inventory_review: &a [*a]'))
+                    self.git('commit', '-qam', 'recursive base')
+                    self.rerun()
+                elif where == 'new policy':
+                    self.write(FLOWS, REGISTRY.replace('inventory_review: {}', 'inventory_review: &a [*a]'))
+                else:
+                    self.write(FLOWS, REGISTRY.replace('last_run: {commit: "", run_id: "", evidence: []}',
+                                                       'last_run: &a {commit: "", run_id: "", evidence: [*a]}'))
+                self.assert_unverified(self.guard(), 'contains itself')
+
+    def test_an_alias_bomb_cannot_be_checked_and_does_not_exhaust_memory(self):
+        # Six levels of ten aliases: about a million values once expanded, as the readers would expand them,
+        # in a field a run writes. The guard reads each shared value once and refuses the expansion.
+        lines = ['    last_run:', '      commit: "bbb"', '      b0: &b0 [x, x, x, x, x, x, x, x, x, x]']
+        for level in range(1, 7):
+            lines.append('      b%d: &b%d [%s]' % (level, level, ', '.join(['*b%d' % (level - 1)] * 10)))
+        text = REGISTRY.replace('    last_run: {commit: "", run_id: "", evidence: []}\n', '\n'.join(lines) + '\n')
+        self.assertIn('b6: &b6', text)
+        self.write(FLOWS, text)
+        self.assert_unverified(self.guard(), 'expands to more than')
+
+    def test_nesting_too_deep_to_read_cannot_be_checked(self):
+        for side in ('new', 'base'):
+            with self.subTest(side=side):
+                deep = REGISTRY.replace('evidence: []}\ninventory_review', 'evidence: %s%s}\ninventory_review'
+                                        % ('[' * 3000, ']' * 3000))
+                self.assertNotEqual(deep, REGISTRY)
+                if side == 'base':
+                    self.write(FLOWS, deep)
+                    self.git('commit', '-qam', 'deep base')
+                    self.write(FLOWS, REGISTRY)
+                else:
+                    self.write(FLOWS, deep)
+                self.assert_unverified(self.guard(), 'nested too deeply')
+
     def test_comments_and_layout_alone_are_not_flagged(self):
         self.write(FLOWS, '# reformatted\n' + REGISTRY.replace('status: fail      # failed last time', 'status: fail'))
         self.assertEqual(self.guard().returncode, 0)
