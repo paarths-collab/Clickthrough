@@ -114,13 +114,22 @@ the `run:` commands; the registry template has it as `env: []`.
 - **Only local, confirmed test data.** The target must be named in `targets:` with
   `confirmed_by` and `data: writable-test`, and `run.base_url` (and the target's
   `url`) must be `localhost`, `127.0.0.1` or `::1`. A target whose name reads
-  as production or a shared environment is refused outright: any name with a
-  word part `prod`, `production`, `prd`, `preprod`, `preproduction`, `live`,
-  `staging`, `stage`, `stg` or `uat`, in any case (`prod`, `PRODUCTION`,
-  `prod-eu`, `liveDb`, `my_staging`), or a word part that starts or ends with
-  one of them and has at most four more letters (`proddb`, `prodeu`,
-  `stagingdb`), unless it is an ordinary English word such as `products`,
-  `olive` or `staged`. The name is only an extra refusal: a target with any
+  as production or a shared environment is refused outright. A name is split
+  into word parts at anything that is not a letter and where a lower-case
+  letter is followed by a capital. It is refused when a word part is `prod`,
+  `production`, `prd`, `preprod`, `preproduction`, `live`, `staging`, `stage`,
+  `stg` or `uat`, in any case (`prod`, `PRODUCTION`, `prod-eu`, `liveDb`,
+  `my_staging`); when a word part starts or ends with `prod`, `production`,
+  `preprod`, `preproduction`, `staging`, `prd`, `stg` or `uat`, whatever is run
+  together with it and in any case (`proddb`, `PRODUCTIONREPLICA`,
+  `acmecorpprod`, `mycompanystaging`, `uatdb`), unless it is an ordinary
+  English word such as `products`, `producer` or `prodigy`; or when a word part
+  is `live` or `stage` run together with `db`, `pg`, `sql`, `data`, `env`, `api`,
+  `app`, `site`, `srv`, `server`, `cluster`, `eu` or `us` (`livedb`,
+  `stageapi`). `live` and `stage` run together with anything else are tool
+  names, not environments, and are allowed (`livekit`, `livebook`, `backstage`,
+  `stagehand`). Limit: a production word inside a longer word part
+  (`acmeprodmirror`) is not seen. The name is only an extra refusal: a target with any
   other name still has to pass every host check. Allow-listed variables that
   point at another host are refused too, and so is a data step whose own
   command names one (see below).
@@ -156,10 +165,21 @@ the `run:` commands; the registry template has it as `env: []`.
 
 Before `up`, `seed` and `reset`, every `run.env` value that is a URL with a host
 (`scheme://[user[:pw]@]host...`, stacked schemes such as `jdbc:postgresql://`,
-a `?host=` parameter and comma-separated host lists), a key/value DSN with
-`host=`, `hostaddr=`, `server=` or `data source=`, or a bare dotted host name or
-address with an optional port (`DB_HOST=db.example.com`, `db.example.com:5432`,
-`10.0.0.5`) is checked. An `@` in the path, query or fragment never stands in
+a `?host=` parameter, comma-separated host lists, and a list of URLs such as
+`http://es1:9200,http://es2:9200`), a key/value DSN with `host=`, `hostaddr=`,
+`server=` or `data source=` (also inside an Oracle descriptor,
+`(HOST=db.example.com)`), Go's `user:pw@tcp(host:port)/db`, Oracle's
+`jdbc:oracle:thin:@host:1521:SID` and `@//host:1521/service`, a bare dotted host
+name or address with an optional port, one or a comma-separated list
+(`DB_HOST=db.example.com`, `db.example.com:5432`, `10.0.0.5`,
+`es1.example.com:9200,es2.example.com:9200`), `[user[/pw]@]host:port/path`
+(`db.example.com:5432/app`, `scott/tiger@db.example.com:1521/ORCL`), and an IPv6
+address with or without brackets (`2001:db8::1`, `::ffff:10.0.0.5`) is checked.
+An address may be written in any form the system resolver accepts: an
+all-digit host (`postgres://u@167772165/app` is 10.0.0.5), hex or octal parts,
+and an IPv4-mapped IPv6 address are read as the IPv4 address they stand for.
+A value that has the shape of a connection (`://`, `tcp(`, `jdbc:`, `@//`,
+`host=`) but in which no host can be read is refused as well. An `@` in the path, query or fragment never stands in
 for the host. A bare dotted value is treated as a host even when it is a file
 name such as `app.db`; write a file path with a slash (`./app.db`). These are allowed: `localhost`,
 `127.0.0.0/8`, `::1`, Unix socket paths, single-label names (compose services
@@ -207,12 +227,33 @@ expanded the same way. In each simple command these hosts are read:
 
 - a URL in a word (`postgres://...`, `--url=https://...`); a URL inside a
   quoted text with spaces, such as an SQL statement that stores a link, is
-  data and is not read;
+  data and is not read, and neither is the request body or header of a network
+  client (`curl -d '{"url":"https://..."}'`, `--json`, `-F`, `-H`, an httpie
+  request item `url=https://...`);
+- in any word of any program, and in the value of any option: an IP address
+  (`./seed --target 10.0.0.5`, `2001:db8::1`), an address or dotted name with a
+  port (`--url=db.example.com:5432`, `db.example.com:5432/app`), Go's
+  `tcp(host:port)` and Oracle's `@host` and `@//host` forms, each entry of a
+  comma-separated list included;
+- the value of an option whose name says it is a destination (`--db`,
+  `--database`, `--url`, `--uri`, `--target`, `--endpoint`, `--addr`,
+  `--address`, `--dsn`, `--broker`, `--hosts`, `--servers`, `--cluster`,
+  `--connection` and similar), when it is a URL or DSN or looks like a host
+  (`npm run seed -- --db db.example.com`);
+- an inline assignment `NAME=value` (`REDIS_URL=10.0.0.5:6379 ./seed`) is read
+  the same way as a `run.env` value, so the two checks agree, except that a
+  dotted value ending in a file extension is a file (`FIXTURES=seed.json`) and
+  a variable named `LANG`, `LC_*`, `TZ` or ending in `_MODULE`, `_FILE`,
+  `_PATH`, `_DIR` or `PATH` is read only for the address forms of the item
+  above (`DJANGO_SETTINGS_MODULE=app.settings.local` is a module, not a host);
 - a key/value connection string (`host=`, `hostaddr=`, `server=`,
   `data source=`, `address=`), including SQL Server forms such as
   `Server=tcp:db.example.com,1433` and `db\INSTANCE`;
 - the value of `--host`, `--db-host` or any `--...host`/`--...server` option, and
-  of a `NAME_HOST=`, `NAME_SERVER=` or `NAME_ADDR=` assignment;
+  of a `NAME_HOST=`, `NAME_SERVER=` or `NAME_ADDR=` assignment, including a
+  comma-separated list, an IPv6 address without brackets and a replica set
+  (`--host=rs0/db1.example.com:27017`). A value of a host option that reads as
+  none of these is refused, not taken for local;
 - the short host option of database clients, spaced or attached: `-h` for
   `mysql`, `mariadb`, `psql`, `pg_dump`, `pg_restore`, `redis-cli`,
   `mongorestore`, `clickhouse-client` and similar (`mysql -hdb.example.com`),
@@ -220,7 +261,8 @@ expanded the same way. In each simple command these hosts are read:
   the value looks like an address or a dotted name that does not end in a file
   extension, so `sort -h sizes.txt` and `du -h data.json` read no host;
 - the operands of network clients, with or without a scheme: `curl`, `wget`,
-  `httpie`/`xh`, `aria2c`, `websocat` (every operand), `nc`, `telnet`,
+  `httpie`/`xh` (the method in any case: `xh post ...`), `aria2c`, `websocat`
+  (every operand), `nc` (a number after `nc -l` is a port), `telnet`,
   `mongosh`, `cqlsh`, `grpcurl`, `ftp` (the first operand), their proxy options,
   and `socat` addresses (`TCP:db.example.com:5432`);
 - where `ssh`, `scp`, `sftp`, `rsync` and `mosh` connect: the host operand,
@@ -231,7 +273,18 @@ expanded the same way. In each simple command these hosts are read:
   `env -S`, ssh's remote command, a here-document read by a shell, and a
   quoted command handed to another program as one word (`watch 'curl ...'`).
   A here-document read by any other program (`psql <<SQL`) is data: only
-  connection strings in it are read.
+  connection strings in it are read, and psql's `\c dbname user host`
+  (also in `psql -c`).
+
+A data command that picks an environment by a production-like name is refused
+too, with its own message: an assignment named `*_ENV`, `ENV`, `*_ENVIRONMENT`,
+`*_STAGE`, `*_PROFILE`, `*_CONTEXT`, `*_MODE`, `*_TIER`, `*_NAMESPACE`,
+`*_SETTINGS` or `*_SETTINGS_MODULE`, or an option `--env`, `--environment`,
+`--stage`, `--profile`, `--context`, `--kube-context`, `--settings`,
+`--configuration`, `--mode`, `--tier` or `--namespace`, whose value reads as
+production or staging by the rules for target names (`RAILS_ENV=production`,
+`NODE_ENV=production`, `--env=production`,
+`--settings=app.settings.production`, `--context prod-cluster`).
 
 The same hosts count as local as for `run.env`, except where ssh connects.
 Anything else refuses the step, naming the command but never the host or value,
@@ -242,7 +295,18 @@ command reaches through a script in another language (`python3 -c`, an SQL
 statement, `mongosh --eval`), a file it reads, a config file, or a shell
 variable it expands (`psql -h "$H"`) is not seen; `run.env` variables are
 checked as above, and other variables are not passed to the step.
-`run.install` and `run.boot` are not scanned.
+`run.install` and `run.boot` are not scanned. The scan is a heuristic over the
+command text. In a positional operand or in the value of an option that does
+not say it is a destination, a dotted name without a port
+(`./seed db.example.com`) and an all-digit address (`./seed 167772165`) are not
+read; a name only a resolver or tool config knows (a TNS alias such as
+`scott/tiger@orcl`, an ssh alias, a `pg_service.conf` service), cloud CLIs
+(`heroku pg:reset`, `supabase db reset --linked`) and an environment picked by
+a setting not listed above (`rails runner -e production`) are not seen either.
+The address forms are refused even when they are data, so a seed that passes a
+literal address or `host:port` to its own program as data is refused
+(`./seed --note 10.0.0.5`); a URL in an option value that is data
+(`--avatar-url=https://...`) is refused too.
 
 A stack that runs through service doubles proves the product calls the service
 correctly, not that the real service behaves the same (see

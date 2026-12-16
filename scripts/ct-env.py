@@ -90,10 +90,21 @@ def loopback_url(value, label):
 
 
 URL_START = re.compile(r'(?:[A-Za-z][A-Za-z0-9+.-]*:)+//')  # also jdbc:postgresql:// and similar stacked schemes
-DSN_HOST = re.compile(r'(?i)(?:^|[\s;])(?:host|hostaddr|server|data source)\s*=\s*([\'"]?)([^;\'"\s]*)\1')
+# A list of URLs in one value (ES_HOSTS=http://a:9200,http://b:9200): split before each further scheme://.
+URL_LIST = re.compile(r'[\s,]+(?=(?:[A-Za-z][A-Za-z0-9+.-]*:)+//)')
+DSN_HOST = re.compile(r'(?i)(?:^|[\s;(])(?:host|hostaddr|server|data source)\s*=\s*([\'"]?)((?:\(local(?:db)?\))?[^;\'"\s()]*)\1')
 LABEL = re.compile(r'[a-z0-9_]([a-z0-9_-]*[a-z0-9_])?')
 # A bare value such as db.example.com, db.example.com:5432, 10.0.0.5 or [2001:db8::1]:5432 (a *_HOST variable).
 BARE_HOST = re.compile(r'(?i)(\[[0-9a-f:.%]+\]|[a-z0-9_-]+(?:\.[a-z0-9_-]+)+\.?)(?::\d+)?')
+# [user[/password]@]host:port[/path]: db.example.com:5432/app, 10.0.0.5:6379/0, scott/tiger@db.example.com:1521/ORCL.
+HOST_PORT = re.compile(r'(?i)(?:[^\s@]*@)?(\[[0-9a-f:.%]+\]|[a-z0-9_-]+(?:\.[a-z0-9_-]+)*\.?):(\d+)(?:[/?#:].*)?', re.S)
+# Go MySQL user:pw@tcp(host:port)/db; Oracle jdbc:oracle:thin:@host:1521:SID, @//host:1521/svc and (HOST=host).
+TCP_ADDRESS = re.compile(r'(?i)(?:^|[^a-z0-9_])(?:tcp|tcp4|tcp6|udp|udp4|udp6)\(([^)]*)\)')
+ORACLE = re.compile(r'(?i)\bjdbc:oracle:[a-z0-9]+:[^@\s]*@(?://)?(\[[^\]\s]*\]|[^:/?\s,;()\'"]*)|@//(\[[^\]\s]*\]|[^:/?\s,;()\'"]*)')
+# Text that names a connection; when nothing in it parses as a host, the value is refused, not taken for local.
+HOST_SHAPED = re.compile(r'(?i)://|(?:^|[^a-z0-9_])(?:tcp|tcp4|tcp6|udp|udp4|udp6)\(|\bjdbc:|@//|(?:^|[\s;(])(?:host|hostaddr|server|data source)\s*=\s*[^\s;()]')
+LOCALE = re.compile(r'(?:[a-z]{2,3}(?:_[A-Z]{2})?|C|POSIX)\.[A-Za-z0-9-]+(?:@[A-Za-z]+)?')  # en_US.UTF-8, C.UTF-8
+CANNOT_READ = '\x00unreadable'  # a value that names a connection this check cannot read; never local
 
 
 def url_authorities(rest):
@@ -109,52 +120,91 @@ def url_authorities(rest):
     return out
 
 
-def bare_hosts(value):
-    """Hosts in a value that is only host[:port] (or a comma-separated list of them); [] for other text."""
-    parts = [p.strip() for p in value.split(',')]
-    if not all(BARE_HOST.fullmatch(p) for p in parts):
-        return []
-    found = []
-    for part in parts:
-        host = BARE_HOST.fullmatch(part).group(1)
+def ipv6_literal(text):
+    """The address when text is an IPv6 address without brackets (2001:db8::1, ::ffff:10.0.0.5, fe80::1%eth0)."""
+    if text.count(':') < 2 or not re.search(r'\d', text):  # A::B is a Ruby or C++ name, not an address
+        return None
+    try:
+        ipaddress.IPv6Address(text.split('%')[0])
+    except ValueError:
+        return None
+    return text.lower()
+
+
+def bare_host(part):
+    """The host of one bare entry: a dotted name or address with an optional port, an IPv6 address with or without
+    brackets, or [user@]host:port[/path]; None for other text. 1.2.3 is a version, not a host: a dotted name needs a
+    letter in its last label or four numeric parts."""
+    part = part.strip()
+    if ipv6_literal(part):
+        return part.lower()
+    match = BARE_HOST.fullmatch(part)
+    if match and not LOCALE.fullmatch(part):
+        host = match.group(1)
         labels = host.strip('[]').rstrip('.').split('.')
-        # 1.2.3 is a version, not a host; a dotted name needs a letter in its last label or four numeric parts.
         if host.startswith('[') or re.search('[a-z]', labels[-1], re.I) or (len(labels) == 4 and all(x.isdigit() for x in labels)):
-            found.append(part)
-    return found
+            return part
+    match = HOST_PORT.fullmatch(part)
+    if match and not match.group(1).isdigit() and not LOCALE.fullmatch(match.group(1)):
+        return f'{match.group(1)}:{match.group(2)}'
+    return None
+
+
+def bare_hosts(value):
+    """Hosts in a value that is only host[:port] entries (one, or a comma-separated list); [] for other text."""
+    return [h for h in (bare_host(p) for p in value.split(',')) if h]
 
 
 def value_hosts(value):
-    """Hosts a value connects to: a URL (scheme://[user[:pw]@]host...), a key=value DSN (host=...),
-    or a bare dotted host name or address with an optional port; [] if it names none."""
+    """Hosts a value connects to: each URL in it (scheme://[user[:pw]@]host..., a comma-separated list of them), a
+    key=value DSN (host=...), Go's tcp(host:port), Oracle's @host and @//host, or bare host[:port] entries; [] if it
+    names none. A value that has the shape of a connection but yields no host gives CANNOT_READ."""
     value = value.strip()
-    found = []
-    match = URL_START.match(value)
-    if match:
-        found += url_authorities(value[match.end():])
-        found += [v for k, v in parse_qsl(urlsplit(value[match.end() - 2:]).query) if k.lower() in ('host', 'hostaddr')]
-    else:
-        found += [m.group(2) for m in DSN_HOST.finditer(value)] or bare_hosts(value)
+    found, ports_allowed = [], []
+    for element in URL_LIST.split(value):
+        element = element.strip(' \t\r\n,')
+        match = URL_START.match(element)
+        if match:
+            found += url_authorities(element[match.end():])
+            found += [v for k, v in parse_qsl(urlsplit(element[match.end() - 2:]).query) if k.lower() in ('host', 'hostaddr')]
+        else:
+            dsn = [m.group(2) for m in DSN_HOST.finditer(element)]
+            ports_allowed += dsn  # Server=tcp:db,1433: the number after the comma is a port
+            found += dsn or bare_hosts(element)
+    found += [m.group(1) for m in TCP_ADDRESS.finditer(value)]
+    found += [m.group(1) if m.group(1) is not None else m.group(2) for m in ORACLE.finditer(value)]
     hosts = []
     for item in found:
-        for part in unquote(item).split(','):
+        for index, part in enumerate(unquote(item).split(',')):
             part = part.strip().lower()
             part = part[4:] if part.startswith('tcp:') else part
             if part.startswith('['):
                 hosts.append(part[1:].partition(']')[0])
-            elif not part.isdigit():
+            elif part.startswith(('(local)', '(localdb)')):  # SQL Server's own machine
+                hosts.append('localhost')
+            elif ipv6_literal(part):
+                hosts.append(part)
+            elif not (part.isdigit() and index and item in ports_allowed):
                 hosts.append(re.sub(r':\d*$', '', part).rstrip('.'))
+    if not any(hosts) and HOST_SHAPED.search(value) and not re.fullmatch(r'(?:[a-z][a-z0-9+.-]*:)+//(?:[^@/?#]*@)?(?:[/?#].*)?',
+                                                                         value, re.I | re.S):
+        return [CANNOT_READ]
     return hosts
 
 
-# Words that mark a production or shared environment, matched as word parts of a name in any case:
-# prod, PRODUCTION, prod-eu, liveDb, my_staging2, and run together with up to four more letters: proddb, prodeu,
-# stagingdb, mylive. The name is an extra refusal; the hosts decide what is local.
+# Words that mark a production or shared environment, matched in any case in a name's word parts (split at anything
+# that is not a letter and at a lower-to-upper case change). The name is an extra refusal; the hosts decide what is local.
+# - prod, production, preprod, preproduction, staging, prd, stg and uat also count run together with any other
+#   letters before or after them (proddb, PRODUCTIONREPLICA, acmecorpprod, mycompanystaging, uatdb), unless the word
+#   part is an ordinary English word (product, produce, prodigy, prodding, squat).
+# - live and stage are English words that start and end many tool names (livekit, livebook, backstage, stagehand), so
+#   they count only as a word part of their own (live, LIVE, liveDb, my-stage) or run together with one of
+#   LIVE_STAGE_AFFIXES (livedb, stagedb, liveenv).
 PRODUCTION_WORDS = frozenset({'prod', 'production', 'prd', 'preprod', 'preproduction', 'live', 'staging', 'stage', 'stg', 'uat'})
-# English words that begin or end with one of those and are not about an environment.
-NOT_PRODUCTION = frozenset({'product', 'products', 'produce', 'produces', 'produced', 'producer', 'prodigy', 'prodding',
-                            'alive', 'olive', 'olives', 'lively', 'liver', 'livers', 'livery', 'lives', 'lived', 'liven',
-                            'staged', 'stager', 'stages', 'stagey', 'squat', 'squats'})
+RUN_TOGETHER = ('preproduction', 'production', 'preprod', 'staging', 'prod', 'prd', 'stg', 'uat')  # longest first
+NOT_PRODUCTION_START = ('produc', 'prodig', 'prodrom')
+NOT_PRODUCTION = frozenset({'prodding', 'prodded', 'squat'})
+LIVE_STAGE_AFFIXES = ('db', 'pg', 'sql', 'data', 'env', 'api', 'app', 'site', 'srv', 'server', 'cluster', 'eu', 'us')
 
 
 def word_parts(text):
@@ -165,15 +215,21 @@ def word_parts(text):
 
 
 def production_word(text, words=PRODUCTION_WORDS):
-    """The first production-like word in text: a word part that is one, or that starts or ends with one followed or
-    preceded by at most four letters (proddb, prodeu, stagingdb), unless it is an ordinary English word; or None."""
-    for part in sorted(word_parts(text)):
+    """The first production-like word in text by the rules above, or None. The run-together rules read the
+    lower-cased parts, so PRODUCTIONREPLICA, productionreplica and ProductionReplica all count."""
+    parts = sorted(word_parts(text))
+    for part in parts:
         if part in words:
             return part
-        if part in NOT_PRODUCTION:
-            continue
-        for word in sorted(words):
-            if len(part) - len(word) <= 4 and (part.startswith(word) or part.endswith(word)):
+    for part in parts:
+        for word in RUN_TOGETHER:
+            if word not in words or not (part.startswith(word) or part.endswith(word)):
+                continue
+            if len(word) <= 4 and (part in NOT_PRODUCTION or part.startswith(NOT_PRODUCTION_START)):
+                continue  # product, producer, prodigy (production and preprod are long words, read before this)
+            return word
+        for word in ('live', 'stage'):
+            if word in words and any(part in (word + a, a + word) for a in LIVE_STAGE_AFFIXES):
                 return word
     return None
 
@@ -191,8 +247,10 @@ def local_host(host):
     except ValueError:
         try:  # shorthand IPv4 forms such as 127.1 or 0x7f000001
             ip = ipaddress.ip_address(socket.inet_aton(host))
-        except OSError:
+        except (OSError, ValueError):
             return bool(LABEL.fullmatch(host)) and production_word(host) is None
+    if getattr(ip, 'ipv4_mapped', None):  # ::ffff:10.0.0.5 is 10.0.0.5
+        ip = ip.ipv4_mapped
     return ip.is_loopback or ip.is_unspecified
 
 
@@ -266,6 +324,22 @@ for _alias, _tool in (('wget2', 'wget'), ('https', 'http'), ('xh', 'http'), ('xh
                       ('curlie', 'curl'), ('ncat', 'nc'), ('netcat', 'nc'), ('mongo', 'mongosh'), ('lftp', 'ftp'),
                       ('tftp', 'ftp')):
     NETWORK_TOOLS[_alias] = NETWORK_TOOLS[_tool]
+# Options and assignments whose value is often a destination: --db db.example.com, --url=..., --brokers a,b.
+HINT_OPTION = re.compile(r'(?i)--?[a-z0-9_-]*(?:db|database|url|uri|target|endpoint|addr|address|dsn|broker|brokers|'
+                         r'redis|mongo|remote|hosts|servers|ip|cluster|nodes|seeds|bootstrap-servers?|connection|conn)')
+# Assignments and options that pick an environment by name: RAILS_ENV=production, --env=production, --context prod-x.
+SETTING_NAME = re.compile(r'(?i)(?:[A-Za-z0-9_]*_)?(?:env|environment|stage|profile|context|settings|settings_module|'
+                          r'mode|tier|namespace)')
+SETTING_OPTION = re.compile(r'(?i)--?(?:env|environment|stage|profile|context|kube-context|settings|configuration|'
+                            r'mode|tier|namespace)')
+PRODUCTION_SETTING = UNREADABLE + 'production-setting'
+# Assignments whose value is a module, path or locale: only literal hosts (an address, host:port) are read in them.
+NOT_HOST_NAME = re.compile(r'(?i)LANG|LANGUAGE|LC_[A-Z]+|TZ|[A-Za-z0-9_]*(?:_MODULE|_FILE|_PATH|_DIR|PATH)')
+HTTP_METHODS = frozenset('GET HEAD POST PUT PATCH DELETE OPTIONS TRACE CONNECT'.split())
+# Options of network clients whose value is a request body or header: data, not where the client connects
+# (curl -d '{"url":"https://example.com"}' localhost:3000/api/links).
+DATA_OPTIONS = frozenset(('-d --data --data-raw --data-binary --data-urlencode --data-ascii --json -F --form --form-string '
+                          '-H --header --post-data --body-data --raw').split())
 REMOTE_SHELLS = frozenset({'ssh', 'scp', 'sftp', 'rsync', 'mosh'})
 SSH_VALUE_OPTIONS = frozenset('bcDEeFiJLlmOoPpQRSWwBI')  # ssh, scp, sftp: the options that take a value
 HOST_FLAG = re.compile(r'(?i)--?[a-z0-9_-]*(?:host|hostname|hostaddr|server)')  # long forms; -H is often a header
@@ -487,25 +561,37 @@ def _sqlserver(value):
 
 
 def option_hosts(value):
-    """Hosts in the value of a host option or a *_HOST assignment: a URL or DSN, a SQL Server address, or a bare
-    host[:port], single-label names included. A value with text only the shell knows (a brace list, a glob, a command
-    substitution) is returned whole, so it is never taken for a local host."""
+    """Hosts in the value of a host option or a *_HOST assignment: a URL or DSN, a SQL Server address, a replica set
+    (rs0/h1:27017,h2:27017), or bare host[:port] entries, single-label names and IPv6 without brackets included. A
+    value that is none of these (a brace list, a glob, a command substitution, any other text) is returned whole, so
+    it is never taken for a local host."""
     value = value.strip()
     hosts = value_hosts(value)
     if hosts:
         return hosts
     if re.match(r'(?i)(?:tcp|np|lpc|admin):|\\\\|\(local', value) or re.search(r',\d+$|\\', value):
         value = _sqlserver(value)
-    if SIMPLE_HOST.fullmatch(value):
-        host = value.lower()
-        return [host[1:].partition(']')[0] if host.startswith('[') else re.sub(r':\d*$', '', host).rstrip('.')]
-    return [value] if re.search(r'[{}*?`' + UNREADABLE + ']', value) else []
+    replica = re.fullmatch(r'[A-Za-z0-9_-]+/([^/]+)', value)
+    entries = (replica.group(1) if replica else value).split(',')
+    out = []
+    for entry in entries:
+        entry = entry.strip()
+        if not entry:
+            continue
+        if ipv6_literal(entry):
+            out.append(entry.lower())
+        elif SIMPLE_HOST.fullmatch(entry):
+            host = entry.lower()
+            out.append(host[1:].partition(']')[0] if host.startswith('[') else re.sub(r':\d*$', '', host).rstrip('.'))
+        else:
+            out.append(entry)
+    return out
 
 
 def _host_like(value):
     """For a program not known to take a host: an address, or a dotted name that does not end in a file extension."""
     host = option_hosts(value)
-    if not host or not host[0]:
+    if not host or not host[0] or re.search(r'\s', host[0]):
         return False
     if re.search(r'[{}*?`' + UNREADABLE + ']', host[0]):
         return True
@@ -515,21 +601,25 @@ def _host_like(value):
     return len(labels) > 1 and labels[-1].isalpha() and labels[-1].lower() not in FILE_EXTENSIONS
 
 
-def _address(word):
-    """The host of an operand of a network client: scheme://host/..., [user@]host[:port][/path], or none."""
+def _address(word, port_only=False):
+    """The host of an operand of a network client: scheme://host/..., [user@]host[:port][/path], or none.
+    port_only: a bare number is a port here (nc -l 8080), not an integer address."""
     if URL_START.match(word):
         return value_hosts(word)
     if word.startswith('@') or word == '-' or '=' in word or re.match(r'[A-Za-z0-9_-]+:(?!\d)', word):
         return []  # a file (@data.json), stdin, a request item (name=value, Header:value)
     spec = re.split(r'[/?#]', word, maxsplit=1)[0].rpartition('@')[2]
-    if not spec or spec.isdigit():
+    if not spec or (spec.isdigit() and port_only):
         return []  # a port
-    return option_hosts(spec) or [spec]
+    if ipv6_literal(word):
+        return [word.lower()]
+    return option_hosts(spec) or [spec]  # an all-digit host is an address too: curl 167772165/reset
 
 
 def _network_hosts(tool, words, found):
     value_opts, address_opts, operands = NETWORK_TOOLS[tool]
     value_opts, address_opts = set(value_opts.split()), set(address_opts.split())
+    listen = tool in ('nc', 'ncat', 'netcat') and any(re.fullmatch(r'-[A-Za-z]*l[A-Za-z]*|--listen', w) for w in words)
     seen, skip, i = 0, None, 0
     while i < len(words):
         word = words[i]
@@ -564,12 +654,12 @@ def _network_hosts(tool, words, found):
             continue
         if word.startswith('-'):
             continue
-        if tool in ('http', 'https', 'xh', 'xhs', 'httpie') and seen == 0 and re.fullmatch(r'[A-Z]+', word):
-            continue  # the method
+        if tool in ('http', 'https', 'xh', 'xhs', 'httpie') and seen == 0 and word.upper() in HTTP_METHODS:
+            continue  # the method, in any case (xh post ...)
         if operands != 'all' and seen:
             continue
         seen += 1
-        found += [(h, False) for h in _address(word)]
+        found += [(h, False) for h in _address(word, port_only=listen)]
 
 
 def _ssh_option(option, found, depth):
@@ -645,11 +735,110 @@ def _first_program(text):
     return ''
 
 
+def _dotted_host(host):
+    """A host written as an address or a dotted name: an IPv4 address, an IPv6 address, or a name whose last label
+    has a letter and is not a file extension (db.example.com, not seed.sql or 1.2.3)."""
+    host = host.strip('[]').rstrip('.').lower()
+    if ipv6_literal(host):
+        return True
+    labels = host.split('.')
+    if len(labels) == 4 and all(x.isdigit() for x in labels):
+        return True
+    return (len(labels) > 1 and all(LABEL.fullmatch(x) for x in labels) and bool(re.search('[a-z]', labels[-1]))
+            and labels[-1] not in FILE_EXTENSIONS)
+
+
+def _literal_hosts(text):
+    """Hosts written out in one word of any program, whatever option it belongs to: an IP address (10.0.0.5,
+    2001:db8::1), an address or dotted name with a port (db.example.com:5432/app, scott/tiger@db.example.com:1521/x),
+    Go's tcp(host:port) and Oracle's @host forms. Each entry of a comma-separated list is read."""
+    out = [m.group(1) for m in TCP_ADDRESS.finditer(text)]
+    out += [m.group(1) if m.group(1) is not None else m.group(2) for m in ORACLE.finditer(text)]
+    for part in text.split(','):
+        part = part.strip()
+        if ipv6_literal(part):
+            out.append(part)
+            continue
+        match = HOST_PORT.fullmatch(part)
+        host = match.group(1) if match else part
+        if (match or re.fullmatch(r'[0-9.]+', part)) and _dotted_host(host):
+            out.append(host)
+    hosts = []
+    for host in out:
+        host = host.strip().lower()
+        host = host[1:].partition(']')[0] if host.startswith('[') else host
+        hosts.append(host if ipv6_literal(host) else re.sub(r':\d*$', '', host).rstrip('.') or CANNOT_READ)
+    return hosts
+
+
+def _psql_connect(text):
+    """Hosts of psql's \\c (\\connect) meta-command: \\c dbname user host port, or \\c with a connection string."""
+    hosts = []
+    for match in re.finditer(r'\\c(?:onnect)?[ \t]+([^\n\\]*)', text):
+        rest = match.group(1).strip()
+        if '=' in rest or '://' in rest:
+            hosts += value_hosts(rest.strip('\'"'))
+            continue
+        args = rest.split()
+        if len(args) > 2 and args[2] != '-':
+            hosts += option_hosts(args[2])
+    return hosts
+
+
+def _data_words(words):
+    """Indexes of words that are a network client's request body or header, or an httpie request item
+    (name=value, Header:value): data the client sends, not where it connects."""
+    data = set()
+    for i, word in enumerate(words):
+        tool = os.path.basename(word)
+        if tool not in NETWORK_TOOLS:
+            continue
+        operand = None
+        for j in range(i + 1, len(words)):
+            other = words[j]
+            if other in DATA_OPTIONS:
+                data.add(j + 1)
+            elif other.startswith('--') and other.partition('=')[0] in DATA_OPTIONS:
+                data.add(j)
+            elif other[:2] in DATA_OPTIONS and len(other) > 2 and not other.startswith('--'):
+                data.add(j)
+            elif tool in ('http', 'https', 'xh', 'xhs', 'httpie') and not other.startswith('-') and j - 1 not in data:
+                if operand is None and other.upper() not in HTTP_METHODS:
+                    operand = j
+                elif operand is not None and re.match(r'[^/]*?(?::=|==|=|:|@)', other):
+                    data.add(j)
+    return data
+
+
 def _scan_words(words, found, depth):
     """Hosts one simple command names, as (host, loopback_only) pairs added to found."""
+    data = _data_words(words)
     for i, word in enumerate(words):
         nxt = words[i + 1] if i + 1 < len(words) else None
         spaced = bool(re.search(r'\s', word))
+        found += [(h, False) for h in _psql_connect(word)]
+        name, eq, rest = word.partition('=')
+        option = word if word.startswith('-') and not eq else (name if name.startswith('-') else None)
+        if (eq and VAR.fullmatch(name) and SETTING_NAME.fullmatch(name) or option and SETTING_OPTION.fullmatch(option)) \
+                and production_word(rest if eq else (nxt or '')):
+            found.append((PRODUCTION_SETTING, False))  # RAILS_ENV=production, --env=production, --context prod-cluster
+        if i in data:
+            continue  # curl -d '{"url":"https://example.com"}': a body, not a destination
+        if not spaced:
+            if eq and VAR.fullmatch(name) and not HOST_NAME.fullmatch(name):
+                # NAME=value: read as run.env values are, except that a file name is a file (FIXTURES=seed.json)
+                # and names that hold a module, path or locale (DJANGO_SETTINGS_MODULE, LANG) read only literal hosts.
+                if NOT_HOST_NAME.fullmatch(name) or (re.fullmatch(r'[A-Za-z0-9_.-]+', rest)
+                                                     and rest.rpartition('.')[2].lower() in FILE_EXTENSIONS):
+                    found += [(h, False) for h in _literal_hosts(rest)]
+                else:
+                    found += [(h, False) for h in value_hosts(rest)]
+            elif eq and option and HINT_OPTION.fullmatch(option):
+                found += [(h, False) for h in value_hosts(rest) or (option_hosts(rest) if _host_like(rest) else [])]
+            else:
+                found += [(h, False) for h in _literal_hosts(rest if eq and option else word)]
+        if not eq and option and HINT_OPTION.fullmatch(option) and nxt is not None and i + 1 not in data:
+            found += [(h, False) for h in value_hosts(nxt) or (option_hosts(nxt) if _host_like(nxt) else [])]
         # A URL anywhere in a word, unless the word is prose or SQL with spaces and the URL is only inside it.
         if not spaced:
             for match in URL_START.finditer(word):
@@ -723,8 +912,9 @@ def _scan_script(text, found, depth=0):
         _scan_words(words, found, depth)
     for script in nested:
         _scan_script(script, found, depth + 1)
-    for body in data:  # a here-document a client reads (psql <<SQL): only connection strings in it count
+    for body in data:  # a here-document a client reads (psql <<SQL): only connection strings and \c in it count
         found += [(h, False) for m in DSN_IN_TEXT.finditer(body) for h in option_hosts(m.group(1))]
+        found += [(h, False) for h in _psql_connect(body)]
 
 
 def _expand_variables(word):
@@ -785,15 +975,21 @@ def check_data_step(entry, name, run, args, env=None, passed=()):
     what = args.action + (f' {args.verb}' if getattr(args, 'verb', None) else '')
     if entry.get('read_only') not in (None, False):
         raise EnvError(f'refusing {what}: target {name} is marked read_only, and {what} changes data')
-    remote = [label for label, value in commands if value not in (None, '', []) and not command_is_local(value)]
+    commands = [(label, value) for label, value in commands if value not in (None, '', [])]
+    production = [label for label, value in commands if any(h == PRODUCTION_SETTING for h, _ in command_hosts(value))]
+    if production:
+        raise EnvError(f'refusing {what}: {", ".join(production)} selects an environment whose name reads as production '
+                       'or staging (such as RAILS_ENV=production, --env=production or --context prod-cluster). '
+                       'Run data steps with the local test settings')
+    remote = [label for label, value in commands if not command_is_local(value)]
     if remote:
-        raise EnvError(f'refusing {what}: {", ".join(remote)} names a host that is not this machine or a local container. '
-                       'ct-env changes data only through local services, and no target field (confirmed_by, '
+        raise EnvError(f'refusing {what}: {", ".join(remote)} names a host that is not this machine or a local container, '
+                       'or a connection this check cannot read. ct-env changes data only through local services, and no target field (confirmed_by, '
                        'remote_dependencies) makes a host written into a command local. Point the command at a local service')
     remote = [var for var in passed if not all(local_host(h) for h in value_hosts(env[var]))]
     if remote:
         raise EnvError(f'refusing {what}: {", ".join(remote)} (from run.env) points at a host that is not this machine or '
-                       f'a local container, and {what} changes data. remote_dependencies lets up use a remote sandbox '
+                       f'a local container (or at one this check cannot read), and {what} changes data. remote_dependencies lets up use a remote sandbox '
                        'service; it never lets a data step run against one. Point it at a local service')
 
 
@@ -818,7 +1014,7 @@ def check_destinations(entry, name, env, passed):
                        'or staging. ct-env seeds and resets data, and remote_dependencies does not cover such a host')
     if refused:
         raise EnvError(f'refusing: {", ".join(refused)} (from run.env) points at a host that is not this machine or a local '
-                       'container. ct-env seeds and resets data, so the stack must use local services. Point it at a local '
+                       'container, or names a connection this check cannot read. ct-env seeds and resets data, so the stack must use local services. Point it at a local '
                        f'service, or, if a human approved this remote test sandbox, list the name under remote_dependencies: '
                        f'on target {name} (up only: a data step never runs against it)')
 

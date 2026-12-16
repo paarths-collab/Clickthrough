@@ -26,7 +26,9 @@ save it, and reuse it. Commit only when the user authorized it.
   `data: writable-test`, any non-loopback `base_url`, data steps on a
   `read_only: true` target, and a data step (seed, reset, prove, job, clock
   move, snapshot restore) whose commands, `run.reset_check` included, or
-  `run.env` values name a host off this machine; neither `confirmed_by` nor
+  `run.env` values name a host off this machine (or a connection it cannot
+  read), or that selects a production environment (`RAILS_ENV=production`,
+  `--context prod-cluster`); neither `confirmed_by` nor
   `remote_dependencies` overrides that. It never adopts or stops a process it did not start.
   A sandbox service (step 2) can be a dependency of the local stack for `up`
   through `remote_dependencies`, never one whose host reads as staging or

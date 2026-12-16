@@ -272,6 +272,88 @@ class ProdGuardTest(unittest.TestCase):
             with self.subTest(command=command):
                 self.assert_seed_runs(command)
 
+    # Round 2 (phase 1, N5 with sweep N24 and N25): host encodings and forms the first repair did not read.
+    ROUND2_COMMANDS = (
+        "psql 'postgres://u@167772165/app' -f s.sql", 'curl -X POST 167772165/reset', 'curl http://0x0a000005/x',
+        "psql -h 2001:db8::1 -c 'select 1'", 'PGHOST=2001:db8::1 psql', 'psql -h ::ffff:10.0.0.5',
+        "REDIS_URL=10.0.0.5:6379 sh -c 'true'", 'DB=db.example.com:5432 ./seed.sh', 'DB_URI=10.0.0.5 ./s',
+        'DB_IP=10.0.0.5 ./s', 'DB_ADDRESS=10.0.0.5 ./s', './seed --url=db.example.com:5432', './seed --target 10.0.0.5',
+        'npm run seed -- --db db.example.com', "DSN='u:p@tcp(10.0.0.5:3306)/app' ./seed",
+        "./seed 'u:p@tcp(db.example.com:3306)/app'", "DSN='u:p@tcp()/app' ./seed",
+        "mongosh --host=rs0/10.0.0.5:27017 --eval 'db.dropDatabase()'", 'xh post api.example.com/reset',
+        "psql -c '\\c app user 10.0.0.5'", 'psql <<SQL\n\\c app user 10.0.0.5\nSQL\n',
+        'ES_HOSTS=http://localhost:9200,http://es.example.com:9200 ./seed', './seed --hosts=localhost,db.example.com',
+        './seed --host=db1,db.example.com', './seed jdbc:oracle:thin:@db.example.com:1521:ORCL',
+        './seed jdbc:oracle:thin:@//db.example.com:1521/svc', 'sqlplus scott/tiger@//db.example.com:1521/svc @seed.sql',
+        'DB=scott/tiger@db.example.com:1521/ORCL ./seed', './seed db.example.com:5432/app', './seed 2001:db8::1')
+
+    def test_round2_integer_and_ipv6_addresses_inline_host_ports_and_client_forms_are_refused(self):
+        for tail in self.ROUND2_COMMANDS:
+            with self.subTest(tail=tail):
+                self.assert_seed_refused(f'{PY} mark.py seed && {tail}')
+        for command in (['curl', '-X', 'POST', 'http://167772165/reset'], ['psql', '-h', '2001:db8::1'],
+                        ['node', 'seed.js', '--db', 'db.example.com']):
+            with self.subTest(command=command):
+                self.assert_seed_refused(command)
+
+    ROUND2_VALUES = ('postgres://u@167772165/app', '2001:db8::1', '::ffff:10.0.0.5', 'u:p@tcp(10.0.0.5:3306)/app',
+                     'http://localhost:9200,http://es.example.com:9200', 'localhost:9200,es.example.com:9200',
+                     'jdbc:oracle:thin:@db.example.com:1521:ORCL', 'jdbc:oracle:thin:@//db.example.com:1521/svc',
+                     'scott/tiger@db.example.com:1521/ORCL', 'db.example.com:5432/app', '10.0.0.5:6379/0',
+                     'mongodb://localhost:1,db.example.com:2/x', 'u:p@tcp()/app',
+                     '(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=db.example.com)(PORT=1521)))')
+    LOCAL_VALUES = ('postgres://u@127.0.0.1/app', '::1', '::ffff:127.0.0.1', 'u:p@tcp(127.0.0.1:3306)/app',
+                    'http://localhost:9200,http://db:9200', 'db:5432/app', 'mongodb://localhost:1,db:2/x', 'postgres:///app',
+                    'http://2130706433/', 'sqlite:///tmp/x.db', 'admin@example.com', '5432')
+
+    def test_round2_run_env_reads_the_same_forms_and_agrees_with_inline_assignments(self):
+        env = load_env()
+        self.write()
+        for value in self.ROUND2_VALUES:
+            with self.subTest(value=value):
+                result = self.ct('seed', env={'DATABASE_URL': value})
+                self.refused(result, 'DATABASE_URL')
+                self.assertNotIn('example.com', result.stdout + result.stderr)
+                self.assertFalse(env.command_is_local(f"DATABASE_URL='{value}' ./seed"))
+        for value in self.LOCAL_VALUES:
+            with self.subTest(value=value):
+                self.clear()
+                seed = self.ct('seed', env={'DATABASE_URL': value})
+                self.assertEqual(seed.returncode, 0, seed.stderr)
+                self.assertTrue(env.command_is_local(f"DATABASE_URL='{value}' ./seed"))
+
+    def test_round2_production_words_match_in_any_case_and_tool_names_with_live_or_stage_run(self):
+        for name in ('PRODUCTIONREPLICA', 'productionreplica', 'acmecorpprod', 'customerprod', 'mycompanystaging',
+                     'prodeuwest1', 'preprodmirror'):
+            with self.subTest(name=name):
+                self.write(target={'name': name})
+                self.refused(self.ct('seed', target=name), 'reads as a production or shared environment')
+        env = load_env()
+        for host in ('livekit', 'livebook', 'backstage', 'mainstage', 'liveblog', 'stagehand'):
+            with self.subTest(host=host):
+                self.clear()
+                self.write(run={'seed': [PY, 'mark.py', 'seed', f'http://{host}:7880/x']})
+                result = self.ct('seed', env={'DATABASE_URL': f'ws://{host}:7880'})
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn('ran-seed', self.ran())
+                env.check_destinations({'name': 'local'}, 'local', {'DATABASE_URL': f'ws://{host}:7880'}, ['DATABASE_URL'])
+
+    def test_round2_a_data_command_that_selects_a_production_environment_is_refused(self):
+        for tail in ('RAILS_ENV=production ./seed', 'NODE_ENV=production npm run seed',
+                     'php artisan migrate:fresh --env=production', './manage.py flush --settings=app.settings.production',
+                     'kubectl --context prod-cluster exec x -- reset', 'DJANGO_SETTINGS_MODULE=app.settings.prod ./seed'):
+            with self.subTest(tail=tail):
+                self.assert_seed_refused(f'{PY} mark.py seed && {tail}', 'selects an environment')
+
+    def test_round2_data_payloads_and_local_settings_still_run(self):
+        for tail in ("curl -X POST localhost:9/api/links -d '{\"url\":\"https://example.com\"}' || true",
+                     "curl --json '{\"u\":\"https://x.example.com\"}' localhost:9 || true",
+                     'http POST localhost:9/links url=https://example.com || true', 'LANG=C.UTF-8 true',
+                     'FIXTURES=seed.json true', 'DJANGO_SETTINGS_MODULE=app.settings.local true', 'RAILS_ENV=test true',
+                     'PGHOST=::1 true', "DSN='u:p@tcp(127.0.0.1:3306)/app' true", 'true --target localhost:3000'):
+            with self.subTest(tail=tail):
+                self.assert_seed_runs(f'{PY} mark.py seed; {tail}')
+
     def test_repeat_reset_between_refuses_before_any_attempt(self):
         spec = importlib.util.spec_from_file_location('ct_repeat_under_test', ROOT / 'scripts' / 'ct-repeat.py')
         repeat = importlib.util.module_from_spec(spec)
