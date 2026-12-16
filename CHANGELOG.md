@@ -34,6 +34,10 @@ assertion no longer hides the routes after it, and a commented-out route stays o
 even when its comment shows a "/*" example. What the lexer cannot read is reported
 as could not determine and the rest of the file is still read. Routes found this
 way make a recorded inventory review stale: reconcile them and record it again.
+The inventory now records the scanner that wrote it (`scanner_sha256`), and
+ct-check and ct-approve read one written by another version of ct-inventory.py,
+including any written before this release, as out of date: regenerate it after
+upgrading, so routes the new scanner finds reach the review.
 
 Service doubles support required fields, route overrides, response sequences,
 delays, disconnections and recursive credential redaction. CI includes Linux and

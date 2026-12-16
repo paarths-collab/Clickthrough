@@ -335,6 +335,40 @@ class TestJsLexer(unittest.TestCase):
         self.assertNotIn("/* c */", masked)
         self.assertNotIn("/* d */", masked)
 
+    def test_a_body_after_a_conditional_return_type_or_a_type_alias_ends_no_value(self):
+        # Review round 2 of the lexer: a conditional return type (`T extends U ? X : Y`) hid the body's "{",
+        # and a type alias's `{ a: T }` was read as an object literal, so the regular expression on the next
+        # line was read as a division and its "/*" blanked both routes with no diagnostic.
+        tail = "/[/*]/.test(s);\napp.get('/a', h);\napp.post('/b', h); /* note */\n"
+        for name, head in {
+                "conditional return type": "function f<T>(x: T): T extends string ? Array<T> : Set<T> {\n"
+                                           "  return x as any;\n}\n",
+                "nested conditional": "function g<T>(x: T): T extends A ? (T extends B ? 1 : 2) : 3 {\n  return 1\n}\n",
+                "type alias": "type X<T> = { a: T }\n",
+                "union type alias": "type Y = { a: 1 } | { b: 2 }\n",
+                "exported type alias": "export type Z = { a: string };\n"}.items():
+            with self.subTest(head=name):
+                routes, notes = scan_routes({"app.ts": "import express from 'express';\nconst app = express();\n"
+                                             + head + tail})
+                self.assertEqual([r for r, _ in routes], ["GET /a", "POST /b"])
+                self.assertEqual(notes, [])
+        # `type` as a plain name is still a value, and a ternary is still no return type.
+        masked = inventory.blank_js_comments("type = { a: 1 } / 2 /* c */\n"
+                                             "const o = k ? (a) : { b: 1 } / 2 /* d */\n", [], "ts")
+        self.assertNotIn("/* c */", masked)
+        self.assertNotIn("/* d */", masked)
+
+    def test_break_and_continue_end_a_statement(self):
+        # Review round 2: after `break` or `continue` (and ASI) a "/" starts a regular expression.
+        for word in ("break", "continue", "break outer", "continue outer"):
+            with self.subTest(word=word):
+                routes, notes = scan_routes({"server.js": self.EXPRESS + "outer: for (;;) { " + word +
+                                             "\n/[/*]/.test(s) }\napp.get('/a', h);\napp.post('/b', h); /* note */\n"})
+                self.assertEqual([r for r, _ in routes], ["GET /a", "POST /b"])
+                self.assertEqual(notes, [])
+        masked = inventory.blank_js_comments("x.break / 2 /* c */\n", [], "js")
+        self.assertNotIn("/* c */", masked)
+
     def test_for_await_and_export_default_start_a_regular_expression(self):
         for name, body in {"for await": "async function g() { for await (const x of y) /[/*]/.test(x) }\n",
                            "export default": "export default /[/*]/\n"}.items():

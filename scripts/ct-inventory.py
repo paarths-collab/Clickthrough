@@ -230,8 +230,11 @@ decorator declares is named after its name argument or the function under it.
 `ct-approve.py inventory` records them, so the review pins the digest
 and the count of the entries the reviewer saw; `ct-approve.py list` compares them with
 the current inventory. `ct-check.py` recomputes the digest over the saved inventory: an entry point
-added, removed or renamed since the review (one a newer scan discovers too) makes the review stale,
-and READY is refused until the regenerated inventory is reconciled and recorded again.
+added, removed or renamed since the review makes the review stale, and READY is refused until the
+regenerated inventory is reconciled and recorded again. The JSON also carries `scanner_sha256`, the
+digest of the ct-inventory.py that wrote it: an inventory written by another version of the scanner
+(which may miss routes this one finds) is out of date for `ct-check.py` and `ct-approve.py` until it is
+regenerated, so a route a newer scan discovers makes a recorded review stale too.
 """
 import argparse
 import ast
@@ -461,6 +464,11 @@ def skip_string(text, i):
 # Words after which a "/" starts a JavaScript regular expression instead of dividing.
 REGEX_AFTER = {"return", "typeof", "case", "default", "do", "else", "in", "of", "new", "delete", "void",
                "instanceof", "throw", "yield", "await"}
+# `break` and `continue` (with or without a label on their line) end a statement: after them a "/" starts a
+# regular expression on the next line. Kept out of REGEX_AFTER so a label after them is no statement start.
+JUMP_WORDS = {"break", "continue"}
+# `type Name<T> =` in TypeScript: the "{" of the aliased type literal (`{ a: T }`) ends no value.
+TYPE_ALIAS = re.compile(r"[ \t]+[A-Za-z_$][\w$]*\s*(?:<|=(?!=))")
 # A ")" that closes the condition of one of these ends no value: `if (ok) /re/.test(s)` is a regular expression.
 CONDITION_WORDS = {"if", "while", "for", "with"}
 # After one of these a "{" opens a block, not an object literal, even where an expression could start.
@@ -479,18 +487,23 @@ TYPE_WORD = re.compile(r"[A-Za-z_$][\w$]*|\d[\w.]*|'[^'\n]*'|\"[^\"\n]*\"")
 
 def return_type_body(text, k):
     """Offset of the "{" that opens a function body after the return type annotation that starts at text[k]
-    (`): void {`, `): Promise<T> {`, `): x is Foo {`, `): { a: number } {`), or None when no type annotation
-    and body follow. A ternary's `(a) : b` is never followed by a "{" that it could be taken for."""
+    (`): void {`, `): Promise<T> {`, `): x is Foo {`, `): { a: number } {`, `): T extends U ? X : Y {`), or
+    None when no type annotation and body follow. A ternary's `(a) : b` is never followed by a "{" that it
+    could be taken for."""
     m = re.compile(r"[ \t]*:").match(text, k)
     if not m:
         return None
-    j, n, depth, typed = m.end(), min(len(text), m.end() + 1000), 0, False
+    j, n, depth, typed, questions = m.end(), min(len(text), m.end() + 1000), 0, False, 0
     while j < n:
         c = text[j]
         if c.isspace():
             j += 1
         elif c == "{" and not depth and typed:
             return j
+        elif c == "?" and not depth:  # a conditional type: `T extends U ? X : Y`
+            questions, typed, j = questions + 1, False, j + 1
+        elif c == ":" and not depth and questions:
+            questions, typed, j = questions - 1, False, j + 1
         elif c in "<([{":
             depth, typed, j = depth + 1, False, j + 1
         elif c in ">)]}" and not text.startswith("=>", j - 1):
@@ -554,7 +567,7 @@ def blank_js_comments(text, notes=None, dialect="js"):
     log = []  # (offset, previous character) of every change, so a pass from a failed guess can be undone
     pending = []  # notes, undone with the pass that made them
     refused = set()  # offsets of a "`" or "<" that a failed pass showed opens nothing that ends
-    stack = []  # [kind, offset, tag name, saved state]; kinds: {b {o ${ {j ( (c [ tpl tag kids
+    stack = []  # [kind, offset, tag name, saved state]; kinds: {b {o {t ${ {j ( (c [ tpl tag kids
     state = {"i": 0, "regex": True, "member": False, "prev": None}
 
     def put(k, ch):
@@ -742,7 +755,13 @@ def blank_js_comments(text, notes=None, dialect="js"):
                 state["case"] = (len(stack), 0)  # its ":" (past any `a ? b : c`) ends the label
             if not member and word in DECLARATION_WORDS and re.match(r"\s*[A-Za-z_${]", text[j:j + 200]):
                 state["decl"] = len(stack)  # the next "{" opened at this depth is the body
-            state.update(i=j, regex=not member and word in REGEX_AFTER, member=False, label=starts,
+            if starts:
+                state["alias"] = None  # a new statement: a type alias before it has ended
+            if not member and word == "type" and dialect != "js" and TYPE_ALIAS.match(text, j) and (
+                    prev in (None, ";", "{", "}", "export", "declare") or on_new_line(i)):
+                state["alias"] = len(stack)  # every "{" opened at this depth is part of the aliased type
+            jump = not member and (word in JUMP_WORDS or prev in JUMP_WORDS and not on_new_line(i))
+            state.update(i=j, regex=not member and word in REGEX_AFTER or jump, member=False, label=starts,
                          prev="v" if member else "for" if word == "await" and prev == "for" else word)
         elif c == "<" and regex and i in refused:
             pending.append((i, 'whether this "<" starts a JSX element: it never ends; it is read as an operator'))
@@ -770,6 +789,8 @@ def blank_js_comments(text, notes=None, dialect="js"):
             if c == "{":
                 body = i == state.get("body") or state.get("decl") == len(stack)
                 kind = "{o" if regex and prev not in BLOCK_AFTER and not body else "{b"
+                if kind == "{o" and state.get("alias") == len(stack):
+                    kind = "{t"  # a type literal: its "}" ends no value
                 if state.get("decl") == len(stack):
                     state["decl"] = None
             else:
@@ -777,7 +798,7 @@ def blank_js_comments(text, notes=None, dialect="js"):
             stack.append([kind, i, None, None])
             state.update(i=i + 1, regex=True, member=False, prev=c)
         elif c in "})]":
-            opener, past = {"}": (("{b", "{o", "${", "{j"), ("(", "(c", "[")), ")": (("(", "(c"), ("[",)),
+            opener, past = {"}": (("{b", "{o", "{t", "${", "{j"), ("(", "(c", "[")), ")": (("(", "(c"), ("[",)),
                             "]": (("[",), ())}[c]
             depth = len(stack)
             while depth and stack[depth - 1][0] in past:
@@ -788,8 +809,8 @@ def blank_js_comments(text, notes=None, dialect="js"):
             if kind == "(":
                 state["body"] = return_type_body(text, i + 1)  # `function f(): void {` opens a block
             # A block or an if (...) condition ends no value; `${` and `{j` hand back to the template or the JSX.
-            state.update(i=i + 1, regex=kind in ("{b", "(c"), member=False, prev=")" if kind == "(c" else
-                         "}" if kind == "{b" else "v")
+            state.update(i=i + 1, regex=kind in ("{b", "{t", "(c"), member=False, prev=")" if kind == "(c" else
+                         "}" if kind in ("{b", "{t") else "v")
         elif c in "+-" and text.startswith(c * 2, i):
             state["i"] = i + 2  # ++ / --: after a value it ends one (i++ / 2), before one it starts one
         elif c == "!" and not regex and not text.startswith("!=", i):
@@ -799,6 +820,8 @@ def blank_js_comments(text, notes=None, dialect="js"):
         else:
             j = JS_PUNCTUATOR.match(text, i).end()
             token, case = text[i:j], state.get("case")
+            if token == ";" and state.get("alias") == len(stack):
+                state["alias"] = None
             if case and case[0] == len(stack) and token in ("?", ":"):
                 questions = case[1] + (1 if token == "?" else -1)
                 state["case"] = (case[0], questions) if questions >= 0 else None
@@ -3132,6 +3155,14 @@ def items_digest(items, diagnostics):
     return hashlib.sha256(blob.encode("utf-8", errors="surrogatepass")).hexdigest(), sum(n for _, n in entries)
 
 
+def scanner_sha256():
+    """SHA-256 of this scanner's source (line endings made LF), saved in inventory.json as `scanner_sha256`. An
+    inventory saved by another version of the scanner may lack entry points this one finds (or list ones it no
+    longer does), so ct-check.py and ct-approve.py treat it as out of date until it is regenerated."""
+    with open(os.path.abspath(__file__), "rb") as handle:
+        return hashlib.sha256(handle.read().replace(b"\r\n", b"\n")).hexdigest()
+
+
 def counted(rows):
     """Sorted (key, number of distinct places) of (key, place) rows."""
     return sorted(Counter(key for key, _ in set(rows)).items())
@@ -3182,7 +3213,8 @@ def main():
     diagnostics = [{"path": path, "reason": reason} for path, reason in diagnostics]
     items_sha256, items_count = items_digest(items, diagnostics)
     if args.json:
-        text = json.dumps({"version": 2, **identity(root), "items_sha256": items_sha256, "items_count": items_count,
+        text = json.dumps({"version": 2, **identity(root), "scanner_sha256": scanner_sha256(),
+                           "items_sha256": items_sha256, "items_count": items_count,
                            "items": items, "diagnostics": diagnostics,
                            "limits": "Heuristic inventory; reconcile skipped files, mounted/dynamic routes and runtime schemas before readiness."}, indent=2)
     else:
