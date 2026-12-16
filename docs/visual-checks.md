@@ -92,7 +92,11 @@ python3 .clickthrough/bin/ct-visual.py compare --flow checkout@phone --viewport 
 
 A flow id is one folder name: letters, digits, `_ . -`, and at most one `@`
 between two such names. A slash, a backslash or `..` is refused, so an id
-cannot point outside the run or baselines folder.
+cannot point outside the run or baselines folder. A step is a number of at
+most 9 digits, optionally followed by `-` and an actor (`3`, `3-alice`), as in
+`step-3.png`; a longer number is refused (`--step`, `--image STEP=PATH`, an
+index entry), and a run file `step-<longer number>.png` is not a step
+screenshot.
 
 Commit `.clickthrough/baselines/`. Unlike `.clickthrough/runs/` it is not
 Git-ignored: baselines are expectations, like approved case cards.
@@ -125,11 +129,12 @@ The index also makes a hand edit visible without CI:
 | Image replaced outside `ct-visual.py` (hash differs from `sha256`) | **cannot compare**, naming the file |
 | Index entry edited (ignore regions, approver, hash...) | **cannot compare**: record hash mismatch |
 | Approved image deleted | **cannot compare** |
-| Approved image, or its flow folder, is a link (even to a copy with the approved hash) | **cannot compare**: it is not a file inside the baselines folder |
+| Approved image, or its flow folder, is a link (even to a copy with the approved hash, or a link loop) | **cannot compare**: it is not a file inside the baselines folder |
 | Approved image is not a regular file (a folder, a FIFO) | **cannot compare** |
 | Entry with `source` approved before `record_sha256` covered `source` | **cannot compare**: a person re-approves it with `--replace` |
 | Index not valid YAML (including a value that does not match its tag, such as `!!timestamp yesterday`) or wrong shape, or any entry (of any flow) fails validation | invalid input, exit 1, recorded as a failing assertion |
 | Index is not a regular file (a FIFO), is larger than 8 MiB, or is a link; or the baselines folder is a link out of the project | invalid input, exit 1, recorded as a failing assertion |
+| Baselines folder is a regular file, a dangling link or a link loop (`compare` and `baseline approve`; a missing folder is just "no baselines yet") | invalid input, exit 1, recorded as a failing assertion by `compare` |
 
 Every entry is validated before anything is compared, whichever flow it
 belongs to:

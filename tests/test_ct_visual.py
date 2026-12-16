@@ -1336,7 +1336,7 @@ class IndexFuzzTests(Project):
             if kind == 11:
                 return dict(good["baselines"][0], **{rng.choice(fields): value(depth + 1)})
             return [None, True, 0, -1, 2 ** 70, 1.5, float("nan"), "",
-                    rng.choice(["x", "../x", "2026-13-45", "a" * 300])][kind]
+                    rng.choice(["x", "../x", "2026-13-45", "a" * 300, "9" * 5000, "9" * 5000 + "-a"])][kind]
 
         def make():
             shape = rng.randrange(6)
@@ -1352,6 +1352,10 @@ class IndexFuzzTests(Project):
                         e.pop(k, None)
                     else:
                         e[k] = value(1)
+                if k == "step" and isinstance(e.get("step"), str) and isinstance(e.get("viewport"), str):
+                    # A step the file name agrees with, so the step itself is what is checked
+                    # (a 5000-digit one once crashed the sort of steps).
+                    e["file"] = f'{e.get("flow")}/{e["step"]}-{e["viewport"]}.png'
                 return yaml.safe_dump({"version": 1, "baselines": [e]})
             if shape == 3:
                 text = list(good_text)
@@ -1376,8 +1380,13 @@ class IndexFuzzTests(Project):
         import contextlib
         import io
         codes = {}
-        for n in range(400):
-            text = make()
+        texts = [make() for _ in range(400)]
+        for step in ("9" * 5000, "9" * 5000 + "-alice", "9" * 10, "0" * 4400 + "1"):
+            # Long digit strings the step pattern once accepted: int() refuses more than 4300 digits.
+            long = dict(good["baselines"][0], step=step, file=f"checkout/{step}-1280x800.png")
+            texts += [yaml.safe_dump({"version": 1, "baselines": [long]}),
+                      yaml.safe_dump({"version": 1, "baselines": [good["baselines"][0], long]})]
+        for n, text in enumerate(texts):
             index.write_text(text, encoding="utf-8", errors="surrogateescape")
             target.unlink(missing_ok=True)
             out, err = io.StringIO(), io.StringIO()
@@ -1396,6 +1405,143 @@ class IndexFuzzTests(Project):
                     self.assertFalse(any(r["passed"] for r in recorded))
         self.assertGreater(codes.get(1, 0), 200, codes)   # most shapes are refused as invalid input
         self.assertGreater(codes.get(4, 0), 0, codes)     # and some kept their shape but broke the record hash
+
+
+class DamagedInputLayoutTests(Project):
+    """Repair round 2: overlong step numbers, a damaged baselines folder and a run shot swapped after its check
+    are structured refusals, never a traceback or a pass."""
+
+    LONG = "9" * 5000   # int() refuses a string of more than 4300 digits with ValueError
+
+    def setUp(self):
+        super().setUp()
+        self.image = self.shot(1, page(64, 48))
+        self.approve(1, self.image)
+        self.index = Path(self.root, ".clickthrough/baselines/index.yaml")
+        self.target = Path(self.root, "assertions.json")
+
+    def refused(self, *extra, words=None):
+        self.target.unlink(missing_ok=True)
+        code, report, err = self.compare(*extra, env={"CT_ASSERTIONS_FILE": str(self.target)})
+        self.assertEqual((code, report), (1, None), err)
+        self.assertNotIn("Traceback", err)
+        message = json.loads(err.strip().splitlines()[-1])["error"]
+        if words:
+            self.assertIn(words, message)
+        recorded = json.loads(self.target.read_text())
+        self.assertEqual((recorded[-1]["passed"], recorded[-1]["outcome"]), (False, "invalid_input"))
+        return message
+
+    def test_an_index_entry_with_a_step_number_too_long_for_int_is_invalid_input(self):
+        data = yaml.safe_load(self.index.read_text())
+        entry = dict(data["baselines"][0], step=self.LONG, file=f"checkout/{self.LONG}-1280x800.png")
+        data["baselines"].append(entry)
+        self.index.write_text(yaml.safe_dump(data, sort_keys=False))
+        self.refused(words="baseline index entry 2")
+
+    def test_a_step_number_too_long_for_int_on_the_command_line_is_invalid_input(self):
+        self.assertIn("at most 9 digits", self.refused("--step", self.LONG))
+        self.assertIn("at most 9 digits", self.refused("--image", f"{self.LONG}={self.image}"))
+        code, out, err = run(["baseline", "approve", "--flow", "checkout", "--step", self.LONG, "--image",
+                              self.image, "--by", "owner"], self.root)
+        self.assertEqual((code, out), (1, ""), err)
+        self.assertIn("at most 9 digits", json.loads(err.strip().splitlines()[-1])["error"])
+
+    def test_a_nine_digit_step_still_works(self):
+        self.approve(123456789, self.shot(123456789, page(64, 48)))
+        code, report, err = self.compare("--step", "123456789")
+        self.assertEqual((code, report["steps"][0]["verdict"]), (0, "same"), err)
+
+    def damage(self, how, place):
+        if how == "file":
+            place.write_text("not a folder")
+        elif how == "dangling link":
+            place.symlink_to(Path(self.root, "nowhere"), target_is_directory=True)
+        else:   # a link to itself
+            place.symlink_to(place.name)
+
+    def fresh_baselines(self, how):
+        folder = Path(self.root, ".clickthrough/baselines")
+        if folder.is_dir() and not folder.is_symlink():
+            for p in sorted(folder.rglob("*"), reverse=True):
+                p.unlink() if not p.is_dir() else p.rmdir()
+            folder.rmdir()
+        self.damage(how, folder)
+
+    def test_compare_refuses_a_damaged_baselines_folder(self):
+        for how in ("file", "dangling link", "link loop"):
+            with self.subTest(how):
+                self.fresh_baselines(how)
+                self.refused(words=".clickthrough/baselines")
+                Path(self.root, ".clickthrough/baselines").unlink()
+                self.approve(1, self.image)
+
+    def test_approve_refuses_a_damaged_baselines_or_runs_folder_without_a_traceback(self):
+        image = self.write("shots/s.png", encode(64, 48, page(64, 48)))   # outside the runs folder
+
+        def approve():
+            code, out, err = self.approve(2, image)
+            self.assertEqual((code, out), (1, ""), err)
+            self.assertNotIn("Traceback", err)
+            return json.loads(err.strip().splitlines()[-1])["error"]
+        for how in ("file", "dangling link", "link loop"):
+            with self.subTest(baselines=how):
+                self.fresh_baselines(how)
+                self.assertIn(".clickthrough/baselines", approve())
+                Path(self.root, ".clickthrough/baselines").unlink()
+        runs = Path(self.root, ".clickthrough/runs")
+        for p in sorted(runs.rglob("*"), reverse=True):
+            p.unlink() if not p.is_dir() else p.rmdir()
+        runs.rmdir()
+        for how in ("file", "dangling link"):
+            with self.subTest(runs=how):
+                self.damage(how, runs)
+                self.assertIn(".clickthrough/runs", approve())
+                runs.unlink()
+        self.assertFalse(Path(self.root, "nowhere").exists())
+
+    def test_an_approved_image_or_flow_folder_that_is_a_link_loop_is_named_a_link(self):
+        image = Path(self.root, ".clickthrough/baselines/checkout/1-1280x800.png")
+        image.unlink()
+        image.symlink_to(image.name)
+        code, report, err = self.compare()
+        step = report["steps"][0]
+        self.assertEqual((code, step["verdict"]), (4, "cannot compare"), err)
+        self.assertIn("is a link", step["reason"])
+        image.unlink()
+        flow = image.parent
+        flow.rmdir()
+        flow.symlink_to(flow.name)
+        code, report, err = self.compare()
+        step = report["steps"][0]
+        self.assertEqual((code, step["verdict"]), (4, "cannot compare"), err)
+        self.assertIn("is a link", step["reason"])
+
+    def test_a_run_shot_swapped_for_the_baseline_after_its_check_is_refused(self):
+        import contextlib
+        import io
+        from unittest import mock
+        baseline = Path(self.root, ".clickthrough/baselines/checkout/1-1280x800.png")
+        step = self.run_dir / "step-1.png"
+        step.write_bytes(encode(64, 48, [bytes(64 * 4)] * 48))   # a black page: changed
+        checked = visual.is_baseline
+
+        def then_swap(root, shot, index):
+            answer = checked(root, shot, index)
+            if Path(shot).name == "step-1.png" and not step.is_symlink():
+                step.unlink()
+                step.symlink_to(baseline)   # a concurrent writer, after the check
+            return answer
+        self.target.unlink(missing_ok=True)
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.dict(os.environ, {"CT_ASSERTIONS_FILE": str(self.target)}), \
+                mock.patch.object(visual, "is_baseline", then_swap), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = visual.main(["--root", self.root, "compare", "--flow", "checkout", "--run", "browser-1"])
+        self.assertTrue(step.is_symlink())
+        self.assertEqual(code, 1, out.getvalue())
+        self.assertIn("approved baseline", json.loads(err.getvalue().strip().splitlines()[-1])["error"])
+        self.assertFalse(any(r["passed"] for r in json.loads(self.target.read_text())))
 
 
 class LargePageTests(unittest.TestCase):
