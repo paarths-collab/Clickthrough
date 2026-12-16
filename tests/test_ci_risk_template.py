@@ -38,7 +38,9 @@ class ShapeTests(unittest.TestCase):
         step = risk_step()
         self.assertEqual(step['env']['BASE_SHA'], '${{ github.event.pull_request.base.sha }}')
         self.assertNotIn('${{', step['run'])
-        self.assertNotIn('if', step)
+        # Runs even when the guard step before it failed (a flagged pull request), and cannot be
+        # skipped any other way.
+        self.assertEqual(step['if'], '${{ always() }}')
         self.assertNotIn('continue-on-error', step)
         self.assertIn('--rules-from-base', step['run'])
         self.assertNotIn('python3 .clickthrough/bin/ct-risk.py', step['run'])
@@ -196,6 +198,34 @@ class ExecutionTests(unittest.TestCase):
         self.assertEqual(code, 1, log)
         self.assertIn('could not classify', summary)
         self.assertNotIn('Files matched a risk rule', log)
+
+    def test_export_ignore_at_the_base_does_not_drop_the_tools(self):
+        # Sweep N54: `git archive` honours export-ignore, so the base tools went missing.
+        for rule in ('/.* export-ignore\n', '.clickthrough/bin/ct-risk.py export-ignore\n',
+                     '.clickthrough/bin/*.py export-ignore\n'):
+            with self.subTest(rule=rule):
+                self.git('reset', '-q', '--hard', self.base)
+                self.write('.gitattributes', rule)
+                base = self.commit('base with export-ignore')
+                self.write('package-lock.json', '{}\n')
+                self.commit()
+                code, log, summary = self.run_step(base=base)
+                self.assertEqual(code, 0, log)
+                self.assertIn('Risk rules: the tools from the base revision.', log)
+                self.assertIn('## Consequential changes', summary)
+                self.assertIn('package-lock.json', summary)
+
+    def test_the_base_tools_come_from_the_base_not_the_checkout(self):
+        # The scratch index must not touch the checkout's index or files.
+        self.write('.clickthrough/bin/ct-risk.py', 'import sys\nsys.exit(0)\n')
+        self.write('package-lock.json', '{}\n')
+        self.commit()
+        self.write('src/reports/page.js', '// uncommitted\n')
+        before = self.git('status', '--porcelain')
+        code, log, summary = self.run_step()
+        self.assertEqual(code, 0, log)
+        self.assertIn('package-lock.json', summary)
+        self.assertEqual(self.git('status', '--porcelain'), before)
 
     def test_no_ct_risk_anywhere_fails(self):
         os.remove(self.root / '.clickthrough/bin/ct-risk.py')
