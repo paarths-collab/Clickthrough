@@ -94,7 +94,10 @@ score of 4 or more; **low** = anything else that scored at least 2. Weak single-
 matches are dropped. Each flow or surface gets its best three files.
 
 The result is written to `.clickthrough/adopt-proposals.yaml`, the only file
-`propose` writes (`--no-write` prints only):
+`propose` writes (`--no-write` prints only). It goes through a new randomly named
+file in the same folder and is never written through a symbolic link: if
+`.clickthrough/` or `adopt-proposals.yaml` is a link, `propose` stops with exit 1
+and writes nothing.
 
 ```yaml
 proposals:

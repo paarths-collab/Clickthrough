@@ -338,6 +338,45 @@ class ProposeTest(TempProject):
         self.assertEqual((result.returncode, (self.root / adopt.PROPOSALS).read_text()), (1, 'proposals: 5\n'))
         self.assertNotIn('Traceback', result.stderr)
 
+    def test_planted_temp_name_link_is_not_followed(self):
+        """Sweep N02: a repository-planted .clickthrough/adopt-proposals.yaml.tmp link overwrote a file outside."""
+        outside = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, outside)
+        victim = outside / 'victim.txt'
+        victim.write_text('ORIGINAL\n')
+        planted = self.root / '.clickthrough/adopt-proposals.yaml.tmp'
+        planted.symlink_to(victim)
+        result = cli('propose', '--project', str(self.root))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(victim.read_text(), 'ORIGINAL\n')
+        self.assertTrue(planted.is_symlink())
+        self.assertFalse((self.root / adopt.PROPOSALS).is_symlink())
+        self.assertTrue(yaml.safe_load((self.root / adopt.PROPOSALS).read_text())['proposals'])
+        self.assertEqual(sorted(p.name for p in (self.root / '.clickthrough').iterdir()),
+                         ['adopt-proposals.yaml', 'adopt-proposals.yaml.tmp', 'flows.yaml'])
+
+    def test_proposals_file_or_folder_that_is_a_link_is_refused(self):
+        """Sweep N02: never write through .clickthrough/ or adopt-proposals.yaml when either is a link."""
+        outside = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, outside)
+        (outside / 'elsewhere.yaml').write_text('KEEP\n')
+        (self.root / adopt.PROPOSALS).symlink_to(outside / 'elsewhere.yaml')
+        result = cli('propose', '--project', str(self.root))
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn('symbolic link', result.stderr)
+        self.assertNotIn('Traceback', result.stderr)
+        self.assertTrue((self.root / adopt.PROPOSALS).is_symlink())
+        self.assertEqual((outside / 'elsewhere.yaml').read_text(), 'KEEP\n')
+        (self.root / adopt.PROPOSALS).unlink()
+        real = self.root / '.clickthrough'
+        shutil.move(str(real), str(outside / 'ct'))
+        real.symlink_to(outside / 'ct', target_is_directory=True)
+        before = sorted(p.name for p in (outside / 'ct').iterdir())
+        result = cli('propose', '--project', str(self.root))
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn('.clickthrough is a symbolic link', result.stderr)
+        self.assertEqual(sorted(p.name for p in (outside / 'ct').iterdir()), before)
+
     def test_missing_registry_is_a_clean_error(self):
         (self.root / '.clickthrough/flows.yaml').unlink()
         result = cli('propose', '--project', str(self.root))
@@ -1062,3 +1101,40 @@ open(sys.argv[1], 'w').write('<testsuite><testcase classname="tests.test_cart" n
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class ProjectWriteTest(TempProject):
+    """ct_core.project_write_text, the write ct-adopt propose uses (sweep N02)."""
+
+    def both(self):
+        yield 'at'
+        with unittest.mock.patch('ct_core.os.supports_dir_fd', set()):
+            yield 'portable'
+
+    def test_writes_creates_folders_and_replaces(self):
+        from ct_core import project_write_text
+        for way in self.both():
+            with self.subTest(way):
+                project_write_text(self.root, f'{way}/sub/x.yaml', 'one\n')
+                project_write_text(self.root, f'{way}/sub/x.yaml', 'two\n')
+                self.assertEqual((self.root / way / 'sub/x.yaml').read_text(), 'two\n')
+                self.assertEqual(os.listdir(self.root / way / 'sub'), ['x.yaml'])
+
+    def test_links_and_escapes_are_refused_and_nothing_outside_changes(self):
+        from ct_core import UnsafeWrite, project_write_text
+        outside = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, outside)
+        (outside / 'x.yaml').write_text('KEEP\n')
+        (self.root / 'linkdir').symlink_to(outside, target_is_directory=True)
+        (self.root / 'real').mkdir()
+        (self.root / 'real/x.yaml').symlink_to(outside / 'x.yaml')
+        (self.root / 'real/dangling').symlink_to(outside / 'missing')
+        (self.root / 'afile').write_text('')
+        for way in self.both():
+            for rel in ('linkdir/x.yaml', 'linkdir/deeper/x.yaml', 'real/x.yaml', 'real/dangling/x.yaml',
+                        'real/dangling', 'afile/x.yaml', '../x.yaml', str(outside / 'x.yaml'), 'real/../x.yaml'):
+                with self.subTest(way=way, rel=rel), self.assertRaises(UnsafeWrite):
+                    project_write_text(self.root, rel, 'BAD\n')
+        self.assertEqual(sorted(os.listdir(outside)), ['x.yaml'])
+        self.assertEqual((outside / 'x.yaml').read_text(), 'KEEP\n')
+        self.assertEqual(sorted(os.listdir(self.root / 'real')), ['dangling', 'x.yaml'])
