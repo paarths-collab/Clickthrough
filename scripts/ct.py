@@ -372,11 +372,13 @@ def main():
     record.add_argument('--observations', required=True, help='project-relative JSON: tool, steps and assertions')
     record.add_argument('--artifact', action='append', default=[], help='project-relative capture (screenshot, video, trace, HAR)')
     record.add_argument('--update', action='store_true', help='update the flow; failures still require triage and a bug')
-    export = subs.add_parser('export')
+    export = subs.add_parser('export', help='a shareable copy (the default) or, with --private, a full local copy')
     export.add_argument('source', nargs='?', help='project-relative .json, .jsonl, .txt, .log or .md file; captures and report pages are refused')
     export.add_argument('--from-browser-run', metavar='DIR', help='instead of a file: the result folder of ct.py check; writes a '
                         'Markdown summary of its summary.json without capture names, entered text or local paths')
-    export.add_argument('--out', required=True, help='project-relative destination; never overwrites input')
+    export.add_argument('--out', required=True, help='project-relative destination; must be a new file (never overwrites)')
+    export.add_argument('--private', action='store_true', help='keep the full local evidence (paths, typed text, capture '
+                        'names, credentials); not for sharing. Without it the export is shareable')
     export.add_argument('--redact-key', action='append', default=[])
     export.add_argument('--redact-pattern', action='append', default=[])
     for sub in subs.choices.values():
@@ -470,23 +472,49 @@ def main():
                              'screenshots, recordings, traces and report pages show or link to private captures. To share a '
                              'quick-check result use ct.py export --from-browser-run DIR --out FILE.md; for the audit, ct-summary.py')
         destination = safe_output(root, args.out)
-        if source == destination or destination.exists():
+        if source == destination or destination.exists() or destination.is_symlink():
             raise ValueError('export destination must be a new file')
         original = source.read_text(encoding='utf-8')
         keys = tuple(k.lower() for k in args.redact_key)
+        share = None if args.private else Shareable(root, project_typed_values(root), keys, args.redact_pattern)
+
+        def shared(value):
+            """A JSON value with credential fields masked and, shareable, every string and key cleaned."""
+            if share is None:
+                return redact(value, keys, args.redact_pattern) if keys or args.redact_pattern else value
+            value = redact(value, keys, args.redact_pattern)
+            if isinstance(value, dict):
+                out = {}
+                for k, v in value.items():
+                    name = share.text(k, collapse=False) if isinstance(k, str) else k
+                    while name in out:
+                        name = f'{name} (again)'
+                    out[name] = shared(v)
+                return out
+            if isinstance(value, list):
+                return [shared(v) for v in value]
+            return share.text(value, collapse=False) if isinstance(value, str) else value
         if source.suffix == '.json':
-            output = json.dumps(redact(json.loads(original), keys, args.redact_pattern), indent=2)
+            output = json.dumps(shared(json.loads(original)), indent=2)
         elif source.suffix == '.jsonl':
-            output = '\n'.join(json.dumps(redact(json.loads(line), keys, args.redact_pattern)) for line in original.splitlines() if line.strip())
+            output = '\n'.join(json.dumps(shared(json.loads(line))) for line in original.splitlines() if line.strip())
+        elif share is None:
+            output = redact(original, keys, args.redact_pattern) if keys or args.redact_pattern else original
         else:
-            output = redact(original, keys, args.redact_pattern)
-        if SECRET_TEXT.search(output):
+            output = share.text(original, collapse=False)
+        if share is not None and SECRET_TEXT.search(output):
             raise ValueError('secret signature remains after redaction')
         destination.parent.mkdir(parents=True, exist_ok=True)
         with destination.open('x', encoding='utf-8') as stream:
-            stream.write(output + '\n')
-        print(json.dumps({'export': args.out, 'sha256': digest(destination),
-                          'review_required': 'Inspect for personal data and unrecognized secrets before sharing. Binary originals remain private.'}))
+            stream.write(output if output.endswith('\n') else output + '\n')
+        printed = {'export': args.out, 'sha256': digest(destination), 'mode': 'private' if share is None else 'shareable'}
+        if share is None:
+            printed['private'] = 'Full local evidence, as recorded: do not share this file.'
+        else:
+            printed['removed'] = share.summary()
+            printed['review_required'] = ('A person must review it before sharing: pattern-based removal can miss personal '
+                                          'data and unrecognized secrets. Binary originals remain private.')
+        print(json.dumps(printed))
         return 0
     registry = read_registry(root)
     if registry_shape_problem(registry):
@@ -813,60 +841,280 @@ def other_test_file(root, registry, flow, command):
     return None
 
 
-# An absolute path that does not continue a word or URL host (it may follow a colon, as in `log:/srv/x`, or a
-# one-letter option, as in `-I/opt/x`): /first/more..., up to a quote or bracket, on across spaced words while
-# a later word goes on with a / (a folder name with spaces, /Volumes/My Big Backup Disk/proj/x), and a
-# trailing spaced file name of up to three words that ends in an extension (/home/ci/Final Report.pdf).
-# A URL (with ://) is never swallowed.
-_PATH_CHARS = r'''[^\s'"`<>()\[\],;]'''
-_PATH_WORD = r'''[^\s/:'"`<>()\[\],;]+'''
-ABSOLUTE_PATH = re.compile(rf'''(?:(?<![\w.~/-])|(?<=\s-[A-Za-z])|(?<=^-[A-Za-z]))/([^\s/'"`<>()\[\],;:]+)/'''
-                           rf'''{_PATH_CHARS}*(?:(?:\s+{_PATH_WORD})+/{_PATH_CHARS}*)*'''
-                           rf'''(?:(?:\s+{_PATH_WORD}){{0,2}}\s+[^\s/:'"`<>()\[\],;.]+\.[A-Za-z0-9]{{1,5}}\b)?''')
-# A file URL always names a path on some machine.
-FILE_URL = re.compile(r'''(?i)\bfile:/{1,3}[^\s'"`<>()\[\],;]*''')
-# Top folders of machine paths on Linux, macOS and CI runners, scrubbed even when they do not exist here
-# (a container's paths). URL paths rarely start with one of these.
-MACHINE_ROOTS = {'Users', 'home', 'tmp', 'private', 'var', 'opt', 'srv', 'mnt', 'root', 'usr', 'etc', 'Volumes',
-                 'workspace', 'work', 'builds', 'runner'}
-# A machine path that is not at the start of a word: behind Vite's /@fs, a hostless file-ish URL (webpack:///opt),
-# a doubled slash (//opt), a word or a dash (-isystem/opt, path-/opt). Kept inside a URL with a host, whose path
-# is a page of the product.
-EMBEDDED_PATH = re.compile(rf"""/(?:{'|'.join(sorted(MACHINE_ROOTS))})/{_PATH_CHARS}*""")
-URL_WITH_HOST = re.compile(r'[A-Za-z][\w+.-]*://[^/\s]+')
-# Punctuation that may end a folder named in text (/home/al, or "/home/al") without being part of its name.
-_CLOSERS = frozenset(')]}>\'"`.,;:!?')
-# Spaced words that go on with a /: more of a folder whose name has spaces (/home/al copy/x, /home/al, Inc/x), not
-# a quoted or bracketed path of its own ("/home/al" and ("/tmp/x")).
-_GOES_ON = rf'''(?:(?:\s+{_PATH_WORD})+/|\s+(?!\S*://)(?![("'`<\[{{]+/)[^\s/]\S*/)'''
-# What follows a scrubbed path and still belongs to it: an attached remainder after a bracket or comma
-# (<local path>[tenant]/page.tsx), spaced words that go on with a / ((acme-merger)/client/app.js), or closing
-# punctuation and spaced words that go on with a / (<local path>, Inc/client/a.pdf, <local path>) bak/client/a.txt).
-_SPACED_TAIL = r'(?:\s+(?!\S*://)[^\s/]\S*/\S*)*'
-PATH_TAIL = re.compile(rf'<local path>(\S*/\S*)?({_SPACED_TAIL})'
-                       rf'([{re.escape("".join(sorted(_CLOSERS)))}]+(?:\s+{_PATH_WORD})*\s+(?!\S*://)[^\s/]\S*/\S*{_SPACED_TAIL})?')
-
-
-def folder_ends(text, end):
-    """Whether a folder named in text ends at end rather than going on as a longer name (/home/al in /home/alice,
-    /home/al+work/x, /home/al (1)/x or /home/al copy/x): at a /, at the end of the text, at closing punctuation
-    that is all that is left of its word (/home/al), or "/home/al".), or at a space, in both cases only when the
-    following spaced words do not go on with a / (/home/al, Inc/x or /home/al. copy/x name a sibling)."""
-    rest = text[end:]
-    if not rest or rest[0] == '/':
-        return True
-    if rest[0].isspace():
-        return not re.match(_GOES_ON, rest)
-    word = rest.split(None, 1)[0]
-    return all(c in _CLOSERS for c in word) and not re.match(_GOES_ON, rest[len(word):])
-
-
+# Shareable exports. Rather than guess where a folder name ends (a name may hold spaces, brackets, quotes, commas or
+# any letter, and the home may sit under any top folder), a shareable export shows only text it can recognise as
+# safe: words without a /, http(s) URLs with their parameter values removed, the routes a journey's steps open, and
+# single /route words such as /dashboard. Anything else holding a / (an absolute or relative path, a file: URL, a
+# Windows path) is replaced, together with the rest of its clause (up to "; ", " | ", a kept URL or route, or the
+# end of the text), by <local path>: every word after a path may still be part of its name.
 CAPTURE_KINDS = (('screenshot', ('.png', '.jpg', '.jpeg')), ('recording', ('.webm', '.mp4')), ('trace', ('.zip', '.har')))
+_OPENERS = '([{<"\'`'
+_CLOSERS = ')]}>"\'`.,;:!?'
+# A web address with a host. Its path is a page of the product; its user, password and parameter values are not shown.
+_WEB_URL = re.compile(r'''(?i)\b(?:https?|wss?)://[^\s/?#'"`<>]+[^\s'"`<>]*''')
+_DATA_URL = re.compile(r'''(?i)\bdata:[\w.+-]+/[\w.+-]+(?:;[\w=.+-]+)*,[^\s'"`<>)]*''')
+# One-segment route (/dashboard, /settings?tab=2): shown, unless the clause also holds a path.
+_ROUTE_WORD = re.compile(r'/[\w.~%@+-]*(?:\?\S*)?')
+# The path of a request, after its method: GET /api/users/42.
+_REQUEST_PATH = re.compile(r'(?:/[\w.~%@+-]+)+/?(?:\?\S*)?|/')
+_HTTP_METHOD = re.compile(r'GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS')
+# Words with a / that are not paths.
+_PLAIN_SLASH = re.compile(r'(?i)(?:text|application|image|audio|video|multipart|font|model|message)/[\w.+-]+|'
+                          r'https?/\d(?:\.\d)?|\d+(?:/\d+)+|and/or|n/a|w/o|i/o|tcp/ip|yes/no|on/off|true/false|read/write')
+# Where a path begins inside a word: a drive (C:\, C:/) at its start, a share (\\server), a home (~/), or a /.
+_PATH_START = re.compile(r'''(?:^|(?<=[(\[{<"'`=]))(?:[A-Za-z]:[\\/]|\\\\|~[\\/])|/''')
+# What may stay in front of a path in the same word: an option (-I, -isystem, --out=), a label (to:, webpack:,
+# file:) or a joined word (path-).
+_PATH_PREFIX = re.compile(r'''[(\[{<"'`]*(?:-{1,2}[A-Za-z][\w-]*=?|[\w.+-]*[:=-])?''')
+_CLAUSE_END = re.compile(r';(?=\s|$)|\s\|\s|\x01\d+\x01')
+# URL parameters whose values are paging and sorting, shown as they are.
+_PLAIN_PARAMS = {'page', 'per_page', 'page_size', 'pagesize', 'limit', 'offset', 'sort', 'order', 'dir', 'tab', 'view',
+                 'lang', 'locale', 'step', 'mode', 'format'}
+# A header whose whole value is a credential: Authorization (any scheme) up to the end of its clause, and every
+# name=value pair of a cookie, across "; ".
+_HEADER = re.compile(r'(?i)(?<![\w-])((?:proxy-)?authorization)(["\'`]?\s*[:=]\s*)(?:(?!;\s|\s\|\s).)+|'
+                     r'(?<![\w-])((?:set-)?cookie)(["\'`]?\s*[:=]\s*)[^;\s|]+'
+                     r'(?:;\s*(?:[^;\s=|]+=[^;\s|]*|(?i:httponly|secure|partitioned)(?![^;\s])))*')
+_SECRET_FIELD = re.compile(
+    r'''(?i)(?<![\w-])((?:[\w-]*[-_])?(?:password|passwd|pwd|passphrase|secret|token|api[-_]?key|apikey|'''
+    r'''access[-_]?key|auth|session(?:[-_]?id)?|sid|csrf|xsrf|jwt|credentials?|private[-_]?key)(?:[-_][\w-]*)?)'''
+    r'''(["'`]?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;&'"`)\]}]+)''')
+_SECRET_SHAPES = re.compile(
+    r'\beyJ[\w-]{6,}\.[\w-]{6,}\.[\w-]*|'                                  # JSON web token
+    r'\b(?:sk|pk|rk)_(?:live|test)_[\w]{8,}|\bsk-[\w-]{16,}|\bgithub_pat_\w{20,}|\bglpat-[\w-]{16,}|'
+    r'\bxox[abposr]-[\w-]{10,}|\bAIza[\w-]{30,}|\b(?:AKIA|ASIA)[A-Z0-9]{16}\b|\bnpm_\w{30,}|'
+    r'\b(?=[A-Za-z0-9+=_-]*\d)(?=[A-Za-z0-9+=_-]*[A-Za-z])[A-Za-z0-9+=_-]{32,}')  # any other long key or token
+_ENV_ASSIGNMENT = re.compile(r'(?<![\w$-])(\$?\{?[A-Z][A-Z0-9_]{1,}\}?=)(?:"[^"]*"|\'[^\']*\'|[^\s;,&]+)')
+# A value a browser call echoes in its error: fill("..."), page.fill("#a", "..."), type(...), select_option(...).
+_TYPED_CALL = re.compile(r'''(?i)(\b(?:fill|type|press_?sequentially|select_?option|set_?input_?files)\(\s*'''
+                         r'''(?:(["'`])(?:(?!\2).)*\2\s*,\s*)?)(["'`])(?:(?!\3).)*\3''')
+_EMAIL = re.compile(r'[\w.+-]+@[\w-]+(?:\.[\w-]+)+')
+# Account names too common to identify anyone; replacing them would only blur the text.
+_COMMON_ACCOUNTS = {'root', 'user', 'users', 'runner', 'admin', 'ubuntu', 'node', 'app', 'work', 'home', 'test', 'ci',
+                    'build', 'builder', 'docker', 'vagrant', 'localhost', 'local'}
+_ENV_KEPT = {'TERM', 'COLORTERM', 'LANG', 'LANGUAGE', 'SHELL', 'SHLVL', 'TZ', '_', 'TERM_PROGRAM', 'TERM_PROGRAM_VERSION'}
+SHAREABLE_CLASSES = (
+    ('path', 'local paths: home, project and other folders and file names, with spaces, brackets, quotes or any letters'),
+    ('name', 'the local user name, machine name and project folder name'),
+    ('env', 'environment variable values'),
+    ('credential', 'Authorization headers, cookies, API keys, session tokens, passwords and other credentials'),
+    ('entered', 'text typed into the page and other submitted form values'),
+    ('parameter', 'URL user names, passwords and parameter values (other than paging and sorting)'),
+    ('email', 'email addresses'),
+    ('capture', 'screenshots, recordings, traces and inline images (counted, never named, linked or included)'))
+
+
+class Shareable:
+    """Removes private details from text for a shareable export (see SHAREABLE_CLASSES), counting what it removed."""
+
+    def __init__(self, root, typed=(), keys=(), patterns=(), captures=()):
+        self.keys, self.patterns = keys, patterns
+        # Capture names (F001/trace.zip) and their file names (trace.zip), longest first.
+        self.captures = sorted({n for name in captures for n in (name, Path(name).name)}, key=len, reverse=True)
+        self.removed = {kind: 0 for kind, _ in SHAREABLE_CLASSES}
+        self.typed = sorted({v for v in typed if isinstance(v, str) and len(v.strip()) >= 2}, key=len, reverse=True)
+        self.env = sorted({v for k, v in os.environ.items() if k not in _ENV_KEPT and not k.startswith('LC_')
+                           and len(v) >= 8 and not re.match(r'[/~.\\]|[A-Za-z]:[\\/]', v) and ':/' not in v
+                           and re.search(r'[A-Za-z]', v)
+                           and v.lower() not in _COMMON_ACCOUNTS}, key=len, reverse=True)
+        home = Path.home()
+        names = {('<user>', n) for n in (home.name, os.environ.get('USER'), os.environ.get('LOGNAME'),
+                                          os.environ.get('USERNAME')) if n}
+        with contextlib.suppress(Exception):
+            import getpass
+            names.add(('<user>', getpass.getuser()))
+        with contextlib.suppress(Exception):
+            import socket
+            host = socket.gethostname()
+            names |= {('<host>', host), ('<host>', host.split('.')[0])}
+        names.add(('<project>', Path(root).resolve().name))
+        self.names = sorted({(label, n) for label, n in names if len(n) >= 2 and n.lower() not in _COMMON_ACCOUNTS},
+                            key=lambda item: len(item[1]), reverse=True)
+        # The home and project themselves: a one-segment one (HOME=/al) is no route.
+        self.places = {str(p) for base in (home, Path(root)) for p in (base, base.resolve()) if p != p.parent}
+
+    def _hold(self, held, shown, mark='\x00'):
+        """A placeholder for text already decided; mark \\x01 also ends a clause (a kept URL or route)."""
+        held.append(shown)
+        return f'{mark}{len(held) - 1}{mark}'
+
+    def _count(self, kind, n=1):
+        self.removed[kind] += n
+
+    def _sub(self, pattern, held, kind, replace, text):
+        def one(m):
+            self._count(kind)
+            return self._hold(held, replace(m) if callable(replace) else replace)
+        return pattern.sub(one, text)
+
+    def _query(self, query, held):
+        """A URL's parameters with every value but paging and sorting removed."""
+        parts = []
+        for pair in re.split(r'([&;])', query):
+            if pair in ('&', ';') or '=' not in pair:
+                parts.append(pair)
+                continue
+            name, value = pair.split('=', 1)
+            if name.lower() in _PLAIN_PARAMS and re.fullmatch(r'[\w.,:+-]*', value):
+                parts.append(pair)
+            else:
+                self._count('parameter')
+                parts.append(f'{name}=<redacted>')
+        return ''.join(parts)
+
+    def _url(self, m, held):
+        url = m.group(0)
+        trail = ''
+        while url and url[-1] in _CLOSERS:
+            url, trail = url[:-1], url[-1] + trail
+        scheme, rest = url.split('://', 1)
+        host, sep, tail = re.match(r'([^/?#]*)(.?)(.*)', rest).groups()
+        if '@' in host:
+            self._count('parameter')
+            host = '<redacted>@' + host.rsplit('@', 1)[1]
+        tail = sep + tail
+        path, _, fragment = tail.partition('#')
+        path, has_query, query = path.partition('?')
+        if '/@fs/' in path:  # a dev server serving a file from the disk: the path after /@fs is local
+            self._count('path')
+            path = path[:path.index('/@fs/') + 4] + '<local path>'
+        path = _SECRET_SHAPES.sub(lambda s: (self._count('credential'), '<redacted>')[1], path)
+        path = _EMAIL.sub(lambda s: (self._count('email'), '<email>')[1], path)
+        shown = f'{scheme}://{host}{path}' + (f'?{self._query(query, held)}' if has_query else '')
+        if fragment:
+            shown += '#' + (self._query(fragment, held) if '=' in fragment else
+                            _SECRET_SHAPES.sub(lambda s: (self._count('credential'), '<redacted>')[1], fragment))
+        return self._hold(held, shown, '\x01') + trail
+
+    def _words(self, text, held):
+        """Words with a /: kept routes and plain words stay; from the first word of a clause that holds a path, the
+        rest of that clause is one <local path>."""
+        out, last = [], 0
+        for clause in self._clauses(text):
+            start, end = clause
+            out.append(text[last:start])
+            out.append(self._clause(text[start:end], held))
+            last = end
+        out.append(text[last:])
+        return ''.join(out)
+
+    @staticmethod
+    def _clauses(text):
+        spans, start = [], 0
+        for m in _CLAUSE_END.finditer(text):
+            spans.append((start, m.start()))
+            start = m.end()
+        spans.append((start, len(text)))
+        return spans
+
+    def _slashy(self, word):
+        return ('/' in word or bool(re.match(r'''[(\[{<"'`=]*(?:[A-Za-z]:\\|\\\\|~\\)''', word))
+                or bool(re.search(r'\\[^\\\s"]+\\', word)))
+
+    def _plain(self, word, request=False):
+        """Whether a word with a / is safe to show: a mime type, a ratio, a one-segment /route or, right after an HTTP
+        method (GET /api/users/42), a request path; never the home or project folder itself."""
+        core = word.lstrip(_OPENERS)
+        while core and core[-1] in _CLOSERS:
+            core = core[:-1]
+        if _PLAIN_SLASH.fullmatch(core):
+            return True
+        path = core.split('?')[0]
+        if any(path == place or path.startswith(place.rstrip('/') + '/') for place in self.places):
+            return False
+        return bool((_REQUEST_PATH if request else _ROUTE_WORD).fullmatch(core))
+
+    def _clause(self, clause, held):
+        words = list(re.finditer(r'\S+', clause))
+        slashy = [w for w in words if self._slashy(w.group(0))]
+        after_method = {w.start() for before, w in zip(words, words[1:]) if _HTTP_METHOD.fullmatch(before.group(0))}
+        if all(self._plain(w.group(0), w.start() in after_method) for w in slashy):
+            # Routes only: show them, without their parameter values.
+            for w in reversed(slashy):
+                head, mark, query = w.group(0).partition('?')
+                if mark:
+                    trail = len(query) - len(query.rstrip(_CLOSERS))
+                    query, trail = (query[:-trail], query[-trail:]) if trail else (query, '')
+                    clause = clause[:w.start()] + head + mark + self._query(query, held) + trail + clause[w.end():]
+            return clause
+        first = slashy[0]
+        word = first.group(0)
+        begin = _PATH_START.search(word)
+        prefix = _PATH_PREFIX.match(word[:begin.start()] if begin else '').group(0) if begin else ''
+        if begin is None or len(prefix) != begin.start():
+            prefix = word[:len(word) - len(word.lstrip(_OPENERS))]
+        stop = len(clause.rstrip())
+        self._count('path')
+        return clause[:first.start() + len(prefix)] + self._hold(held, '<local path>') + clause[stop:]
+
+    def text(self, value, paths=True, keep=(), collapse=True):
+        """Shareable text. paths=False is for a configured step, whose /route is a page of the product
+        (/home/dashboard, /users/42), not a file. keep lists the journey's own routes, which stay as they are."""
+        lines = [' '.join(str(value).split())] if collapse else str(value).split('\n')
+        return '\n'.join(self._line(line, paths, keep) for line in lines)
+
+    def _line(self, text, paths, keep):
+        held = []
+        for name in self.captures:
+            text = self._sub(re.compile(re.escape(name)), held, 'path', '<private capture>', text)
+        for value in self.typed:
+            pattern = re.compile(re.escape(value) if len(value) >= 6 else rf'(?<!\w){re.escape(value)}(?!\w)')
+            text = self._sub(pattern, held, 'entered', '<entered text>', text)
+        for value in self.env:
+            text = self._sub(re.compile(re.escape(value)), held, 'env', '<redacted>', text)
+        text = self._sub(_DATA_URL, held, 'capture', '<inline file>', text)
+        text = self._sub(_TYPED_CALL, held, 'entered', lambda m: f'{m.group(1)}{m.group(3)}<entered text>{m.group(3)}', text)
+        text = self._sub(_HEADER, held, 'credential', lambda m: (m.group(1) or m.group(3)) + (m.group(2) or m.group(4))
+                         + '<redacted>', text)
+        text = self._sub(_SECRET_FIELD, held, 'credential', lambda m: m.group(1) + m.group(2) + '<redacted>', text)
+        text = self._sub(SECRET_TEXT, held, 'credential', '<redacted>', text)
+        text = self._sub(_SECRET_SHAPES, held, 'credential', '<redacted>', text)
+        text = self._sub(_ENV_ASSIGNMENT, held, 'env', lambda m: m.group(1) + '<redacted>', text)
+        text = _WEB_URL.sub(lambda m: self._url(m, held), text)
+        text = self._sub(_EMAIL, held, 'email', '<email>', text)
+        for route in sorted(keep, key=len, reverse=True):
+            text = re.sub(rf'(?<![\w.~/-]){re.escape(route)}(?![\w/.-])', lambda m: self._hold(held, m.group(0), '\x01'), text)
+        if paths:
+            text = self._words(text, held)
+        for label, name in self.names:
+            text = self._sub(re.compile(rf'(?i)(?<![\w.-]){re.escape(name)}(?![\w-])'), held, 'name', label, text)
+        text = redact(text, self.keys, self.patterns)
+        for _ in range(3):  # a held text may itself hold another
+            text = re.sub(r'([\x00\x01])(\d+)\1', lambda m: held[int(m.group(2))], text)
+        return text.replace('\x00', '').replace('\x01', '')
+
+    def summary(self):
+        """What a shareable export removed, by class, for its report."""
+        return [f'{text}: {self.removed[kind]} found' for kind, text in SHAREABLE_CLASSES]
+
+
+def typed_values(steps):
+    """The text a journey's steps type or choose in the page (fill, select, and a fill's value_env when it is set)."""
+    found = []
+    for step in steps if isinstance(steps, list) else []:
+        if not isinstance(step, dict):
+            continue
+        if step.get('action') in ('fill', 'select'):
+            value = step.get('value')
+            found += [str(v) for v in (value if isinstance(value, list) else [value]) if v is not None]
+            if isinstance(step.get('value_env'), str) and os.environ.get(step['value_env']):
+                found.append(os.environ[step['value_env']])
+        found += typed_values(step.get('steps'))
+    return found
+
+
+def project_typed_values(root):
+    """The text the project's quick-check journeys (clickthrough.json) type or choose, for a plain file export."""
+    try:
+        config = json.loads((Path(root) / 'clickthrough.json').read_text(encoding='utf-8'))
+        return [v for flow in config.get('flows') or [] if isinstance(flow, dict) for v in typed_values(flow.get('steps'))]
+    except (OSError, ValueError, AttributeError):
+        return []
 
 
 def export_browser_run(root, args):
-    """A Markdown summary of a quick-check result that can be shared: statuses, steps and
-    counts, with captures withheld and entered text, local paths and credentials removed."""
+    """A Markdown summary of a quick-check result: statuses, steps and counts. Shareable (the default): captures
+    withheld and everything in SHAREABLE_CLASSES removed. --private: the full local evidence, for the owner only."""
     folder = (root / args.from_browser_run).resolve()
     if folder.name in ('summary.json', 'report.html'):
         folder = folder.parent
@@ -875,8 +1123,8 @@ def export_browser_run(root, args):
                          '(check prints the path of its report.html; the folder is the one that holds it)')
     destination = safe_output(root, args.out)
     if destination.suffix.lower() != '.md':
-        raise ValueError('--out must be a .md file: the shareable report is Markdown')
-    if destination.exists():
+        raise ValueError('--out must be a .md file: the exported report is Markdown')
+    if destination.exists() or destination.is_symlink():
         raise ValueError('export destination must be a new file')
     report = json.loads((folder / 'summary.json').read_text(encoding='utf-8'))
     flows = report.get('flows') if isinstance(report, dict) else None
@@ -885,14 +1133,8 @@ def export_browser_run(root, args):
     from ct_quick import describe_step
     keys = tuple(k.lower() for k in args.redact_key)
     captures = sorted({name for f in flows for name in (f.get('artifacts') or {})}, key=len, reverse=True)
-    # The project and home folders, longest first. A file system root (HOME=/) is left out: replacing it would turn
-    # every / into <home>; the absolute paths under it are scrubbed as <local path> below.
-    places = sorted({(str(p), label) for base, label in ((root, '<project>'), (Path.home(), '<home>'))
-                     for p in (base, base.resolve(), Path(os.path.abspath(base))) if p.is_absolute() and p != p.parent},
-                    key=lambda item: len(item[0]), reverse=True)
-
-    root_entries = set(os.listdir('/')) if os.path.isdir('/') else set()
-    folded_roots = {name.casefold() for name in root_entries | MACHINE_ROOTS}
+    share = None if args.private else Shareable(root, [v for f in flows for v in typed_values(f.get('steps'))],
+                                                keys, args.redact_pattern, captures)
 
     def routes(steps):
         """The /routes a journey's configured steps open or expect: pages of the product, not files."""
@@ -906,54 +1148,21 @@ def export_browser_run(root, args):
         return found
 
     def clean(value, paths=True, keep=()):
-        """Shareable text. paths=False is for a configured step, whose /route is a page of the product
-        (/home/dashboard, /users/42), not a file: captures, the project and home are still replaced. keep lists
-        the journey's own routes, which stay in its title, error and warnings while other paths there go."""
-        text = ' '.join(str(value).split())
-        kept = {}
-        for number, route in enumerate(sorted(keep, key=len, reverse=True)):
-            token = f'\x00route{number}\x00'
-            replaced = re.sub(rf'(?<![\w.~/-]){re.escape(route)}(?![\w/.-])', token, text)
-            if replaced != text:
-                kept[token], text = route, replaced
-        for name in captures:
-            text = text.replace(name, '<private capture>').replace(Path(name).name, '<private capture>')
-        # Only a whole folder: /home/al is not the start of its sibling /home/alice, /home/al+work or /home/al copy,
-        # which are left to the absolute path scrub rather than shared as <home>ice or <home> copy/secret/...
-        def whole(label):
-            return lambda m: label if folder_ends(m.string, m.end()) else m.group(0)
-        for place, label in places:
-            for spelling in (place, place[len('/private'):]) if place.startswith('/private/') else (place,):
-                text = re.sub(re.escape(spelling), whole(label), text)
-        for place, label in places:
-            # A case-insensitive disk lets a tool report the home or project in another letter case.
-            text = re.sub(re.escape(place), whole(label), text, flags=re.I)
-        text = FILE_URL.sub('<local path>', text)
-        if paths:
-            # Any other absolute path (a temporary --output folder, a CI or container work folder): one whose first
-            # folder is a usual machine root or is named so at this file system's root (on a case-insensitive disk
-            # also in another letter case, /users or /TMP, when that spelling opens the folder), so a URL path such as
-            # /login is kept.
-            text = ABSOLUTE_PATH.sub(lambda m: '<local path>' if m.group(1) in MACHINE_ROOTS or m.group(1) in root_entries
-                                     or (m.group(1).casefold() in folded_roots and os.path.isdir('/' + m.group(1)))
-                                     else m.group(0), text)
-
-            def embedded(m):
-                before = text[:m.start()]
-                token = before.split()[-1] if before.split() and not before[-1].isspace() else ''
-                url = URL_WITH_HOST.search(token)
-                return m.group(0) if url and not token.endswith('/@fs') else '<local path>'
-            text = EMBEDDED_PATH.sub(embedded, text)
-            text = PATH_TAIL.sub('<local path>', text)
-        for token, route in kept.items():
-            text = text.replace(token, route)
-        return redact(text, keys, args.redact_pattern)
+        """Text for the report: shareable (paths=False for a configured step, keep for the journey's own routes),
+        or in a private export as recorded, with only the caller's --redact-key and --redact-pattern applied."""
+        if share is None:
+            return redact(' '.join(str(value).split()), keys, args.redact_pattern)
+        return share.text(value, paths=paths, keep=keep)
 
     def masked(step):
-        """The step as configured, without the text that was typed into the page."""
+        """The step as configured, without the text that was typed or chosen in the page or the files attached."""
         step = dict(step) if isinstance(step, dict) else {'action': str(step)}
-        if step.get('action') == 'fill':
-            step['value'] = '<entered text>'
+        if share is not None:
+            if step.get('action') in ('fill', 'select') and 'value' in step:
+                step['value'] = '<entered text>'
+                share.removed['entered'] += 1
+            if step.get('action') == 'upload' and isinstance(step.get('files'), list):
+                step['files'] = [{'path': '<local file>'} for _ in step['files']]
         if isinstance(step.get('steps'), list):
             step['steps'] = [masked(s) for s in step['steps']]
         return step
@@ -961,20 +1170,24 @@ def export_browser_run(root, args):
     def label(status):
         return 'not checked' if status == 'not_checked' else str(status)
 
+    known = set().union(*(routes(f.get('steps')) for f in flows))  # every journey's routes: pages of the product
     counts = {}
     for flow in flows:
         counts[label(flow.get('status'))] = counts.get(label(flow.get('status')), 0) + 1
-    lines = [f'# Clickthrough browser check: {clean(label(report.get("status")))}', '',
-             'Configured browser checks only. This is not a whole-product readiness verdict.', '',
-             f'- Status: {clean(label(report.get("status")))}', f'- Mode: {clean(report.get("mode", "unknown"))}',
-             f'- Recorded: {clean(report.get("recorded_at", "unknown"))}',
-             f'- Journeys: {len(flows)} checked of {clean(report.get("configured_flows", len(flows)))} configured ('
-             + ', '.join(f'{count} {status}' for status, count in sorted(counts.items())) + ')']
+    lines = [f'# Clickthrough browser check: {clean(label(report.get("status")))}', '']
+    if share is None:
+        lines += ['**Private export: full local evidence.** It holds local paths, the text typed into the page and the '
+                  'names of the captures, and is not for sharing; run export without --private for a shareable report.', '']
+    lines += ['Configured browser checks only. This is not a whole-product readiness verdict.', '',
+              f'- Status: {clean(label(report.get("status")))}', f'- Mode: {clean(report.get("mode", "unknown"))}',
+              f'- Recorded: {clean(report.get("recorded_at", "unknown"))}',
+              f'- Journeys: {len(flows)} checked of {clean(report.get("configured_flows", len(flows)))} configured ('
+              + ', '.join(f'{count} {status}' for status, count in sorted(counts.items())) + ')']
     if report.get('error'):
         lines.append(f'- Run error: {clean(report["error"])}')
     withheld = 0
     for flow in flows:
-        own = routes(flow.get('steps'))
+        own = routes(flow.get('steps')) | known
         lines += ['', f'## {clean(flow.get("id", "?"))} · {clean(flow.get("title", ""), keep=own)}: '
                       f'{clean(label(flow.get("status")))}', '']
         lines.append(f'Error: {clean(flow["error"], keep=own)}' if flow.get('error') else
@@ -1002,24 +1215,44 @@ def export_browser_run(root, args):
             for name in names:
                 kind = next((k for k, endings in CAPTURE_KINDS if name.lower().endswith(endings)), 'other file')
                 kinds[kind] = kinds.get(kind, 0) + 1
-            lines += ['', f'Private captures withheld: {len(names)} (' + ', '.join(f'{n} {k}{"s" if n != 1 else ""}' for k, n in sorted(kinds.items())) + ')']
+            described = ', '.join(f'{n} {k}{"s" if n != 1 else ""}' for k, n in sorted(kinds.items()))
+            if share is None:
+                lines += ['', f'Private captures ({described}), in the result folder, not copied:']
+                lines += [f'- `{name}`' for name in names]
+            else:
+                lines += ['', f'Private captures withheld: {len(names)} ({described})']
     changes = [c for c in report.get('changes') or [] if isinstance(c, dict)]
     if changes:
         lines += ['', '## Changes since the compared run', '']
         lines += [f'- {clean(c.get("id"))}: {clean(c.get("before"))} → {clean(c.get("after"))}' for c in changes]
         if report.get('comparison_note'):
             lines += ['', clean(report['comparison_note'])]
-    lines += ['', '---', 'Written by `ct.py export --from-browser-run`. Screenshots, recordings and traces stay private; '
-              'text typed into the page is shown as <entered text>.']
+    if share is None:
+        lines += ['', '---', 'Written by `ct.py export --from-browser-run --private`: the full local evidence. Do not share it.']
+    else:
+        share.removed['capture'] += withheld
+        lines += ['', '---', 'Shareable export written by `ct.py export --from-browser-run`. Screenshots, recordings and '
+                  'traces are never included. Removed from this report, wherever it was recognised:', '']
+        lines += [f'- {item}' for item in share.summary()]
+        lines += ['', '**A person must review this report before it is shared.** Removal is pattern-based: it can miss a '
+                  'secret or personal detail it does not recognise (such as a name or customer data in page text or '
+                  'selectors), and it may remove more of an error message than the private detail itself.']
     output = '\n'.join(lines)
-    if SECRET_TEXT.search(output):
+    if share is not None and SECRET_TEXT.search(output):
         raise ValueError('secret signature remains after redaction')
     destination.parent.mkdir(parents=True, exist_ok=True)
     with destination.open('x', encoding='utf-8') as stream:
         stream.write(output + '\n')
-    print(json.dumps({'export': args.out, 'sha256': digest(destination), 'withheld_captures': withheld,
-                      'review_required': 'Inspect for personal data and unrecognized secrets before sharing: selectors, page '
-                                         'text and error messages are copied as recorded. Captures remain private.'}))
+    printed = {'export': args.out, 'sha256': digest(destination), 'mode': 'private' if share is None else 'shareable',
+               'withheld_captures': withheld}
+    if share is None:
+        printed['private'] = 'Full local evidence (paths, typed text, capture names): do not share this file.'
+    else:
+        printed['removed'] = share.summary()
+        printed['review_required'] = ('A person must review it before sharing: selectors, page text and error messages are '
+                                      'copied as recorded and pattern-based removal can miss private details. '
+                                      'Captures remain private.')
+    print(json.dumps(printed))
     return 0
 
 

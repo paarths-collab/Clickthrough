@@ -789,11 +789,15 @@ as it is. `python3 .clickthrough/bin/ct.py export --from-browser-run
 Markdown version from the folder's `summary.json`: status and mode, the note that
 only configured checks ran, and for each journey its status, error, warnings,
 steps and accessibility counts, plus the comparison when there is one. Captures
-are counted as withheld, never named or linked; text typed into the page becomes
-`<entered text>`, the project and home folders `<project>` and `<home>`, and
-credential patterns are masked. It never overwrites a file. Review it for personal
-data and unknown secrets before sharing: no pattern-based scanner removes
-everything sensitive. See "Compare reports and share evidence" in [the runner guide](runner.md).
+are counted as withheld, never named, linked or included; text typed into the
+page becomes `<entered text>`; local paths (the home, the project and every file
+or folder name, with spaces or any letters) become `<local path>`, while the
+product's routes such as `/dashboard` stay; the user and machine names,
+environment variable values, credentials, cookies, URL parameter values and
+email addresses are removed. The report lists what it removed. This shareable
+mode is the default; `--private` keeps the full local evidence for your own
+records. It never overwrites a file. A person must review it before it is
+shared: no pattern-based scanner removes everything sensitive. See "Compare reports and share evidence" in [the runner guide](runner.md).
 
 ### Exit codes
 

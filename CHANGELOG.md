@@ -13,6 +13,21 @@ exports. Receipts bind product content, flow expectations, test file, run,
 environment, command, observations and evidence hashes. Binary evidence stays
 private. Independent verification is still needed to judge assertion quality.
 
+`ct.py export` has two modes. Shareable, the default, removes local paths (the
+home, project and any other folder or file name, with spaces, brackets, quotes,
+Unicode, or under any top folder), the user, machine and project folder names,
+environment variable values, `Authorization` headers, cookies, API keys, session
+tokens, passwords, typed and chosen form values, URL user names, passwords and
+parameter values other than paging and sorting, email addresses and inline
+images, and lists what it removed with a reminder that a person must review the
+copy before sharing it; screenshots, traces and recordings are never included.
+It shows only text it recognises as safe instead of guessing where a folder
+name ends, so the words after a path, up to the end of its clause, go with it,
+and the home and project are no longer shown as `<home>/...` and `<project>/...`
+with the file names under them. Routes such as `/dashboard` stay readable.
+`--private` keeps the full local evidence for the owner. Export never
+overwrites an existing file, in either mode.
+
 Installation validates markers, backs up managed paths, and restores them on
 installer errors. Run creation uses serialized JSON and unique IDs and supports
 all documented modes. Discovery adds missed Astro/SvelteKit/Next.js/Python/cron

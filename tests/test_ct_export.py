@@ -99,9 +99,12 @@ class BrowserRunExportTest(unittest.TestCase):
             for private in ('hunter2-secret', 'trace.zip', 'failure.png', 'video.webm', 'axe-5.json', 'step-2.png',
                             str(Path(tmp).resolve()), tmp, str(Path.home()), TOKEN, 'abcdef0123456789abcdef', 'abc123def456'):
                 self.assertNotIn(private, text)
-            self.assertIn('<project>', text)
-            self.assertIn('<home>', text)
+            # Shareable (owner decision, sweep N102): the project and home are not shown even as <project>/<home>
+            # with the file names under them; the whole path goes.
+            self.assertIn('see <local path>; request sent Authorization: <redacted>', text)
+            self.assertNotIn('notes.txt', text)
             printed = json.loads(out.stdout)
+            self.assertEqual(printed['mode'], 'shareable')
             self.assertEqual(printed['export'], 'shared/check.md')
             self.assertEqual(printed['withheld_captures'], 5)
             self.assertIn('review_required', printed)
@@ -231,7 +234,8 @@ class BrowserRunExportTest(unittest.TestCase):
             text = (Path(tmp) / 'a.md').read_text()
             for private in ('Big Backup', 'Disk', 'x.txt', 'Jane', 'Notes.txt', 'acme-internal', 'Final', 'Report.pdf'):
                 self.assertNotIn(private, text)
-            for kept in ('copied to <local path> done', 'cc -I<local path> failed', 'http://127.0.0.1:4318/login'):
+            # The words after a path up to the end of its clause go with it: "done" could be part of a spaced name.
+            for kept in ('copied to <local path>;', 'cc -I<local path>;', 'wrote <local path>;', 'http://127.0.0.1:4318/login'):
                 self.assertIn(kept, text)
 
     def test_paths_behind_a_prefix_in_another_case_or_with_a_bracketed_tail_are_not_shared(self):
@@ -251,7 +255,8 @@ class BrowserRunExportTest(unittest.TestCase):
             for private in ('acme-internal', 'acme-merger', 'client/app.js', 'tenant-acme', 'page.tsx',
                             Path(home).name.swapcase()):
                 self.assertNotIn(private, text)
-            for kept in ('ENOENT <home>/secret/key.txt', 'http://localhost:5173/@fs<local path>', 'cc -isystem<local path>',
+            self.assertNotIn('secret/key.txt', text)  # shareable: no file names under the home either
+            for kept in ('ENOENT <local path>;', 'http://localhost:5173/@fs<local path>', 'cc -isystem<local path>',
                          'http://127.0.0.1:4318/home/dashboard done'):
                 self.assertIn(kept, text)
 
@@ -304,7 +309,7 @@ class BrowserRunExportTest(unittest.TestCase):
             text = (Path(tmp) / 'a.md').read_text()
             for private in ('<home>ice', 'secret-client', 'alice', users):
                 self.assertNotIn(private, text)
-            self.assertIn('<home>/x.txt', text)
+            self.assertNotIn('x.txt', text)  # shareable: a file in the home is a private file name too
             self.assertIn('- slow; profile in <local path>', text)
 
     def test_a_sibling_whose_name_goes_on_with_any_character_is_not_shared_as_the_home_or_project(self):
@@ -333,7 +338,8 @@ class BrowserRunExportTest(unittest.TestCase):
             self.assertNotIn(users, text)
             self.assertNotIn(str(project), text)
             self.assertNotIn('contract', text)
-            self.assertIn('- slow; in <home>/x.txt, (<project>), "<home>" and <project>.', text)
+            self.assertIn('- slow; in <local path>', text)
+            self.assertNotIn('x.txt', text)
 
     def test_a_project_in_the_home_followed_by_a_quoted_path_is_still_the_project(self):
         # Sweep N102 repair: closing punctuation ends the project only when no spaced words go on with a /; a quoted
@@ -351,7 +357,8 @@ class BrowserRunExportTest(unittest.TestCase):
             text = (project / 'a.md').read_text()
             self.assertNotIn('<project>, Inc', text)
             self.assertNotIn(users, text)
-            self.assertIn('- slow; in (<project>), "<home>/x.txt" and <project>.', text)
+            self.assertIn('- slow; in (<local path>', text)
+            self.assertNotIn('x.txt', text)
 
     @unittest.skipUnless(os.path.isdir(str(Path(tempfile.gettempdir()).resolve()).swapcase()),
                          'needs a case-insensitive disk (macOS, Windows)')
@@ -380,7 +387,213 @@ class BrowserRunExportTest(unittest.TestCase):
             self.assertEqual(out.returncode, 0, out.stderr)
             self.assertEqual(json.loads((Path(tmp) / 'out.json').read_text()),
                              {'password': '<redacted>', 'note': 'kept', 'list': [{'api_key': '<redacted>'}]})
-            self.assertEqual(set(json.loads(out.stdout)), {'export', 'sha256', 'review_required'})
+            self.assertEqual(set(json.loads(out.stdout)), {'export', 'sha256', 'mode', 'removed', 'review_required'})
+
+
+# Synthetic secrets of every class a shareable export removes (owner decision on export privacy). None is real.
+SECRET_ENV = 'CT_SYNTHETIC_DEPLOY_SECRET'
+SECRET_ENV_VALUE = 'envval-Q7w9Zt3K'
+TYPED = 'typed-Secret-4471'
+CHOSEN = 'Plan Platinum Gold'
+CORPUS = {
+    'env': f'deploy failed with {SECRET_ENV_VALUE} in the log',
+    'env assignment': 'run with DEPLOY_TOKEN_X=envassign-81ZZq set',
+    'basic auth': 'request sent Authorization: Basic dXNlcjpzeW50aGV0aWMtcGFzcw== and was refused',
+    'bearer': 'proxy said Proxy-Authorization: Bearer bearer-synthetic-0011223344',
+    'cookie': 'request had Cookie: sid=cookie-sid-7781; theme=cookie-theme-9; csrftoken=cookie-csrf-55',
+    'set-cookie': 'response Set-Cookie: session=setcookie-abc-123; Path=/; HttpOnly',
+    'api key header': 'X-Api-Key: apikeyhdr-5566 rejected',
+    'api key field': 'config api_key=apikeyfield-8899 is invalid',
+    'openai-like key': 'key sk-' + 'synthetic0123456789abcdef used',
+    'github token': 'token ghp_' + 'SyntheticGithubToken0123456789ab leaked',
+    'aws key': 'id ' + 'AKIA' + 'SYNTHETIC0000KEY used',
+    'slack token': 'xoxb-' + '1111-synthetic-slack-token posted',
+    'jwt': 'session eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJzeW50aGV0aWMifQ.c3ludGhldGljLXNpZw expired',
+    'session token': 'session_token: sesstok-31337 is stale',
+    'password': 'login with password: pw-synthetic-77 failed',
+    'json password': '{"password": "pwjson-synthetic-78", "user": 1}',
+    'typed value': f'locator.fill("{TYPED}") timed out',
+    'chosen value': f'option "{CHOSEN}" not found',
+    'url params': 'opened https://app.example.test/reset?token=urltok-4242&email=urlmail%40example.test&code=urlcode-99&page=2',
+    'url user': 'fetched https://urluser:urlpass-55@api.example.test/v1/items',
+    'url fragment': 'callback https://app.example.test/cb#access_token=urlfrag-66&state=urlstate-67',
+    'email': 'sent to private.person@corp.example.test',
+    'inline screenshot': 'screenshot data:image/png;base64,iVBORw0KGgoSYNTHETICPNGDATA== attached',
+    'long token': 'nonce 9f8e7d6c5b4a39281706f5e4d3c2b1a0ffeeddcc used',
+}
+MARKERS = ('envval-', 'envassign-', 'dXNlcjpzeW50aGV0aWMtcGFzcw', 'bearer-synthetic', 'cookie-sid', 'cookie-theme',
+           'cookie-csrf', 'setcookie-abc', 'apikeyhdr', 'apikeyfield', 'synthetic0123456789abcdef', 'SyntheticGithubToken',
+           'SYNTHETIC0000KEY', 'synthetic-slack-token', 'eyJhbGciOiJIUzI1NiJ9', 'sesstok-', 'pw-synthetic', 'pwjson-synthetic',
+           TYPED, CHOSEN, 'urltok-', 'urlmail', 'urlcode-', 'urluser', 'urlpass-', 'urlfrag-', 'urlstate-',
+           'private.person', 'iVBORw0KGgo', '9f8e7d6c5b4a39281706f5e4d3c2b1a0ffeeddcc')
+
+
+def corpus_summary(root):
+    """A quick-check summary whose error, warnings and title carry the whole corpus and the home's paths."""
+    data = summary(root)
+    flow = data['flows'][0]
+    flow['steps'] = [{'action': 'goto', 'path': '/login'}, {'action': 'fill', 'selector': '#password', 'value': TYPED},
+                     {'action': 'select', 'selector': '#plan', 'value': CHOSEN},
+                     {'action': 'upload', 'selector': '#file', 'files': [{'path': 'fixtures/acme-contract.pdf'}]}]
+    flow['step_log'] = []
+    flow['title'] = 'Sign in for ' + CORPUS['email']
+    flow['error'] = '; '.join(CORPUS.values())
+    flow['warnings'] = list(CORPUS.values())
+    return data
+
+
+class ShareableExportPolicyTest(unittest.TestCase):
+    """Owner decision: export is shareable by default; --private keeps the full local evidence."""
+
+    def project(self, tmp, data):
+        run = Path(tmp) / '.clickthrough/runs/browser-1'
+        run.mkdir(parents=True)
+        (run / 'summary.json').write_text(json.dumps(data))
+        (run / 'report.html').write_text('<a href="F001/trace.zip">trace</a>')
+        return '.clickthrough/runs/browser-1'
+
+    def run_export(self, root, *args, home=None, extra_env=None):
+        env = dict(os.environ, **(extra_env or {}))
+        if home is not None:
+            env['HOME'] = home
+        return subprocess.run([sys.executable, CT, '--project', str(root), 'export', *args], cwd=root, text=True,
+                              capture_output=True, timeout=60, env=env)
+
+    def test_paths_under_any_home_are_removed_whole_with_their_siblings(self):
+        # The reproduced leak "Error: wrote <home>/out/Final Report.pdf" and the red-team bypasses of the folder
+        # boundary guess: a sibling going on with spaced words holding brackets or quotes, a home under a top folder
+        # that is no usual machine root (HOME=/nonexistroot/al with /nonexistroot/alice/...), and a sibling whose name
+        # ends in a space before its /.
+        with tempfile.TemporaryDirectory() as users:
+            homes = ['/', '/nonexistroot/al', f'{users}/al', f'{users}/al b', f'{users}/Zoë Ünïcode', f'{users}/al [1] (old)',
+                     f'{users}/al\'s "q"', f'{users}/日本語 ホーム']
+            for home in homes:
+                with self.subTest(home=home), tempfile.TemporaryDirectory() as tmp:
+                    base = home.rstrip('/')
+                    project = Path(tmp).resolve()
+                    leaks = [f'wrote {base}/out/Final Report.pdf', f'see {base}/Documents/secret-client-e.pdf',
+                             f'see {project} [v2] "final"/secret-client-f/c.txt', f'see {project} /secret-client-g/c.txt',
+                             'see /nonexistroot/alice/secret-client-h/c.txt', 'see out/Final Report.pdf',
+                             'redirected to /settings', 'open /dashboard to retry']
+                    if base:  # siblings of the home (a home of / has none)
+                        leaks += [f'see {base}ice/secret-client-a/c.txt', f'see {base} (copy) "old"/secret-client-b/c.txt',
+                                  f"see {base}, [Inc] 'x'/secret-client-c/c.txt", f'see {base} /secret-client-d/c.txt',
+                                  f'see {base}\\secret-client-i\\c.txt']
+                    data = summary(tmp)
+                    data['flows'][0]['error'] = 'Error: ' + '; '.join(leaks)
+                    folder = self.project(tmp, data)
+                    out = self.run_export(tmp, '--from-browser-run', folder, '--out', 'a.md', home=home)
+                    self.assertEqual(out.returncode, 0, out.stderr)
+                    text = (project / 'a.md').read_text()
+                    for private in ('Final', 'Report.pdf', 'out/', 'secret-client', 'nonexistroot', 'alice', str(project),
+                                    'Zoë', 'Ünïcode', '日本語', '[1] (old)', '"q"', '[Inc]', '[v2]', 'Documents'):
+                        self.assertNotIn(private, text)
+                    if base:
+                        self.assertNotIn(base, text)
+                    for kept in ('redirected to /settings', 'open /dashboard to retry', 'Open /login', 'F001: pass → fail'):
+                        self.assertIn(kept, text)
+
+    def test_a_corpus_of_synthetic_secrets_never_reaches_a_shareable_export(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data = corpus_summary(tmp)
+            folder = self.project(tmp, data)
+            env = {SECRET_ENV: SECRET_ENV_VALUE}
+            out = self.run_export(tmp, '--from-browser-run', folder, '--out', 'a.md', extra_env=env)
+            self.assertEqual(out.returncode, 0, out.stderr)
+            text = (Path(tmp) / 'a.md').read_text()
+            # The same corpus as a log and as JSON, through a plain file export: it knows the typed text from the
+            # project's quick-check journeys.
+            (Path(tmp) / 'clickthrough.json').write_text(json.dumps({'flows': data['flows'][:1]}))
+            (Path(tmp) / 'run.log').write_text('\n'.join(CORPUS.values()) + '\n')
+            (Path(tmp) / 'run.json').write_text(json.dumps({'lines': list(CORPUS.values()),
+                                                            'headers': {'X-Note': CORPUS['basic auth']}}))
+            outputs = {'report': text}
+            for name in ('run.log', 'run.json'):
+                done = self.run_export(tmp, name, '--out', f'shared-{name}', extra_env=env)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                outputs[name] = (Path(tmp) / f'shared-{name}').read_text()
+            for where, made in outputs.items():
+                for marker in MARKERS + ('acme-contract',):
+                    with self.subTest(where=where, marker=marker):
+                        self.assertNotIn(marker, made)
+                # Paging and the product's routes and hosts stay readable.
+                for kept in ('page=2', 'https://app.example.test/reset?', 'https://<redacted>@api.example.test/v1/items'):
+                    self.assertIn(kept, made, where)
+            self.assertIn('Open /login', text)
+            self.assertIn('<entered text>', text)
+
+    def test_the_shareable_report_lists_what_was_removed_and_asks_for_a_human_review(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = self.project(tmp, corpus_summary(tmp))
+            out = self.run_export(tmp, '--from-browser-run', folder, '--out', 'a.md')
+            self.assertEqual(out.returncode, 0, out.stderr)
+            text = (Path(tmp) / 'a.md').read_text()
+            for item in ('local paths', 'local user name', 'environment variable values', 'Authorization headers',
+                         'cookies', 'API keys', 'session tokens', 'passwords', 'submitted form values',
+                         'URL user names, passwords and parameter values', 'email addresses',
+                         'screenshots, recordings, traces'):
+                self.assertIn(item, text)
+            self.assertIn('A person must review this report before it is shared', text)
+            printed = json.loads(out.stdout)
+            self.assertEqual(printed['mode'], 'shareable')
+            self.assertTrue(any('credentials' in item for item in printed['removed']))
+            self.assertIn('review', printed['review_required'])
+
+    def test_captures_never_reach_a_shareable_export(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data = summary(tmp)
+            data['flows'][0]['error'] = ('h1 not found; see failure.png and video.webm; trace.zip saved; '
+                                         'inline data:image/png;base64,iVBORw0KGgoSYNTHETIC== here')
+            folder = self.project(tmp, data)
+            out = self.run_export(tmp, '--from-browser-run', folder, '--out', 'a.md')
+            self.assertEqual(out.returncode, 0, out.stderr)
+            text = (Path(tmp) / 'a.md').read_text()
+            for capture in ('failure.png', 'video.webm', 'trace.zip', 'axe-5.json', 'iVBORw0KGgo', 'F001/'):
+                self.assertNotIn(capture, text)
+            self.assertIn('Private captures withheld: 4', text)
+            # A capture file itself is refused, in either mode.
+            for name in ('shot.png', 'video.webm', 'trace.zip', 'network.har', 'report.html'):
+                (Path(tmp) / name).write_bytes(b'synthetic')
+                for mode in ([], ['--private']):
+                    refused = self.run_export(tmp, name, '--out', f'copy-{name}.txt', *mode)
+                    self.assertEqual(refused.returncode, 1, (name, mode))
+                    self.assertFalse((Path(tmp) / f'copy-{name}.txt').exists())
+
+    def test_export_never_overwrites_evidence_or_an_existing_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = self.project(tmp, summary(tmp))
+            (Path(tmp) / 'mine.md').write_text('mine')
+            (Path(tmp) / 'link.md').symlink_to(Path(tmp) / folder / 'report.html')
+            (Path(tmp) / 'input.log').write_text('log\n')
+            before = {p: p.read_bytes() for p in Path(tmp).rglob('*') if p.is_file()}
+            for mode in ([], ['--private']):
+                for dest in (f'{folder}/summary.json', f'{folder}/report.html', 'mine.md', 'link.md'):
+                    for source in (['--from-browser-run', folder], ['input.log']):
+                        with self.subTest(mode=mode, dest=dest, source=source):
+                            out = self.run_export(tmp, *source, '--out', dest, *mode)
+                            self.assertEqual(out.returncode, 1, out.stdout)
+            self.assertEqual({p: p.read_bytes() for p in Path(tmp).rglob('*') if p.is_file()}, before)
+
+    def test_private_mode_keeps_the_full_local_evidence(self):
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as users:
+            home = str(Path(users).resolve() / 'al b')
+            data = corpus_summary(tmp)
+            data['flows'][0]['error'] = f'wrote {home}/out/Final Report.pdf; ' + CORPUS['basic auth']
+            folder = self.project(tmp, data)
+            out = self.run_export(tmp, '--from-browser-run', folder, '--out', 'private.md', '--private', home=home)
+            self.assertEqual(out.returncode, 0, out.stderr)
+            text = (Path(tmp) / 'private.md').read_text()
+            for kept in (f'wrote {home}/out/Final Report.pdf', 'Authorization: Basic dXNlcjpzeW50aGV0aWMtcGFzcw==',
+                         f'Enter “{TYPED}” into #password', CHOSEN, 'F001/trace.zip', 'F001/failure.png',
+                         'fixtures/acme-contract.pdf', 'Private export: full local evidence'):
+                self.assertIn(kept, text)
+            printed = json.loads(out.stdout)
+            self.assertEqual(printed['mode'], 'private')
+            self.assertNotIn('review_required', printed)
+            (Path(tmp) / 'run.log').write_text(CORPUS['basic auth'] + f'\nwrote {home}/out/Final Report.pdf\n')
+            out = self.run_export(tmp, 'run.log', '--out', 'private.log', '--private', home=home)
+            self.assertEqual(out.returncode, 0, out.stderr)
+            self.assertEqual((Path(tmp) / 'private.log').read_text(), (Path(tmp) / 'run.log').read_text())
 
 
 if __name__ == '__main__':

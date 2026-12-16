@@ -859,16 +859,35 @@ python3 .clickthrough/bin/ct.py export .clickthrough/runs/RUN_ID/evidence/reques
   --out .clickthrough/shared/request.json --redact-key email
 ```
 
-Comparisons include changed statuses, removed flows and the next action. Export
-redacts credential keys recursively and known credential patterns; add
+Comparisons include changed statuses, removed flows and the next action.
+
+Export has two modes. **Shareable** is the default: the copy is meant to leave
+the machine, so it removes, wherever it recognises them, local paths (the home
+and project folders, any other folder and file names under them, including
+names with spaces, brackets, quotes or any letters, and `file:`, `~/` and
+Windows paths), the local user name, machine name and project folder name,
+environment variable values (`NAME=value`, and the values set in the
+environment export runs in), `Authorization` headers, cookies, API keys,
+session tokens, passwords and other credential fields, text the project's quick
+check journeys type or choose (from `clickthrough.json`) and values echoed by
+`fill(...)` and similar calls, URL user names and passwords and every URL
+parameter value except paging and sorting (`page`, `limit`, `sort`, ...), email
+addresses, and inline `data:` images. It prints what it removed, by class, with
+`review_required`: a person must review the copy before sharing it.
+**`--private`** keeps the full local evidence as recorded (only your own
+`--redact-key` and `--redact-pattern` are applied); it is for the owner, not for
+sharing. In either mode export never overwrites a file: the destination must
+be new (not an existing file, evidence or link).
+
+Export redacts credential keys recursively and known credential patterns; add
 `--redact-key` or `--redact-pattern` for project-specific fields. In text
 (`.txt`, `.log`, `.md` and strings inside JSON), `--redact-key email` replaces
 the value in `email: value` and `email=value`, with or without quotes: a quoted
 value alone, otherwise the rest of the line (after `=`, up to `&` or the next
 `name=`). It does not recognise other layouts, such as a table, XML or a value
 spread over several lines; use `--redact-pattern` for those. It copies only
-`.json`, `.jsonl`, `.txt`, `.log` and `.md` files: screenshots, recordings, traces
-and report pages stay private. It never overwrites an existing file.
+`.json`, `.jsonl`, `.txt`, `.log` and `.md` files, in both modes: screenshots,
+recordings, traces and report pages stay private.
 
 Each flow in a summary names the receipt its registry entry points to (`receipt`),
 so `--compare` also lists, under `assertion_changes`, every flow in both
@@ -895,21 +914,37 @@ python3 .clickthrough/bin/ct.py export --from-browser-run .clickthrough/runs/bro
 It writes Markdown from that folder's `summary.json`: the status and mode, the
 note that only configured checks ran, and for each journey its status, error,
 warnings, steps and accessibility counts, plus the comparison when there is
-one. Captures are counted as withheld and never named or linked. Text typed
-into the page is shown as `<entered text>`, the project and home folders as
-`<project>` and `<home>` (whole folders only: a sibling such as `/home/alice`,
-`/home/al+work`, `/home/al copy` or `/home/al, Inc` of the home `/home/al` is
-not one; in error and warning text it is scrubbed with the rest of its path,
-while a step keeps it as configured; a home of `/` is not replaced), a `file:` URL
-and any other absolute path in error and warning text (one starting with a folder
-named so at this machine's root, in any letter case that opens it on a
-case-insensitive disk, or with a usual one such as `/tmp`, `/var` or `/work`, also after a colon
-or a one-letter option such as `-I`, across spaces in folder names, and with a
-spaced file name of up to three words) as `<local path>`; the routes a journey's
-steps open, such as `/home/dashboard`, are kept, in its steps and in its title,
-error and warnings, and credential patterns are masked as in any export. Review the derivative for personal data
-and unknown secrets before sharing. No pattern-based scanner can guarantee all
-sensitive content is removed. Never commit raw traces or session logs.
+one. In the default shareable mode captures are counted as withheld and never
+named, linked or included, and text typed or chosen in the page (`fill`,
+`select`) is shown as `<entered text>` and attached files as `<local file>`.
+
+Paths are removed by showing only what is recognisably safe, not by guessing
+where a folder name ends (a name may hold spaces, brackets, quotes, commas or
+any letter, and a home may sit under any top folder, such as
+`/nonexistroot/al`). In a title, error or warning the report keeps words
+without a `/`, `http(s)` and `ws(s)` URLs (the product's pages, without their
+user, password or parameter values; a dev server's `/@fs/` file path is
+removed), the routes the run's journeys open (such as `/home/dashboard` or
+`/private/messages/1`), one-segment routes such as `/dashboard` and `/settings`,
+a request path right after an HTTP method (`GET /api/users/42`), and plain
+words such as `text/html` or `2/3`. Any other word with a `/` (an absolute or
+relative path, a `file:` URL, `-I/opt/...`), or a Windows path, is replaced
+together with the rest of its clause, up to `; `, ` | `, a kept URL or route,
+or the end of the text, by `<local path>`: `wrote /home/al/out/Final
+Report.pdf; retry at http://127.0.0.1:4318/login` becomes `wrote <local path>;
+retry at http://127.0.0.1:4318/login`. The words after a path go with it,
+because they may still be part of its name, so an error can lose more than
+the private detail; the home and project are not shown as `<home>` or
+`<project>` either, since the file names under them are private too. A
+path or route that matches the home or project folder is never kept. The
+report ends with what it removed, by class, and a reminder that a person must
+review it before it is shared: selectors and page text are copied as recorded,
+and no pattern-based scanner removes everything sensitive. Never commit raw
+traces or session logs.
+
+With `--private` the report is the full local evidence: errors as recorded,
+typed text, and the capture names (not the files). It says at the top that it
+is not for sharing.
 
 ## Upgrading older audits
 
