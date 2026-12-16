@@ -62,7 +62,12 @@ the process group afterward: SIGTERM, then SIGKILL for anything still running
 after 3 seconds, and it waits until the whole group has exited, so a server
 started by a wrapper such as `npm run` or `sh -c` is stopped too. The same
 happens when the run is stopped with Ctrl-C, SIGTERM or SIGHUP; the run is then
-recorded as `error`, not as a result. Use `CT_DATA_DIR` for disposable runtime storage.
+recorded as `error`, not as a result. Under `ct.py run`, a stop or `--timeout`
+gives the check 10 seconds to stop its app before it is killed, and an app the
+check could not stop is then stopped by the runner (it carries the run's
+`CT_OWNER_TOKENS` token, which the app's minimal environment keeps). When the
+check could not run (the app did not start, the browser failed), the reason is
+printed as well as recorded in the report. Use `CT_DATA_DIR` for disposable runtime storage.
 The app receives a minimal environment, without inherited API/database credentials.
 Local mode still has host filesystem/network access: use only trusted code.
 

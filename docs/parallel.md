@@ -233,9 +233,13 @@ was refused (see below) is an `error`: its receipt is kept and named in `reason`
 ## Ctrl-C
 
 Ctrl-C (or SIGTERM, or SIGHUP when the terminal closes; under nohup SIGHUP
-stays ignored) stops every running flow: ct-parallel signals each runner's
-process group, and each `ct.py run` kills its test command's process group
-before exiting, including when the signal lands while the test is starting.
+stays ignored) stops every running flow: ct-parallel sends SIGTERM to each
+runner's process group, and each `ct.py run` stops its test command's process
+group (SIGTERM, then SIGKILL after 10 seconds) and then what the test started
+elsewhere (see runner.md), before exiting, including when the signal lands
+while the test is starting. A runner still running 23 seconds later is killed,
+and ct-parallel then stops every process still carrying the batch's
+`CT_OWNER_TOKENS` token; nothing else is signalled.
 The summary is still printed, with exit code 130.
 
 What an interrupted `ct.py run` may leave behind is exact:

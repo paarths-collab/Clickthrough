@@ -1624,7 +1624,9 @@ def start_app(config, root, out, log_name='server.log', data_dir=None):
     log = (out / log_name).open('w')
     process = None
     try:
-        env = {k: os.environ[k] for k in ('PATH', 'SYSTEMROOT', 'TMPDIR') if k in os.environ}
+        # CT_OWNER_TOKENS (set by ct.py run, ct-parallel and ct-watch) marks the app as the run's: if this check is
+        # killed before it can stop the app, the runner that started it finds and stops the app by that mark.
+        env = {k: os.environ[k] for k in ('PATH', 'SYSTEMROOT', 'TMPDIR', 'CT_OWNER_TOKENS') if k in os.environ}
         env.update(HOME=str(out), CT_DATA_DIR=str(data_dir or out / 'data'), PYTHONDONTWRITEBYTECODE='1')
         process = subprocess.Popen(config['start'], cwd=root, env=env, stdout=log, stderr=log, start_new_session=True)
         deadline = time.monotonic() + HEALTH_SECONDS
@@ -2069,6 +2071,9 @@ def run(argv=None):
         verify(out)
     if assertions_file:
         append_assertions(assertions_file, flow_assertions(report, args.flow))
+    if report['status'] == 'error' and report.get('error'):
+        # Said where it is seen, not only in the report: why the check could not run (an app that did not start).
+        print('Clickthrough: ' + str(report['error']), file=sys.stderr)
     print(str(out / 'report.html'))
     # 1 is an observed failure; a run with a step that could not run (not_checked) or an error is 2.
     return 0 if report['status'] == 'pass' else (1 if report['status'] == 'fail' else 2)

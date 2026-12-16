@@ -584,8 +584,19 @@ because its `assertions.json` says so. A receipt folder with no
 `assertions.json` (agent-reported walks) is not compared; deleting that file
 together with its artifact entry is a consistent forgery, which only the
 ledger and the guard catch.
-Ctrl-C, SIGTERM or a closed terminal (SIGHUP) stops the test's whole process
-group, exits 130 and records no result. Once the receipt is being written,
+Ctrl-C, SIGTERM or a closed terminal (SIGHUP) stops the test, exits 130 and
+records no result. The runner sends SIGTERM to the test's whole process group
+first, so a test can stop what it started (the quick check stops its app),
+and SIGKILL to whatever is left after 10 seconds. `--timeout` stops the test
+the same way; the receipt then records exit 124 and a failing assertion "test
+command completes within --timeout". Every process the test starts carries
+this run's token in `CT_OWNER_TOKENS`, also one in a session of its own (the
+quick check's app, a daemon): when the test ends or is stopped, whatever still
+carries the token gets SIGTERM, then SIGKILL after 3 seconds, and `output.txt`
+says how many were stopped. A process that does not carry the token, such as
+one another run or the user started, is never signalled. The attempt folder
+keeps what the test wrote so far; empty files in it are not listed as
+artifacts. Once the receipt is being written,
 all three are held until the registry is updated and the result printed, so
 a run that wrote a receipt always reports it.
 These records detect drift and missing evidence; they cannot certify the truth

@@ -54,7 +54,7 @@ except ImportError:  # doctor and --help must still run, to say that PyYAML is m
 try:
     from ct_core import (atomic_json, digest, identity, flow_digest, local_file, redact, SECRET_TEXT, ARTIFACT_TYPES,
                          EXECUTED, evidence_errors, read_registry, run_guard, assertion_problem, hash_artifacts, run_inputs, result_fields,
-                         registry_lock, interrupts_held, unblock_interrupts, stop_process_group, save_result_in_place, support_digest, NOT_CHECKED,
+                         registry_lock, interrupts_held, unblock_interrupts, stop_process_group, stop_group_gracefully, owner_env, stop_owned, save_result_in_place, support_digest, NOT_CHECKED,
                          clear_bytecode_caches, command_binding, binding_change, command_names_file, interpreter_word, content_digest, code_loading_env, test_imports, imports_text_problem, registry_shape_problem, BINDING_DOC, ENV_UNBOUND, target_url, TRACE_RULES, trace_rules_problem, run_trace_rules)
     CORE_ERROR = None
 except (ImportError, SyntaxError) as exc:  # a damaged install: doctor reports it instead of a traceback
@@ -612,6 +612,9 @@ def main():
     env['PYTHONPYCACHEPREFIX'] = pycache
     if probes and probes.get('env') is not None:
         probes['env']['PYTHONPYCACHEPREFIX'] = pycache
+    # Every process the test starts carries this run's owner token, also one that leaves the test's process group
+    # (the quick check starts its app in a session of its own): what the test leaves running is found and stopped.
+    owner, env = owner_env(env)
     # Under isolation the test gets only the listed variables, and a sandbox profile checked before it starts.
     argv, env = isolation.start(attempt, env, command) if isolation else (command, env)
     try:
@@ -623,6 +626,7 @@ def main():
         if isolation:
             isolation.close()  # the private TMPDIR is removed on every path
         raise
+    timed_out = False
     with stream:
         process = None
         try:
@@ -640,21 +644,28 @@ def main():
                 if stop_process_group(process.pid):
                     stream.write('\nClickthrough: the command left processes running in its process group; '
                                  'they were stopped.\n')
+                left = stop_owned(owner)
+                if left:
+                    stream.write(f'\nClickthrough: the command left {len(left)} process(es) it started running '
+                                 'outside its process group; they were stopped.\n')
         except BaseException as exc:
             # The command runs in its own session, so a Ctrl-C or SIGTERM sent to
-            # this runner never reaches it: stop its whole process group here.
+            # this runner never reaches it: stop it here. SIGTERM first, so it can stop
+            # what it started (the quick check stops its app), then SIGKILL; then
+            # anything it started that is still running (it carries the owner token).
             if process is not None:
                 with interrupts_held():
-                    try:
-                        os.killpg(process.pid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
-                    process.wait()
-                    # Repeated: a child forked while the first signal landed can survive it.
-                    stop_process_group(process.pid)
+                    stream.write('\nClickthrough: ' + ('timeout' if isinstance(exc, subprocess.TimeoutExpired)
+                                                         else 'stopping') + ': sent SIGTERM to the command\n')
+                    stream.flush()
+                    stop_group_gracefully(process)
+                    left = stop_owned(owner)
+                    if left:
+                        stream.write(f'\nClickthrough: the command left {len(left)} process(es) it started running '
+                                     'outside its process group; they were stopped.\n')
             if isinstance(exc, subprocess.TimeoutExpired):
-                code = 124
-                stream.write('\nClickthrough: command exceeded timeout; process group stopped.\n')
+                code, timed_out = 124, True
+                stream.write(f'\nClickthrough: command exceeded timeout ({args.timeout:g} s); process group stopped.\n')
             elif isinstance(exc, KeyboardInterrupt):
                 stream.write('\nClickthrough: interrupted; process group stopped, no result recorded.\n')
                 raise
@@ -686,6 +697,10 @@ def main():
         problem = 'test assertions may not claim source "runner"; only the runner writes those'
     if problem:
         assertions = [{'expected': 'test records its observed assertions', 'observed': f'{problem}; exit {code}', 'passed': False}]
+    if code == 124 and timed_out:
+        # Named as what happened, whatever the stopped test wrote before it was stopped.
+        assertions = assertions + [{'expected': f'test command completes within --timeout {args.timeout:g} s',
+                                    'observed': 'timed out; the command was stopped', 'passed': False}]
     elif any(a.get('outcome') == NOT_CHECKED for a in assertions) and not (
             names_test and binding_kind.get('quick_check') is True and quick_check_not_checked(attempt, code)):
         # "Could not run" takes a failure out of the verdict and needs no bug, so only the browser quick
@@ -710,7 +725,10 @@ def main():
     if status == 'fail' and all(a['passed'] for a in assertions):
         assertions.append({'expected': 'test command completes successfully', 'observed': f'exit {code}', 'passed': False})
     paths = {str(output.relative_to(root)), *args.artifact}
-    paths.update(str(p.relative_to(root)) for p in attempt.rglob('*') if p.is_file() and p.suffix.lower() in ARTIFACT_TYPES)
+    # An empty file the test left (a quiet app's server.log) holds nothing to hash and must not stop the receipt;
+    # a file named with --artifact still has to have content.
+    paths.update(str(p.relative_to(root)) for p in attempt.rglob('*')
+                 if p.is_file() and p.suffix.lower() in ARTIFACT_TYPES and p.stat().st_size)
     artifacts = hash_artifacts(root, paths)
     receipt = {'version': 1, 'evidence_source': EXECUTED, 'flow_id': args.flow, 'run_id': args.run_id, **source,
                'flow_sha256': flow_digest(flow), 'test_file': flow['test_file'], 'test_sha256': test_hash,
