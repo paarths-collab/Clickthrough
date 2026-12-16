@@ -27,7 +27,8 @@ An adopted test proves what that test asserts. It does not prove the flow's
 
 Exit codes:
     0  done (for from-*: assertions written; failing tests are recorded as passed:false)
-    1  error: missing or malformed input (config, flows.yaml, proposals, report), bad proposal
+    1  error: missing or malformed input (config, flows.yaml, proposals, report), bad proposal,
+       or a proposals path through a symbolic link (nothing is written through a link)
     2  command line usage error
     3  refused as evidence: zero tests, only skipped tests, stale report, too many tests
 
@@ -46,7 +47,7 @@ from xml.parsers import expat
 from datetime import datetime, timezone
 from pathlib import Path
 
-from ct_core import assertion_problem, atomic_json, match_pattern, redact, surface_patterns
+from ct_core import UnsafeWrite, assertion_problem, atomic_json, match_pattern, project_write_text, redact, surface_patterns
 
 SKIP_DIRS = {'.git', 'node_modules', 'vendor', 'dist', 'build', 'out', 'target', '.next', '.nuxt',
              '.venv', 'venv', 'env', '.tox', '__pycache__', 'coverage', 'site-packages', '.cache',
@@ -1160,6 +1161,8 @@ def load_registry(root):
 
 def load_proposals(root, must_exist):
     path = Path(root) / PROPOSALS
+    if path.is_symlink():
+        raise BadInput(f'{PROPOSALS} is a symbolic link; refusing to read or write through it')
     if not path.is_file():
         if must_exist:
             raise BadInput(f'no {PROPOSALS}; run `ct-adopt.py propose` first')
@@ -1174,16 +1177,15 @@ def load_proposals(root, must_exist):
 
 def write_proposals(root, proposals):
     import yaml
-    path = Path(root) / PROPOSALS
     header = ('# Written by ct-adopt.py propose. These are heuristic matches, not results.\n'
               '# Nothing here edits flows.yaml or marks any flow passed. To adopt one, check the evidence,\n'
               '# change `status: proposed` to `accepted`, then run `ct-adopt.py wrap --proposal ID`.\n'
               '# Re-running propose keeps your accepted/rejected decisions.\n')
     body = yaml.safe_dump({'version': 1, 'proposals': proposals}, sort_keys=False, allow_unicode=True, width=100)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + '.tmp')
-    tmp.write_text(header + body, encoding='utf-8')
-    os.replace(tmp, path)
+    try:   # never through a link the repository planted (.clickthrough/, the file, or a fixed temp name)
+        project_write_text(root, PROPOSALS, header + body)
+    except UnsafeWrite as error:
+        raise BadInput(str(error))
 
 
 def merge(old, new):

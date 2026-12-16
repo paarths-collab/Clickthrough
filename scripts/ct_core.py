@@ -90,6 +90,81 @@ def atomic_json(path, data):
             os.unlink(tmp)
 
 
+class UnsafeWrite(ValueError):
+    """A project file was not written because its path goes through a symbolic link or leaves the project."""
+
+
+def project_write_text(root, relative, text):
+    """Replace the project file `relative` (e.g. '.clickthrough/x.yaml') with `text`, refusing to write through
+    a symbolic link. Every folder below `root` on the way, and the file itself, must be a real folder or regular
+    file (missing folders are created). The text goes to a new randomly named file opened with O_CREAT|O_EXCL|
+    O_NOFOLLOW in the same folder, then os.replace puts it in place, so a planted link at a fixed temp name or
+    at the target is never followed. Raises UnsafeWrite when the path is refused."""
+    root = Path(root).resolve()
+    parts = PurePosixPath(Path(relative).as_posix()).parts
+    if not parts or Path(relative).is_absolute() or any(p in ('', '.', '..') for p in parts):
+        raise UnsafeWrite(f'{relative}: expected a plain project-relative path')
+    nofollow = getattr(os, 'O_NOFOLLOW', 0)
+    directory = getattr(os, 'O_DIRECTORY', 0)
+    if nofollow and directory and {os.open, os.mkdir, os.stat, os.unlink, os.rename} <= os.supports_dir_fd:
+        _write_at(root, parts, relative, text, nofollow, directory)
+        return
+    folder = root   # no *at() calls (Windows): check each step, then write through a fresh exclusive temp file
+    for i, name in enumerate(parts[:-1]):
+        folder = folder / name
+        if folder.is_symlink() or (os.path.lexists(folder) and not folder.is_dir()):
+            raise UnsafeWrite(f'{"/".join(parts[:i + 1])} is a symbolic link or not a folder; refusing to write {relative}')
+        folder.mkdir(exist_ok=True)
+    path = folder / parts[-1]
+    if path.is_symlink() or (os.path.lexists(path) and not path.is_file()):
+        raise UnsafeWrite(f'{relative} is a symbolic link or not a regular file; refusing to write through it')
+    if not path.parent.resolve().is_relative_to(root):
+        raise UnsafeWrite(f'{relative} does not resolve inside the project; refusing to write it')
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix='.ct-')
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as stream:
+            stream.write(text)
+        os.replace(tmp, path)
+    finally:
+        if os.path.lexists(tmp):
+            os.unlink(tmp)
+
+
+def _write_at(root, parts, relative, text, nofollow, directory):
+    import secrets
+    import stat
+    fds = [os.open(root, os.O_RDONLY | directory)]
+    try:
+        for i, name in enumerate(parts[:-1]):
+            try:
+                os.mkdir(name, 0o777, dir_fd=fds[-1])
+            except FileExistsError:
+                pass
+            try:
+                fds.append(os.open(name, os.O_RDONLY | directory | nofollow, dir_fd=fds[-1]))
+            except OSError:   # ELOOP (a link) or ENOTDIR (a file)
+                raise UnsafeWrite(f'{"/".join(parts[:i + 1])} is a symbolic link or not a folder; refusing to write {relative}')
+        here, name = fds[-1], parts[-1]
+        try:
+            if not stat.S_ISREG(os.stat(name, dir_fd=here, follow_symlinks=False).st_mode):
+                raise UnsafeWrite(f'{relative} is a symbolic link or not a regular file; refusing to write through it')
+        except FileNotFoundError:
+            pass
+        tmp = f'.ct-{name}.{secrets.token_hex(8)}.tmp'
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow, 0o666, dir_fd=here)
+        try:
+            with os.fdopen(fd, 'w', encoding='utf-8') as stream:
+                stream.write(text)
+            os.replace(tmp, name, src_dir_fd=here, dst_dir_fd=here)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp, dir_fd=here)
+            raise
+    finally:
+        for fd_ in fds:
+            os.close(fd_)
+
+
 def local_file(root, relative, nonempty=True):
     if not isinstance(relative, str) or not relative or Path(relative).is_absolute():
         raise ValueError('expected a project-relative file path')
