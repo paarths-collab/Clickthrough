@@ -171,8 +171,8 @@ characters other than tabs and line breaks are dropped, and other spaces (a
 no-break space, for example) count as plain spaces, so `Bea<zero-width
 space>rer <token>` is a bearer token. Text in which nothing is found is left
 exactly as it was; text in which something is masked comes out without those
-characters. `ct-summary.py` also joins each line before it redacts and
-shortens it, so nothing it removes afterwards can rejoin a secret, and the
+characters. `ct-summary.py` redacts the text as it came, then also joins each
+line and redacts it again before it shortens it, so nothing it removes afterwards can rejoin a secret, and the
 dashboard redacts a label before it shortens it.
 
 A secret can also be split across several strings. `ct.py export` (`.json`,
@@ -186,7 +186,9 @@ masked, also when its first piece is long enough to match by itself or the
 piece before it ends in a letter or digit (`build ok` then `ghp_...`: a token
 without spaces is also looked for from the start of each piece); personal
 data is not looked for this way; packets read the output events of an
-asciinema recording (`.cast`) as one stream too. A stream is read as it was
+asciinema recording (`.cast`) as one stream too, and read the events without
+their codes (`o`, `i`), so a match never replaces a code. A long run without
+spaces cut into many records is read in linear time. A stream is read as it was
 and again after each string's own secrets are replaced. Where a match crosses
 strings, the part in each is replaced, and a string a match runs into also
 loses every secret of its own text, so a match that takes the word `Bearer`
@@ -259,7 +261,8 @@ The secret shapes:
   earlier shape already replaced its first word (`password: "Bearer abc
   rest"` becomes `password: "<redacted>"`), and so does what is glued to its
   closing quote. An unquoted value runs to whitespace, a double quote, `<` or
-  `>` (after `=` also `&`): a `#`, `%`, `'`, `,`, `;` or `}` inside it does not
+  `>` (after `=`, and after `:` for a name that only holds the word as a part
+  (`AWS_SECRET_ACCESS_KEY: ...`), also `&`): a `#`, `%`, `'`, `,`, `;` or `}` inside it does not
   end it (`password=Summer#2024...`, `password: hunter2}...`). The same holds
   for a URL or form parameter with such a name (`?access_token=...`,
   `-d "user=a&password=..."`), and for escaped JSON inside a string
@@ -269,7 +272,13 @@ Every shape is matched on the text as it was, not only after the shapes
 before it replaced their part, so an earlier replacement cannot stop a later
 shape short; where two shapes overlap, the larger part goes. The first
 version's rules (its `redact()` and, for review packets, its stricter pass)
-also run, so nothing it hid comes through.
+also run, on the text as it came (before invisible characters are taken out,
+as the first version read it), so nothing it hid comes through: a token after
+a control or zero-width character (`<BEL>ghp_...`) or a packet's header value
+that runs over a line separator (U+2028). Only the exact replacements written
+here (`<redacted>`, `<redacted private key>`, `<redacted email>`, `<redacted
+phone>`) count as an earlier replacement that is left as it is; a value that
+only starts like one (`password: <redactedabc>`) is a value.
 
 Keys named like a secret (`password`, `token`, `cookie`, `authorization`, API
 keys) are replaced whatever their value, and so is the value of a `{name,

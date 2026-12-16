@@ -80,9 +80,14 @@ NAMES = ('password', 'passwd', 'token', 'secret', 'api_key', 'apikey', 'api-key'
          'DB_PASSWORD', 'AWS_SECRET_ACCESS_KEY', 'X-Api-Key', 'Authorization', 'Cookie', 'Set-Cookie')
 SEPARATORS = ('=', ': ', ' = ', ':')
 VALUES = ('Summer#2024{}', 'abc%{}', "abc'{}", 'hunter2}}{}', 'abc,{}', 'abc;{}', 'pa#ss%zz}}{}', 'Set-Cookie: ){}',
-          'Authorization: x{}', 'Bearer xyz{}', 'a&{}', 'q)({}', 'abc"{}', 'v{}')
+          'Authorization: x{}', 'Bearer xyz{}', 'a&{}', 'q)({}', 'abc"{}', 'v{}',
+          # a line or paragraph separator inside the value, and values that only start like a replacement
+          'Qx7abc\u2028{}', 'ab\u2029{}', '<redacted{}>', '<redacted:{}>', '<redacted {}>')
 CONTEXTS = ('{}', 'login {} ok', 'curl -d "username=a&{}" https://app.test/', 'https://app.test/cb?x=1&{}',
-            '{{"user": "a", {}}}', "{{'k': 1, {}}}", 'export {}', '"{}"', "'{}'")
+            '{{"user": "a", {}}}', "{{'k': 1, {}}}", 'export {}', '"{}"', "'{}'",
+            # control and format characters glued to the front: an OSC title ended by BEL, a NUL, ESC,
+            # zero-width space, BOM, NEL
+            '\x1b]0;deploy\x07{}', 'printf done\x00{}', 'x\x1b{}', 'x\u200b{}', 'a\ufeff{}', 'v\x85{}')
 QUOTED = ('"{name}": "{value}"', "'{name}': '{value}'", '\\"{name}\\": \\"{value}\\"')
 SHAPES = ('ghp_' + 'Q' * 36, 'sk-' + 'a' * 24, 'AKIA' + 'B' * 16, 'Bearer abc.def-ghi', 'bearer\tTOK123',
           '-----BEGIN RSA PRIVATE KEY-----\nMIIBOgIBAAJBAKj34GkxFhD9\n-----END RSA PRIVATE KEY-----',
@@ -138,6 +143,7 @@ class NeverWorseThanV1Test(unittest.TestCase):
     def test_no_secret_v1_hid_comes_through_any_surface(self):
         cases = corpus()
         self.assertGreater(len(cases), 8000)
+        self.assertTrue(any('\x07' in text for text, _ in cases) and any('\u2028' in text for text, _ in cases))
         leaks, total = [], 0
         for where, v1, ours in (
                 ('redact', v1_redact, redact),
@@ -278,6 +284,81 @@ class Round5Test(unittest.TestCase):
 
     def test_ct_trace_secrets_rule_sees_a_lower_case_key(self):
         self.assertTrue(secret_found('-----begin openssh private key-----\nb3BlbnNzaC1rZXk\n'))
+
+
+
+class Round6Test(unittest.TestCase):
+    """What a review of the fifth version got past."""
+
+    def surfaces(self, text):
+        return {'redact': redact(text), 'packet .txt': CR.scrub_text(text, '.txt'),
+                'packet .json': CR.scrub_text(json.dumps({'msg': text}), '.json'),
+                'packet .jsonl': CR.scrub_text(json.dumps({'text': text}) + '\n', '.jsonl'),
+                'ct-summary': CS.clean(text),
+                'export document': json.dumps(redact_document([{'text': text}]))}
+
+    def test_a_control_or_format_character_before_a_token_is_a_boundary(self):
+        # v1 read the raw text, where BEL, NUL or a zero-width space ends a word; dropping the character
+        # first glued the token to the word before it.
+        for text, leak in (('\x1b]0;deploy\x07ghp_AbCdEfGhIjKlMnOpQrStUvWxYz0123LEAKOSC', 'LEAKOSC'),
+                           ('printf done\x00sk-proj-AbCdEfGhIjKlMnOpQrStLEAKNUL', 'LEAKNUL'),
+                           ('x\u200bghp_' + 'A' * 20 + 'LEAKZW', 'LEAKZW'),
+                           ('a\u200bAKIA' + 'C' * 16, 'C' * 16),
+                           ('x\x07sk-' + 'b' * 16 + 'LEAKBEL', 'LEAKBEL')):
+            with self.subTest(text):
+                for where, shown in self.surfaces(text).items():
+                    self.assertNotIn(leak, shown, where)
+                self.assertTrue(secret_found(text))
+
+    def test_ct_export_hides_a_token_after_a_control_character(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / 'c.log').write_text('\x1b]0;deploy\x07ghp_AbCdEfGhIjKlMnOpQrStUvWxYz0123LEAKOSC\n')
+            out = subprocess.run([sys.executable, CT, '--project', tmp, 'export', 'c.log', '--out', 'o.log'],
+                                 cwd=tmp, text=True, capture_output=True, timeout=60)
+            self.assertEqual(out.returncode, 0, out.stderr)
+            self.assertNotIn('LEAKOSC', (Path(tmp) / 'o.log').read_text())
+
+    def test_the_packet_header_value_runs_over_a_line_separator(self):
+        # v1's packet took a header value to the end of the line, and U+2028 did not end it.
+        for text, leak in (('Cookie: sid=Qx7abc\u2028LEAKLS', 'LEAKLS'),
+                           ('Authorization: Basic QWxh\u2028LEAKLS2', 'LEAKLS2'),
+                           ('xPASSWORD: \x07""/\'LEAKQ', 'LEAKQ')):
+            with self.subTest(text):
+                for where, shown in self.surfaces(text).items():
+                    if where.startswith('packet'):
+                        self.assertNotIn(leak, shown, where)
+        self.assertNotIn('LEAKQ', redact('xPASSWORD: \x07""/\'LEAKQ'))
+
+    def test_a_value_that_only_starts_like_a_replacement_is_a_value(self):
+        for text, leak in (('password: <redactedLEAK2>', 'LEAK2'), ('password:<redacted:LEAK41>', 'LEAK41'),
+                           ('"password": "<redacted LEAK3>"', 'LEAK3')):
+            with self.subTest(text):
+                for where, shown in self.surfaces(text).items():
+                    self.assertNotIn(leak, shown, where)
+        # an earlier replacement itself is still left as it is
+        self.assertEqual(redact('password: "<redacted>"'), 'password: "<redacted>"')
+        self.assertEqual(redact('key: <redacted private key>'), 'key: <redacted private key>')
+
+    def test_a_long_run_without_whitespace_split_into_records_takes_linear_time(self):
+        import time
+        for records in ([{'text': 'password=' + 'A' * 50} for _ in range(2000)],
+                        [{'text': f'token={n},'} for n in range(2000)],
+                        [{'text': 'ghp_' + 'B' * 36} for _ in range(2000)]):
+            start = time.monotonic()
+            out = redact_document(records)
+            self.assertLess(time.monotonic() - start, 15)
+            self.assertNotIn('AAAA', json.dumps(out))
+            self.assertNotIn('BBBB', json.dumps(out))
+
+    def test_a_cast_event_keeps_its_code(self):
+        for parts in (['ok', 'Cookie: ', 'session=abcLEAKC1'], ['ok', 'Authorization: ', 'Token abcLEAKC2'],
+                      ['> Authorization:', '\r\n', 'x']):
+            with self.subTest(parts):
+                out = CR.scrub_text('{"version": 2}\n' + ''.join(json.dumps([0.1 * n, 'o', p]) + '\n'
+                                                                 for n, p in enumerate(parts)), '.cast')
+                events = [json.loads(line) for line in out.splitlines()[1:]]
+                self.assertEqual([e[1] for e in events], ['o'] * len(parts))
+                self.assertNotIn('LEAK', out)
 
 
 if __name__ == '__main__':

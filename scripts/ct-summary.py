@@ -69,9 +69,11 @@ def clean(value, limit=MAX_TEXT):
     Every string the summary writes passes through here, so this is where secrets and personal data go.
     The invisible characters go first (ct_core.plain_text) and the line is joined, then it is redacted,
     then shortened: a secret split by a zero-width character or a control character is one secret
-    when the patterns read it, and a shortened secret cannot slip past its pattern."""
+    when the patterns read it, and a shortened secret cannot slip past its pattern. The text is also
+    redacted once as it came, before the line is joined, so what redaction hides in the raw text (a
+    token after a BEL or a NUL, a header value running over U+2028) is hidden here too."""
     text = "" if value is None else value if isinstance(value, str) else str(value)
-    text = redact(" ".join(plain_text(text).split()), personal=True)
+    text = redact(" ".join(plain_text(redact(text, personal=True)).split()), personal=True)
     return text if len(text) <= limit else text[:limit - 3].rstrip() + "..."
 
 

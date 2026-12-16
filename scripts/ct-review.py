@@ -105,7 +105,12 @@ def scrub_text(text, suffix):
                 events = [r for r in records if is_event(r) and r[1] == code]
                 for event, data in zip(events, redact_stream([e[2] for e in events], personal=True, strict=True)):
                     event[2] = data
+        # An event's code ('o', 'i') is not text: read without it, a match that runs on from one event's
+        # data reaches the next event's data instead of replacing its code.
+        codes = {k: r.pop(1) for k, r in enumerate(records) if suffix == '.cast' and is_event(r)}
         records = redact_document(records, personal=True, strict=True)
+        for k, code in codes.items():
+            records[k].insert(1, code)
         return '\n'.join(json.dumps(r) if p else r for r, p in zip(records, parsed)) + '\n'
     return scrub(text)
 

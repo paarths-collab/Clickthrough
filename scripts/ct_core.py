@@ -110,7 +110,9 @@ _PWEAK = r'code|state|sig|key|auth'
 _UPW = r'[^\s@<>"\'/?#]'  # a character of a URL password
 # A value that is nothing but an earlier replacement ("<redacted>", \"<redacted>\", <redacted>), so a secret
 # assignment leaves it as it is; a quoted value that only starts with one ("<redacted> rest") goes whole.
-_ONLY_REDACTED = r'''(?:\\*"<redacted[^<>"]*>\\*"|'<redacted[^<>']*>'|<redacted[^<>]*>)'''
+# Only the exact replacements this file writes count: a value that merely starts with '<redacted' is a value.
+_REPLACED = r'<redacted(?: private key| email| phone)?>'
+_ONLY_REDACTED = r'(?:\\*"' + _REPLACED + r'\\*"|\'' + _REPLACED + r"'|" + _REPLACED + ')'
 # What is glued to a quoted value's closing quote ("abc"REST) belongs to the value.
 _GLUED = r'[\w%#.~+/=-]*'
 _PCRED = r'(?=[\w.~+/=%-]{6})(?=[\w.~+/=%-]*(?:\d|[a-z][\w.~+/=%-]*[A-Z])|[\w.~+/=%-]{10})'
@@ -288,10 +290,16 @@ def plain_text(text):
     """`text` as the patterns read it: format characters (zero-width, bidi), surrogates, private-use and
     unassigned code points and control characters other than tab and newlines dropped, other spaces made
     plain spaces and line or paragraph separators newlines. Printable ASCII comes back unchanged."""
+    return _plain_map(text)[0]
+
+
+def _plain_map(text):
+    """(plain_text(text), src): src[j] is the position in `text` of character j of the plain text, or None
+    when the text is plain already (each character its own)."""
     if _PLAIN.fullmatch(text):
-        return text
-    out = []
-    for ch in text:
+        return text, None
+    out, src = [], []
+    for k, ch in enumerate(text):
         cat = unicodedata.category(ch)
         if ch in '\t\n\r' or cat[0] not in 'CZ':
             out.append(ch)
@@ -299,7 +307,37 @@ def plain_text(text):
             out.append(' ')
         elif cat in ('Zl', 'Zp'):
             out.append('\n')
-    return ''.join(out)
+        else:
+            continue
+        src.append(k)
+    return ''.join(out), src
+
+
+def _v1_hidden(text, plain, src, strict=False):
+    """What v1's rules (V1_PATTERNS; with `strict` V1_STRICT_PATTERNS first) remove from `text`, read on the
+    raw text as v1 read it (a control or zero-width character before a token is a word boundary there, and
+    U+2028 is not a line end), as a bytearray over `plain` (_plain_map: 1 = hidden), or None when they remove
+    nothing. A part where v1 only took an earlier replacement does not count."""
+    _, v1_origin = _replace_tracked([(p, r) for _, p, r in (V1_STRICT_PATTERNS + V1_PATTERNS if strict
+                                                            else V1_PATTERNS)], text)
+    if v1_origin is None:
+        return None
+    raw = bytearray(b'\x01') * len(text)
+    for o in v1_origin:
+        if o >= 0:
+            raw[o] = 0
+    hidden = raw if src is None else bytearray(raw[k] for k in src)
+    for m in re.finditer(rb'\x01+', bytes(hidden)):
+        if not _REPLACEMENT.sub('', plain[m.start():m.end()]).strip('"\'\\ '):
+            hidden[m.start():m.end()] = bytes(m.end() - m.start())
+    return hidden
+
+
+def _v1_spans(text, strict=False):
+    """_v1_hidden as (start, end) parts of plain_text(text)."""
+    plain, src = _plain_map(text)
+    hidden = _v1_hidden(text, plain, src, strict)
+    return [m.span() for m in re.finditer(rb'\x01+', bytes(hidden))] if hidden else []
 
 
 def _replace_tracked(rules, text):
@@ -353,22 +391,13 @@ def _redact_once(text, personal=False, strict=False):
     - a part v1's rules remove (V1_PATTERNS in turn, with `strict` V1_STRICT_PATTERNS before them, as the
       first version's redact() and review packet did), so nothing the first version hid comes through,
     goes as well: next to a replacement it joins it, anywhere else it becomes <redacted>."""
-    plain = plain_text(text)
+    plain, src = _plain_map(text)
     cur, origin = _replace_tracked([(p, r) for _, p, r in SECRET_PATTERNS + (STRICT_PATTERNS if strict else ())
                                     + (PERSONAL_PATTERNS if personal else ())], plain)
-    v1_rules = V1_STRICT_PATTERNS + V1_PATTERNS if strict else V1_PATTERNS
-    _, v1_origin = _replace_tracked([(p, r) for _, p, r in v1_rules], plain)
-    if origin is None and v1_origin is None:
+    v1_hidden = _v1_hidden(text, plain, src, strict)
+    if origin is None and v1_hidden is None:
         return text
-    hidden = bytearray(len(plain))
-    if v1_origin is not None:
-        hidden = bytearray(b'\x01') * len(plain)
-        for o in v1_origin:
-            if o >= 0:
-                hidden[o] = 0
-        for m in re.finditer(rb'\x01+', bytes(hidden)):  # not where v1 took an earlier replacement alone
-            if not _REPLACEMENT.sub('', plain[m.start():m.end()]).strip('"\'\\ '):
-                hidden[m.start():m.end()] = bytes(m.end() - m.start())
+    hidden = bytearray(len(plain)) if v1_hidden is None else v1_hidden
     # Secrets only: an email address read on the text as it was can take a URL password's tail.
     for a, b in _own_spans(plain, strict=strict) if origin is not None else ():
         hidden[a:b] = b'\x01' * (b - a)
@@ -392,8 +421,9 @@ def _redact_once(text, personal=False, strict=False):
 
 
 def secret_found(text):
-    """Whether `text` holds a SECRET_PATTERNS shape (read as plain_text)."""
-    return bool(SECRET_TEXT.search(plain_text(text)))
+    """Whether `text` holds a SECRET_PATTERNS shape (read as plain_text), or v1's shape read on the raw text
+    as v1's check read it."""
+    return bool(SECRET_TEXT.search(plain_text(text)) or V1_PATTERNS[0][1].search(text))
 
 
 def personal_found(text):
@@ -437,29 +467,35 @@ def _patterns(personal=False, strict=False, patterns=()):
 
 
 _PIECE_WINDOW = 4096
-_REPLACEMENT = re.compile(r'<redacted[^<>]*>')
+_REPLACEMENT = re.compile(_REPLACED)
 
 
 def _piece_heads(joined, starts, ends):
-    """[(start, text from there on, cut at _PIECE_WINDOW characters)] for each piece of `joined` (pieces read
-    with nothing between them) that follows a piece ending in a character other than whitespace."""
-    return [(a, joined[a:a + _PIECE_WINDOW]) for i, a in enumerate(starts)
-            if i and a == ends[i - 1] and a > 0 and not joined[a - 1].isspace()]
+    """[(start, run end, head)] for each piece of `joined` (pieces read with nothing between them) that follows
+    a piece ending in a character other than whitespace: the run end is where the whitespace-free text from the
+    piece's start ends, and the head is that text, cut at _PIECE_WINDOW characters."""
+    spaces = [m.start() for m in re.finditer(r'\s', joined)]
+    heads = []
+    for i, a in enumerate(starts):
+        if i and a == ends[i - 1] and a > 0 and not joined[a - 1].isspace():
+            k = bisect.bisect_left(spaces, a)
+            end = spaces[k] if k < len(spaces) else len(joined)
+            heads.append((a, end, joined[a:min(end, a + _PIECE_WINDOW)]))
+    return heads
 
 
 def _piece_starts(pattern, joined, heads):
     """Matches of `pattern` that begin where a piece of `joined` begins (_piece_heads), read from the piece's
     start on, so a lookbehind does not see the end of the piece before ('build ok' then 'ghp_...'); the
-    search of the whole text finds the others. Only a match without whitespace counts (a token whose start is
-    glued to the piece before): a phrase such as a header line would otherwise run on through every piece that
-    follows. Each as (start, end) in `joined`."""
-    for a, head in heads:
-        m, size = pattern.match(head), _PIECE_WINDOW
-        while m and m.end() == size and a + size < len(joined):  # the match reached the end of the window
-            size *= 4
-            m = pattern.match(joined[a:a + size])
-        if m and not any(ch.isspace() for ch in m.group()):
-            yield a, a + m.end()
+    search of the whole text finds the others. Only the text up to the next whitespace is read (a token whose
+    start is glued to the piece before): a phrase such as a header line would otherwise run on through every
+    piece that follows. A match that reaches the end of a head cut at _PIECE_WINDOW takes the rest of that
+    whitespace-free run, so a long run is read once per piece at most _PIECE_WINDOW characters deep (linear
+    time). Each as (start, end) in `joined`."""
+    for a, end, head in heads:
+        m = pattern.match(head)
+        if m and m.end() > 0:
+            yield a, (end if m.end() == len(head) else a + m.end())
 
 
 def _across_spans(strings, joiner, personal=False, strict=False, patterns=()):
@@ -475,14 +511,25 @@ def _across_spans(strings, joiner, personal=False, strict=False, patterns=()):
         pos += len(text) + len(joiner)
     joined = joiner.join(plains)
     heads = _piece_heads(joined, starts, [start + len(text) for start, text in zip(starts, plains)])
+    crossing = []
     for pattern, _ in _patterns(personal, strict, patterns):
         for start, end in [m.span() for m in pattern.finditer(joined)] + list(_piece_starts(pattern, joined, heads)):
-            first = bisect.bisect_right(starts, start) - 1
-            last = bisect.bisect_right(starts, max(start, end - 1)) - 1
-            for i in range(first, last + 1) if last > first else ():
-                a, b = max(start - starts[i], 0), min(end - starts[i], len(plains[i]))
-                if a < b:
-                    found.setdefault(i, []).append((a, b))
+            if bisect.bisect_right(starts, start) < bisect.bisect_right(starts, max(start, end - 1)):
+                crossing.append((start, end))
+    # Overlapping matches as one part first, so a long run matched from every piece's start is split once.
+    merged = []
+    for start, end in sorted(crossing):
+        if merged and start <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], end)
+        else:
+            merged.append([start, end])
+    for start, end in merged:
+        first = bisect.bisect_right(starts, start) - 1
+        last = bisect.bisect_right(starts, max(start, end - 1)) - 1
+        for i in range(first, last + 1):
+            a, b = max(start - starts[i], 0), min(end - starts[i], len(plains[i]))
+            if a < b:
+                found.setdefault(i, []).append((a, b))
     return plains, found
 
 
@@ -491,7 +538,7 @@ def stream_secret_found(strings):
     in the joined text, or starting where a piece starts (_piece_starts)."""
     plains = [plain_text(s) for s in strings]
     joined = ''.join(plains)
-    if SECRET_TEXT.search(joined):
+    if SECRET_TEXT.search(joined) or V1_PATTERNS[0][1].search(''.join(strings)):
         return True
     starts, pos = [], 0
     for text in plains:
@@ -544,7 +591,7 @@ def redact_across(strings, joiner='\n', personal=False, strict=False, patterns=(
     strings = list(strings)
     plains, found = _across_spans(strings, joiner, personal, strict, patterns)
     for i, spans in found.items():
-        strings[i] = _masked(plains[i], spans)
+        strings[i] = _masked(plains[i], spans + _v1_spans(strings[i], strict))
     return strings
 
 
@@ -558,7 +605,8 @@ def redact_stream(strings, personal=False, strict=False, patterns=()):
     strings = list(strings)
     plains, found = _across_spans(strings, '', False, strict, patterns)
     for i, spans in found.items():
-        strings[i] = _masked(plains[i], spans + _own_spans(plains[i], personal, strict, patterns))
+        strings[i] = _masked(plains[i], spans + _own_spans(plains[i], personal, strict, patterns)
+                             + _v1_spans(strings[i], strict))
     return strings
 
 
