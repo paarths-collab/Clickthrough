@@ -387,7 +387,10 @@ posted on. The script refuses (exit 1, nothing sent) when:
 
 - product files differ from HEAD: staged, unstaged, or untracked and not ignored,
   or a tracked file marked `--skip-worktree` or `--assume-unchanged`
-  (`git update-index`) whose content differs from HEAD's. Git is asked with
+  (`git update-index`) whose content differs from HEAD's or that is missing
+  from disk (a deletion `git status` does not show). In a sparse checkout
+  (`core.sparseCheckout`), a `--skip-worktree` file left off the disk does not
+  count unless it is one of the audit files below. Git is asked with
   `core.fsmonitor` off, so a file system monitor that reports nothing changed
   cannot hide an edit, and file names are compared by their bytes, also when
   they are not UTF-8.
@@ -403,9 +406,11 @@ posted on. The script refuses (exit 1, nothing sent) when:
     therefore not refused here; the checker judges that status against its
     receipt;
   - each flow's `test_file`, wherever it is kept (named in HEAD's registry or
-    the one checked out), and each file in Clickthrough's own folders that a
+    the one checked out), and each file in the project that a
     receipt says the test reached (`test_imports`: a helper kept in
-    `.clickthrough/` or `.claude/`, for example);
+    `.clickthrough/` or `.claude/`, for example, or one a test requires from
+    run output such as `clickthrough-tests/.results/` or `test-results/`,
+    which is otherwise skipped below);
   - anything under `clickthrough-tests/` (or `userflow-tests/`), tracked,
     untracked or ignored, except run output Git does not track (caches such as
     `__pycache__/` and `.pytest_cache/`, and `.results/`, `test-results/`,

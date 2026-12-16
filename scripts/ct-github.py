@@ -33,7 +33,7 @@ import urllib.request
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 from ct_core import (GENERATED, SUPPORT_DIRS, SUPPORT_SKIPPED, identity, left_out_of_product, local_file,  # noqa: E402
-                     own_path, pycache_name, read_registry, redact)
+                     pycache_name, read_registry, redact)
 
 _spec = importlib.util.spec_from_file_location("ct_summary", os.path.join(HERE, "ct-summary.py"))
 CS = importlib.util.module_from_spec(_spec)
@@ -204,9 +204,10 @@ def project_path(name):
 
 def named_policy_files(project):
     """The files the registry names a verdict on: each flow's `test_file` and each surface's or goal's case card
-    (`cases`), in HEAD's registry and in the one checked out (wherever it is kept), and each file in the audit's
-    own folders that a receipt says the flow's test reached (`test_imports`: a helper kept in .clickthrough/ or
-    .claude/, an ignored one in the tests folders)."""
+    (`cases`), in HEAD's registry and in the one checked out (wherever it is kept), and each file in the
+    project that a receipt says the flow's test reached (`test_imports`: a helper kept in .clickthrough/ or
+    .claude/, an ignored one in the tests folders, or one in run output there, .results/ or test-results/, which
+    is otherwise skipped)."""
     try:
         import yaml
     except ImportError:
@@ -245,7 +246,7 @@ def named_policy_files(project):
                 continue
             for name in imports if isinstance(imports, dict) else ():
                 name = project_path(name)
-                if name and own_path(name) and ".git" not in name.split("/"):
+                if name and ".git" not in name.split("/"):
                     found.add(name)
     return found - {None}
 
@@ -379,13 +380,20 @@ def audit_policy(project):
     return policy
 
 
+def sparse_policy(name, named):
+    """Whether a file a sparse checkout may leave off the disk is one a verdict rests on all the same: a policy
+    file, flows.yaml, a file the registry names, or a file in the tests folders or .clickthrough/cases/."""
+    return (name in named or name in POLICY_FILES or name == REGISTRY or name.split("/")[0] in SUPPORT_DIRS
+            or (name + "/").startswith(POLICY_FOLDERS))
+
+
 def hidden_changes(project):
     """Changes `git status` does not show, project-relative: the policy files, the files the registry names,
     files in the tests folders and .clickthrough/cases/ that Git ignores (but not ignored run output, installed
     dependency trees or the local test values: ignored_skipped, LOCAL_ONLY) and committed links there (what they lead to: differs_from_head) when
     they differ from HEAD; flows.yaml when its policy changed; and any tracked file marked
-    skip-worktree or assume-unchanged (`git update-index`) whose content differs from HEAD (a sparse checkout's
-    files that are not on disk are not)."""
+    skip-worktree or assume-unchanged (`git update-index`) whose content differs from HEAD, or that is missing
+    from disk (except a skip-worktree file a sparse checkout leaves out that no verdict rests on: sparse_policy)."""
     check = set(POLICY_FILES) | named_policy_files(project)
     folders = list(SUPPORT_DIRS) + [f.rstrip("/") for f in POLICY_FOLDERS]
     code, ignored = git(project, "ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--", *folders)
@@ -402,9 +410,16 @@ def hidden_changes(project):
     code, flagged = git(project, "ls-files", "-z", "-v", "--cached")
     if code != 0:
         raise Refusal("`git ls-files` failed, so it is unknown whether the tree matches HEAD.")
+    # A flagged file missing from disk is a deletion `git status` does not show, except a file a sparse
+    # checkout leaves out (skip-worktree alone, with core.sparseCheckout on), unless the verdict rests on it.
+    code, sparse = git(project, "config", "--bool", "core.sparseCheckout")
+    sparse = code == 0 and sparse.strip() == "true"
     for entry in flagged.split("\0"):
         tag, _, name = entry.partition(" ")
-        if name and (tag == "S" or tag.islower()) and os.path.lexists(os.path.join(project, name)):
+        if not name or not (tag == "S" or tag.islower()):
+            continue
+        assume_only = tag.islower() and tag != "s"   # assume-unchanged without skip-worktree: never sparse
+        if os.path.lexists(os.path.join(project, name)) or assume_only or not sparse or sparse_policy(name, check):
             check.add(name)
     changed = differs_from_head(project, check)
     if registry_policy_changed(project) and os.path.lexists(os.path.join(project, REGISTRY)):

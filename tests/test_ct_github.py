@@ -903,6 +903,59 @@ class TreeBindingTests(Fixture):
             git(self.project, "update-index", "--skip-worktree", ".clickthrough/approvals.yaml")
             self.assertEqual(self.run_main("status")[0], 0)
 
+    def test_a_flagged_file_deleted_from_disk_counts(self):
+        # N6 repair round 2: a tracked file marked assume-unchanged or skip-worktree and then deleted is a change
+        # `git status` does not show. Only a skip-worktree file a sparse checkout leaves out, that no verdict rests
+        # on, is not.
+        self.write("clickthrough-tests/conftest.py", "# stricter fixture\n")
+        self.write(".clickthrough/cases/S1.yaml", "id: S1\n")
+        self.write("src/app.py", "x = 1\n")
+        self.commit_audit_files()
+        for flag in ("--assume-unchanged", "--skip-worktree"):
+            for rel in ("clickthrough-tests/conftest.py", ".clickthrough/cases/S1.yaml", "src/app.py"):
+                with self.subTest(flag=flag, path=rel):
+                    git(self.project, "update-index", flag, rel)
+                    os.remove(os.path.join(self.project, rel))
+                    self.assertEqual(git(self.project, "status", "--porcelain"), "")
+                    self.assertIn(rel, GH.uncommitted_product_changes(self.project))
+                    self.assert_policy_refusal(rel)
+                    git(self.project, "update-index", flag.replace("--", "--no-"), rel)
+                    self.reset()
+        with self.subTest("sparse checkout"):
+            git(self.project, "config", "core.sparseCheckout", "true")
+            for rel in ("src/app.py", "clickthrough-tests/conftest.py"):
+                git(self.project, "update-index", "--skip-worktree", rel)
+                os.remove(os.path.join(self.project, rel))
+            self.assertEqual(GH.uncommitted_product_changes(self.project), ["clickthrough-tests/conftest.py"])
+            git(self.project, "update-index", "--assume-unchanged", "src/app.py")   # both flags: still sparse
+            self.assertEqual(GH.uncommitted_product_changes(self.project), ["clickthrough-tests/conftest.py"])
+
+    def test_a_helper_a_receipt_records_in_run_output_counts(self):
+        # N6 repair round 2: a committed test can require a helper from run output in the tests folders
+        # (.results/, test-results/, .pytest_cache/, playwright-report/), skipped by the support hash, so the
+        # receipt's test_imports records it; it counts whether Git ignores it or not.
+        import ct_core
+        self.commit_audit_files()
+        self.write(".gitignore", ".clickthrough/runs/\n.pytest_cache/\nplaywright-report/\n")
+        self.commit_all()
+        for folder in (".results", "test-results", ".pytest_cache", "playwright-report"):
+            rel = "clickthrough-tests/%s/helper.js" % folder
+            with self.subTest(folder):
+                self.write("clickthrough-tests/f001.spec.js", "require('./%s/helper.js')\n" % folder)
+                self.commit_all()
+                self.write(rel, "// never committed\n")
+                imports = ct_core.test_imports(self.project, "clickthrough-tests/f001.spec.js")["files"]
+                self.assertEqual(list(imports), [rel])
+                receipt = {"version": 1, "product_sha256": GH.identity(self.project)["product_sha256"],
+                           "test_imports": imports}
+                self.write(".clickthrough/runs/r1/result.json", json.dumps(receipt))
+                self.write(".clickthrough/flows.yaml",
+                           "flows:\n- id: F001\n  test_file: clickthrough-tests/f001.spec.js\n"
+                           "  status: pass\n  last_run:\n    result: .clickthrough/runs/r1/result.json\n")
+                self.assertIn(rel, GH.uncommitted_product_changes(self.project))
+                self.assert_policy_refusal(rel)
+                self.reset()
+
     def link(self, rel, target):
         path = os.path.join(self.project, rel)
         os.makedirs(os.path.dirname(path), exist_ok=True)
