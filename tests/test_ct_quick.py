@@ -2106,13 +2106,13 @@ class HistoryAndCookieTests(unittest.TestCase):
                 failed = [e for e in entries if not e['passed']]
                 self.assertTrue(any(e['expected'].startswith('journey F001 runs to the end') for e in failed))
                 self.assertEqual([e.get('outcome') for e in failed], ['not_checked'] * len(failed))
-                receipt = {'status': 'fail', 'assertions': entries}
+                receipt = {'evidence_source': 'executed', 'status': 'fail', 'assertions': entries}
                 self.assertIsNotNone(ct_core.not_checked_reasons(receipt))   # the gate: not checked, not failed
         # A journey that failed outside an assertion step stays an observed failure.
         flow, _, _ = self.run_steps([GOTO, TITLE], FakeApp({'/': (500, '/', {'h1': 'Notes'})}))
         entries = quick.flow_assertions({'status': 'fail', 'flows': [flow]}, 'F001')
         self.assertNotIn('outcome', entries[-1])
-        self.assertIsNone(ct_core.not_checked_reasons({'status': 'fail', 'assertions': entries}))
+        self.assertIsNone(ct_core.not_checked_reasons({'evidence_source': 'executed', 'status': 'fail', 'assertions': entries}))
 
 
 class SelectAndUploadTests(unittest.TestCase):

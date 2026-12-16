@@ -208,8 +208,8 @@ data validated, not that the product is ready.
 ## Trust boundaries stated in the code and docs
 
 - **Executed versus agent-reported.** Every receipt carries `evidence_source`.
-  Receipts without the label are read as executed (`scripts/ct_record.py`,
-  `docs/native-evidence.md`).
+  A receipt without the label is invalid, not read as executed
+  (`scripts/ct_core.py`, `docs/native-evidence.md`).
 - **Drift, not truth.** Receipts bind results to hashes of the product, the test,
   the flow expectations and the artifacts. They "detect drift and missing
   evidence; they cannot certify the truth of assertions" (`docs/runner.md`).

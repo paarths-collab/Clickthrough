@@ -122,7 +122,9 @@ def receipt_problems(root, receipt, run_id, result_path=None):
     against the current product: an old receipt is expected to describe an older product. result_path (project
     relative) lets its result.json be compared with the assertions.json its run wrote next to it."""
     problems = []
-    source = receipt.get('evidence_source', EXECUTED)
+    if 'evidence_source' not in receipt:
+        return ['no evidence_source: nothing says whether ct.py run executed it or an agent reported it; rerun the flow']
+    source = receipt.get('evidence_source')
     if source not in (EXECUTED, AGENT_REPORTED):
         return [f'unknown evidence_source {source!r}']
     if receipt.get('version') != 1:

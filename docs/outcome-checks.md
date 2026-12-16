@@ -109,6 +109,13 @@ every other artifact) and adds to the receipt:
 A skipped probe adds no assertion, so the test's own result stands, but the
 release gate does not count the flow as verified (see below).
 
+The gate and `ct-history.py` compare the receipt with `probes.json`:
+`outcome_checks` must equal it, and there must be one runner assertion per
+probe that ran, in order, whose `probe_id`, pass and verdict match it. A
+`result.json` whose probe verdicts or probe assertions were edited, or whose
+folder no longer has the listed `probes.json`, is invalid evidence, never a
+pass. Rewriting `probes.json` and its hash as well is not detected here.
+
 A test that writes an assertion with `"source": "runner"` is refused: its run is
 recorded as a failure.
 

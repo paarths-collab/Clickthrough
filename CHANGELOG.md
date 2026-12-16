@@ -226,6 +226,26 @@ invalid evidence, never a pass, and a failing receipt edited that way still
 counts as a failure. A bug's `fixed_in.run` can no longer be the run named in
 its `found_in.run`.
 
+An agent-reported receipt (`ct.py record`) is compared the same way with the
+`observations.json` hashed next to it: a `result.json` whose steps, assertions
+or status differ from those observations is invalid evidence, so a failing walk
+edited into a pass is no longer READY under `--accept-agent-reported`.
+
+Receipt evidence fails closed. A receipt with no `evidence_source` is invalid
+("rerun the flow"), not read as executed. Deleting a kept file together with
+its artifact entry no longer skips the comparison: a receipt `ct.py run` wrote
+must keep `output.txt`, and `assertions.json` unless it records that the test
+wrote none, and an agent-reported receipt must keep `observations.json`. The
+exit code in `output.txt` is compared before anything else.
+Every field of the test's own assertions is compared, so `case_ids`,
+`check_ids` or `flag` edited in `result.json` make it invalid; the runner's probe
+assertions and `outcome_checks` are compared with the hashed `probes.json`, and
+its trace-rule assertions and `trace_checks` with the rules rerun against the
+trace in the receipt folder. A receipt whose `assertions.json` is missing must
+record exactly the one failed assertion `ct.py run` writes then (no `outcome`),
+and the exit-code assertion may carry nothing but `expected`, `observed` and
+`passed`.
+
 An outcome `not_checked` (a step that could not run) is honoured only when the
 recorded command is the installed quick check bound as the flow's test. A
 flow's own test, or a helper it imports, that labels a failure `not_checked`

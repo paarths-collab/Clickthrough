@@ -11,14 +11,18 @@ Every receipt says where its observations came from:
 | `executed` | `ct.py run -- <command>` | A test command ran; its assertions and exit code are in the receipt. |
 | `agent_reported` | `ct.py record` | An agent says it did the steps and saw the results; nothing was executed by the runner. |
 
-Receipts written before this label existed have no `evidence_source` and are
-read as `executed`.
+A receipt with no `evidence_source` is not read as either: the gate reports
+it as an invalid result ("result has no evidence_source ... rerun the flow")
+and `ct-history.py` does not count it. Rerun the flow with `ct.py run`, or
+record the walk again with `ct.py record`.
 
 The label is not authenticated. It is a field in a JSON file, and the receipt
 carries no signature. An agent that can rewrite a receipt can relabel an
 `agent_reported` walk as `executed`. The gate then asks for what an executed
 receipt needs (a `test_file` that exists, a command, an exit code, a matching
-test hash), so a bare relabel fails, but an agent that forges those as well
+test hash, and the `output.txt` and `assertions.json` that `ct.py run` keeps
+hashed next to every receipt, which `result.json` must agree with), so a bare
+relabel fails, but an agent that forges those as well
 is not detected. The same holds for every other field: the gate detects
 drift and missing pieces, not a deliberate forgery by someone with write
 access. Protect receipts the way `docs/approved-rules.md` protects approvals:
@@ -124,6 +128,16 @@ The runner copies the observations into the run's evidence folder and writes a
 version-1 receipt bound to the product fingerprint, the flow's digest, the run,
 the environment and the hash of every artifact. A flow recorded this way needs
 no `test_file`. A flow whose receipt says `executed` still does.
+
+The gate and `ct-history.py` compare the receipt with that hashed copy: a
+`result.json` whose steps, assertions or status differ from the observations
+recorded next to it was edited after it was recorded and is invalid evidence,
+never a pass, also with `--accept-agent-reported`. `ct.py record` always keeps
+that copy, so an agent-reported receipt whose folder has no `observations.json`,
+or whose artifacts do not list it, is invalid too: deleting the copy and its
+entry does not get an edited walk past the comparison. This catches an edit of
+the receipt (with or without deleting the copy), not a writer who rewrites the
+copy and its hash as well.
 
 ## Getting a capture file
 

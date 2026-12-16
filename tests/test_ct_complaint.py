@@ -53,13 +53,20 @@ class Project:
         receipt = {"version": 1, "evidence_source": source, "flow_id": flow, "run_id": run, "commit": "c" * 40,
                    "product_sha256": "P1", "flow_sha256": "x", "status": status, "recorded_at": stamp(days_ago),
                    "environment": {"target": "local", "description": "fixture"},
-                   "assertions": [{"expected": "total kept", "observed": "total 0", "passed": passed}],
-                   "artifacts": hash_artifacts(self.root, {str((directory / "failure.png").relative_to(self.root))})}
+                   "assertions": [{"expected": "total kept", "observed": "total 0", "passed": passed}]}
+        # What ct.py run (output.txt, assertions.json) or ct.py record (observations.json) keeps next to it.
+        kept = {"failure.png"}
         if source == "executed":
             receipt.update(test_file="clickthrough-tests/F1.spec.ts", test_sha256="T1", command=["true"],
                            exit_code=0 if passed else 1)
+            (directory / "output.txt").write_text(f"output\n\nClickthrough: the command exited with code {receipt['exit_code']}\n")
+            atomic_json(directory / "assertions.json", receipt["assertions"])
+            kept |= {"output.txt", "assertions.json"}
         else:
             receipt["steps"] = [{"do": "open invoices", "saw": "total 0"}]
+            atomic_json(directory / "observations.json", {"steps": receipt["steps"], "assertions": receipt["assertions"]})
+            kept.add("observations.json")
+        receipt["artifacts"] = hash_artifacts(self.root, {str((directory / name).relative_to(self.root)) for name in kept})
         atomic_json(directory / "result.json", receipt)
         return f".clickthrough/runs/{run}/evidence/{attempt}/failure.png"
 
