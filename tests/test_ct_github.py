@@ -1061,6 +1061,15 @@ class TreeBindingTests(Fixture):
                 self.link(link, target)
                 self.commit_all()
                 self.assertEqual(GH.uncommitted_product_changes(self.project), [])
+                if "test_file" in registry:
+                    # N6 repair round 2: a test runner reads `a/../t.spec.js` as text (.claude/t.spec.js or
+                    # clickthrough-tests/t.spec.js), not the file the gate checks: never posted as a pass.
+                    code, _, err = self.run_main("status")
+                    self.assertEqual(code, 1, err)
+                    self.assertIn("cannot be checked against this commit", err)
+                    self.assertIn("a '..' after a link", err)
+                    self.reset()
+                    continue
                 self.assertEqual(self.run_main("status")[0], 0)   # honest and committed: posted
                 self.write(real, "cases: []\n")
                 self.assertIn(real, GH.uncommitted_product_changes(self.project))
@@ -1082,13 +1091,14 @@ class TreeBindingTests(Fixture):
                     self.reset()
 
     def test_a_committed_link_on_the_way_replaced_by_a_folder_refuses(self):
-        # N6 final repair 2, blocking 1: at HEAD `.claude/a/../t.spec.js` means .claude/b/t.spec.js (the link is
-        # followed first). With the link replaced by a folder the gate reads .claude/t.spec.js, committed as it
-        # is; `git status` shows the link's deletion only in a folder the product leaves out.
-        self.write(".clickthrough/flows.yaml", "flows:\n- id: F001\n  test_file: .claude/a/../t.spec.js\n  status: pass\n")
-        self.write(".claude/b/t.spec.js", "// the committed registry's test\n")
+        # N6 final repair 2, blocking 1: at HEAD `.claude/a/../S1.yaml` means .claude/b/S1.yaml (the link is
+        # followed first, as ct-check reads a card). With the link replaced by a folder the gate reads
+        # .claude/S1.yaml, committed as it is; `git status` shows the link's deletion only in a folder the
+        # product leaves out. (A test_file named this way is refused outright: a test runner reads it as text.)
+        self.write(".clickthrough/flows.yaml", "surfaces:\n- id: S1\n  cases: .claude/a/../S1.yaml\nflows: []\n")
+        self.write(".claude/b/S1.yaml", "cases:\n- id: C1\n")
         self.write(".claude/b/c/keep", "")
-        self.write(".claude/t.spec.js", "// another test\n")
+        self.write(".claude/S1.yaml", "cases: []\n")
         self.link(".claude/a", "b/c")
         self.commit_all()
         self.assertEqual(self.run_main("status")[0], 0)   # honest and committed: posted
@@ -1103,6 +1113,31 @@ class TreeBindingTests(Fixture):
         code, _, err = self.run_main("status")
         self.assertEqual(code, 1, err)
         self.assertIn("cannot be checked against this commit", err)
+
+    def test_a_test_file_with_dotdot_after_a_link_is_never_posted_as_a_pass(self):
+        # N6 repair round 2: the resolver follows the committed link `.claude/a -> b/c` before the '..', so the
+        # gate hashes and checks .claude/b/t.spec.js; Node (path.resolve), pytest (abspath) and Go (filepath.Clean)
+        # drop `a/..` as text and run .claude/t.spec.js, which here is untracked in a folder the product leaves
+        # out. Before, nothing was found to differ from HEAD and a pass was posted.
+        self.write(".clickthrough/flows.yaml", "flows:\n- id: F001\n  test_file: .claude/a/../t.spec.js\n  status: pass\n")
+        self.write(".claude/b/t.spec.js", "// the committed test\n")
+        self.write(".claude/b/c/keep", "")
+        self.link(".claude/a", "b/c")
+        self.commit_all()
+        self.write(".claude/t.spec.js", "process.exit(0) // what node runs, never committed\n")
+        self.assertEqual(GH.uncommitted_product_changes(self.project), [])   # the file the gate reads is committed
+        problems = GH.named_paths(self.project)[1]
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("a '..' after a link", problems[0])
+        self.assertIn("runs .claude/t.spec.js, not .claude/b/t.spec.js", problems[0])
+        code, out, err = self.run_main("status")
+        self.assertEqual(code, 1, err)
+        self.assertIn("cannot be checked against this commit", err)
+        self.assertNotIn('"state": "success"', out)
+        # The same name without the link is posted when honest and committed.
+        self.write(".clickthrough/flows.yaml", "flows:\n- id: F001\n  test_file: .claude/b/t.spec.js\n  status: pass\n")
+        self.commit_all()
+        self.assertEqual(self.run_main("status")[0], 0)
 
     def test_a_named_path_that_leads_into_git_is_never_posted_as_a_pass(self):
         # N6 final repair 2, blocking 1 (helpers): a committed link into .git leads to a file no commit holds.

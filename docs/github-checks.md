@@ -449,9 +449,13 @@ posted on. The script refuses (exit 1, nothing sent) when:
   project (it ends outside it, is absolute, passes through a link outside it,
   has a `..` after a missing folder or a file, or loops), or that leads into
   `.git` (no commit holds what is there), stops the post as well, with the
-  reason. A test runner given a link followed by `..` may resolve the `..` as
-  text and run another file than the one the receipt binds; name test files
-  without a `..` after a link;
+  reason. A `test_file` with a `..` after a link (`.claude/a/../t.spec.js`
+  where `.claude/a` is a link) stops the post too: Node, pytest and Go drop
+  `a/..` as text and run another file (`.claude/t.spec.js`) than the one the
+  resolver, the receipt and this check read. `ct.py run` refuses to run such a
+  flow and `ct-check.py` reports it as an error, with the same reason. A name
+  with anything after a file, even a trailing `/`, names nothing, as the
+  kernel reads it;
 
   Commit these with the code they judge. Run output (`.clickthrough/runs/` and
   other files under `.clickthrough/`) still does not count, nor do

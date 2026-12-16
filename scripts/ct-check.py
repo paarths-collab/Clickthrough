@@ -22,7 +22,7 @@ import argparse
 import builtins
 from ct_core import (AGENT_REPORTED, BROWSER_CLOCK_ONLY, visual_flag_options, CAPTURE_TYPES, CATEGORIES, TRACE_RULES, trace_rules_outcome,
                      trace_rules_problem, EXECUTED, command_binding, binding_change, command_names_file, BINDING_DOC, ENV_UNBOUND, content_digests, digest, redact, identity, evidence_errors,
-                     executed_failures, item_pattern, load_review, local_file, match_pattern, named_problem, unchecked_reasons,
+                     executed_failures, item_pattern, load_review, local_file, match_pattern, named_problem, runner_problem, unchecked_reasons,
                      observation, product_files, read_receipt, receipt_source, support_digests, surface_patterns,
                      imports_text_problem, test_imports)
 import hashlib
@@ -982,7 +982,7 @@ def main():
                 continue  # partial audits may be reported but cannot pass the release gate
             if not test_file and f.get("status") in ("pass", "fail") and receipt_source(root, f) == AGENT_REPORTED:
                 continue  # a recorded walk has no test; its receipt is checked below
-            unreadable = named_problem(root, test_file) if test_file else None
+            unreadable = (named_problem(root, test_file) or runner_problem(root, test_file)) if test_file else None
             if not test_file:
                 err(f"{f.get('id')}: {f.get('status')} but no test_file")
             elif unreadable:

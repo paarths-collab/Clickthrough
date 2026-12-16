@@ -52,7 +52,7 @@ try:
 except ImportError:  # doctor and --help must still run, to say that PyYAML is missing
     yaml = None
 try:
-    from ct_core import (atomic_json, digest, identity, flow_digest, local_file, redact, resolve_named, SECRET_TEXT, ARTIFACT_TYPES,
+    from ct_core import (atomic_json, digest, identity, flow_digest, local_file, redact, resolve_named, runner_problem, SECRET_TEXT, ARTIFACT_TYPES,
                          EXECUTED, evidence_errors, read_registry, run_guard, assertion_problem, hash_artifacts, run_inputs, result_fields,
                          registry_lock, interrupts_held, unblock_interrupts, stop_process_group, save_result_in_place, support_digest, NOT_CHECKED,
                          clear_bytecode_caches, command_binding, binding_change, command_names_file, interpreter_word, content_digest, code_loading_env, test_imports, imports_text_problem, registry_shape_problem, BINDING_DOC, ENV_UNBOUND, target_url, TRACE_RULES, trace_rules_problem, run_trace_rules)
@@ -550,6 +550,8 @@ def main():
         if trace_rules_problem(flow):
             raise ValueError(trace_rules_problem(flow))
         rules_hash = digest(local_file(root, trace_spec['rules']))
+    if runner_problem(root, flow.get('test_file')):
+        raise ValueError(f"{flow.get('id')}: test_file {flow.get('test_file')}: {runner_problem(root, flow.get('test_file'))}")
     test = local_file(root, flow.get('test_file'))
     test_hash = content_digest(test)
     # Shared helpers, fixtures and configuration next to the tests: the receipt goes stale when they change.

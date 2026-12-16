@@ -182,13 +182,36 @@ def resolve_named(root, relative):
                 current = os.path.abspath(os.sep) if os.sep == '/' else os.path.splitdrive(target)[0] + os.sep
             pending += [q for p in target.split('/') for q in p.split(os.sep)][::-1]
             continue
-        current, broken = candidate, not stat.S_ISDIR(mode) and any(p not in ('', '.') for p in pending)
+        # Anything after a file, even a trailing '/' or '/.', is refused by the kernel (ENOTDIR): nothing there.
+        current, broken = candidate, not stat.S_ISDIR(mode) and bool(pending)
     rel = _within(base, current)
     if rel is None:
         raise ValueError(f'outside the project: {relative}')
     if rel == '.':
         raise ValueError(f'names the project folder itself: {relative}')
     return NamedPath(current, rel, links, not broken and os.path.lexists(current), steps)
+
+
+def runner_problem(root, relative):
+    """Why a test runner would run another file than the one resolve_named names for `relative` (a flow's
+    test_file), or None. Node (path.resolve), pytest (abspath) and Go (filepath.Clean) drop `x/..` from the name
+    as text before they open it, while the kernel, and so resolve_named, ct.py run's hash and ct-check, follow
+    a link `x` first: with a link followed by '..' the gate would bind and check one file while another runs.
+    Such a name is refused (fail closed). A name that cannot be resolved is named_problem's to report."""
+    if not isinstance(relative, str) or '..' not in relative.replace(os.sep, '/').split('/'):
+        return None
+    try:
+        found = resolve_named(root, relative)
+    except ValueError:
+        return None
+    base = os.path.realpath(root)
+    textual = os.path.realpath(os.path.normpath(os.path.join(base, relative)))
+    if textual == os.path.realpath(found.path):
+        return None
+    shown = _within(base, textual)
+    return ("a '..' after a link: a test runner (Node, pytest, Go) reads the name as text and runs %s, not %s, "
+            "the file the gate checks; name the test file without the link and '..'"
+            % (shown if shown not in (None, '.') else textual, found.rel))
 
 
 def named_problem(root, relative, need_file=False):
@@ -215,12 +238,13 @@ def local_file(root, relative, nonempty=True):
     """The file a project-relative name leads to (resolve_named), as a Path. Raises ValueError when it cannot
     be resolved, is missing, is not a file, or (with nonempty) is empty."""
     try:
-        path = Path(resolve_named(root, relative).path)
+        found = resolve_named(root, relative)
     except ValueError as exc:
         if str(exc) == 'expected a project-relative file path':
             raise
         raise ValueError(f'file missing or outside project: {relative} ({exc})')
-    if not path.is_file():
+    path = Path(found.path)
+    if not found.exists or not path.is_file():   # not exists: also a trailing '/' after a file (ENOTDIR)
         raise ValueError(f'file missing or outside project: {relative}')
     if nonempty and not path.stat().st_size:
         raise ValueError(f'empty file: {relative}')

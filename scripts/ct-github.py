@@ -33,7 +33,7 @@ import urllib.request
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 from ct_core import (GENERATED, SUPPORT_DIRS, SUPPORT_SKIPPED, identity, left_out_of_product, local_file,  # noqa: E402
-                     pycache_name, read_registry, redact, resolve_named)
+                     pycache_name, read_registry, redact, resolve_named, runner_problem)
 
 _spec = importlib.util.spec_from_file_location("ct_summary", os.path.join(HERE, "ct-summary.py"))
 CS = importlib.util.module_from_spec(_spec)
@@ -206,8 +206,9 @@ def named_paths(project):
     and comes back mapped to where it lands), every link followed on the way, and every path on the way that
     HEAD records as a link (committed_links: one since removed or replaced by a folder), which must all be
     committed as they are (differs_from_head). `problems` lists, as "name (reason)", each name that cannot be
-    resolved inside the project, or that leads into .git: a verdict cannot be shown to rest on committed files,
-    so none is posted as a pass (mismatches)."""
+    resolved inside the project, that leads into .git, or a test_file with a '..' after a link, which a test
+    runner reads as text and so runs another file than the resolver names (ct_core.runner_problem): a verdict
+    cannot be shown to rest on committed files, so none is posted as a pass (mismatches)."""
     try:
         import yaml
     except ImportError:
@@ -228,9 +229,13 @@ def named_paths(project):
         if problem not in problems:
             problems.append(problem)
 
-    def add(name):
+    def add(name, test=False):
         if name is None or name == "":
             return   # nothing named: the checker reports a flow without a test
+        if test and runner_problem(project, name):
+            # Node, pytest and Go read a test's name as text: a link followed by '..' runs another file than
+            # the one compared here (and the one ct.py run hashes).
+            refuse(name, runner_problem(project, name))
         try:
             where = resolve_named(project, name)
         except ValueError as exc:
@@ -259,7 +264,7 @@ def named_paths(project):
         for flow in flows if isinstance(flows, list) else ():
             if not isinstance(flow, dict):
                 continue
-            add(flow.get("test_file"))
+            add(flow.get("test_file"), test=True)
             rules = flow.get("trace_rules")
             if isinstance(rules, dict):   # the trace rules file ct.py run hashes and applies after the test
                 add(rules.get("rules"))
