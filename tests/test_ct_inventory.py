@@ -293,6 +293,56 @@ class TestJsLexer(unittest.TestCase):
         self.assertEqual(routes, [("GET /a", "server.ts:7"), ("GET /b", "server.ts:9"), ("GET /c", "client.tsx:4")])
         self.assertEqual(notes, [])
 
+    # A regular expression whose "/*", quote or backtick would open a comment, string or template literal if the
+    # "/" before it were read as a division, followed by a live route and a later inline comment.
+    TAIL = "/[/*]/.test(s)\napp.get('/a', h);\nconst n = 1; /* note */\napp.get('/b', h);\n"
+
+    def test_a_function_body_after_a_return_type_is_a_block(self):
+        # Review of the lexer: `{` after `: void` or `: Promise<T>` was read as an object literal, so the
+        # regular expression after the body was read as a division and /a vanished without a diagnostic.
+        for name, head in {"void": "function f(): void {}\n",
+                           "generic": "async function f(): Promise<Map<string, T[]>> { return m }\n",
+                           "predicate": "class A { m(x: unknown): x is Foo { return true } }\n",
+                           "type literal": "function f(): { a: number } { return { a: 1 } }\n",
+                           "class heritage": "class B<T> extends C<T> implements D<T> {\n}\n"}.items():
+            with self.subTest(head=name):
+                routes, notes = scan_routes({"server.ts": "import express from 'express';\nconst app = express();\n"
+                                             + head + self.TAIL})
+                self.assertEqual([r for r, _ in routes], ["GET /a", "GET /b"])
+                self.assertEqual(notes, [])
+        # An arrow function's return type is no body, and a ternary's `(a) : {...}` stays an object literal.
+        masked = inventory.blank_js_comments("const f = (a): number => a / 2 /* c */\n"
+                                             "const o = k ? (a) : { b: 1 } / 2 /* d */\n", [], "ts")
+        self.assertNotIn("/* c */", masked)
+        self.assertNotIn("/* d */", masked)
+
+    def test_a_block_after_a_label_is_a_block(self):
+        # Review of the lexer: `{` after `case 1:`, `default:` or `outer:` was read as an object literal.
+        for name, head in {"case": "switch (k) { case 1: { x() }\n", "ternary case": "switch (k) { case a ? 1 : 2: { x() }\n",
+                           "default": "switch (k) { default: { x() }\n", "label": "a = b\nouter: { x() }\n"}.items():
+            with self.subTest(head=name):
+                tail = self.TAIL.replace("\n", " }\n", 1) if "switch" in head else self.TAIL
+                routes, notes = scan_routes({"server.js": self.EXPRESS + head + tail})
+                self.assertEqual([r for r, _ in routes], ["GET /a", "GET /b"])
+                self.assertEqual(notes, [])
+        # A backtick in the regular expression opened a template literal that ran over /b.
+        routes, notes = scan_routes({"server.js": self.EXPRESS + "switch (k) { case 1: { x() }\n/`/.test(s) }\n"
+                                     "const t = `/*`;\napp.get('/b', h)\nconst u = `*/`;\nx // `\n"})
+        self.assertEqual(routes, [("GET /b", "server.js:6")])
+        self.assertEqual(notes, [])
+        # Still an object literal: a property's value, a ternary's branch.
+        masked = inventory.blank_js_comments("o = { a: { b: 1 } / 2 /* c */ }\nq = x ? y : { z: 1 } / 2 /* d */\n", [], "js")
+        self.assertNotIn("/* c */", masked)
+        self.assertNotIn("/* d */", masked)
+
+    def test_for_await_and_export_default_start_a_regular_expression(self):
+        for name, body in {"for await": "async function g() { for await (const x of y) /[/*]/.test(x) }\n",
+                           "export default": "export default /[/*]/\n"}.items():
+            with self.subTest(body=name):
+                routes, notes = scan_routes({"server.js": self.EXPRESS + body + self.TAIL[15:]})
+                self.assertEqual([r for r, _ in routes], ["GET /a", "GET /b"])
+                self.assertEqual(notes, [])
+
     def test_commented_out_routes_stay_out(self):
         routes, notes = scan_routes({"server.js": self.EXPRESS +
                                      "// app.get('/dead1', h);\n/* app.get('/dead2', h); */\n"

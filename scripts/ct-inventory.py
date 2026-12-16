@@ -459,8 +459,8 @@ def skip_string(text, i):
 
 
 # Words after which a "/" starts a JavaScript regular expression instead of dividing.
-REGEX_AFTER = {"return", "typeof", "case", "do", "else", "in", "of", "new", "delete", "void", "instanceof",
-               "throw", "yield", "await"}
+REGEX_AFTER = {"return", "typeof", "case", "default", "do", "else", "in", "of", "new", "delete", "void",
+               "instanceof", "throw", "yield", "await"}
 # A ")" that closes the condition of one of these ends no value: `if (ok) /re/.test(s)` is a regular expression.
 CONDITION_WORDS = {"if", "while", "for", "with"}
 # After one of these a "{" opens a block, not an object literal, even where an expression could start.
@@ -472,6 +472,38 @@ JS_PUNCTUATOR = re.compile(r">>>=|\.\.\.|===|!==|\*\*=|<<=|>>=|>>>|&&=|\|\|=|\?\
                            r"\*\*|<<|>>|[-+*/%&|^]=|.", re.S)
 TS_TYPE_PARAMS = re.compile(r"<\s*[A-Za-z_$][\w$]*\s*(?:,|extends\b)")
 MAX_JS_RETRIES = 8  # one at a time, then all open ones together
+# The "{" of a class, interface or enum body follows one of these words: `class A<T> extends B<T> {` is a block.
+DECLARATION_WORDS = {"class", "interface", "enum"}
+TYPE_WORD = re.compile(r"[A-Za-z_$][\w$]*|\d[\w.]*|'[^'\n]*'|\"[^\"\n]*\"")
+
+
+def return_type_body(text, k):
+    """Offset of the "{" that opens a function body after the return type annotation that starts at text[k]
+    (`): void {`, `): Promise<T> {`, `): x is Foo {`, `): { a: number } {`), or None when no type annotation
+    and body follow. A ternary's `(a) : b` is never followed by a "{" that it could be taken for."""
+    m = re.compile(r"[ \t]*:").match(text, k)
+    if not m:
+        return None
+    j, n, depth, typed = m.end(), min(len(text), m.end() + 1000), 0, False
+    while j < n:
+        c = text[j]
+        if c.isspace():
+            j += 1
+        elif c == "{" and not depth and typed:
+            return j
+        elif c in "<([{":
+            depth, typed, j = depth + 1, False, j + 1
+        elif c in ">)]}" and not text.startswith("=>", j - 1):
+            if not depth:
+                return None
+            depth, typed, j = depth - 1, depth == 1 or typed, j + 1
+        elif TYPE_WORD.match(text, j):
+            typed, j = True, TYPE_WORD.match(text, j).end()
+        elif text.startswith("=>", j) or c in "|&.?" or depth and c in ",:;=":
+            typed, j = False, j + 1 + text.startswith("=>", j)
+        else:
+            return None
+    return None
 
 
 def comment_opener_undecided(text, i, j):
@@ -505,7 +537,10 @@ def blank_js_comments(text, notes=None, dialect="js"):
 
     A "/" starts a regular expression or divides by the token before it (a value, `)` and `]` divide; an
     operator, `(`, a keyword such as `return`, the `)` of an `if (...)` condition and a block's `}` start a
-    regular expression), so the "/*" in /^\\/a\\/\\d+$/ or /\\/\\*/ opens no comment. Strings, template
+    regular expression), so the "/*" in /^\\/a\\/\\d+$/ or /\\/\\*/ opens no comment. A "{" opens a block,
+    whose "}" is followed by a statement, after a statement, a `case x:`, `default:` or `outer:` label, a
+    return type (`): Promise<T> {`) or a class, interface or enum heading; else, where an expression can
+    start, it opens an object literal, whose "}" ends a value. Strings, template
     literals (a `${...}` in one is read as code, nested templates included), JSX elements and their text
     (`<code>/*</code>`, `<a>http://x</a>`) and TypeScript type assertions (`<RegExp>/x/` in a .ts file) are
     stepped over. Inside a regular expression literal the quotes and brackets are masked, and in JSX text
@@ -534,10 +569,18 @@ def blank_js_comments(text, notes=None, dialect="js"):
     def open_checkpoint(kind, start, name=None):
         stack.append([kind, start, name, (dict(state, i=start), len(log), len(pending), len(stack))])
 
+    def on_new_line(k):  # only blanks, blanked comments and a line break between the token before and text[k]
+        k -= 1
+        while k >= 0 and out[k].isspace():
+            if out[k] == "\n":
+                return True
+            k -= 1
+        return False
+
     def value_ends(at):  # a string, regular expression, template literal or JSX element ended just before `at`
         state.update(i=at, regex=False, member=False, prev="v")
 
-    retries = 0
+    retries, label = 0, False
     if text.startswith("#!"):
         state["i"] = eol(0)
     while True:
@@ -626,6 +669,10 @@ def blank_js_comments(text, notes=None, dialect="js"):
             continue
         # ---- code ----------------------------------------------------------------------------------------
         regex, member, prev = state["regex"], state["member"], state["prev"]
+        if not c.isspace() and not text.startswith(("//", "/*"), i):
+            # Set by the token just before this one: an identifier that starts a statement (`outer` of
+            # `outer: {`, `default` of `default:`), so a ":" now ends a label and a "{" after it opens a block.
+            label = state.pop("label", False)
         if c.isspace():
             state["i"] = i + 1
         elif text.startswith("//", i):
@@ -688,8 +735,15 @@ def blank_js_comments(text, notes=None, dialect="js"):
             while j < n and (text[j].isalnum() or text[j] in "_$" or ord(text[j]) > 127):
                 j += 1
             word = text[i:j]
-            state.update(i=j, regex=not member and word in REGEX_AFTER, member=False,
-                         prev="v" if member else word)
+            starts = not member and (not stack or stack[-1][0] == "{b") and (
+                prev in (None, ";", "{", "}") or prev not in REGEX_AFTER and (prev == "v" or IDENT.fullmatch(prev))
+                and on_new_line(i))
+            if not member and word == "case":
+                state["case"] = (len(stack), 0)  # its ":" (past any `a ? b : c`) ends the label
+            if not member and word in DECLARATION_WORDS and re.match(r"\s*[A-Za-z_${]", text[j:j + 200]):
+                state["decl"] = len(stack)  # the next "{" opened at this depth is the body
+            state.update(i=j, regex=not member and word in REGEX_AFTER, member=False, label=starts,
+                         prev="v" if member else "for" if word == "await" and prev == "for" else word)
         elif c == "<" and regex and i in refused:
             pending.append((i, 'whether this "<" starts a JSX element: it never ends; it is read as an operator'))
             state.update(i=i + 1, regex=True, member=False, prev="<")
@@ -714,7 +768,10 @@ def blank_js_comments(text, notes=None, dialect="js"):
             state["i"] = m.end() if m else i + 1
         elif c in "{([":
             if c == "{":
-                kind = "{o" if regex and prev not in BLOCK_AFTER else "{b"
+                body = i == state.get("body") or state.get("decl") == len(stack)
+                kind = "{o" if regex and prev not in BLOCK_AFTER and not body else "{b"
+                if state.get("decl") == len(stack):
+                    state["decl"] = None
             else:
                 kind = "(c" if c == "(" and prev in CONDITION_WORDS else c
             stack.append([kind, i, None, None])
@@ -728,6 +785,8 @@ def blank_js_comments(text, notes=None, dialect="js"):
             kind = stack[depth - 1][0] if depth and stack[depth - 1][0] in opener else None
             if kind:
                 del stack[depth - 1:]
+            if kind == "(":
+                state["body"] = return_type_body(text, i + 1)  # `function f(): void {` opens a block
             # A block or an if (...) condition ends no value; `${` and `{j` hand back to the template or the JSX.
             state.update(i=i + 1, regex=kind in ("{b", "(c"), member=False, prev=")" if kind == "(c" else
                          "}" if kind == "{b" else "v")
@@ -739,7 +798,13 @@ def blank_js_comments(text, notes=None, dialect="js"):
             state.update(i=i + (1 if c == "." else 2), regex=False, member=True, prev=".")
         else:
             j = JS_PUNCTUATOR.match(text, i).end()
-            state.update(i=j, regex=True, member=False, prev=text[i:j])
+            token, case = text[i:j], state.get("case")
+            if case and case[0] == len(stack) and token in ("?", ":"):
+                questions = case[1] + (1 if token == "?" else -1)
+                state["case"] = (case[0], questions) if questions >= 0 else None
+                label = label or questions < 0
+            # The ":" that ends a `case x:`, `default:` or `outer:` label is followed by a statement.
+            state.update(i=j, regex=True, member=False, prev=";" if token == ":" and label else token)
     if notes is not None:
         notes.extend(pending)
     return "".join(out)
@@ -761,6 +826,7 @@ def blank_sfc_comments(text, notes=None):
         if notes is not None:
             notes.extend((m.start(2) + offset, why) for offset, why in block_notes)
     return "".join(out)
+
 
 def blank_comments(text, regex=False, notes=None, dialect="js"):
     """Comments replaced by spaces: line numbers stay valid and commented-out routes vanish.
