@@ -2073,7 +2073,11 @@ def recorded_assertions_problem(root, receipt, result_path):
     if receipt.get('evidence_source') == AGENT_REPORTED:
         return recorded_observations_problem(root, receipt, result_path)
     folder = os.path.dirname(os.path.normpath(result_path))
-    # The exit code first, so no later return can skip it.
+    # The exit code first, so no later return can skip it. ct.py run records a whole number: 0.0 or false equal 0
+    # in Python and would pass the comparison with output.txt, so any other type is an edited receipt.
+    code = receipt.get('exit_code')
+    if type(code) is not int:
+        return f'its exit_code {code!r} is not the whole number ct.py run records'
     output = os.path.join(folder, 'output.txt')
     if not _listed(receipt, output):
         return f'{output} (the command transcript ct.py run hashes with every receipt) is not among its artifacts'
@@ -2082,17 +2086,14 @@ def recorded_assertions_problem(root, receipt, result_path):
                                                                                      errors='replace'))
     except (OSError, ValueError):
         return 'output.txt is listed among the artifacts but cannot be read'
-    if found and receipt.get('exit_code') != int(found[-1]):
-        return f'result.json records exit code {receipt.get("exit_code")!r}, output.txt records {found[-1]}'
+    if found and code != int(found[-1]):
+        return f'result.json records exit code {code!r}, output.txt records {found[-1]}'
     relative = os.path.join(folder, ASSERTIONS_FILE)
     path = Path(root) / relative
     listed = _listed(receipt, relative)
     result = receipt.get('assertions')
     if not isinstance(result, list) or any(not isinstance(a, dict) for a in result):
         return None  # reported by the shape checks
-    code = receipt.get('exit_code')
-    if not isinstance(code, int) or isinstance(code, bool):
-        return None  # reported by the shape checks (an executed receipt needs its exit code)
     if receipt.get('status') != ('pass' if code == 0 and all(a.get('passed') is True for a in result) else 'fail'):
         return f'its status {receipt.get("status")!r} is not what its exit code and assertions make it'
     if not os.path.lexists(path):
@@ -2152,7 +2153,9 @@ def runner_assertions_problem(root, receipt, folder, result, extra):
         problem = _trace_checks_problem(root, receipt, folder, trace)
         if problem:
             return problem
-    if probes or receipt.get('outcome_checks') is not None:
+    # probes.json the runner kept means the run had probe results: dropping them together with outcome_checks does
+    # not skip the comparison (a probes.json the test wrote itself, with no runner record, is the test's own file).
+    if probes or receipt.get('outcome_checks') is not None or _runner_probes_kept(root, receipt, folder):
         return _probe_checks_problem(root, receipt, folder, probes)
     return None
 
@@ -2190,6 +2193,17 @@ def _trace_checks_problem(root, receipt, folder, trace):
         return (f'its runner trace-rule results are not what the rules in {checks["rules"]} give for the trace '
                 f'{trace_file}')
     return None
+
+
+def _runner_probes_kept(root, receipt, folder):
+    relative = os.path.join(folder, PROBES_FILE)
+    if not os.path.lexists(Path(root) / relative):
+        return _listed(receipt, relative)
+    try:
+        kept = json.loads(local_file(root, relative, nonempty=False).read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return _listed(receipt, relative)
+    return isinstance(kept, dict) and kept.get('checked_by') == 'runner'
 
 
 def _probe_checks_problem(root, receipt, folder, probes):
@@ -2791,6 +2805,8 @@ def evidence_errors(root, flow, current, registry=None, support=None):
         if executed:
             if not receipt.get('command') or not receipt.get('recorded_at'):
                 errors.append(f'{fid}: result needs command and recorded_at')
+            if type(receipt.get('exit_code')) is not int:
+                errors.append(f'{fid}: result needs the exit_code ct.py run records, a whole number')
             if receipt.get('test_sha256') not in content_digests(local_file(root, flow.get('test_file'))):
                 errors.append(f'{fid}: test changed since execution')
             # ct.py run records the helpers next to the tests; a receipt without them cannot show

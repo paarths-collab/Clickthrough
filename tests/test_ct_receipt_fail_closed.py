@@ -19,7 +19,8 @@ import test_ct_trace_rules  # noqa: E402  (a project whose flow has trace rules)
 import yaml  # noqa: E402
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'scripts'))
-from ct_core import evidence_errors, identity, not_checked_reasons, recorded_assertions_problem  # noqa: E402
+from ct_core import (evidence_errors, identity, not_checked_reasons, recorded_assertions_problem,  # noqa: E402
+                     trace_rules_outcome)
 
 
 class FailClosedReceiptTest(unittest.TestCase):
@@ -158,7 +159,8 @@ class FailClosedReceiptTest(unittest.TestCase):
         self.assertEqual(self.run_flow().returncode, 0)
         code, data = self.gate()
         self.assertNotEqual(data['verdict'], 'READY', data)
-        for field, value in (('case_ids', ['S1-C1', 'G1-C1']), ('check_ids', ['ANY']), ('flag', 'x')):
+        for field, value in (('case_ids', ['S1-C1', 'G1-C1']), ('check_ids', ['ANY']), ('flag', 'x'),
+                             ('loosened_by', ['--threshold'])):
             with self.subTest(field=field):
                 original = self.receipt()
                 self.edit_receipt(lambda r: r['assertions'][0].update({field: value}))
@@ -167,6 +169,64 @@ class FailClosedReceiptTest(unittest.TestCase):
                 self.assertTrue(any('assertion 1 in result.json is not the one the test wrote' in e
                                     for e in data['errors']), data['errors'])
                 (self.root / self.flow()['last_run']['result']).write_text(json.dumps(original))
+
+    def test_flag_removed_in_result_json_alone_is_invalid(self):
+        # sweep N04: a "browser clock only" pass is not a plain pass; dropping the flag in result.json alone
+        # must not clear that.
+        test = self.root / 'clickthrough-tests/F1.py'
+        test.write_text(test.read_text().replace("'passed':value=='correct'",
+                                                "'passed':value=='correct','flag':'browser clock only'"))
+        self.assertEqual(self.run_flow().returncode, 0)
+        self.assertEqual(self.receipt()['assertions'][0].get('flag'), 'browser clock only')
+        self.edit_receipt(lambda r: r['assertions'][0].pop('flag'))
+        code, data = self.gate()
+        self.assertNotEqual((code, data['verdict']), (0, 'READY'), data)
+        self.assertTrue(any('assertion 1 in result.json is not the one the test wrote' in e for e in data['errors']),
+                        data['errors'])
+
+    def test_a_non_integer_exit_code_equal_to_zero_is_invalid(self):
+        # 0.0 and false equal 0 in Python, so they pass the comparison with output.txt; they must not then skip
+        # every later comparison. forge4 with the attempt also dropped from run.json, which is not hashed.
+        test = self.root / 'clickthrough-tests/F1.py'
+        test.write_text(test.read_text().replace("value=='correct'", "value=='other'"))
+        self.assertEqual(self.run_flow().returncode, 1)
+        self.forget('assertions.json')
+        self.relabel_as_pass()
+        result = self.flow()['last_run']['result']
+        run_json = self.root / f'.clickthrough/runs/{self.run_id}/run.json'
+        meta = json.loads(run_json.read_text())
+        attempt = Path(result).parent.name
+        meta['attempts'] = [a for a in meta.get('attempts', []) if a != attempt]
+        meta.get('attempt_flows', {}).pop(attempt, None)
+        run_json.write_text(json.dumps(meta))
+        for value in (0.0, False):
+            with self.subTest(exit_code=value):
+                receipt = self.edit_receipt(lambda r: r.update(exit_code=value))
+                self.assertIn('is not the whole number ct.py run records',
+                              recorded_assertions_problem(self.root, receipt, result))
+                code, data = self.gate()
+                self.assertNotEqual(code, 0, data)
+                self.assertNotEqual(data['verdict'], 'READY')
+                self.assertTrue(any('exit_code' in e and 'whole number' in e for e in data['errors']), data['errors'])
+                self.assertIn('exit_code', self.history_problems())
+
+    def test_runner_entries_appended_to_a_pass_are_invalid(self):
+        # sweep N01: a runner-sourced assertion with no runner record behind it.
+        self.assertEqual(self.run_flow().returncode, 0)
+        result = self.flow()['last_run']['result']
+        for extra, message in (
+                ({'expected': 'x', 'observed': 'pass: y', 'passed': True, 'source': 'runner', 'probe_id': 'p'},
+                 'probes.json is missing'),
+                ({'expected': 'x', 'observed': 'y', 'passed': True, 'source': 'runner'},
+                 'no trace_checks record'),
+                ({'expected': 'x', 'observed': 'y', 'passed': True}, 'neither the test')):
+            with self.subTest(extra=extra):
+                original = self.receipt()
+                receipt = self.edit_receipt(lambda r: r['assertions'].append(extra))
+                self.assertIn(message, recorded_assertions_problem(self.root, receipt, result) or '')
+                code, data = self.gate()
+                self.assertNotEqual(code, 0, data)
+                (self.root / result).write_text(json.dumps(original))
 
 
 class ProbeReceiptForgeryTest(unittest.TestCase):
@@ -217,6 +277,19 @@ class ProbeReceiptForgeryTest(unittest.TestCase):
         self.assertTrue(any("runner probe assertion for 'item-api' is not the result recorded in probes.json" in e
                             for e in errors), errors)
 
+    def test_runner_probe_results_dropped_from_result_json_are_invalid(self):
+        # sweep N01: the failed probe assertions and outcome_checks deleted, probes.json (hashed) left in place.
+        self.project(self.probes())
+        self.assertEqual(self.run_ct(mode='lie').returncode, 1)
+
+        def drop(r):
+            r.pop('outcome_checks')
+            r['assertions'] = [a for a in r['assertions'] if 'probe_id' not in a]
+        self.forge_pass(drop)
+        errors = self.errors()
+        self.assertTrue(any('outcome_checks are not the probe results recorded in probes.json' in e for e in errors),
+                        errors)
+
 
 class TraceReceiptForgeryTest(unittest.TestCase):
     """A run that broke a trace rule cannot be edited into a pass in result.json alone."""
@@ -251,6 +324,31 @@ class TraceReceiptForgeryTest(unittest.TestCase):
         errors = self.errors()
         self.assertTrue(any('runner trace-rule results are not what the rules in trace-rules/F1.yaml give' in e
                             for e in errors), errors)
+
+    def test_runner_trace_results_dropped_from_result_json_do_not_back_a_pass(self):
+        # sweep N01: the broken rule's results and trace_checks deleted. The flow declares trace rules, so the
+        # gate still refuses the pass.
+        out, receipt = self.run_flow('search,delete_all')
+        self.assertEqual(out.returncode, 1, out.stderr)
+        receipt['assertions'] = [a for a in receipt['assertions'] if a.get('source') != 'runner']
+        receipt.pop('trace_checks')
+        receipt['status'] = 'pass'
+        (self.root / self.flow()['last_run']['result']).write_text(json.dumps(receipt))
+        registry_path = self.root / '.clickthrough/flows.yaml'
+        registry = yaml.safe_load(registry_path.read_text())
+        registry['flows'][0]['status'] = 'pass'
+        registry_path.write_text(yaml.safe_dump(registry, sort_keys=False))
+        self.assertEqual(trace_rules_outcome(self.root, self.flow(), receipt),
+                         'the receipt has no passing runner trace-rule results')
+
+    def test_a_trace_rule_result_appended_to_a_pass_is_invalid(self):
+        out, receipt = self.run_flow('search')
+        self.assertEqual(out.returncode, 0, out.stderr)
+        receipt['assertions'].append(dict(receipt['assertions'][-1]))
+        receipt['trace_checks']['rules_checked'] += 1
+        (self.root / self.flow()['last_run']['result']).write_text(json.dumps(receipt))
+        errors = self.errors()
+        self.assertTrue(any('runner trace-rule results are not what the rules' in e for e in errors), errors)
 
 
 if __name__ == '__main__':

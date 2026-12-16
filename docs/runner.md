@@ -593,8 +593,13 @@ the comparison: `ct.py run` always hashes `output.txt`, always keeps
 `assertions.json` unless the test wrote none (which it records as exactly one
 failed assertion, with no `outcome`), and keeps `probes.json` with every
 receipt that has probe results, so a receipt whose folder lacks one of them,
-or whose artifacts do not list it, is invalid evidence too. The exit code is
-compared before anything else. A receipt with no `evidence_source` is invalid
+or whose artifacts do not list it, is invalid evidence too. Dropping the probe
+assertions together with `outcome_checks` does not skip the probe comparison
+either: a `probes.json` the runner wrote (`checked_by: runner`) in the receipt
+folder is compared whatever `result.json` says, so a test should not write a
+file of that name and shape itself. The exit code is compared before anything
+else, and must be the whole number `ct.py run` records: `0.0` or `false` is an
+edited receipt, not exit 0. A receipt with no `evidence_source` is invalid
 rather than read as executed: rerun the flow. Agent-reported walks are compared
 with their `observations.json` instead (`docs/native-evidence.md`).
 What is not detected: a consistent forgery, where `result.json` and the files

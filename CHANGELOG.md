@@ -244,7 +244,11 @@ its trace-rule assertions and `trace_checks` with the rules rerun against the
 trace in the receipt folder. A receipt whose `assertions.json` is missing must
 record exactly the one failed assertion `ct.py run` writes then (no `outcome`),
 and the exit-code assertion may carry nothing but `expected`, `observed` and
-`passed`.
+`passed`. An `exit_code` that is not a whole number (`0.0`, `false`) is invalid
+rather than read as 0, and `loosened_by` edits are caught like `flag`; runner
+probe assertions dropped together with `outcome_checks` are still compared with
+the `probes.json` the runner kept, and runner assertions appended with nothing
+recorded behind them are invalid.
 
 An outcome `not_checked` (a step that could not run) is honoured only when the
 recorded command is the installed quick check bound as the flow's test. A
