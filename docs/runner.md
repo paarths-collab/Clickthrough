@@ -597,7 +597,15 @@ or whose artifacts do not list it, is invalid evidence too. Dropping the probe
 assertions together with `outcome_checks` does not skip the probe comparison
 either: a `probes.json` the runner wrote (`checked_by: runner`) in the receipt
 folder is compared whatever `result.json` says, so a test should not write a
-file of that name and shape itself. The exit code is compared before anything
+file of that name and shape itself. `ct.py run` also writes what it checks
+itself into `output.txt`, right after the `Command:` line and before the test
+writes anything: one line with the trace rules file, trace file and rules hash
+when the flow declares `trace_rules`, and one line when probes run. Those
+results must then be in `result.json`: a receipt whose `trace_checks` were
+dropped or name another rules hash, or whose probe results were dropped with
+`probes.json` deleted and unlisted too, is invalid evidence. So a forged rules
+hash cannot pass as a rules file that changed since the run, which is the one
+case where trace-rule results are not recomputed. The exit code is compared before anything
 else, and must be the whole number `ct.py run` records: `0.0` or `false` is an
 edited receipt, not exit 0. A receipt with no `evidence_source` is invalid
 rather than read as executed: rerun the flow. Agent-reported walks are compared
@@ -607,9 +615,13 @@ it is compared with (`assertions.json`, `output.txt`, `probes.json`, the trace)
 are rewritten together with recomputed hashes, which only the ledger, review
 and the guard catch; an edit of the trace file when its name has an extension
 the runner does not hash (it is listed among the artifacts only as `.json`,
-`.jsonl`, `.txt`, `.log` and the other artifact types); and the trace-rule
+`.jsonl`, `.txt`, `.log` and the other artifact types); the trace-rule
 results of a receipt whose rules file changed since the run, which are not
-recomputed (that receipt is stale for its trace rules anyway).
+recomputed (that receipt is stale for its trace rules anyway); and, in receipts
+recorded before `output.txt` named the runner's own checks, trace-rule results
+dropped together with `trace_checks`, a forged rules hash, and probe results
+dropped together with `probes.json` and its listing, which only the gate's
+`trace_rules` and `probes` checks of the flow's current receipt refuse.
 Ctrl-C, SIGTERM or a closed terminal (SIGHUP) stops the test's whole process
 group, exits 130 and records no result. Once the receipt is being written,
 all three are held until the registry is updated and the result printed, so

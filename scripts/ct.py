@@ -55,7 +55,8 @@ try:
     from ct_core import (atomic_json, digest, identity, flow_digest, local_file, redact, SECRET_TEXT, ARTIFACT_TYPES,
                          EXECUTED, evidence_errors, read_registry, run_guard, assertion_problem, hash_artifacts, run_inputs, result_fields,
                          registry_lock, interrupts_held, unblock_interrupts, stop_process_group, save_result_in_place, support_digest, NOT_CHECKED,
-                         clear_bytecode_caches, command_binding, binding_change, command_names_file, interpreter_word, content_digest, code_loading_env, test_imports, imports_text_problem, registry_shape_problem, BINDING_DOC, ENV_UNBOUND, target_url, TRACE_RULES, trace_rules_problem, run_trace_rules)
+                         clear_bytecode_caches, command_binding, binding_change, command_names_file, interpreter_word, content_digest, code_loading_env, test_imports, imports_text_problem, registry_shape_problem, BINDING_DOC, ENV_UNBOUND, target_url, TRACE_RULES, trace_rules_problem, run_trace_rules,
+                         runner_checks_header, runner_probes_planned)
     CORE_ERROR = None
 except (ImportError, SyntaxError) as exc:  # a damaged install: doctor reports it instead of a traceback
     CORE_ERROR = exc
@@ -627,6 +628,9 @@ def main():
         process = None
         try:
             stream.write('Command: ' + json.dumps(command) + '\n')
+            # What the runner itself checks after the test, in the hashed transcript before the test writes to it,
+            # so a receipt whose runner results were dropped or edited shows (ct_core.runner_checks_declared).
+            stream.write(runner_checks_header(trace_spec, rules_hash, probes))
             stream.flush()
             # Held while starting, so a stop cannot land after the test started but
             # before `process` names it; the test itself starts with signals unblocked.
@@ -701,7 +705,7 @@ def main():
         checked, trace_checks = run_trace_rules(root, trace_spec, attempt, rules_hash)
         assertions = assertions + checked
     outcome = None
-    if probes and (probes['probes'] or probes['claims']):
+    if runner_probes_planned(probes):
         # Runner-observed: a failing or proved-nothing probe fails the flow even if the test passed.
         checked, outcome = ct_probe.conclude(probes, before, after)
         assertions = assertions + checked

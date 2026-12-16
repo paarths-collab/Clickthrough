@@ -9,6 +9,7 @@ they were checked against. Each test edits result.json alone (and the registry t
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import unittest
 
@@ -21,6 +22,22 @@ import yaml  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'scripts'))
 from ct_core import (evidence_errors, identity, not_checked_reasons, recorded_assertions_problem,  # noqa: E402
                      trace_rules_outcome)
+
+HISTORY = Path(__file__).resolve().parent.parent / 'scripts' / 'ct-history.py'
+
+
+def history_flow(root):
+    """ct-history.py's record of the first flow: (valid receipts, passes)."""
+    out = subprocess.run([sys.executable, str(HISTORY), 'flows', '--json'], cwd=root, text=True, capture_output=True)
+    flow = json.loads(out.stdout)['flows'][0]
+    return flow['valid_receipts'], flow['passes']
+
+
+def mark_pass(root):
+    registry_path = Path(root) / '.clickthrough/flows.yaml'
+    registry = yaml.safe_load(registry_path.read_text())
+    registry['flows'][0]['status'] = 'pass'
+    registry_path.write_text(yaml.safe_dump(registry, sort_keys=False))
 
 
 class FailClosedReceiptTest(unittest.TestCase):
@@ -291,6 +308,31 @@ class ProbeReceiptForgeryTest(unittest.TestCase):
                         errors)
 
 
+    def test_runner_probe_results_dropped_with_probes_json_and_its_listing_are_invalid(self):
+        # sweep N01: probes.json deleted with its artifact entry and its last_run.evidence entry too, so nothing
+        # in the folder or the list says probes ran. output.txt (hashed) records that the runner ran them.
+        self.project(self.probes())
+        self.assertEqual(self.run_ct(mode='lie').returncode, 1)
+        result = self.flow()['last_run']['result']
+        relative = os.path.join(os.path.dirname(result), 'probes.json')
+        (self.root / relative).unlink()
+
+        def drop(r):
+            r.pop('outcome_checks')
+            r['assertions'] = [a for a in r['assertions'] if 'probe_id' not in a]
+            r['artifacts'] = [a for a in r['artifacts'] if os.path.normpath(a['path']) != relative]
+        self.forge_pass(drop)
+        registry_path = self.root / '.clickthrough/flows.yaml'
+        registry = yaml.safe_load(registry_path.read_text())
+        last = registry['flows'][0]['last_run']
+        last['evidence'] = [e for e in last['evidence'] if os.path.normpath(e) != relative]
+        registry_path.write_text(yaml.safe_dump(registry, sort_keys=False))
+        self.assertIn('probes.json is missing from the receipt folder',
+                      recorded_assertions_problem(self.root, self.receipt(), result) or '')
+        self.assertTrue(self.errors())
+        self.assertEqual(history_flow(self.root), (0, 0))
+
+
 class TraceReceiptForgeryTest(unittest.TestCase):
     """A run that broke a trace rule cannot be edited into a pass in result.json alone."""
     Trace = test_ct_trace_rules.TraceRulesTest
@@ -340,6 +382,36 @@ class TraceReceiptForgeryTest(unittest.TestCase):
         registry_path.write_text(yaml.safe_dump(registry, sort_keys=False))
         self.assertEqual(trace_rules_outcome(self.root, self.flow(), receipt),
                          'the receipt has no passing runner trace-rule results')
+
+    def test_runner_trace_results_dropped_from_result_json_are_invalid_in_history(self):
+        # sweep N01: as above, but recorded_assertions_problem and ct-history must refuse it too, not only the gate.
+        out, receipt = self.run_flow('search,delete_all')
+        self.assertEqual(out.returncode, 1, out.stderr)
+        receipt['assertions'] = [a for a in receipt['assertions'] if a.get('source') != 'runner']
+        receipt.pop('trace_checks')
+        receipt['status'] = 'pass'
+        result = self.flow()['last_run']['result']
+        (self.root / result).write_text(json.dumps(receipt))
+        mark_pass(self.root)
+        self.assertIn('trace_checks are not the trace rules output.txt records',
+                      recorded_assertions_problem(self.root, receipt, result) or '')
+        self.assertEqual(history_flow(self.root), (0, 0))
+
+    def test_a_trace_rule_flipped_with_a_forged_rules_hash_is_invalid(self):
+        # sweep N01: a bogus rules_sha256 in result.json must not skip the recompute as if the rules had changed.
+        out, receipt = self.run_flow('search,delete_all')
+        self.assertEqual(out.returncode, 1, out.stderr)
+        for a in receipt['assertions']:
+            if a.get('source') == 'runner':
+                a.update(passed=True, outcome='pass')
+        receipt['trace_checks'].update(passed=True, rules_sha256='0' * 64)
+        receipt['status'] = 'pass'
+        result = self.flow()['last_run']['result']
+        (self.root / result).write_text(json.dumps(receipt))
+        mark_pass(self.root)
+        self.assertIn('trace_checks are not the trace rules output.txt records',
+                      recorded_assertions_problem(self.root, receipt, result) or '')
+        self.assertEqual(history_flow(self.root), (0, 0))
 
     def test_a_trace_rule_result_appended_to_a_pass_is_invalid(self):
         out, receipt = self.run_flow('search')

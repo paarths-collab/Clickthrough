@@ -248,7 +248,11 @@ and the exit-code assertion may carry nothing but `expected`, `observed` and
 rather than read as 0, and `loosened_by` edits are caught like `flag`; runner
 probe assertions dropped together with `outcome_checks` are still compared with
 the `probes.json` the runner kept, and runner assertions appended with nothing
-recorded behind them are invalid.
+recorded behind them are invalid. `ct.py run` writes the trace rules (with the
+rules hash) and probes it checks into `output.txt` before the test starts, so
+trace-rule or probe results dropped from `result.json` (with `probes.json` and
+its listing deleted too), or a forged rules hash that would skip the
+recompute, make the receipt invalid in the history as well as at the gate.
 
 An outcome `not_checked` (a step that could not run) is honoured only when the
 recorded command is the installed quick check bound as the flow's test. A

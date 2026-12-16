@@ -115,7 +115,12 @@ probe that ran, in order, whose `probe_id`, pass and verdict match it. A
 `result.json` whose probe verdicts or probe assertions were edited, or whose
 folder no longer has the listed `probes.json`, is invalid evidence, never a
 pass. Deleting the probe assertions and `outcome_checks` from `result.json`
-while the runner's `probes.json` is still in the folder is invalid as well. Rewriting `probes.json` and its hash as well is not detected here.
+while the runner's `probes.json` is still in the folder is invalid as well, and
+so is deleting `probes.json` and its listing too: `output.txt` (hashed) records
+that the runner ran probes, in a line written before the test starts (receipts
+recorded before that line existed are refused for this only by the gate's
+check of the flow's current receipt). Rewriting `probes.json` and its hash as
+well is not detected here.
 
 A test that writes an assertion with `"source": "runner"` is refused: its run is
 recorded as a failure.
