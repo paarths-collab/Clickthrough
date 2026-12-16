@@ -855,6 +855,33 @@ class TreeBindingTests(Fixture):
                 self.assert_policy_refusal(rel)
                 os.remove(os.path.join(self.project, rel))
 
+    def test_an_ignored_helper_in_a_generated_named_folder_counts(self):
+        # N6 repair round 1: an ignored dist/ (build/, coverage/, .next/) in the tests folders can hold a helper
+        # the committed test requires; the checker does not bind it, so ct-github must not skip it. Installed
+        # dependency trees and run output stay skipped.
+        self.commit_audit_files()
+        self.write(".gitignore", "dist/\nbuild/\ncoverage/\n.next/\nnode_modules/\ntest-results/\n")
+        self.write("clickthrough-tests/f001.spec.js", "require('./dist/helper.js')\n")
+        self.commit_all()
+        self.write("clickthrough-tests/node_modules/pkg/index.js", "// installed\n")
+        self.write("clickthrough-tests/test-results/trace.zip", "x\n")
+        self.assertEqual(self.run_main("status")[0], 0)
+        for folder in ("dist", "build", "coverage", ".next"):
+            rel = "clickthrough-tests/%s/helper.js" % folder
+            with self.subTest(folder):
+                self.write(rel, "// never committed\n")
+                self.assertEqual(git(self.project, "status", "--porcelain"), "")
+                self.assert_policy_refusal(rel)
+                os.remove(os.path.join(self.project, rel))
+        with self.subTest("through a committed linked folder"):
+            self.write("lib/a.js", "// a\n")
+            self.link("clickthrough-tests/lib", "../lib")
+            self.commit_all()
+            self.assertEqual(self.run_main("status")[0], 0)
+            self.write("lib/dist/h.js", "// never committed\n")
+            self.assertEqual(git(self.project, "status", "--porcelain"), "")
+            self.assert_policy_refusal("clickthrough-tests/lib")
+
     def test_index_flags_do_not_hide_a_change(self):
         # Bypass 4: skip-worktree or assume-unchanged hides an edit from `git status`; the content is compared
         # with HEAD's.

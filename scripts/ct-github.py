@@ -33,7 +33,7 @@ import urllib.request
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 from ct_core import (GENERATED, SUPPORT_DIRS, SUPPORT_SKIPPED, identity, left_out_of_product, local_file,  # noqa: E402
-                     own_path, pycache_name, read_registry, redact, support_skipped)
+                     own_path, pycache_name, read_registry, redact)
 
 _spec = importlib.util.spec_from_file_location("ct_summary", os.path.join(HERE, "ct-summary.py"))
 CS = importlib.util.module_from_spec(_spec)
@@ -150,6 +150,18 @@ RESULT_FIELDS = ("status", "last_run", "finding")   # written by ct.py run: book
 # Untracked tool output in the tests folders that a run writes: caches and report folders. Not the other names
 # ct_core.SUPPORT_SKIPPED skips (build, dist, coverage, venv, node_modules): a test can be kept there.
 RUN_OUTPUT = (SUPPORT_SKIPPED - GENERATED) | {"__pycache__"}
+# Ignored folders in the tests folders that hold installed dependencies, not files the project writes: skipped
+# when Git ignores them. Every other generated-named folder (build, dist, coverage, .next) can hold a helper a
+# test requires, so an ignored file there counts (N6 repair).
+DEPENDENCY_TREES = frozenset({"node_modules", "venv", ".venv"})
+
+
+def ignored_skipped(parts):
+    """Whether an ignored file (path parts under the tests folders, or under a linked folder) is left out:
+    run output (RUN_OUTPUT, __pycache__ in any case) or an installed dependency tree (DEPENDENCY_TREES)."""
+    return bool(set(parts) & (RUN_OUTPUT | DEPENDENCY_TREES)) or any(pycache_name(p) for p in parts)
+
+
 # Files in the tests folders that must stay out of Git: the local test values install.sh ignores.
 LOCAL_ONLY = (("stack", "env.test"),)
 
@@ -249,8 +261,8 @@ def link_in_path(project, name):
 
 def resolved_files(project, name):
     """The project-relative files a path that goes through a link stands for, as the checker and the tests read
-    them (the link followed: one file, or every file under a linked folder except generated output and caches),
-    or OUTSIDE when it, or a link under it, leads out of the project, or a file link goes round in a loop."""
+    them (the link followed: one file, or every file under a linked folder except run output, caches and
+    installed dependency trees: ignored_skipped), or OUTSIDE when it, or a link under it, leads out of the project, or a file link goes round in a loop."""
     root = os.path.realpath(project)
 
     def rel(real):
@@ -272,9 +284,9 @@ def resolved_files(project, name):
             continue
         seen.add(here)
         under = os.path.relpath(directory, real).replace(os.sep, "/").split("/")
-        dirs[:] = [d for d in dirs if not support_skipped(under + [d])]
+        dirs[:] = [d for d in dirs if not ignored_skipped(under + [d])]
         for f in files:
-            if support_skipped(under + [f]):
+            if ignored_skipped(under + [f]):
                 continue
             target = os.path.realpath(os.path.join(directory, f))
             if rel(target) is None or os.path.islink(target):
@@ -369,8 +381,8 @@ def audit_policy(project):
 
 def hidden_changes(project):
     """Changes `git status` does not show, project-relative: the policy files, the files the registry names,
-    files in the tests folders and .clickthrough/cases/ that Git ignores (but not ignored run output, generated
-    folders or the local test values) and committed links there (what they lead to: differs_from_head) when
+    files in the tests folders and .clickthrough/cases/ that Git ignores (but not ignored run output, installed
+    dependency trees or the local test values: ignored_skipped, LOCAL_ONLY) and committed links there (what they lead to: differs_from_head) when
     they differ from HEAD; flows.yaml when its policy changed; and any tracked file marked
     skip-worktree or assume-unchanged (`git update-index`) whose content differs from HEAD (a sparse checkout's
     files that are not on disk are not)."""
@@ -379,7 +391,7 @@ def hidden_changes(project):
     code, ignored = git(project, "ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--", *folders)
     if code != 0:
         raise Refusal("`git ls-files` failed, so it is unknown whether the tree matches HEAD.")
-    check |= {name for name in ignored.split("\0") if name and not support_skipped(name.split("/"))
+    check |= {name for name in ignored.split("\0") if name and not ignored_skipped(name.split("/"))
               and tuple(name.split("/")[1:]) not in LOCAL_ONLY}
     # Committed links in the tests folders and among the case cards: Git sees only the link, the tests read
     # what it leads to.

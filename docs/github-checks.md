@@ -409,16 +409,21 @@ posted on. The script refuses (exit 1, nothing sent) when:
   - anything under `clickthrough-tests/` (or `userflow-tests/`), tracked,
     untracked or ignored, except run output Git does not track (caches such as
     `__pycache__/` and `.pytest_cache/`, and `.results/`, `test-results/`,
-    `playwright-report/`), an ignored folder of generated files (`node_modules/`,
-    `build/`, `dist/`, `coverage/`, `venv/`, `.venv/`) and the local test values
-    in `stack/env.test`, which stay out of Git. An untracked file in a folder
-    named like generated output still counts unless Git ignores it;
+    `playwright-report/`), an ignored folder of installed dependencies
+    (`node_modules/`, `venv/`, `.venv/`) and the local test values in
+    `stack/env.test`, which stay out of Git. A file in any other folder named
+    like generated output (`build/`, `dist/`, `coverage/`, `.next/`) counts
+    even when Git ignores it, since a test can require a helper kept there:
+    compiled test output kept in an ignored `dist/` under the tests folders
+    therefore stops a post until it is removed or committed. An untracked file
+    in a dependency folder still counts unless Git ignores it;
   - what a committed link among these files leads to. Git records only the
     link, while the checker and the tests read its target: a link (or a
     linked folder) in the tests folders or `.clickthrough/cases/`, a linked
     policy file or test file, and a test file under a linked folder count
     when the file or any file in the folder they lead to differs from HEAD
-    (generated folders and caches in a linked folder are skipped). A link
+    (run output, caches and installed dependency folders in a linked folder
+    are skipped; an ignored `build/` or `dist/` there counts). A link
     that leads out of the project, or into ignored run output such as
     `.clickthrough/runs/`, always counts: what it leads to is not in the
     commit. A linked `flows.yaml` always counts.
