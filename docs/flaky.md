@@ -24,7 +24,8 @@ Arguments are the same as `ct.py run`, plus:
   through every check `ct-env reset` makes (see `docs/environments.md`):
   `--target` must be `local`, and that target must have `confirmed_by`,
   `data: writable-test` and a `run.base_url` on this machine; every `run.env`
-  value must point at a local service or be listed under `remote_dependencies`;
+  value must point at a local service (`remote_dependencies` do not count for a
+  reset), and `run.reset` and `run.reset_check` must name no host off this machine;
   `run.reset_check`, if declared, must pass after each reset; and ct-env writes
   its data record (`.clickthrough/runs/env/<target>-data.json`). These checks
   also run once before the first attempt, so a refused reset means no attempt

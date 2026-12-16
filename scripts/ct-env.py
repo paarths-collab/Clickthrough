@@ -12,7 +12,8 @@
   clock     read, move or restore the server test clock through run.clock; job: run a run.jobs entry once
   prove     run the recipe from stopped and record which of its promises held
 
-Only a local target with `confirmed_by` and `data: writable-test` is operated on.
+Only a local target with `confirmed_by` and `data: writable-test` is operated on: never one whose name reads as
+production or staging, and no data step whose commands name a host off this machine or on a read_only target.
 Children get a minimal environment plus the names listed in `run.env`.
 """
 import argparse
@@ -146,9 +147,41 @@ def value_hosts(value):
     return hosts
 
 
+# Words that mark a production or shared environment, matched as word parts of a name in any case:
+# prod, PRODUCTION, prod-eu, liveDb, my_staging2, and run together with up to four more letters: proddb, prodeu,
+# stagingdb, mylive. The name is an extra refusal; the hosts decide what is local.
+PRODUCTION_WORDS = frozenset({'prod', 'production', 'prd', 'preprod', 'preproduction', 'live', 'staging', 'stage', 'stg', 'uat'})
+# English words that begin or end with one of those and are not about an environment.
+NOT_PRODUCTION = frozenset({'product', 'products', 'produce', 'produces', 'produced', 'producer', 'prodigy', 'prodding',
+                            'alive', 'olive', 'olives', 'lively', 'liver', 'livers', 'livery', 'lives', 'lived', 'liven',
+                            'staged', 'stager', 'stages', 'stagey', 'squat', 'squats'})
+
+
+def word_parts(text):
+    """Lower-case word parts of a name: split at anything that is not a letter, and at camelCase humps."""
+    text = str(text)
+    camel = re.findall(r'[A-Z]+(?![a-z])|[A-Z]?[a-z]+', text)
+    return {w.lower() for w in camel} | set(re.findall(r'[a-z]+', text.lower()))
+
+
+def production_word(text, words=PRODUCTION_WORDS):
+    """The first production-like word in text: a word part that is one, or that starts or ends with one followed or
+    preceded by at most four letters (proddb, prodeu, stagingdb), unless it is an ordinary English word; or None."""
+    for part in sorted(word_parts(text)):
+        if part in words:
+            return part
+        if part in NOT_PRODUCTION:
+            continue
+        for word in sorted(words):
+            if len(part) - len(word) <= 4 and (part.startswith(word) or part.endswith(word)):
+                return word
+    return None
+
+
 def local_host(host):
     """Loopback, a Unix socket path, a single-label name (a compose service such as db), host.docker.internal,
-    or a name under .localhost or .test."""
+    or a name under .localhost or .test. A single-label name with a production-like word part (prod-db, live)
+    is not taken for a local container."""
     if not host or host.startswith('/') or host == 'localhost' or host == 'host.docker.internal':
         return True
     if host.endswith(('.localhost', '.test')):
@@ -159,8 +192,609 @@ def local_host(host):
         try:  # shorthand IPv4 forms such as 127.1 or 0x7f000001
             ip = ipaddress.ip_address(socket.inet_aton(host))
         except OSError:
-            return bool(LABEL.fullmatch(host))
+            return bool(LABEL.fullmatch(host)) and production_word(host) is None
     return ip.is_loopback or ip.is_unspecified
+
+
+def loopback_host(host):
+    """Loopback only: localhost, a name under .localhost, or a loopback address. ssh and its family connect to
+    no compose service, and ssh's own config can give any other name a remote HostName."""
+    if host == 'localhost' or host.endswith('.localhost'):
+        return True
+    try:
+        return ipaddress.ip_address(host.split('%')[0]).is_loopback
+    except ValueError:
+        return False
+
+
+# ---- where a data command connects ------------------------------------------------
+#
+# A string command runs through bash, so it is read the way bash reads it: quotes are removed, $NAME and ${NAME}
+# expand to nothing (${NAME:-default} to its default), $(...), `...` and <(...) are read as commands of their own and
+# leave a mark that no host passes, and a here-document is read as commands only when a shell reads it. An argument
+# array is read word for word. Each simple command (split at ; & | ( ) and newlines) is then read for the hosts it
+# names. Hosts it reaches through a script in another language, a file it reads or a variable it expands are not seen.
+
+UNREADABLE = '\x00'  # stands for text only the shell knows: a command substitution
+SHELLS = frozenset({'sh', 'bash', 'zsh', 'dash', 'ksh', 'mksh', 'ash', 'fish', 'su', 'runuser', 'flock'})
+# Client programs whose own short option names the server: mysql -h db, mysql -hdb, sqlcmd -S db.
+SHORT_HOST_OPTION = {
+    **dict.fromkeys(('mysql', 'mysqldump', 'mysqladmin', 'mysqlimport', 'mysqlshow', 'mysqlcheck', 'mysqlpump', 'mysqlsh',
+                     'mariadb', 'mariadb-dump', 'mariadb-admin', 'mariadb-import', 'mariadb-check',
+                     'psql', 'pg_dump', 'pg_dumpall', 'pg_restore', 'pg_isready', 'pgbench', 'createdb', 'dropdb',
+                     'createuser', 'dropuser', 'vacuumdb', 'reindexdb', 'clusterdb', 'redis-cli', 'valkey-cli',
+                     'keydb-cli', 'mongodump', 'mongorestore', 'mongoimport', 'mongoexport', 'mongostat', 'mongotop',
+                     'clickhouse-client', 'clickhouse', 'memtier_benchmark'), '-h'),
+    **dict.fromkeys(('sqlcmd', 'bcp', 'osql'), '-S'),
+}
+# Network clients whose operands are addresses, with or without a scheme (curl api.example.com/reset,
+# nc db.example.com 6379), and for each: options whose next word is not an address, options whose value is one,
+# and whether every operand is an address or only the first.
+NETWORK_TOOLS = {
+    'curl': ('-o --output -d --data --data-raw --data-binary --data-urlencode --data-ascii --json -H --header -X --request '
+             '-u --user -A --user-agent -e --referer -b --cookie -c --cookie-jar -F --form --form-string -T --upload-file '
+             '-w --write-out -m --max-time --connect-timeout -K --config -E --cert --key --cacert --capath -r --range '
+             '-C --continue-at -Y --speed-limit -y --speed-time -z --time-cond --retry --retry-delay --retry-max-time '
+             '--limit-rate --max-filesize --output-dir -D --dump-header --trace --trace-ascii --stderr --oauth2-bearer '
+             '--cert-type --key-type --pass --interface --local-port --max-redirs --expect100-timeout --keepalive-time '
+             '-Q --quote --mail-from --mail-rcpt --ciphers --tls-max --variable --url-query --etag-save --etag-compare '
+             '--hsts --alt-svc --create-file-mode -t --telnet-option --unix-socket --abstract-unix-socket -U --proxy-user',
+             '-x --proxy --preproxy --url --doh-url --socks4 --socks4a --socks5 --socks5-hostname --resolve --connect-to',
+             'all'),
+    'wget': ('-O --output-document -o --output-file -a --append-output -P --directory-prefix --header --post-data '
+             '--post-file --method --body-data --body-file -U --user-agent --user --password --http-user --http-password '
+             '-t --tries -T --timeout -w --wait -e --execute -i --input-file --load-cookies --save-cookies -l --level '
+             '-A --accept -R --reject -D --domains --exclude-domains -I -X --ca-certificate --certificate --private-key '
+             '--bind-address -Q --quota --limit-rate --referer --restrict-file-names --progress',
+             '-B --base', 'all'),
+    'aria2c': ('-d --dir -o --out -i --input-file -x -s -j --header --user-agent', '--all-proxy --http-proxy --https-proxy', 'all'),
+    'http': ('-a --auth -A --auth-type -o --output --session --session-read-only --verify --cert --cert-key --print -p '
+             '--style -s --format-options --max-redirects --timeout', '--proxy', 'httpie'),
+    'nc': ('-p -s -w -i -q -e -c -X -I -O -T -V -m --source-port --source --wait --exec --sh-exec --proxy-type --proxy-auth',
+           '-x --proxy', 'first'),
+    'telnet': ('-l -n -e -b', '', 'first'),
+    'mongosh': ('-u --username -p --password --authenticationDatabase --authenticationMechanism -f --file --eval --port '
+                '--tlsCertificateKeyFile --tlsCAFile', '', 'first'),
+    'cqlsh': ('-u -p -k -f -e --username --password --keyspace --file --execute --cqlshrc --connect-timeout '
+              '--request-timeout --encoding --cqlversion --protocol-version', '', 'first'),
+    'grpcurl': ('-d -H -rpc-header -reflect-header -proto -import-path -protoset -cert -key -cacert -authority '
+                '-servername -max-time -connect-timeout -format -user-agent', '', 'first'),
+    'websocat': ('-H --header --protocol', '', 'all'),
+    'ftp': ('-P -o', '', 'first'),
+}
+for _alias, _tool in (('wget2', 'wget'), ('https', 'http'), ('xh', 'http'), ('xhs', 'http'), ('httpie', 'http'),
+                      ('curlie', 'curl'), ('ncat', 'nc'), ('netcat', 'nc'), ('mongo', 'mongosh'), ('lftp', 'ftp'),
+                      ('tftp', 'ftp')):
+    NETWORK_TOOLS[_alias] = NETWORK_TOOLS[_tool]
+REMOTE_SHELLS = frozenset({'ssh', 'scp', 'sftp', 'rsync', 'mosh'})
+SSH_VALUE_OPTIONS = frozenset('bcDEeFiJLlmOoPpQRSWwBI')  # ssh, scp, sftp: the options that take a value
+HOST_FLAG = re.compile(r'(?i)--?[a-z0-9_-]*(?:host|hostname|hostaddr|server)')  # long forms; -H is often a header
+HOST_NAME = re.compile(r'(?i)[A-Za-z_][A-Za-z0-9_]*(?:host|hostname|hostaddr|server|_addr)')
+SIMPLE_HOST = re.compile(r'(?i)\[[0-9a-f:.%]+\](?::\d+)?|[a-z0-9_.-]+(?::\d+)?')
+DSN_IN_TEXT = re.compile(r'(?i)(?:^|[\s;\'"(,])(?:host|hostaddr|server|data source|address|addr|network address)'
+                         r'\s*=\s*([^;\'"\s]*)')
+SOCAT_ADDRESS = re.compile(r'(?i)(tcp[46]?|tcp[46]?-connect|openssl|openssl-connect|ssl|udp[46]?|udp[46]?-connect|'
+                           r'udp[46]?-sendto|sctp[46]?|sctp[46]?-connect|proxy|proxy-connect|socks4a?|socks5|'
+                           r'exec|system):(.*)', re.S)
+# A value after -h is a host for a program not listed above only when it looks like one: an address, or a dotted
+# name that does not end in a file extension (du -h data.json, sort -h sizes.txt read no host).
+FILE_EXTENSIONS = frozenset(('txt json csv tsv sql log yaml yml xml gz tgz zip tar bz2 xz zst dump db sqlite sqlite3 sh py '
+                             'js mjs cjs ts rb pl php md html htm css conf cfg ini env toml lock out err bak tmp dat bin '
+                             'parquet pdf png jpg jpeg gif svg').split())
+
+
+def _closing(text, i, opener, closer):
+    """Index of the closer that matches the opener just before i, skipping quoted text; len(text) if none."""
+    depth, n = 1, len(text)
+    while i < n:
+        c = text[i]
+        if c == '\\':
+            i += 2
+            continue
+        if c == "'":
+            j = text.find("'", i + 1)
+            i = n if j < 0 else j + 1
+            continue
+        if c == '"':
+            i = _double_quoted(text, i + 1, [])[0]
+            continue
+        if c == opener:
+            depth += 1
+        elif c == closer:
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    return n
+
+
+def _ansi_c(text):
+    try:
+        return text.encode('latin-1', 'backslashreplace').decode('unicode_escape')
+    except (UnicodeDecodeError, UnicodeEncodeError):
+        return UNREADABLE
+
+
+def _dollar(text, i, nested):
+    """(index after the expansion at text[i] == '$', what it stands for here)."""
+    n = len(text)
+    nxt = text[i + 1:i + 2]
+    if nxt == "'":  # $'...' with C escapes
+        j = i + 2
+        while j < n and text[j] != "'":
+            j += 2 if text[j] == '\\' else 1
+        return j + 1, _ansi_c(text[i + 2:j])
+    if nxt == '"':
+        return _double_quoted(text, i + 2, nested)
+    if text.startswith('$((', i):
+        return min(_closing(text, i + 3, '(', ')') + 2, n), '0'
+    if nxt == '(':
+        j = _closing(text, i + 2, '(', ')')
+        nested.append(text[i + 2:j])
+        return j + 1, UNREADABLE
+    if nxt == '{':
+        j = _closing(text, i + 2, '{', '}')
+        body = text[i + 2:j]
+        match = re.match(r'#?(?:[A-Za-z_][A-Za-z0-9_]*|[0-9]+|[@*#?$!-])(?:\[[^]]*\])?', body)
+        rest = body[match.end():] if match else body
+        op = re.match(r':?[-=+]', rest)
+        if op:  # ${NAME:-default}, ${NAME:=default}, ${NAME:+alternate}: taken as used
+            return j + 1, ' '.join(w for cmd in _shell_read(rest[op.end():], nested, [])[0] for w in cmd)
+        return j + 1, ''
+    match = re.match(r'[A-Za-z_][A-Za-z0-9_]*|[0-9@*#?$!-]', text[i + 1:])
+    if match:
+        return i + 1 + match.end(), ''
+    return i + 1, '$'
+
+
+def _double_quoted(text, i, nested):
+    """(index after the closing quote, the text inside "..." starting at i, expanded)."""
+    out, n = [], len(text)
+    while i < n and text[i] != '"':
+        c = text[i]
+        if c == '\\' and i + 1 < n:
+            nxt = text[i + 1]
+            if nxt != '\n':
+                out.append(nxt if nxt in '$`"\\' else c + nxt)
+            i += 2
+        elif c == '$':
+            i, part = _dollar(text, i, nested)
+            out.append(part)
+        elif c == '`':
+            j = text.find('`', i + 1)
+            j = n if j < 0 else j
+            nested.append(text[i + 1:j])
+            out.append(UNREADABLE)
+            i = j + 1
+        else:
+            out.append(c)
+            i += 1
+    return i + 1, ''.join(out)
+
+
+def _shell_read(text, nested, data):
+    """Simple commands of a bash script as lists of words. Scripts inside $(...), `...`, <(...) and here-documents
+    read by a shell go to nested; other here-document bodies go to data."""
+    commands, words, word, in_word = [], [], [], False
+    heredocs, drop_next, i, n = [], False, 0, len(text)
+
+    def end_word():
+        nonlocal word, in_word, drop_next
+        if in_word:
+            if not drop_next:
+                words.append(''.join(word))
+            drop_next = False
+        word, in_word = [], False
+
+    def end_command():
+        end_word()
+        if words:
+            commands.append(words[:])
+            words.clear()
+
+    while i < n:
+        c = text[i]
+        if c == '\\':
+            if text[i + 1:i + 2] != '\n':
+                word.append(text[i + 1:i + 2])
+                in_word = True
+            i += 2
+        elif c == "'":
+            j = text.find("'", i + 1)
+            j = n if j < 0 else j
+            word.append(text[i + 1:j])
+            in_word, i = True, j + 1
+        elif c == '"':
+            i, part = _double_quoted(text, i + 1, nested)
+            word.append(part)
+            in_word = True
+        elif c == '$':
+            i, part = _dollar(text, i, nested)
+            word.append(part)
+            in_word = True
+        elif c == '`':
+            j = text.find('`', i + 1)
+            j = n if j < 0 else j
+            nested.append(text[i + 1:j])
+            word.append(UNREADABLE)
+            in_word, i = True, j + 1
+        elif c == '#' and not in_word:
+            j = text.find('\n', i)
+            i = n if j < 0 else j
+        elif c in ' \t':
+            end_word()
+            i += 1
+        elif c == '\n':
+            end_command()
+            i += 1
+            for delimiter, strip, to_shell in heredocs:
+                lines = []
+                while i < n:
+                    j = text.find('\n', i)
+                    j = n if j < 0 else j
+                    line = text[i:j]
+                    i = j + 1
+                    if (line.lstrip('\t') if strip else line) == delimiter:
+                        break
+                    lines.append(line)
+                (nested if to_shell else data).append('\n'.join(lines))
+            heredocs = []
+        elif c in '<>' and text[i + 1:i + 2] == '(':  # process substitution
+            j = _closing(text, i + 2, '(', ')')
+            nested.append(text[i + 2:j])
+            word.append(UNREADABLE)
+            in_word, i = True, j + 1
+        elif c in '<>':
+            if in_word and ''.join(word).isdigit():  # 2>file: the digits name a descriptor
+                word, in_word = [], False
+            end_word()
+            if text.startswith('<<<', i):
+                i += 3  # a here-string is a word of the command
+            elif text.startswith('<<', i):
+                strip = text.startswith('<<-', i)
+                i += 3 if strip else 2
+                while i < n and text[i] in ' \t':
+                    i += 1
+                j = i
+                while j < n and text[j] not in ' \t\n;&|()<>':
+                    j += 1
+                delimiter = re.sub(r'[\'"\\]', '', text[i:j])
+                to_shell = bool(words) and os.path.basename(words[0]) in SHELLS
+                heredocs.append((delimiter, strip, to_shell))
+                i = j
+            else:
+                i += 1
+                while i < n and text[i] in '<>&|':
+                    i += 1
+                drop_next = True  # the redirection's file is not an operand
+        elif c in ';&|()':
+            end_command()
+            i += 1
+        else:
+            word.append(c)
+            in_word = True
+            i += 1
+    end_command()
+    return commands, nested, data
+
+
+def _sqlserver(value):
+    """The host in a SQL Server address: tcp:db.example.com,1433, db\\INSTANCE, np:\\\\db\\pipe\\..., (local), ."""
+    value = re.sub(r'(?i)^(?:tcp|np|lpc|admin):', '', value.strip())
+    if value.lower().startswith(('(local)', '(localdb)')) or value == '.' or value.startswith('.\\'):
+        return 'localhost'
+    return re.split(r'[\\,]', value.lstrip('\\'))[0]
+
+
+def option_hosts(value):
+    """Hosts in the value of a host option or a *_HOST assignment: a URL or DSN, a SQL Server address, or a bare
+    host[:port], single-label names included. A value with text only the shell knows (a brace list, a glob, a command
+    substitution) is returned whole, so it is never taken for a local host."""
+    value = value.strip()
+    hosts = value_hosts(value)
+    if hosts:
+        return hosts
+    if re.match(r'(?i)(?:tcp|np|lpc|admin):|\\\\|\(local', value) or re.search(r',\d+$|\\', value):
+        value = _sqlserver(value)
+    if SIMPLE_HOST.fullmatch(value):
+        host = value.lower()
+        return [host[1:].partition(']')[0] if host.startswith('[') else re.sub(r':\d*$', '', host).rstrip('.')]
+    return [value] if re.search(r'[{}*?`' + UNREADABLE + ']', value) else []
+
+
+def _host_like(value):
+    """For a program not known to take a host: an address, or a dotted name that does not end in a file extension."""
+    host = option_hosts(value)
+    if not host or not host[0]:
+        return False
+    if re.search(r'[{}*?`' + UNREADABLE + ']', host[0]):
+        return True
+    labels = host[0].strip('[]').split('.')
+    if ':' in host[0].strip('[]') or (len(labels) == 4 and all(x.isdigit() for x in labels)):
+        return True
+    return len(labels) > 1 and labels[-1].isalpha() and labels[-1].lower() not in FILE_EXTENSIONS
+
+
+def _address(word):
+    """The host of an operand of a network client: scheme://host/..., [user@]host[:port][/path], or none."""
+    if URL_START.match(word):
+        return value_hosts(word)
+    if word.startswith('@') or word == '-' or '=' in word or re.match(r'[A-Za-z0-9_-]+:(?!\d)', word):
+        return []  # a file (@data.json), stdin, a request item (name=value, Header:value)
+    spec = re.split(r'[/?#]', word, maxsplit=1)[0].rpartition('@')[2]
+    if not spec or spec.isdigit():
+        return []  # a port
+    return option_hosts(spec) or [spec]
+
+
+def _network_hosts(tool, words, found):
+    value_opts, address_opts, operands = NETWORK_TOOLS[tool]
+    value_opts, address_opts = set(value_opts.split()), set(address_opts.split())
+    seen, skip, i = 0, None, 0
+    while i < len(words):
+        word = words[i]
+        i += 1
+        if skip:
+            if skip == 'address':
+                parts = word.split(':')
+                found += [(h, False) for h in (_address(word) if len(parts) < 3 else
+                                               [p.strip('[]') for p in parts[2:3] if p and not p.isdigit()])]
+            skip = None
+            continue
+        if word.startswith('--') and '=' in word:
+            name, _, value = word.partition('=')
+            if name in address_opts:
+                found += [(h, False) for h in _address(value)]
+            continue
+        if word in address_opts:
+            skip = 'address'
+            continue
+        if word in value_opts:
+            skip = 'value'
+            continue
+        if word.startswith('-') and len(word) > 1 and not word.startswith('--') and tool != 'grpcurl':
+            for k, letter in enumerate(word[1:], 1):  # a cluster such as -fsSL or -XPOST
+                if '-' + letter in value_opts | address_opts:
+                    rest = word[k + 1:]
+                    if '-' + letter in address_opts and rest:
+                        found += [(h, False) for h in _address(rest)]
+                    elif not rest:
+                        skip = 'address' if '-' + letter in address_opts else 'value'
+                    break
+            continue
+        if word.startswith('-'):
+            continue
+        if tool in ('http', 'https', 'xh', 'xhs', 'httpie') and seen == 0 and re.fullmatch(r'[A-Z]+', word):
+            continue  # the method
+        if operands != 'all' and seen:
+            continue
+        seen += 1
+        found += [(h, False) for h in _address(word)]
+
+
+def _ssh_option(option, found, depth):
+    """An ssh -o option, as Key=Value or Key Value: HostName, ProxyJump and ProxyCommand name where ssh connects."""
+    key, _, value = option.strip().partition('=') if '=' in option.split(' ')[0] else option.strip().partition(' ')
+    key, value = key.strip().lower(), value.strip()
+    if key == 'hostname':
+        found.append((value.lower(), True))
+    elif key == 'proxyjump':
+        found += [(re.sub(r':\d+$', '', p.rpartition('@')[2]).strip('[]').lower(), True)
+                  for p in value.split(',') if p.strip() and p.strip().lower() != 'none']
+    elif key in ('proxycommand', 'localcommand', 'remotecommand'):
+        _scan_script(value, found, depth + 1)
+
+
+def _remote_shell_hosts(tool, words, found, depth):
+    """Where an ssh-family command connects: ssh's first operand (and its remote command, read as a command),
+    -o HostName/ProxyJump/ProxyCommand, -J, each host:path operand of scp and rsync, and -e/--rsh commands."""
+    i, host_seen = 0, False
+    while i < len(words):
+        word = words[i]
+        i += 1
+        if tool in ('rsync', 'mosh') and word.startswith('--'):
+            name, eq, value = word.partition('=')
+            if name in ('--rsh', '--ssh', '--rsync-path') or (not eq and name == '--rsh'):
+                if not eq and i < len(words):
+                    value, i = words[i], i + 1
+                _scan_script(value, found, depth + 1)
+            continue
+        if word.startswith('-') and len(word) > 1:
+            for k, letter in enumerate(word[1:], 1):
+                takes = letter in SSH_VALUE_OPTIONS if tool != 'rsync' else letter in 'eBTM'
+                if not takes:
+                    continue
+                value = word[k + 1:]
+                if not value and i < len(words):
+                    value, i = words[i], i + 1
+                if letter == 'o' and tool != 'rsync':
+                    _ssh_option(value, found, depth)
+                elif letter == 'J' and tool != 'rsync':
+                    _ssh_option('ProxyJump=' + value, found, depth)
+                elif letter == 'e':
+                    if tool == 'rsync':
+                        _scan_script(value, found, depth + 1)
+                elif letter == 'F' and tool != 'rsync':
+                    found.append((UNREADABLE + 'ssh-config', True))  # a config file can point any name anywhere
+                elif letter == 'W':
+                    found.append((re.sub(r':\d+$', '', value).strip('[]').lower(), True))
+                break
+            continue
+        if tool in ('ssh', 'sftp', 'mosh') and host_seen:
+            if tool == 'ssh':  # ssh reads options after the host too; the first other word starts the remote command
+                _scan_script(' '.join(words[i - 1:]), found, depth + 1)
+            return
+        if URL_START.match(word):
+            found += [(h, True) for h in value_hosts(word)]
+            host_seen = True
+            continue
+        spec = word.rpartition('@')[2]
+        host = (spec[1:].partition(']')[0] if spec.startswith('[') else spec.partition(':')[0]).lower()
+        if tool in ('ssh', 'sftp', 'mosh'):
+            found.append((host, True))
+            host_seen = True
+        elif ':' in spec and not spec.startswith(('/', '.')):
+            found.append((host, True))
+
+
+def _first_program(text):
+    """The program a nested script text starts with, past NAME=value assignments; '' for none."""
+    for token in text.split():
+        if not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*=.*', token):
+            return os.path.basename(token.strip('\'"'))
+    return ''
+
+
+def _scan_words(words, found, depth):
+    """Hosts one simple command names, as (host, loopback_only) pairs added to found."""
+    for i, word in enumerate(words):
+        nxt = words[i + 1] if i + 1 < len(words) else None
+        spaced = bool(re.search(r'\s', word))
+        # A URL anywhere in a word, unless the word is prose or SQL with spaces and the URL is only inside it.
+        if not spaced:
+            for match in URL_START.finditer(word):
+                found += [(h, False) for h in value_hosts(word[match.start():])]
+        else:
+            lead = re.match(r'(?:[A-Za-z_][A-Za-z0-9_-]*=)?', word).end()
+            if URL_START.match(word, lead):
+                found += [(h, False) for h in value_hosts(word[lead:])]
+        found += [(h, False) for m in DSN_IN_TEXT.finditer(word) for h in option_hosts(m.group(1))]
+        name, eq, rest = word.partition('=')
+        if eq and (HOST_FLAG.fullmatch(name) or HOST_NAME.fullmatch(name)):
+            found += [(h, False) for h in option_hosts(rest)]
+        elif HOST_FLAG.fullmatch(word) and word != '-h' and nxt is not None:
+            found += [(h, False) for h in option_hosts(nxt)]
+        elif word == '-h' and nxt is not None and _host_like(nxt):
+            found += [(h, False) for h in option_hosts(nxt)]
+        elif word.startswith('-h') and not word.startswith('--') and _host_like(word[2:]):
+            found += [(h, False) for h in option_hosts(word[2:])]
+        program = os.path.basename(word)
+        later = words[i + 1:]
+        if program in SHORT_HOST_OPTION:
+            flag = SHORT_HOST_OPTION[program]
+            for j, other in enumerate(later):
+                if other == flag and j + 1 < len(later):
+                    found += [(h, False) for h in option_hosts(later[j + 1])]
+                elif other.startswith(flag) and len(other) > 2:
+                    found += [(h, False) for h in option_hosts(other[2:])]
+        if program in NETWORK_TOOLS:
+            _network_hosts(program, later, found)
+        if program in REMOTE_SHELLS:
+            _remote_shell_hosts(program, later, found, depth)
+        if program == 'socat':
+            for other in later:
+                match = SOCAT_ADDRESS.match(other)
+                if not match:
+                    continue
+                kind, spec = match.group(1).lower(), match.group(2)
+                if kind in ('exec', 'system'):
+                    _scan_script(spec, found, depth + 1)
+                else:
+                    parts = spec.split(',')[0].split(':')
+                    names = parts[:2] if kind.startswith(('proxy', 'socks')) else parts[:1]
+                    found += [(h.strip('[]').lower(), False) for h in names if h and not h.isdigit()]
+        if program in SHELLS:
+            for j, other in enumerate(later):  # bash -c SCRIPT, bash -ec SCRIPT, su user -c SCRIPT
+                if re.fullmatch(r'-[A-Za-z]*c[A-Za-z]*', other) or other == '--command':
+                    script = next((w for w in later[j + 1:] if not w.startswith('-')), None)
+                    if script is not None:
+                        _scan_script(script, found, depth + 1)
+                    break
+        if program == 'eval' and later:
+            _scan_script(' '.join(later), found, depth + 1)
+        if program == 'env':
+            for j, other in enumerate(later):
+                if other in ('-S', '--split-string') and j + 1 < len(later):
+                    _scan_script(later[j + 1], found, depth + 1)
+                elif other.startswith(('-S', '--split-string=')) and other not in ('-S', '--split-string'):
+                    _scan_script(other.partition('=')[2] if other.startswith('--') else other[2:], found, depth + 1)
+        if spaced and _first_program(word) in (SHELLS | REMOTE_SHELLS | set(NETWORK_TOOLS) | set(SHORT_HOST_OPTION)
+                                               | {'socat', 'eval', 'env', 'sudo', 'exec', 'nohup', 'timeout', 'xargs',
+                                                  'watch', 'docker', 'kubectl'}):
+            _scan_script(word, found, depth + 1)  # a command handed over as one word: watch 'curl ...'
+
+
+def _scan_script(text, found, depth=0):
+    if depth > 8:
+        found.append((UNREADABLE + 'nested', True))
+        return
+    commands, nested, data = _shell_read(text, [], [])
+    for words in commands:
+        _scan_words(words, found, depth)
+    for script in nested:
+        _scan_script(script, found, depth + 1)
+    for body in data:  # a here-document a client reads (psql <<SQL): only connection strings in it count
+        found += [(h, False) for m in DSN_IN_TEXT.finditer(body) for h in option_hosts(m.group(1))]
+
+
+def _expand_variables(word):
+    """An argument-array element with $NAME, ${NAME} and ${NAME:-default} expanded as a shell would: the array is
+    run without a shell, but the same text must not hide a host either way."""
+    out, i, nested = [], 0, []
+    while i < len(word):
+        if word[i] == '$':
+            i, part = _dollar(word, i, nested)
+            out.append(part)
+        else:
+            out.append(word[i])
+            i += 1
+    return ''.join(out)
+
+
+def command_hosts(value):
+    """[(host, loopback_only)] a run: command names. loopback_only marks where ssh and its family connect."""
+    found = []
+    if isinstance(value, str):
+        _scan_script(value, found)
+    elif isinstance(value, list):
+        _scan_words([_expand_variables(x) if '$' in x else x for x in value if isinstance(x, str)], found, 0)
+    return [(re.sub(r':\d*$', '', h) if not h.startswith('[') and h.count(':') == 1 else h, strict) for h, strict in found]
+
+
+def command_is_local(value):
+    return all(UNREADABLE not in h and (loopback_host(h) if strict else local_host(h)) for h, strict in command_hosts(value))
+
+
+def data_commands(run, args):
+    """[(label, command)] for the run: commands an action changes data with; None for actions that change none."""
+    def block(key):
+        return run.get(key) if isinstance(run.get(key), dict) else {}
+    action, verb = args.action, getattr(args, 'verb', None)
+    if action in ('seed', 'reset'):
+        return [(f'run.{action}', run.get(action)), ('run.reset_check', run.get('reset_check'))]
+    if action == 'prove':
+        return ([(f'run.{k}', run.get(k)) for k in ('seed', 'reset', 'dirty', 'reset_check')]
+                + [('run.clock.set', block('clock').get('set'))])
+    if action == 'job':
+        return [(f'run.jobs.{args.name}', block('jobs').get(args.name))]
+    if action == 'clock' and verb != 'now':
+        return [('run.clock.set', block('clock').get('set'))]
+    if action == 'snapshot' and verb == 'restore':
+        return [('run.snapshot.restore', block('snapshot').get('restore'))]
+    return None
+
+
+def check_data_step(entry, name, run, args, env=None, passed=()):
+    """Refuse an action that changes data on a read_only target, whose commands name a host that is not this
+    machine or a local container, or whose run.env values point at one. Nothing on the target (confirmed_by,
+    remote_dependencies) makes a remote host acceptable for a data step. The refusal names the command or the
+    variable, never the host or the value."""
+    commands = data_commands(run, args)
+    if commands is None:
+        return
+    what = args.action + (f' {args.verb}' if getattr(args, 'verb', None) else '')
+    if entry.get('read_only') not in (None, False):
+        raise EnvError(f'refusing {what}: target {name} is marked read_only, and {what} changes data')
+    remote = [label for label, value in commands if value not in (None, '', []) and not command_is_local(value)]
+    if remote:
+        raise EnvError(f'refusing {what}: {", ".join(remote)} names a host that is not this machine or a local container. '
+                       'ct-env changes data only through local services, and no target field (confirmed_by, '
+                       'remote_dependencies) makes a host written into a command local. Point the command at a local service')
+    remote = [var for var in passed if not all(local_host(h) for h in value_hosts(env[var]))]
+    if remote:
+        raise EnvError(f'refusing {what}: {", ".join(remote)} (from run.env) points at a host that is not this machine or '
+                       f'a local container, and {what} changes data. remote_dependencies lets up use a remote sandbox '
+                       'service; it never lets a data step run against one. Point it at a local service')
 
 
 def check_destinations(entry, name, env, passed):
@@ -168,26 +802,34 @@ def check_destinations(entry, name, env, passed):
     declared = entry.get('remote_dependencies') or []
     if not isinstance(declared, list) or not all(isinstance(n, str) and VAR.fullmatch(n) for n in declared):
         raise EnvError(f'target {name} remote_dependencies must be a list of environment variable NAMES')
-    refused = []
+    refused, production = [], []
     for var in passed:
-        if all(local_host(h) for h in value_hosts(env[var])):
+        hosts = value_hosts(env[var])
+        if all(local_host(h) for h in hosts):
             continue
-        if var in declared:
+        if any(production_word(h) for h in hosts):
+            production.append(var)
+        elif var in declared:
             say(f'remote dependency (declared): {var}')
         else:
             refused.append(var)
+    if production:
+        raise EnvError(f'refusing: {", ".join(production)} (from run.env) points at a host whose name reads as production '
+                       'or staging. ct-env seeds and resets data, and remote_dependencies does not cover such a host')
     if refused:
         raise EnvError(f'refusing: {", ".join(refused)} (from run.env) points at a host that is not this machine or a local '
                        'container. ct-env seeds and resets data, so the stack must use local services. Point it at a local '
                        f'service, or, if a human approved this remote test sandbox, list the name under remote_dependencies: '
-                       f'on target {name}')
+                       f'on target {name} (up only: a data step never runs against it)')
 
 
 def local_target(registry, name):
     if not SAFE.fullmatch(name):
         raise EnvError('target name must be letters, digits, _ or -')
-    if name in ('staging', 'production'):
-        raise EnvError(f'refusing target {name}: ct-env builds and resets a local disposable stack only')
+    word = production_word(name)
+    if word:
+        raise EnvError(f'refusing target {name}: its name reads as a production or shared environment ({word}); '
+                       'ct-env builds and resets a local disposable stack only')
     entry = next((t for t in registry.get('targets') or [] if isinstance(t, dict) and t.get('name') == name), None)
     if entry is None:
         raise EnvError(f'no target named {name} under targets: in flows.yaml')
@@ -392,6 +1034,10 @@ class Stack:
     def check_destinations(self):
         env, passed, _ = child_env(self.run, self.base_url)
         check_destinations(self.target, self.name, env, passed)
+
+    def check_data_step(self, args):
+        env, passed, _ = child_env(self.run, self.base_url)
+        check_data_step(self.target, self.name, self.run, args, env, passed)
 
     def prepare(self):
         self.dir.mkdir(parents=True, exist_ok=True)
@@ -769,6 +1415,7 @@ def main():
     if ext and ext.mode(args) == 'no-stack':
         return ext.handle(sys.modules[__name__], root, None, args)
     stack = Stack(root, args.target)
+    stack.check_data_step(args)
     if args.action == 'status':
         return cmd_status(stack, args)
     if ext and ext.mode(args) == 'no-lock':
