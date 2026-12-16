@@ -100,6 +100,9 @@ _QUOTED = (('"', r'(?:[^"\\\r\n]|\\.)+'), ("'", r"(?:[^'\\\r\n]|\\.)+"), (r'\\"'
 _PSEP = r'(?:(?<![^\s"\'(])|[?&#;]|%(?:25)?(?:3F|26|23|3B))'
 _PEQ = r'(?:=|%(?:25)?3D)'
 _PVAL = r'(?:[^&\s"\'<>#%]|%(?!(?:25)*2[36])[0-9A-Fa-f]{2})+'
+# The value of a parameter whose name says it is a secret runs to whitespace, '"', '<', '>' or '&' (also an
+# encoded '&'), as a NAME=value assignment does: a '#', a stray '%' or an apostrophe inside it does not end it.
+_PVAL_SECRET = r'(?:[^&\s"<>%]|%(?!(?:25)*26))+'
 _PSTRONG = (r'authorization|access_token|refresh_token|id_token|session_token|token|client_secret|secret|password|passwd|'
             r'api_key|apikey|signature|oauth_token|oauth_verifier|oauth_signature|x-amz-signature|'
             r'x-amz-credential|x-amz-security-token|x-goog-signature|x-goog-credential')
@@ -108,6 +111,8 @@ _UPW = r'[^\s@<>"\'/?#]'  # a character of a URL password
 # A value that is nothing but an earlier replacement ("<redacted>", \"<redacted>\", <redacted>), so a secret
 # assignment leaves it as it is; a quoted value that only starts with one ("<redacted> rest") goes whole.
 _ONLY_REDACTED = r'''(?:\\*"<redacted[^<>"]*>\\*"|'<redacted[^<>']*>'|<redacted[^<>]*>)'''
+# What is glued to a quoted value's closing quote ("abc"REST) belongs to the value.
+_GLUED = r'[\w%#.~+/=-]*'
 _PCRED = r'(?=[\w.~+/=%-]{6})(?=[\w.~+/=%-]*(?:\d|[a-z][\w.~+/=%-]*[A-Z])|[\w.~+/=%-]{10})'
 
 
@@ -161,12 +166,13 @@ def _quoted_pairs():
 
 SECRET_PATTERNS = tuple((name, re.compile(pattern), replacement) for name, pattern, replacement in (
     # A whole private key block, body included (also one that is cut off, even inside its BEGIN line).
-    ('private key', r'-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?(?:-----)?(?s:.*?)'
-                    r'(?:-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|\Z)', '<redacted private key>'),
+    # The BEGIN and END lines match in any case ('-----begin rsa private key-----').
+    ('private key', r'(?i:-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?)(?:-----)?(?s:.*?)'
+                    r'(?:(?i:-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?)-----|\Z)', '<redacted private key>'),
     # The tail of one whose BEGIN line was cut off (a truncated log): base64 lines up to the END line.
     # Bounded and possessive, so a long base64 text without an END line costs linear time.
     ('private key', r'(?<![A-Za-z0-9+/=])(?:[A-Za-z0-9+/=]{16,}+\s++){1,128}+(?:[A-Za-z0-9+/=]++\s++)?'
-                    r'-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----', '<redacted private key>'),
+                    r'(?i:-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?)-----', '<redacted private key>'),
     # Authorization schemes wherever they appear, scheme and value on one line (before the header lines,
     # so a Digest header loses its quoted parameters too).
     # Bearer and any token after it, on the same line or the next, also URL-encoded (Bearer%20...).
@@ -188,7 +194,8 @@ SECRET_PATTERNS = tuple((name, re.compile(pattern), replacement) for name, patte
     ('url password', r'(?i:\b([a-z][a-z0-9+.-]{0,31}%3A%2F%2F(?:(?!%3A|%40|%2F)[^\s&"\'<>@/])*%3A))(?!<redacted)'
                      r'(?:(?!%40|%2F|%3F|%23)[^\s&"\'<>@/])+(?=%40)', r'\1<redacted>'),
     # Secrets in a query string, fragment or form body: OAuth codes and state, signatures, tokens.
-    ('url parameter', r'(?i:(' + _PSEP + r'(?:' + _PSTRONG + r')' + _PEQ + r'))(?!<redacted)' + _PVAL, r'\1<redacted>'),
+    ('url parameter', r'(?i:(' + _PSEP + r'(?:' + _PSTRONG + r')' + _PEQ + r'))(?!<redacted)' + _PVAL_SECRET,
+     r'\1<redacted>'),
     ('url parameter', r'(?i:(' + _PSEP + r'(?:' + _PWEAK + r')' + _PEQ + r'))(?!<redacted)' + _PCRED + _PVAL,
      r'\1<redacted>'),
     # A JSON Web Token: three base64url segments, the first a JSON header.
@@ -201,9 +208,12 @@ SECRET_PATTERNS = tuple((name, re.compile(pattern), replacement) for name, patte
                    r'whsec_[A-Za-z0-9]{16,}|xox[abeposr]-[A-Za-z0-9-]{8,}|xoxe\.xox[a-z]-[A-Za-z0-9-]{8,}|'
                    r'github_pat_\w{20,}|ASIA[A-Z0-9]{16})(?![A-Za-z0-9])',
      '<redacted>'),
-    # NAME: value and NAME=value where the name says it is a secret ("password": "...", token=...).
+    # NAME: value and NAME=value where the name says it is a secret ("password": "...", token=...), also as
+    # escaped JSON inside a string (\"password\": \"...\").
+    ('secret assignment', r'''(?i:(\\"(?:password|passwd|secret|token|api[_-]?key)\\"\s*:\s*))(?!\\"<redacted)'''
+                          r'''\\"(?:[^"\\\r\n]|\\[^"\r\n])+\\"''', r'\1\\"<redacted>\\"'),
     ('secret assignment', r'''(?i:((?:["']?)(?:password|passwd|secret|token|api[_-]?key)(?:["']?)\s*:\s*))'''
-                          r'''(?!''' + _ONLY_REDACTED + r'''(?![^,\s}]))(?:"[^"]+"|'[^']+'|[^,\s}]+)''', r'\1"<redacted>"'),
+                          r'''(?!''' + _ONLY_REDACTED + r'''(?![^,\s}"'\\]))(?:(?:"[^"]+"|'[^']+')''' + _GLUED + r'''|[^\s"<>]+)''', r'\1"<redacted>"'),
     ('secret assignment', r'(?i:((?:password|secret|token|api[_-]?key)=))(?!<redacted)[^&\s"<>]+', r'\1<redacted>'),
     # The same where the name only holds the word as a part (AWS_SECRET_ACCESS_KEY=..., access_token = ...,
     # "client_secret": ...), spaces allowed around the sign. A number alone (max_tokens=500) is not a secret,
@@ -213,10 +223,30 @@ SECRET_PATTERNS = tuple((name, re.compile(pattern), replacement) for name, patte
                           r'''(?<![_.-]type)(?<![_.-]count)(?<![_.-]hint)(?<![_.-]url)(?<![_.-]uri)(?<![_.-]endpoint)'''
                           r'''(?<![_.-]expires)(?<![_.-]expires_in)(?<![_.-]name)(?<![_.-]length)(?<![_.-]limit)'''
                           r'''["']?[ \t]*[=:][ \t]*))'''
-                          r'''(?!''' + _ONLY_REDACTED + r''')(?![-+]?\d+(?:\.\d+)?(?![\w.~+/=-]))(?:"[^"\r\n]+"|'[^'\r\n]+'|[^&\s,;}"'<>]+)''',
+                          r'''(?!''' + _ONLY_REDACTED + r''')(?![-+]?\d+(?:\.\d+)?(?![\w.~+/=-]))(?:(?:"[^"\r\n]+"|'[^'\r\n]+')''' + _GLUED + r'''|[^&\s"<>]+)''',
      r'\1<redacted>'),
 ))
-SECRET_TEXT = re.compile('|'.join(f'(?:{pattern.pattern})' for _, pattern, _ in SECRET_PATTERNS))
+# The rules of the first version (v1), kept word for word: redact() and the export check used V1_PATTERNS,
+# the review packet ran V1_STRICT_PATTERNS first. They run as well as the patterns above (redact_text,
+# _own_spans), and where both match the larger part goes, so nothing v1 hid can come through.
+V1_PATTERNS = tuple((name, re.compile(pattern), replacement) for name, pattern, replacement in (
+    ('v1 secret shape', r'(?i:(Bearer\s+)[\w.\-/+=]+|\b(?:sk-[\w-]{16,}|gh[pousr]_[\w]{20,}|AKIA[A-Z0-9]{16})\b|'
+                        r'-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----)', '<redacted>'),
+    ('v1 secret assignment', r'''(?i:((?:["']?)(?:password|passwd|secret|token|api[_-]?key)(?:["']?)\s*:\s*)'''
+                             r'''(?:"[^"]*"|'[^']*'|[^,\s}]+))''', r'\1"<redacted>"'),
+    ('v1 secret assignment', r'(?i:((?:password|secret|token|api[_-]?key)=)[^&\s"<>]+)', r'\1<redacted>'),
+))
+V1_STRICT_PATTERNS = tuple((name, re.compile(pattern), replacement) for name, pattern, replacement in (
+    ('v1 private key', r'-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----(?s:.*?)'
+                       r'(?:-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|\Z)', '<redacted private key>'),
+    ('v1 url password', r'(?i:\b([a-z][a-z0-9+.\-]*://[^/\s:@]+:)[^/\s@]+@)', r'\1<redacted>@'),
+    ('v1 any header value', r'''(?im:\b((?:proxy-)?authorization|(?:set-)?cookie)((?:\\*["'])?\s*:\s*)[^\r\n]+)''',
+     r'\1\2<redacted>'),
+    ('v1 secret name', r'''(?i:\b([\w.\-]*(?:secret|token|passw(?:or)?d|api[_\-]?key|access[_\-]?key|private[_\-]?key|'''
+                       r'''credential)[\w.\-]*["']?\s*[=:]\s*)(?:"[^"]*"|'[^']*'|[^\s,;&"'<>]+))''', r'\1<redacted>'),
+))
+# What counts as a secret left in text: SECRET_PATTERNS and v1's check (its first pattern).
+SECRET_TEXT = re.compile('|'.join(f'(?:{pattern.pattern})' for _, pattern, _ in SECRET_PATTERNS + V1_PATTERNS[:1]))
 # Personal data, masked in what leaves the machine (ct.py export, ct-summary, the dashboard, the review
 # packet) and checked by ct-trace `personal: true`. Receipts and other local records keep it. A phone
 # number needs a shape a run of numbers does not have (a leading + with separated groups or 11 to 15
@@ -272,14 +302,93 @@ def plain_text(text):
     return ''.join(out)
 
 
+def _replace_tracked(rules, text):
+    """(text with each (pattern, replacement) of `rules` replaced in turn, origin): origin[j] is the position
+    in `text` that character j of the result comes from, -1 for replacement text. The groups a replacement
+    keeps (\\1, \\2 at its start, such as a header name or `password=`) and the '@' a URL password's
+    replacement ends with keep their positions. origin is None when nothing matched."""
+    cur, origin = text, None
+    for pattern, replacement in rules:
+        if not pattern.search(cur):
+            continue
+        origin = list(range(len(text))) if origin is None else origin
+        keep = [int(g) for g in re.findall(r'\\(\d)', re.match(r'(?:\\\d)*', replacement).group())]
+        literal = re.sub(r'\A', re.sub(r'^(?:\\\d)*', '', replacement), '')  # escapes read as re.sub does
+        parts, where, end = [], [], 0
+        for m in pattern.finditer(cur):
+            parts.append(cur[end:m.start()])
+            where += origin[end:m.start()]
+            for g in keep:
+                if m.group(g) is not None:
+                    parts.append(m.group(g))
+                    where += origin[m.start(g):m.end(g)]
+            parts.append(literal)
+            where += [-1] * len(literal)
+            if literal.endswith('@') and m.group().endswith('@'):
+                where[-1] = origin[m.end() - 1]
+            end = m.end()
+        cur, origin = ''.join(parts) + cur[end:], where + origin[end:]
+    return cur, origin
+
+
 def redact_text(text, personal=False, strict=False):
+    """`text` with every SECRET_PATTERNS match replaced (_redact_once), again until nothing changes (at most
+    four times), so what is left of a value next to a replacement ('abc'REST) is not read as a secret."""
+    out = text
+    for _ in range(4):
+        new = _redact_once(out, personal, strict)
+        if new == out:
+            break
+        out = new
+    return out
+
+
+def _redact_once(text, personal=False, strict=False):
     """`text` with every SECRET_PATTERNS match replaced; also STRICT_PATTERNS and PERSONAL_PATTERNS when asked.
-    Text with nothing to replace comes back as it was; otherwise as plain_text() with the matches replaced."""
-    plain = out = plain_text(text)
-    for _, pattern, replacement in SECRET_PATTERNS + (STRICT_PATTERNS if strict else ()) \
-            + (PERSONAL_PATTERNS if personal else ()):
-        out = pattern.sub(replacement, out)
-    return text if out == plain else out
+    Text with nothing to replace comes back as it was; otherwise as plain_text() with the matches replaced.
+    The patterns replace in turn; then whatever is still there of
+    - a part of the text that any secret pattern matches on the text as it was (_own_spans), so an earlier
+      replacement cannot stop a later pattern short (password=<redacted> then the rest of the value) and
+      where two patterns overlap the larger part goes, and
+    - a part v1's rules remove (V1_PATTERNS in turn, with `strict` V1_STRICT_PATTERNS before them, as the
+      first version's redact() and review packet did), so nothing the first version hid comes through,
+    goes as well: next to a replacement it joins it, anywhere else it becomes <redacted>."""
+    plain = plain_text(text)
+    cur, origin = _replace_tracked([(p, r) for _, p, r in SECRET_PATTERNS + (STRICT_PATTERNS if strict else ())
+                                    + (PERSONAL_PATTERNS if personal else ())], plain)
+    v1_rules = V1_STRICT_PATTERNS + V1_PATTERNS if strict else V1_PATTERNS
+    _, v1_origin = _replace_tracked([(p, r) for _, p, r in v1_rules], plain)
+    if origin is None and v1_origin is None:
+        return text
+    hidden = bytearray(len(plain))
+    if v1_origin is not None:
+        hidden = bytearray(b'\x01') * len(plain)
+        for o in v1_origin:
+            if o >= 0:
+                hidden[o] = 0
+        for m in re.finditer(rb'\x01+', bytes(hidden)):  # not where v1 took an earlier replacement alone
+            if not _REPLACEMENT.sub('', plain[m.start():m.end()]).strip('"\'\\ '):
+                hidden[m.start():m.end()] = bytes(m.end() - m.start())
+    # Secrets only: an email address read on the text as it was can take a URL password's tail.
+    for a, b in _own_spans(plain, strict=strict) if origin is not None else ():
+        hidden[a:b] = b'\x01' * (b - a)
+    origin = list(range(len(plain))) if origin is None else origin
+    cur = plain if cur is None else cur
+    if not any(o >= 0 and hidden[o] for o in origin):
+        return text if cur == plain else cur
+    out, j, n = [], 0, len(cur)
+    while j < n:
+        if origin[j] < 0 or not hidden[origin[j]]:
+            out.append(cur[j])
+            j += 1
+            continue
+        k = j
+        while k < n and origin[k] >= 0 and hidden[origin[k]]:
+            k += 1
+        if not ((j and origin[j - 1] < 0) or (k < n and origin[k] < 0)):
+            out.append('<redacted>')
+        j = k
+    return ''.join(out)
 
 
 def secret_found(text):
@@ -320,10 +429,37 @@ def _put_leaves(value, new):
 
 
 def _patterns(personal=False, strict=False, patterns=()):
-    """(compiled pattern, replacement) for SECRET_PATTERNS, then STRICT_PATTERNS and PERSONAL_PATTERNS when
-    asked, then the caller's own `patterns` (replaced whole)."""
-    return ([(p, r) for _, p, r in SECRET_PATTERNS + (STRICT_PATTERNS if strict else ())
+    """(compiled pattern, replacement) for SECRET_PATTERNS and V1_PATTERNS, then STRICT_PATTERNS and
+    V1_STRICT_PATTERNS and PERSONAL_PATTERNS when asked, then the caller's own `patterns` (replaced whole)."""
+    return ([(p, r) for _, p, r in SECRET_PATTERNS + V1_PATTERNS
+             + (STRICT_PATTERNS + V1_STRICT_PATTERNS if strict else ())
              + (PERSONAL_PATTERNS if personal else ())] + [(re.compile(p), '<redacted>') for p in patterns])
+
+
+_PIECE_WINDOW = 4096
+_REPLACEMENT = re.compile(r'<redacted[^<>]*>')
+
+
+def _piece_heads(joined, starts, ends):
+    """[(start, text from there on, cut at _PIECE_WINDOW characters)] for each piece of `joined` (pieces read
+    with nothing between them) that follows a piece ending in a character other than whitespace."""
+    return [(a, joined[a:a + _PIECE_WINDOW]) for i, a in enumerate(starts)
+            if i and a == ends[i - 1] and a > 0 and not joined[a - 1].isspace()]
+
+
+def _piece_starts(pattern, joined, heads):
+    """Matches of `pattern` that begin where a piece of `joined` begins (_piece_heads), read from the piece's
+    start on, so a lookbehind does not see the end of the piece before ('build ok' then 'ghp_...'); the
+    search of the whole text finds the others. Only a match without whitespace counts (a token whose start is
+    glued to the piece before): a phrase such as a header line would otherwise run on through every piece that
+    follows. Each as (start, end) in `joined`."""
+    for a, head in heads:
+        m, size = pattern.match(head), _PIECE_WINDOW
+        while m and m.end() == size and a + size < len(joined):  # the match reached the end of the window
+            size *= 4
+            m = pattern.match(joined[a:a + size])
+        if m and not any(ch.isspace() for ch in m.group()):
+            yield a, a + m.end()
 
 
 def _across_spans(strings, joiner, personal=False, strict=False, patterns=()):
@@ -338,22 +474,41 @@ def _across_spans(strings, joiner, personal=False, strict=False, patterns=()):
         starts.append(pos)
         pos += len(text) + len(joiner)
     joined = joiner.join(plains)
+    heads = _piece_heads(joined, starts, [start + len(text) for start, text in zip(starts, plains)])
     for pattern, _ in _patterns(personal, strict, patterns):
-        for m in pattern.finditer(joined):
-            first = bisect.bisect_right(starts, m.start()) - 1
-            last = bisect.bisect_right(starts, max(m.start(), m.end() - 1)) - 1
+        for start, end in [m.span() for m in pattern.finditer(joined)] + list(_piece_starts(pattern, joined, heads)):
+            first = bisect.bisect_right(starts, start) - 1
+            last = bisect.bisect_right(starts, max(start, end - 1)) - 1
             for i in range(first, last + 1) if last > first else ():
-                a, b = max(m.start() - starts[i], 0), min(m.end() - starts[i], len(plains[i]))
+                a, b = max(start - starts[i], 0), min(end - starts[i], len(plains[i]))
                 if a < b:
                     found.setdefault(i, []).append((a, b))
     return plains, found
 
 
-def _own_spans(text, personal=False, strict=False, patterns=()):
+def stream_secret_found(strings):
+    """Whether `strings`, pieces of one text cut anywhere, read with nothing between them, hold a secret shape:
+    in the joined text, or starting where a piece starts (_piece_starts)."""
+    plains = [plain_text(s) for s in strings]
+    joined = ''.join(plains)
+    if SECRET_TEXT.search(joined):
+        return True
+    starts, pos = [], 0
+    for text in plains:
+        starts.append(pos)
+        pos += len(text)
+    heads = _piece_heads(joined, starts, [start + len(text) for start, text in zip(starts, plains)])
+    return any(True for _ in _piece_starts(SECRET_TEXT, joined, heads))
+
+
+def _own_spans(text, personal=False, strict=False, patterns=(), v1_only=False):
     """The parts of `text` (plain) that redact_text() and the caller's `patterns` replace, each match read
-    on the text as it is: what a replacement keeps (a header name, `password=`) is left out."""
+    on the text as it is: what a replacement keeps (a header name, `password=`) is left out. `v1_only`: only
+    V1_PATTERNS (and V1_STRICT_PATTERNS)."""
     spans = []
-    for pattern, replacement in _patterns(personal, strict, patterns):
+    rules = ([(p, r) for _, p, r in V1_PATTERNS + (V1_STRICT_PATTERNS if strict else ())] if v1_only
+             else _patterns(personal, strict, patterns))
+    for pattern, replacement in rules:
         groups = [int(g) for g in re.findall(r'\\(\d)', re.match(r'(?:\\\d)*', replacement).group())]
         for m in pattern.finditer(text):
             a, b = m.span()
@@ -362,7 +517,7 @@ def _own_spans(text, personal=False, strict=False, patterns=()):
                 a = max(ends)
             if replacement.endswith('@'):
                 b -= 1
-            if a < b:
+            if a < b and _REPLACEMENT.sub('', text[a:b]).strip('"\'\\ '):  # not an earlier replacement alone
                 spans.append((a, b))
     return spans
 
@@ -465,7 +620,7 @@ def document_unredacted(value, personal=False):
     leaves = list(text_leaves(value))
     if any(unredacted(text, personal) for text in leaves) or unredacted('\n'.join(leaves), personal):
         return True
-    if any(secret_found(''.join(leaves[i] for i in group)) for group in leaf_streams(value)):
+    if any(stream_secret_found([leaves[i] for i in group]) for group in leaf_streams(value)):
         return True
     keyed = '\n'.join(_all_strings(value))
     return any(name == 'private key' and pattern.search(plain_text(keyed)) for name, pattern, _ in SECRET_PATTERNS)

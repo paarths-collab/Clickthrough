@@ -1,0 +1,284 @@
+"""Redaction is never worse than the first version (N2, sweep N13).
+
+V1 below is the first version's redaction, kept word for word: ct_core.redact() and the review packet's
+stricter pass (ct-review.py STRICT, run before redact). A corpus of planted secrets in every listed form
+goes through both; whatever V1 hid, the current redaction must hide too, in redact() (ct.py export, the
+dashboard), ct-summary, the review packet (.txt, .json, .jsonl, .cast) and ct.py export. The other tests
+hold what a review of the fourth version got past: a token cut where the piece before ends in a letter or
+digit, a value holding '#', '%', an apostrophe or '}', a value that looks like a header, and a private key
+written in lower case.
+"""
+import importlib.util
+import json
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / 'scripts'))
+from ct_core import SECRET_KEY, redact, redact_document, secret_found, unredacted  # noqa: E402
+
+CT = str(ROOT / 'scripts/ct.py')
+
+
+def load(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+CS = load('ct_summary_never_worse', ROOT / 'scripts/ct-summary.py')
+CR = load('ct_review_never_worse', ROOT / 'scripts/ct-review.py')
+
+# ---- The first version, word for word ----------------------------------------------------------------
+V1_SECRET_TEXT = re.compile(r'(?i)(Bearer\s+)[\w.\-/+=]+|\b(?:sk-[\w-]{16,}|gh[pousr]_[\w]{20,}|AKIA[A-Z0-9]{16})\b|-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----')
+V1_STRICT = [
+    (re.compile(r'-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|\Z)', re.S),
+     '<redacted private key>'),
+    (re.compile(r'(?i)\b([a-z][a-z0-9+.\-]*://[^/\s:@]+:)[^/\s@]+@'), r'\1<redacted>@'),
+    (re.compile(r'''(?im)\b((?:proxy-)?authorization|(?:set-)?cookie)((?:\\*["'])?\s*:\s*)[^\r\n]+'''), r'\1\2<redacted>'),
+    (re.compile(r'''(?i)\b([\w.\-]*(?:secret|token|passw(?:or)?d|api[_\-]?key|access[_\-]?key|private[_\-]?key|credential)[\w.\-]*["']?\s*[=:]\s*)(?:"[^"]*"|'[^']*'|[^\s,;&"'<>]+)'''),
+     r'\1<redacted>'),
+]
+
+
+def v1_redact(value):
+    if isinstance(value, dict):
+        return {k: '<redacted>' if SECRET_KEY.search(str(k)) else v1_redact(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [v1_redact(v) for v in value]
+    if isinstance(value, str):
+        value = V1_SECRET_TEXT.sub('<redacted>', value)
+        value = re.sub(r'''(?i)((?:["']?)(?:password|passwd|secret|token|api[_-]?key)(?:["']?)\s*:\s*)(?:"[^"]*"|'[^']*'|[^,\s}]+)''', r'\1"<redacted>"', value)
+        value = re.sub(r'(?i)((?:password|secret|token|api[_-]?key)=)[^&\s"<>]+', r'\1<redacted>', value)
+    return value
+
+
+def v1_strict(text):
+    for pattern, replacement in V1_STRICT:
+        text = pattern.sub(replacement, text)
+    return text
+
+
+def v1_scrub(value):
+    if isinstance(value, dict):
+        name = value.get('name')
+        hidden = isinstance(name, str) and SECRET_KEY.search(name)
+        return v1_redact({k: '<redacted>' if hidden and k == 'value' else v1_scrub(v) for k, v in value.items()})
+    if isinstance(value, list):
+        return [v1_scrub(v) for v in value]
+    return v1_redact(v1_strict(value) if isinstance(value, str) else value)
+
+
+# ---- The corpus ----------------------------------------------------------------------------------------
+# Each value ends in a unique sentinel (LKnnnZ) after a character that once ended a match early.
+NAMES = ('password', 'passwd', 'token', 'secret', 'api_key', 'apikey', 'api-key', 'client_secret', 'access_token',
+         'DB_PASSWORD', 'AWS_SECRET_ACCESS_KEY', 'X-Api-Key', 'Authorization', 'Cookie', 'Set-Cookie')
+SEPARATORS = ('=', ': ', ' = ', ':')
+VALUES = ('Summer#2024{}', 'abc%{}', "abc'{}", 'hunter2}}{}', 'abc,{}', 'abc;{}', 'pa#ss%zz}}{}', 'Set-Cookie: ){}',
+          'Authorization: x{}', 'Bearer xyz{}', 'a&{}', 'q)({}', 'abc"{}', 'v{}')
+CONTEXTS = ('{}', 'login {} ok', 'curl -d "username=a&{}" https://app.test/', 'https://app.test/cb?x=1&{}',
+            '{{"user": "a", {}}}', "{{'k': 1, {}}}", 'export {}', '"{}"', "'{}'")
+QUOTED = ('"{name}": "{value}"', "'{name}': '{value}'", '\\"{name}\\": \\"{value}\\"')
+SHAPES = ('ghp_' + 'Q' * 36, 'sk-' + 'a' * 24, 'AKIA' + 'B' * 16, 'Bearer abc.def-ghi', 'bearer\tTOK123',
+          '-----BEGIN RSA PRIVATE KEY-----\nMIIBOgIBAAJBAKj34GkxFhD9\n-----END RSA PRIVATE KEY-----',
+          '-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAA\n-----END OPENSSH PRIVATE KEY-----',
+          '-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0B',
+          'https://admin:pa{}ss@db.example.com/x', 'mongodb://u:p#w{}@h.example.com/db')
+
+
+def corpus():
+    """[(text, sentinel)]: every name, separator, value and context, quoted pairs and the token shapes."""
+    cases, n = [], 0
+
+    def add(template):
+        nonlocal n
+        n += 1
+        sentinel = f'LK{n:04d}Z'
+        cases.append((template.replace('\0', sentinel), sentinel))
+    for name in NAMES:
+        for value in VALUES:
+            for sep in SEPARATORS:
+                for context in CONTEXTS:
+                    add(context.format(name + sep + value.format('\0')))
+            for quoted in QUOTED:
+                add(quoted.format(name=name, value=value.format('\0')))
+    for shape in SHAPES:
+        for context in CONTEXTS:
+            if '{}' in shape:
+                add(context.format(shape.format('\0')))
+            else:
+                add(context.format(shape) + ' \0')  # the sentinel only marks the case; the shape is what V1 hid
+    return cases
+
+
+
+def shape_parts(text):
+    """The secret parts of a token shape V1 hid (its value and body lines), for cases without a sentinel inside."""
+    return [p for p in re.findall(r'[A-Za-z0-9_.+/=-]{8,}', text) if not p.startswith('LK')
+            and p not in ('BEGIN', 'PRIVATE')]
+
+
+class NeverWorseThanV1Test(unittest.TestCase):
+    def _compare(self, cases, v1, ours, where):
+        leaks, hid = [], 0
+        for text, sentinel in cases:
+            before, after = v1(text), ours(text)
+            for secret in [sentinel] + shape_parts(text):
+                if secret in text and secret not in before:
+                    hid += 1
+                    if secret in after:
+                        leaks.append((where, text, secret, after))
+        return leaks, hid
+
+    def test_no_secret_v1_hid_comes_through_any_surface(self):
+        cases = corpus()
+        self.assertGreater(len(cases), 8000)
+        leaks, total = [], 0
+        for where, v1, ours in (
+                ('redact', v1_redact, redact),
+                ('redact personal', v1_redact, lambda t: redact(t, personal=True)),
+                ('ct-summary', v1_redact, CS.clean),
+                ('packet .txt', v1_scrub, lambda t: CR.scrub_text(t, '.txt')),
+                ('packet .json', lambda t: json.dumps(v1_scrub({'log': t})),
+                 lambda t: CR.scrub_text(json.dumps({'log': t}), '.json')),
+                ('packet .jsonl', lambda t: json.dumps(v1_scrub({'text': t})),
+                 lambda t: CR.scrub_text(json.dumps({'text': t}) + '\n', '.jsonl')),
+                ('packet .cast', lambda t: json.dumps(v1_scrub([0.1, 'o', t])),
+                 lambda t: CR.scrub_text('{"version": 2}\n' + json.dumps([0.1, 'o', t]) + '\n', '.cast')),
+                ('export document', lambda t: json.dumps(v1_redact([{'text': t}])),
+                 lambda t: json.dumps(redact_document([{'text': t}]))),
+        ):
+            found, hid = self._compare(cases, v1, ours, where)
+            leaks += found
+            total += hid
+        self.assertGreater(total, 50000)  # the corpus is not vacuous: V1 hid this many secrets
+        self.assertEqual(leaks[:20], [], f'{len(leaks)} secrets V1 hid come through')
+
+    def test_ct_export_of_the_corpus_hides_what_v1_hid(self):
+        cases = corpus()
+        with tempfile.TemporaryDirectory() as tmp:
+            for suffix in ('.log', '.jsonl'):
+                src = Path(tmp) / ('c' + suffix)
+                if suffix == '.log':
+                    src.write_text(''.join(text.replace('\n', ' ') + '\n' for text, _ in cases))
+                else:
+                    src.write_text(''.join(json.dumps({'text': text}) + '\n' for text, _ in cases))
+                out = subprocess.run([sys.executable, CT, '--project', tmp, 'export', src.name, '--out', 'o' + suffix],
+                                     cwd=tmp, text=True, capture_output=True, timeout=600)
+                self.assertEqual(out.returncode, 0, out.stderr)
+                made = (Path(tmp) / ('o' + suffix)).read_text()
+                leaked = [s for text, s in cases if s not in v1_redact(text.replace('\n', ' ')) and s in made]
+                self.assertEqual(leaked[:20], [], suffix)
+
+
+# The pieces of one text, the piece before the token ending in a letter or digit, and the token cut below
+# its pattern's minimum length.
+CUT_AFTER_A_WORD = [
+    (['build ok', 'ghp_' + 'Q' * 18, 'TAILGHPQQQQ'], 'TAILGHP'),
+    (['$ echo $GH', 'ghp_aBcDeFgHiJkLmNoPqR', 'sTuVwXyZ0123TAILGH\r\n'], 'TAILGH'),
+    (['step 2', 'sk_live_abc', 'defghTAILSTRIPE'], 'TAILSTRIPE'),
+    (['user1', 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIi', 'OiIxIn0.TAILJWTsig'], 'TAILJWT'),
+    (['a1', 'AKIAABCDEFGH', 'TAILAKIA'], 'TAILAKIA'),
+    (['ok', 'xoxb-1111', '-TAILSLACK22'], 'TAILSLACK'),
+]
+
+
+class Round5Test(unittest.TestCase):
+    """What a review of the fourth version got past."""
+
+    def test_token_cut_after_a_piece_ending_in_a_letter_or_digit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for parts, leak in CUT_AFTER_A_WORD:
+                with self.subTest(parts=parts):
+                    made = {}
+                    (Path(tmp) / 'c.jsonl').write_text(''.join(json.dumps({'type': 'console', 'text': p}) + '\n'
+                                                               for p in parts))
+                    out = subprocess.run([sys.executable, CT, '--project', tmp, 'export', 'c.jsonl', '--out', 'o.jsonl'],
+                                         cwd=tmp, text=True, capture_output=True, timeout=60)
+                    self.assertEqual(out.returncode, 0, out.stderr)
+                    made['export .jsonl'] = (Path(tmp) / 'o.jsonl').read_text()
+                    (Path(tmp) / 'o.jsonl').unlink()
+                    made['packet .jsonl'] = CR.scrub_text((Path(tmp) / 'c.jsonl').read_text(), '.jsonl')
+                    made['packet .cast'] = CR.scrub_text('{"version": 2}\n' + ''.join(
+                        json.dumps([0.1 * n, 'o', p]) + '\n' for n, p in enumerate(parts)), '.cast')
+                    made['redact_document'] = json.dumps(redact_document([{'text': p} for p in parts]))
+                    for where, text in made.items():
+                        self.assertNotIn(leak, text, where)
+
+    def test_a_cut_token_after_a_word_keeps_the_word(self):
+        self.assertEqual(redact_document([{'text': 'build ok'}, {'text': 'ghp_' + 'Q' * 18}, {'text': 'TAILGHPQQQQ done'}]),
+                         [{'text': 'build ok'}, {'text': '<redacted>'}, {'text': '<redacted> done'}])
+
+    def test_a_header_starting_a_piece_does_not_take_the_pieces_after_it(self):
+        out = redact_document({'lines': ['curl -H "', 'Cookie: session=abc"', 'commit 3f2a9c1e5b7d passed']})
+        self.assertEqual(out['lines'][2], 'commit 3f2a9c1e5b7d passed')
+
+    def surfaces(self, text):
+        return {'redact': redact(text), 'redact strict': redact(text, personal=True, strict=True),
+                'ct-summary': CS.clean(text), 'packet .txt': CR.scrub_text(text, '.txt'),
+                'packet .json': CR.scrub_text(json.dumps({'log': text}), '.json'),
+                'export document': json.dumps(redact_document([{'text': text}]))}
+
+    def test_a_value_holding_hash_percent_or_apostrophe_goes_whole(self):
+        for text, leak in (('password=Summer#2024LEAKA', '2024LEAKA'), ('login password=p#ssLEAKC9 ok', 'ssLEAKC9'),
+                           ('api_key=key#LEAKG9', 'LEAKG9'), ('client_secret=abc#LEAKH9', 'LEAKH9'),
+                           ('token=abc%LEAKB9', 'LEAKB9'), ('curl -d "username=a&password=pa#LEAKD9"', 'LEAKD9'),
+                           ("token=abc'LEAKF9", 'LEAKF9'), ('passwd=x#LEAKI9', 'LEAKI9'),
+                           ('https://app.test/cb?access_token=abc#LEAKJ9', 'LEAKJ9')):
+            with self.subTest(text):
+                for where, shown in self.surfaces(text).items():
+                    self.assertNotIn(leak, shown, where)
+                self.assertFalse(unredacted(redact(text)))
+
+    def test_export_of_a_log_with_such_values_hides_them(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / 'a.log').write_text('password=Summer#2024LEAKA\ntoken=abc%LEAKB9\ntoken=abc\'LEAKF9\n')
+            out = subprocess.run([sys.executable, CT, '--project', tmp, 'export', 'a.log', '--out', 'o.log'],
+                                 cwd=tmp, text=True, capture_output=True, timeout=60)
+            self.assertEqual(out.returncode, 0, out.stderr)
+            made = (Path(tmp) / 'o.log').read_text()
+            for leak in ('LEAKA', 'LEAKB9', 'LEAKF9'):
+                self.assertNotIn(leak, made)
+
+    def test_a_value_ending_in_a_brace_or_looking_like_a_header_goes_whole(self):
+        for text, leak in (('password: hunter2}LEAKE9', 'LEAKE9'), ('X-Api-Key: abc}SECRETK9', 'SECRETK9'),
+                           ('{password: abc}LEAKQ9', 'LEAKQ9')):
+            with self.subTest(text):
+                for where, shown in self.surfaces(text).items():
+                    self.assertNotIn(leak, shown, where)
+        # A header name inside a value: the review packet takes the rest of the line, as v1's packet did.
+        for text, leak in (('"token": Set-Cookie: )XLEAKL9', 'LEAKL9'), ('password=Set-Cookie: XLEAKM9', 'LEAKM9'),
+                           ('"token": Authorization: )XLEAKN9', 'LEAKN9')):
+            with self.subTest(text):
+                for suffix in ('.txt', '.log', '.md'):
+                    self.assertNotIn(leak, CR.scrub_text(text, suffix))
+                self.assertNotIn(leak, CR.scrub_text(json.dumps({'log': text}), '.json'))
+                self.assertNotIn(leak, redact(text, personal=True, strict=True))
+
+    def test_private_key_markers_in_any_case(self):
+        for begin, end in (('-----begin rsa private key-----', '-----end rsa private key-----'),
+                           ('-----BEGIN private key-----', '-----END private key-----'),
+                           ('-----Begin Ec Private Key-----', '-----End Ec Private Key-----')):
+            text = f'key:\n{begin}\nMIIBOgIBAAJBAKj34GkxFhD9LEAKP9\nQwErTyUiOp\n{end}\nafter'
+            with self.subTest(begin):
+                self.assertTrue(secret_found(text))
+                for where, shown in self.surfaces(text).items():
+                    self.assertNotIn('LEAKP9', shown, where)
+                    self.assertNotIn('QwErTyUiOp', shown, where)
+                    self.assertNotIn(begin, shown, where)
+                self.assertTrue(redact(text).endswith('\nafter'))
+        # the tail of a key whose BEGIN line was cut off, END line in lower case
+        tail = 'TWlJQk9nSUJBQUpCQUtqMzRHa3hGaEQ5\nUXdFclR5VWlPcFFXRVJUWVVJT1BBUw==\n-----end private key-----'
+        self.assertNotIn('UXdFclR5VWlPcFFX', redact(tail))
+
+    def test_ct_trace_secrets_rule_sees_a_lower_case_key(self):
+        self.assertTrue(secret_found('-----begin openssh private key-----\nb3BlbnNzaC1rZXk\n'))
+
+
+if __name__ == '__main__':
+    unittest.main()

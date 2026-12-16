@@ -182,8 +182,10 @@ JSON value or a `Bearer` and its token in two values are masked. The strings
 under one key (the `text` of every JSON Lines record, the items of one list)
 are also read as one stream with nothing between them, because a terminal or a
 logger cuts text anywhere, so a token cut mid-token between two records is
-masked, also when its first piece is long enough to match by itself (personal
-data is not looked for this way); packets read the output events of an
+masked, also when its first piece is long enough to match by itself or the
+piece before it ends in a letter or digit (`build ok` then `ghp_...`: a token
+without spaces is also looked for from the start of each piece); personal
+data is not looked for this way; packets read the output events of an
 asciinema recording (`.cast`) as one stream too. A stream is read as it was
 and again after each string's own secrets are replaced. Where a match crosses
 strings, the part in each is replaced, and a string a match runs into also
@@ -244,7 +246,8 @@ The secret shapes:
   prefixes and `AKIA` in any case; `ASIA` in capitals only);
 - private key blocks, the body included (also one cut off inside its `BEGIN`
   line), and the tail of one whose `BEGIN` line was cut off (base64 lines up
-  to `-----END ... PRIVATE KEY-----`);
+  to `-----END ... PRIVATE KEY-----`), the `BEGIN` and `END` lines in any case
+  (`-----begin rsa private key-----`);
 - `NAME: value` and `NAME=value` where the name is `password`, `passwd`,
   `secret`, `token` or an API key, or holds one of those words, an access key,
   a private key or `credential` as a part of it (`AWS_SECRET_ACCESS_KEY=...`,
@@ -254,7 +257,19 @@ The secret shapes:
   `url`, `uri`, `endpoint`, `expires`, `expires_in`, `name`, `length` or
   `limit`, as `token_type=bearer`). A quoted value goes whole, also when an
   earlier shape already replaced its first word (`password: "Bearer abc
-  rest"` becomes `password: "<redacted>"`).
+  rest"` becomes `password: "<redacted>"`), and so does what is glued to its
+  closing quote. An unquoted value runs to whitespace, a double quote, `<` or
+  `>` (after `=` also `&`): a `#`, `%`, `'`, `,`, `;` or `}` inside it does not
+  end it (`password=Summer#2024...`, `password: hunter2}...`). The same holds
+  for a URL or form parameter with such a name (`?access_token=...`,
+  `-d "user=a&password=..."`), and for escaped JSON inside a string
+  (`\"password\": \"...\"`).
+
+Every shape is matched on the text as it was, not only after the shapes
+before it replaced their part, so an earlier replacement cannot stop a later
+shape short; where two shapes overlap, the larger part goes. The first
+version's rules (its `redact()` and, for review packets, its stricter pass)
+also run, so nothing it hid comes through.
 
 Keys named like a secret (`password`, `token`, `cookie`, `authorization`, API
 keys) are replaced whatever their value, and so is the value of a `{name,

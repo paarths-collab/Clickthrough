@@ -78,6 +78,7 @@ slow test_ct_parallel
 slow test_ct_probe
 slow test_ct_record
 slow test_ct_redaction_corpus
+slow test_ct_redaction_never_worse
 slow test_ct_repeat
 slow test_ct_review
 slow test_ct_review_gate
