@@ -870,6 +870,15 @@ spread over several lines; use `--redact-pattern` for those. It copies only
 `.json`, `.jsonl`, `.txt`, `.log` and `.md` files: screenshots, recordings, traces
 and report pages stay private. It never overwrites an existing file.
 
+The patterns are the ones listed in
+[retention.md](retention.md#redaction-of-shared-text) (bearer, Basic and
+Digest credentials, `Authorization` and cookie headers, passwords in URLs,
+OAuth and signature parameters, JWTs, vendor keys and private key blocks).
+Export also masks email addresses and phone numbers as `<redacted email>` and
+`<redacted phone>`; `--keep-personal-data` leaves them. After redaction the
+output is searched again with the same patterns, and the export is refused
+(nothing is written) if one still matches.
+
 Each flow in a summary names the receipt its registry entry points to (`receipt`),
 so `--compare` also lists, under `assertion_changes`, every flow in both
 summaries whose receipt changed and whose run observed something different:

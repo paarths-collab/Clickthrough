@@ -23,7 +23,7 @@ import subprocess
 import sys
 import uuid
 import yaml
-from ct_core import (AGENT_REPORTED, CAPTURE_TYPES, SECRET_KEY, atomic_json, digest, identity, load_review, local_file, redact,
+from ct_core import (AGENT_REPORTED, CAPTURE_TYPES, atomic_json, digest, identity, load_review, local_file, redact,
                      review_record_hash, review_shape_problem)
 
 HERE = Path(__file__).resolve().parent
@@ -72,38 +72,12 @@ def fail(message):
     sys.exit('ct-review: ' + message)
 
 
-# A stricter pass than ct_core.redact, because a packet leaves the builder's hands.
-# Still pattern-based: it cannot recognise every secret (see docs/fresh-review.md).
-STRICT = [
-    # A whole private key block, body included (also an unterminated one).
-    (re.compile(r'-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|\Z)', re.S),
-     '<redacted private key>'),
-    # Credentials inside a URL: scheme://user:password@host
-    (re.compile(r'(?i)\b([a-z][a-z0-9+.\-]*://[^/\s:@]+:)[^/\s@]+@'), r'\1<redacted>@'),
-    # Header lines whose whole value is a credential, whatever the scheme. The name may be quoted, as in
-    # headers printed as JSON or a dict; the rest of the line goes.
-    (re.compile(r'''(?im)\b((?:proxy-)?authorization|(?:set-)?cookie)((?:\\*["'])?\s*:\s*)[^\r\n]+'''), r'\1\2<redacted>'),
-    # NAME=value or NAME: value where the name says it is a secret (AWS_SECRET_ACCESS_KEY=...).
-    (re.compile(r'''(?i)\b([\w.\-]*(?:secret|token|passw(?:or)?d|api[_\-]?key|access[_\-]?key|private[_\-]?key|credential)[\w.\-]*["']?\s*[=:]\s*)(?:"[^"]*"|'[^']*'|[^\s,;&"'<>]+)'''),
-     r'\1<redacted>'),
-]
-
-
-def strict(text):
-    for pattern, replacement in STRICT:
-        text = pattern.sub(replacement, text)
-    return text
-
-
 def scrub(value):
-    """ct_core.redact, a stricter text pass, and header-style {name: Authorization, value: ...} pairs (HAR files)."""
-    if isinstance(value, dict):
-        name = value.get('name')
-        hidden = isinstance(name, str) and SECRET_KEY.search(name)
-        return redact({k: '<redacted>' if hidden and k == 'value' else scrub(v) for k, v in value.items()})
-    if isinstance(value, list):
-        return [scrub(v) for v in value]
-    return redact(strict(value) if isinstance(value, str) else value)
+    """ct_core.redact with the packet's stricter pass (ct_core.STRICT_PATTERNS) and personal data masked,
+    because a packet leaves the builder's hands. The patterns are ct_core's, shared with ct.py export,
+    ct-summary, the dashboard and ct-trace. Still pattern-based: it cannot recognise every secret (see
+    docs/fresh-review.md)."""
+    return redact(value, personal=True, strict=True)
 
 
 def scrub_text(text, suffix):

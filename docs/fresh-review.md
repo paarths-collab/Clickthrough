@@ -62,6 +62,12 @@ listed by path and hash, and copied unredacted only with `--include-binaries`
 (a screenshot can show a secret; look before sharing). Redaction is
 pattern-based; it can miss a secret it has no pattern for.
 
+All of these patterns live in `ct_core` and are the ones `ct.py export`,
+`ct-summary.py`, the dashboard and the ct-trace `secrets` rule use (see
+[retention.md](retention.md#redaction-of-shared-text) for the list); the
+packet adds only the stricter pass. Email addresses and phone numbers in
+packet text are masked too (`<redacted email>`, `<redacted phone>`).
+
 Every copy is placed by the source file's real project-relative path under
 `sources/` or `artifacts/`, never by the path text in the registry, so a path
 with `..` cannot write outside the packet or over a product file; a copy
