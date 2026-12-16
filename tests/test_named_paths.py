@@ -4,7 +4,6 @@ ct-github compares with HEAD is the file the gate reads. Each tricky path below 
 the kernel, and they must agree."""
 import importlib.util
 import os
-import subprocess
 import sys
 import tempfile
 import unittest
