@@ -57,7 +57,10 @@ for packets: whole private key blocks, passwords in URLs
 printed as JSON or a dict, and the rest of that line goes), and
 `NAME=value` / `NAME: value` where the name contains secret, token,
 password, api key, access key, private key or credential
-(`AWS_SECRET_ACCESS_KEY=...`). Binary artifacts are
+(`AWS_SECRET_ACCESS_KEY=...`). JSON, JSON Lines and `.har` files are also
+read as a whole, so a secret split across their strings is masked, and the
+output events of a `.cast` recording are read as one stream (a token the
+terminal cut into two events is still one token). Binary artifacts are
 listed by path and hash, and copied unredacted only with `--include-binaries`
 (a screenshot can show a secret; look before sharing). Redaction is
 pattern-based; it can miss a secret it has no pattern for.

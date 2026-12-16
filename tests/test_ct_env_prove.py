@@ -15,7 +15,7 @@ from _env_recipe import CREDENTIALS, EXAMPLE, ROOT, Recipe  # noqa: E402
 from _support import scaled  # noqa: E402
 
 sys.path.insert(0, str(ROOT / 'scripts'))
-from ct_env_run import recipe_digest  # noqa: E402
+from ct_env_run import recipe_digest, scrub  # noqa: E402
 
 
 class ProveTest(unittest.TestCase):
@@ -182,6 +182,26 @@ class ProveTest(unittest.TestCase):
         self.assertEqual(proof['properties']['starts'], 'no')
         self.assertFalse(proof['recipe_checks_passed'])
         self.assert_stopped()
+
+
+class ScrubTest(unittest.TestCase):
+    def test_a_longer_value_is_replaced_before_a_shorter_one_inside_it(self):
+        # sweep N30: in declaration order the user name went first and left the rest of the token in clear.
+        import types
+        values = {'CT_DB_USER': 'app1', 'CT_SERVICE_TOKEN': 'app1-7f3k9q2m8x4v'}
+        old = {k: os.environ.get(k) for k in values}
+        os.environ.update(values)
+        try:
+            for order in (['CT_DB_USER', 'CT_SERVICE_TOKEN'], ['CT_SERVICE_TOKEN', 'CT_DB_USER']):
+                with self.subTest(order=order):
+                    out = scrub(types.SimpleNamespace(run={'env': order}), 'seed failed: token app1-7f3k9q2m8x4v rejected')
+                    self.assertEqual(out, 'seed failed: token <value of CT_SERVICE_TOKEN> rejected')
+        finally:
+            for k, v in old.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
 
 
 class DigestTest(unittest.TestCase):

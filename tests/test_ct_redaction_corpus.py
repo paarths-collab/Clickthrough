@@ -10,7 +10,9 @@ local URLs, versions and file names must come through unchanged.
 BYPASSES and PERSONAL_BYPASSES are the shapes a review of the first version got past every one of those
 places (a secret split by a zero-width character, a header inside a quoted curl argument, header tuples,
 HAR pairs with the value first or inside escaped JSON, ...); KEEP also holds the ordinary text that
-version masked (port lists, "the bearer of bad news", "?state=empty", ...).
+version masked (port lists, "?state=empty", ...). BYPASSES_2 and the split-text tests hold what a review
+of the second version got past (a Bearer token that looks like a word, keys split across JSON values or
+terminal output events, Python-repr HAR pairs, encoded URL passwords, ...).
 """
 import hashlib
 import html
@@ -31,7 +33,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / 'tests'))
 sys.path.insert(0, str(ROOT / 'scripts'))
 import test_ct_lifecycle  # noqa: E402  (its minimal valid READY project, for the dashboard)
-from ct_core import personal_found, redact, secret_found, unredacted  # noqa: E402
+from ct_core import personal_found, redact, redact_document, secret_found, unredacted  # noqa: E402
 
 CT = str(ROOT / 'scripts/ct.py')
 TRACE = str(ROOT / 'scripts/ct-trace.py')
@@ -119,6 +121,33 @@ BYPASSES = [
     ('password assignment', 'login with password=hunt3rplanted', 'hunt3rplanted'),
     ('password in json text', '{"password": "hunt3rjson"}', 'hunt3rjson'),
 ]
+# What a review of the second version got past. A Bearer token is redacted whatever it looks like, as before
+# the shared patterns (baf4a28: Bearer\s+ and any token), and so is any Authorization header value.
+BYPASSES_2 = [
+    ('lowercase bearer in a header', 'Authorization: Bearer lowercasetokenplanted', 'lowercasetokenplanted'),
+    ('hyphenated bearer', 'Authorization: Bearer my-test-tokenplanted', 'my-test-tokenplanted'),
+    ('short bearer', 'sent Bearer secretpl', 'secretpl'),
+    ('bearer on the next line', 'Authorization:\nBearer nextl1neb3arer', 'nextl1neb3arer'),
+    ('any authorization value', 'Authorization: lowercaseauthplanted', 'lowercaseauthplanted'),
+    ('url-encoded bearer parameter', 'Authorization=Bearer%20enc0dedb3arer42', 'enc0dedb3arer42'),
+    ('cookie value alone', 'Cookie: c00kieal0neplanted42', 'c00kieal0neplanted42'),
+    ('har pair as a python repr', "[{'name': 'Cookie', 'value': 'sid=pyr3prc00kie'}]", 'pyr3prc00kie'),
+    ('har authorization as a python repr', "{'name':'authorization','value':'Token pyr3prauth'}", 'pyr3prauth'),
+    ('curl cookie option', "curl -b 'sessionid=curlbc00kie42' https://app.test/", 'curlbc00kie42'),
+    ('curl long cookie option', 'curl --cookie "sid=curlcookieopt42" https://app.test/', 'curlcookieopt42'),
+    ('json-escaped url password', '{"url":"https:\\/\\/admin:esc4pedpw42@db.example.com\\/x"}', 'esc4pedpw42'),
+    ('percent-encoded url password', 'next=https%3A%2F%2Fadmin%3Apct3ncpw42%40db.example.com%2Fx', 'pct3ncpw42'),
+    ('url password holding an @', 'https://admin:p4ss@w0rdpl4nted@db.example.com/x', 'w0rdpl4nted'),
+    ('url password after a port-like number', 'https://admin:12345/s3cretpathpw@db.example.com/x', 's3cretpathpw'),
+    ('jwt with an empty payload', 'id eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.e30.e30s1gplanted42', 'e30s1gplanted42'),
+    ('jwt after a dash', 'x-eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJkYXNoIn0.d4shjwtsig', 'eyJzdWIiOiJkYXNoIn0'),
+    ('lowercase oauth code', 'https://app.test/cb?code=lowercaseplant&state=xyz', 'lowercaseplant'),
+    # NAME=value where the name holds a secret word as a part (sweep: key=value forms).
+    ('secret environment assignment', 'AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMIplanted42', 'wJalrXUtnFEMIplanted42'),
+    ('spaced token assignment', 'access_token = acc3ssspaced42', 'acc3ssspaced42'),
+    ('compound secret name', 'GITHUB_TOKEN=gh4ctionsplanted', 'gh4ctionsplanted'),
+]
+BYPASSES += BYPASSES_2
 SECRETS += BYPASSES
 PERSONAL = [
     ('email', 'contact jane.planted@example.com today', 'jane.planted'),
@@ -153,14 +182,27 @@ KEEP = [
     'Basic Authentication1 test',
     'flow digest sha256=abc123def',
     'the digest algorithm=sha256',
-    'The bearer of bad news',
     'class sk-spinner-double-bounce',
     'team AsiaPacificSalesTeam',
     'see /items?state=empty and /list#state=closed and /q?key=value',
     'vite served http://localhost:5173/@fs/app/main.ts',
-    'Authorization: only admins can delete',
     'Cookie: banner shown',
+    # Ordinary text the second version masked as a phone number or an email address.
+    'diff +1234 -5678 lines',
+    'tests: +12 -3 (100 total)',
+    'ran lines 120-130-140',
+    'order id 1234-5678-9012',
+    'build 2026.1211.0001',
+    'timestamp +1700000000',
+    'icons logo@2X.PNG and icon@3x.avif',
+    'http://localhost:3000?next=/home',
+    'ws://localhost:8080?next=/a@b',
+    'token_type=bearer&expires_in=3600',
+    'max_tokens=500 temperature=0.7',
 ]
+# Prose the patterns redact on purpose: the word Bearer is followed by its token, and an Authorization
+# header's value is a credential whatever it looks like.
+REDACTED_PROSE = ['The bearer of bad news', 'Authorization: only admins can delete']
 
 
 def plain_markdown(text):
@@ -193,6 +235,12 @@ class CoreTest(unittest.TestCase):
             with self.subTest(text):
                 self.assertEqual(redact(text, personal=True), text)
                 self.assertFalse(secret_found(text) or personal_found(text), text)
+
+    def test_bearer_and_authorization_values_are_redacted_whatever_they_look_like(self):
+        for text in REDACTED_PROSE:
+            with self.subTest(text):
+                self.assertNotEqual(redact(text), text)
+                self.assertTrue(secret_found(text))
 
     def test_dict_keys_are_redacted(self):
         data = {'https://app.test/cb?code=k3yc0de42xyz': 1, 'jane.planted@example.com': {'Bearer k3yb3arer42x': 2},
@@ -352,8 +400,10 @@ class ReviewPacketTest(unittest.TestCase):
         self.assertNotIn('k3yb3arer42x', out)
 
     def test_ordinary_text_is_kept(self):
-        # The packet's stricter pass takes any Authorization or Cookie value, so those two lines go.
-        for text in KEEP[:-2]:
+        # The packet's stricter pass takes any Cookie value and any value of a name holding 'token', so
+        # those lines go.
+        strict_takes = ('Cookie: banner shown', 'token_type=bearer&expires_in=3600', 'max_tokens=500 temperature=0.7')
+        for text in [t for t in KEEP if t not in strict_takes]:
             with self.subTest(text):
                 self.assertEqual(CR.scrub_text(text, '.log'), text)
 
@@ -501,6 +551,95 @@ class DashboardTest(unittest.TestCase):
         self.assertIn('cookie leak', page)
         for leak in ('f1nd1ngb3arer42', 't1tlec00kie42', 'wh3rec0de42xyz', 'jane.r3ason', 'r3asonStripe42', 'Exp3ctExp3ct'):
             self.assertNotIn(leak, page)
+
+
+PEM_LINES = ['-----BEGIN PRIVATE KEY-----', 'MIIEvQIBADANBgkqhkiG9w0BAQEFAASCsplitpemone42',
+             'spl1tpemtwoABCDEFGHIJKLMNOPQRSTUV', '-----END PRIVATE KEY-----']
+
+
+class SplitTextTest(unittest.TestCase):
+    """A secret split across several strings: a key printed one line per JSON value, a token cut between two
+    terminal output events, a header and its value as two list items."""
+
+    def export(self, root, *args):
+        return subprocess.run([sys.executable, CT, '--project', str(root), 'export', *args], cwd=root, text=True,
+                              capture_output=True, timeout=60)
+
+    def test_private_key_one_line_per_json_value_is_exported_redacted(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / 'console.jsonl').write_text(
+                ''.join(json.dumps({'type': 'console', 'text': line}) + '\n' for line in PEM_LINES + ['after']))
+            (Path(tmp) / 'lines.json').write_text(json.dumps({'stdout_lines': PEM_LINES, 'rc': 0}))
+            for name in ('console.jsonl', 'lines.json'):
+                with self.subTest(name):
+                    out = self.export(tmp, name, '--out', 'out-' + name)
+                    self.assertEqual(out.returncode, 0, out.stderr)
+                    made = (Path(tmp) / ('out-' + name)).read_text()
+                    self.assertNotIn('splitpemone42', made)
+                    self.assertNotIn('spl1tpemtwo', made)
+            self.assertIn('after', (Path(tmp) / 'out-console.jsonl').read_text())
+
+    def test_header_name_and_value_as_list_items_are_exported_redacted(self):
+        # Node's rawHeaders and [[name, value]] lists: once refused as 'secret signature remains'.
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / 'raw.json').write_text(json.dumps({
+                'rawHeaders': ['Host', 'app.test', 'Cookie', 'sessionid=r4wc00kie42'],
+                'headers': [['Authorization', 'Token r4wt0ken42'], ['Accept', 'text/html']]}))
+            out = self.export(tmp, 'raw.json', '--out', 'out.json')
+            self.assertEqual(out.returncode, 0, out.stderr)
+            made = json.loads((Path(tmp) / 'out.json').read_text())
+            self.assertEqual(made['rawHeaders'], ['Host', 'app.test', 'Cookie', '<redacted>'])
+            self.assertEqual(made['headers'], [['Authorization', '<redacted>'], ['Accept', 'text/html']])
+
+    def test_upper_case_json_suffix_is_redacted_as_json(self):
+        # sweep N29: .JSON / .JSONL were exported as text, skipping key-based and --redact-key redaction.
+        with tempfile.TemporaryDirectory() as tmp:
+            # Names only key-based redaction knows (ct_core.SECRET_KEY); no text pattern matches them.
+            (Path(tmp) / 'req.JSON').write_text(json.dumps({'authorization_v2': 'plainuppercase42', 'email': 'pl4in',
+                                                             'note': 'ok'}))
+            (Path(tmp) / 'req.JSONL').write_text(json.dumps({'my_cookie_jar': 'plainuppercookie42'}) + '\n')
+            for name in ('req.JSON', 'req.JSONL'):
+                with self.subTest(name):
+                    out = self.export(tmp, name, '--out', 'out-' + name + '.txt', '--redact-key', 'email')
+                    self.assertEqual(out.returncode, 0, out.stderr)
+                    made = (Path(tmp) / ('out-' + name + '.txt')).read_text()
+                    self.assertNotIn('plainupper', made)
+                    self.assertNotIn('pl4in', made)
+
+    def test_review_packet_reads_cast_output_as_one_stream_and_json_lines_together(self):
+        token = 'ghp_' + 'Str3amSpl1t' * 4
+        cast = json.dumps({'version': 2, 'width': 80, 'height': 24}) + '\n' + json.dumps(
+            [0.1, 'o', '$ export GH=' + token[:12]]) + '\n' + json.dumps([0.2, 'o', token[12:] + '\r\n']) + '\n' \
+            + json.dumps([0.3, 'o', 'done\r\n']) + '\n'
+        out = CR.scrub_text(cast, '.cast')
+        self.assertNotIn('Str3amSpl1t', out)
+        self.assertIn('done', out)
+        self.assertEqual(json.loads(out.splitlines()[0]), {'version': 2, 'width': 80, 'height': 24})
+        jsonl = ''.join(json.dumps({'text': line}) + '\n' for line in PEM_LINES)
+        for suffix in ('.jsonl', '.cast'):
+            self.assertNotIn('spl1tpemtwo', CR.scrub_text(jsonl, suffix))
+        self.assertNotIn('spl1tpemtwo', CR.scrub_text(json.dumps({'lines': PEM_LINES}), '.json'))
+
+    def test_bearer_split_from_its_token_across_values(self):
+        out = redact_document({'a': ['Authorization:', 'Bearer', 'spl1tbearer42'], 'b': 'kept'})
+        self.assertNotIn('spl1tbearer42', json.dumps(out))
+        self.assertEqual(out['b'], 'kept')
+
+    def test_key_cut_inside_its_begin_line(self):
+        text = '-----BEGIN PRIVATE KEY\nMIIEcutheaderpem42abcdef'
+        self.assertNotIn('cutheaderpem42', redact(text))
+        self.assertTrue(secret_found(text))
+
+
+class DashboardMapTest(unittest.TestCase):
+    def test_map_labels_are_redacted_before_they_are_shortened(self):
+        # The flow map shortens titles to 38 characters; shortened first, a JWT lost its pattern and its
+        # start (header and part of the payload, which may hold an email) showed.
+        dashboard = load('ct_dashboard_corpus', DASHBOARD)
+        title = 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJqYW5lQGV4YW1wbGUuY29tIn0.sig'
+        shown = dashboard.safe(dashboard.clip(title, 38))
+        self.assertNotIn('eyJzdWIi', shown)
+        self.assertNotIn('ghp_Cl1p', dashboard.safe(dashboard.clip('token ghp_' + 'Cl1p' * 10, 20)))
 
 
 if __name__ == '__main__':

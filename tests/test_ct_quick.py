@@ -592,6 +592,24 @@ class AccessibilityTests(unittest.TestCase):
                     quick.run_axe(Page(answer), 'VENDORED-AXE-SOURCE', Path(tmp), 2, 'serious', [])
                 self.assertIn('not checked', str(caught.exception))
 
+    def test_a_value_env_secret_in_the_page_address_is_not_recorded(self):
+        # sweep N13 (value_env secret in the accessibility page_url and frame warning): a form sent with GET
+        # puts the typed value in the address, which went into step-N-axe.json, the summary and the warning.
+        class Page:
+            url = 'http://127.0.0.1:1/welcome?user=ann&pw=S3cr3tPw42&pwd=S3cr3t'
+
+            def evaluate(self, expression, arg=None):
+                return {'version': quick.AXE_VERSION, 'violations': [], 'incomplete': [], 'frames': 2}
+
+        secrets = {'CT_SHORT': 'S3cr3t', 'CT_TEST_PW': 'S3cr3tPw42'}
+        with tempfile.TemporaryDirectory() as tmp:
+            results = []
+            quick.run_axe(Page(), 'VENDORED-AXE-SOURCE', Path(tmp), 3, 'serious', results, secrets)
+            written = (Path(tmp) / 'step-3-axe.json').read_text() + json.dumps(results) + quick.frame_warning(results[0])
+            self.assertNotIn('S3cr3t', written)
+            self.assertIn('pw=<value of CT_TEST_PW>', written)
+            self.assertIn('pwd=<value of CT_SHORT>', written)
+
     @unittest.skipUnless(shutil.which('node'), 'node is not installed')
     def test_axe_script_runs_only_the_injected_copy(self):
         fake = ('!function i(window){var axe=axe||{};axe.version="%s";axe.run=async function(){'

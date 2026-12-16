@@ -1,4 +1,5 @@
 """Shared local artifact, identity and privacy helpers. No network calls."""
+import bisect
 import contextlib
 import fnmatch
 import hashlib
@@ -84,48 +85,55 @@ SECRET_KEY = re.compile(r'password|passwd|secret|token|authorization|cookie|api[
 # unknown shape passes.
 _TC = r'[\w.~+/=-]'
 _TOKENISH = rf'(?={_TC}*(?:[0-9+/=]|[a-z]{_TC}*[A-Z])){_TC}{{8,}}'  # a credential, not a word
-# A bearer token: a digit or symbol, mixed case, or 16 characters ("the bearer of bad news" is not one).
-_BEARER = rf'(?={_TC}*(?:[0-9+/=]|[a-z]{_TC}*[A-Z])|{_TC}{{16}}){_TC}{{6,}}'
 # Basic credentials are base64 ("user:password"): whole 4-character groups, a digit, symbol or mixed case.
 _BASE64 = (r'(?=[A-Za-z0-9+/]*(?:[0-9+/]|[a-z][A-Za-z0-9+/]*[A-Z]))(?:[A-Za-z0-9+/]{4}){2,}'
            r'(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?(?![\w+/=-]|\.\w)')
 _DIGEST_PARAM = r'[\w-]+=(?:"[^"\r\n]*"|[^\s,"]+)'
-_PAIR_NAME = r'[^"\\\r\n]*(?:password|passwd|secret|token|authorization|cookie|api[-_]?key)[^"\\\r\n]*'
+_PAIR_WORDS = r'(?:password|passwd|secret|token|authorization|cookie|api[-_]?key)'
 _HEADER = r'(?:proxy-)?authorization|set-cookie|cookie'
+_HEADER_NAME = re.compile(r'(?i:' + _HEADER + r')')
 # Quoted values: (quote, body up to the closing quote). `\"` is a quote inside escaped JSON text.
 _QUOTED = (('"', r'(?:[^"\\\r\n]|\\.)+'), ("'", r"(?:[^'\\\r\n]|\\.)+"), (r'\\"', r'(?:[^"\\\r\n]|\\[^"\r\n])+'))
 # URL and form parameters. The separator may be URL-encoded (a redirect inside a redirect) or absent at the
 # start of a form body ("code=...&grant_type=..."); `code`, `state`, `sig`, `key` and `auth` count only
-# with a credential-like value, so "?state=empty" or "?key=value" stay.
+# with a credential-like value (a digit, mixed case or 10 characters), so "?state=empty" or "?key=value" stay.
 _PSEP = r'(?:(?<![^\s"\'(])|[?&#;]|%(?:25)?(?:3F|26|23|3B))'
 _PEQ = r'(?:=|%(?:25)?3D)'
 _PVAL = r'(?:[^&\s"\'<>#%]|%(?!(?:25)*2[36])[0-9A-Fa-f]{2})+'
-_PSTRONG = (r'access_token|refresh_token|id_token|session_token|token|client_secret|secret|password|passwd|'
+_PSTRONG = (r'authorization|access_token|refresh_token|id_token|session_token|token|client_secret|secret|password|passwd|'
             r'api_key|apikey|signature|oauth_token|oauth_verifier|oauth_signature|x-amz-signature|'
             r'x-amz-credential|x-amz-security-token|x-goog-signature|x-goog-credential')
 _PWEAK = r'code|state|sig|key|auth'
-_PCRED = r'(?=[\w.~+/=%-]{6})(?=[\w.~+/=%-]*(?:\d|[a-z][\w.~+/=%-]*[A-Z])|[\w.~+/=%-]{16})'
+_UPW = r'[^\s@<>"\'/?#]'  # a character of a URL password
+_PCRED = r'(?=[\w.~+/=%-]{6})(?=[\w.~+/=%-]*(?:\d|[a-z][\w.~+/=%-]*[A-Z])|[\w.~+/=%-]{10})'
 
 
 def _header_lines():
-    """Cookie / Set-Cookie with a name=value pair and Authorization with a credential-like value, as a
-    header line or inside a quoted argument (curl -H "Cookie: ..."): the value ends at that quote."""
-    guards = (('cookie header', r'(?:set-)?cookie', r'(?=["\']?[^\s=;,"\']+=)'),
-              ('authorization header', r'(?:proxy-)?authorization', r'(?=(?:[A-Za-z][\w-]*\s+)?' + _TOKENISH + ')'))
+    """Cookie / Set-Cookie with a name=value pair or a credential-like value, and Authorization with any
+    value, as a header line or inside a quoted argument (curl -H "Cookie: ..."): the value ends at that
+    quote. Also curl's own cookie option (-b / --cookie "name=value")."""
+    guards = (('cookie header', r'(?:set-)?cookie', r'(?=["\']?[^\s=;,"\']+=|' + _TOKENISH + ')'),
+              ('authorization header', r'(?:proxy-)?authorization', r'(?=\S)'))
     for name, header, guard in guards:
         head = r'(' + header + r'\s*:\s*)'
-        yield name, r'(?i:(?<=")' + head + r')(?!<redacted)' + guard + r'(?:\\.|[^"\\\r\n])+', r'\1<redacted>'
-        yield name, r"(?i:(?<=')" + head + r")(?!<redacted)" + guard + r"(?:\\.|[^'\\\r\n])+", r'\1<redacted>'
+        done = r'(?!(?:\\[nrt])*<redacted)'  # an escaped line break may sit before an earlier replacement
+        yield name, r'(?i:(?<=")' + head + r')' + done + guard + r'(?:\\.|[^"\\\r\n])+', r'\1<redacted>'
+        yield name, r"(?i:(?<=')" + head + r")" + done + guard + r"(?:\\.|[^'\\\r\n])+", r'\1<redacted>'
         yield name, r'(?i:(?<![\w"\'-])' + head + r')(?!<redacted)' + guard + r'[^\r\n]+', r'\1<redacted>'
+    option = r'((?<![\w-])(?:-b|--cookie)(?:[ \t]+|=)'
+    for quote, body in _QUOTED[:2]:
+        yield 'curl cookie', option + quote + r')(?!<redacted)(?=[^\s=;' + quote + r']+=)' + body, r'\1<redacted>'
+    yield 'curl cookie', option + r')(?!<redacted)(?=[^\s=;"\']+=)[^\s"\']+', r'\1<redacted>'
 
 
 def _quoted_pairs():
     """Headers and HAR pairs printed as data: {"Cookie": "..."}, ('cookie', '...') tuples (httpx,
-    requests), {"name": "Cookie", "value": "..."} in either order (at most 256 characters apart, so a
+    requests), {"name": "Cookie", "value": "..."} in either order, also single-quoted (a Python repr) (at most 256 characters apart, so a
     long text costs linear time), also inside escaped JSON."""
-    for quote, body in (_QUOTED[0], _QUOTED[2]):
+    for quote, body in _QUOTED:
         q = quote
-        name = q + r'name' + q + r'\s*:\s*' + q + _PAIR_NAME + q
+        other = r'[^' + quote[-1] + r'\\\r\n]*'
+        name = q + r'name' + q + r'\s*:\s*' + q + other + _PAIR_WORDS + other + q
         value = q + r'value' + q + r'\s*:\s*' + q
         yield 'header pair', r'(?i:(' + name + r'[^{}]{0,256}?' + value + r'))(?!<redacted)' + body, r'\1<redacted>'
         yield ('header pair', r'(?i:(' + value + r'))(?!<redacted)' + body + r'(?=(?i:' + q + r'[^{}]{0,256}?' + name + r'))',
@@ -139,8 +147,8 @@ def _quoted_pairs():
 
 
 SECRET_PATTERNS = tuple((name, re.compile(pattern), replacement) for name, pattern, replacement in (
-    # A whole private key block, body included (also one that is cut off).
-    ('private key', r'-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----(?s:.*?)'
+    # A whole private key block, body included (also one that is cut off, even inside its BEGIN line).
+    ('private key', r'-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?(?:-----)?(?s:.*?)'
                     r'(?:-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|\Z)', '<redacted private key>'),
     # The tail of one whose BEGIN line was cut off (a truncated log): base64 lines up to the END line.
     # Bounded and possessive, so a long base64 text without an END line costs linear time.
@@ -148,7 +156,8 @@ SECRET_PATTERNS = tuple((name, re.compile(pattern), replacement) for name, patte
                     r'-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----', '<redacted private key>'),
     # Authorization schemes wherever they appear, scheme and value on one line (before the header lines,
     # so a Digest header loses its quoted parameters too).
-    ('bearer token', r'(?i:(?<![a-z])bearer)[ \t]+(?!<redacted)' + _BEARER, '<redacted>'),
+    # Bearer and any token after it, on the same line or the next, also URL-encoded (Bearer%20...).
+    ('bearer token', r'(?i:bearer)(?:\s+|%20|\+)(?!<redacted)[\w.~+/=-]+', '<redacted>'),
     ('basic credentials', r'(?i:(?<![a-z])basic)[ \t]+' + _BASE64, '<redacted>'),
     ('digest credentials', r'(?i:(?<![a-z])digest)[ \t]+(?=(?:' + _DIGEST_PARAM + r'\s*,\s*)*'
                            r'(?i:username|response|nonce|cnonce|realm|opaque)=)(?:' + _DIGEST_PARAM + r'(?:\s*,\s*)?)+',
@@ -156,19 +165,25 @@ SECRET_PATTERNS = tuple((name, re.compile(pattern), replacement) for name, patte
     *_quoted_pairs(),
     *_header_lines(),
     # Credentials in a URL: scheme://user:password@host keeps the user (which may be empty) and the host.
-    # The password may hold a '/'; a port and a path (http://localhost:5173/@fs/...) are not one.
-    ('url password', r'(?i:\b([a-z][a-z0-9+.-]*://[^/\s:@<>"\']*:))(?!<redacted)(?!\d{1,5}/)[^\s@<>"\']+@',
-     r'\1<redacted>@'),
+    # The password runs to the last '@' and may hold a '/' before it; a port and a path
+    # (http://localhost:5173/@fs/..., http://localhost:3000?email=a@b.com) are not one unless the '@' is
+    # followed by a host name with a dot. JSON-escaped slashes (https:\/\/) count, and so does a
+    # percent-encoded URL inside a parameter (https%3A%2F%2Fuser%3Apassword%40host).
+    ('url password', r'(?i:\b([a-z][a-z0-9+.-]{0,31}:(?:\\?/){2}(?!\[)[^/\s:@<>"\']*:))(?!<redacted)'
+                     r'(?!\d{1,5}/(?!' + _UPW + r'*@[\w-]+\.))(?:' + _UPW + r'|@(?=' + _UPW + r'*@)|/(?=' + _UPW
+                     + r'*@))+@', r'\1<redacted>@'),
+    ('url password', r'(?i:\b([a-z][a-z0-9+.-]{0,31}%3A%2F%2F(?:(?!%3A|%40|%2F)[^\s&"\'<>@/])*%3A))(?!<redacted)'
+                     r'(?:(?!%40|%2F|%3F|%23)[^\s&"\'<>@/])+(?=%40)', r'\1<redacted>'),
     # Secrets in a query string, fragment or form body: OAuth codes and state, signatures, tokens.
     ('url parameter', r'(?i:(' + _PSEP + r'(?:' + _PSTRONG + r')' + _PEQ + r'))(?!<redacted)' + _PVAL, r'\1<redacted>'),
     ('url parameter', r'(?i:(' + _PSEP + r'(?:' + _PWEAK + r')' + _PEQ + r'))(?!<redacted)' + _PCRED + _PVAL,
      r'\1<redacted>'),
     # A JSON Web Token: three base64url segments, the first a JSON header.
-    ('jwt', r'(?<![A-Za-z0-9-])eyJ[\w-]{6,}\.[\w-]{6,}\.[\w-]*', '<redacted>'),
+    ('jwt', r'(?<![A-Za-z0-9])eyJ[\w-]{6,}\.[\w-]{2,}\.[\w-]*', '<redacted>'),
     # Vendor key shapes (case as issued): OpenAI/Anthropic, Stripe, Slack, GitHub, AWS. A key may be glued
     # to a word by an underscore (key_sk_live_...), so only a letter or digit before it stops a match. An
     # `sk-` key has a digit or capital, or is one unbroken run: "sk-spinner-double-bounce" is a CSS class.
-    ('vendor key', r'(?<![A-Za-z0-9])(?:sk-(?:(?=[\w-]*[0-9A-Z])[\w-]{16,}|[A-Za-z0-9]{20,})|[sr]k_(?:live|test)_[A-Za-z0-9]{8,}|'
+    ('vendor key', r'(?<![A-Za-z0-9])(?:sk-(?:(?=[\w-]*[0-9A-Z])[\w-]{16,}|[A-Za-z0-9]{20,})|[sr]k_(?:live|test)_\w{8,}|'
                    r'whsec_[A-Za-z0-9]{16,}|xox[abeposr]-[A-Za-z0-9-]{8,}|xoxe\.xox[a-z]-[A-Za-z0-9-]{8,}|'
                    r'gh[pousr]_[A-Za-z0-9]{20,}|github_pat_\w{20,}|(?:AKIA|ASIA)[A-Z0-9]{16})(?![A-Za-z0-9])',
      '<redacted>'),
@@ -176,23 +191,36 @@ SECRET_PATTERNS = tuple((name, re.compile(pattern), replacement) for name, patte
     ('secret assignment', r'''(?i:((?:["']?)(?:password|passwd|secret|token|api[_-]?key)(?:["']?)\s*:\s*))'''
                           r'''(?!"?<redacted)(?:"[^"]+"|'[^']+'|[^,\s}"']+)''', r'\1"<redacted>"'),
     ('secret assignment', r'(?i:((?:password|secret|token|api[_-]?key)=))(?!<redacted)[^&\s"<>]+', r'\1<redacted>'),
+    # The same where the name only holds the word as a part (AWS_SECRET_ACCESS_KEY=..., access_token = ...,
+    # "client_secret": ...), spaces allowed around the sign. A number alone (max_tokens=500) is not a secret,
+    # and neither is a name that describes one (token_type, token_count, token_url, secret_name, ...).
+    ('secret assignment', r'''(?i:((?<![\w.-])[\w.-]{0,64}(?<![A-Za-z0-9])(?:password|passwd|secret|token|api[_-]?key|'''
+                          r'''access[_-]?key|private[_-]?key|credentials?)(?![A-Za-z0-9])[\w.-]{0,64}'''
+                          r'''(?<![_.-]type)(?<![_.-]count)(?<![_.-]hint)(?<![_.-]url)(?<![_.-]uri)(?<![_.-]endpoint)'''
+                          r'''(?<![_.-]expires)(?<![_.-]expires_in)(?<![_.-]name)(?<![_.-]length)(?<![_.-]limit)'''
+                          r'''["']?[ \t]*[=:][ \t]*))'''
+                          r'''(?!["']?<redacted)(?![-+]?\d+(?:\.\d+)?(?![\w.~+/=-]))(?:"[^"\r\n]+"|'[^'\r\n]+'|[^&\s,;}"'<>]+)''',
+     r'\1<redacted>'),
 ))
 SECRET_TEXT = re.compile('|'.join(f'(?:{pattern.pattern})' for _, pattern, _ in SECRET_PATTERNS))
 # Personal data, masked in what leaves the machine (ct.py export, ct-summary, the dashboard, the review
 # packet) and checked by ct-trace `personal: true`. Receipts and other local records keep it. A phone
-# number needs a shape a run of numbers does not have (a leading +, an area code in brackets, dashes or
-# dots) or a word that says it is one (call, phone, tel:), so "ports 8080 3000 5000" stays.
+# number needs a shape a run of numbers does not have (a leading + with separated groups or 11 to 15
+# digits, an area code in brackets, 3-3-4 digits with dashes or dots) or a word that says it is one
+# (call, phone, tel:), so "ports 8080 3000 5000", "diff +1234 -5678", "1234-5678-9012" and
+# "build 2026.1211.0001" stay.
 _PHONE_END = r'(?![\w/:-]|\.\d)'
 PERSONAL_PATTERNS = tuple((name, re.compile(pattern), replacement) for name, pattern, replacement in (
     ('email', r'(?<![\w.+-])(?!git@)[\w.+-]+(?:@|%40)[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*'
-              r'\.(?!(?:png|jpe?g|gif|svg|webp|js|mjs|ts|css|json|txt|html?)(?![\w-]))[A-Za-z]{2,}(?![\w-])',
+              r'\.(?!(?i:png|jpe?g|gif|svg|webp|avif|ico|bmp|js|mjs|ts|css|json|txt|html?)(?![\w-]))[A-Za-z]{2,}(?![\w-])',
      '<redacted email>'),
     ('phone', r'(?i:(\b(?:call|phone|tel|telephone|mobile|cell|sms|fax|whatsapp)(?:\s+(?:me|us))?(?:\s+(?:at|on))?'
               r'(?:\s*(?:no\.?|number|#))?[\s:.]*))\+?(?:\d[\s.-]?){6,14}\d' + _PHONE_END, r'\1<redacted phone>'),
-    ('phone', r'(?<![\w/.+-])\+\d[\d\s().-]{7,}\d' + _PHONE_END
+    ('phone', r'(?<![\w/.+-])\+\d{1,3}(?:[ .-]\(?\d{1,4}\)?|\(\d{1,4}\))(?:[ .-]?\d{2,4}){1,4}' + _PHONE_END
+              + r'|(?<![\w/.+-])\+\d{11,15}' + _PHONE_END
               + r'|(?<![\w/.:-])(?:\+\d{1,3}[\s.-]?)?\(\d{2,4}\)[\s.-]?\d{3,4}[\s.-]\d{3,4}' + _PHONE_END
-              + r'|(?<![\w/.:-])\d{2,4}-\d{3,4}-\d{3,4}' + _PHONE_END
-              + r'|(?<![\w/.:-])\d{2,4}\.\d{3,4}\.\d{3,4}' + _PHONE_END, '<redacted phone>'),
+              + r'|(?<![\w/.:-])\d{3}-\d{3}-\d{4}' + _PHONE_END
+              + r'|(?<![\w/.:-])\d{3}\.\d{3}\.\d{4}' + _PHONE_END, '<redacted phone>'),
 ))
 PERSONAL_TEXT = re.compile('|'.join(f'(?:{pattern.pattern})' for _, pattern, _ in PERSONAL_PATTERNS))
 # The review packet's stricter pass (ct-review.py), because a packet leaves the builder's hands: any
@@ -201,8 +229,8 @@ PERSONAL_TEXT = re.compile('|'.join(f'(?:{pattern.pattern})' for _, pattern, _ i
 STRICT_PATTERNS = tuple((name, re.compile(pattern), replacement) for name, pattern, replacement in (
     ('any header value', r'(?im:\b((?:proxy-)?authorization|(?:set-)?cookie)((?:\\*["\'])?\s*:\s*)[^\r\n]+)',
      r'\1\2<redacted>'),
-    ('secret name', r'(?i:\b([\w.\-]*(?:secret|token|passw(?:or)?d|api[_\-]?key|access[_\-]?key|private[_\-]?key|'
-                    r'credential)[\w.\-]*["\']?\s*[=:]\s*)(?:"[^"]*"|\'[^\']*\'|[^\s,;&"\'<>]+))', r'\1<redacted>'),
+    ('secret name', r'(?i:(?<![\w.\-])([\w.\-]{0,64}(?:secret|token|passw(?:or)?d|api[_\-]?key|access[_\-]?key|private[_\-]?key|'
+                    r'credential)[\w.\-]{0,64}["\']?\s*[=:]\s*)(?:"[^"]*"|\'[^\']*\'|[^\s,;&"\'<>]+))', r'\1<redacted>'),
 ))
 _PLAIN = re.compile(r'[\t\n\r\x20-\x7e]*')
 
@@ -248,6 +276,73 @@ def personal_found(text):
 def unredacted(text, personal=False):
     """Whether `text` still holds a secret shape (or, with `personal`, an email address or phone number)."""
     return secret_found(text) or (personal and personal_found(text))
+
+
+def text_leaves(value):
+    """The strings inside `value` (dict values and list items, not dict keys), in document order."""
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for v in value.values():
+            yield from text_leaves(v)
+    elif isinstance(value, list):
+        for v in value:
+            yield from text_leaves(v)
+
+
+def _put_leaves(value, new):
+    if isinstance(value, str):
+        return next(new)
+    if isinstance(value, dict):
+        return {k: _put_leaves(v, new) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_put_leaves(v, new) for v in value]
+    return value
+
+
+def redact_across(strings, joiner='\n', personal=False, strict=False, patterns=()):
+    """`strings` with every secret that spans two or more of them replaced: a private key printed one line
+    per JSON value, a token split between two terminal output events. The strings are read joined by
+    `joiner` ('\n' for lines, '' for a stream cut into chunks); in each string a match crosses, the part it
+    covers becomes <redacted>. A match inside one string is left to redact(). A key whose BEGIN line has no
+    END line after it takes everything after it, as in one text."""
+    strings = list(strings)
+    if len(strings) < 2:
+        return strings
+    plains = [plain_text(s) for s in strings]
+    starts, pos = [], 0
+    for text in plains:
+        starts.append(pos)
+        pos += len(text) + len(joiner)
+    joined = joiner.join(plains)
+    found = {}
+    for pattern in [p for _, p, _ in SECRET_PATTERNS + (STRICT_PATTERNS if strict else ())
+                    + (PERSONAL_PATTERNS if personal else ())] + [re.compile(p) for p in patterns]:
+        for m in pattern.finditer(joined):
+            first = bisect.bisect_right(starts, m.start()) - 1
+            last = bisect.bisect_right(starts, max(m.start(), m.end() - 1)) - 1
+            for i in range(first, last + 1) if last > first else ():
+                a, b = max(m.start() - starts[i], 0), min(m.end() - starts[i], len(plains[i]))
+                if a < b:
+                    found.setdefault(i, []).append((a, b))
+    for i, spans in found.items():
+        text, out, end = plains[i], [], 0
+        for a, b in sorted(spans):
+            if a > end:
+                out.append(text[end:a])
+            if b > end:
+                if not out or out[-1] != '<redacted>':
+                    out.append('<redacted>')
+                end = b
+        strings[i] = ''.join(out) + text[end:]
+    return strings
+
+
+def redact_document(value, extra_keys=(), patterns=(), personal=False, strict=False, joiner='\n'):
+    """redact() for a whole document (parsed JSON, or a list of JSON Lines records), also catching a secret
+    split across its strings (redact_across)."""
+    value = _put_leaves(value, iter(redact_across(text_leaves(value), joiner, personal, strict, patterns)))
+    return redact(value, extra_keys, patterns, personal, strict)
 
 
 def atomic_json(path, data):
@@ -1047,8 +1142,9 @@ def support_digest_at(root, registry, commit):
 
 def redact(value, extra_keys=(), patterns=(), personal=False, strict=False):
     """`value` with secrets replaced: keys that name a secret, the value of a {name, value} pair whose name
-    does (HAR headers and cookies), and SECRET_PATTERNS in text, dict keys included; `personal` and
-    `strict` add PERSONAL_PATTERNS and STRICT_PATTERNS (redact_text)."""
+    does (HAR headers and cookies), the item after a header name in a list (["Cookie", "..."]), and
+    SECRET_PATTERNS in text, dict keys included; `personal` and `strict` add PERSONAL_PATTERNS and
+    STRICT_PATTERNS (redact_text). A secret split across several strings is redact_document's job."""
     if isinstance(value, dict):
         pair = isinstance(value.get('name'), str) and SECRET_KEY.search(value['name'])
         out = {}
@@ -1062,7 +1158,12 @@ def redact(value, extra_keys=(), patterns=(), personal=False, strict=False):
             out[unique] = '<redacted>' if hidden else redact(v, extra_keys, patterns, personal, strict)
         return out
     if isinstance(value, list):
-        return [redact(v, extra_keys, patterns, personal, strict) for v in value]
+        out = [redact(v, extra_keys, patterns, personal, strict) for v in value]
+        # A header name followed by its value as the next item: Node's rawHeaders, [["Authorization", "..."]].
+        for i in range(len(value) - 1):
+            if isinstance(value[i], str) and _HEADER_NAME.fullmatch(value[i].strip()) and isinstance(value[i + 1], str):
+                out[i + 1] = '<redacted>'
+        return out
     if isinstance(value, str):
         value = redact_text(value, personal, strict)
         for key in extra_keys:

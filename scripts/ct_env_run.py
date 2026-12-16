@@ -70,10 +70,13 @@ def run_command(env, stack, label, argv, extra=None, timeout=120):
 
 
 def scrub(stack, text):
-    """`text` through the pack's redaction, with the value of every run.env variable replaced by its name."""
+    """`text` through the pack's redaction, with the value of every run.env variable replaced by its name.
+    The longest value goes first, so a shorter one inside it (a user name in a URL with a password) cannot
+    leave the rest of it in clear."""
     text = str(text)
-    for name in stack.run.get('env') or []:
-        value = os.environ.get(name, '') if isinstance(name, str) else ''
+    names = [n for n in stack.run.get('env') or [] if isinstance(n, str)]
+    for name in sorted(names, key=lambda n: -len(os.environ.get(n, ''))):
+        value = os.environ.get(name, '')
         if len(value) >= 4:
             text = text.replace(value, f'<value of {name}>')
     return redact(text)

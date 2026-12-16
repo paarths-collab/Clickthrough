@@ -172,47 +172,76 @@ no-break space, for example) count as plain spaces, so `Bea<zero-width
 space>rer <token>` is a bearer token. Text in which nothing is found is left
 exactly as it was; text in which something is masked comes out without those
 characters. `ct-summary.py` also joins each line before it redacts and
-shortens it, so nothing it removes afterwards can rejoin a secret.
+shortens it, so nothing it removes afterwards can rejoin a secret, and the
+dashboard redacts a label before it shortens it.
+
+A secret can also be split across several strings. `ct.py export` (`.json`,
+`.jsonl`) and review packets (`.json`, `.har`, `.jsonl`, `.cast`) also read the
+strings of a file together, one per line, so a private key printed one line per
+JSON value or a `Bearer` and its token in two values are masked; packets read
+the output events of an asciinema recording (`.cast`) as one stream, because a
+terminal cuts text anywhere. Where a match crosses strings, the part in each is
+replaced. A key whose `BEGIN` line has no `END` line after it takes the rest of
+the file. In a JSON list, the item after a header name (`["Cookie",
+"..."]`, as Node's `rawHeaders` and `[[name, value]]` lists print them) is
+replaced.
 
 The secret shapes:
 
-- `Authorization` and `Proxy-Authorization` header lines with a credential-like
-  value, and `Cookie` and `Set-Cookie` header lines that carry a `name=value`
-  pair, also inside a quoted argument (`curl -H "Cookie: ..."`, where the value
-  ends at the closing quote) and with a quoted value (`sid="..."`);
-- `Bearer` tokens (a value with a digit or symbol, mixed case, or 16
-  characters, so "the bearer of bad news" stays), `Basic` credentials (whole
+- `Authorization` and `Proxy-Authorization` header lines, whatever the value
+  (so `Authorization: only admins` is masked too), and `Cookie` and
+  `Set-Cookie` header lines that carry a `name=value` pair or a
+  credential-like value, also inside a quoted argument (`curl -H "Cookie: ..."`,
+  where the value ends at the closing quote) and with a quoted value
+  (`sid="..."`); curl's own cookie option (`-b 'sid=...'`,
+  `--cookie "sid=..."`);
+- `Bearer` and the token after it, whatever it looks like, on the same line or
+  after a line break, also URL-encoded (`Bearer%20...`), so "the bearer of bad
+  news" loses a word; `Basic` credentials (whole
   base64 groups, so "basic flow_2024" stays) and `Digest` credentials (with a
   `username`, `response`, `nonce`, `cnonce`, `realm` or `opaque` parameter, so
   "digest sha256=..." stays) wherever they appear;
 - a header whose name is quoted, as a dict (`"Authorization": "..."`,
   `'Cookie': '...'`) or as a tuple (`('cookie', '...')`, as httpx and requests
   print headers), and HAR-style pairs (`{"name": "Cookie", "value": "..."}`,
-  with the value first too, as text, as escaped JSON text or as JSON);
+  with the value first too, as text, as escaped JSON text, single-quoted as a
+  Python repr prints them, or as JSON);
 - passwords in URLs, the user name kept (`postgres://user:<redacted>@host`,
-  `redis://:<redacted>@cache`), also when the password holds a `/`;
+  `redis://:<redacted>@cache`), also when the password holds a `/` or an `@`
+  (up to the last `@`), with JSON-escaped slashes (`https:\/\/...`) and in a
+  percent-encoded URL (`https%3A%2F%2Fuser%3A<redacted>%40host`); a port and
+  a path (`http://localhost:3000/@fs/...`, `http://localhost:3000?email=...`)
+  are not a password unless the `@` is followed by a host name with a dot;
 - URL and form parameters that carry a secret, after `?`, `&`, `#`, `;`, their
   URL-encoded forms (`%3F`, `%26`, ... as in a redirect inside a redirect) or
   at the start of a form body (`code=...&grant_type=...`), with `=` or `%3D`:
-  `access_token`, `refresh_token`, `id_token`, `session_token`, `token`,
+  `authorization`, `access_token`, `refresh_token`, `id_token`, `session_token`, `token`,
   `client_secret`, `secret`, `password`, `api_key`, `signature`,
   `oauth_token`, `oauth_verifier`, `oauth_signature` and the AWS and Google
   signature fields (`X-Amz-Signature`, `X-Amz-Credential`,
   `X-Amz-Security-Token`, `X-Goog-Signature`, `X-Goog-Credential`), whatever
   the value; `code`, `state`, `sig`, `key` and `auth` only when the value looks
-  like a credential (6 or more characters with a digit or mixed case, or 16 or
+  like a credential (6 or more characters with a digit or mixed case, or 10 or
   more), so `?state=empty` and `?key=value` stay;
-- JSON Web Tokens (three base64url segments starting `eyJ`);
+- JSON Web Tokens (three base64url segments starting `eyJ`, an empty payload
+  `e30` included);
 - key shapes, also when glued to a word by an underscore (`key_sk_live_...`):
   `sk-…` (with a digit or capital, or one unbroken run, so the CSS class
   `sk-spinner-double-bounce` stays), Stripe `sk_live_`/`sk_test_`/`rk_live_`/
   `rk_test_` and `whsec_`, Slack `xoxb-`/`xoxp-`/`xoxa-`/`xoxe-` (and `xoxo-`,
   `xoxr-`, `xoxs-`, `xoxe.xoxp-`), GitHub `ghp_`, `gho_`, `ghu_`, `ghs_`, `ghr_`
   and `github_pat_`, AWS `AKIA`/`ASIA` access key ids (capitals only);
-- private key blocks, the body included, and the tail of one whose `BEGIN`
-  line was cut off (base64 lines up to `-----END ... PRIVATE KEY-----`);
+- private key blocks, the body included (also one cut off inside its `BEGIN`
+  line), and the tail of one whose `BEGIN` line was cut off (base64 lines up
+  to `-----END ... PRIVATE KEY-----`);
 - `NAME: value` and `NAME=value` where the name is `password`, `passwd`,
-  `secret`, `token` or an API key.
+  `secret`, `token` or an API key, or holds one of those words, an access key,
+  a private key or `credential` as a part of it (`AWS_SECRET_ACCESS_KEY=...`,
+  `access_token = ...`, `GITHUB_TOKEN=...`), spaces allowed around the sign.
+  For such a compound name a number alone (`max_tokens=500`) is not a secret,
+  and neither is a name that describes one (ending in `type`, `count`, `hint`,
+  `url`, `uri`, `endpoint`, `expires`, `expires_in`, `name`, `length` or
+  `limit`, as `token_type=bearer`).
 
 Keys named like a secret (`password`, `token`, `cookie`, `authorization`, API
 keys) are replaced whatever their value, and so is the value of a `{name,
@@ -223,12 +252,16 @@ secret-named key or pair (a number, empty text or digits alone, such as
 `max_tokens: 500`, are not counted).
 
 Email addresses (also `user%40example.com`) become `<redacted email>`. Phone
-numbers become `<redacted phone>` when their shape says so (a leading `+`, as
-in `tel:+15551234567`; an area code in brackets; groups split by dashes or
-dots) or a word before them does (`call`, `phone`, `tel`, `mobile`, `cell`,
-`sms`, `fax`, `whatsapp`: `call 5551234567`). Groups of numbers split only by
-spaces, with no such word, are not masked: `ports 8080 3000 5000` or
-`timings 120 250 3000 ms` are test output, not phone numbers.
+numbers become `<redacted phone>` when their shape says so (a leading `+`
+with groups after it, as in `+44 20 7946 0958`, or 11 to 15 digits, as in
+`tel:+15551234567`; an area code in brackets; 3-3-4 digits split by dashes or
+dots, as in `555-123-4567`) or a word before them does (`call`, `phone`, `tel`,
+`mobile`, `cell`, `sms`, `fax`, `whatsapp`: `call 5551234567`). Groups of
+numbers split only by spaces, with no such word, are not masked, nor are other
+dash or dot groups: `ports 8080 3000 5000`, `timings 120 250 3000 ms`,
+`diff +1234 -5678`, `order id 1234-5678-9012`, `lines 120-130-140`,
+`build 2026.1211.0001` and `+1700000000` are test output, not phone numbers.
+Image names (`logo@2X.PNG`, `icon@3x.avif`) are not email addresses.
 
 Personal data is masked by default in what leaves the machine because an
 export, a pull-request summary or a packet is read by people who did not run

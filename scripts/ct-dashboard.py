@@ -354,7 +354,9 @@ def safe(value, limit=TEXT_LIMIT):
 
 
 def clip(value, width):
-    text = str(value)
+    """`value` redacted (as safe() does), then shortened to `width`: shortened first, a secret cut below its
+    pattern's length would show its start."""
+    text = redact(str(value), personal=True)
     return text if len(text) <= width else text[:width - 1] + "…"
 
 

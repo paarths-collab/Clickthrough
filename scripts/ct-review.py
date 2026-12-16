@@ -24,6 +24,7 @@ import sys
 import uuid
 import yaml
 from ct_core import (AGENT_REPORTED, CAPTURE_TYPES, atomic_json, digest, identity, load_review, local_file, redact,
+                     redact_across, redact_document,
                      review_record_hash, review_shape_problem)
 
 HERE = Path(__file__).resolve().parent
@@ -81,20 +82,37 @@ def scrub(value):
 
 
 def scrub_text(text, suffix):
+    """A text file scrubbed for the packet. JSON is scrubbed as a whole (redact_document), so a secret split
+    across its strings, such as a private key printed one line per value, is caught; in an asciinema
+    recording (.cast) the output events are also read as one stream, because a terminal splits text into
+    chunks anywhere."""
     if suffix in ('.json', '.har'):
         try:
-            return json.dumps(scrub(json.loads(text)), indent=2) + '\n'
+            return json.dumps(redact_document(json.loads(text), personal=True, strict=True), indent=2) + '\n'
         except ValueError:
             pass
     if suffix in ('.jsonl', '.cast'):
-        lines = []
+        records, parsed = [], []
         for line in text.splitlines():
             try:
-                lines.append(json.dumps(scrub(json.loads(line))))
+                records.append(json.loads(line))
+                parsed.append(True)
             except ValueError:
-                lines.append(scrub(line))
-        return '\n'.join(lines) + '\n'
+                records.append(line)
+                parsed.append(False)
+        if suffix == '.cast':
+            for code in {r[1] for r in records if is_event(r)}:
+                events = [r for r in records if is_event(r) and r[1] == code]
+                for event, data in zip(events, redact_across([e[2] for e in events], '', personal=True, strict=True)):
+                    event[2] = data
+        records = redact_document(records, personal=True, strict=True)
+        return '\n'.join(json.dumps(r) if p else r for r, p in zip(records, parsed)) + '\n'
     return scrub(text)
+
+
+def is_event(record):
+    """An asciinema v2 event: [time, code, data]."""
+    return isinstance(record, list) and len(record) >= 3 and isinstance(record[1], str) and isinstance(record[2], str)
 
 
 def load_yaml(path):
